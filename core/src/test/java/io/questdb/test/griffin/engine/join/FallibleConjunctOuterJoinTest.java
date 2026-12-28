@@ -155,6 +155,8 @@ public class FallibleConjunctOuterJoinTest extends AbstractCairoTest {
             }) {
                 assertQuery("SELECT l.k, r.k FROM l RIGHT JOIN r ON l.k = r.k WHERE l.k > 0 AND " + conjunct)
                         .noLeakCheck()
+                        .withBatchPlanContaining("Hash Join", "filter: l.k > 0\n")
+                        .withBatchPlanNotContaining("Right Join", "Left Join", "Full Join")
                         .assertsPlanContaining("filter: 0<k\n");
             }
         });
@@ -180,6 +182,8 @@ public class FallibleConjunctOuterJoinTest extends AbstractCairoTest {
                         .noRandomAccess()
                         .withPlanNotContaining("Outer Join")
                         .withPlanContaining("filter: 0<k\n")
+                        .withBatchPlanContaining("Hash Join", "filter: l.k > 0\n")
+                        .withBatchPlanNotContaining("Right Join", "Left Join", "Full Join")
                         .returns("""
                                 k\tk1
                                 1\t1
@@ -198,6 +202,8 @@ public class FallibleConjunctOuterJoinTest extends AbstractCairoTest {
                         .noRandomAccess()
                         .withPlanNotContaining("Outer Join")
                         .withPlanContaining("filter: 0<k\n")
+                        .withBatchPlanContaining("Hash Join", "filter: l.k > 0\n")
+                        .withBatchPlanNotContaining("Right Join", "Left Join", "Full Join")
                         .returns("""
                                 k\tk1
                                 1\t1
@@ -266,6 +272,8 @@ public class FallibleConjunctOuterJoinTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .withPlanNotContaining("Outer Join", "Filter filter: ")
+                        .withBatchPlanContaining("Hash Join", "filter: l.k > 0 AND ")
+                        .withBatchPlanNotContaining("Right Join", "Left Join", "Full Join", "└─Filter")
                         .returns("""
                                 k\tk1
                                 1\t1
@@ -287,6 +295,8 @@ public class FallibleConjunctOuterJoinTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .withPlanNotContaining("Outer Join", "Filter filter: ")
+                        .withBatchPlanContaining("Hash Join", "filter: l.k > 0 AND ")
+                        .withBatchPlanNotContaining("Right Join", "Left Join", "Full Join", "└─Filter")
                         .returns("""
                                 k\tk1
                                 1\t1
@@ -312,6 +322,9 @@ public class FallibleConjunctOuterJoinTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .withPlanNotContaining("Outer Join", "Async JIT Filter", "Async Filter")
+                        .withBatchPlanContaining("Hash Join")
+                        .withBatchPlanNotContaining("Right Join", "Left Join", "Full Join")
+                        .withBatchPlanMatching("(?m)^\\|\\s+\\d+\\s+\\|[^|]*Table Scan\\s+\\|\\s+b\\s+\\|")
                         .returns("""
                                 id\tid1\tvc
                                 1\t1\t2024-01-01T00:00:00.000000Z

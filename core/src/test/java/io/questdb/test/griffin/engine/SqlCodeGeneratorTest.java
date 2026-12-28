@@ -42,6 +42,7 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SymbolTable;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -70,6 +71,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.IntFunction;
 
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
 import org.junit.Ignore;
 import org.junit.Test;
@@ -624,18 +626,50 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
             // a bind without a type, as pgwire sends it, or a text bind keeps the index; other types filter
             final ObjList<String> keyPredicates = new ObjList<>("s = $1", "s IN ($1, $2)", "s != $1");
             for (int i = 0, n = keyPredicates.size(); i < n; i++) {
-                final String sql = "SELECT s, v FROM ti WHERE " + keyPredicates.getQuick(i);
+                final String predicate = keyPredicates.getQuick(i);
+                final String sql = "SELECT s, v FROM ti WHERE " + predicate;
                 bindVariableService.clear();
-                assertQuery(sql).noLeakCheck().assertsPlanContaining("Index forward scan on: s");
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .withBatchPlanContaining(i < 2 ? "Index Scan" : "Frame Scan", predicate)
+                        .assertsPlanContaining("Index forward scan on: s");
                 bindVariableService.setStr(0, "1");
                 bindVariableService.setStr(1, "2");
-                assertQuery(sql).noLeakCheck().assertsPlanContaining("Index forward scan on: s");
+                // Bound string values match >= 1/4 of the 5 sampled rows, so BATCH selects Frame Scan over Index Scan.
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .withBatchPlanContaining("Frame Scan", predicate)
+                        .assertsPlanContaining("Index forward scan on: s");
             }
             // an integer bind keys the index by its decimal text, the text = compares the symbol with
             bindVariableService.clear();
             bindVariableService.setInt(0, 1);
-            assertQuery("SELECT s, v FROM ti WHERE s = $1").noLeakCheck().assertsPlanContaining("filter: s=$0::int::string");
-            assertQuery("SELECT s, v FROM ti WHERE s != $1").noLeakCheck().assertsPlanContaining("symbolFilter: s not in [$0::int::string]");
+            assertQuery("SELECT s, v FROM ti WHERE s = $1")
+                    .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Frame Scan | ti    |       1 |
+                            -------------------------------------
+
+                              0 - filter: s = $1
+                                  selectivity: at least 2 of 5 sampled rows, threshold 1/4
+                            """)
+                    .assertsPlanContaining("filter: s=$0::int::string");
+            assertQuery("SELECT s, v FROM ti WHERE s != $1")
+                    .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Frame Scan | ti    |       1 |
+                            -------------------------------------
+
+                              0 - filter: s != $1
+                                  selectivity: at least 1 of 5 sampled rows, threshold 1/20
+                            """)
+                    .assertsPlanContaining("symbolFilter: s not in [$0::int::string]");
             for (String table : new String[]{"tn", "ti"}) {
                 assertExceptionNoLeakCheck("SELECT s, v FROM " + table + " WHERE s = $0", 30, "invalid bind variable index [value=0]");
                 assertExceptionNoLeakCheck("SELECT s, v FROM " + table + " WHERE s = $99999999999", 30, "invalid bind variable index [value=$99999999999]");
@@ -685,31 +719,30 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
 
     @Test
     public void testBug484() throws Exception {
-        TestMatchFunctionFactory.clear();
+        final String sql = "select * from x2 where sym in (select distinct sym from x2 where sym in (select distinct sym from x2 where sym = 'cc')) and test_match()";
+        final String expected = """
+                sym
+                cc
+                cc
+                cc
+                cc
+                cc
+                cc
+                cc
+                cc
+                cc
+                cc
+                cc
+                cc
+                cc
+                cc
+                cc
+                """;
         assertMemoryLeak(() -> {
-            assertQuery("select * from x2 where sym in (select distinct sym from x2 where sym in (select distinct sym from x2 where sym = 'cc')) and test_match()")
+            assertQuery(sql)
                     .ddl("create table x2 as (select rnd_symbol('aa','bb','cc') sym from long_sequence(50))")
-                    .returns("""
-                            sym
-                            cc
-                            cc
-                            cc
-                            cc
-                            cc
-                            cc
-                            cc
-                            cc
-                            cc
-                            cc
-                            cc
-                            cc
-                            cc
-                            cc
-                            cc
-                            """);
-            // also good numbers, extra top calls are due to symbol column API check
-            // tables without symbol columns will skip this check
-            Assert.assertTrue(TestMatchFunctionFactory.assertAPI(sqlExecutionContext));
+                    .returns(expected);
+            assertMatchCalls(sql, null, expected);
         });
     }
 
@@ -1165,6 +1198,18 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("LatestBy light")
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Latest By    |       |       1 |
+                            |* 1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+
+                              0 - keys: [b]
+                                  timestamp: k
+                              1 - filter: b IN ('BB', 'CC') AND a > 0
+                            """)
                     .returns("""
                             a\tb\tk
                             40.0\tCC\t1970-01-04T00:00:00.000000Z
@@ -1200,6 +1245,18 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
                         ") timestamp(k) partition by DAY")
                 .expectSize()
                 .withPlanContaining("LatestBy light")
+                .withBatchPlan("""
+                        ---------------------------------------
+                        | Id | Operation    | Table | Workers |
+                        ---------------------------------------
+                        |  0 | Latest By    |       |       1 |
+                        |* 1 | └─Table Scan | x     |       1 |
+                        ---------------------------------------
+
+                          0 - keys: [b]
+                              timestamp: k
+                          1 - filter: b IN ('BB', 'CC') AND a > 0
+                        """)
                 .returns("""
                         a\tb\tk
                         81.0161274171258\tCC\t1970-01-21T20:00:00.000000Z
@@ -1428,7 +1485,7 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
 
     @Test
     public void testFilterAPI() throws Exception {
-        TestMatchFunctionFactory.clear();
+        final String sql = "select * from x where test_match()";
         // no index
         final String expected = """
                 a\tb\tk
@@ -1454,7 +1511,7 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
                 50.65228336156442\tLNVT\t1970-01-22T23:46:40.000000Z
                 """;
         assertMemoryLeak(() -> {
-            assertQuery("select * from x where test_match()")
+            assertQuery(sql)
                     .ddl("create table x as " +
                             "(" +
                             "select" +
@@ -1467,8 +1524,7 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
                     .timestamp("k")
                     .noLeakCheck()
                     .returns(expected);
-            // these values are assured to be correct for the scenario
-            Assert.assertTrue(TestMatchFunctionFactory.assertAPI(sqlExecutionContext));
+            assertMatchCalls(sql, "k", expected);
         });
     }
 
@@ -1629,9 +1685,15 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
 
     @Test
     public void testFilterOnInterval() throws Exception {
-        TestMatchFunctionFactory.clear();
+        final String sql = "select * from x o where k IN '1970-01-01T03:36:40;45m' and test_match()";
+        final String expected = """
+                a\tb\tk
+                84.45258177211063\tPEHN\t1970-01-01T03:36:40.000000Z
+                97.5019885372507\t\t1970-01-01T03:53:20.000000Z
+                49.00510449885239\tPEHN\t1970-01-01T04:10:00.000000Z
+                """;
         assertMemoryLeak(() -> {
-            assertQuery("select * from x o where k IN '1970-01-01T03:36:40;45m' and test_match()")
+            assertQuery(sql)
                     .ddl("create table x as " +
                             "(" +
                             "select" +
@@ -1642,21 +1704,21 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
                             "), index(b) timestamp(k)")
                     .timestamp("k")
                     .noLeakCheck()
-                    .returns("""
-                            a\tb\tk
-                            84.45258177211063\tPEHN\t1970-01-01T03:36:40.000000Z
-                            97.5019885372507\t\t1970-01-01T03:53:20.000000Z
-                            49.00510449885239\tPEHN\t1970-01-01T04:10:00.000000Z
-                            """);
-            Assert.assertTrue(TestMatchFunctionFactory.assertAPI(sqlExecutionContext));
+                    .returns(expected);
+            assertMatchCalls(sql, "k", expected);
         });
     }
 
     @Test
     public void testFilterOnIntervalAndFilter() throws Exception {
-        TestMatchFunctionFactory.clear();
+        final String sql = "select * from x o where k IN '1970-01-01T03:36:40;45m' and a > 50 and test_match()";
+        final String expected = """
+                a\tb\tk
+                84.45258177211063\tPEHN\t1970-01-01T03:36:40.000000Z
+                97.5019885372507\t\t1970-01-01T03:53:20.000000Z
+                """;
         assertMemoryLeak(() -> {
-            assertQuery("select * from x o where k IN '1970-01-01T03:36:40;45m' and a > 50 and test_match()")
+            assertQuery(sql)
                     .ddl("create table x as " +
                             "(" +
                             "select" +
@@ -1668,14 +1730,8 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
                             "), index(b) timestamp(k)")
                     .timestamp("k")
                     .noLeakCheck()
-                    .returns("""
-                            a\tb\tk
-                            84.45258177211063\tPEHN\t1970-01-01T03:36:40.000000Z
-                            97.5019885372507\t\t1970-01-01T03:53:20.000000Z
-                            """);
-            // also good numbers, extra top calls are due to symbol column API check
-            // tables without symbol columns will skip this check
-            Assert.assertTrue(TestMatchFunctionFactory.assertAPI(sqlExecutionContext));
+                    .returns(expected);
+            assertMatchCalls(sql, "k", expected);
         });
     }
 
@@ -1999,6 +2055,28 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .noRandomAccess()
                     .withPlanContaining("FilterOnSubQuery")
+                    .withBatchPlan("""
+                            ---------------------------------------------------
+                            | Id | Operation                | Table | Workers |
+                            ---------------------------------------------------
+                            |  0 | Projection               |       |       1 |
+                            |* 1 | └─Asof Join Frame Lookup |       |       1 |
+                            |* 2 |   ├─Index Scan           | xi    |       1 |
+                            |  3 |   │ └─Subquery #1        |       |       1 |
+                            |  4 |   │   └─Projection       |       |       1 |
+                            |* 5 |   │     └─Table Scan     | keys  |       1 |
+                            |  6 |   └─Table Scan           | xi    |       1 |
+                            ---------------------------------------------------
+
+                              0 - columns: [l.ts, l.k, l.a, r.a AS ra]
+                              1 - condition: l.k = r.k
+                              2 - keys: k IN (subquery #1)
+                              4 - columns: [k]
+                              5 - filter: v > 0
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns("""
                             ts\tk\ta\tra
                             2024-01-01T00:00:00.000000Z\tk1\t1\t1
@@ -2011,6 +2089,28 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .noRandomAccess()
                     .withPlanContaining("FilterOnSubQuery")
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Sample By          |       |       1 |
+                            |* 1 | └─Index Scan       | xi    |       1 |
+                            |  2 |   └─Subquery #1    |       |       1 |
+                            |  3 |     └─Projection   |       |       1 |
+                            |* 4 |       └─Table Scan | keys  |       1 |
+                            ---------------------------------------------
+
+                              0 - stride: 1h
+                                  keys: [ts]
+                                  values: [count()]
+                                  align: first observation
+                              1 - keys: k IN (subquery #1)
+                              3 - columns: [k]
+                              4 - filter: v > 0
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns("""
                             ts\tcount
                             2024-01-01T00:00:00.000000Z\t2
@@ -2024,6 +2124,32 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("LatestBySubQuery")
+                    .withBatchPlan("""
+                            ---------------------------------------------------
+                            | Id | Operation                | Table | Workers |
+                            ---------------------------------------------------
+                            |  0 | Projection               |       |       1 |
+                            |* 1 | └─Asof Join Frame Lookup |       |       1 |
+                            |  2 |   ├─Latest By            |       |       1 |
+                            |* 3 |   │ └─Index Scan         | xi    |       1 |
+                            |  4 |   │   └─Subquery #1      |       |       1 |
+                            |  5 |   │     └─Projection     |       |       1 |
+                            |* 6 |   │       └─Table Scan   | keys  |       1 |
+                            |  7 |   └─Table Scan           | xi    |       1 |
+                            ---------------------------------------------------
+
+                              0 - columns: [l.ts, l.k, l.a, r.a AS ra]
+                              1 - condition: l.k = r.k
+                              2 - keys: [k]
+                                  timestamp: ts
+                              3 - keys: k IN (subquery #1)
+                                  order: ts desc
+                              5 - columns: [k]
+                              6 - filter: v > 0
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns("""
                             ts\tk\ta\tra
                             2024-01-01T01:00:00.000000Z\tk3\t3\t3
@@ -5505,6 +5631,18 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("LatestBy light")
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Latest By    |       |       1 |
+                            |* 1 | └─Table Scan | tab   |       1 |
+                            ---------------------------------------
+
+                              0 - keys: [id]
+                                  timestamp: ts
+                              1 - filter: name IN ('c1')
+                            """)
                     .returns("""
                             id\tname\tvalue\tts\tother_ts
                             d1\tc1\t113\t1970-01-01T00:00:00.000003Z\t1970-01-01T00:00:00.000001Z
@@ -5526,6 +5664,22 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("LatestBy light")
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |  1 | └─Latest By      |       |       1 |
+                            |  2 |   └─Projection   |       |       1 |
+                            |* 3 |     └─Table Scan | tab   |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [value, ts]
+                              1 - keys: [id]
+                                  timestamp: ts
+                              2 - columns: [id, value, ts]
+                              3 - filter: name IN ('c1')
+                            """)
                     .returns("""
                             value\tts
                             113\t1970-01-01T00:00:00.000003Z
@@ -5537,6 +5691,18 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("LatestBy light")
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Latest By    |       |       1 |
+                            |* 1 | └─Table Scan | tab   |       1 |
+                            ---------------------------------------
+
+                              0 - keys: [id, name]
+                                  timestamp: ts
+                              1 - filter: name IN ('c1', 'c2')
+                            """)
                     .returns("""
                             id\tname\tvalue\tts\tother_ts
                             d1\tc1\t113\t1970-01-01T00:00:00.000003Z\t1970-01-01T00:00:00.000001Z
@@ -5573,6 +5739,18 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("LatestBy light")
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Latest By    |       |       1 |
+                            |* 1 | └─Table Scan | tab   |       1 |
+                            ---------------------------------------
+
+                              0 - keys: [id]
+                                  timestamp: ts
+                              1 - filter: name IN ('c3')
+                            """)
                     .returns("id\tname\tvalue\tts\tother_ts\n");
         });
     }
@@ -7701,6 +7879,19 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
                 .returns("b\tc\td\te\tf\tg\th\ta\tj\n");
         assertQuery(query)
                 .noLeakCheck()
+                .withBatchPlan("""
+                        ------------------------------------------
+                        | Id | Operation       | Table | Workers |
+                        ------------------------------------------
+                        |  0 | Stream Group By |       |       1 |
+                        |* 1 | └─Interval Scan | foo   |       1 |
+                        ------------------------------------------
+
+                          0 - keys: [b, c, d, e, f, g, h, a]
+                              values: [max(i) AS j]
+                          1 - intervals: a in [2023-10-23, +inf)
+                              filter: b != ''
+                        """)
                 .assertsPlan("""
                         Async Stream Group By workers: 1
                           segmentKey: a
@@ -7755,6 +7946,19 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
                 .returns("b\tc\td\te\tf\tg\th\ta\tj\n");
         assertQuery(query)
                 .noLeakCheck()
+                .withBatchPlan("""
+                        ------------------------------------------
+                        | Id | Operation       | Table | Workers |
+                        ------------------------------------------
+                        |  0 | Stream Group By |       |       1 |
+                        |* 1 | └─Interval Scan | foo   |       1 |
+                        ------------------------------------------
+
+                          0 - keys: [b, c, d, e, f, g, h, a]
+                              values: [max(i) AS j]
+                          1 - intervals: a in [2023-10-23, +inf)
+                              filter: b != ''
+                        """)
                 .assertsPlan("""
                         Async Stream Group By workers: 1
                           segmentKey: a
@@ -7995,6 +8199,23 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
 
             assertQuery("select min(x), sym timestamp from test1 sample by 15s align to first observation order by min")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Sort             |       |       1 |
+                            |  1 | └─Projection     |       |       1 |
+                            |  2 |   └─Sample By    |       |       1 |
+                            |  3 |     └─Table Scan | test1 |       1 |
+                            -------------------------------------------
+
+                              0 - keys: [min]
+                              1 - columns: [min, timestamp]
+                              2 - stride: 15s
+                                  keys: [sym AS timestamp]
+                                  values: [min(x)]
+                                  align: first observation
+                            """)
                     .assertsPlan("""
                             Encode sort
                               keys: [min]
@@ -8009,6 +8230,21 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
 
             assertQuery("select min(x), sym timestamp from test1 sample by 15s align to calendar order by min")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------
+                            | Id | Operation           | Table | Workers |
+                            ----------------------------------------------
+                            |  0 | Sort                |       |       1 |
+                            |  1 | └─Projection        |       |       1 |
+                            |  2 |   └─Stream Group By |       |       1 |
+                            |  3 |     └─Table Scan    | test1 |       1 |
+                            ----------------------------------------------
+
+                              0 - keys: [min]
+                              1 - columns: [min, timestamp]
+                              2 - keys: [sym AS timestamp, timestamp_floor_utc('15s', timestamp, null, '00:00', null) AS timestamp1]
+                                  values: [min(x)]
+                            """)
                     .assertsPlan("""
                             Encode sort
                               keys: [min]
@@ -9083,8 +9319,12 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
             execute("CREATE TABLE tb AS (SELECT (x + 50_000)::SYMBOL s FROM long_sequence(50_000))");
 
             try (RecordCursorFactory factory = select("SELECT count(s) FROM (ta UNION ALL tb)")) {
-                final ObjList<CastStrToSymbolFunctionFactory.Func> symbolCasts = findUnionSymbolCasts(factory);
-                Assert.assertEquals(1, symbolCasts.size());
+                // UnionSymbolCastRecordCursorFactory is LEGACY's union projection; BATCH handles union symbol dictionaries natively.
+                final ObjList<CastStrToSymbolFunctionFactory.Func> symbolCasts =
+                        sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH ? null : findUnionSymbolCasts(factory);
+                if (symbolCasts != null) {
+                    Assert.assertEquals(1, symbolCasts.size());
+                }
                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                     Assert.assertTrue(cursor.hasNext());
                     Assert.assertEquals(100_000, cursor.getRecord().getLong(0));
@@ -9092,7 +9332,9 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
 
                     // count(K) only needs nullness. In particular, consuming all 100k distinct
                     // values must not populate the union's lazy symbol dictionary.
-                    Assert.assertNull(symbolCasts.getQuick(0).valueOf(0));
+                    if (symbolCasts != null) {
+                        Assert.assertNull(symbolCasts.getQuick(0).valueOf(0));
+                    }
                 }
             }
         });
@@ -9107,14 +9349,20 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
             execute("INSERT INTO tb VALUES ('b', 1), ('c', 2), (NULL, 2)");
 
             try (RecordCursorFactory factory = select("SELECT count(s) FROM (ta UNION ALL tb)")) {
-                final ObjList<CastStrToSymbolFunctionFactory.Func> symbolCasts = findUnionSymbolCasts(factory);
-                Assert.assertEquals(1, symbolCasts.size());
+                // UnionSymbolCastRecordCursorFactory is LEGACY's union projection; BATCH handles union symbol dictionaries natively.
+                final ObjList<CastStrToSymbolFunctionFactory.Func> symbolCasts =
+                        sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH ? null : findUnionSymbolCasts(factory);
+                if (symbolCasts != null) {
+                    Assert.assertEquals(1, symbolCasts.size());
+                }
                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                     final Record record = cursor.getRecord();
                     Assert.assertTrue(cursor.hasNext());
                     Assert.assertEquals(3, record.getLong(0));
                     Assert.assertFalse(cursor.hasNext());
-                    Assert.assertNull(symbolCasts.getQuick(0).valueOf(0));
+                    if (symbolCasts != null) {
+                        Assert.assertNull(symbolCasts.getQuick(0).valueOf(0));
+                    }
                 }
             }
 
@@ -9128,8 +9376,12 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
                     GROUP BY g
                     ORDER BY g
                     """)) {
-                final ObjList<CastStrToSymbolFunctionFactory.Func> symbolCasts = findUnionSymbolCasts(factory);
-                Assert.assertEquals(1, symbolCasts.size());
+                // UnionSymbolCastRecordCursorFactory is LEGACY's union projection; BATCH handles union symbol dictionaries natively.
+                final ObjList<CastStrToSymbolFunctionFactory.Func> symbolCasts =
+                        sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH ? null : findUnionSymbolCasts(factory);
+                if (symbolCasts != null) {
+                    Assert.assertEquals(1, symbolCasts.size());
+                }
                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                     final Record record = cursor.getRecord();
                     Assert.assertTrue(cursor.hasNext());
@@ -9139,7 +9391,9 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
                     Assert.assertEquals(2, record.getInt(0));
                     Assert.assertEquals(1, record.getLong(1));
                     Assert.assertFalse(cursor.hasNext());
-                    Assert.assertNull(symbolCasts.getQuick(0).valueOf(0));
+                    if (symbolCasts != null) {
+                        Assert.assertNull(symbolCasts.getQuick(0).valueOf(0));
+                    }
                 }
             }
         });
@@ -9180,6 +9434,18 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
             assertQuery("SELECT count() c FROM tab WHERE f = 'IDX_SYMBOL'")
                     .noLeakCheck().noRandomAccess().expectSize()
                     .withPlanContaining("Index forward scan on: f")
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |* 1 | └─Frame Scan | tab   |       1 |
+                            ---------------------------------------
+
+                              0 - values: [count() AS c]
+                              1 - filter: f = 'IDX_SYMBOL'
+                                  selectivity: at least 3 of 5 sampled rows, threshold 1/4
+                            """)
                     .returns("c\n3\n");
         });
     }
@@ -9273,8 +9539,12 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
             execute("CREATE TABLE tb AS (SELECT (x + 1000)::SYMBOL s, (x + 1001)::SYMBOL expected FROM long_sequence(1000))");
 
             try (RecordCursorFactory factory = select("SELECT s FROM (ta UNION ALL tb) WHERE s = expected")) {
-                final ObjList<CastStrToSymbolFunctionFactory.Func> symbolCasts = findUnionSymbolCasts(factory);
-                Assert.assertEquals(2, symbolCasts.size());
+                // UnionSymbolCastRecordCursorFactory is LEGACY's union projection; BATCH handles union symbol dictionaries natively.
+                final ObjList<CastStrToSymbolFunctionFactory.Func> symbolCasts =
+                        sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH ? null : findUnionSymbolCasts(factory);
+                if (symbolCasts != null) {
+                    Assert.assertEquals(2, symbolCasts.size());
+                }
                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                     int rowCount = 0;
                     while (cursor.hasNext()) {
@@ -9284,8 +9554,10 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
 
                     // Both sides are non-static SYMBOL columns, so equality compares their
                     // string values and leaves both lazy dictionaries untouched.
-                    Assert.assertNull(symbolCasts.getQuick(0).valueOf(0));
-                    Assert.assertNull(symbolCasts.getQuick(1).valueOf(0));
+                    if (symbolCasts != null) {
+                        Assert.assertNull(symbolCasts.getQuick(0).valueOf(0));
+                        Assert.assertNull(symbolCasts.getQuick(1).valueOf(0));
+                    }
                 }
             }
         });
@@ -9299,12 +9571,18 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
                     UNION ALL
                     SELECT (x + 3)::STRING::SYMBOL s FROM long_sequence(3)
                     """)) {
-                final ObjList<CastStrToSymbolFunctionFactory.Func> symbolCasts = findUnionSymbolCasts(factory);
-                Assert.assertEquals(1, symbolCasts.size());
+                // UnionSymbolCastRecordCursorFactory is LEGACY's union projection; BATCH handles union symbol dictionaries natively.
+                final ObjList<CastStrToSymbolFunctionFactory.Func> symbolCasts =
+                        sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH ? null : findUnionSymbolCasts(factory);
+                if (symbolCasts != null) {
+                    Assert.assertEquals(1, symbolCasts.size());
+                }
                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                     final SymbolTable symbolTable = cursor.getSymbolTable(0);
-                    Assert.assertFalse(symbolTable.supportsKeyValueAccess());
-                    Assert.assertFalse(cursor.newSymbolTable(0).supportsKeyValueAccess());
+                    if (symbolCasts != null) {
+                        Assert.assertFalse(symbolTable.supportsKeyValueAccess());
+                        Assert.assertFalse(cursor.newSymbolTable(0).supportsKeyValueAccess());
+                    }
 
                     final Record record = cursor.getRecord();
                     final String[] expected = {"1", "2", "3", "4", "5", "6"};
@@ -9316,7 +9594,9 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
 
                     // QWP follows supportsKeyValueAccess(). Keeping it on the text path for an
                     // all-dynamic union must leave the query-scoped merged dictionary untouched.
-                    Assert.assertNull(symbolCasts.getQuick(0).valueOf(0));
+                    if (symbolCasts != null) {
+                        Assert.assertNull(symbolCasts.getQuick(0).valueOf(0));
+                    }
                 }
             }
         });
@@ -9706,17 +9986,20 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
             execute("INSERT INTO tb VALUES ('b', 3), ('a', 4)");
 
             try (RecordCursorFactory factory = select("SELECT s, v FROM ta UNION ALL SELECT s, v FROM tb")) {
-                final UnionSymbolCastRecordCursorFactory projection = findUnionSymbolCastFactory(factory);
-                Assert.assertNotNull(projection);
-                Assert.assertEquals(
-                        "only the SYMBOL column should have a projection function",
-                        1,
-                        projection.getFunctions().size()
-                );
-                // The projection must stay off every parallel path: a worker that cloned or
-                // snapshotted it would read a half-built, non-thread-safe dictionary.
-                Assert.assertFalse(projection.supportsPageFrameCursor());
-                Assert.assertFalse(projection.supportsTimeFrameCursor());
+                // UnionSymbolCastRecordCursorFactory is LEGACY's union projection; BATCH handles union symbol dictionaries natively.
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    final UnionSymbolCastRecordCursorFactory projection = findUnionSymbolCastFactory(factory);
+                    Assert.assertNotNull(projection);
+                    Assert.assertEquals(
+                            "only the SYMBOL column should have a projection function",
+                            1,
+                            projection.getFunctions().size()
+                    );
+                    // The projection must stay off every parallel path: a worker that cloned or
+                    // snapshotted it would read a half-built, non-thread-safe dictionary.
+                    Assert.assertFalse(projection.supportsPageFrameCursor());
+                    Assert.assertFalse(projection.supportsTimeFrameCursor());
+                }
 
                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                     final SymbolTable resultTable = cursor.getSymbolTable(0);
@@ -10282,6 +10565,16 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
         }
     }
 
+    // the legacy engine opens, rewinds and closes the filter function of the query as its API demands; the batch engine
+    // has functions of its own, which would count as well
+    private void assertMatchCalls(String sql, @Nullable String timestamp, String expected) throws Exception {
+        if (!isBatchEngine()) {
+            TestMatchFunctionFactory.clear();
+            assertQuery(sql).timestamp(timestamp).noLeakCheck().returns(expected);
+            Assert.assertTrue(TestMatchFunctionFactory.assertAPI(sqlExecutionContext));
+        }
+    }
+
     private void createGeoHashTable(int chars) throws SqlException {
         execute(String.format("create table pos(time timestamp, uuid symbol, hash geohash(%dc))", chars) + ", index(uuid) timestamp(time) partition by DAY");
 
@@ -10742,6 +11035,11 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
 
     private static void assertSerialProjectionBase(String sql) throws SqlException {
         try (RecordCursorFactory factory = select(sql)) {
+            // UnionSymbolCastRecordCursorFactory is LEGACY's union projection; BATCH handles union symbol dictionaries natively.
+            if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                Assert.assertFalse(sql + " batch factory claims page frames", factory.supportsPageFrameCursor());
+                return;
+            }
             final UnionSymbolCastRecordCursorFactory projection = findUnionSymbolCastFactory(factory);
             Assert.assertNotNull(sql + " must build a symbol projection", projection);
             final RecordCursorFactory base = projection.getBaseFactory();

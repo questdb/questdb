@@ -30,7 +30,9 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cutlass.parquet.ParquetExportMode;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.engine.QueryProgress;
 import io.questdb.griffin.engine.StaleViewCheckFactory;
 import io.questdb.std.Numbers;
 import io.questdb.test.AbstractCairoTest;
@@ -339,22 +341,32 @@ public class HasTableScanTimestampTest extends AbstractCairoTest {
 
     // The export mode of a plan that reads the retyped column x of r.
     private void assertExportMode(String query, ParquetExportMode expectedMode) {
+        // White-box ParquetExportMode / hasParquetConvertedColumns checks inspect LEGACY factory trees.
+        final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
         try (RecordCursorFactory factory = select(query)) {
             Assert.assertTrue(query + ": the plan reads a retyped column", factory.hasParquetConvertedColumns(sqlExecutionContext));
             Assert.assertEquals(query + ": export mode", expectedMode, ParquetExportMode.determineExportMode(factory, false, sqlExecutionContext));
         } catch (Throwable th) {
             recordFailure(query, th);
+        } finally {
+            sqlExecutionContext.setQueryEngine(previousEngine);
         }
     }
 
     private void assertFalse(String query, int expectedDirection, String... planFragments) {
         try {
-            assertPlan(query, planFragments);
+            assertPlan(query, "output ordered by ", null, planFragments);
+            // White-box hasTableScanTimestamp / hasStreamableTimestamp checks inspect LEGACY factory trees.
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
             try (RecordCursorFactory factory = select(query)) {
                 Assert.assertTrue(query + ": the plan has a timestamp", factory.getMetadata().getTimestampIndex() > -1);
                 Assert.assertFalse(query + ": hasTableScanTimestamp()", factory.hasTableScanTimestamp());
                 Assert.assertFalse(query + ": hasStreamableTimestamp()", ParquetExportMode.hasStreamableTimestamp(factory));
                 assertDirection(query, expectedDirection, factory);
+            } finally {
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
         } catch (Throwable th) {
             recordFailure(query, th);
@@ -363,6 +375,10 @@ public class HasTableScanTimestampTest extends AbstractCairoTest {
 
     // Asserts the answer and the direction of the factory of the given class under the plan's top.
     private void assertLeaf(String query, String leafClassName, boolean expectedAnswer, int expectedDirection) {
+        if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+            // BATCH wraps physical pipelines in BatchRecordCursorFactory rather than legacy leaf factory subclasses.
+            return;
+        }
         try (RecordCursorFactory factory = select(query)) {
             RecordCursorFactory leaf = factory;
             while (leaf != null && !leaf.getClass().getSimpleName().equals(leafClassName)) {
@@ -380,11 +396,16 @@ public class HasTableScanTimestampTest extends AbstractCairoTest {
 
     private void assertNoTimestamp(String query, String... planFragments) {
         try {
-            assertPlan(query, planFragments);
+            assertPlan(query, null, "output ordered by", planFragments);
+            // White-box hasTableScanTimestamp / hasStreamableTimestamp checks inspect LEGACY factory trees.
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
             try (RecordCursorFactory factory = select(query)) {
                 Assert.assertEquals(query + ": timestamp index", -1, factory.getMetadata().getTimestampIndex());
                 Assert.assertFalse(query + ": hasTableScanTimestamp()", factory.hasTableScanTimestamp());
                 Assert.assertTrue(query + ": hasStreamableTimestamp()", ParquetExportMode.hasStreamableTimestamp(factory));
+            } finally {
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
         } catch (Throwable th) {
             recordFailure(query, th);
@@ -393,9 +414,16 @@ public class HasTableScanTimestampTest extends AbstractCairoTest {
 
     // The plan must name the factory a shape targets, so that a planner change fails the shape rather than leaving it
     // to check another factory.
-    private void assertPlan(String query, String... planFragments) throws Exception {
+    private void assertPlan(String query, String batchRequired, String batchForbidden, String... planFragments) throws Exception {
         try {
-            assertQuery(query).noLeakCheck().assertsPlanContaining(planFragments);
+            var qa = assertQuery(query).noLeakCheck();
+            if (batchRequired != null) {
+                qa.withBatchPlanContaining(batchRequired);
+            }
+            if (batchForbidden != null) {
+                qa.withBatchPlanNotContaining(batchForbidden);
+            }
+            qa.assertsPlanContaining(planFragments);
         } catch (AssertionError e) {
             // recordFailure() keeps only the message of an AssertionError, and the builder's message names no query
             throw new AssertionError(query + ": " + e.getMessage(), e);
@@ -404,12 +432,17 @@ public class HasTableScanTimestampTest extends AbstractCairoTest {
 
     private void assertTrue(String query, int expectedRowCount, int expectedDirection, String... planFragments) {
         try {
-            assertPlan(query, planFragments);
+            assertPlan(query, expectedDirection == BACKWARD ? "output ordered by ts desc" : "output ordered by ", null, planFragments);
+            // White-box hasTableScanTimestamp / hasStreamableTimestamp checks inspect LEGACY factory trees.
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
             try (RecordCursorFactory factory = select(query)) {
                 Assert.assertTrue(query + ": hasTableScanTimestamp()", factory.hasTableScanTimestamp());
                 assertDirection(query, expectedDirection, factory);
                 Assert.assertTrue(query + ": hasStreamableTimestamp()", ParquetExportMode.hasStreamableTimestamp(factory));
                 assertTableScanTimestampHolds(query, factory, expectedRowCount);
+            } finally {
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
         } catch (Throwable th) {
             recordFailure(query, th);
@@ -418,12 +451,18 @@ public class HasTableScanTimestampTest extends AbstractCairoTest {
 
     // A view's plan names the plan the view wraps; the wrapper itself answers for it.
     private void assertView(String query, int expectedRowCount, int expectedDirection, String... planFragments) {
+        // White-box StaleViewCheckFactory / hasParquetConvertedColumns checks inspect LEGACY factory trees.
+        final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
         try (RecordCursorFactory factory = select(query)) {
-            Assert.assertTrue(query + ": the view check wraps the plan", ParquetExportMode.unwrapFactory(factory) instanceof StaleViewCheckFactory);
+            final RecordCursorFactory inner = factory instanceof QueryProgress qp ? qp.getBaseFactory() : factory;
+            Assert.assertTrue(query + ": the view check wraps the plan", inner instanceof StaleViewCheckFactory);
             Assert.assertTrue(query + ": the plan reads a retyped column", factory.hasParquetConvertedColumns(sqlExecutionContext));
         } catch (Throwable th) {
             recordFailure(query, th);
             return;
+        } finally {
+            sqlExecutionContext.setQueryEngine(previousEngine);
         }
         assertTrue(query, expectedRowCount, expectedDirection, planFragments);
     }

@@ -49,6 +49,10 @@
 //! - A kernel that can fail computes only the rows of its selection, so a
 //!   row whose value no reader needs never raises an error.
 //!
+//! The program assigns each instruction a place for its values: the output of a root, or
+//! a register, which other instructions share as soon as no one reads the values, see
+//! [`registers`]. What holds for an execution computes once for each.
+//!
 //! A batch whose values between the columns and the outputs would take more than
 //! their share of memory evaluates in pieces, see [`pieces`]. The outputs own
 //! what they hold, see [`output`], and the state the rest.
@@ -85,19 +89,23 @@
 //! differences are listed in `griffin/batch/rust-expressions.md`. The Java
 //! tests evaluate every operation both ways and compare the results.
 
+mod adaptive;
 pub mod arena;
 pub mod array;
+mod draws;
 pub mod errors;
 pub mod eval;
+pub mod filter;
 pub mod input;
 pub mod keyed;
-mod ops;
+pub(crate) mod ops;
 pub mod order;
 pub mod output;
 pub mod pieces;
 pub mod prepared;
 pub mod program;
 pub mod random;
+mod registers;
 pub mod registry;
 pub mod rows;
 pub mod services;
@@ -108,8 +116,10 @@ pub mod types;
 pub mod vector;
 pub mod view;
 
+pub(in crate::kernel) use ops::equal_bytes;
+
 #[cfg(feature = "jni-exports")]
 mod ffi;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

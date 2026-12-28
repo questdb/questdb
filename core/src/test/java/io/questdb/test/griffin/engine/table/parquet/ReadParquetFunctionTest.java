@@ -54,6 +54,7 @@ import io.questdb.std.datetime.nanotime.Nanos;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Before;
@@ -65,6 +66,9 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static io.questdb.cairo.TableUtils.PARQUET_PARTITION_NAME;
 import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_ASC;
@@ -90,6 +94,60 @@ public class ReadParquetFunctionTest extends AbstractCairoTest {
         setProperty(PropertyKey.CAIRO_SQL_PARALLEL_READ_PARQUET_ENABLED, String.valueOf(parallel));
         super.setUp();
         inputRoot = root;
+    }
+
+    @Test
+    public void testBatchFileSchemaChangeRetriesFailedUnmap() throws Exception {
+        final AtomicBoolean isArmed = new AtomicBoolean();
+        final AtomicLong failedAddress = new AtomicLong();
+        final AtomicInteger attempts = new AtomicInteger();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public void munmap(long address, long size, int memoryTag) {
+                if (memoryTag == MemoryTag.MMAP_PARQUET_PARTITION_DECODER) {
+                    if (isArmed.compareAndSet(true, false)) {
+                        failedAddress.set(address);
+                        attempts.incrementAndGet();
+                        throw CairoException.critical(0).put("munmap failed [injected]");
+                    }
+                    if (address == failedAddress.get()) {
+                        attempts.incrementAndGet();
+                    }
+                }
+                super.munmap(address, size, memoryTag);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            execute("CREATE TABLE x AS (SELECT 7 AS id FROM long_sequence(1))");
+            execute("CREATE TABLE y AS (SELECT 9 AS replacement FROM long_sequence(1))");
+            encodeParquet("x", "change.parquet", 1);
+            final QueryEngine previous = sqlExecutionContext.getQueryEngine();
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            try {
+                try (
+                        Path path = new Path();
+                        RecordCursorFactory factory = select("SELECT id + 1 FROM read_parquet('change.parquet')")
+                ) {
+                    path.of(root).concat("change.parquet").$();
+                    ff.remove(path.$());
+                    encodeParquet("y", "change.parquet", 1);
+                    isArmed.set(true);
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        cursor.hasNext();
+                        Assert.fail("expected a schema change");
+                    } catch (TableReferenceOutOfDateException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), path.asAsciiCharSequence());
+                    }
+                }
+                Assert.assertEquals(2, attempts.get());
+                assertQuery("SELECT * FROM read_parquet('change.parquet')")
+                        .expectSize()
+                        .noRandomAccess()
+                        .returns("replacement\n9\n");
+            } finally {
+                sqlExecutionContext.setQueryEngine(previous);
+            }
+        });
     }
 
     @Test
@@ -309,6 +367,15 @@ public class ReadParquetFunctionTest extends AbstractCairoTest {
                         """;
                 assertQuery(sink)
                         .noLeakCheck()
+                        .withBatchPlan("""
+                                -----------------------------------------------
+                                | Id | Operation     | Table        | Workers |
+                                -----------------------------------------------
+                                |  0 | Function Scan | read_parquet |       1 |
+                                -----------------------------------------------
+
+                                  0 - path: 'x.parquet'
+                                """)
                         .assertsPlan(expectedPlan);
 
                 assertSqlCursors0("select a_ts, a_long from x");
@@ -346,6 +413,15 @@ public class ReadParquetFunctionTest extends AbstractCairoTest {
                 sink.put("select an_int, a_long, a_str from read_parquet('x.parquet')");
                 assertQuery(sink)
                         .noLeakCheck()
+                        .withBatchPlan("""
+                                -----------------------------------------------
+                                | Id | Operation     | Table        | Workers |
+                                -----------------------------------------------
+                                |  0 | Function Scan | read_parquet |       1 |
+                                -----------------------------------------------
+
+                                  0 - path: 'x.parquet'
+                                """)
                         .assertsPlan(expectedPlan);
                 assertSqlCursors0("select an_int, a_long, a_str from x");
             }
@@ -376,6 +452,9 @@ public class ReadParquetFunctionTest extends AbstractCairoTest {
                 PartitionEncoder.encode(partitionDescriptor, path);
             }
 
+            // This white-box check exercises LEGACY SelectedRecordCursorFactory page-frame delegation over read_parquet.
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
             try (RecordCursorFactory factory = select("select v, ts, v as v2 from read_parquet('x.parquet')")) {
                 RecordCursorFactory f = factory;
                 while (f != null && !(f instanceof SelectedRecordCursorFactory)) {
@@ -408,6 +487,8 @@ public class ReadParquetFunctionTest extends AbstractCairoTest {
                 } else {
                     Assert.assertFalse("the serial parquet scan has no page-frame capability", factory.supportsPageFrameCursor());
                 }
+            } finally {
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
 
             assertQuery("select v, ts, v as v2 from read_parquet('x.parquet')")
@@ -490,6 +571,15 @@ public class ReadParquetFunctionTest extends AbstractCairoTest {
                         """;
                 assertQuery(sink)
                         .noLeakCheck()
+                        .withBatchPlan("""
+                                -----------------------------------------------
+                                | Id | Operation     | Table        | Workers |
+                                -----------------------------------------------
+                                |  0 | Function Scan | read_parquet |       1 |
+                                -----------------------------------------------
+
+                                  0 - path: 'x.parquet'
+                                """)
                         .assertsPlan(expectedPlan);
                 assertSqlCursors0("select a_long from x");
             }
@@ -528,6 +618,17 @@ public class ReadParquetFunctionTest extends AbstractCairoTest {
                         """;
                 assertQuery("select a_long + 1 from read_parquet('x.parquet')")
                         .noLeakCheck()
+                        .withBatchPlan("""
+                                -------------------------------------------------
+                                | Id | Operation       | Table        | Workers |
+                                -------------------------------------------------
+                                |  0 | Projection      |              |       1 |
+                                |  1 | └─Function Scan | read_parquet |       1 |
+                                -------------------------------------------------
+
+                                  0 - columns: [a_long + 1 AS column]
+                                  1 - path: 'x.parquet'
+                                """)
                         .assertsPlan(expectedPlan);
             }
         });
@@ -730,6 +831,18 @@ public class ReadParquetFunctionTest extends AbstractCairoTest {
                         """;
                 assertQuery(query)
                         .noLeakCheck()
+                        .withBatchPlan("""
+                                -----------------------------------------------
+                                | Id | Operation     | Table        | Workers |
+                                -----------------------------------------------
+                                |  0 | Function Scan | read_parquet |       1 |
+                                -----------------------------------------------
+
+                                  0 - path: 'x.parquet'
+
+                                Note
+                                  - output ordered by ts
+                                """)
                         .assertsPlan(expectedPlan);
                 assertQuery(query + " limit 10")
                         .noLeakCheck()
@@ -818,8 +931,14 @@ public class ReadParquetFunctionTest extends AbstractCairoTest {
                         1\t2024-01-03T00:00:00.000000Z
                         2\t2024-01-04T00:00:00.000000Z
                         """;
-                assertQuery("SELECT * FROM " + file + " LATEST ON ts PARTITION BY k ORDER BY k").noLeakCheck().expectSize().withPlanContaining(latestPlan).returns(latest);
-                assertQuery("SELECT * FROM (SELECT * FROM " + file + ") LATEST ON ts PARTITION BY k ORDER BY k").noLeakCheck().expectSize().withPlanContaining(latestPlan).returns(latest);
+                assertQuery("SELECT * FROM " + file + " LATEST ON ts PARTITION BY k ORDER BY k").noLeakCheck().expectSize()
+                        .withPlanContaining(latestPlan)
+                        .withBatchPlanContaining("Sort", "Latest By", "Function Scan", "read_parquet")
+                        .returns(latest);
+                assertQuery("SELECT * FROM (SELECT * FROM " + file + ") LATEST ON ts PARTITION BY k ORDER BY k").noLeakCheck().expectSize()
+                        .withPlanContaining(latestPlan)
+                        .withBatchPlanContaining("Sort", "Latest By", "Function Scan", "read_parquet")
+                        .returns(latest);
             }
         });
     }
@@ -1265,6 +1384,18 @@ public class ReadParquetFunctionTest extends AbstractCairoTest {
                 if (parallel) {
                     assertQuery(sink)
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    -----------------------------------------------
+                                    | Id | Operation     | Table        | Workers |
+                                    -----------------------------------------------
+                                    |  0 | Function Scan | read_parquet |       1 |
+                                    -----------------------------------------------
+
+                                      0 - path: 'x.parquet'
+
+                                    Note
+                                      - output ordered by designated_ts
+                                    """)
                             .assertsPlan(""" 
                                     parquet page frame scan
                                       columns: id,a_boolean,a_byte,a_short,an_int,a_long,a_float,a_double,a_varchar,a_uuid,a_date,a_ts,a_ns,designated_ts
@@ -1272,6 +1403,18 @@ public class ReadParquetFunctionTest extends AbstractCairoTest {
                 } else {
                     assertQuery(sink)
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    -----------------------------------------------
+                                    | Id | Operation     | Table        | Workers |
+                                    -----------------------------------------------
+                                    |  0 | Function Scan | read_parquet |       1 |
+                                    -----------------------------------------------
+
+                                      0 - path: 'x.parquet'
+
+                                    Note
+                                      - output ordered by designated_ts
+                                    """)
                             .assertsPlan(""" 
                                     parquet file sequential scan
                                       columns: id,a_boolean,a_byte,a_short,an_int,a_long,a_float,a_double,a_varchar,a_uuid,a_date,a_ts,a_ns,designated_ts
@@ -2080,6 +2223,14 @@ public class ReadParquetFunctionTest extends AbstractCairoTest {
                                 parquet file sequential scan
                                   columns: a,b
                                 """)
+                        .withBatchPlan("""
+                                -----------------------------------------------
+                                | Id | Operation     | Table        | Workers |
+                                -----------------------------------------------
+                                |  0 | Function Scan | read_parquet |       1 |
+                                -----------------------------------------------
+
+                                  0 - path: '""" + fileName + "'\n")
                         .returns("""
                                 a\tb
                                 1\t2

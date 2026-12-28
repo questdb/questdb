@@ -809,7 +809,12 @@ public class QueryVariablesSqlTest extends AbstractCairoTest {
             final StringSink plan = new StringSink();
             final String explain = "EXPLAIN " + cases[0][0];
             withVariables(variables, explain, () -> printSql(explain, plan));
-            TestUtils.assertContains(plan, "intervals: [(\"2026-11-11T00:00:00.000000Z\",\"2026-11-11T23:59:59.999999Z\")]");
+            TestUtils.assertContains(
+                    plan,
+                    isBatchEngine()
+                            ? "intervals: ts in [2026-11-11, 2026-11-12)"
+                            : "intervals: [(\"2026-11-11T00:00:00.000000Z\",\"2026-11-11T23:59:59.999999Z\")]"
+            );
         });
     }
 

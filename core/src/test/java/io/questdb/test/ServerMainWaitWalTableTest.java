@@ -41,8 +41,10 @@ import io.questdb.client.cutlass.qwp.client.QwpColumnBatchHandler;
 import io.questdb.client.cutlass.qwp.client.QwpQueryClient;
 import io.questdb.cutlass.SqlConnectionFiberTask;
 import io.questdb.cutlass.qwp.protocol.QwpConstants;
+import io.questdb.griffin.batch.BatchTestHooks;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
+import io.questdb.mp.continuation.TaskWait;
 import io.questdb.std.Chars;
 import io.questdb.std.LongList;
 import io.questdb.std.Misc;
@@ -118,26 +120,30 @@ public class ServerMainWaitWalTableTest extends AbstractBootstrapTest {
 
     @Test
     public void testHashBuildDependencyReleasesOnlyPgSlot() throws Exception {
-        assertBuildDependency("SELECT count(*) FROM (SELECT a.x, b.x FROM (SELECT x, x % 1024 k FROM long_sequence(8192)) a "
-                + "LEFT JOIN (SELECT x, x % 1024 k FROM long_sequence(4096)) b ON a.k = b.k)", 32_768);
+        assertBuildDependency("SELECT count(*) FROM (SELECT a.x, b.x FROM (SELECT x, x % 65536 k FROM long_sequence(8192)) a "
+                + "LEFT JOIN (SELECT x, x % 65536 k FROM long_sequence(262144)) b ON a.k = b.k)", 32_768);
     }
 
     @Test
     public void testJoinChainSerialBuildSeesCancellationWhenItsOwnerResumes() throws Exception {
-        // the random ON condition keeps the join step on one driver, whose build the connection's owner inserts
-        // through a partition task: the owner returns with saved state until the held task completes, and a cancel
-        // reaches it when it resumes
-        assertBuildDependency("SELECT count(*) FROM (SELECT a.x, b.x FROM (SELECT x, x % 1024 k FROM long_sequence(8192)) a "
-                + "LEFT JOIN (SELECT x, x % 1024 k FROM long_sequence(4096)) b ON a.k = b.k AND a.x >= rnd_long(0, 1, 0))", 32_768);
+        // the random ON condition keeps the probe on one driver, the connection's owner, which waits with saved state
+        // until the drivers of the build completed it, and a cancel reaches it when it resumes
+        assertBuildDependency("SELECT count(*) FROM (SELECT a.x, b.x FROM (SELECT x, x % 65536 k FROM long_sequence(8192)) a "
+                + "LEFT JOIN (SELECT x, x % 65536 k FROM long_sequence(262144)) b ON a.k = b.k AND a.x >= rnd_long(0, 1, 0))", 32_768);
     }
 
     @Test
     public void testSetBuildDependencyReleasesOnlyPgSlot() throws Exception {
-        // FIRST needs the left input order, so this EXCEPT ALL must await its right-side partition build.
-        assertBuildDependency("SELECT count(*), first(k) FROM (SELECT x % 2048 k FROM long_sequence(8192) "
-                + "EXCEPT ALL SELECT x % 1024 k FROM long_sequence(4096))", 4_096, 1_024);
+        // the EXCEPT ALL awaits the build of its right side, which holds more copies of each key below 65_536 than its left
+        assertBuildDependency("SELECT count(*), first(k) FROM (SELECT x % 131072 k FROM long_sequence(300000) "
+                + "EXCEPT ALL SELECT x % 65536 k FROM long_sequence(262144))", 131_072, 65_536);
     }
 
+    /**
+     * Holds a worker of the shared query pool in the merge of the build of {@code sql}, so that the owner of the
+     * connection waits for it, and asserts that the only slot of the PG workers serves another connection meanwhile and
+     * that a cancel and a disconnect reach the waiting owner.
+     */
     private void assertBuildDependency(String sql, int... expected) throws Exception {
         assertMemoryLeak(() -> {
             try (ServerMain server = ServerMain.create(root, new HashMap<>() {{
@@ -150,23 +156,36 @@ public class ServerMainWaitWalTableTest extends AbstractBootstrapTest {
             }})) {
                 Assert.assertEquals(1, server.getConfiguration().getPGWireConfiguration().getWorkerCount());
                 Assert.assertEquals(1, server.getConfiguration().getPGWireConfiguration().getFiberMaxLiveCount());
-                final AtomicBoolean holdBuild = new AtomicBoolean();
                 final Set<SqlConnectionFiberTask<?>> owners = ConcurrentHashMap.newKeySet();
-                final QueryDispatchGate partitions = QueryDispatchGate.install(server, request -> {
+                QueryDispatchGate.install(server, request -> {
                     if (request.getTask() instanceof SqlConnectionFiberTask<?> owner) {
                         owners.add(owner);
-                        return false;
                     }
-                    return holdBuild.get();
+                    return false;
                 });
                 server.start();
+                final AtomicReference<HeldMerge> merge = new AtomicReference<>();
+                final BatchTestHooks hooks = server.getEngine().getBatchTestHooks();
+                hooks.setMergeObserver((build, task, tasks) -> {
+                    final HeldMerge held = merge.get();
+                    if (held != null) {
+                        held.onMerge(tasks);
+                    }
+                });
+                // the stop of a cancelled execution waits for the worker, which leaves then
+                hooks.setStopWaitObserver(() -> {
+                    final HeldMerge held = merge.get();
+                    if (held != null) {
+                        held.release.countDown();
+                    }
+                });
                 try (Connection first = DriverManager.getConnection(PG_CONNECTION_URI, PG_CONNECTION_PROPERTIES);
                      Connection second = DriverManager.getConnection(PG_CONNECTION_URI, PG_CONNECTION_PROPERTIES);
                      Statement join = first.createStatement();
                      Statement other = second.createStatement();
                      ExecutorService clients = Executors.newFixedThreadPool(2)) {
-                    holdBuild.set(true);
                     try {
+                        merge.set(new HeldMerge());
                         final Future<?> build = clients.submit(() -> {
                             try (ResultSet result = join.executeQuery(sql)) {
                                 Assert.fail("expected cancelled build");
@@ -174,7 +193,7 @@ public class ServerMainWaitWalTableTest extends AbstractBootstrapTest {
                                 TestUtils.assertContains(ex.getMessage(), "cancel");
                             }
                         });
-                        final SqlConnectionFiberTask<?> waiting = awaitBuildWait(partitions, 0, owners);
+                        final SqlConnectionFiberTask<?> waiting = awaitBuildWait(merge.get(), owners);
                         final Future<Integer> independent = clients.submit(() -> {
                             try (ResultSet result = other.executeQuery("SELECT 19")) {
                                 Assert.assertTrue(result.next());
@@ -190,7 +209,7 @@ public class ServerMainWaitWalTableTest extends AbstractBootstrapTest {
                         build.get(5, TimeUnit.SECONDS);
                         Assert.assertFalse(waiting.hasTaskWait());
                         try (Connection dropped = DriverManager.getConnection(PG_CONNECTION_URI, PG_CONNECTION_PROPERTIES)) {
-                            final int beforeDrop = partitions.getHeldCount();
+                            merge.set(new HeldMerge());
                             final Future<?> disconnected = clients.submit(() -> {
                                 try (Statement statement = dropped.createStatement(); ResultSet result = statement.executeQuery(sql)) {
                                     Assert.fail("expected disconnected build");
@@ -199,7 +218,7 @@ public class ServerMainWaitWalTableTest extends AbstractBootstrapTest {
                                 }
                                 return null;
                             });
-                            final SqlConnectionFiberTask<?> dropping = awaitBuildWait(partitions, beforeDrop, owners);
+                            final SqlConnectionFiberTask<?> dropping = awaitBuildWait(merge.get(), owners);
                             final var registry = server.getEngine().getQueryRegistry();
                             final LongList ids = new LongList();
                             registry.getEntryIds(ids);
@@ -219,7 +238,7 @@ public class ServerMainWaitWalTableTest extends AbstractBootstrapTest {
                             Assert.assertFalse(dropping.hasTaskWait());
                         }
                     } finally {
-                        partitions.release();
+                        merge.getAndSet(null).release.countDown();
                     }
                     try (ResultSet result = join.executeQuery(sql)) {
                         Assert.assertTrue(result.next());
@@ -237,10 +256,10 @@ public class ServerMainWaitWalTableTest extends AbstractBootstrapTest {
      * Waits for the owner that awaits its build and returns it. The owner's wait clears for a moment at each wake
      * interval, so the owner found waiting is the one the same check returns.
      */
-    private static SqlConnectionFiberTask<?> awaitBuildWait(QueryDispatchGate partitions, int before, Set<SqlConnectionFiberTask<?>> owners) throws Exception {
+    private static SqlConnectionFiberTask<?> awaitBuildWait(HeldMerge merge, Set<SqlConnectionFiberTask<?>> owners) throws Exception {
+        Assert.assertTrue("no driver merges the build", merge.held.await(10, TimeUnit.SECONDS));
         final AtomicReference<SqlConnectionFiberTask<?>> waiting = new AtomicReference<>();
         TestUtils.assertEventually(() -> {
-            Assert.assertTrue(partitions.getHeldCount() > before);
             waiting.set(owners.stream().filter(SqlConnectionFiberTask::hasTaskWait).findFirst().orElse(null));
             Assert.assertNotNull("connection owner must await its build", waiting.get());
         }, 5);
@@ -2403,6 +2422,29 @@ public class ServerMainWaitWalTableTest extends AbstractBootstrapTest {
             stmt.execute("CREATE TABLE s_empty (x INT)");
             stmt.execute("CREATE TABLE s_nonempty (x INT)");
             stmt.execute("INSERT INTO s_nonempty VALUES (1)");
+        }
+    }
+
+    /**
+     * Keeps the first driver that merges rows of a build until {@link #release}, so that the build's owner waits for it.
+     */
+    private static final class HeldMerge {
+        private final CountDownLatch held = new CountDownLatch(1);
+        private final AtomicBoolean isHeld = new AtomicBoolean();
+        private final CountDownLatch release = new CountDownLatch(1);
+
+        private void onMerge(int tasks) {
+            if (tasks == 1) {
+                // no other driver has a part to merge
+                return;
+            }
+            if (TaskWait.current() != null) {
+                // the owner helps its drivers, under the sink that takes its waits: it leaves them a part to merge
+                TestUtils.await(held);
+            } else if (isHeld.compareAndSet(false, true)) {
+                held.countDown();
+                TestUtils.await(release);
+            }
         }
     }
 }

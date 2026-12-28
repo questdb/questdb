@@ -44,6 +44,7 @@ import io.questdb.std.Unsafe;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cairo.Overrides;
 import io.questdb.test.cairo.sql.async.SlotGatedWorkStealingStrategy;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.TestUtils;
@@ -74,6 +75,7 @@ public class HashJoinGroupByConcurrentTest extends AbstractCairoTest {
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 1);
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 31);
         super.setUp();
+        Overrides.assumeLegacyEngine("Tests legacy fused AsyncHashJoinGroupByRecordCursorFactory build rounds and reduce queue");
     }
 
     @Test

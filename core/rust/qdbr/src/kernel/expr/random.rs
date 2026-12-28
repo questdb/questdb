@@ -58,9 +58,11 @@ impl Rnd {
     pub fn seeds(self) -> [i64; 2] {
         [self.s0, self.s1]
     }
+}
 
+impl Sequence for Rnd {
     #[inline(always)]
-    pub fn next_long(&mut self) -> i64 {
+    fn next_long(&mut self) -> i64 {
         let mut l1 = self.s0;
         let l0 = self.s1;
         self.s0 = l0;
@@ -68,51 +70,84 @@ impl Rnd {
         self.s1 = l1 ^ l0 ^ (l1 >> 17) ^ (l0 >> 26);
         self.s1.wrapping_add(l0)
     }
+}
+
+/// The numbers of a generator that [`Rnd::next_long`] has made before.
+pub struct Made<'a> {
+    /// Each number is the sum of a word and the one after it, see [`Rnd`].
+    words: &'a [i64],
+}
+
+impl<'a> Made<'a> {
+    /// The numbers that follow the state in the first two of `words`: the words of the
+    /// states after it stand behind them.
+    #[inline(always)]
+    pub fn new(words: &'a [i64]) -> Self {
+        Self { words: words.get(1..).unwrap_or_default() }
+    }
+}
+
+impl Sequence for Made<'_> {
+    #[inline(always)]
+    fn next_long(&mut self) -> i64 {
+        match *self.words {
+            [first, second, ..] => {
+                self.words = &self.words[1..];
+                first.wrapping_add(second)
+            }
+            _ => 0,
+        }
+    }
+}
+
+/// Random numbers, and the draws that the functions make of them.
+pub trait Sequence {
+    fn next_long(&mut self) -> i64;
 
     #[inline(always)]
-    pub fn next_int(&mut self) -> i32 {
+    fn next_int(&mut self) -> i32 {
         self.next_long() as i32
     }
 
     #[inline(always)]
-    pub fn next_short(&mut self) -> i16 {
+    fn next_short(&mut self) -> i16 {
         self.next_long() as i16
     }
 
     #[inline(always)]
-    pub fn next_byte(&mut self) -> i8 {
+    fn next_byte(&mut self) -> i8 {
         self.next_long() as i8
     }
 
     #[inline(always)]
-    pub fn next_boolean(&mut self) -> bool {
+    fn next_boolean(&mut self) -> bool {
         self.next_long() < 0
     }
 
     #[inline(always)]
-    pub fn next_positive_int(&mut self) -> i32 {
+    fn next_positive_int(&mut self) -> i32 {
         self.next_int().checked_abs().unwrap_or(i32::MAX)
     }
 
     #[inline(always)]
-    pub fn next_positive_long(&mut self) -> i64 {
+    fn next_positive_long(&mut self) -> i64 {
         self.next_long().checked_abs().unwrap_or(i64::MAX)
     }
 
     /// A letter between B and Z.
     #[inline(always)]
-    pub fn next_char(&mut self) -> u16 {
+    fn next_char(&mut self) -> u16 {
         (self.next_positive_int() % 25) as u16 + b'B' as u16
     }
 
     #[inline(always)]
-    pub fn next_double(&mut self) -> f64 {
+    fn next_double(&mut self) -> f64 {
         let high = (self.next_bits(26) as i64) << 27;
         (high + self.next_bits(27) as i64) as f64 * DOUBLE_UNIT
     }
 
     #[inline(always)]
-    pub fn next_float(&mut self) -> f32 {
+    fn next_float(&mut self) -> f32 {
         self.next_bits(24) as f32 * FLOAT_UNIT
     }
 
@@ -125,13 +160,13 @@ impl Rnd {
     /// `Rnd.nextIntExp`: from 1 to below `bound`, the smaller the likelier. The
     /// functions are those of `StrictMath`, where Java's `Math` may compile to
     /// others a last place away.
-    pub fn next_exponential(&mut self, bound: i32) -> i32 {
+    fn next_exponential(&mut self, bound: i32) -> i32 {
         let log = vmath::log(splat(bound as f64));
         vmath::exp(splat(self.next_double()) * log).as_array()[0] as i32
     }
 
     /// `Rnd.nextGeoHash`: the `bits` leading bits of a random place.
-    pub fn next_geohash(&mut self, bits: u32) -> i64 {
+    fn next_geohash(&mut self, bits: u32) -> i64 {
         /// Spreads the low 32 bits of `value` over the even bits.
         fn spread(value: i64) -> u64 {
             let mut x = value as u64 & 0xFFFF_FFFF;
@@ -151,12 +186,12 @@ impl Rnd {
 
     /// `Rnd.nextUtf8AsciiStr` of one character: any that prints.
     #[inline(always)]
-    pub fn next_printable(&mut self) -> u8 {
+    fn next_printable(&mut self) -> u8 {
         b' ' + (self.next_positive_int() % 95) as u8
     }
 
     /// One character of `Rnd.nextUtf8Str` into `out`, and its length.
-    pub fn next_utf8(&mut self, out: &mut [u8; 4]) -> usize {
+    fn next_utf8(&mut self, out: &mut [u8; 4]) -> usize {
         let len = (self.next_positive_int() % 5).max(1) as usize;
         if len == 1 {
             out[0] = self.next_printable();

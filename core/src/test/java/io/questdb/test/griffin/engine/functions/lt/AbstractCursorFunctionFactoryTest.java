@@ -178,6 +178,48 @@ abstract class AbstractCursorFunctionFactoryTest extends AbstractCairoTest {
             assertQuery("select ts, qty from trades where qty < (select max(qty) / 2 from trades)")
                     .withContext(ctx)
                     .noLeakCheck()
+                    .withBatchPlan(isBatchParallel(ctx) ? """
+                            ------------------------------------------------------------
+                            | Id | Seg | Operation                  | Table  | Workers |
+                            ------------------------------------------------------------
+                            |  0 | S0  | Ordered Gather             |        |       1 |
+                            ------------------------------------------------------------
+                            |* 1 | S1  | └─Table Scan               | trades |       4 |
+                            ------------------------------------------------------------
+                            |  2 | S2  |   └─Subquery #1            |        |       1 |
+                            |  3 | S2  |     └─Projection           |        |       1 |
+                            |  4 | S2  |       └─Group By           |        |       1 |
+                            ------------------------------------------------------------
+                            |  5 | S3  |         └─Partial Group By |        |       4 |
+                            |  6 | S3  |           └─Table Scan     | trades |       4 |
+                            ------------------------------------------------------------
+
+                              1 - filter: qty < (subquery #1)
+                              3 - columns: [max / 2 AS column]
+                              4 - values: [max(qty)]
+
+                            Note
+                              - operation 0 restores scan order for the result
+                              - operation 4 merges partial groups
+                              - output ordered by ts
+                            """ : """
+                            ----------------------------------------------
+                            | Id | Operation          | Table  | Workers |
+                            ----------------------------------------------
+                            |* 0 | Table Scan         | trades |       1 |
+                            |  1 | └─Subquery #1      |        |       1 |
+                            |  2 |   └─Projection     |        |       1 |
+                            |  3 |     └─Group By     |        |       1 |
+                            |  4 |       └─Table Scan | trades |       1 |
+                            ----------------------------------------------
+
+                              0 - filter: qty < (subquery #1)
+                              2 - columns: [max / 2 AS column]
+                              3 - values: [max(qty)]
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Async Filter workers: 4
                               filter: qty [thread-safe] < cursor\s
@@ -207,6 +249,59 @@ abstract class AbstractCursorFunctionFactoryTest extends AbstractCairoTest {
             assertQuery("select grp, sum(qty) s from trades where qty < (select max(qty) / 2 from trades) order by grp")
                     .withContext(ctx)
                     .noLeakCheck()
+                    .withBatchPlan(isBatchParallel(ctx) ? """
+                            ---------------------------------------------------------------------
+                            |  Id | Seg | Operation                          | Table  | Workers |
+                            ---------------------------------------------------------------------
+                            |   0 | S0  | Ordered Gather                     |        |       1 |
+                            ---------------------------------------------------------------------
+                            |   1 | S1  | └─Sort                             |        |       4 |
+                            ---------------------------------------------------------------------
+                            |   2 | S2  |   └─Partial Sort                   |        |       4 |
+                            |   3 | S2  |     └─Group By                     |        |       4 |
+                            ---------------------------------------------------------------------
+                            |   4 | S3  |       └─Partial Group By           |        |       4 |
+                            |*  5 | S3  |         └─Table Scan               | trades |       4 |
+                            ---------------------------------------------------------------------
+                            |   6 | S4  |           └─Subquery #1            |        |       1 |
+                            |   7 | S4  |             └─Projection           |        |       1 |
+                            |   8 | S4  |               └─Group By           |        |       1 |
+                            ---------------------------------------------------------------------
+                            |   9 | S5  |                 └─Partial Group By |        |       4 |
+                            |  10 | S5  |                   └─Table Scan     | trades |       4 |
+                            ---------------------------------------------------------------------
+
+                               1 - keys: [grp]
+                               3 - keys: [grp]
+                                   values: [sum(qty) AS s]
+                               5 - filter: qty < (subquery #1)
+                               7 - columns: [max / 2 AS column]
+                               8 - values: [max(qty)]
+
+                            Note
+                              - operation 0 restores sort order for the result
+                              - operation 3 merges partial groups
+                              - operation 8 merges partial groups
+                            """ : """
+                            --------------------------------------------------
+                            | Id | Operation              | Table  | Workers |
+                            --------------------------------------------------
+                            |  0 | Sort                   |        |       1 |
+                            |  1 | └─Group By             |        |       1 |
+                            |* 2 |   └─Table Scan         | trades |       1 |
+                            |  3 |     └─Subquery #1      |        |       1 |
+                            |  4 |       └─Projection     |        |       1 |
+                            |  5 |         └─Group By     |        |       1 |
+                            |  6 |           └─Table Scan | trades |       1 |
+                            --------------------------------------------------
+
+                              0 - keys: [grp]
+                              1 - keys: [grp]
+                                  values: [sum(qty) AS s]
+                              2 - filter: qty < (subquery #1)
+                              4 - columns: [max / 2 AS column]
+                              5 - values: [max(qty)]
+                            """)
                     .assertsPlan("""
                             Encode sort light
                               keys: [grp]
@@ -268,6 +363,59 @@ abstract class AbstractCursorFunctionFactoryTest extends AbstractCairoTest {
             assertQuery("select grp, count() c from trades where qty > (select max(qty) / 2 from trades) order by grp")
                     .withContext(ctx)
                     .noLeakCheck()
+                    .withBatchPlan(isBatchParallel(ctx) ? """
+                            ---------------------------------------------------------------------
+                            |  Id | Seg | Operation                          | Table  | Workers |
+                            ---------------------------------------------------------------------
+                            |   0 | S0  | Ordered Gather                     |        |       1 |
+                            ---------------------------------------------------------------------
+                            |   1 | S1  | └─Sort                             |        |       4 |
+                            ---------------------------------------------------------------------
+                            |   2 | S2  |   └─Partial Sort                   |        |       4 |
+                            |   3 | S2  |     └─Group By                     |        |       4 |
+                            ---------------------------------------------------------------------
+                            |   4 | S3  |       └─Partial Group By           |        |       4 |
+                            |*  5 | S3  |         └─Table Scan               | trades |       4 |
+                            ---------------------------------------------------------------------
+                            |   6 | S4  |           └─Subquery #1            |        |       1 |
+                            |   7 | S4  |             └─Projection           |        |       1 |
+                            |   8 | S4  |               └─Group By           |        |       1 |
+                            ---------------------------------------------------------------------
+                            |   9 | S5  |                 └─Partial Group By |        |       4 |
+                            |  10 | S5  |                   └─Table Scan     | trades |       4 |
+                            ---------------------------------------------------------------------
+
+                               1 - keys: [grp]
+                               3 - keys: [grp]
+                                   values: [count() AS c]
+                               5 - filter: qty > (subquery #1)
+                               7 - columns: [max / 2 AS column]
+                               8 - values: [max(qty)]
+
+                            Note
+                              - operation 0 restores sort order for the result
+                              - operation 3 merges partial groups
+                              - operation 8 merges partial groups
+                            """ : """
+                            --------------------------------------------------
+                            | Id | Operation              | Table  | Workers |
+                            --------------------------------------------------
+                            |  0 | Sort                   |        |       1 |
+                            |  1 | └─Group By             |        |       1 |
+                            |* 2 |   └─Table Scan         | trades |       1 |
+                            |  3 |     └─Subquery #1      |        |       1 |
+                            |  4 |       └─Projection     |        |       1 |
+                            |  5 |         └─Group By     |        |       1 |
+                            |  6 |           └─Table Scan | trades |       1 |
+                            --------------------------------------------------
+
+                              0 - keys: [grp]
+                              1 - keys: [grp]
+                                  values: [count() AS c]
+                              2 - filter: qty > (subquery #1)
+                              4 - columns: [max / 2 AS column]
+                              5 - values: [max(qty)]
+                            """)
                     .assertsPlan("""
                             Encode sort light
                               keys: [grp]
@@ -320,6 +468,19 @@ abstract class AbstractCursorFunctionFactoryTest extends AbstractCairoTest {
             execute("create table t as (select x::" + columnType + " " + columnName + " from long_sequence(10))");
             assertQuery("select " + columnName + " from t where " + columnName + " > (select max(" + columnName + ") from t)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |* 0 | Table Scan       | t     |       1 |
+                            |  1 | └─Subquery #1    |       |       1 |
+                            |  2 |   └─Group By     |       |       1 |
+                            |  3 |     └─Table Scan | t     |       1 |
+                            -------------------------------------------
+
+                              0 - filter: %s > (subquery #1)
+                              2 - values: [max(%s)]
+                            """.formatted(columnName, columnName))
                     .assertsPlan("""
                             Async Filter workers: 1
                               filter: %s [thread-safe] > cursor\s
@@ -379,6 +540,10 @@ abstract class AbstractCursorFunctionFactoryTest extends AbstractCairoTest {
                 Assert.assertEquals(2, TestTimestampCounterFactory.COUNTER.get());
             }
         });
+    }
+
+    protected static boolean isBatchParallel(SqlExecutionContext ctx) {
+        return ctx.getCairoEngine().getMessageBus().getQueryParallelFiberDispatcher() != null;
     }
 
     protected final void runWithPool(PoolRunnable body) throws Exception {

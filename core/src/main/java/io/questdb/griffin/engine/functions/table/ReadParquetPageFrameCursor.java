@@ -24,6 +24,9 @@
 
 package io.questdb.griffin.engine.functions.table;
 
+import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ParquetMetaFileReader;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.idx.IndexReader;
 import io.questdb.cairo.sql.ColumnMapping;
@@ -32,20 +35,28 @@ import io.questdb.cairo.sql.PageFrameCursor;
 import io.questdb.cairo.sql.PartitionFormat;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreakerWrapper;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.vm.MemoryCARWImpl;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.batch.BufferOwner;
 import io.questdb.griffin.engine.table.ParquetRowGroupFilter;
 import io.questdb.griffin.engine.table.PushdownFilterCondition;
+import io.questdb.griffin.engine.table.TablePageFrameCursor;
 import io.questdb.griffin.engine.table.parquet.ParquetFileDecoder;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
+import io.questdb.std.DirectIntList;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.FilesFacade;
+import io.questdb.std.IntList;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
@@ -66,20 +77,42 @@ public class ReadParquetPageFrameCursor implements PageFrameCursor {
     private final MemoryCARWImpl filterValues;
     private final ReadParquetPageFrame frame = new ReadParquetPageFrame();
     private final RecordMetadata metadata;
+    private final DirectLongList pendingSlices = new DirectLongList(16, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER, true);
+    private final DirectIntList projectedParquetCols = new DirectIntList(16, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER, true);
     private final @Nullable ObjList<PushdownFilterCondition> pushdownFilterConditions;
-    private long addr = 0;
-    private long fd = -1;
-    private long fileSize = 0;
+    private final DirectLongList tmpPruneRanges = new DirectLongList(16, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER, true);
+    private final DirectLongList tmpSliceRanges = new DirectLongList(16, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER, true);
+    private int activeWorkers = 1;
+    private @Nullable SqlExecutionCircuitBreakerWrapper circuitBreaker;
+    private @Nullable ObjList<PushdownFilterCondition> combinedConditions;
+    private @Nullable DirectLongList combinedFilterList;
+    private @Nullable MemoryCARWImpl combinedFilterValues;
+    private long currentRgStartRow;
+    private @Nullable IntList dynamicConditionIndexes;
+    private long dynamicFilterBufEnd;
+    private @Nullable TablePageFrameCursor.DynamicRowGroupListener dynamicRowGroupListener;
+    private @Nullable DirectLongList dynamicSingleFilterScratch;
+    private int dynamicStaticConditionCount;
+    private int dynamicStaticEntryCount;
     private long filterBufEnd;
+    private boolean isBatchEngine;
+    private boolean isDynamicFilterListPrepared;
     private boolean isFilterListPrepared;
     private boolean isParquetPrefixCapped;
     private boolean isReenteringRowGroup;
+    private @Nullable MappedFilePages mappedPages;
+    private int parquetPageIndexMinSliceRows = ParquetMetaFileReader.DEFAULT_MIN_SLICE_ROWS;
+    private int pendingSliceCursor;
+    private int pendingSliceRg = -1;
+    private long pendingSliceRgStart;
     private int rampFirstFrameRowCount;
     private long rampRowCount;
     private int reenterRowGroupLo;
     private int reenterRowGroupSize;
     private long rowCount;
     private int rowGroupCount;
+    private long skippedRowGroups;
+    private @Nullable MappedFilePages unreleasedPages;
 
     public ReadParquetPageFrameCursor(FilesFacade ff, RecordMetadata metadata, @Nullable ObjList<PushdownFilterCondition> pushdownFilterConditions) {
         this.ff = ff;
@@ -113,13 +146,54 @@ public class ReadParquetPageFrameCursor implements PageFrameCursor {
         Misc.free(decoder);
         Misc.free(filterList);
         Misc.free(filterValues);
-        if (fd != -1) {
-            ff.close(fd);
-            fd = -1;
+        combinedFilterList = Misc.free(combinedFilterList);
+        combinedFilterValues = Misc.free(combinedFilterValues);
+        dynamicSingleFilterScratch = Misc.free(dynamicSingleFilterScratch);
+        if (combinedConditions != null) {
+            combinedConditions.clear();
         }
-        if (addr != 0) {
-            ff.munmap(addr, fileSize, MemoryTag.MMAP_PARQUET_PARTITION_DECODER);
-            addr = 0;
+        if (dynamicConditionIndexes != null) {
+            dynamicConditionIndexes.clear();
+        }
+        dynamicStaticConditionCount = 0;
+        dynamicStaticEntryCount = 0;
+        dynamicFilterBufEnd = 0;
+        isDynamicFilterListPrepared = false;
+        dynamicRowGroupListener = null;
+        Misc.free(pendingSlices);
+        Misc.free(projectedParquetCols);
+        Misc.free(tmpPruneRanges);
+        Misc.free(tmpSliceRanges);
+        pendingSliceCursor = 0;
+        pendingSliceRg = -1;
+        if (circuitBreaker != null) {
+            circuitBreaker.clear();
+        }
+        circuitBreaker = Misc.free(circuitBreaker);
+        closeMappedPages();
+    }
+
+    public @Nullable BufferOwner getMappedPages() {
+        return mappedPages;
+    }
+
+    private void closeMappedPages() {
+        if (mappedPages != null) {
+            assert unreleasedPages == null;
+            final MappedFilePages pages = mappedPages;
+            mappedPages = null;
+            final Throwable failure = pages.release(null);
+            if (failure != null && pages.hasResources()) {
+                unreleasedPages = pages;
+            }
+            CairoException.rethrowCleanupFailure(failure);
+        } else if (unreleasedPages != null) {
+            final MappedFilePages pages = unreleasedPages;
+            final Throwable failure = pages.free(null);
+            if (!pages.hasResources()) {
+                unreleasedPages = null;
+            }
+            CairoException.rethrowCleanupFailure(failure);
         }
     }
 
@@ -134,13 +208,93 @@ public class ReadParquetPageFrameCursor implements PageFrameCursor {
     }
 
     @Override
+    public long getSkippedRowGroups() {
+        return skippedRowGroups;
+    }
+
+    @Override
     public StaticSymbolTable getSymbolTable(int columnIndex) {
         return null;
     }
 
     @Override
     public boolean hasActivePushdownFilter() {
-        return pushdownFilterConditions != null && pushdownFilterConditions.size() > 0;
+        return (pushdownFilterConditions != null && pushdownFilterConditions.size() > 0) || isDynamicFilterListPrepared;
+    }
+
+    public void setDynamicPushdownConditions(
+            @Nullable ObjList<PushdownFilterCondition> dynamicConditions,
+            @Nullable TablePageFrameCursor.DynamicRowGroupListener listener
+    ) {
+        if (dynamicConditions == null || dynamicConditions.size() == 0) {
+            isDynamicFilterListPrepared = false;
+            dynamicRowGroupListener = null;
+            dynamicStaticConditionCount = 0;
+            dynamicStaticEntryCount = 0;
+            dynamicFilterBufEnd = 0;
+            if (combinedConditions != null) {
+                combinedConditions.clear();
+            }
+            return;
+        }
+        final int staticCount = pushdownFilterConditions != null ? pushdownFilterConditions.size() : 0;
+        final int totalCount = staticCount + dynamicConditions.size();
+        if (combinedConditions == null) {
+            combinedConditions = new ObjList<>(totalCount);
+        } else {
+            combinedConditions.clear();
+        }
+        if (staticCount > 0) {
+            combinedConditions.addAll(pushdownFilterConditions);
+        }
+        combinedConditions.addAll(dynamicConditions);
+        if (combinedFilterList == null) {
+            combinedFilterList = new DirectLongList(
+                    (long) totalCount * ParquetRowGroupFilter.LONGS_PER_FILTER,
+                    MemoryTag.NATIVE_PARQUET_PARTITION_DECODER,
+                    true
+            );
+        }
+        if (combinedFilterValues == null) {
+            combinedFilterValues = new MemoryCARWImpl(
+                    ParquetRowGroupFilter.FILTER_BUFFER_PAGE_SIZE,
+                    ParquetRowGroupFilter.FILTER_BUFFER_MAX_PAGES,
+                    MemoryTag.NATIVE_PARQUET_PARTITION_DECODER
+            );
+        }
+        if (dynamicConditionIndexes == null) {
+            dynamicConditionIndexes = new IntList(totalCount);
+        }
+        if (dynamicSingleFilterScratch == null) {
+            dynamicSingleFilterScratch = new DirectLongList(
+                    ParquetRowGroupFilter.LONGS_PER_FILTER,
+                    MemoryTag.NATIVE_PARQUET_PARTITION_DECODER,
+                    true
+            );
+        }
+        dynamicStaticConditionCount = staticCount;
+        dynamicRowGroupListener = listener;
+        isDynamicFilterListPrepared = ParquetRowGroupFilter.prepareFilterList(
+                decoder.metadata(),
+                combinedConditions,
+                combinedFilterList,
+                combinedFilterValues,
+                false,
+                dynamicConditionIndexes
+        );
+        if (isDynamicFilterListPrepared) {
+            dynamicFilterBufEnd = combinedFilterValues.getAddress() + combinedFilterValues.getAppendOffset();
+            int staticEntries = 0;
+            for (int i = 0, n = dynamicConditionIndexes.size(); i < n; i++) {
+                if (dynamicConditionIndexes.getQuick(i) < staticCount) {
+                    staticEntries++;
+                }
+            }
+            dynamicStaticEntryCount = staticEntries;
+        } else {
+            dynamicFilterBufEnd = 0;
+            dynamicStaticEntryCount = 0;
+        }
     }
 
     @Override
@@ -155,6 +309,9 @@ public class ReadParquetPageFrameCursor implements PageFrameCursor {
 
     @Override
     public @Nullable PageFrame next(long skipTarget) {
+        if (pendingSliceCursor < pendingSlices.size()) {
+            return emitPendingSlice();
+        }
         if (isReenteringRowGroup) {
             final int rowGroupLo = reenterRowGroupLo;
             final int rowGroupHi = reenterRowGroupSize;
@@ -167,22 +324,55 @@ public class ReadParquetPageFrameCursor implements PageFrameCursor {
             return frame;
         }
         while (true) {
+            if (circuitBreaker != null) {
+                circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+            }
             final int rowGroupIndex = ++frame.rowGroupIndex;
             if (rowGroupIndex >= rowGroupCount) {
                 return null;
             }
 
-            if (isFilterListPrepared && ParquetRowGroupFilter.canSkipRowGroup(
+            final int rgSize = decoder.metadata().getRowGroupSize(rowGroupIndex);
+            final long rgStart = currentRgStartRow;
+            currentRgStartRow += rgSize;
+
+            if (isDynamicFilterListPrepared) {
+                if (ParquetRowGroupFilter.canSkipRowGroupWithDynamic(
+                        rowGroupIndex,
+                        decoder,
+                        combinedFilterList,
+                        dynamicFilterBufEnd,
+                        dynamicStaticEntryCount,
+                        dynamicConditionIndexes,
+                        dynamicStaticConditionCount,
+                        dynamicSingleFilterScratch,
+                        dynamicRowGroupListener
+                )) {
+                    skippedRowGroups++;
+                    frame.partitionHi = currentRgStartRow;
+                    continue;
+                }
+            } else if (isFilterListPrepared && ParquetRowGroupFilter.canSkipRowGroup(
                     rowGroupIndex,
                     decoder,
                     filterList,
                     filterBufEnd
             )) {
-                frame.partitionHi += decoder.metadata().getRowGroupSize(rowGroupIndex);
+                skippedRowGroups++;
+                frame.partitionHi = currentRgStartRow;
                 continue;
             }
 
-            final int rgSize = decoder.metadata().getRowGroupSize(rowGroupIndex);
+            if (isBatchEngine) {
+                if (prepareBatchSlices(rowGroupIndex, rgSize)) {
+                    pendingSliceRg = rowGroupIndex;
+                    pendingSliceRgStart = rgStart;
+                    return emitPendingSlice();
+                }
+                frame.partitionHi = currentRgStartRow;
+                continue;
+            }
+
             int rowGroupHi = rgSize;
             if (isParquetPrefixCapped && rampFirstFrameRowCount > 0 && rampRowCount < rampFirstFrameRowCount) {
                 final long localBudget = rampFirstFrameRowCount - rampRowCount;
@@ -195,26 +385,176 @@ public class ReadParquetPageFrameCursor implements PageFrameCursor {
             }
             frame.rowGroupLo = 0;
             frame.rowGroupHi = rowGroupHi;
-            frame.partitionLo = frame.partitionHi;
-            frame.partitionHi = frame.partitionLo + rowGroupHi;
+            frame.partitionLo = rgStart;
+            frame.partitionHi = rgStart + rowGroupHi;
             rampRowCount += rowGroupHi;
             return frame;
         }
     }
 
+    private PageFrame emitPendingSlice() {
+        final long sLo = pendingSlices.get(pendingSliceCursor);
+        long sHi = pendingSlices.get(pendingSliceCursor + 1);
+        pendingSliceCursor += 2;
+        if (isParquetPrefixCapped && rampFirstFrameRowCount > 0 && rampRowCount < rampFirstFrameRowCount) {
+            final long localBudget = rampFirstFrameRowCount - rampRowCount;
+            if (sHi - sLo > localBudget * 2L) {
+                final long cut = sLo + localBudget;
+                pendingSliceCursor -= 2;
+                pendingSlices.set(pendingSliceCursor, cut);
+                sHi = cut;
+            }
+        }
+        frame.rowGroupIndex = pendingSliceRg;
+        frame.rowGroupLo = (int) sLo;
+        frame.rowGroupHi = (int) sHi;
+        frame.partitionLo = pendingSliceRgStart + sLo;
+        frame.partitionHi = pendingSliceRgStart + sHi;
+        rampRowCount += sHi - sLo;
+        if (pendingSliceCursor >= pendingSlices.size()) {
+            pendingSlices.clear();
+            pendingSliceCursor = 0;
+            pendingSliceRg = -1;
+        }
+        return frame;
+    }
+
+    private boolean prepareBatchSlices(int rowGroupIndex, int rgSize) {
+        pendingSlices.clear();
+        pendingSliceCursor = 0;
+        if (rgSize <= 0) {
+            return false;
+        }
+        int pruneCount = -1;
+        final DirectLongList activeFilters = isDynamicFilterListPrepared
+                ? combinedFilterList
+                : (isFilterListPrepared ? filterList : null);
+        final long activeBufEnd = isDynamicFilterListPrepared ? dynamicFilterBufEnd : filterBufEnd;
+        if (activeFilters != null) {
+            pruneCount = decoder.pruneRowGroupPages(rowGroupIndex, activeFilters, activeBufEnd, tmpPruneRanges);
+            if (pruneCount == 0) {
+                return false;
+            }
+        }
+        final int minSlice = parquetPageIndexMinSliceRows;
+        final boolean canSlice = activeWorkers > 1 && rowGroupCount < activeWorkers * 2;
+        if (pruneCount < 0) {
+            appendBatchInterval(rowGroupIndex, 0, rgSize, canSlice, minSlice);
+        } else {
+            for (int i = 0; i < pruneCount; i++) {
+                final long lo = Math.max(0L, tmpPruneRanges.get(2L * i));
+                final long hi = Math.min(rgSize, tmpPruneRanges.get(2L * i + 1));
+                if (lo < hi) {
+                    appendBatchInterval(rowGroupIndex, lo, hi, canSlice, minSlice);
+                }
+            }
+        }
+        return pendingSlices.size() > 0;
+    }
+
+    private void appendBatchInterval(int rowGroupIndex, long ivLo, long ivHi, boolean canSlice, int minSlice) {
+        final long span = ivHi - ivLo;
+        if (canSlice && span >= 2L * minSlice) {
+            final int targetSlices = (int) Math.min(activeWorkers * 2L, span / minSlice);
+            final int sliceCount = decoder.computeRgPageSlices(
+                    rowGroupIndex,
+                    projectedParquetCols,
+                    (int) ivLo,
+                    (int) ivHi,
+                    targetSlices,
+                    minSlice,
+                    tmpSliceRanges
+            );
+            if (sliceCount > 0) {
+                for (int s = 0; s < sliceCount; s++) {
+                    pendingSlices.add(tmpSliceRanges.get(2L * s));
+                    pendingSlices.add(tmpSliceRanges.get(2L * s + 1));
+                }
+                return;
+            }
+        }
+        pendingSlices.add(ivLo);
+        pendingSlices.add(ivHi);
+    }
+
     public void of(LPSZ path, SqlExecutionContext executionContext) throws SqlException {
         // Reopen the file, it could have changed
-        this.fd = TableUtils.openRO(ff, path, LOG);
-        this.fileSize = ff.length(fd);
-        this.addr = TableUtils.mapRO(ff, fd, fileSize, MemoryTag.MMAP_PARQUET_PARTITION_DECODER);
-        decoder.of(addr, fileSize, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
-        columnMapping.clear();
-        if (!canProjectMetadata(metadata, decoder, null, columnMapping)) {
-            // We need to recompile the factory as the Parquet metadata has changed.
-            throw TableReferenceOutOfDateException.of(path);
+        Misc.free(decoder);
+        closeMappedPages();
+        final CairoEngine engine = executionContext.getCairoEngine();
+        final SqlExecutionCircuitBreaker sourceBreaker = executionContext.getCircuitBreaker();
+        sourceBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+        if (circuitBreaker == null && engine != null) {
+            circuitBreaker = new SqlExecutionCircuitBreakerWrapper(engine, engine.getConfiguration().getCircuitBreakerConfiguration());
+        }
+        if (circuitBreaker != null) {
+            circuitBreaker.init(sourceBreaker);
+        }
+        long openedFd = -1;
+        long mappedAddr = 0;
+        long size = 0;
+        try {
+            openedFd = TableUtils.openRO(ff, path, LOG);
+            size = ff.length(openedFd);
+            mappedAddr = TableUtils.mapRO(ff, openedFd, size, MemoryTag.MMAP_PARQUET_PARTITION_DECODER);
+            mappedPages = new MappedFilePages(ff, openedFd, mappedAddr, size);
+            openedFd = -1;
+            mappedAddr = 0;
+            decoder.of(mappedPages.addr, size, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+            columnMapping.clear();
+            if (!canProjectMetadata(metadata, decoder, null, columnMapping)) {
+                // We need to recompile the factory as the Parquet metadata has changed.
+                throw TableReferenceOutOfDateException.of(path);
+            }
+        } catch (Throwable th) {
+            Misc.freeBestEffort(th, decoder);
+            if (mappedPages != null) {
+                assert unreleasedPages == null;
+                final MappedFilePages pages = mappedPages;
+                mappedPages = null;
+                pages.release(th);
+                if (pages.hasResources()) {
+                    unreleasedPages = pages;
+                }
+            }
+            if (openedFd != -1) {
+                try {
+                    ff.close(openedFd);
+                } catch (Throwable cleanup) {
+                    Misc.foldCleanupFailure(th, cleanup);
+                }
+            }
+            if (mappedAddr != 0) {
+                try {
+                    ff.munmap(mappedAddr, size, MemoryTag.MMAP_PARQUET_PARTITION_DECODER);
+                } catch (Throwable cleanup) {
+                    Misc.foldCleanupFailure(th, cleanup);
+                }
+            }
+            throw th;
         }
         this.rowCount = decoder.metadata().getRowCount();
+        this.isBatchEngine = executionContext.getQueryEngine() == QueryEngine.BATCH;
+        this.activeWorkers = executionContext.getSharedQueryWorkerCount();
+        this.parquetPageIndexMinSliceRows = engine != null
+                ? engine.getConfiguration().getParquetPageIndexMinSliceRows()
+                : ParquetMetaFileReader.DEFAULT_MIN_SLICE_ROWS;
+        if (this.isBatchEngine) {
+            pendingSlices.reopen();
+            projectedParquetCols.reopen();
+            tmpPruneRanges.reopen();
+            tmpSliceRanges.reopen();
+            projectedParquetCols.clear();
+            for (int i = 0, n = columnMapping.getColumnCount(); i < n; i++) {
+                final int pqCol = columnMapping.getColumnIndex(i);
+                if (pqCol >= 0) {
+                    projectedParquetCols.add(pqCol);
+                }
+            }
+        }
         isFilterListPrepared = false;
+        isDynamicFilterListPrepared = false;
+        dynamicRowGroupListener = null;
         this.rowGroupCount = decoder.metadata().getRowGroupCount();
         if (pushdownFilterConditions != null) {
             for (int i = 0, n = pushdownFilterConditions.size(); i < n; ++i) {
@@ -265,6 +605,11 @@ public class ReadParquetPageFrameCursor implements PageFrameCursor {
     @Override
     public void toTop() {
         rampRowCount = 0;
+        skippedRowGroups = 0;
+        currentRgStartRow = 0;
+        pendingSlices.clear();
+        pendingSliceCursor = 0;
+        pendingSliceRg = -1;
         isReenteringRowGroup = false;
         reenterRowGroupLo = 0;
         reenterRowGroupSize = 0;
@@ -355,6 +700,61 @@ public class ReadParquetPageFrameCursor implements PageFrameCursor {
         @Override
         public long getPartitionLo() {
             return partitionLo;
+        }
+    }
+
+    private static final class MappedFilePages extends BufferOwner {
+        private final FilesFacade ff;
+        private final long fileSize;
+        private long addr;
+        private long fd;
+
+        private MappedFilePages(FilesFacade ff, long fd, long addr, long fileSize) {
+            this.ff = ff;
+            this.fd = fd;
+            this.addr = addr;
+            this.fileSize = fileSize;
+            acquire();
+        }
+
+        @Override
+        public @Nullable Throwable free(@Nullable Throwable failure) {
+            if (fd != -1) {
+                try {
+                    ff.close(fd);
+                    fd = -1;
+                } catch (Throwable th) {
+                    failure = Misc.foldCleanupFailure(failure, th);
+                }
+            }
+            if (addr != 0) {
+                try {
+                    ff.munmap(addr, fileSize, MemoryTag.MMAP_PARQUET_PARTITION_DECODER);
+                    addr = 0;
+                } catch (Throwable th) {
+                    failure = Misc.foldCleanupFailure(failure, th);
+                }
+            }
+            return failure;
+        }
+
+        @Override
+        public long getCapacity() {
+            return 0;
+        }
+
+        @Override
+        public @Nullable MemoryTracker getMemoryTracker() {
+            return null;
+        }
+
+        boolean hasResources() {
+            return fd != -1 || addr != 0;
+        }
+
+        @Override
+        public boolean isLasting() {
+            return true;
         }
     }
 }

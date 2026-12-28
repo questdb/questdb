@@ -32,6 +32,7 @@ import io.questdb.PropertyKey;
 import io.questdb.ServerConfiguration;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cutlass.parquet.ParquetExportMode;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
@@ -40,6 +41,7 @@ import io.questdb.network.SocketFactory;
 import io.questdb.std.FilesFacadeImpl;
 import io.questdb.test.AbstractBootstrapTest;
 import io.questdb.test.TestServerMain;
+import io.questdb.test.cairo.Overrides;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
@@ -105,8 +107,11 @@ public class QueryTimingHttpTest extends AbstractBootstrapTest {
                 SqlCompiler compiler = serverMain.getEngine().getSqlCompiler();
                 RecordCursorFactory factory = compiler.compile(query, serverMain.getSqlExecutionContext()).getRecordCursorFactory()
         ) {
+            final ParquetExportMode expected = serverMain.getSqlExecutionContext().getQueryEngine() == QueryEngine.BATCH
+                    ? ParquetExportMode.BATCH_COLUMNS
+                    : expectedExportMode;
             Assert.assertEquals(
-                    expectedExportMode,
+                    expected,
                     ParquetExportMode.determineExportMode(
                             factory,
                             factory.getScanDirection() == RecordCursorFactory.SCAN_DIRECTION_BACKWARD,
@@ -197,6 +202,7 @@ public class QueryTimingHttpTest extends AbstractBootstrapTest {
 
     private static TestServerMain newServer(CountDownLatch sendBlocked) {
         final Map<String, String> env = new HashMap<>(System.getenv());
+        env.put(PropertyKey.CAIRO_SQL_QUERY_ENGINE.getEnvVarName(), Overrides.getTestQueryEngine().getName());
         env.put(PropertyKey.CAIRO_SQL_COLUMN_ALIAS_EXPRESSION_ENABLED.getEnvVarName(), "false");
         env.put(PropertyKey.HTTP_BIND_TO.getEnvVarName(), "127.0.0.1:0");
         env.put(PropertyKey.HTTP_MIN_ENABLED.getEnvVarName(), "false");

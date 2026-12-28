@@ -31,6 +31,7 @@ import io.questdb.cairo.RecordSinkFactory;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.QueryProgress;
@@ -59,6 +60,7 @@ import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.QueryAssertion;
 import io.questdb.test.TestTimestampType;
+import io.questdb.test.cairo.Overrides;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.BindVarTuple;
 import io.questdb.test.tools.TestUtils;
@@ -271,6 +273,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlanContaining("Projection", "columns: [$1 AS tag, c]", "Horizon Join")
                     .withPlanContaining("functions: [$0::string,c]")
                     .returns(expectedCount);
             assertQuery("SELECT $1 tag, count() c FROM trades t HORIZON JOIN quotes q ON (sym) LIST (0s, 1s) AS h GROUP BY tag")
@@ -321,6 +324,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlanContaining("keys: [t.sym, h.offset]", "Horizon Join")
                     .withPlanContaining("keys: [sym,offset]")
                     .returns("""
                             tag\tsym\toffset\ta
@@ -601,7 +605,16 @@ public class HorizonJoinTest extends AbstractCairoTest {
                     "LIST (0s, 1s) AS h ORDER BY 1, 2";
             for (boolean isParallel : new boolean[]{false, true}) {
                 sqlExecutionContext.setParallelHorizonJoinEnabled(isParallel);
-                assertExceptionNoLeakCheck(query, query.indexOf("HORIZON JOIN"), "right-hand side of HORIZON JOIN can only be a table with an optional filter");
+                if (!isBatchEngine()) {
+                    assertExceptionNoLeakCheck(query, query.indexOf("HORIZON JOIN"), "right-hand side of HORIZON JOIN can only be a table with an optional filter");
+                } else {
+                    // BATCH supports filtered sorted subqueries on the right-hand side of HORIZON JOIN.
+                    assertQuery(query)
+                            .noLeakCheck()
+                            .expectSize()
+                            .withBatchPlanContaining("Horizon Join", "filter: bid > 101")
+                            .returns(queryLegacyResult("SELECT h.offset, t.sym, count() c, avg(q.bid) ab FROM trades t HORIZON JOIN (quotes WHERE bid > 101) q ON (t.sym = q.sym) LIST (0s, 1s) AS h ORDER BY 1, 2"));
+                }
             }
         });
     }
@@ -621,9 +634,11 @@ public class HorizonJoinTest extends AbstractCairoTest {
                 final String query = horizon.formatted(sorted.formatted("ci"));
                 assertQuery(query)
                         .noLeakCheck()
+                        .withBatchPlanContaining("Horizon Join", "covering index: sym")
                         .assertsPlanContaining(isParallel ? "Async Horizon Join" : "Encode sort\n", "CoveringIndex");
                 assertQuery(query)
                         .noLeakCheck()
+                        .withBatchPlanNotContaining("keys: [ts]")
                         .assertsPlanNotContaining(isParallel ? "keys: [ts]" : "Async Horizon Join");
                 assertSqlCursors(horizon.formatted(sorted.formatted("trades")), query);
             }
@@ -649,6 +664,8 @@ public class HorizonJoinTest extends AbstractCairoTest {
                 assertQuery(horizon.formatted(filtered.formatted("ci")))
                         .noLeakCheck()
                         .sizeMayVary()
+                        .withBatchPlanContaining("Horizon Join", "filter: rnd_double() < 2", "covering index: sym")
+                        .withBatchPlanNotContaining("keys: [ts]")
                         .withPlanContaining(isParallel ? "Async Horizon Join" : "Horizon Join", isParallel ? "filter: rnd_double()<2" : "Async Filter", "CoveringIndex")
                         .withPlanNotContaining(isParallel ? "Async Filter" : "Async Horizon Join", "keys: [ts]")
                         .returns(expected);
@@ -659,6 +676,8 @@ public class HorizonJoinTest extends AbstractCairoTest {
             assertQuery(horizon.formatted(sorted.formatted("ci")))
                     .noLeakCheck()
                     .sizeMayVary()
+                    .withBatchPlanContaining("Horizon Join", "covering index: sym")
+                    .withBatchPlanNotContaining("keys: [ts]")
                     .withPlanContaining("Async Horizon Join", "CoveringIndex")
                     .withPlanNotContaining("keys: [ts]")
                     .returns(expected);
@@ -684,6 +703,8 @@ public class HorizonJoinTest extends AbstractCairoTest {
             assertQuery(horizon.formatted(sorted.formatted("ci")))
                     .noLeakCheck()
                     .sizeMayVary()
+                    .withBatchPlanContaining("Horizon Join", "covering index: sym")
+                    .withBatchPlanNotContaining("keys: [ts]")
                     .withPlanContaining("Horizon Join", "Encode sort\n", "keys: [ts]", "CoveringIndex")
                     .withPlanNotContaining("Async Horizon Join")
                     .returns(expected);
@@ -693,6 +714,8 @@ public class HorizonJoinTest extends AbstractCairoTest {
             assertQuery(horizon.formatted(filtered.formatted("ci")))
                     .noLeakCheck()
                     .sizeMayVary()
+                    .withBatchPlanContaining("Horizon Join", "filter: rnd_double() < 2", "covering index: sym")
+                    .withBatchPlanNotContaining("keys: [ts]")
                     .withPlanContaining("Horizon Join", "Filter filter: rnd_double()<2", "Encode sort\n", "keys: [ts]", "CoveringIndex")
                     .withPlanNotContaining("Async Horizon Join")
                     .returns(expected);
@@ -700,6 +723,8 @@ public class HorizonJoinTest extends AbstractCairoTest {
             assertQuery(horizon.formatted(filtered.formatted("ci")))
                     .noLeakCheck()
                     .sizeMayVary()
+                    .withBatchPlanContaining("Horizon Join", "filter: rnd_double() < 2", "covering index: sym")
+                    .withBatchPlanNotContaining("keys: [ts]")
                     .withPlanContaining("Horizon Join", "Filter filter: rnd_double()<2", "Encode sort\n", "keys: [ts]", "CoveringIndex")
                     .withPlanNotContaining("Async Horizon Join")
                     .returns(expected);
@@ -1975,12 +2000,14 @@ public class HorizonJoinTest extends AbstractCairoTest {
                         """)
                         .noLeakCheck()
                         .expectSize()
+                        .withBatchPlanContaining("Horizon Join", "offsets: [0s, 1s]")
                         .withPlanContaining(singlePlan)
                         .returns(keyedResult);
                 assertQuery("SELECT avg(q.bid) a, count() c FROM trades t HORIZON JOIN quotes q ON (sym) LIST (0s, 1s) AS h")
                         .noLeakCheck()
                         .noRandomAccess()
                         .expectSize()
+                        .withBatchPlanContaining("Horizon Join", "offsets: [0s, 1s]")
                         .withPlanContaining(singlePlan)
                         .returns("""
                                 a\tc
@@ -1996,6 +2023,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                         """)
                         .noLeakCheck()
                         .expectSize()
+                        .withBatchPlanContaining("Horizon Join", "offsets: [0s, 1s]", "bids", "asks")
                         .withPlanContaining(multiPlan)
                         .returns(multiKeyedResult);
                 assertQuery("""
@@ -2008,6 +2036,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .expectSize()
+                        .withBatchPlanContaining("Horizon Join", "offsets: [0s, 1s]", "bids", "asks")
                         .withPlanContaining(multiPlan)
                         .returns("""
                                 a\tk
@@ -2024,6 +2053,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                         """)
                         .noLeakCheck()
                         .expectSize()
+                        .withBatchPlanContaining("Horizon Join", "offsets: [0s, 1s]", "bids", "asks")
                         .withPlanContaining(multiPlan)
                         .returns("""
                                 sym\toffset\ta\tk
@@ -2182,6 +2212,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                                 .withContext(sqlExecutionContext)
                                 .noLeakCheck()
                                 .expectSize()
+                                .withBatchPlanContaining("Horizon Join", "offsets: [0s, 1s]", "condition: t.sym = q.sym")
                                 .withPlanContaining("Async Horizon Join workers: " + workerCount)
                                 .returns("""
                                         sym\tc\tm\td
@@ -2200,6 +2231,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                                 .noLeakCheck()
                                 .noRandomAccess()
                                 .expectSize()
+                                .withBatchPlanContaining("Horizon Join", "offsets: [0s, 1s]", "condition: t.sym = q.sym")
                                 .withPlanContaining("Async Horizon Join workers: " + workerCount)
                                 .returns("""
                                         c\tm\td
@@ -2213,6 +2245,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                                 .withContext(sqlExecutionContext)
                                 .noLeakCheck()
                                 .expectSize()
+                                .withBatchPlanContaining("Horizon Join", "offsets: [0s, 1s]", "bids", "asks")
                                 .withPlanContaining("Async Multi Horizon Join workers: " + workerCount)
                                 .returns("""
                                         sym\tm\td\te
@@ -2231,6 +2264,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                                 .noLeakCheck()
                                 .noRandomAccess()
                                 .expectSize()
+                                .withBatchPlanContaining("Horizon Join", "offsets: [0s, 1s]", "bids", "asks")
                                 .withPlanContaining("Async Multi Horizon Join workers: " + workerCount)
                                 .returns("""
                                         m\td\te
@@ -2296,6 +2330,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                             .noLeakCheck()
                             .timestamp("ts")
                             .expectSize()
+                            .withBatchPlanContaining("Horizon Join", "filter: s.x = s.l")
                             .withPlanContaining("slave filter: x=l")
                             .returns("""
                                     ts\tv
@@ -2383,18 +2418,21 @@ public class HorizonJoinTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .timestamp("ts")
                         .expectSize()
+                        .withBatchPlanContaining("Horizon Join", "filter: s.a = s.c")
                         .withPlanContaining("slave filter: a=c")
                         .returns(rows);
                 assertQuery("SELECT m.ts, h.offset, s.v FROM m HORIZON JOIN s ON (s.a = m.mx AND s.cv = m.mx) LIST (0s, 1s) AS h ORDER BY 1, 2")
                         .noLeakCheck()
                         .timestamp("ts")
                         .expectSize()
+                        .withBatchPlanContaining("Horizon Join", "filter: s.a = s.cv")
                         .withPlanContaining("slave filter: a=cv")
                         .returns(rows);
                 assertQuery("SELECT count(*), count(s.v), sum(s.v) FROM m HORIZON JOIN s ON (s.a = m.mx AND s.c = m.mx) LIST (0s, 1s) AS h")
                         .noLeakCheck()
                         .noRandomAccess()
                         .expectSize()
+                        .withBatchPlanContaining("Horizon Join", "filter: s.a = s.c")
                         .withPlanContaining("slave filter: a=c")
                         .returns("""
                                 count\tcount1\tsum
@@ -2433,6 +2471,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .expectSize()
+                        .withBatchPlanContaining("Horizon Join", "condition: t.s1 = q.s AND t.s2 = q.s")
                         .withPlanContaining("keyCheck: s1=s2")
                         .returns("""
                                 count\tcount1\tsum
@@ -2442,6 +2481,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .expectSize()
+                        .withBatchPlanContaining("Horizon Join", "condition: t.s1 = r.s AND t.v = r.s")
                         .withPlanContaining("keyCheck: s1=v")
                         .returns("""
                                 count\tcount1\tsum
@@ -2450,6 +2490,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                 assertQuery("SELECT h.offset, count(q.price), sum(q.price) FROM t " + q + " LIST (0s, 1s) AS h ORDER BY 1")
                         .noLeakCheck()
                         .expectSize()
+                        .withBatchPlanContaining("Horizon Join", "condition: t.s1 = q.s AND t.s2 = q.s")
                         .withPlanContaining("keyCheck: s1=s2")
                         .returns("""
                                 offset\tcount\tsum
@@ -2460,6 +2501,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                         + " LIST (0s, 1s) AS h ORDER BY 1")
                         .noLeakCheck()
                         .expectSize()
+                        .withBatchPlanContaining("Horizon Join", "condition: t.s1 = q.s AND t.s2 = q.s", "condition: t.s1 = r.s AND t.v = r.s")
                         .withPlanContaining("keyCheck: s1=s2", "keyCheck: s1=v")
                         .returns("""
                                 offset\tcount\tsum\tcount1\tsum1
@@ -2470,6 +2512,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .expectSize()
+                        .withBatchPlanContaining("Horizon Join", "condition: t.s1 = q.s AND t.s2 = q.s", "condition: t.s1 = r.s AND t.v = r.s")
                         .withPlanContaining("keyCheck: s1=s2", "keyCheck: s1=v")
                         .returns("""
                                 count\tsum\tcount1\tsum1
@@ -2479,6 +2522,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .timestamp("ts")
                         .expectSize()
+                        .withBatchPlanContaining("Horizon Join", "condition: t.s1 = q.s AND t.s2 = q.s", "condition: t.s1 = r.s AND t.v = r.s")
                         .withPlanContaining("keyCheck: s1=s2", "keyCheck: s1=v")
                         .returns("""
                                 ts\toffset\tprice\tr_price
@@ -2499,6 +2543,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .timestamp("ts")
                         .expectSize()
+                        .withBatchPlanContaining("Horizon Join", "condition: t.s1 = q.s AND t.s2 = q.s")
                         .withPlanContaining("keyCheck: s1=s2")
                         .returns("""
                                 ts\toffset\tprice
@@ -2574,10 +2619,17 @@ public class HorizonJoinTest extends AbstractCairoTest {
                     context.setParallelHorizonJoinEnabled(isParallel);
                     for (int i = 0; i < queries.length; i += 2) {
                         TestUtils.printSql(compiler, context, "EXPLAIN " + queries[i], expected);
-                        TestUtils.assertContains(expected, "keyCheck: s1=s2");
+                        if (isBatchEngine()) {
+                            // BATCH preserves shared-key equalities in Horizon Join condition: instead of LEGACY keyCheck:.
+                            TestUtils.assertContains(expected, "Horizon Join");
+                            TestUtils.assertContains(expected, "condition: t.s1 = q.s AND t.s2 = q.s");
+                        } else {
+                            TestUtils.assertContains(expected, "keyCheck: s1=s2");
+                        }
                         TestUtils.printSql(compiler, context, queries[i + 1], expected);
                         try (RecordCursorFactory factory = engine.select(queries[i], context)) {
-                            if (isParallel) {
+                            if (isParallel && !isBatchEngine()) {
+                                // LEGACY verifies exact AsyncHorizonJoin* factory classes; BATCH uses Horizon Join above.
                                 TestUtils.assertFactoryInTree(factory, parallelFactories[i / 2]);
                             }
                             new QueryAssertion(engine, factory).withContext(context).inferTimestamp().inferRandomAccess().expectSize()
@@ -2632,6 +2684,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                 assertQuery(horizon.formatted("(" + asOf + " ORDER BY t.ts)"))
                         .noLeakCheck()
                         .sizeMayVary()
+                        .withBatchPlanContaining("Horizon Join", "Asof Join Frame Lookup")
                         .withPlanContaining("Horizon Join", "Encode sort\n", "keys: [ts]", "AsOf Join")
                         .withPlanNotContaining("Async Horizon Join")
                         .returns(asOfExpected);
@@ -2639,6 +2692,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                 assertQuery(horizon.formatted(indexScanAsOf))
                         .noLeakCheck()
                         .sizeMayVary()
+                        .withBatchPlanContaining("Horizon Join", "Asof Join Frame Lookup")
                         .withPlanContaining("Horizon Join", "Encode sort\n", "keys: [ts]", "AsOf Join")
                         .withPlanNotContaining("Async Horizon Join")
                         .returns("offset\tsym\tc\tspp\tab\n" +
@@ -2647,6 +2701,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                 assertQuery(horizon.formatted(hashJoin))
                         .noLeakCheck()
                         .sizeMayVary()
+                        .withBatchPlanContaining("Horizon Join", "Hash Join")
                         .withPlanContaining("Horizon Join", "Encode sort\n", "keys: [ts]", "Hash Join")
                         .withPlanNotContaining("Async Horizon Join")
                         .returns("offset\tsym\tc\tspp\tab\n" +
@@ -2655,7 +2710,16 @@ public class HorizonJoinTest extends AbstractCairoTest {
                                 oneSecond + "\tA\t3\t30.0\t103.0\n" +
                                 oneSecond + "\tB\t2\t40.0\t202.0\n");
                 final String unsorted = horizon.formatted("(" + asOf + ")");
-                assertExceptionNoLeakCheck(unsorted, unsorted.indexOf("HORIZON"), "left-hand side of HORIZON JOIN can only be a table with an optional filter");
+                if (!isBatchEngine()) {
+                    assertExceptionNoLeakCheck(unsorted, unsorted.indexOf("HORIZON"), "left-hand side of HORIZON JOIN can only be a table with an optional filter");
+                } else {
+                    // The batch engine reads timestamp-ordered ASOF JOIN subqueries as the HORIZON JOIN master without requiring random access.
+                    assertQuery(unsorted)
+                            .noLeakCheck()
+                            .sizeMayVary()
+                            .withBatchPlanContaining("Horizon Join", "Asof Join Frame Lookup")
+                            .returns(asOfExpected);
+                }
             }
         });
     }
@@ -3271,6 +3335,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                     RANGE FROM 0s TO 1s STEP 1s AS h
                     """)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Group By", "values: [avg(p.price), sum(t.qty)]", "Horizon Join", "offsets: [0s, 1s]", "condition: t.sym = p.sym")
                     .assertsPlan(getHorizonJoinPlanType() + " offsets: 2\n" +
                             "  values: [avg(p.price),sum(t.qty)]\n" +
                             "    PageFrame\n" +
@@ -3531,6 +3596,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                     assertQuery("SELECT t.id, max(p.id) pid FROM trades t HORIZON JOIN prices p ON (" + onClause[0] + ") LIST (0s) AS h ORDER BY t.id")
                             .noLeakCheck()
                             .expectSize()
+                            .withBatchPlanContaining("Horizon Join", "offsets: [0s]", "condition: " + onClause[0])
                             .withPlanContaining(plan, onClause[1])
                             .returns("""
                                     id\tpid
@@ -3545,6 +3611,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                             .noLeakCheck()
                             .noRandomAccess()
                             .expectSize()
+                            .withBatchPlanContaining("Horizon Join", "offsets: [0s]", "condition: " + onClause[0])
                             .withPlanContaining(plan, onClause[1])
                             .returns("""
                                     c\tn\ts
@@ -3555,6 +3622,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                 assertQuery("SELECT t.id, max(p.id) pid FROM trades t HORIZON JOIN prices p ON (t.s1 = p.s) LIST (0s) AS h ORDER BY t.id")
                         .noLeakCheck()
                         .expectSize()
+                        .withBatchPlanContaining("Horizon Join", "offsets: [0s]", "condition: t.s1 = p.s")
                         .withPlanContaining(plan)
                         .withPlanNotContaining("keyCheck")
                         .returns("""
@@ -3592,6 +3660,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                     assertQuery("SELECT t.id, max(p.id) pid, max(q.id) qid FROM trades t " + join[0] + " LIST (0s) AS h ORDER BY t.id")
                             .noLeakCheck()
                             .expectSize()
+                            .withBatchPlanContaining("Horizon Join", "offsets: [0s]")
                             .withPlanContaining(plan, join[1])
                             .returns("""
                                     id\tpid\tqid
@@ -3606,6 +3675,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                             .noLeakCheck()
                             .noRandomAccess()
                             .expectSize()
+                            .withBatchPlanContaining("Horizon Join", "offsets: [0s]")
                             .withPlanContaining(plan, join[1])
                             .returns("""
                                     c\tpn\tps\tqn\tqs
@@ -3641,6 +3711,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                             .noLeakCheck()
                             .noRandomAccess()
                             .expectSize()
+                            .withBatchPlanContaining("Horizon Join", "condition: " + on[0])
                             .withPlanContaining(on[1])
                             .returns("""
                                     c\tn
@@ -3766,6 +3837,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlanContaining("Horizon Join", "filter: p.s = p.a")
                     .withPlanContaining("slave filter: s=a")
                     .withPlanNotContaining("keyCheck")
                     .returns("""
@@ -3950,6 +4022,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                         "ORDER BY t.id")
                         .noLeakCheck()
                         .expectSize()
+                        .withBatchPlanContaining("Sort", "Group By", "Horizon Join", "offsets: [0s]", "condition: t.k = p.k")
                         .withPlan("Encode sort light\n" +
                                 "  keys: [id]\n" +
                                 "    " + getHorizonJoinPlanType() + " offsets: 1\n" +
@@ -4086,6 +4159,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                             offsets + " AS h ORDER BY t.id")
                             .noLeakCheck()
                             .expectSize()
+                            .withBatchPlanContaining("Horizon Join", "filter:")
                             .withPlanContaining("slave filter: a=v")
                             .returns(expected);
                 }
@@ -4097,6 +4171,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                     "RANGE FROM 0s TO 0s STEP 1s AS h ORDER BY t.id")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlanContaining("Horizon Join", "filter: p.str = p.v")
                     .withPlanContaining("slave filter: str=v")
                     .returns("""
                             id\tavg
@@ -4109,6 +4184,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                     "RANGE FROM 0s TO 0s STEP 1s AS h ORDER BY t.id")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlanContaining("Horizon Join", "filter: __timestamp_key_eq(p.t1, p.t2)")
                     .withPlanContaining("slave filter: __timestamp_key_eq(t1,t2)")
                     .returns("""
                             id\tavg
@@ -4141,14 +4217,15 @@ public class HorizonJoinTest extends AbstractCairoTest {
                     """);
 
             for (String[] onClause : new String[][]{
-                    {"p.v = t.st AND p.st = t.ST", "slave filter: st=v"},
-                    {"p.tn = t.tm AND p.tm = t.TM", "slave filter: __timestamp_key_eq(tn,tm)"}
+                    {"p.v = t.st AND p.st = t.ST", "slave filter: st=v", "filter: p.v = p.st"},
+                    {"p.tn = t.tm AND p.tm = t.TM", "slave filter: __timestamp_key_eq(tn,tm)", "filter: __timestamp_key_eq(p.tn, p.tm)"}
             }) {
                 for (String offsets : new String[]{"RANGE FROM 0s TO 0s STEP 1s", "LIST (0)"}) {
                     assertQuery("SELECT t.id, avg(p.price) FROM trades AS t HORIZON JOIN prices AS p ON (" + onClause[0] + ") " +
                             offsets + " AS h ORDER BY t.id")
                             .noLeakCheck()
                             .expectSize()
+                            .withBatchPlanContaining("Horizon Join", onClause[2])
                             .withPlanContaining(onClause[1])
                             .returns("""
                                     id\tavg
@@ -4168,6 +4245,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlanContaining("Horizon Join", "filter: p.v = p.st", "filter: __timestamp_key_eq(q.tn, q.tm)")
                     .withPlanContaining("Multi Horizon Join", "slave filter: st=v", "slave filter: __timestamp_key_eq(tn,tm)")
                     .returns("""
                             id\tavg\tavg1
@@ -4193,6 +4271,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlanContaining("Horizon Join", "filter: p.a = p.v")
                     .withPlanContaining("slave filter: a=v")
                     .returns("""
                             id\tavg\tavg1
@@ -4359,20 +4438,24 @@ public class HorizonJoinTest extends AbstractCairoTest {
                                         .withContext(poolCtx)
                                         .noRandomAccess()
                                         .expectSize()
+                                        .withBatchPlanContaining("Horizon Join", "t_wide_hz")
                                         .withPlanContaining("keyCheck: symkeyname=other_sym")
                                         .returns(expected);
                             }
 
-                            poolCtx.setParallelHorizonJoinEnabled(true);
-                            try (
-                                    SqlCompiler compiler = poolEngine.getSqlCompiler();
-                                    RecordCursorFactory factory = compiler.compile(query, poolCtx).getRecordCursorFactory()
-                            ) {
-                                final AsyncHorizonJoinNotKeyedRecordCursorFactory horizon =
-                                        findFactoryInTree(factory, AsyncHorizonJoinNotKeyedRecordCursorFactory.class);
-                                Assert.assertEquals(2_000, horizon.getBaseFactory().getMetadata().getColumnCount());
-                                Assert.assertTrue(horizon.getAtom().getMasterKeyRecord(-1, null) instanceof SymbolTranslatingRecord);
-                                Assert.assertTrue(horizon.getAtom().getMasterKeyRecord(0, null) instanceof SymbolTranslatingRecord);
+                            // LEGACY inspects AsyncHorizonJoin* factory class directly under the worker pool; BATCH plan is checked above.
+                            if (!isBatchEngine()) {
+                                poolCtx.setParallelHorizonJoinEnabled(true);
+                                try (
+                                        SqlCompiler compiler = poolEngine.getSqlCompiler();
+                                        RecordCursorFactory factory = compiler.compile(query, poolCtx).getRecordCursorFactory()
+                                ) {
+                                    final AsyncHorizonJoinNotKeyedRecordCursorFactory horizon =
+                                            findFactoryInTree(factory, AsyncHorizonJoinNotKeyedRecordCursorFactory.class);
+                                    Assert.assertEquals(2_000, horizon.getBaseFactory().getMetadata().getColumnCount());
+                                    Assert.assertTrue(horizon.getAtom().getMasterKeyRecord(-1, null) instanceof SymbolTranslatingRecord);
+                                    Assert.assertTrue(horizon.getAtom().getMasterKeyRecord(0, null) instanceof SymbolTranslatingRecord);
+                                }
                             }
                         }
 
@@ -4521,6 +4604,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                     assertQuery("SELECT t.id, avg(p.price) FROM trades3 t HORIZON JOIN prices3 p ON (" + on + ") RANGE FROM 0s TO 0s STEP 1s AS h ORDER BY t.id")
                             .noLeakCheck()
                             .expectSize()
+                            .withBatchPlanContaining("Horizon Join", "filter:")
                             .withPlanContaining("keyCheck: ")
                             .returns(transitiveExpected);
                     assertQuery("SELECT t.id, avg(p.price) FROM trades3 t HORIZON JOIN prices3 p ON (" + on + ") HORIZON JOIN prices3 r ON (t.s3 = r.b) LIST (0s) AS h ORDER BY t.id")
@@ -4528,14 +4612,17 @@ public class HorizonJoinTest extends AbstractCairoTest {
                             .expectSize()
                             .returns(transitiveExpected);
                 }
-                sqlExecutionContext.setParallelHorizonJoinEnabled(true);
-                try (RecordCursorFactory factory = select("SELECT count() FROM trades3 t HORIZON JOIN prices3 p ON (" + on + ") LIST (0s) AS h")) {
-                    final AsyncHorizonJoinNotKeyedRecordCursorFactory horizon = findFactoryInTree(factory, AsyncHorizonJoinNotKeyedRecordCursorFactory.class);
-                    Assert.assertTrue(on, horizon.getAtom().getMasterKeyRecord(-1, null) instanceof SymbolTranslatingRecord);
-                }
-                try (RecordCursorFactory factory = select("SELECT count() FROM trades3 t HORIZON JOIN prices3 p ON (" + on + ") HORIZON JOIN prices3 r ON (t.s3 = r.b) LIST (0s) AS h")) {
-                    final AsyncMultiHorizonJoinNotKeyedRecordCursorFactory horizon = findFactoryInTree(factory, AsyncMultiHorizonJoinNotKeyedRecordCursorFactory.class);
-                    Assert.assertTrue(on, horizon.getAtom().getMasterKeyRecord(-1, 0, null) instanceof SymbolTranslatingRecord);
+                // LEGACY white-box check on AsyncHorizonJoinNotKeyedRecordCursorFactory atom's SymbolTranslatingRecord.
+                if (!isBatchEngine()) {
+                    sqlExecutionContext.setParallelHorizonJoinEnabled(true);
+                    try (RecordCursorFactory factory = select("SELECT count() FROM trades3 t HORIZON JOIN prices3 p ON (" + on + ") LIST (0s) AS h")) {
+                        final AsyncHorizonJoinNotKeyedRecordCursorFactory horizon = findFactoryInTree(factory, AsyncHorizonJoinNotKeyedRecordCursorFactory.class);
+                        Assert.assertTrue(on, horizon.getAtom().getMasterKeyRecord(-1, null) instanceof SymbolTranslatingRecord);
+                    }
+                    try (RecordCursorFactory factory = select("SELECT count() FROM trades3 t HORIZON JOIN prices3 p ON (" + on + ") HORIZON JOIN prices3 r ON (t.s3 = r.b) LIST (0s) AS h")) {
+                        final AsyncMultiHorizonJoinNotKeyedRecordCursorFactory horizon = findFactoryInTree(factory, AsyncMultiHorizonJoinNotKeyedRecordCursorFactory.class);
+                        Assert.assertTrue(on, horizon.getAtom().getMasterKeyRecord(-1, 0, null) instanceof SymbolTranslatingRecord);
+                    }
                 }
             }
 
@@ -4618,6 +4705,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlanContaining("Horizon Join", "filter: p.a = p.b")
                     .withPlanContaining("slave filter: a=b")
                     .returns("""
                             id\tavg
@@ -5343,6 +5431,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
             // the sort still reads the hidden key
             assertQuery(queries[0])
                     .noLeakCheck()
+                    .withBatchPlanContaining("Projection", "Sort", "keys: [column, offset]", "keys: [t.sym, h.offset, t.price * 2 AS column]", "Horizon Join")
                     .assertsPlan(
                             "SelectedRecord\n" +
                                     "    Encode sort light\n" +
@@ -5377,6 +5466,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
             // the horizon model keeps the hidden key, while count() prunes the selected columns above it
             assertQuery("SELECT count() FROM (" + tieOnOffset + ")")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Group By", "values: [count()]", "keys: [t.sym, h.offset, t.price * 2 AS column]", "Horizon Join")
                     .assertsPlan(
                             "Count\n" +
                                     "    " + getHorizonJoinPlanType() + " offsets: 2\n" +
@@ -5585,9 +5675,12 @@ public class HorizonJoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .returns(keyed);
-            assertQuery("SELECT first(t.qty) FROM trades_desc t HORIZON JOIN quotes q " + range)
-                    .noLeakCheck()
-                    .fails(39, "left side of time series join doesn't have ASC timestamp order");
+            assertBatchSortsJoinSide(
+                    "SELECT first(t.qty) FROM trades_desc t HORIZON JOIN quotes q " + range,
+                    39,
+                    "left side of time series join doesn't have ASC timestamp order",
+                    "SELECT first(t.qty) FROM trades t HORIZON JOIN quotes q " + range
+            );
         });
     }
 
@@ -5642,6 +5735,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                 assertQuery(horizon.formatted(indexScan))
                         .noLeakCheck()
                         .sizeMayVary()
+                        .withBatchPlanContaining("Horizon Join", "Frame Scan", "filter: sym = 'A'")
                         .withPlanContaining("Horizon Join", "Encode sort\n", "keys: [ts]", "DeferredSingleSymbolFilterPageFrame")
                         .withPlanNotContaining("Async Horizon Join")
                         .returns("offset\tsym\tc\tsp\tab\n" +
@@ -5652,6 +5746,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                 assertQuery(horizon.formatted("(" + hashJoin + ")"))
                         .noLeakCheck()
                         .sizeMayVary()
+                        .withBatchPlanContaining("Horizon Join", "Hash Join")
                         .withPlanContaining("Horizon Join", "Encode sort\n", "keys: [ts]", "Hash Join")
                         .withPlanNotContaining("Async Horizon Join")
                         .returns("offset\tsym\tc\tsp\tab\n" +
@@ -5750,7 +5845,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                         ) {
                             CursorPrinter.println(cursor, planFactory.getMetadata(), planSink);
                         }
-                        TestUtils.assertContains(planSink, "Async Horizon Join");
+                        TestUtils.assertContains(planSink, isBatchEngine() ? "Horizon Join" : "Async Horizon Join");
 
                         // Execute the query to verify it runs successfully
                         StringSink result = new StringSink();
@@ -5774,6 +5869,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
             assertQuery("SELECT t.sym, h.offset, avg(q.bid) a " + single + "t.price > 15 ORDER BY sym, offset")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlanContaining("Horizon Join", "offsets: [0s, 1s]", "filter: t.price > 15")
                     .withPlanContaining("""
                                 Async JIT Horizon Join workers: 1 offsets: 2
                                   keys: [sym,offset]
@@ -5793,6 +5889,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlanContaining("Horizon Join", "offsets: [0s, 1s]", "filter: t.price > 15")
                     .withPlanContaining("""
                             Async JIT Horizon Join workers: 1 offsets: 2
                               values: [sum(q.bid),count(*)]
@@ -5805,6 +5902,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
             assertQuery("SELECT t.sym, h.offset, avg(b.bid) a, avg(k.ask) k " + multi + "concat(t.sym, '') != 'B' ORDER BY sym, offset")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlanContaining("Horizon Join", "offsets: [0s, 1s]", "bids", "asks", "filter: concat(t.sym, '') != 'B'")
                     .withPlanContaining("""
                                 Async Multi Horizon Join workers: 1 offsets: 2 tables: 2
                                   keys: [sym,offset]
@@ -5822,6 +5920,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlanContaining("Horizon Join", "offsets: [0s, 1s]", "bids", "asks", "filter: concat(t.sym, '') != 'B'")
                     .withPlanContaining("""
                             Async Multi Horizon Join workers: 1 offsets: 2 tables: 2
                               values: [sum(b.bid),sum(k.ask)]
@@ -5835,6 +5934,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlanContaining("Horizon Join", "offsets: [0s, 1s]", "filter: concat(t.sym, '') != 'B'")
                     .withPlanContaining("""
                             Async Horizon Join workers: 1 offsets: 2
                               values: [sum(q.bid)]
@@ -5858,6 +5958,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                     "HORIZON JOIN prices AS p ON (t.sym = p.sym) " +
                     "RANGE FROM 0s TO 1s STEP 1s AS h")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Group By", "Horizon Join", "offsets: [0s, 1s]", "condition: t.sym = p.sym")
                     .assertsPlan(getHorizonJoinPlanType() + " offsets: 2\n" +
                             "  keys: [sec_off]\n" +
                             "  values: [avg(p.bid),avg(p.ask)]\n" +
@@ -6047,6 +6148,8 @@ public class HorizonJoinTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL) TIMESTAMP(ts)");
             execute("CREATE TABLE quotes (ts TIMESTAMP, sym SYMBOL, price DOUBLE) TIMESTAMP(ts)");
+            execute("INSERT INTO trades VALUES (20, 'A'), (40, 'A')");
+            execute("INSERT INTO quotes VALUES (10, 'A', 40), (20, 'A', 50), (30, 'A', 41), (35, 'A', 60)");
             for (boolean hasMultipleSlaves : new boolean[]{false, true}) {
                 // alloc() owns native memory. The UNION ALL master rejects random access
                 // after code generation has stolen the slave filters and assembled aggregates.
@@ -6054,7 +6157,16 @@ public class HorizonJoinTest extends AbstractCairoTest {
                         + "HORIZON JOIN quotes q ON (q.price > alloc(32)) "
                         + (hasMultipleSlaves ? "HORIZON JOIN (quotes WHERE price > alloc(64)) r " : "")
                         + "LIST (0s) AS h";
-                assertQuery(query).fails(query.indexOf("HORIZON"), "left-hand side of HORIZON JOIN can only be a table with an optional filter");
+                if (!isBatchEngine()) {
+                    assertQuery(query).fails(query.indexOf("HORIZON"), "left-hand side of HORIZON JOIN can only be a table with an optional filter");
+                } else {
+                    // The batch engine sorts the master. alloc() returns 42, so the trades at 20 read the price 50 and those
+                    // at 40 the price 60.
+                    assertQuery(query).noRandomAccess().expectSize().returns("""
+                            avg
+                            55.0
+                            """);
+                }
             }
         });
     }
@@ -6083,12 +6195,16 @@ public class HorizonJoinTest extends AbstractCairoTest {
                             final Class<?> factoryClass = isParallelHorizon
                                     ? (hasGroupKeys ? AsyncHorizonJoinRecordCursorFactory.class : AsyncHorizonJoinNotKeyedRecordCursorFactory.class)
                                     : (hasGroupKeys ? HorizonJoinRecordCursorFactory.class : HorizonJoinNotKeyedRecordCursorFactory.class);
-                            assertQuery(query)
+                            final QueryAssertion assertion = assertQuery(query)
                                     .inferRandomAccess()
                                     .expectSize()
-                                    .withBaseFactoryClass(factoryClass)
                                     .withPlanContaining("slave filter")
-                                    .returns(hasGroupKeys ? "offset\tavg\n0\t10.0\n" : "avg\n10.0\n");
+                                    .withBatchPlanContaining("Horizon Join", "filter: price < 50 AND venue = 'A'");
+                            if (!isBatchEngine()) {
+                                // LEGACY pins the exact HorizonJoin* factory class; BATCH plan is pinned via withBatchPlanContaining above.
+                                assertion.withBaseFactoryClass(factoryClass);
+                            }
+                            assertion.returns(hasGroupKeys ? "offset\tavg\n0\t10.0\n" : "avg\n10.0\n");
                         }
                     }
                 }
@@ -6116,9 +6232,12 @@ public class HorizonJoinTest extends AbstractCairoTest {
                                     + "LIST (0s) AS h";
                             try (RecordCursorFactory factory = engine.select(query, context)) {
                                 Assert.assertTrue(factory instanceof QueryProgress);
-                                Assert.assertEquals((isParallel ? "Async" : "") + (hasMultipleSlaves ? "Multi" : "")
-                                                + "HorizonJoin" + (hasGroupKeys ? "" : "NotKeyed") + "RecordCursorFactory",
-                                        factory.getBaseFactory().getClass().getSimpleName());
+                                if (!isBatchEngine()) {
+                                    // LEGACY verifies exact serial/async HorizonJoin*RecordCursorFactory subclass name.
+                                    Assert.assertEquals((isParallel ? "Async" : "") + (hasMultipleSlaves ? "Multi" : "")
+                                                    + "HorizonJoin" + (hasGroupKeys ? "" : "NotKeyed") + "RecordCursorFactory",
+                                            factory.getBaseFactory().getClass().getSimpleName());
+                                }
                                 for (int i = 0; i < 2; i++) {
                                     final MemoryTracker tracker;
                                     try (RecordCursor cursor = factory.getCursor(context)) {
@@ -6187,6 +6306,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                                                 .expectSize()
                                                 .withPlanContaining((isParallel ? "Async " : "")
                                                         + (hasMultipleSlaves ? "Multi " : "") + "Horizon Join", "slave filter")
+                                                .withBatchPlanContaining("Horizon Join", "filter:")
                                                 .returns(expected);
                                     }
                                 }
@@ -6264,9 +6384,12 @@ public class HorizonJoinTest extends AbstractCairoTest {
                                     + (hasMultipleSlaves ? "HORIZON JOIN quotes r ON (t.sym = r.sym AND r.venue = 'X') " : "")
                                     + "LIST (0s) AS h";
                             try (RecordCursorFactory factory = engine.select(query, context)) {
-                                Assert.assertEquals((isParallel ? "Async" : "") + (hasMultipleSlaves ? "Multi" : "")
-                                                + "HorizonJoin" + (hasGroupKeys ? "" : "NotKeyed") + "RecordCursorFactory",
-                                        factory.getBaseFactory().getClass().getSimpleName());
+                                if (!isBatchEngine()) {
+                                    // LEGACY verifies exact serial/async HorizonJoin*RecordCursorFactory subclass name.
+                                    Assert.assertEquals((isParallel ? "Async" : "") + (hasMultipleSlaves ? "Multi" : "")
+                                                    + "HorizonJoin" + (hasGroupKeys ? "" : "NotKeyed") + "RecordCursorFactory",
+                                            factory.getBaseFactory().getClass().getSimpleName());
+                                }
                                 for (int i = 0; i < 2; i++) {
                                     final MemoryTracker tracker;
                                     try (RecordCursor cursor = factory.getCursor(context)) {
@@ -6341,6 +6464,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                             assertQuery(query).withEngine(engine).withContext(context).noLeakCheck()
                                     .inferRandomAccess().expectSize().withPlanContaining((isParallel ? "Async " : "")
                                             + (hasMultipleSlaves ? "Multi " : "") + "Horizon Join", "slave filter")
+                                    .withBatchPlanContaining("Horizon Join", "filter: q.venue = 'X'")
                                     .returns(expected);
                         }
                     }
@@ -6354,13 +6478,25 @@ public class HorizonJoinTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL) TIMESTAMP(ts)");
             execute("CREATE TABLE quotes (ts TIMESTAMP, sym SYMBOL, price DOUBLE) TIMESTAMP(ts)");
+            execute("INSERT INTO trades VALUES (20, 'A'), (40, 'B')");
+            execute("INSERT INTO quotes VALUES (10, 'A', 1), (30, 'B', 2)");
             for (boolean isParallel : new boolean[]{false, true}) {
                 sqlExecutionContext.setParallelHorizonJoinEnabled(isParallel);
-                assertQuery("SELECT sum(q.price) FROM trades t HORIZON JOIN "
+                final String query = "SELECT count() c, count(q.sym) matches, sum(q.price) FROM trades t HORIZON JOIN "
                         + "(SELECT a.ts, a.sym, first(b.price) price FROM (quotes WHERE price > 0) a "
                         + "WINDOW JOIN quotes b ON (1=0) RANGE BETWEEN 1 MINUTE PRECEDING AND CURRENT ROW) q "
-                        + "ON (t.sym = q.sym) LIST (0s) AS h")
-                        .fails(34, "right-hand side of HORIZON JOIN can only be a table with an optional filter");
+                        + "ON (t.sym = q.sym) LIST (0s) AS h";
+                if (!isBatchEngine()) {
+                    // LEGACY rejects non-table HORIZON JOIN right-hand sides; BATCH supports arbitrary timestamped subqueries.
+                    assertQuery(query).fails(query.indexOf("HORIZON"), "right-hand side of HORIZON JOIN can only be a table with an optional filter");
+                } else {
+                    // The batch engine reads any right-hand side. Each trade finds its quote, whose price is NULL as the
+                    // window of the WINDOW JOIN is empty.
+                    assertQuery(query).noRandomAccess().expectSize().returns("""
+                            c\tmatches\tsum
+                            2\t2\tnull
+                            """);
+                }
             }
         });
     }
@@ -6387,6 +6523,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                     assertQuery("SELECT side, offset, avg(q.price) avg_q" + (hasMultipleSlaves ? ", avg(r.price) avg_r" : "") + from)
                             .inferRandomAccess().expectSize()
                             .withPlanContaining((isParallel ? "Async " : "") + (hasMultipleSlaves ? "Multi " : "") + "Horizon Join", "slave filter")
+                            .withBatchPlanContaining("Horizon Join", "filter: side = 'bid' AND offset = 7")
                             .returns("side\toffset\tavg_q" + (hasMultipleSlaves ? "\tavg_r" : "") + "\nbuy\t0\t10.0" + (hasMultipleSlaves ? "\t10.0" : "") + "\n");
                     assertQuery("SELECT q.side, avg(q.price)" + from).fails(7, "Invalid column: q.side");
                 }
@@ -6406,7 +6543,16 @@ public class HorizonJoinTest extends AbstractCairoTest {
             final ObjList<String> projections = new ObjList<>("ts, ts2, price", "price, ts2, ts");
             for (boolean isParallel : new boolean[]{false, true}) {
                 sqlExecutionContext.setParallelHorizonJoinEnabled(isParallel);
-                assertQuery(query).fails(query.indexOf("HORIZON"), "right-hand side of HORIZON JOIN can only be a table with an optional filter");
+                if (!isBatchEngine()) {
+                    // LEGACY rejects non-table HORIZON JOIN right-hand sides; BATCH supports arbitrary timestamped subqueries.
+                    assertQuery(query).fails(query.indexOf("HORIZON"), "right-hand side of HORIZON JOIN can only be a table with an optional filter");
+                } else {
+                    // The batch engine sorts the quotes by ts2, so the trade at 15 reads the quote at 10.
+                    assertQuery(query).noRandomAccess().expectSize().returns("""
+                            avg\tcount\tmax
+                            10.0\t1\t1970-01-01T00:00:00.000010Z
+                            """);
+                }
                 for (int i = 0; i < projections.size(); i++) {
                     assertQuery("SELECT avg(q.price) avg_price, count(q.ts) quote_count, max(q.ts2) quote_ts2 "
                             + "FROM trades t HORIZON JOIN ((SELECT " + projections.getQuick(i)
@@ -6443,15 +6589,25 @@ public class HorizonJoinTest extends AbstractCairoTest {
             final String inSubquery = "SELECT avg(q.price) FROM trades t HORIZON JOIN quotes q "
                     + "ON (q.sym IN (SELECT sym FROM trades)) LIST (0s) AS h";
             assertQuery(inSubquery).fails(inSubquery.indexOf("SELECT sym"), "query is not allowed here");
-            // a computed column and a LIMIT keep the right-hand side from reading time frames; a projection
-            // that only renames columns does not, see testHorizonJoinRightFilterRenamedColumns
+            execute("INSERT INTO trades VALUES (20, 'A', 1), (40, 'A', 1)");
+            execute("INSERT INTO quotes VALUES (5, 'A', -1), (10, 'A', 1), (30, 'A', 2)");
+            // a computed column and a LIMIT keep the right-hand side of legacy from reading time frames; a projection
+            // that only renames columns does not, see testHorizonJoinRightFilterRenamedColumns. The batch engine joins
+            // the rows of any side, prices 1 and 2 doubled, and price 1 for both trades.
             final ObjList<String> rhsValues = new ObjList<>(
                     "(SELECT ts, sym, price * 2 AS p FROM quotes WHERE price > 0)",
                     "(SELECT ts, sym, price AS p FROM quotes WHERE price > 0 LIMIT 1)");
+            final ObjList<String> averages = new ObjList<>("3.0", "1.0");
             for (int rhsIndex = 0; rhsIndex < rhsValues.size(); rhsIndex++) {
                 final String rhs = rhsValues.getQuick(rhsIndex);
                 final String query = "SELECT avg(q.p) FROM trades t HORIZON JOIN " + rhs + " q LIST (0s) AS h";
-                assertQuery(query).fails(query.indexOf("HORIZON"), "right-hand side of HORIZON JOIN can only be a table with an optional filter");
+                if (!isBatchEngine()) {
+                    // LEGACY rejects non-table HORIZON JOIN right-hand sides; BATCH supports arbitrary timestamped subqueries.
+                    assertQuery(query).fails(query.indexOf("HORIZON"), "right-hand side of HORIZON JOIN can only be a table with an optional filter");
+                } else {
+                    assertQuery(query).noRandomAccess().expectSize()
+                            .returns("avg\n" + averages.getQuick(rhsIndex) + "\n");
+                }
             }
         });
     }
@@ -6503,6 +6659,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                             .noLeakCheck()
                             .expectSize()
                             .withPlanContaining(horizonJoin, c[1])
+                            .withBatchPlanContaining("Horizon Join", "filter:")
                             .returns("id\tavg\n" + c[2]);
                 }
                 assertQuery("WITH q AS (SELECT a AS x, b AS y, price, ts FROM prices) " +
@@ -6511,12 +6668,14 @@ public class HorizonJoinTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .expectSize()
                         .withPlanContaining(horizonJoin, "slave filter: a=b")
+                        .withBatchPlanContaining("Horizon Join", "filter: a = b")
                         .returns("id\tavg\n1\t3.0\n2\t0.5\n");
                 assertQuery("SELECT t.id, avg(p.px) FROM trades AS t HORIZON JOIN (SELECT a, b, price AS px, ts FROM prices) AS p " +
                         "ON (t.s = p.a AND t.s = p.b) RANGE FROM 0s TO 0s STEP 1s AS h ORDER BY t.id")
                         .noLeakCheck()
                         .expectSize()
                         .withPlanContaining(horizonJoin, "slave filter: a=b")
+                        .withBatchPlanContaining("Horizon Join", "filter: a = b")
                         .returns("id\tavg\n1\t3.0\n2\t0.5\n");
                 // a projected column takes the name of the dropped column b, and price takes b#2, the name
                 // that renameHorizonSlaveColumns() tries first for b, at index 2 of the peeled slave's
@@ -6526,6 +6685,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .expectSize()
                         .withPlanContaining(horizonJoin, "slave filter: b='A'")
+                        .withBatchPlanContaining("Horizon Join", "filter: b = 'A'")
                         .returns("id\tavg\n1\t3.0\n2\t2.0\n");
                 assertQuery("SELECT t.id, avg(p.price), avg(q.price) FROM trades AS t " +
                         "HORIZON JOIN (SELECT a AS x, b AS y, price, ts FROM prices) AS p ON (t.s = p.x AND t.s = p.y) " +
@@ -6534,6 +6694,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .expectSize()
                         .withPlanContaining(multiHorizonJoin, "slave filter: a=b", "slave filter: b='A'")
+                        .withBatchPlanContaining("Horizon Join", "filter: a = b", "filter: b = 'A'")
                         .returns("id\tavg\tavg1\n1\t3.0\t3.0\n2\t0.5\t2.0\n");
                 // a slave that renames columns after one that renames none: each slave reads its own metadata
                 assertQuery("SELECT t.id, avg(q.price), avg(p.price) FROM trades AS t " +
@@ -6543,6 +6704,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .expectSize()
                         .withPlanContaining(multiHorizonJoin, "slave filter: b='A'", "slave filter: a=b")
+                        .withBatchPlanContaining("Horizon Join", "filter: b = 'A'", "filter: a = b")
                         .returns("id\tavg\tavg1\n1\t3.0\t3.0\n2\t2.0\t0.5\n");
                 // one base column under two names, see testHorizonJoinRightSubQueryDuplicatedColumns()
                 assertQuery("SELECT t.id, avg(p.price), count(p.y) FROM trades AS t HORIZON JOIN (SELECT a AS x, a AS y, price, ts FROM prices WHERE b = 'A') AS p " +
@@ -6550,6 +6712,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .expectSize()
                         .withPlanContaining(horizonJoin, "slave filter: b='A'")
+                        .withBatchPlanContaining("Horizon Join", "filter: b = 'A'")
                         .returns("id\tavg\tcount\n1\t3.0\t1\n2\t2.0\t1\n");
                 // a column that the projection drops stays unreadable by name
                 final String sql = "SELECT t.id, avg(p.price) FROM trades AS t HORIZON JOIN (SELECT a AS x, price, ts FROM prices WHERE venue = 'X') AS p " +
@@ -6634,6 +6797,8 @@ public class HorizonJoinTest extends AbstractCairoTest {
                         .expectSize()
                         .withPlanContaining("Horizon Join Projection")
                         .withPlanNotContaining("slave filter", "keyCheck")
+                        .withBatchPlanContaining("Horizon Join", "condition: t.s = p.x AND t.s = p.x")
+                        .withBatchPlanNotContaining("filter:")
                         .returns("""
                                 id\tx\ty\tpx\tprice
                                 1\tA\tA\t3.0\t3.0
@@ -6647,6 +6812,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .expectSize()
                         .withPlanContaining("Horizon Join Projection", "keyCheck: s=v")
+                        .withBatchPlanContaining("Horizon Join", "condition: t.s = p.x AND t.v = p.x")
                         .returns("""
                                 id\tx\ty
                                 1\tA\tA
@@ -6686,6 +6852,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                                 .inferRandomAccess()
                                 .expectSize()
                                 .withPlanContaining(isParallelHorizon ? "Async Horizon Join" : "Horizon Join", "slave filter")
+                                .withBatchPlanContaining("Horizon Join", "filter:")
                                 .returns("avg\n10.0\n");
                     }
                     final ObjList<String> predicateValues = new ObjList<>("false", "1 = 0", "venue = 'ZZZ'", "price > 1000");
@@ -6706,9 +6873,14 @@ public class HorizonJoinTest extends AbstractCairoTest {
                                 .inferRandomAccess()
                                 .expectSize();
                         if (isTrue) {
-                            assertion.withPlanNotContaining("slave filter").returns("count\tavg\n1\t999.0\n");
+                            assertion.withPlanNotContaining("slave filter")
+                                    .withBatchPlanContaining("Horizon Join")
+                                    .withBatchPlanNotContaining("filter:")
+                                    .returns("count\tavg\n1\t999.0\n");
                         } else {
-                            assertion.withPlanContaining("slave filter: false").returns("count\tavg\n0\tnull\n");
+                            assertion.withPlanContaining("slave filter: false")
+                                    .withBatchPlanContaining("Horizon Join", "Empty Scan")
+                                    .returns("count\tavg\n0\tnull\n");
                         }
                     }
                     final ObjList<BindVarTuple> boolCases = new ObjList<>();
@@ -6785,6 +6957,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                                     assertQuery(query).withEngine(engine).withContext(context).noLeakCheck()
                                             .inferRandomAccess().expectSize().withPlanContaining((isParallel ? "Async " : "")
                                                     + (hasMultipleSlaves ? "Multi " : "") + "Horizon Join", "slave filter")
+                                            .withBatchPlanContaining("Horizon Join", "filter: tag ~")
                                             .returns(expected);
                                 }
                             }
@@ -6818,6 +6991,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                         LIST (-1s, 0s, 1s) AS h
                         """).noRandomAccess().expectSize()
                         .withPlanContaining("Interval forward scan", "slave filter")
+                        .withBatchPlanContaining("Horizon Join", "Interval Scan", "filter: venue = 'A'")
                         .returns("avg\n10.0\n");
                 assertQuery("""
                         SELECT count(), count(q.price), avg(q.price) FROM trades t
@@ -6825,6 +6999,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                         LIST (0s) AS h
                         """).noRandomAccess().expectSize()
                         .withPlanContaining("slave filter: false")
+                        .withBatchPlanContaining("Horizon Join", "Empty Scan")
                         .returns("count\tcount1\tavg\n1\t0\tnull\n");
                 assertQuery("""
                         SELECT avg(q.price) FROM trades t
@@ -6842,6 +7017,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                         HORIZON JOIN quotes q ON (q.venue = 'A') LIST (0s) AS h
                         """).noRandomAccess().expectSize()
                         .withPlanContaining("Horizon Join").withPlanNotContaining("Async")
+                        .withBatchPlanContaining("Horizon Join", "filter: q.venue = 'A'")
                         .returns("count_distinct\tavg\n1\t50.0\n");
             }
         });
@@ -6849,6 +7025,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
 
     @Test
     public void testHorizonJoinRightFilterWorkerCursorClose() throws Exception {
+        Overrides.assumeLegacyEngine("tests legacy AsyncHorizonJoin per-worker Java filter cloning of non-thread-safe functions via TestWorkerCloneFunctionFactory; batch runs non-thread-safe host functions single-threaded");
         assertMemoryLeak(() -> {
             setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 16 * 1024 * 1024L);
             setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 16);
@@ -6921,10 +7098,17 @@ public class HorizonJoinTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE s AS (SELECT x v, (x * 43_200_000_000)::TIMESTAMP ts, (x * 43_200_000_000 + 172_800_000_000)::TIMESTAMP ts2 FROM long_sequence(10)) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE m AS (SELECT x l, (x * 43_200_000_000 + 100_000_000_000)::TIMESTAMP ts FROM long_sequence(10)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE s2 AS (SELECT v, ts, ts2 FROM s) TIMESTAMP(ts2) PARTITION BY DAY");
             final String sql = "SELECT h.offset, count(x.v) n FROM m HORIZON JOIN (s TIMESTAMP(ts2)) x LIST (0s, 12h) AS h";
             for (boolean isParallel : new boolean[]{false, true}) {
                 sqlExecutionContext.setParallelHorizonJoinEnabled(isParallel);
-                assertQuery(sql).noLeakCheck().fails(sql.indexOf("HORIZON"), "right-hand side of HORIZON JOIN can only be a table with an optional filter");
+                // the batch engine sorts s by ts2, and legacy joins its rows stored by ts2
+                assertBatchSortsJoinSide(
+                        sql,
+                        sql.indexOf("HORIZON"),
+                        "right-hand side of HORIZON JOIN can only be a table with an optional filter",
+                        "SELECT h.offset, count(x.v) n FROM m HORIZON JOIN s2 x LIST (0s, 12h) AS h"
+                );
             }
         });
     }
@@ -7151,13 +7335,20 @@ public class HorizonJoinTest extends AbstractCairoTest {
             executeWithRewriteTimestamp("CREATE TABLE trades (ts #TIMESTAMP, sym SYMBOL, qty LONG) TIMESTAMP(ts)", leftTableTimestampType.getTypeName());
             executeWithRewriteTimestamp("CREATE TABLE prices (ts #TIMESTAMP, sym SYMBOL, price DOUBLE) TIMESTAMP(ts)", rightTableTimestampType.getTypeName());
 
-            assertQuery("SELECT avg(p.price) " +
+            execute("INSERT INTO trades VALUES ('2024-01-01T00:00:02Z', 'A', 1), ('2024-01-01T00:00:03Z', 'A', 0), ('2024-01-01T00:00:04Z', 'B', 2)");
+            execute("INSERT INTO prices VALUES ('2024-01-01T00:00:01Z', 'A', 10), ('2024-01-01T00:00:01Z', 'B', 30), ('2024-01-01T00:00:05Z', 'A', 50)");
+            final String query = "SELECT avg(p.price) " +
                     "FROM trades AS t " +
-                    "HORIZON JOIN (SELECT * FROM prices LIMIT 100) AS p ON (t.sym = p.sym) " +
+                    "HORIZON JOIN %s AS p ON (t.sym = p.sym) " +
                     "RANGE FROM 0s TO 0s STEP 1s AS h " +
-                    "WHERE t.qty > 0")
-                    .noLeakCheck()
-                    .fails(37, "right-hand side of HORIZON JOIN can only be a table with an optional filter");
+                    "WHERE t.qty > 0";
+            // the LIMIT keeps every price, so the batch engine, which joins any right-hand side, returns the join of the tables
+            assertBatchSortsJoinSide(
+                    query.formatted("(SELECT * FROM prices LIMIT 100)"),
+                    37,
+                    "right-hand side of HORIZON JOIN can only be a table with an optional filter",
+                    query.formatted("prices")
+            );
         });
     }
 
@@ -7239,7 +7430,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                 planSink.clear();
                 CursorPrinter.println(cursor, planFactory.getMetadata(), planSink);
             }
-            TestUtils.assertContains(planSink, getHorizonJoinPlanType());
+            TestUtils.assertContains(planSink, isBatchEngine() ? "Horizon Join" : getHorizonJoinPlanType());
 
             // Verify results
             assertQuery(sql)
@@ -7286,6 +7477,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .timestamp("x")
                     .withPlanContaining("Filter filter: dateadd('s',1,ts)<2024-01-01T00:00:05", getHorizonJoinPlanType())
+                    .withBatchPlanContaining("Filter", "filter: dateadd('s', 1, ts) < '2024-01-01T00:00:05'::", "Horizon Join")
                     .returns(firstFourSeconds);
             assertQuery("""
                     SELECT * FROM (
@@ -7304,6 +7496,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .timestamp("x")
                     .withPlanContaining("Filter filter: dateadd('s',1,ts)<2024-01-01T00:00:05", getMultiHorizonJoinPlanType())
+                    .withBatchPlanContaining("Filter", "filter: dateadd('s', 1, ts) < '2024-01-01T00:00:05'::", "Horizon Join")
                     .returns(firstFourSeconds);
             // the horizon timestamp as the key
             assertQuery("""
@@ -7425,18 +7618,21 @@ public class HorizonJoinTest extends AbstractCairoTest {
                         .noRandomAccess()
                         .expectSize()
                         .withPlanContaining(plan)
+                        .withBatchPlanContaining("Horizon Join", "Union All")
                         .returns("a\n" + projectionRows + "0.0\n");
                 assertQuery("SELECT a FROM (" + other + " UNION ALL " + projection + ")")
                         .noLeakCheck()
                         .noRandomAccess()
                         .expectSize()
                         .withPlanContaining(plan)
+                        .withBatchPlanContaining("Horizon Join", "Union All")
                         .returns("a\n0.0\n" + projectionRows);
                 assertQuery("SELECT a FROM (" + other + " UNION ALL " + projection + " UNION ALL " + other + ")")
                         .noLeakCheck()
                         .noRandomAccess()
                         .expectSize()
                         .withPlanContaining(plan)
+                        .withBatchPlanContaining("Horizon Join", "Union All")
                         .returns("a\n0.0\n" + projectionRows + "0.0\n");
                 // an outer aggregate, with and without a key and a filter
                 for (String union : new String[]{projection + " UNION ALL " + other, other + " UNION ALL " + projection}) {
@@ -7445,6 +7641,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                             .noRandomAccess()
                             .expectSize()
                             .withPlanContaining(plan)
+                            .withBatchPlanContaining("Horizon Join", "Union All")
                             .returns("""
                                     c\ts
                                     9\t280.0
@@ -7453,6 +7650,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                             .noLeakCheck()
                             .expectSize()
                             .withPlanContaining(plan)
+                            .withBatchPlanContaining("Horizon Join", "Union All")
                             .returns("""
                                     sym\ts
                                     A\t120.0
@@ -7465,6 +7663,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                             .noRandomAccess()
                             .expectSize()
                             .withPlanContaining(plan)
+                            .withBatchPlanContaining("Horizon Join", "Union All")
                             .returns("""
                                     s
                                     120.0
@@ -7475,6 +7674,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                             .noRandomAccess()
                             .expectSize()
                             .withPlanContaining(plan)
+                            .withBatchPlanContaining("Horizon Join", "Union All")
                             .returns("""
                                     c\ts
                                     9\t280.0
@@ -7494,6 +7694,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                                 .noRandomAccess()
                                 .expectSize()
                                 .withPlanContaining(plan)
+                                .withBatchPlanContaining("Horizon Join", "Union All")
                                 .returns("""
                                         c\ts
                                         9\t280.0
@@ -7526,6 +7727,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("keys: [s,sym]")
+                    .withBatchPlanContaining("Group By", "AS s, t.sym", "Horizon Join")
                     .returns("""
                             c\ts
                             6\t220.0
@@ -7577,6 +7779,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("keys: [sym,offset]")
+                    .withBatchPlanContaining("Group By", "keys: [t.sym, h.offset]", "Horizon Join")
                     .returns("""
                             c\ts
                             6\t220.0
@@ -7843,6 +8046,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                         .noRandomAccess()
                         .expectSize()
                         .withPlanContaining(isParallel ? "Horizon Join Projection workers: 1 offsets: 2" : "Horizon Join Projection offsets: 2")
+                        .withBatchPlanContaining("Asof Join Frame Lookup", "Horizon Join")
                         .returns("""
                                 a\tprice
                                 10.0\t10.0
@@ -7938,6 +8142,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining(getHorizonJoinPlanType())
+                    .withBatchPlanContaining("Horizon Join", "condition: t.sym = p.sym AND t.region = p.region")
                     .returns("""
                             avg
                             102.5
@@ -7959,6 +8164,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining(getHorizonJoinPlanType())
+                    .withBatchPlanContaining("Horizon Join", "condition: t.sym = p.sym AND t.region = p.region")
                     .returns("""
                             sec_offs\tregion\tavg
                             0\tEU\t105.0
@@ -9562,6 +9768,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                             "        PageFrame\n" +
                             "            Row forward scan\n" +
                             "            Frame forward scan on: prices\n")
+                    .withBatchPlanContaining("Sort", "Group By", "Horizon Join", "offsets: [0s, 1s, 2s]", "condition: t.sym = p.sym")
                     .returns("""
                             sec_offs\tavg
                             0\t20.0
@@ -10662,8 +10869,15 @@ public class HorizonJoinTest extends AbstractCairoTest {
             ) {
                 CursorPrinter.println(cursor, planFactory.getMetadata(), planSink);
             }
-            TestUtils.assertContains(planSink, getMultiHorizonJoinPlanType());
-            TestUtils.assertContains(planSink, "tables: 2");
+            if (isBatchEngine()) {
+                // BATCH renders multi-slave Horizon Join in tabular format referencing both bids and asks.
+                TestUtils.assertContains(planSink, "Horizon Join");
+                TestUtils.assertContains(planSink, "bids");
+                TestUtils.assertContains(planSink, "asks");
+            } else {
+                TestUtils.assertContains(planSink, getMultiHorizonJoinPlanType());
+                TestUtils.assertContains(planSink, "tables: 2");
+            }
 
             assertQuery(sql)
                     .noLeakCheck()
@@ -10725,8 +10939,15 @@ public class HorizonJoinTest extends AbstractCairoTest {
             ) {
                 CursorPrinter.println(cursor, planFactory.getMetadata(), planSink);
             }
-            TestUtils.assertContains(planSink, getMultiHorizonJoinPlanType());
-            TestUtils.assertContains(planSink, "tables: 2");
+            if (isBatchEngine()) {
+                // BATCH renders multi-slave Horizon Join in tabular format referencing both bids and asks.
+                TestUtils.assertContains(planSink, "Horizon Join");
+                TestUtils.assertContains(planSink, "bids");
+                TestUtils.assertContains(planSink, "asks");
+            } else {
+                TestUtils.assertContains(planSink, getMultiHorizonJoinPlanType());
+                TestUtils.assertContains(planSink, "tables: 2");
+            }
 
             assertQuery(sql)
                     .noLeakCheck()
@@ -12390,13 +12611,21 @@ public class HorizonJoinTest extends AbstractCairoTest {
             executeWithRewriteTimestamp("CREATE TABLE bids (ts #TIMESTAMP, sym SYMBOL, bid DOUBLE) TIMESTAMP(ts)", rightTableTimestampType.getTypeName());
             executeWithRewriteTimestamp("CREATE TABLE asks (ts #TIMESTAMP, sym SYMBOL, ask DOUBLE) TIMESTAMP(ts)", rightTableTimestampType.getTypeName());
 
-            assertQuery("SELECT avg(b.bid), avg(a.ask) " +
+            execute("INSERT INTO trades VALUES ('2024-01-01T00:00:02Z', 'A', 1), ('2024-01-01T00:00:04Z', 'B', 2)");
+            execute("INSERT INTO bids VALUES ('2024-01-01T00:00:01Z', 'A', 10), ('2024-01-01T00:00:01Z', 'B', 30)");
+            execute("INSERT INTO asks VALUES ('2024-01-01T00:00:01Z', 'A', 12), ('2024-01-01T00:00:03Z', 'B', 34), ('2024-01-01T00:00:05Z', 'A', 50)");
+            final String query = "SELECT avg(b.bid), avg(a.ask) " +
                     "FROM trades AS t " +
                     "HORIZON JOIN bids AS b ON (t.sym = b.sym) " +
-                    "HORIZON JOIN (SELECT * FROM asks LIMIT 100) AS a ON (t.sym = a.sym) " +
-                    "LIST (0) AS h")
-                    .noLeakCheck()
-                    .fails(89, "right-hand side of HORIZON JOIN can only be a table with an optional filter");
+                    "HORIZON JOIN %s AS a ON (t.sym = a.sym) " +
+                    "LIST (0) AS h";
+            // the LIMIT keeps every ask, so the batch engine, which joins any right-hand side, returns the join of the tables
+            assertBatchSortsJoinSide(
+                    query.formatted("(SELECT * FROM asks LIMIT 100)"),
+                    89,
+                    "right-hand side of HORIZON JOIN can only be a table with an optional filter",
+                    query.formatted("asks")
+            );
         });
     }
 
@@ -12567,6 +12796,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining(getMultiHorizonJoinPlanType())
+                    .withBatchPlanContaining("Horizon Join", "condition: t.sym = p.sym AND t.region = p.region", "condition: t.sym = m.sym")
                     .returns("""
                             avg\tavg1
                             102.5\t1.0
@@ -12589,6 +12819,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining(getMultiHorizonJoinPlanType())
+                    .withBatchPlanContaining("Horizon Join", "condition: t.sym = m.sym", "condition: t.sym = p.sym AND t.region = p.region")
                     .returns("""
                             region\tavg\tavg1
                             EU\t1.0\t105.0
@@ -12958,6 +13189,8 @@ public class HorizonJoinTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: quotes
                                 """)
+                        .withBatchPlanContaining("Splice Join", "Limit", "Filter", "Index Scan", "covering index: sym")
+                        .withBatchPlanNotContaining("Sort")
                         .returns(limitedRows);
                 // A negative LIMIT over a multi-key covering index stays outside Async Filter, since multi-key
                 // covering indexes serve no reverse page frames.
@@ -12966,12 +13199,16 @@ public class HorizonJoinTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .withPlanContaining("Limit value: -2", "Async Filter workers: 1", "CoveringIndex on: sym")
+                        .withBatchPlanContaining("Splice Join", "Limit", "limit: -2", "Filter", "Index Scan", "covering index: sym")
+                        .withBatchPlanNotContaining("Sort")
                         .returns(queryResult(splice.formatted(multiKeyNegLimited.formatted("trades"))));
                 assertQuery(splice.formatted(excepted.formatted("ci")))
                         .noLeakCheck()
                         .noRandomAccess()
                         .withPlanContaining("Except", "Async Filter workers: 1\n              filter: rnd_double()<2\n                CoveringIndex")
                         .withPlanNotContaining("keys: [ts]")
+                        .withBatchPlanContaining("Splice Join", "Hash Anti Join", "Filter", "Index Scan", "covering index: sym")
+                        .withBatchPlanNotContaining("Sort")
                         .returns(exceptedRows);
             }
             sqlExecutionContext.setParallelFilterEnabled(false);
@@ -12979,11 +13216,15 @@ public class HorizonJoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Limit", "Filter filter: rnd_double()<2", "Encode sort\n", "keys: [ts]", "CoveringIndex")
+                    .withBatchPlanContaining("Splice Join", "Limit", "Filter", "Index Scan", "covering index: sym")
+                    .withBatchPlanNotContaining("Sort")
                     .returns(limitedRows);
             assertQuery(splice.formatted(excepted.formatted("ci")))
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Except", "Filter filter: rnd_double()<2", "Encode sort\n", "keys: [ts]", "CoveringIndex")
+                    .withBatchPlanContaining("Splice Join", "Hash Anti Join", "Filter", "Index Scan", "covering index: sym")
+                    .withBatchPlanNotContaining("Sort")
                     .returns(exceptedRows);
             sqlExecutionContext.setParallelFilterEnabled(true);
 
@@ -13004,6 +13245,8 @@ public class HorizonJoinTest extends AbstractCairoTest {
                         .sizeMayVary()
                         .withPlanContaining("Horizon Join", master[2], "Encode sort\n", "keys: [ts]", "CoveringIndex")
                         .withPlanNotContaining("Async Horizon Join")
+                        .withBatchPlanContaining("Horizon Join", "Index Scan", "covering index: sym")
+                        .withBatchPlanNotContaining("keys: [ts]")
                         .returns("offset\tsym\tc\tsp\tab\n" +
                                 "0\tA\t3\t" + master[3] + "\t102.0\n" +
                                 oneSecond + "\tA\t3\t" + master[3] + "\t103.0\n");
@@ -13145,8 +13388,13 @@ public class HorizonJoinTest extends AbstractCairoTest {
     }
 
     private void assertHorizonJoinFactory(String sql, Class<? extends RecordCursorFactory> factoryClass) throws Exception {
-        try (RecordCursorFactory factory = select(sql)) {
-            TestUtils.assertFactoryInTree(factory, factoryClass, sql);
+        if (!isBatchEngine()) {
+            // LEGACY checks the exact HorizonJoin* RecordCursorFactory class; BATCH verifies Horizon Join in EXPLAIN.
+            try (RecordCursorFactory factory = select(sql)) {
+                TestUtils.assertFactoryInTree(factory, factoryClass, sql);
+            }
+        } else {
+            assertQuery(sql).noLeakCheck().assertsPlanContaining("Horizon Join");
         }
     }
 
@@ -13167,6 +13415,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                 .expectSize()
                 .withPlanContaining(serialPlan)
                 .withPlanNotContaining("Async", "workers:")
+                .withBatchPlanContaining("Horizon Join", "condition: t.k = q.sym")
                 .returns(expected);
         assertSqlCursors(query.replace("#M", symbolMaster), sql);
     }
@@ -13290,9 +13539,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
     }
 
     private void assertHorizonJoinTimestampOverflow(String sql, Class<? extends RecordCursorFactory> factoryClass) throws Exception {
-        try (RecordCursorFactory factory = select(sql)) {
-            TestUtils.assertFactoryInTree(factory, factoryClass, sql);
-        }
+        assertHorizonJoinFactory(sql, factoryClass);
         final CairoException e = Assert.assertThrows(CairoException.class, () -> assertExceptionNoLeakCheck(sql));
         Assert.assertFalse(e.isCritical());
         Assert.assertEquals(0, e.getPosition());
@@ -13392,12 +13639,15 @@ public class HorizonJoinTest extends AbstractCairoTest {
                 final QueryAssertion oneJoin = assertQuery(
                         "SELECT t.id, avg(p.pid) FROM t HORIZON JOIN p ON (" + on + ") RANGE FROM 0s TO 0s STEP 1s AS h ORDER BY t.id"
                 ).noLeakCheck().expectSize();
-                (parallel ? oneJoin.withPlanContaining("Async Horizon Join") : oneJoin.withPlanNotContaining("Async")).returns(expected);
+                (parallel ? oneJoin.withPlanContaining("Async Horizon Join") : oneJoin.withPlanNotContaining("Async"))
+                        .withBatchPlanContaining("Horizon Join")
+                        .returns(expected);
                 final QueryAssertion twoJoins = assertQuery(
                         "SELECT t.id, avg(p.pid), avg(q.pid) FROM t HORIZON JOIN p ON (" + on + ") HORIZON JOIN p AS q ON ("
                                 + on.replace("p.", "q.") + ") RANGE FROM 0s TO 0s STEP 1s AS h ORDER BY t.id"
                 ).noLeakCheck().expectSize();
                 (parallel ? twoJoins.withPlanContaining("Async Multi Horizon Join") : twoJoins.withPlanContaining("Multi Horizon Join").withPlanNotContaining("Async"))
+                        .withBatchPlanContaining("Horizon Join")
                         .returns(expectedTwoJoins.toString());
             }
         }
@@ -13447,6 +13697,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                         .noRandomAccess()
                         .expectSize()
                         .withPlanContaining(keyCheck)
+                        .withBatchPlanContaining("Horizon Join", "offsets: [-2m, 0s, 1m]")
                         .returns(rowsExpected);
                 assertHorizonJoinFactory(notKeyed, notKeyedClass);
                 assertQuery(notKeyed)
@@ -13454,6 +13705,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                         .noRandomAccess()
                         .expectSize()
                         .withPlanContaining(keyCheck)
+                        .withBatchPlanContaining("Horizon Join", "offsets: [-2m, 0s, 1m]")
                         .returns(notKeyedExpected);
                 if (!isEveryFactory) {
                     continue;
@@ -13464,12 +13716,14 @@ public class HorizonJoinTest extends AbstractCairoTest {
                         .noRandomAccess()
                         .expectSize()
                         .withPlanContaining(keyCheck)
+                        .withBatchPlanContaining("Horizon Join", "offsets: [-2m, 0s, 1m]")
                         .returns(multiRowsExpected);
                 assertHorizonJoinFactory(keyed, isParallel ? AsyncHorizonJoinRecordCursorFactory.class : HorizonJoinRecordCursorFactory.class);
                 assertQuery(keyed)
                         .noLeakCheck()
                         .expectSize()
                         .withPlanContaining(keyCheck)
+                        .withBatchPlanContaining("Horizon Join", "offsets: [-2m, 0s, 1m]")
                         .returns(keyedExpected);
                 assertHorizonJoinFactory(filtered, notKeyedClass);
                 assertQuery(filtered)
@@ -13477,12 +13731,14 @@ public class HorizonJoinTest extends AbstractCairoTest {
                         .noRandomAccess()
                         .expectSize()
                         .withPlanContaining("slave filter", keyCheck)
+                        .withBatchPlanContaining("Horizon Join", "offsets: [-2m, 0s, 1m]", "filter:")
                         .returns(filteredExpected);
                 assertHorizonJoinFactory(multi, isParallel ? AsyncMultiHorizonJoinRecordCursorFactory.class : MultiHorizonJoinRecordCursorFactory.class);
                 assertQuery(multi)
                         .noLeakCheck()
                         .expectSize()
                         .withPlanContaining(keyCheck)
+                        .withBatchPlanContaining("Horizon Join", "offsets: [-2m, 0s, 1m]")
                         .returns(multiExpected);
             } catch (AssertionError e) {
                 throw new AssertionError(message + (isParallel ? ", parallel" : ", serial") + ": " + e.getMessage(), e);
@@ -13506,7 +13762,8 @@ public class HorizonJoinTest extends AbstractCairoTest {
                 try {
                     final QueryAssertion assertion = assertQuery(sql).noLeakCheck().expectSize();
                     if (planFragments.length > 0) {
-                        assertion.withPlanContaining(planFragments);
+                        assertion.withPlanContaining(planFragments)
+                                .withBatchPlanContaining("Horizon Join");
                     }
                     assertion.returns(expected);
                 } catch (AssertionError e) {
@@ -13519,6 +13776,10 @@ public class HorizonJoinTest extends AbstractCairoTest {
     // Tells from the atoms of the parallel factories whether the key of prices p compares symbol ids:
     // only then do the lookups copy the left-hand key from a SymbolTranslatingRecord.
     private void assertSymbolIdKeys(String onClause, boolean isSymbolId) throws Exception {
+        if (isBatchEngine()) {
+            // Legacy-only internal atom inspection (AsyncHorizonJoinNotKeyedRecordCursorFactory / SymbolTranslatingRecord).
+            return;
+        }
         final String single = "SELECT count() FROM trades t HORIZON JOIN prices p ON (" + onClause + ") LIST (0s) AS h";
         try (RecordCursorFactory factory = select(single)) {
             final AsyncHorizonJoinNotKeyedRecordCursorFactory horizon = findFactoryInTree(factory, AsyncHorizonJoinNotKeyedRecordCursorFactory.class);
@@ -13899,6 +14160,16 @@ public class HorizonJoinTest extends AbstractCairoTest {
         return String.valueOf(getSecondsDivisor());
     }
 
+    private String queryLegacyResult(String query) throws SqlException {
+        final QueryEngine previous = sqlExecutionContext.getQueryEngine();
+        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+        try {
+            return queryResult(query);
+        } finally {
+            sqlExecutionContext.setQueryEngine(previous);
+        }
+    }
+
     private String queryResult(String query) throws SqlException {
         final StringSink result = new StringSink();
         printSql(query, result);
@@ -13932,9 +14203,12 @@ public class HorizonJoinTest extends AbstractCairoTest {
                             final String prefix = hasGroupKeys ? "0\t" : "";
                             final String expected = header + prefix + "10.0" + (hasMultipleSlaves ? "\t10.0" : "") + "\n";
                             try (RecordCursorFactory factory = select(query)) {
-                                Assert.assertEquals((isParallel ? "Async" : "") + (hasMultipleSlaves ? "Multi" : "")
-                                                + "HorizonJoin" + (hasGroupKeys ? "" : "NotKeyed") + "RecordCursorFactory",
-                                        factory.getBaseFactory().getClass().getSimpleName());
+                                if (!isBatchEngine()) {
+                                    // LEGACY verifies exact serial/async HorizonJoin*RecordCursorFactory subclass name.
+                                    Assert.assertEquals((isParallel ? "Async" : "") + (hasMultipleSlaves ? "Multi" : "")
+                                                    + "HorizonJoin" + (hasGroupKeys ? "" : "NotKeyed") + "RecordCursorFactory",
+                                            factory.getBaseFactory().getClass().getSimpleName());
+                                }
                                 new QueryAssertion(engine, factory).withContext(sqlExecutionContext).inferRandomAccess().expectSize()
                                         .returns(isCachedHit ? expected
                                                 : header + prefix + "null" + (hasMultipleSlaves ? "\tnull" : "") + "\n");

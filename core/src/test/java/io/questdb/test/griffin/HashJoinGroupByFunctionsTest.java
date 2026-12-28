@@ -69,6 +69,7 @@ import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cairo.Overrides;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
@@ -87,6 +88,7 @@ public class HashJoinGroupByFunctionsTest extends AbstractCairoTest {
 
     @Test
     public void testBindRebindingAndDictionaryReplacement() throws Exception {
+        Overrides.assumeLegacyEngine("Fixture drives legacy PageFrameCursor-based HashJoinGroupByFunctions directly");
         assertMemoryLeak(() -> {
             createTables();
             bindVariableService.setDouble(0, 2);
@@ -108,6 +110,7 @@ public class HashJoinGroupByFunctionsTest extends AbstractCairoTest {
 
     @Test
     public void testEmptyBuildAndNullSymbols() throws Exception {
+        Overrides.assumeLegacyEngine("Fixture drives legacy PageFrameCursor-based HashJoinGroupByFunctions directly");
         assertMemoryLeak(() -> {
             createTables();
             String sql = AGGREGATES + OUTER;
@@ -196,6 +199,7 @@ public class HashJoinGroupByFunctionsTest extends AbstractCairoTest {
 
     @Test
     public void testLoopingSinkForEverySlot() throws Exception {
+        Overrides.assumeLegacyEngine("Fixture drives legacy PageFrameCursor-based HashJoinGroupByFunctions directly");
         assertMemoryLeak(() -> {
             createTables();
             // RecordSinkFactory returns no class for the looping sink; every slot still needs a sink.
@@ -237,6 +241,7 @@ public class HashJoinGroupByFunctionsTest extends AbstractCairoTest {
 
     @Test
     public void testOriginalExpressionsAndParentInitialization() throws Exception {
+        Overrides.assumeLegacyEngine("Fixture drives legacy PageFrameCursor-based HashJoinGroupByFunctions directly");
         assertMemoryLeak(() -> {
             createTables();
             String sql = AGGREGATES + INNER
@@ -252,6 +257,7 @@ public class HashJoinGroupByFunctionsTest extends AbstractCairoTest {
 
     @Test
     public void testOwnerWithoutWorkers() throws Exception {
+        Overrides.assumeLegacyEngine("Fixture drives legacy PageFrameCursor-based HashJoinGroupByFunctions directly");
         assertMemoryLeak(() -> {
             createTables();
             String sql = AGGREGATES + OUTER;
@@ -264,6 +270,7 @@ public class HashJoinGroupByFunctionsTest extends AbstractCairoTest {
 
     @Test
     public void testOuterFiltersAndCounts() throws Exception {
+        Overrides.assumeLegacyEngine("Fixture drives legacy PageFrameCursor-based HashJoinGroupByFunctions directly");
         assertMemoryLeak(() -> {
             createTables();
             for (String predicate : new String[]{"p.installed_kwp is null", "p.installed_kwp = 42", "p.country in ('ES','IT')", "p.country is null"}) {
@@ -289,6 +296,7 @@ public class HashJoinGroupByFunctionsTest extends AbstractCairoTest {
 
     @Test
     public void testProjectionAboveJoinAndFilterOnlyPayload() throws Exception {
+        Overrides.assumeLegacyEngine("Fixture drives legacy PageFrameCursor-based HashJoinGroupByFunctions directly");
         assertMemoryLeak(() -> {
             createTables();
             String sql = "select yr, sum(e) energy from (select year(r.reading_ts) yr, r.energy_kwh e, p.installed_kwp capacity"
@@ -303,6 +311,7 @@ public class HashJoinGroupByFunctionsTest extends AbstractCairoTest {
 
     @Test
     public void testPrunedReorderedNormalizedRight() throws Exception {
+        Overrides.assumeLegacyEngine("Fixture drives legacy PageFrameCursor-based HashJoinGroupByFunctions directly");
         assertMemoryLeak(() -> {
             createTables();
             String probe = "select energy_kwh e, reading_ts ts, plant_id id, irradiance_wm2 irr from r";
@@ -337,6 +346,7 @@ public class HashJoinGroupByFunctionsTest extends AbstractCairoTest {
 
     @Test
     public void testProbeSymbolsWithReorderedProjection() throws Exception {
+        Overrides.assumeLegacyEngine("Fixture drives legacy PageFrameCursor-based HashJoinGroupByFunctions directly");
         assertMemoryLeak(() -> {
             createTables();
             execute("alter table r add column tag symbol");
@@ -351,6 +361,7 @@ public class HashJoinGroupByFunctionsTest extends AbstractCairoTest {
 
     @Test
     public void testSlotRecordsKeepIndependentSymbolsAndMissState() throws Exception {
+        Overrides.assumeLegacyEngine("Fixture drives legacy PageFrameCursor-based HashJoinGroupByFunctions directly");
         assertMemoryLeak(() -> {
             createTables();
             try (Fixture fixture = new Fixture(AGGREGATES + OUTER);
@@ -402,6 +413,7 @@ public class HashJoinGroupByFunctionsTest extends AbstractCairoTest {
 
     @Test
     public void testTypedJoinedGettersAndOuterNulls() throws Exception {
+        Overrides.assumeLegacyEngine("Fixture drives legacy PageFrameCursor-based HashJoinGroupByFunctions directly");
         assertMemoryLeak(() -> {
             createTables();
             execute("create table typed (id int, b boolean, y byte, s short, c char, i int, l long, d date, t timestamp, n timestamp_ns, f float, v double, sym symbol)");

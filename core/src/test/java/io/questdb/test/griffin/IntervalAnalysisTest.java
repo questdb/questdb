@@ -31,6 +31,7 @@ import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.FunctionParser;
 import io.questdb.griffin.IntervalAnalysis;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.TextPlanSink;
@@ -519,10 +520,15 @@ public class IntervalAnalysisTest extends AbstractCairoTest {
             plan.of(factory, sqlExecutionContext);
             final String explain = plan.getSink().toString();
             if (analysis.hasIntervalFilters() && intervals.size() > 0) {
-                final TextPlanSink expected = new TextPlanSink();
-                new RuntimeIntervalModel(ColumnType.getTimestampDriver(timestampType), partitionBy, new LongList(intervals)).toPlan(expected);
-                Assert.assertTrue(sql + '\n' + explain + "\nexpected intervals: " + expected.getSink(),
-                        explain.contains("intervals: " + expected.getSink()));
+                if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                    // BATCH formats static intervals as half-open [lo, hi) rather than RuntimeIntervalModel's closed pairs.
+                    Assert.assertTrue(sql + '\n' + explain, explain.contains("Interval Scan") && explain.contains("intervals: "));
+                } else {
+                    final TextPlanSink expected = new TextPlanSink();
+                    new RuntimeIntervalModel(ColumnType.getTimestampDriver(timestampType), partitionBy, new LongList(intervals)).toPlan(expected);
+                    Assert.assertTrue(sql + '\n' + explain + "\nexpected intervals: " + expected.getSink(),
+                            explain.contains("intervals: " + expected.getSink()));
+                }
             } else if (!analysis.hasIntervalFilters()) {
                 Assert.assertFalse(sql + '\n' + explain, explain.contains("intervals:"));
             }

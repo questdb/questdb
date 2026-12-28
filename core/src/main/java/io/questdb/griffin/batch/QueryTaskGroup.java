@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.batch;
 
+import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.async.AsyncQueryProgressState;
@@ -32,33 +33,64 @@ import io.questdb.cairo.sql.async.QueryParallelOwnerLoop;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.mp.continuation.Fiber;
 import io.questdb.mp.continuation.FiberDispatchContext;
+import io.questdb.mp.continuation.FiberRuntimeState;
 import io.questdb.mp.continuation.FiberTask;
 import io.questdb.mp.continuation.LaunchResult;
 import io.questdb.mp.continuation.TaskWait;
+import io.questdb.std.Misc;
+import io.questdb.std.datetime.NanosecondClock;
 import org.jetbrains.annotations.Nullable;
 
-import java.util.concurrent.atomic.AtomicInteger;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 
 /**
  * The tasks of an execution that run on fibers of the query's runtime, see {@link QueryParallelFiberDispatcher},
- * while their owner runs on its own thread those that are ready: the drivers of a segment, see {@link DriverSegment},
- * and the tasks of an operator's independent items of work, see {@link BatchPartitionTasks}. Each execution binds the
- * group to the dispatcher of its engine, see {@link #bind}; the group launches its tasks, and handles a task the
- * runtime does not run by one rule, see {@link #refuse}. The owner helps the tasks that are ready, see {@link #help},
- * and waits for their progress through one {@link ProgressWait}.
+ * while their owner runs on its own thread those that are ready: the drivers of a segment, see {@link DriverSegment}.
+ * Each execution binds the group to the dispatcher of its engine, see {@link #bind}; the group launches its tasks, and
+ * handles a task the runtime does not run by one rule, see {@link #refuse}. The owner helps the tasks that are ready, see
+ * {@link #help}, and waits for their progress through one {@link ProgressWait}.
  */
 abstract class QueryTaskGroup {
+    // how long a task, or an owner that is a fiber, keeps its worker before it yields to the others that wait for it
+    static final long SLICE_NANOS = 10_000_000L;
     private final QueryParallelOwnerLoop ownerLoop = new QueryParallelOwnerLoop();
     private final AsyncQueryProgressState progressState = new AsyncQueryProgressState();
     private final ProgressWait progress = new ProgressWait(progressState);
+    // what the execution measures as EXPLAIN ANALYZE runs it, or null
+    private @Nullable PlanAnalysis analysis;
     private SqlExecutionCircuitBreaker circuitBreaker;
     private @Nullable FiberDispatchContext dispatchContext;
     private @Nullable QueryParallelFiberDispatcher dispatcher;
+    // the owner returned to the task of a driver at its last check whether to yield: it takes a step before it does again
+    private boolean hasHandedOver;
     private boolean hasWorkers;
     // the owner is a fiber of the dispatcher's runtime, which drains the tasks it refuses, see #refuse
     private boolean isOwnerOnRuntime;
+    private NanosecondClock nanoClock;
+    // the step of the plan the tasks work for, see #bindStep
+    private int step;
     // a test hook, see BatchTestHooks#setStopWaitObserver
     private @Nullable Runnable stopWaitObserver;
+
+    /**
+     * Whether an owner in {@code context} that runs work beside other for a driver, which could go on, returns to the task of
+     * the driver instead, see {@link #yieldIfDue()}: its fiber kept the worker for a slice.
+     */
+    static boolean isHandOverDue(SqlExecutionContext context) {
+        final CairoEngine engine = context.getCairoEngine();
+        final QueryParallelFiberDispatcher dispatcher = engine.getMessageBus().getQueryParallelFiberDispatcher();
+        return dispatcher != null && dispatcher.isOwnerParkable() && canHandOver()
+                && Fiber.current().isSliceOver(engine.getConfiguration().getNanosecondClock().getTicks(), SLICE_NANOS);
+    }
+
+    /**
+     * Whether the owner runs a driver of another segment and can return to its task: a runtime that drains its fibers takes
+     * no more waits, and would cancel the query.
+     */
+    private static boolean canHandOver() {
+        return SideWork.isInDriver() && Fiber.currentRuntime().state() == FiberRuntimeState.OPEN;
+    }
 
     /**
      * The failure that ends an execution whose task the runtime does not run, or null when its owner runs the task
@@ -102,32 +134,80 @@ abstract class QueryTaskGroup {
 
     /**
      * Binds the tasks of an execution in {@code context} to the dispatcher of its engine: they launch on workers of its
-     * runtime unless the runtime has none or the engine has no dispatcher, and then the owner runs them.
+     * runtime unless the execution runs on one thread, the runtime has no workers or the engine has no dispatcher, and
+     * then the owner runs them.
      */
     final void bind(SqlExecutionContext context) {
         dispatcher = context.getCairoEngine().getMessageBus().getQueryParallelFiberDispatcher();
-        hasWorkers = dispatcher != null && dispatcher.hasWorkers();
+        hasWorkers = dispatcher != null && dispatcher.hasWorkers() && BatchRuntime.executionDriverCount(context) > 1;
         dispatchContext = Fiber.captureParallelDispatchContext();
         isOwnerOnRuntime = dispatcher != null && dispatcher.isCurrentFiberOwned();
+        analysis = PlanAnalysis.of(context);
         circuitBreaker = context.getCircuitBreaker();
         ownerLoop.of(dispatcher, circuitBreaker, progressState);
         progress.of(context);
+        nanoClock = context.getCairoEngine().getConfiguration().getNanosecondClock();
+        hasHandedOver = false;
         stopWaitObserver = context.getCairoEngine().getBatchTestHooks().getStopWaitObserver();
     }
 
     /**
-     * Checks the circuit breaker, and lets a fiber owner yield to others, before it helps another task.
+     * Lightweight bind for a single-driver execution that runs directly on the owner thread without tasks or progress waits.
      */
-    final void checkBeforeHelping() {
-        ownerLoop.checkBeforeHelping();
+    final void bindAlone(SqlExecutionContext context) {
+        dispatcher = context.getCairoEngine().getMessageBus().getQueryParallelFiberDispatcher();
+        hasWorkers = false;
+        dispatchContext = null;
+        isOwnerOnRuntime = false;
+        analysis = null;
+        circuitBreaker = context.getCircuitBreaker();
+        progress.of(context);
+        nanoClock = context.getCairoEngine().getConfiguration().getNanosecondClock();
+        hasHandedOver = false;
+        stopWaitObserver = null;
+    }
+
+    final @Nullable Throwable closeProgress(@Nullable Throwable failure) {
+        if (progress.isRegistered()) {
+            try {
+                progress.close();
+            } catch (Throwable th) {
+                failure = Misc.foldCleanupFailure(failure, th);
+            }
+        }
+        return failure;
     }
 
     /**
-     * The drivers an execution of the group may run at once.
+     * As EXPLAIN ANALYZE runs the execution, has the tasks that start next work for the step of the group's owner, or,
+     * where that shows none of its own, for the step that starts them, see {@link PlanAnalysis}.
+     */
+    final void bindStep() {
+        if (analysis != null) {
+            final int own = analysis.stepOf(this);
+            step = own >= 0 ? own : analysis.currentStep();
+        }
+    }
+
+    /**
+     * Checks the circuit breaker, and lets a fiber owner yield to others, see {@link #yieldIfDue()}, before it runs the
+     * next step of an execution without tasks.
+     */
+    final void checkAlone() {
+        circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+        yieldIfDue();
+    }
+
+    final boolean isOwnerParkable() {
+        return dispatcher != null && dispatcher.isOwnerParkable();
+    }
+
+    /**
+     * The drivers an execution of the group may run at once: one on each worker, and one on the owner's thread.
      */
     final int getDriverLimit() {
         assert dispatcher != null;
-        return dispatcher.getDriverLimit();
+        return dispatcher.getDriverLimit() + 1;
     }
 
     abstract Task getTask(int index);
@@ -142,10 +222,10 @@ abstract class QueryTaskGroup {
     }
 
     /**
-     * Whether the owner runs on a fiber of the runtime that runs the group's tasks.
+     * Whether only the owner runs the tasks of the execution, of a runtime that still takes work, if any.
      */
-    final boolean isOwnerOnRuntime() {
-        return isOwnerOnRuntime;
+    final boolean isOwnerOnly() {
+        return !hasWorkers && (dispatcher == null || !dispatcher.isQuiescing());
     }
 
     /**
@@ -199,7 +279,7 @@ abstract class QueryTaskGroup {
      * Runs on the owner's thread a task of the group that the runtime runs on no fiber for now, as it waits for a fiber
      * slot or the runtime refused it: true when it ran one. A task the runtime will run stays the runtime's.
      */
-    final boolean runStalled() {
+    private boolean runStalled() {
         return help(true);
     }
 
@@ -218,19 +298,36 @@ abstract class QueryTaskGroup {
     }
 
     /**
-     * Ends the wait the owner registered, if any, stops every task of the execution and waits in place, and never fails,
-     * until no run holds one: a run of a stopped task signals the progress as it leaves, see {@link Task#leave}.
+     * Ends every task that no run holds, and returns {@code failure} with what ending them raised.
      */
-    final void stopTasks() {
-        progress.close();
+    final @Nullable Throwable stopIdleTasks(@Nullable Throwable failure) {
+        for (int i = 0, n = getTaskCount(); i < n; i++) {
+            try {
+                getTask(i).stop();
+            } catch (Throwable th) {
+                // the task has ended all the same
+                failure = Misc.foldCleanupFailure(failure, th);
+            }
+        }
+        return failure;
+    }
+
+    /**
+     * Ends the wait the owner registered, if any, stops every task of the execution and waits in place until no run holds
+     * one, whatever fails, as the caller frees what the runs use: a run of a stopped task signals the progress as it
+     * leaves, see {@link Task#leave}. Returns {@code failure} with what the stops raised.
+     */
+    final @Nullable Throwable stopTasks(@Nullable Throwable failure) {
+        try {
+            progress.close();
+        } catch (Throwable th) {
+            failure = Misc.foldCleanupFailure(failure, th);
+        }
         while (true) {
             progress.observe();
-            boolean isRunning = false;
-            for (int i = 0, n = getTaskCount(); i < n; i++) {
-                isRunning |= !getTask(i).stop();
-            }
-            if (!isRunning) {
-                return;
+            failure = stopIdleTasks(failure);
+            if (hasEnded()) {
+                return failure;
             }
             if (stopWaitObserver != null) {
                 stopWaitObserver.run();
@@ -243,8 +340,49 @@ abstract class QueryTaskGroup {
      * Unbinds the execution from the dispatcher, see {@link #bind}.
      */
     final void unbind() {
+        analysis = null;
         dispatcher = null;
         dispatchContext = null;
+    }
+
+    /**
+     * Lets an owner that is a fiber yield, once the fiber kept its worker for {@link #SLICE_NANOS}, to the others that
+     * share the worker, such as the connections of a server: an execution whose owner delivers no row for long, as it helps
+     * or reads a long input, would keep the worker from all of them otherwise. The executions that the fiber owns share the
+     * slice, see {@link Fiber#isSliceOver}. Call it where the owner could wait as well. An owner on a thread of its own has
+     * no one to yield to.
+     * <p>
+     * The owner may run a driver of another segment, which holds the claim that the other drivers of the segment wait for.
+     * It then returns to the task of that driver with saved state, so that any worker can go on with the claim, and the
+     * owner of that segment, whose slice is over as well, yields. Work beside other that the owner returns through has to
+     * return as well, see {@link #isHandOverDue}.
+     */
+    final void yieldIfDue() {
+        // read here: the mode may have changed since the execution opened, as a statement that keeps a lock cannot suspend
+        if (dispatcher == null || !dispatcher.isOwnerParkable()) {
+            return;
+        }
+        final int caller = analysis != null ? analysis.enterWait() : 0;
+        try {
+            Fiber.pollMountedDispatchTicket();
+            final Fiber fiber = Fiber.current();
+            final boolean isResumed = hasHandedOver;
+            hasHandedOver = false;
+            if (!fiber.isSliceOver(nanoClock.getTicks(), SLICE_NANOS)) {
+                return;
+            }
+            if (!canHandOver()) {
+                Fiber.yieldCooperatively();
+                fiber.beginSlice(nanoClock.getTicks());
+            } else if (!isResumed) {
+                hasHandedOver = true;
+                yieldToSink();
+            }
+        } finally {
+            if (analysis != null) {
+                analysis.leave(caller);
+            }
+        }
     }
 
     /**
@@ -253,6 +391,15 @@ abstract class QueryTaskGroup {
      */
     final void yieldToSink() {
         progress.yieldToSink();
+    }
+
+    private boolean hasEnded() {
+        for (int i = 0, n = getTaskCount(); i < n; i++) {
+            if (!getTask(i).hasEnded()) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private boolean help(boolean isStalledOnly) {
@@ -290,7 +437,26 @@ abstract class QueryTaskGroup {
      * that registered a wait arms it before the task waits, and holds the task meanwhile: arming, or woken when the wait
      * fired as the run armed it.
      */
-    abstract static class Task extends FiberTask {
+    @SuppressWarnings("unused")
+    abstract static class TaskLhsPadding extends FiberTask {
+        long p00, p01, p02, p03, p04, p05, p06, p07;
+        long p08, p09, p10, p11, p12, p13, p14, p15;
+    }
+
+    abstract static class TaskStateFields extends TaskLhsPadding {
+        // Hot cross-core state/isStalled fields isolated between TaskLhsPadding and TaskRhsPadding
+        volatile int state = Task.DONE;
+        // the runtime runs the task on no fiber for now, see QueryTaskGroup#runStalled()
+        volatile boolean isStalled;
+    }
+
+    @SuppressWarnings("unused")
+    abstract static class TaskRhsPadding extends TaskStateFields {
+        long p16, p17, p18, p19, p20, p21, p22, p23;
+        long p24, p25, p26, p27, p28, p29, p30, p31;
+    }
+
+    abstract static class Task extends TaskRhsPadding {
         static final int DONE = 0;
         static final int IDLE = 1;
         static final int READY = 2;
@@ -298,10 +464,18 @@ abstract class QueryTaskGroup {
         static final int WAITING = 4;
         private static final int ARMING = 5;
         private static final int WOKEN = 6;
+        static final int IDLE_KEEPING_PAGES = 7;
+        private static final VarHandle STATE;
+
+        static {
+            try {
+                STATE = MethodHandles.lookup().findVarHandle(TaskStateFields.class, "state", int.class);
+            } catch (ReflectiveOperationException e) {
+                throw new ExceptionInInitializerError(e);
+            }
+        }
+
         private final QueryTaskGroup group;
-        private final AtomicInteger state = new AtomicInteger(DONE);
-        // the runtime runs the task on no fiber for now, see QueryTaskGroup#runStalled()
-        private volatile boolean isStalled;
 
         Task(QueryTaskGroup group) {
             this.group = group;
@@ -312,7 +486,7 @@ abstract class QueryTaskGroup {
          * failed to. A runner that holds it, or a later one, goes on instead.
          */
         final void fail(Throwable failure) {
-            if (state.compareAndSet(READY, RUNNING)) {
+            if (STATE.compareAndSet(this, READY, RUNNING)) {
                 try {
                     recordFailure(failure);
                 } finally {
@@ -322,55 +496,32 @@ abstract class QueryTaskGroup {
         }
 
         final boolean hasEnded() {
-            return state.get() == DONE;
-        }
-
-        final boolean isRunning() {
-            return isOwnedByRun(state.get());
+            return state == DONE;
         }
 
         /**
-         * No fiber holds the task, so no run of an earlier execution can reach the next one.
+         * Whether the task runs, or will without a waker of the group.
          */
-        final boolean isReusable() {
-            final int scheduleState = getScheduleState();
-            return state.get() == DONE && (scheduleState == STATE_IDLE
-                    || (scheduleState == STATE_DONE || scheduleState == STATE_CANCELLED) && tryReopen());
+        final boolean isBusy() {
+            final int current = state;
+            return current != DONE && current != IDLE && current != IDLE_KEEPING_PAGES;
+        }
+
+        final boolean isRunning() {
+            return isOwnedByRun(state);
         }
 
         final boolean isWaiting() {
-            return state.get() == WAITING;
+            return state == WAITING;
         }
 
         /**
          * Launches the task while it is ready.
          */
         final void launchIfReady() {
-            if (state.get() == READY) {
+            if (state == READY) {
                 group.launch(this);
             }
-        }
-
-        /**
-         * Makes the task ready for its owner to launch or run. A task that an earlier launch still leaves waiting for a
-         * fiber slot stays stalled, see {@link #runStalled()}, as the runtime drops a further launch of it.
-         */
-        final void makeReady() {
-            state.set(READY);
-        }
-
-        /**
-         * Makes the task launchable again in the execution that launched it before, for its next use, and returns whether
-         * it is: a fiber that still holds the task finds the next use ready and runs it, or leaves it to its runner, so
-         * only a task that a stop cancelled while a fiber parked it launches no more. The earlier use has ended.
-         */
-        final boolean renew() {
-            assert state.get() == DONE;
-            return switch (getScheduleState()) {
-                case STATE_ARMING_CANCELLED, STATE_ARMING_DISCONNECTED -> false;
-                case STATE_CANCELLED, STATE_DONE -> tryReopen();
-                default -> true;
-            };
         }
 
         /**
@@ -378,30 +529,42 @@ abstract class QueryTaskGroup {
          * it under the lock of the waker, and touches no state of it afterwards.
          */
         final void park() {
-            state.set(IDLE);
+            state = IDLE;
         }
 
         /**
-         * Ends the task unless a run holds it, as a run that leaves at once does, see {@link #leave}: false while one
-         * holds it, which observes the stop at its next check and signals the progress as it leaves.
+         * Parks the task while retaining decoded pages in {@link ReadyGather} or {@link OrderedGather}, allowing
+         * in-place page eviction to claim only this state without disturbing {@link #IDLE} waits in other coordinators.
          */
-        final boolean stop() {
+        final void parkKeepingPages() {
+            state = IDLE_KEEPING_PAGES;
+        }
+
+        /**
+         * Claims exclusive {@link #RUNNING} ownership from {@code from} for in-place page eviction.
+         */
+        final boolean tryClaim(int from) {
+            return STATE.compareAndSet(this, from, RUNNING);
+        }
+
+        /**
+         * Ends the task, whatever its {@link #onStop} raises, unless a run holds it: the run observes the stop at its next
+         * check and signals the progress as it leaves, see {@link #leave}.
+         */
+        final void stop() {
             while (true) {
-                final int current = state.get();
-                if (current == DONE) {
-                    return true;
+                final int current = state;
+                if (current == DONE || isOwnedByRun(current)) {
+                    return;
                 }
-                if (isOwnedByRun(current)) {
-                    return false;
-                }
-                if (state.compareAndSet(current, RUNNING)) {
+                if (STATE.compareAndSet(this, current, RUNNING)) {
                     try {
                         onStop();
                     } finally {
                         leave(DONE);
+                        tryCancel();
                     }
-                    tryCancel();
-                    return true;
+                    return;
                 }
             }
         }
@@ -411,10 +574,20 @@ abstract class QueryTaskGroup {
          * ran. {@code isOwner}: the owner runs it, not a fiber of the runtime.
          */
         final boolean tryRun(boolean isOwner) {
-            if (!group.isLaunching() || !state.compareAndSet(READY, RUNNING)) {
+            if (!group.isLaunching() || !STATE.compareAndSet(this, READY, RUNNING)) {
                 return false;
             }
-            run(isOwner);
+            final PlanAnalysis analysis = group.analysis;
+            if (analysis == null) {
+                run(isOwner);
+                return true;
+            }
+            final int caller = analysis.enter(group.step);
+            try {
+                run(isOwner);
+            } finally {
+                analysis.leave(caller);
+            }
             return true;
         }
 
@@ -423,14 +596,14 @@ abstract class QueryTaskGroup {
          * meanwhile.
          */
         final boolean wakeIfParked() {
-            return wake(IDLE);
+            return wake(IDLE) || wake(IDLE_KEEPING_PAGES);
         }
 
         /**
          * Wakes the task while it waits for a wait it registered, and launches it.
          */
         final boolean wakeIfWaiting() {
-            return !state.compareAndSet(ARMING, WOKEN) && wake(WAITING);
+            return !STATE.compareAndSet(this, ARMING, WOKEN) && wake(WAITING);
         }
 
         /**
@@ -438,7 +611,7 @@ abstract class QueryTaskGroup {
          * {@link #endArming()}.
          */
         final void beginArming() {
-            state.set(ARMING);
+            state = ARMING;
         }
 
         /**
@@ -446,10 +619,10 @@ abstract class QueryTaskGroup {
          * the run armed it, which leaves the task ready for the run to launch.
          */
         final boolean endArming() {
-            if (state.compareAndSet(ARMING, WAITING)) {
+            if (STATE.compareAndSet(this, ARMING, WAITING)) {
                 return true;
             }
-            state.set(READY);
+            state = READY;
             return false;
         }
 
@@ -457,7 +630,7 @@ abstract class QueryTaskGroup {
          * Ends a run, which leaves the task in state {@code next}.
          */
         void leave(int next) {
-            state.set(next);
+            state = next;
         }
 
         /**
@@ -483,7 +656,7 @@ abstract class QueryTaskGroup {
          */
         @Override
         protected final void onAbandoned() {
-            if (state.get() == READY) {
+            if (state == READY) {
                 group.refuse(this, LaunchResult.QUIESCING);
             }
         }
@@ -505,7 +678,7 @@ abstract class QueryTaskGroup {
          */
         @Override
         protected final void onParked() {
-            if (state.get() == READY && group.isLaunching()) {
+            if (state == READY && group.isLaunching()) {
                 signalAxisA(SIGNAL_READY);
             }
         }
@@ -523,7 +696,7 @@ abstract class QueryTaskGroup {
         }
 
         private boolean wake(int from) {
-            if (state.compareAndSet(from, READY)) {
+            if (STATE.compareAndSet(this, from, READY)) {
                 group.launch(this);
                 return true;
             }

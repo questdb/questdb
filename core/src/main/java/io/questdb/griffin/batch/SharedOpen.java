@@ -36,7 +36,7 @@ import org.jetbrains.annotations.Nullable;
  * opened, keeping the primary failure, and leaves the object closed; a release folds its failures into the one it is
  * passed. The readers attach and detach on the thread that opens and releases the execution.
  */
-final class SharedOpen<T> {
+public final class SharedOpen<T> {
     private final Open<T> open;
     private final Release release;
     private int holds;
@@ -45,7 +45,7 @@ final class SharedOpen<T> {
      * {@code open} opens the object for its first reader of an execution, and {@code release} lets go of what the object
      * holds for the execution, after its last reader or after its open failed partway.
      */
-    SharedOpen(Open<T> open, Release release) {
+    public SharedOpen(Open<T> open, Release release) {
         this.open = open;
         this.release = release;
     }
@@ -53,14 +53,14 @@ final class SharedOpen<T> {
     /**
      * Whether a reader holds the object open now.
      */
-    boolean isOpen() {
+    public boolean isOpen() {
         return holds > 0;
     }
 
     /**
      * A hold of one more reader, which attaches it to the object of each execution.
      */
-    Hold<T> newHold() {
+    public Hold<T> newHold() {
         return new Hold<>(this);
     }
 
@@ -82,22 +82,22 @@ final class SharedOpen<T> {
     }
 
     @FunctionalInterface
-    interface Open<T> {
-        void open(T argument) throws SqlException;
+    public interface Open<T> {
+        public void open(T argument) throws SqlException;
     }
 
     @FunctionalInterface
-    interface Release {
+    public interface Release {
         /**
          * Returns {@code failure}, with the failures of the release folded into it, or the first of them without one.
          */
-        @Nullable Throwable release(@Nullable Throwable failure);
+        public @Nullable Throwable release(@Nullable Throwable failure);
     }
 
     /**
      * One reader's hold of the object: attached from its open in an execution until its release.
      */
-    static final class Hold<T> {
+    public static final class Hold<T> {
         private final SharedOpen<T> shared;
         private boolean isAttached;
 
@@ -109,7 +109,7 @@ final class SharedOpen<T> {
          * Attaches the reader for an execution that it opens with {@code argument}, opening the object when no reader
          * holds it.
          */
-        void attach(T argument) throws SqlException {
+        public void attach(T argument) throws SqlException {
             assert !isAttached : "reader attached twice";
             shared.attach(argument);
             isAttached = true;
@@ -119,7 +119,7 @@ final class SharedOpen<T> {
          * Detaches the reader if it attached, releasing the object after its last reader, and returns {@code failure}
          * with the release's failures folded into it.
          */
-        @Nullable Throwable detach(@Nullable Throwable failure) {
+        public @Nullable Throwable detach(@Nullable Throwable failure) {
             if (!isAttached) {
                 return failure;
             }
@@ -127,7 +127,7 @@ final class SharedOpen<T> {
             return shared.detach(failure);
         }
 
-        boolean isAttached() {
+        public boolean isAttached() {
             return isAttached;
         }
     }

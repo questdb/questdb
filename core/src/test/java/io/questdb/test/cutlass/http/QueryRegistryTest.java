@@ -24,6 +24,7 @@
 
 package io.questdb.test.cutlass.http;
 
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.engine.functions.rnd.SharedRandom;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Rnd;
@@ -111,8 +112,15 @@ public class QueryRegistryTest extends AbstractTest {
         TestUtils.assertMemoryLeak(() -> getSimpleTester().run((engine, sqlExecutionContext) -> {
             assertGet("{\"ddl\":\"OK\"}", "CREATE TABLE tab (value LONG)");
             assertGet("{\"dml\":\"OK\"}", "INSERT INTO tab select 10");
+            final boolean isBatch = engine.getConfiguration().getSqlQueryEngine() == QueryEngine.BATCH;
             assertGet(
-                    "{\"query\":\"explain tab\"," +
+                    isBatch
+                            ? "{\"query\":\"explain tab\"," +
+                            "\"columns\":[{\"name\":\"QUERY PLAN\",\"type\":\"STRING\"}]," +
+                            "\"timestamp\":-1," +
+                            "\"dataset\":[[\"-------------------------------------\"],[\"| Id | Operation  | Table | Workers |\"],[\"-------------------------------------\"],[\"|  0 | Table Scan | tab   |       1 |\"],[\"-------------------------------------\"]]," +
+                            "\"count\":5}"
+                            : "{\"query\":\"explain tab\"," +
                             "\"columns\":[{\"name\":\"QUERY PLAN\",\"type\":\"STRING\"}]," +
                             "\"timestamp\":-1," +
                             "\"dataset\":[[\"PageFrame\"],[\"    Row forward scan\"],[\"    Frame forward scan on: tab\"]]," +
@@ -120,7 +128,13 @@ public class QueryRegistryTest extends AbstractTest {
                     "explain tab"
             );
             assertGet(
-                    "{\"query\":\"explain select '&nbsp;', '&lt;', '&gt;', '<', '>'\"," +
+                    isBatch
+                            ? "{\"query\":\"explain select '&nbsp;', '&lt;', '&gt;', '<', '>'\"," +
+                            "\"columns\":[{\"name\":\"QUERY PLAN\",\"type\":\"STRING\"}]," +
+                            "\"timestamp\":-1," +
+                            "\"dataset\":[[\"--------------------------------------------------\"],[\"| Id | Operation       | Table         | Workers |\"],[\"--------------------------------------------------\"],[\"|  0 | Projection      |               |       1 |\"],[\"|  1 | └─Function Scan | long_sequence |       1 |\"],[\"--------------------------------------------------\"],[\"\"],[\"  0 - columns: ['&nbsp;' AS &nbsp;, '&lt;' AS &lt;, '&gt;' AS &gt;, '<' AS column, '>' AS column1]\"],[\"  1 - count: 1\"]]," +
+                            "\"count\":9}"
+                            : "{\"query\":\"explain select '&nbsp;', '&lt;', '&gt;', '<', '>'\"," +
                             "\"columns\":[{\"name\":\"QUERY PLAN\",\"type\":\"STRING\"}]," +
                             "\"timestamp\":-1," +
                             "\"dataset\":[[\"VirtualRecord\"],[\"  functions: ['&nbsp;','&lt;','&gt;','<','>']\"],[\"    long_sequence count: 1\"]]," +

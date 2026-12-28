@@ -50,7 +50,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.batch.BatchSource;
 import io.questdb.griffin.batch.BatchSourceProvider;
 import io.questdb.griffin.batch.CursorBatchSource;
-import io.questdb.griffin.batch.ExplainNode;
+import io.questdb.griffin.batch.plan.ExplainNode;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
@@ -119,6 +119,11 @@ public class TableStorageRecordCursorFactory extends AbstractRecordCursorFactory
     @Override
     public RecordCursor getCursor(SqlExecutionContext executionContext) {
         return cursor.of(executionContext);
+    }
+
+    @Override
+    public boolean isReadOnDemand() {
+        return true;
     }
 
     @Override

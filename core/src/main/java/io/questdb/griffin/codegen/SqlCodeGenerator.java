@@ -48,7 +48,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.TableFunctionSources;
-import io.questdb.griffin.batch.BatchExplain;
+import io.questdb.griffin.batch.plan.BatchExplain;
 import io.questdb.griffin.batch.BatchRecordCursorFactory;
 import io.questdb.griffin.engine.EmptyTableRecordCursorFactory;
 import io.questdb.griffin.engine.ExplainPlanFactory;
@@ -84,6 +84,7 @@ import io.questdb.griffin.plan.logical.RowCopy;
 import io.questdb.griffin.plan.logical.SampleByPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.SetOperationPlan;
+import io.questdb.griffin.plan.logical.SharedReadPlan;
 import io.questdb.griffin.plan.logical.SortPlan;
 import io.questdb.griffin.plan.logical.SourceReadPlan;
 import io.questdb.griffin.plan.logical.WindowJoinPlan;
@@ -316,9 +317,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
 
     /**
      * Consumes the generated query factory, or null for a statement without a query. EXPLAIN shows {@code notes} after
-     * a batch plan.
+     * a batch plan; EXPLAIN ANALYZE, with {@code isAnalyze}, also runs the plan, which is a batch plan.
      */
-    public RecordCursorFactory generateExplain(ExecutionModel model, @Nullable RecordCursorFactory factory, int format, ObjList<String> notes) {
+    public RecordCursorFactory generateExplain(ExecutionModel model, @Nullable RecordCursorFactory factory, int format, boolean isAnalyze,
+                                               ObjList<String> notes) {
         RecordCursorFactory owned = factory;
         String statement = null;
         String table = null;
@@ -339,7 +341,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             Misc.free(factory, th);
             throw th;
         }
-        return new ExplainPlanFactory(owned, format, statement, table, notes);
+        return new ExplainPlanFactory(owned, format, isAnalyze, statement, table, notes);
     }
 
     /**
@@ -798,6 +800,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     sortGenerator.generateSortedLimit(frame, limit.getChild(), limit, executionContext);
             case AggregatePlan aggregate -> aggregateGenerator.generateAggregate(frame, aggregate, executionContext);
             case DomainReadPlan read -> generateDomainRead(frame, read, executionContext);
+            case SharedReadPlan _ -> throw new AssertionError("only the batch engine reads shared plans");
             case SourceReadPlan read -> generateSourceRead(frame, read, executionContext);
             case HorizonJoinPlan horizon -> aggregateGenerator.generateHorizonJoin(frame, horizon, executionContext);
             case JoinPlan join -> joinGenerator.generateJoin(frame, join, executionContext);

@@ -106,10 +106,8 @@ public class MorselSourceFrameTest extends AbstractCairoTest {
                     "count\tsum\tmax\n195\t174480\tv992\n"
             }
     };
-    // what a query held when its memory limit refused an allocation, and the allocation, in the messages of Java and
-    // of the Parquet decoder
-    private static final Pattern LIMIT_EXCEEDED = Pattern.compile(
-            "query memory limit exceeded (?:\\[.*used=(\\d+), size=(\\d+)|when allocating (\\d+) .*used: (\\d+))");
+    // what a query held when its memory limit refused an allocation, and the allocation
+    private static final Pattern LIMIT_EXCEEDED = Pattern.compile("query memory limit exceeded \\[.*used=(\\d+), size=(\\d+)");
     // windows that the default budget sizes, and windows of a batch under a small memory limit
     private static final long[] LIMITS = {0, 4L << 20};
     private static final String NATIVE = "t_native";
@@ -240,9 +238,7 @@ public class MorselSourceFrameTest extends AbstractCairoTest {
                             final Matcher refused = LIMIT_EXCEEDED.matcher(e.getFlyweightMessage());
                             Assert.assertTrue(sql + ": " + e.getFlyweightMessage(), refused.find());
                             Assert.assertEquals(sql, before, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_PARQUET_PARTITION_DECODER));
-                            final long next = refused.group(1) != null
-                                    ? Long.parseLong(refused.group(1)) + Long.parseLong(refused.group(2))
-                                    : Long.parseLong(refused.group(4)) + Long.parseLong(refused.group(3));
+                            final long next = Long.parseLong(refused.group(1)) + Long.parseLong(refused.group(2));
                             Assert.assertTrue(sql + " limit " + limit, next > limit);
                             limit = next;
                             failures++;
@@ -410,11 +406,12 @@ public class MorselSourceFrameTest extends AbstractCairoTest {
                 }
                 // an UPDATE addresses the rows it assigns by the row ids of their frames
                 final String negated = legacyRows(compiler, context, "SELECT count() c, sum(-d) sd FROM t WHERE s = 's3'");
+                final QueryEngine previousEngine = context.getQueryEngine();
                 context.setQueryEngine(QueryEngine.BATCH);
                 try {
                     engine.execute("UPDATE t SET d = -d WHERE s = 's3'", context);
                 } finally {
-                    context.setQueryEngine(QueryEngine.LEGACY);
+                    context.setQueryEngine(previousEngine);
                 }
                 assertReturns(engine, context, QueryEngine.LEGACY, "SELECT count() c, sum(d) sd FROM t WHERE s = 's3'", negated);
                 // a covering index serves the columns it includes, and the frame rows of its candidates and its updates
@@ -427,11 +424,12 @@ public class MorselSourceFrameTest extends AbstractCairoTest {
                 final String latest = "SELECT s, x, d, ts FROM c WHERE s IN ('k1', 'k3') AND x % 7 = 0 LATEST ON ts PARTITION BY s";
                 assertBatchReturns(engine, context, latest, legacyRows(compiler, context, latest));
                 final String negatedCovered = legacyRows(compiler, context, "SELECT count() c, sum(-d) sd FROM c WHERE s = 'k2'");
+                final QueryEngine previousEngine2 = context.getQueryEngine();
                 context.setQueryEngine(QueryEngine.BATCH);
                 try {
                     engine.execute("UPDATE c SET d = -d WHERE s = 'k2'", context);
                 } finally {
-                    context.setQueryEngine(QueryEngine.LEGACY);
+                    context.setQueryEngine(previousEngine2);
                 }
                 assertReturns(engine, context, QueryEngine.LEGACY, "SELECT count() c, sum(d) sd FROM c WHERE s = 'k2'", negatedCovered);
             } finally {
@@ -442,8 +440,6 @@ public class MorselSourceFrameTest extends AbstractCairoTest {
 
     @Test
     public void testParquetDecodePathsMatchNative() throws Exception {
-        // row groups of 8_192 rows; s has 8 keys, so a latest read selects few rows of a frame
-        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 8_192);
         final String[] queries = {
                 // a filter that keeps one row in 7 decodes the payload of its rows packed; n is absent from the Parquet day
                 "SELECT x, v, n, arr FROM {t} WHERE x % 7 = 0",
@@ -468,6 +464,8 @@ public class MorselSourceFrameTest extends AbstractCairoTest {
                 "SELECT count(), sum(n), max(v), min(x), sum(arr[1]), min(arr[2]) FROM {t}"
         };
         runSerialAndParallel((engine, compiler, context) -> {
+            // row groups of 8_192 rows; s has 8 keys, so a latest read selects few rows of a frame
+            setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 8_192);
             createTwins(engine, context, """
                     CREATE TABLE {t} AS (
                         SELECT x, ('v' || x)::VARCHAR v, ARRAY[x::DOUBLE, -x::DOUBLE] arr, ('k' || (x % 8))::SYMBOL s,
@@ -674,6 +672,7 @@ public class MorselSourceFrameTest extends AbstractCairoTest {
                         SELECT x, ('v' || x)::VARCHAR v, timestamp_sequence('1970-01-01', 30_000_000) ts FROM long_sequence(4_096)
                     ) TIMESTAMP(ts) PARTITION BY DAY""");
             execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '1970-01-01'");
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             try (RecordCursorFactory factory = select("SELECT x, v FROM t")) {
                 // each execution holds every batch it reads until it ends, so that each window decodes into a storage
@@ -692,7 +691,7 @@ public class MorselSourceFrameTest extends AbstractCairoTest {
                     Assert.assertEquals(0, later.getBuiltStorages());
                 }
             } finally {
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
         });
     }
@@ -707,6 +706,7 @@ public class MorselSourceFrameTest extends AbstractCairoTest {
                         SELECT x, ('v' || x)::VARCHAR v, timestamp_sequence('1970-01-01', 30_000_000) ts FROM long_sequence(4_096)
                     ) TIMESTAMP(ts) PARTITION BY DAY""");
             execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '1970-01-01'");
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             QuietCloseable pin = null;
             try {
@@ -724,7 +724,7 @@ public class MorselSourceFrameTest extends AbstractCairoTest {
                 pin = null;
             } finally {
                 Misc.free(pin);
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
         });
     }
@@ -743,6 +743,7 @@ public class MorselSourceFrameTest extends AbstractCairoTest {
             // a pin on the first batch of the execution, released while the source still holds its storage, and one
             // released after the source moved past its frame and let go of the window's storage
             for (int rowsBeforeClose : new int[]{1, 1_500}) {
+                final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
                 sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
                 QuietCloseable pin = null;
                 try (RecordCursorFactory factory = select("SELECT x, v FROM t")) {
@@ -788,7 +789,7 @@ public class MorselSourceFrameTest extends AbstractCairoTest {
                     }
                 } finally {
                     Misc.free(pin);
-                    sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                    sqlExecutionContext.setQueryEngine(previousEngine);
                 }
             }
         });
@@ -809,6 +810,7 @@ public class MorselSourceFrameTest extends AbstractCairoTest {
                         SELECT x, ('v' || x)::VARCHAR v, timestamp_sequence('1970-01-01', 30_000_000) ts FROM long_sequence(4_096)
                     ) TIMESTAMP(ts) PARTITION BY DAY""");
             execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '1970-01-01'");
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             final MemoryTracker shared = engine.getMemoryTrackerProvider().acquire(sqlExecutionContext.getSecurityContext(), 1, MemoryTrackerWorkload.MAT_VIEW_REFRESH);
             final ObjList<QuietCloseable> held = new ObjList<>();
@@ -849,7 +851,7 @@ public class MorselSourceFrameTest extends AbstractCairoTest {
                 Misc.free(pin);
                 sqlExecutionContext.setMemoryTracker(null);
                 shared.close();
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
         });
     }
@@ -864,6 +866,7 @@ public class MorselSourceFrameTest extends AbstractCairoTest {
                         SELECT x, ('v' || x)::VARCHAR v, timestamp_sequence('1970-01-01', 30_000_000) ts FROM long_sequence(4_096)
                     ) TIMESTAMP(ts) PARTITION BY DAY""");
             execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '1970-01-01'");
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             QuietCloseable pin = null;
             try (RecordCursorFactory factory = select("SELECT x, v FROM t")) {
@@ -913,7 +916,7 @@ public class MorselSourceFrameTest extends AbstractCairoTest {
                 }
             } finally {
                 Misc.free(pin);
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
         });
     }
@@ -977,6 +980,7 @@ public class MorselSourceFrameTest extends AbstractCairoTest {
                         SELECT x, ('v' || x)::VARCHAR v, timestamp_sequence('1970-01-01', 30_000_000) ts FROM long_sequence(4_096)
                     ) TIMESTAMP(ts) PARTITION BY DAY""");
             execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '1970-01-01'");
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             final ObjList<QuietCloseable> held = new ObjList<>();
             try (RecordCursorFactory factory = select("SELECT x, v FROM t")) {
@@ -1007,7 +1011,7 @@ public class MorselSourceFrameTest extends AbstractCairoTest {
                 }
             } finally {
                 Misc.freeObjList(held);
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
         });
     }
@@ -1044,6 +1048,7 @@ public class MorselSourceFrameTest extends AbstractCairoTest {
      * size, see {@link io.questdb.test.QueryAssertion#returns(CharSequence)}.
      */
     private void assertReturns(CairoEngine engine, SqlExecutionContext context, QueryEngine queryEngine, String sql, String expected) throws Exception {
+        final QueryEngine previousEngine = context.getQueryEngine();
         context.setQueryEngine(queryEngine);
         try {
             assertQuery(sql)
@@ -1055,7 +1060,7 @@ public class MorselSourceFrameTest extends AbstractCairoTest {
                     .sizeMayVary()
                     .returns(expected);
         } finally {
-            context.setQueryEngine(QueryEngine.LEGACY);
+            context.setQueryEngine(previousEngine);
         }
     }
 
@@ -1104,6 +1109,7 @@ public class MorselSourceFrameTest extends AbstractCairoTest {
      * Reads every row of the result of {@code sql} that {@code queryEngine} returns, which the caller expects to fail.
      */
     private static void drain(SqlCompiler compiler, SqlExecutionContext context, QueryEngine queryEngine, String sql) throws SqlException {
+        final QueryEngine previousEngine = context.getQueryEngine();
         context.setQueryEngine(queryEngine);
         try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory();
              RecordCursor cursor = factory.getCursor(context)) {
@@ -1111,7 +1117,7 @@ public class MorselSourceFrameTest extends AbstractCairoTest {
             while (cursor.hasNext()) {
             }
         } finally {
-            context.setQueryEngine(QueryEngine.LEGACY);
+            context.setQueryEngine(previousEngine);
         }
     }
 

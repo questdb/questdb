@@ -61,7 +61,7 @@ public final class NativeDateLocales {
 
     /**
      * Registers the zones, and as the first locale the English one, which the conversions of text to time read without
-     * naming it. Every program with a call needs both.
+     * naming it. Every program needs both, as it may read a text column as a time without any call.
      */
     public static void register() {
         if (isRegistered) {

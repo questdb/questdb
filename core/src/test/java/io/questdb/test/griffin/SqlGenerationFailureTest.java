@@ -29,6 +29,7 @@ import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.GenerationFault;
 import io.questdb.griffin.LiveViewCompileMode;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.engine.table.AsyncHashJoinGroupByRecordCursorFactory;
 import io.questdb.jit.JitUtil;
@@ -36,9 +37,15 @@ import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Assume;
+import org.junit.Before;
 import org.junit.Test;
 
 public class SqlGenerationFailureTest extends AbstractCairoTest {
+    @Before
+    public void assumeAssertionsEnabled() {
+        Assume.assumeTrue("GenerationFault hooks require -ea", GenerationFault.class.desiredAssertionStatus());
+    }
+
     @Test
     public void testAnchorConstruction() throws Exception {
         assertMemoryLeak(() -> {
@@ -66,7 +73,20 @@ public class SqlGenerationFailureTest extends AbstractCairoTest {
             final String sql = "SELECT v FROM t WHERE owned_long(length(v::STRING)) > 0";
             try (OwnershipFixture fixture = new OwnershipFixture(engine);
                  SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
-                assertQuery(sql).withCompiler(compiler).noLeakCheck().assertsPlanContaining("Async Filter workers:");
+                assertQuery(sql)
+                        .withCompiler(compiler)
+                        .noLeakCheck()
+                        .withBatchPlan("""
+                                ---------------------------------------
+                                | Id | Operation    | Table | Workers |
+                                ---------------------------------------
+                                |* 0 | Filter       |       |       1 |
+                                |  1 | └─Table Scan | t     |       1 |
+                                ---------------------------------------
+
+                                  0 - filter: owned_long(length(v::STRING)) > 0
+                                """)
+                        .assertsPlanContaining("Async Filter workers:");
                 fixture.assertAllClosedOnce();
                 fixture.reset();
                 assertFailure(compiler, sql, GenerationFault.FILTER_STATS);
@@ -100,6 +120,17 @@ public class SqlGenerationFailureTest extends AbstractCairoTest {
                 assertQuery(sql)
                         .withCompiler(compiler)
                         .noLeakCheck()
+                        .withBatchPlan("""
+                                ---------------------------------------
+                                | Id | Operation    | Table | Workers |
+                                ---------------------------------------
+                                |  0 | Projection   |       |       1 |
+                                |* 1 | └─Table Scan | tj    |       1 |
+                                ---------------------------------------
+
+                                  0 - columns: [v]
+                                  1 - filter: s = 'a'
+                                """)
                         .assertsPlanContaining("Async JIT Filter workers:");
                 assertFailure(compiler, sql, GenerationFault.FILTER_STATS);
                 assertQuery(sql).withCompiler(compiler).noLeakCheck().returns("v\n10\n30\n");
@@ -142,6 +173,25 @@ public class SqlGenerationFailureTest extends AbstractCairoTest {
                 assertQuery(sql)
                         .withCompiler(compiler)
                         .noLeakCheck()
+                        .withBatchPlan("""
+                                --------------------------------------------
+                                | Id | Operation        | Table  | Workers |
+                                --------------------------------------------
+                                |  0 | Projection       |        |       1 |
+                                |* 1 | └─Horizon Join   |        |       1 |
+                                |* 2 |   ├─Filter       |        |       1 |
+                                |  3 |   │ └─Table Scan | trades |       1 |
+                                |  4 |   └─Table Scan   | quotes |       1 |
+                                --------------------------------------------
+
+                                  0 - columns: [t.ts, t.sym, h.offset, q.bid]
+                                  1 - offsets: [0s]
+                                      condition: t.sym = q.sym
+                                  2 - filter: owned_long(t.v) > 0
+
+                                Note
+                                  - output ordered by ts
+                                """)
                         .assertsPlanContaining("Async Horizon Join Projection workers:");
                 fixture.assertAllClosedOnce();
                 fixture.reset();
@@ -199,11 +249,14 @@ public class SqlGenerationFailureTest extends AbstractCairoTest {
                     """;
             try (OwnershipFixture fixture = new OwnershipFixture(engine);
                  SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
-                try (RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
-                    TestUtils.assertFactoryInTree(factory, AsyncHashJoinGroupByRecordCursorFactory.class);
+                // AsyncHashJoinGroupByRecordCursorFactory and gate-copy count are legacy SqlCodeGenerator internals
+                if (!isBatchEngine()) {
+                    try (RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
+                        TestUtils.assertFactoryInTree(factory, AsyncHashJoinGroupByRecordCursorFactory.class);
+                    }
+                    Assert.assertTrue("two bounds and both gates", fixture.longCount() >= 4);
+                    fixture.assertAllClosedOnce();
                 }
-                Assert.assertTrue("two bounds and both gates", fixture.longCount() >= 4);
-                fixture.assertAllClosedOnce();
                 fixture.assertLongInstantiationFaultSweep(compiler, sqlExecutionContext, sql);
                 assertQuery(sql).withCompiler(compiler).noLeakCheck().noRandomAccess().expectSize().returns("n\ts\n2\t30\n");
             }
@@ -212,11 +265,14 @@ public class SqlGenerationFailureTest extends AbstractCairoTest {
 
     @Test
     public void testScalarSubqueryWrapper() throws Exception {
-        // LIMIT keeps the bound out of the scan so the projection instantiates the wrapper itself.
-        assertOwnedFailure(GenerationFault.SUBQUERY, """
-                SELECT ts, count() FROM (SELECT * FROM t LIMIT 2)
-                SAMPLE BY 1d FROM (SELECT owned_long(v)::TIMESTAMP FROM t LIMIT 1)
-                """);
+        // Tests legacy GenerationFault.SUBQUERY hook in SqlCodeGenerator.
+        withQueryEngine(QueryEngine.LEGACY, () -> {
+            // LIMIT keeps the bound out of the scan so the projection instantiates the wrapper itself.
+            assertOwnedFailure(GenerationFault.SUBQUERY, """
+                    SELECT ts, count() FROM (SELECT * FROM t LIMIT 2)
+                    SAMPLE BY 1d FROM (SELECT owned_long(v)::TIMESTAMP FROM t LIMIT 1)
+                    """);
+        });
     }
 
     @Test
@@ -236,9 +292,19 @@ public class SqlGenerationFailureTest extends AbstractCairoTest {
         final OutOfMemoryError error;
         fault.arm();
         try {
+            // Legacy SqlCodeGenerator GenerationFault hooks only fire under QueryEngine.LEGACY
+            final boolean isLegacyHook = fault != GenerationFault.WINDOW_ANCHOR && fault != GenerationFault.SUBQUERY;
             error = Assert.assertThrows(OutOfMemoryError.class, () -> {
-                try (RecordCursorFactory ignored = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
-                    Assert.fail("did not reach " + fault);
+                if (isLegacyHook) {
+                    withQueryEngine(QueryEngine.LEGACY, () -> {
+                        try (RecordCursorFactory ignored = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
+                            Assert.fail("did not reach " + fault);
+                        }
+                    });
+                } else {
+                    try (RecordCursorFactory ignored = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
+                        Assert.fail("did not reach " + fault);
+                    }
                 }
             });
         } finally {

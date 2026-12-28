@@ -33,6 +33,8 @@ import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PlanNodePools;
 import io.questdb.griffin.plan.logical.PlanToFactoryRules;
 import io.questdb.griffin.plan.logical.ProjectPlan;
+import io.questdb.griffin.plan.logical.SetOperationKind;
+import io.questdb.griffin.plan.logical.SetOperationPlan;
 import io.questdb.griffin.plan.logical.SourceReadPlan;
 import io.questdb.std.BoolList;
 import io.questdb.std.IntHashSet;
@@ -73,6 +75,24 @@ final class SourceReadInlining implements OptimiserPass {
         this.copier = copier;
         this.columnReads = columnReads;
         this.filterPushdown = filterPushdown;
+    }
+
+    /**
+     * Whether the plan only filters, projects and appends the rows of its leaves, so that reading them again costs less
+     * than keeping them.
+     */
+    private static boolean isStreamed(LogicalPlan plan) {
+        final int inputCount = plan.inputCount();
+        if (inputCount > 0 && !(plan instanceof FilterPlan) && !(plan instanceof ProjectPlan)
+                && !(plan instanceof SetOperationPlan operation && operation.getOperation() == SetOperationKind.UNION_ALL)) {
+            return false;
+        }
+        for (int i = 0; i < inputCount; i++) {
+            if (!isStreamed(plan.inputAt(i))) {
+                return false;
+            }
+        }
+        return true;
     }
 
     @Override
@@ -156,6 +176,8 @@ final class SourceReadInlining implements OptimiserPass {
             }
             inlineReads(input);
             if (input instanceof FilterPlan filter && filter.getChild() == lastInlined) {
+                // the copy may hold the same condition already, whose constants a pushed one would share
+                filter.of(lastInlined, context.getRewriter().copy(filter.getPredicate()), filter.getPosition());
                 plan.replaceInput(i, filterPushdown.pushIntoInput(filter));
             }
         }
@@ -165,7 +187,9 @@ final class SourceReadInlining implements OptimiserPass {
      * Whether no GROUP BY of the read's source may serve the read a shared cursor, see
      * {@link LogicalPlans#sharedReadTarget} and {@link PlanToFactoryRules#mayServeSharedCursors}, and the generator
      * would build the source again for the read, see {@link SourceReadPlan.Shape#REREADABLE}, or could neither build it
-     * again nor copy its rows, judged by the columns the query reads, see {@link SourceReadPlan.Shape#UNREADABLE}.
+     * again nor copy its rows, judged by the columns the query reads, see {@link SourceReadPlan.Shape#UNREADABLE}. The
+     * batch engine shares the rows of any source, so there the read keeps every source but one it streams, see
+     * {@link #isStreamed}.
      */
     private boolean isInlinable(SourceReadPlan read) {
         final LogicalPlan source = read.getTarget();
@@ -175,6 +199,7 @@ final class SourceReadInlining implements OptimiserPass {
         }
         columnReads.ofSourceRead(read, readColumnIds);
         final SourceReadPlan.Shape shape = PlanToFactoryRules.sourceReadShape(source, context.isParallelGroupByEnabled(), readColumnIds, queryReadColumnIds);
-        return shape == SourceReadPlan.Shape.REREADABLE || shape == SourceReadPlan.Shape.UNREADABLE;
+        return shape == SourceReadPlan.Shape.UNREADABLE
+                || shape == SourceReadPlan.Shape.REREADABLE && (!context.isBatch() || isStreamed(source));
     }
 }

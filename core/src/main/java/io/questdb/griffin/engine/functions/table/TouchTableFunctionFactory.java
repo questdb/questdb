@@ -215,6 +215,10 @@ public class TouchTableFunctionFactory implements RecordFreeFunctionFactory {
             if (isStateInherited) {
                 return;
             }
+            if (executionContext.isCursorRewind() && isTouched) {
+                sqlExecutionContext = executionContext;
+                return;
+            }
             sqlExecutionContext = executionContext;
             isStateShared = false;
             if (executionContext.getIntervalPlanGeneration() < 0) {

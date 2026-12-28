@@ -29,7 +29,7 @@ import io.questdb.std.ObjectFactory;
 
 /**
  * A sub-query used as a function argument: the statement's {@link Subquery}, whose plan's output schema types the
- * consumer. Each consumer evaluates its own generated copy of the sub-query, so the expression is
+ * consumer. Consumers may evaluate a generated copy of the sub-query each, so the expression is
  * {@link BoundExpression#STABLE_WITHIN_EXECUTION} only when the sub-query's plan proves that every evaluation within
  * one execution yields the same rows.
  */
@@ -74,6 +74,13 @@ public final class CursorExpression extends BoundExpression {
      */
     public CursorExpression ofScalar(CursorExpression cursor, int type, int functionFlags) {
         return of(cursor.subquery, type, functionFlags, cursor.getPosition());
+    }
+
+    /**
+     * Has the expression read {@code subquery}, which returns the same rows as the sub-query it read so far.
+     */
+    public void setSubquery(Subquery subquery) {
+        this.subquery = subquery;
     }
 
     private CursorExpression of(Subquery subquery, int dataType, int functionFlags, int position) {

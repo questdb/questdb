@@ -28,8 +28,9 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.sql.TableAccessInfo;
 import io.questdb.cairo.sql.TableRowCountProbe;
-import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionRequirements;
+import io.questdb.griffin.SqlHints;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.BoundExpressionRewriter;
@@ -64,6 +65,7 @@ import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.SampleByPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.SetOperationPlan;
+import io.questdb.griffin.plan.logical.SharedReadPlan;
 import io.questdb.griffin.plan.logical.SortPlan;
 import io.questdb.griffin.plan.logical.SourceReadPlan;
 import io.questdb.griffin.plan.logical.TreeWalk;
@@ -103,11 +105,14 @@ final class JoinOperatorPlanning implements Mutable {
     private final IntList undecidedInputIndexes = new IntList();
     private final ObjList<JoinPlan> undecidedJoins = new ObjList<>();
     private final ObjList<JoinInput> undecidedSteps = new ObjList<>();
+    // The conjuncts that are keys of the window join step at hand, and the columns that each equates.
+    private final ObjList<BoundExpression> windowKeyConjuncts = new ObjList<>();
+    private final ExpressionVisitor windowKeyFinder = this::findWindowJoinKey;
+    private final IntList windowMasterKeyColumnIds = new IntList();
+    private final IntList windowSlaveKeyColumnIds = new IntList();
     private boolean hasSlaveGate;
     private boolean isSlaveConjunctLeading;
     private boolean isSlaveGateMoved;
-    private FunctionExpression foundSymbolEquality;
-    private FunctionExpression removedSymbolEquality;
     private OutputSchema slaveFilterOutput;
     private final ExpressionVisitor slaveConjunctReads = expression -> {
         if (expression instanceof ColumnExpression column) {
@@ -121,26 +126,23 @@ final class JoinOperatorPlanning implements Mutable {
     };
     // The id of the column columnSource() stopped at, in the plan it returned.
     private int sourceColumnId;
-    private WindowJoinPlan symbolEqualityJoin;
-    private WindowJoinStep symbolEqualityStep;
-    private final ExpressionVisitor symbolEqualityFinder = this::findWindowJoinSymbolEquality;
+    // The window join step whose keys planWindowJoinKeys() looks for, and the join it belongs to.
+    private WindowJoinPlan windowJoin;
+    private WindowJoinStep windowJoinStep;
 
     JoinOperatorPlanning(OptimiserContext context, RowCopyPlanning rowCopyPlanning, OrderProof proof) {
         this.context = context;
         this.rowCopyPlanning = rowCopyPlanning;
         this.proof = proof;
-        this.keepResidualConjunct = conjunct -> conjunct != this.removedSymbolEquality && LogicalPlans.constantTruth(conjunct) != 1;
+        this.keepResidualConjunct = conjunct -> !windowKeyConjuncts.contains(conjunct) && LogicalPlans.constantTruth(conjunct) != 1;
     }
 
     @Override
     public void clear() {
         keyColumnIds.clear();
-        foundSymbolEquality = null;
-        removedSymbolEquality = null;
         slaveFilterOutput = null;
         slaveColumnIds.clear();
-        symbolEqualityJoin = null;
-        symbolEqualityStep = null;
+        clearWindowJoinKeys();
         undecidedInputIndexes.clear();
         undecidedJoins.clear();
         undecidedSteps.clear();
@@ -394,6 +396,15 @@ final class JoinOperatorPlanning implements Mutable {
     }
 
     /**
+     * Leaves the input that the step at {@code inputIndex} hashes to {@link #settleJoinSteps}.
+     */
+    private void addUndecidedStep(JoinPlan join, int inputIndex, JoinInput step) {
+        undecidedSteps.add(step);
+        undecidedJoins.add(join);
+        undecidedInputIndexes.add(inputIndex);
+    }
+
+    /**
      * The rule that picks the input the light INNER hash join step at {@code inputIndex} hashes from the row counts of the
      * tables that bound its two inputs; null when its master, the first {@code inputIndex} ordered inputs, joins several
      * inputs or lacks the random access a hashed master needs, or when an input has no row bound. The scans report the
@@ -454,8 +465,8 @@ final class JoinOperatorPlanning implements Mutable {
                     plan = windowJoin.getMaster();
                 }
                 case AggregatePlan _, DistinctPlan _, DomainReadPlan _, FunctionSourcePlan _, HorizonJoinPlan _,
-                     JoinPlan _, ProjectPlan _, SampleByPlan _, ScanPlan _, SetOperationPlan _, SourceReadPlan _,
-                     WindowPlan _, FillPlan _ -> {
+                     JoinPlan _, ProjectPlan _, SampleByPlan _, ScanPlan _, SetOperationPlan _, SharedReadPlan _,
+                     SourceReadPlan _, WindowPlan _, FillPlan _ -> {
                     sourceColumnId = columnId;
                     return plan;
                 }
@@ -468,7 +479,8 @@ final class JoinOperatorPlanning implements Mutable {
      * under a filter it steals from the master, when the functions of its consumer support parallelism and a
      * projection over a master with random access stays {@link PlanToFactoryRules#isHorizonWithinSlotCap within the
      * slot cap}; by row id otherwise, from a copy of a master whose random access a stream GROUP BY lost, see
-     * {@link RowCopyPlanning#copyInput}, which rejects any other master without random access.
+     * {@link RowCopyPlanning#copyInput}. Any other master without random access fails, except in the BATCH engine, which
+     * reads the rows of a master once.
      */
     private HorizonJoinPlan.Algorithm horizonAlgorithm(HorizonJoinPlan horizon, boolean hasParallelFunctions) throws SqlException {
         final LogicalPlan master = horizon.getMaster();
@@ -481,7 +493,7 @@ final class JoinOperatorPlanning implements Mutable {
                 algorithm = HorizonJoinPlan.Algorithm.PARALLEL_STOLEN_FILTER;
             }
         }
-        if (algorithm == HorizonJoinPlan.Algorithm.SERIAL && !isRandomAccess) {
+        if (algorithm == HorizonJoinPlan.Algorithm.SERIAL && !isRandomAccess && !context.isBatch()) {
             throw SqlException.$(horizon.getSlaves().getQuick(0).getPosition(), "left-hand side of HORIZON JOIN can only be a table with an optional filter");
         }
         return algorithm;
@@ -532,6 +544,14 @@ final class JoinOperatorPlanning implements Mutable {
         return true;
     }
 
+    private void clearWindowJoinKeys() {
+        windowJoin = null;
+        windowJoinStep = null;
+        windowKeyConjuncts.clear();
+        windowMasterKeyColumnIds.clear();
+        windowSlaveKeyColumnIds.clear();
+    }
+
     /**
      * True when column {@code masterId} of {@code master} and column {@code slaveId} of {@code slave} pass on the same
      * column of the same table, see {@link #columnSource}, whose symbol table both factories then read.
@@ -553,7 +573,7 @@ final class JoinOperatorPlanning implements Mutable {
         if (PlanToFactoryRules.isSelfJoin(join, inputIndex)) {
             return true;
         }
-        final TableToken master = context.getExecutionContext().getQueryEngine() == QueryEngine.BATCH
+        final TableToken master = context.isBatch()
                 ? PhysicalProperties.masterTableToken(join, inputIndex) : null;
         return master != null && master.equals(PhysicalProperties.tableToken(
                 LogicalPlans.unwrapColumnProjections(join.getOrderedInputs().getQuick(inputIndex).getInput())));
@@ -567,12 +587,23 @@ final class JoinOperatorPlanning implements Mutable {
      * the filter after the join without holding back the conjuncts behind it, unless {@link #isSlaveGateMoved}.
      */
     private boolean isSlaveConjunct(BoundExpression conjunct) {
-        isSlaveConjunctLeading = isSlaveConjunctLeading && LogicalPlans.isOrderIndependent(conjunct) && conjunct.walk(slaveConjunctReads);
+        isSlaveConjunctLeading = isSlaveConjunctLeading && LogicalPlans.isOrderIndependent(conjunct)
+                && !(context.isBatch() && SqlExecutionRequirements.isObserved(conjunct))
+                && conjunct.walk(slaveConjunctReads);
         if (isSlaveConjunctLeading && LogicalPlans.columnReads(conjunct, slaveFilterOutput) == 0) {
             hasSlaveGate = true;
             return isSlaveGateMoved;
         }
         return isSlaveConjunctLeading;
+    }
+
+    /**
+     * Whether the column of the scope of a window join step that its master has at {@code masterIndex} has a static symbol table.
+     */
+    private boolean isWindowMasterSymbolTableStatic(OutputSchema scope, int masterIndex, int masterId) {
+        final LogicalPlan master = windowJoin.getMaster();
+        return master.getOutput().getColumnIndexById(masterId) >= 0
+                ? symbolKey(master, masterId) != JoinInput.SymbolKey.NONE : scope.isSymbolTableStatic(masterIndex);
     }
 
     /**
@@ -661,11 +692,11 @@ final class JoinOperatorPlanning implements Mutable {
     }
 
     /**
-     * Records the input the light INNER hash join step at {@code inputIndex} that no consumer pinned hashes, see
+     * Records the input the undecided join step at {@code inputIndex} that no consumer pinned hashes, see
      * {@link #unpinnedBuildSide}, with the rule that picked it, which the join applies again at each cursor open.
      */
     private void planBuildSide(JoinPlan join, int inputIndex, JoinInput step) {
-        final BuildSideRule rule = buildSideRule(join, inputIndex, step, true);
+        final BuildSideRule rule = step.getHintedBuildSide() == null ? buildSideRule(join, inputIndex, step, true) : null;
         step.setBuildSide(unpinnedBuildSide(join, inputIndex, step, rule), rule);
     }
 
@@ -897,7 +928,7 @@ final class JoinOperatorPlanning implements Mutable {
      * without random access hashes the slave in the master's order, and any other INNER step waits for
      * {@link #settleJoinSteps}; a FULL or RIGHT step whose factory can hash its master, see
      * {@link PlanToFactoryRules#isOuterMasterHashable}, hashes the smaller input at execution when its master has random
-     * access, and the slave otherwise.
+     * access and no leading hint places the step, and the slave otherwise.
      */
     private void planLightBuildSide(JoinPlan join, int inputIndex, JoinInput step) {
         final PhysicalProperties.Capability isMasterRandomAccess = PhysicalProperties.masterSupportsRandomAccess(join, inputIndex);
@@ -906,17 +937,15 @@ final class JoinOperatorPlanning implements Mutable {
                 if (isMasterRandomAccess == PhysicalProperties.Capability.NO) {
                     step.setBuildSide(BuildSide.FIXED_MASTER);
                 } else {
-                    undecidedSteps.add(step);
-                    undecidedJoins.add(join);
-                    undecidedInputIndexes.add(inputIndex);
+                    addUndecidedStep(join, inputIndex, step);
                 }
             }
             case FULL_OUTER, RIGHT_OUTER -> {
                 if (PlanToFactoryRules.isOuterMasterHashable(step)) {
-                    step.setBuildSide(isMasterRandomAccess == PhysicalProperties.Capability.YES ? BuildSide.SMALLER : BuildSide.SLAVE);
+                    step.setBuildSide(isMasterRandomAccess == PhysicalProperties.Capability.YES && step.getHintedBuildSide() == null ? BuildSide.SMALLER : BuildSide.SLAVE);
                 }
             }
-            case CROSS, LEFT_OUTER, OUTER_CROSS, OUTER_LEFT, ASOF, LT, SPLICE, UNNEST -> {
+            case CROSS, LEFT_OUTER, SEMI, ANTI, OUTER_CROSS, OUTER_LEFT, ASOF, LT, SPLICE, UNNEST -> {
             }
         }
     }
@@ -934,7 +963,8 @@ final class JoinOperatorPlanning implements Mutable {
         final OutputSchema master = join.getOrderedInputs().getQuick(inputIndex - 1).getOutput();
         step.setNullKeyCheck(PlanToFactoryRules.isMasterNullKeyChecked(step) ? nullKeyCheck(step, master) : null);
         final OrderProof proof = this.proof.open();
-        if (proof.pinIf(PhysicalProperties.isMarkoutEligible(join, inputIndex, step, proof) && isMasterRandomAccessible(join, inputIndex))) {
+        if (proof.pinIf(!step.isMasterBuildHinted() && PhysicalProperties.isMarkoutEligible(join, inputIndex, step, proof)
+                && isMasterRandomAccessible(join, inputIndex))) {
             step.setAlgorithm(JoinInput.Algorithm.MARKOUT);
         } else if (!step.isKeyed()) {
             step.setAlgorithm(JoinInput.Algorithm.NESTED_LOOP);
@@ -942,7 +972,9 @@ final class JoinOperatorPlanning implements Mutable {
             final boolean isSlaveEmptied = PlanToFactoryRules.isSlaveEmptied(step);
             if (!context.isFullFatJoins() && (isSlaveEmptied || RowCopyPlanning.isRandomAccessible(slave))) {
                 step.setAlgorithm(JoinInput.Algorithm.LIGHT_HASH);
-                planLightBuildSide(join, inputIndex, step);
+                if (!step.isMasterBuildHinted()) {
+                    planLightBuildSide(join, inputIndex, step);
+                }
             } else if (!context.isFullFatJoins() && isMasterBuildForced(join, inputIndex, step)) {
                 step.setAlgorithm(JoinInput.Algorithm.LIGHT_HASH);
                 step.setBuildSide(BuildSide.MASTER);
@@ -951,10 +983,19 @@ final class JoinOperatorPlanning implements Mutable {
                         : RowCopyPlanning.copyFallback(slave, JoinInput.Algorithm.HASH, null, "join"));
             }
         }
+        if (step.isMasterBuildHinted()) {
+            if (step.getJoinType().isMasterNulling()) {
+                // the rows that a RIGHT or FULL step NULL-extends have no place in the order of its master
+                step.setBuildSide(BuildSide.MASTER);
+            } else {
+                addUndecidedStep(join, inputIndex, step);
+            }
+        }
         step.setSlaveNullKeyCheck(PlanToFactoryRules.isSlaveNullKeyChecked(step) ? nullKeyCheck(step, slave.getOutput()) : null);
         step.setKeyTable(null, 0);
         step.setNullKeyGate(null, null, null, false);
-        if (step.getNullExtension() == JoinNullExtension.BY_ON_RESIDUAL
+        // the join of the batch engine finds the matches of a NULL key in the rows it builds
+        if (!context.isBatch() && step.getNullExtension() == JoinNullExtension.BY_ON_RESIDUAL
                 && (step.getAlgorithm() == JoinInput.Algorithm.HASH || step.getAlgorithm() == JoinInput.Algorithm.LIGHT_HASH)) {
             residualSteps.add(step);
             residualJoins.add(join);
@@ -981,7 +1022,7 @@ final class JoinOperatorPlanning implements Mutable {
             final WindowJoinStep step = windowJoin.getSteps().getQuick(i);
             validateTimeSeriesOrders(master, step.getSlave(), step.getPosition());
             OperatorPlanning.validateTimestampAggregates(step.getAggregates(), step.getScope(), masterTimestampIndex, false);
-            planWindowJoinSymbolKey(windowJoin, step);
+            planWindowJoinKeys(windowJoin, step);
             if (step.getNullExtension() != WindowJoinStep.NullExtension.NONE) {
                 continue;
             }
@@ -989,7 +1030,8 @@ final class JoinOperatorPlanning implements Mutable {
             final boolean isFilterStolen = i == 0 && !isPageFrameMaster && OperatorPlanning.isStolenFilter(master, OperatorPlanning.FilterConsumer.WINDOW_JOIN);
             final boolean isParallel = context.isParallelWindowJoinEnabled() && (hasPageFrames || isFilterStolen)
                     && isParallelWindowJoinStep(step);
-            if (!isParallel && !OperatorPlanning.isKnownYes(PhysicalProperties.supportsTimeFrameCursor(step.getSlave()))) {
+            // the BATCH engine collects any input
+            if (!context.isBatch() && !isParallel && !OperatorPlanning.isKnownYes(PhysicalProperties.supportsTimeFrameCursor(step.getSlave()))) {
                 final ScanPlan expiring = step.isTableSource() ? LogicalPlans.expiringScan(step.getSlave()) : null;
                 if (expiring != null) {
                     throw SqlException.position(expiring.getPosition())
@@ -1005,39 +1047,25 @@ final class JoinOperatorPlanning implements Mutable {
     }
 
     /**
-     * Records the symbol key of the window join step, see {@link WindowJoinStep#getMasterSymbolKeyColumnId}, the first
-     * conjunct of its filter that equates a master SYMBOL column with a slave one, see {@link #windowJoinSymbolEquality},
-     * when its window bounds are constant or the batch engine runs it, which keys the windows of any bounds, and the
-     * filter it evaluates besides, dropping constant-true conjuncts, see {@link WindowJoinStep#getResidualFilter}.
+     * Records the keys of the window join step, see {@link #findWindowJoinKey}, and the filter it evaluates besides,
+     * dropping constant-true conjuncts, see {@link WindowJoinStep#getResidualFilter}. Outside the batch engine a step
+     * with a dynamic window bound has no key.
      */
-    private void planWindowJoinSymbolKey(WindowJoinPlan windowJoin, WindowJoinStep step) throws SqlException {
-        final BoundExpression filter = step.getFilter();
-        if (filter == null) {
-            step.setSymbolKey(-1, -1, null);
-            return;
-        }
-        final FunctionExpression equality = !step.isDynamic() || context.getExecutionContext().getQueryEngine() == QueryEngine.BATCH
-                ? windowJoinSymbolEquality(windowJoin, step, filter) : null;
-        final int masterColumnId;
-        final int slaveColumnId;
-        if (equality == null) {
-            masterColumnId = -1;
-            slaveColumnId = -1;
-        } else {
-            final int leftId = ((ColumnExpression) equality.argumentAt(0)).getColumnId();
-            final int rightId = ((ColumnExpression) equality.argumentAt(1)).getColumnId();
-            final boolean isLeftMaster = step.getScope().getColumnIndexById(leftId) < step.getScope().getColumnIndexById(rightId);
-            masterColumnId = isLeftMaster ? leftId : rightId;
-            slaveColumnId = isLeftMaster ? rightId : leftId;
-        }
-        removedSymbolEquality = equality;
-        final BoundExpression residual;
+    private void planWindowJoinKeys(WindowJoinPlan windowJoin, WindowJoinStep step) throws SqlException {
         try {
-            residual = context.getRewriter().retainConjuncts(filter, keepResidualConjunct);
+            BoundExpression residual = step.getFilter();
+            if (residual != null) {
+                if (!step.isDynamic() || context.isBatch()) {
+                    this.windowJoin = windowJoin;
+                    this.windowJoinStep = step;
+                    LogicalPlans.walkConjuncts(residual, windowKeyFinder);
+                }
+                residual = context.getRewriter().retainConjuncts(residual, keepResidualConjunct);
+            }
+            step.setKeys(windowMasterKeyColumnIds, windowSlaveKeyColumnIds, residual);
         } finally {
-            removedSymbolEquality = null;
+            clearWindowJoinKeys();
         }
-        step.setSymbolKey(masterColumnId, slaveColumnId, residual);
     }
 
     /**
@@ -1065,8 +1093,13 @@ final class JoinOperatorPlanning implements Mutable {
     void settleJoinSteps() throws SqlException {
         for (int i = 0, n = undecidedSteps.size(); i < n; i++) {
             final JoinInput step = undecidedSteps.getQuick(i);
+            final JoinPlan join = undecidedJoins.getQuick(i);
             if (!step.isAlgorithmDecided()) {
-                planBuildSide(undecidedJoins.getQuick(i), undecidedInputIndexes.getQuick(i), step);
+                planBuildSide(join, undecidedInputIndexes.getQuick(i), step);
+            } else if (step.isMasterBuildHinted() && step.getBuildSide() == BuildSide.FIXED_MASTER) {
+                context.getPlanHints().remark(SqlHints.LEADING_HINT, join, step.getJoinType().isFiltering()
+                        ? "the " + step.getJoinType() + " join builds its sub-query, as the query reads the order of the rows it filters"
+                        : "the join builds " + step.getBindingAlias() + ", as the query reads the order of the rows it joins " + step.getBindingAlias() + " to");
             }
         }
         undecidedInputIndexes.clear();
@@ -1177,14 +1210,18 @@ final class JoinOperatorPlanning implements Mutable {
     }
 
     /**
-     * The input the light INNER hash join step at {@code inputIndex} hashes when no consumer reads the order of its
-     * master: the slave when the master, the first {@code inputIndex} ordered inputs, lacks the random access a hashed
-     * master needs; the execution's choice, {@link BuildSide#SMALLER}, without a {@code rule}, see
+     * The input the undecided join step at {@code inputIndex} hashes when no consumer reads the order of its master:
+     * the one a leading hint has it build in the batch engine, see {@link JoinInput#getHintedBuildSide}; else, as a light
+     * INNER hash join, the slave when the master, the first {@code inputIndex} ordered inputs, lacks the random access a
+     * hashed master needs; the execution's choice, {@link BuildSide#SMALLER}, without a {@code rule}, see
      * {@link #buildSideRule}; else the input the rule picks from the row counts of the tables. The rule picks the input
      * proven never to hold more rows than the other, and leaves the choice to execution where neither is, such as where
      * a filter, an interval or a GROUP BY leaves an unknown part of the table of each input.
      */
     private BuildSide unpinnedBuildSide(JoinPlan join, int inputIndex, JoinInput step, @Nullable BuildSideRule rule) {
+        if (step.getHintedBuildSide() != null) {
+            return step.getHintedBuildSide();
+        }
         if (PhysicalProperties.masterSupportsRandomAccess(join, inputIndex) != PhysicalProperties.Capability.YES) {
             return BuildSide.SLAVE;
         }
@@ -1196,7 +1233,7 @@ final class JoinOperatorPlanning implements Mutable {
     /**
      * Rejects a HORIZON JOIN input the join consumes the designated timestamp of when its factory designates none, an
      * input that does not deliver ascending designated timestamp order, and a slave whose rows the join cannot match
-     * through time-frame cursors.
+     * through time-frame cursors; the BATCH engine takes the rows of any input in any order.
      */
     private void validateHorizonInputs(HorizonJoinPlan horizon) throws SqlException {
         final LogicalPlan master = horizon.getMaster();
@@ -1206,6 +1243,9 @@ final class JoinOperatorPlanning implements Mutable {
             final HorizonJoinSlave slave = slaves.getQuick(i);
             OperatorPlanning.validateConsumedTimestamp(slave.getInput());
             validateTimeSeriesOrders(master, slave.getInput(), slave.getPosition());
+        }
+        if (context.isBatch()) {
+            return;
         }
         for (int i = 0, n = slaves.size(); i < n; i++) {
             final HorizonJoinSlave slave = slaves.getQuick(i);
@@ -1224,11 +1264,12 @@ final class JoinOperatorPlanning implements Mutable {
     }
 
     /**
-     * Rejects a time series join slave that does not emit its rows in ascending designated timestamp order, else pins
-     * the steps that order and the master's order the caller read relies on, see {@link OrderProof#pin}.
+     * Rejects a time series join slave that does not emit its rows in ascending designated timestamp order, where
+     * {@code isOrderRequired}, else pins the steps that order and the master's order the caller read relies on, see
+     * {@link OrderProof#pin}.
      */
-    private void validateSlaveOrder(LogicalPlan slave, int position, OrderProof proof) throws SqlException {
-        if (OperatorPlanning.scanDirection(slave, proof) != PhysicalProperties.ScanDirection.FORWARD) {
+    private void validateSlaveOrder(LogicalPlan slave, int position, OrderProof proof, boolean isOrderRequired) throws SqlException {
+        if (OperatorPlanning.scanDirection(slave, proof) != PhysicalProperties.ScanDirection.FORWARD && isOrderRequired) {
             throw SqlException.$(position, "right side of time series join doesn't have ASC timestamp order");
         }
         proof.pin();
@@ -1239,6 +1280,10 @@ final class JoinOperatorPlanning implements Mutable {
      * by, and a SPLICE step under full-fat joins.
      */
     private void validateSplice(JoinPlan join, int inputIndex, JoinInput step) throws SqlException {
+        if (context.isBatch()) {
+            // it reads each side once and keeps the rows it needs again
+            return;
+        }
         if (!OperatorPlanning.isKnownYes(PhysicalProperties.masterSupportsRandomAccess(join, inputIndex))) {
             throw SqlException.$(step.getPosition(), "left side of splice join doesn't support random access");
         }
@@ -1253,83 +1298,81 @@ final class JoinOperatorPlanning implements Mutable {
     /**
      * Rejects a time series join step whose master, the first {@code inputCount} ordered inputs of the join,
      * designates no timestamp, which binding defers for a master ordered by a key that is not a timestamp, or whose
-     * master or slave does not emit its rows in ascending designated timestamp order.
+     * master or slave does not emit its rows in ascending designated timestamp order. Of the steps of the BATCH engine
+     * only a SPLICE reads its inputs in this order, which {@link TimeOrder} sorts them for, unless a step before it loses
+     * the order.
      */
     private void validateTimeSeriesOrders(JoinPlan join, int inputCount, LogicalPlan slave, int position) throws SqlException {
+        final boolean isOrderRequired = !context.isBatch() || join.getOrderedInputs().getQuick(inputCount).getJoinType() == JoinKind.SPLICE;
         if (LogicalPlans.joinTimestampColumnId(join, inputCount) < 0) {
-            throw SqlException.$(position, "left side of time series join has no timestamp");
+            throw LogicalPlans.missingTimestamp("left", position, context.getExecutionContext().getQueryEngine());
         }
         if (PhysicalProperties.masterTimestampIndex(join, inputCount) == -1) {
-            throw SqlException.$(position, "left side of time series join has no timestamp");
+            throw LogicalPlans.missingTimestamp("left", position, context.getExecutionContext().getQueryEngine());
         }
         final OrderProof proof = this.proof.open();
         if (OperatorPlanning.validatedDirection(PhysicalProperties.masterScanDirection(join, inputCount, proof))
-                != PhysicalProperties.ScanDirection.FORWARD) {
+                != PhysicalProperties.ScanDirection.FORWARD && isOrderRequired) {
             throw SqlException.$(position, "left side of time series join doesn't have ASC timestamp order");
         }
-        validateSlaveOrder(slave, position, proof);
+        validateSlaveOrder(slave, position, proof, isOrderRequired);
     }
 
     /**
-     * Rejects a time series join step whose master designates no timestamp, as for the join above, or whose master or
-     * slave does not emit its rows in ascending designated timestamp order.
+     * Rejects a step of a WINDOW or HORIZON JOIN whose master designates no timestamp, as for the join above, or whose
+     * master or slave does not emit its rows in ascending designated timestamp order, in which the BATCH engine reads
+     * neither.
      */
     private void validateTimeSeriesOrders(LogicalPlan master, LogicalPlan slave, int position) throws SqlException {
         if (OperatorPlanning.timestampIndex(master) < 0) {
-            throw SqlException.$(position, "left side of time series join has no timestamp");
+            throw LogicalPlans.missingTimestamp("left", position, context.getExecutionContext().getQueryEngine());
         }
         final OrderProof proof = this.proof.open();
-        if (OperatorPlanning.scanDirection(master, proof) != PhysicalProperties.ScanDirection.FORWARD) {
+        final boolean isOrderRequired = !context.isBatch();
+        if (OperatorPlanning.scanDirection(master, proof) != PhysicalProperties.ScanDirection.FORWARD && isOrderRequired) {
             throw SqlException.$(position, "left side of time series join doesn't have ASC timestamp order");
         }
-        validateSlaveOrder(slave, position, proof);
+        validateSlaveOrder(slave, position, proof, isOrderRequired);
     }
 
     /**
-     * The first conjunct of {@code predicate}, the filter of the window join step, left to right, that equates two
-     * SYMBOL columns with static symbol tables, one of the master, before the step's slave in its scope, and one of the
-     * slave; null when none does. A column of the master of the window join and a slave column have the symbol table
-     * of their source, see {@link #symbolKey}, and an aggregate of an earlier step the one its scope records.
+     * Adds {@code conjunct}, a conjunct of the filter of the window join step, to the keys of the step when it equates a
+     * column of the master, before the step's slave in its scope, with one of the slave. The batch engine keys the step
+     * on every such conjunct whose types have an exact equality, see {@link LogicalPlans#isExactKeyType}. Outside it the first one
+     * of two SYMBOL columns with static symbol tables is the key: a column of the master of the window join and a slave
+     * column have the symbol table of their source, see {@link #symbolKey}, and an aggregate of an earlier step the one
+     * its scope records.
      */
-    private TreeWalk findWindowJoinSymbolEquality(BoundExpression predicate) {
-        if (!(predicate instanceof FunctionExpression call) || !call.isEquality()
+    private TreeWalk findWindowJoinKey(BoundExpression conjunct) {
+        if (!(conjunct instanceof FunctionExpression call) || !call.isEquality()
                 || !(call.argumentAt(0) instanceof ColumnExpression left) || !(call.argumentAt(1) instanceof ColumnExpression right)) {
             return TreeWalk.CONTINUE;
         }
-        final OutputSchema scope = symbolEqualityStep.getScope();
-        final int splitIndex = scope.getColumnCount() - symbolEqualityStep.getSlave().getOutput().getColumnCount();
+        final OutputSchema scope = windowJoinStep.getScope();
+        final int splitIndex = scope.getColumnCount() - windowJoinStep.getSlave().getOutput().getColumnCount();
         final int leftIndex = scope.getColumnIndexById(left.getColumnId());
         final int rightIndex = scope.getColumnIndexById(right.getColumnId());
-        if (leftIndex < 0 || rightIndex < 0 || (leftIndex < splitIndex) == (rightIndex < splitIndex)
-                || scope.getColumnType(leftIndex) != ColumnType.SYMBOL || scope.getColumnType(rightIndex) != ColumnType.SYMBOL) {
+        if (leftIndex < 0 || rightIndex < 0 || (leftIndex < splitIndex) == (rightIndex < splitIndex)) {
             return TreeWalk.CONTINUE;
         }
-        final int masterId = leftIndex < splitIndex ? left.getColumnId() : right.getColumnId();
-        final int slaveId = leftIndex < splitIndex ? right.getColumnId() : left.getColumnId();
-        final LogicalPlan master = symbolEqualityJoin.getMaster();
-        final boolean isMasterStatic = master.getOutput().getColumnIndexById(masterId) >= 0
-                ? symbolKey(master, masterId) != JoinInput.SymbolKey.NONE : scope.isSymbolTableStatic(Math.min(leftIndex, rightIndex));
-        if (isMasterStatic && symbolKey(symbolEqualityStep.getSlave(), slaveId) != JoinInput.SymbolKey.NONE) {
-            foundSymbolEquality = call;
-            return TreeWalk.STOP;
+        final int masterIndex = Math.min(leftIndex, rightIndex);
+        final int slaveIndex = Math.max(leftIndex, rightIndex);
+        final int masterId = scope.getColumnId(masterIndex);
+        final int slaveId = scope.getColumnId(slaveIndex);
+        final int masterType = scope.getColumnType(masterIndex);
+        final int slaveType = scope.getColumnType(slaveIndex);
+        if (context.isBatch()) {
+            if (left.isCast() || right.isCast() || !LogicalPlans.isExactKeyType(masterType, slaveType)) {
+                return TreeWalk.CONTINUE;
+            }
+        } else if (masterType != ColumnType.SYMBOL || slaveType != ColumnType.SYMBOL
+                || !isWindowMasterSymbolTableStatic(scope, masterIndex, masterId)
+                || symbolKey(windowJoinStep.getSlave(), slaveId) == JoinInput.SymbolKey.NONE) {
+            return TreeWalk.CONTINUE;
         }
-        return TreeWalk.CONTINUE;
-    }
-
-    private FunctionExpression windowJoinSymbolEquality(WindowJoinPlan windowJoin, WindowJoinStep step, BoundExpression predicate) {
-        if (predicate == null) {
-            return null;
-        }
-        symbolEqualityJoin = windowJoin;
-        symbolEqualityStep = step;
-        foundSymbolEquality = null;
-        try {
-            LogicalPlans.walkConjuncts(predicate, symbolEqualityFinder);
-            return foundSymbolEquality;
-        } finally {
-            symbolEqualityJoin = null;
-            symbolEqualityStep = null;
-            foundSymbolEquality = null;
-        }
+        windowKeyConjuncts.add(conjunct);
+        windowMasterKeyColumnIds.add(masterId);
+        windowSlaveKeyColumnIds.add(slaveId);
+        return context.isBatch() ? TreeWalk.CONTINUE : TreeWalk.STOP;
     }
 }

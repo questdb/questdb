@@ -32,6 +32,7 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.view.ViewDefinition;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -90,15 +91,28 @@ public class ViewExpansionTest extends AbstractCairoTest {
                     2	3
                     3	4
                     """);
-            assertView("EXPLAIN SELECT id FROM lp_view_nested WHERE id>1", sqlExecutionContext, null, """
-                    QUERY PLAN
-                    SelectedRecord
-                        Async JIT Filter workers: 1
-                          filter: (active and 1<id)
-                            PageFrame
-                                Row forward scan
-                                Frame forward scan on: lp_view_base
-                    """);
+            // BATCH and LEGACY emit distinct EXPLAIN formats for nested view expansion.
+            assertView("EXPLAIN SELECT id FROM lp_view_nested WHERE id>1", sqlExecutionContext, null,
+                    sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH ? """
+                            QUERY PLAN
+                            ----------------------------------------------
+                            | Id | Operation    | Table        | Workers |
+                            ----------------------------------------------
+                            |  0 | Projection   |              |       1 |
+                            |* 1 | └─Table Scan | lp_view_base |       1 |
+                            ----------------------------------------------
+
+                              0 - columns: [id]
+                              1 - filter: active AND id > 1
+                            """ : """
+                            QUERY PLAN
+                            SelectedRecord
+                                Async JIT Filter workers: 1
+                                  filter: (active and 1<id)
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: lp_view_base
+                            """);
         });
     }
 
@@ -280,15 +294,30 @@ public class ViewExpansionTest extends AbstractCairoTest {
             }
             try (RecordCursorFactory factory = retained; RecordCursorFactory plan = explanation) {
                 assertResult(factory, "id\n1\n3\n4\n", sqlExecutionContext);
-                TestUtils.assertEquals("""
-                        QUERY PLAN
-                        SelectedRecord
-                            Async JIT Filter workers: 1
-                              filter: active
-                                PageFrame
-                                    Row forward scan
-                                    Frame forward scan on: lp_view_base
-                        """, print(plan, sqlExecutionContext));
+                // BATCH and LEGACY emit distinct EXPLAIN formats for pushed-down view filters.
+                TestUtils.assertEquals(
+                        sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH ? """
+                                QUERY PLAN
+                                ----------------------------------------------
+                                | Id | Operation    | Table        | Workers |
+                                ----------------------------------------------
+                                |  0 | Projection   |              |       1 |
+                                |* 1 | └─Table Scan | lp_view_base |       1 |
+                                ----------------------------------------------
+
+                                  0 - columns: [id]
+                                  1 - filter: active
+                                """ : """
+                                QUERY PLAN
+                                SelectedRecord
+                                    Async JIT Filter workers: 1
+                                      filter: active
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: lp_view_base
+                                """,
+                        print(plan, sqlExecutionContext)
+                );
                 execute("ALTER VIEW lp_view_all AS SELECT id,k,sym,active,ts FROM lp_view_base WHERE id>1");
                 try (RecordCursor ignored = factory.getCursor(sqlExecutionContext)) {
                     Assert.fail("a retained nested-view factory must observe a changed dependency");
@@ -374,7 +403,23 @@ public class ViewExpansionTest extends AbstractCairoTest {
     private void assertView(String sql, SqlExecutionContext context, String algorithm, String expected) throws Exception {
         try (RecordCursorFactory factory = select(sql, context)) {
             if (algorithm != null) {
-                TestUtils.assertContains(plan(factory, context), algorithm);
+                final String planText = plan(factory, context);
+                if (context.getQueryEngine() == QueryEngine.BATCH) {
+                    // Translate legacy operator names to BATCH equivalents; BATCH uses Asof Join Frame Lookup
+                    // regardless of legacy asof_dense/asof_linear hints.
+                    switch (algorithm) {
+                        case "AsOf Join Fast", "AsOf Join Dense", "AsOf Join Light" -> TestUtils.assertContains(planText, "Asof Join Frame Lookup");
+                        case "GroupBy vectorized" -> TestUtils.assertContains(planText, "Group By");
+                        case "Interval backward scan" -> {
+                            TestUtils.assertContains(planText, "Interval Scan");
+                            TestUtils.assertContains(planText, "order: ts desc");
+                        }
+                        case "PostingIndex" -> TestUtils.assertContains(planText, "Distinct Index Scan");
+                        default -> TestUtils.assertContains(planText, algorithm);
+                    }
+                } else {
+                    TestUtils.assertContains(planText, algorithm);
+                }
             }
             assertResult(factory, expected, context);
         }

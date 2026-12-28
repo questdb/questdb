@@ -754,6 +754,7 @@ public class MatViewConcurrentOperationsFuzzTest extends AbstractCairoTest {
                 .noLeakCheck()
                 .timestamp("ts")
                 .withPlanContaining("Frame forward scan on: dv")
+                .withBatchPlanContaining("Table Scan", "dv")
                 .returns(printDefinitionHours("SELECT ts, sym, x FROM (" + lastSql[0] + ") ORDER BY ts, sym", hours, context));
         engine.execute("DROP MATERIALIZED VIEW dv", context);
         engine.execute("DROP TABLE dbase", context);

@@ -50,7 +50,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.batch.BatchSource;
 import io.questdb.griffin.batch.BatchSourceProvider;
 import io.questdb.griffin.batch.CursorBatchSource;
-import io.questdb.griffin.batch.ExplainNode;
+import io.questdb.griffin.batch.plan.ExplainNode;
 import io.questdb.griffin.engine.functions.catalogue.CatalogueRecordCursor;
 import io.questdb.griffin.engine.functions.catalogue.CatalogueRows;
 import io.questdb.griffin.engine.functions.str.SizePrettyFunctionFactory;

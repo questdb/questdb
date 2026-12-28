@@ -50,10 +50,18 @@ pub extern "C" fn qdb_carrier_current() -> i32 {
     CARRIER_ID.with(|c| c.get())
 }
 
-/// Credits `bytes` to the tracker through the thread-local Resource Group delta.
+/// Adds `bytes` to the tracker, whatever its limits, or takes them off, through the thread-local
+/// Resource Group delta, when they are negative.
 #[no_mangle]
-pub extern "C" fn qdb_memory_tracker_credit(tracker_address: i64, bytes: i64) {
-    tracker(tracker_address).credit(bytes as usize);
+pub extern "C" fn qdb_memory_tracker_settle(tracker_address: i64, bytes: i64) {
+    let Some(tracker) = tracker(tracker_address) else {
+        return;
+    };
+    if bytes == i64::MIN {
+        tracker.credit(bytes.unsigned_abs() as usize);
+    } else {
+        tracker.settle(bytes as isize);
+    }
 }
 
 /// A zero `tracker_address` detaches whatever binding the thread holds;
@@ -71,7 +79,13 @@ pub extern "C" fn qdb_memory_tracker_detach(tracker_address: i64, generation: i6
 /// the breached scope: 1 query, 2 process, 3 group, 4 tracker configuration.
 #[no_mangle]
 pub extern "C" fn qdb_memory_tracker_try_charge(tracker_address: i64, bytes: i64) -> i32 {
-    match tracker(tracker_address).try_charge(bytes as usize) {
+    let Some(tracker) = tracker(tracker_address) else {
+        return 4;
+    };
+    if bytes < 0 {
+        return 4;
+    }
+    match tracker.try_charge(bytes as usize) {
         Ok(()) => 0,
         Err(breach) => match breach.scope {
             MemoryScope::Query => 1,
@@ -88,9 +102,14 @@ pub extern "C" fn qdb_memory_tracker_publish() {
 }
 
 /// Tracker blocks stay mapped until engine shutdown; Java only passes the
-/// address of a live block.
-fn tracker<'a>(tracker_address: i64) -> &'a MemoryTracker {
-    unsafe { &*(tracker_address as usize as *const MemoryTracker) }
+/// address of a live block. Rejects null and misaligned addresses.
+fn tracker<'a>(tracker_address: i64) -> Option<&'a MemoryTracker> {
+    let addr = tracker_address as usize;
+    if addr == 0 || !addr.is_multiple_of(std::mem::align_of::<MemoryTracker>()) {
+        return None;
+    }
+    // SAFETY: caller passes a live `MemoryTracker` block; null and alignment checked above.
+    Some(unsafe { &*(addr as *const MemoryTracker) })
 }
 
 #[cfg(test)]
@@ -118,5 +137,28 @@ mod tests {
         .unwrap();
         assert_eq!(other, 2);
         assert_eq!(qdb_carrier_current(), 1);
+    }
+
+    #[test]
+    fn memory_tracker_ffi_rejects_null_misaligned_and_handles_i64_min() {
+        // Null and misaligned pointers must not dereference.
+        qdb_memory_tracker_settle(0, 128);
+        qdb_memory_tracker_settle(1, 128);
+        assert_eq!(qdb_memory_tracker_try_charge(0, 128), 4);
+        assert_eq!(qdb_memory_tracker_try_charge(1, 128), 4);
+
+        let tracker = MemoryTracker::new();
+        let addr = &tracker as *const MemoryTracker as i64;
+        // Negative charge must return configuration breach (4) instead of wrapping to huge usize.
+        assert_eq!(qdb_memory_tracker_try_charge(addr, -1), 4);
+        assert_eq!(qdb_memory_tracker_try_charge(addr, i64::MIN), 4);
+        assert_eq!(tracker.used(), 0);
+
+        // `settle(i64::MIN)` credits cleanly after `i64::MAX`.
+        qdb_memory_tracker_settle(addr, i64::MAX);
+        assert_eq!(tracker.used(), i64::MAX as usize);
+        qdb_memory_tracker_settle(addr, i64::MIN);
+        qdb_memory_tracker_settle(addr, 1);
+        assert_eq!(tracker.used(), 0);
     }
 }

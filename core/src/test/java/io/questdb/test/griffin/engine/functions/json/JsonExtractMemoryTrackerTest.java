@@ -36,6 +36,7 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.QueryRegistry;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.functions.BinaryFunction;
@@ -84,6 +85,16 @@ public class JsonExtractMemoryTrackerTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |  1 | └─Table Scan | tg    |       1 |
+                            ---------------------------------------
+
+                              0 - values: [sum(json_extract(d, '$.n', 6)) AS total]
+                            """)
                     .withPlan("""
                             Async Group By workers: 1
                               vectorized: false
@@ -108,6 +119,16 @@ public class JsonExtractMemoryTrackerTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .expectSize()
+                        .withBatchPlan("""
+                                ---------------------------------------
+                                | Id | Operation    | Table | Workers |
+                                ---------------------------------------
+                                |  0 | Group By     |       |       1 |
+                                |  1 | └─Table Scan | tg    |       1 |
+                                ---------------------------------------
+
+                                  0 - values: [sum(json_extract(d, '$.n', 6)) AS total]
+                                """)
                         .withPlan("""
                                 GroupBy vectorized: false
                                   values: [sum(json_extract())]
@@ -123,6 +144,17 @@ public class JsonExtractMemoryTrackerTest extends AbstractCairoTest {
                 assertQuery(keyedSql)
                         .noLeakCheck()
                         .expectSize()
+                        .withBatchPlan("""
+                                ---------------------------------------
+                                | Id | Operation    | Table | Workers |
+                                ---------------------------------------
+                                |  0 | Group By     |       |       1 |
+                                |  1 | └─Table Scan | tg    |       1 |
+                                ---------------------------------------
+
+                                  0 - keys: [json_extract(d, '$.k') AS k]
+                                      values: [count() AS cnt]
+                                """)
                         .withPlan("""
                                 GroupBy vectorized: false
                                   keys: [k]
@@ -407,6 +439,7 @@ public class JsonExtractMemoryTrackerTest extends AbstractCairoTest {
                     );
 
                     // Rebind a single compiled parallel WHERE factory across OK -> deferred ERR -> OK.
+                    final boolean isBatch = ctx.getQueryEngine() == QueryEngine.BATCH;
                     try (RecordCursorFactory factory = select(
                             "SELECT x FROM tb WHERE x = 100 AND json_extract($1, '$.s')::decimal(4, 0) > 0m",
                             ctx
@@ -416,7 +449,12 @@ public class JsonExtractMemoryTrackerTest extends AbstractCairoTest {
                         try (RecordCursor cursor = factory.getCursor(ctx)) {
                             assertCursorTwoPass("x\n", cursor, factory.getMetadata());
                         }
-                        Assert.assertEquals(1L, SimdJsonParser.getTotalOpenCount() - parsersBefore);
+                        if (isBatch) {
+                            // Batch evaluates json_extract natively in Rust without opening Java SimdJsonParser.
+                            Assert.assertEquals(0L, SimdJsonParser.getTotalOpenCount() - parsersBefore);
+                        } else {
+                            Assert.assertEquals(1L, SimdJsonParser.getTotalOpenCount() - parsersBefore);
+                        }
 
                         // Deferred ImplicitCastException on unreached branch: owner parses once, workers skip eval.
                         bindVariableService.setVarchar(0, new Utf8String(doc192k));
@@ -425,7 +463,11 @@ public class JsonExtractMemoryTrackerTest extends AbstractCairoTest {
                         try (RecordCursor cursor = factory.getCursor(ctx)) {
                             assertCursorTwoPass("x\n", cursor, factory.getMetadata());
                         }
-                        Assert.assertEquals(1L, SimdJsonParser.getTotalOpenCount() - parsersBefore);
+                        if (isBatch) {
+                            Assert.assertEquals(0L, SimdJsonParser.getTotalOpenCount() - parsersBefore);
+                        } else {
+                            Assert.assertEquals(1L, SimdJsonParser.getTotalOpenCount() - parsersBefore);
+                        }
                         Assert.assertEquals(openParsersBefore, SimdJsonParser.getOpenCount());
 
                         // Back to OK on the same compiled factory.
@@ -434,7 +476,11 @@ public class JsonExtractMemoryTrackerTest extends AbstractCairoTest {
                         try (RecordCursor cursor = factory.getCursor(ctx)) {
                             assertCursorTwoPass("x\n", cursor, factory.getMetadata());
                         }
-                        Assert.assertEquals(1L, SimdJsonParser.getTotalOpenCount() - parsersBefore);
+                        if (isBatch) {
+                            Assert.assertEquals(0L, SimdJsonParser.getTotalOpenCount() - parsersBefore);
+                        } else {
+                            Assert.assertEquals(1L, SimdJsonParser.getTotalOpenCount() - parsersBefore);
+                        }
                     }
 
                     // Reached deferred error across parallel workers throws ImplicitCastException and leaks nothing.
@@ -699,6 +745,17 @@ public class JsonExtractMemoryTrackerTest extends AbstractCairoTest {
                 assertQuery(sql)
                         .withContext(ctx)
                         .noLeakCheck()
+                        .withBatchPlan("""
+                                -----------------------------------------
+                                | Id | Operation    | Table   | Workers |
+                                -----------------------------------------
+                                |  0 | Projection   |         |       1 |
+                                |* 1 | └─Table Scan | tw_json |       1 |
+                                -----------------------------------------
+
+                                  0 - columns: [x]
+                                  1 - filter: json_extract(d, '$.k') = 'hit'
+                                """)
                         .withPlan("""
                                 SelectedRecord
                                     Async Filter workers: 4
@@ -709,6 +766,9 @@ public class JsonExtractMemoryTrackerTest extends AbstractCairoTest {
                                 """)
                         .returns(expected);
 
+                final boolean isBatch = ctx.getQueryEngine() == QueryEngine.BATCH;
+                final long sinkBeforeFactory = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
+                final long defBeforeFactory = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT);
                 try (RecordCursorFactory factory = select(sql, ctx)) {
                     final long sinkBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
                     final long defBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT);
@@ -726,14 +786,25 @@ public class JsonExtractMemoryTrackerTest extends AbstractCairoTest {
                         setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
                     }
                     Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBefore);
-                    Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - defBefore);
+                    if (isBatch) {
+                        // Batch retains a small fixed native runtime handle on the factory until factory.close(), not the 512 KiB+ JSON buffers.
+                        Assert.assertTrue(Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - defBefore <= 16 * 1024L);
+                    } else {
+                        Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - defBefore);
+                    }
 
                     try (RecordCursor cursor = factory.getCursor(ctx)) {
                         assertCursorTwoPass(expected, cursor, factory.getMetadata());
                     }
                     Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBefore);
-                    Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - defBefore);
+                    if (isBatch) {
+                        Assert.assertTrue(Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - defBefore <= 16 * 1024L);
+                    } else {
+                        Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - defBefore);
+                    }
                 }
+                Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBeforeFactory);
+                Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - defBeforeFactory);
             } finally {
                 pool.halt();
             }
@@ -1130,20 +1201,34 @@ public class JsonExtractMemoryTrackerTest extends AbstractCairoTest {
                     """;
             assertQuery(sql)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Group By", "sum(json_extract(d, '$.n', 6)) AS total")
                     .withPlanContaining("GroupBy", "sum(json_extract())")
                     .returns(expected);
 
+            final boolean isBatch = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH;
             final long sinkBeforeFactory = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
             final long defBeforeFactory = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT);
             try (RecordCursorFactory factory = select(sql)) {
                 final long sinkBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
                 final long defBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT);
+                long batchRetainedAfterFirst = -1L;
                 for (int run = 0; run < 2; run++) {
                     try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                         assertCursorTwoPass(expected, cursor, factory.getMetadata());
                     }
                     Assert.assertTrue(Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBefore <= 64L);
-                    Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - defBefore);
+                    final long retainedDef = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - defBefore;
+                    if (isBatch) {
+                        // Batch retains a small fixed native runtime handle on the factory until factory.close().
+                        Assert.assertTrue("unexpected retained native bytes=" + retainedDef, retainedDef <= 32 * 1024L);
+                        if (batchRetainedAfterFirst < 0) {
+                            batchRetainedAfterFirst = retainedDef;
+                        } else {
+                            Assert.assertEquals(batchRetainedAfterFirst, retainedDef);
+                        }
+                    } else {
+                        Assert.assertEquals(0L, retainedDef);
+                    }
                 }
             }
             Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBeforeFactory);
@@ -1250,6 +1335,9 @@ public class JsonExtractMemoryTrackerTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .returns(expected);
 
+            final boolean isBatch = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH;
+            final long sinkBeforeFactory = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
+            final long defBeforeFactory = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT);
             try (RecordCursorFactory factory = select(sql)) {
                 final long sinkBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
                 final long defBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT);
@@ -1267,14 +1355,25 @@ public class JsonExtractMemoryTrackerTest extends AbstractCairoTest {
                     setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
                 }
                 Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBefore);
-                Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - defBefore);
+                if (isBatch) {
+                    // Batch retains a small fixed native runtime handle on the factory until factory.close(), not the 256 KiB+ JSON buffers.
+                    Assert.assertTrue(Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - defBefore <= 16 * 1024L);
+                } else {
+                    Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - defBefore);
+                }
 
                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                     assertCursorTwoPass(expected, cursor, factory.getMetadata());
                 }
                 Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBefore);
-                Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - defBefore);
+                if (isBatch) {
+                    Assert.assertTrue(Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - defBefore <= 16 * 1024L);
+                } else {
+                    Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - defBefore);
+                }
             }
+            Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBeforeFactory);
+            Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - defBeforeFactory);
         });
     }
 
@@ -1294,11 +1393,13 @@ public class JsonExtractMemoryTrackerTest extends AbstractCairoTest {
                     .expectSize()
                     .returns(expected);
 
+            final boolean isBatch = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH;
             final long sinkBeforeFactory = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
             final long defBeforeFactory = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT);
             try (RecordCursorFactory factory = select(sql)) {
                 final long sinkBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
                 final long defBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT);
+                long batchRetainedAfterFirst = -1L;
                 for (int run = 0; run < 3; run++) {
                     try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                         assertCursorTwoPass(expected, cursor, factory.getMetadata());
@@ -1306,7 +1407,18 @@ public class JsonExtractMemoryTrackerTest extends AbstractCairoTest {
                     // SwitchFunction does not forward cursorClosed(), so only the two 32 B path pointers
                     // remain until factory.close() while the 256 KiB+ document buffers deflate via SqlExecutionResource.
                     Assert.assertTrue(Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBefore <= 128L);
-                    Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - defBefore);
+                    final long retainedDef = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - defBefore;
+                    if (isBatch) {
+                        // Batch retains a small fixed native runtime handle on the factory until factory.close().
+                        Assert.assertTrue("unexpected retained native bytes=" + retainedDef, retainedDef <= 16 * 1024L);
+                        if (batchRetainedAfterFirst < 0) {
+                            batchRetainedAfterFirst = retainedDef;
+                        } else {
+                            Assert.assertEquals(batchRetainedAfterFirst, retainedDef);
+                        }
+                    } else {
+                        Assert.assertEquals(0L, retainedDef);
+                    }
                 }
             }
             Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBeforeFactory);
@@ -1409,6 +1521,10 @@ public class JsonExtractMemoryTrackerTest extends AbstractCairoTest {
             final var query = assertQuery(sql)
                     .withContext(ctx)
                     .noLeakCheck()
+                    .withBatchPlanContaining(
+                            "Async Group By".equals(expectedPlanSubstring) ? "Group By" : "Table Scan",
+                            "json_extract($1,"
+                    )
                     .withPlanContaining(expectedPlanSubstring);
             if (isExpectSize) {
                 query.expectSize();
@@ -1416,42 +1532,52 @@ public class JsonExtractMemoryTrackerTest extends AbstractCairoTest {
             query.returns(expected);
         }
 
+        final boolean isBatch = ctx.getQueryEngine() == QueryEngine.BATCH;
         final long sinkBeforeFactory = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
+        final long defBeforeFactory = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT);
         final long openParsersBefore = SimdJsonParser.getOpenCount();
         final long openResultsBefore = SimdJsonResult.getOpenCount();
         try (RecordCursorFactory factory = select(sql, ctx)) {
             final long sinkBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
             final long parserOpensBefore = SimdJsonParser.getTotalOpenCount();
             try (RecordCursor cursor = factory.getCursor(ctx)) {
-                Assert.assertEquals(
-                        "expected exactly 1 SimdJsonParser open for " + sql,
-                        1L,
-                        SimdJsonParser.getTotalOpenCount() - parserOpensBefore
-                );
-                Assert.assertEquals(
-                        "expected SimdJsonParser deflated before cursor iteration for " + sql,
-                        openParsersBefore,
-                        SimdJsonParser.getOpenCount()
-                );
-                Assert.assertEquals(
-                        "expected SimdJsonResult deflated before cursor iteration for " + sql,
-                        openResultsBefore,
-                        SimdJsonResult.getOpenCount()
-                );
-                Assert.assertEquals(
-                        "expected zero retained UTF8 sink while cursor open for " + sql,
-                        0L,
-                        Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBefore
-                );
-                if (isExpectZeroTrackerWhileOpen) {
-                    final MemoryTracker tracker = ctx.getMemoryTracker();
-                    Assert.assertNotNull(tracker);
-                    Assert.assertEquals("expected zero tracker usage while cursor open for " + sql, 0L, tracker.getUsed());
+                if (isBatch) {
+                    // Batch evaluates json_extract natively in Rust without opening Java SimdJsonParser.
+                    Assert.assertEquals(0L, SimdJsonParser.getTotalOpenCount() - parserOpensBefore);
+                    Assert.assertEquals(openParsersBefore, SimdJsonParser.getOpenCount());
+                    Assert.assertEquals(openResultsBefore, SimdJsonResult.getOpenCount());
+                    Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBefore);
+                } else {
+                    Assert.assertEquals(
+                            "expected exactly 1 SimdJsonParser open for " + sql,
+                            1L,
+                            SimdJsonParser.getTotalOpenCount() - parserOpensBefore
+                    );
+                    Assert.assertEquals(
+                            "expected SimdJsonParser deflated before cursor iteration for " + sql,
+                            openParsersBefore,
+                            SimdJsonParser.getOpenCount()
+                    );
+                    Assert.assertEquals(
+                            "expected SimdJsonResult deflated before cursor iteration for " + sql,
+                            openResultsBefore,
+                            SimdJsonResult.getOpenCount()
+                    );
+                    Assert.assertEquals(
+                            "expected zero retained UTF8 sink while cursor open for " + sql,
+                            0L,
+                            Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBefore
+                    );
+                    if (isExpectZeroTrackerWhileOpen) {
+                        final MemoryTracker tracker = ctx.getMemoryTracker();
+                        Assert.assertNotNull(tracker);
+                        Assert.assertEquals("expected zero tracker usage while cursor open for " + sql, 0L, tracker.getUsed());
+                    }
                 }
                 assertCursorTwoPass(expected, cursor, factory.getMetadata());
                 Assert.assertEquals(
                         "expected no additional SimdJsonParser opens during iteration for " + sql,
-                        1L,
+                        isBatch ? 0L : 1L,
                         SimdJsonParser.getTotalOpenCount() - parserOpensBefore
                 );
             }
@@ -1460,14 +1586,17 @@ public class JsonExtractMemoryTrackerTest extends AbstractCairoTest {
             Assert.assertEquals(openResultsBefore, SimdJsonResult.getOpenCount());
         }
         Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBeforeFactory);
+        Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - defBeforeFactory);
     }
 
     private void assertCachedGroupByTrackingAndOom(String sql, String expected) throws Exception {
+        final boolean isBatch = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH;
         final long sinkBeforeFactory = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
         final long defBeforeFactory = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT);
         try (RecordCursorFactory factory = select(sql)) {
             final long sinkBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
             final long defBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT);
+            long batchRetainedAfterFirst = -1L;
 
             // Repeated executions reuse the cached factory and recycle the pooled PerQueryMemoryTracker;
             // SqlExecutionResource must deflate document buffers even when GroupBy omits cursorClosed().
@@ -1483,7 +1612,18 @@ public class JsonExtractMemoryTrackerTest extends AbstractCairoTest {
                 // Only the tiny constant path pointer sink(s) may remain until factory.close().
                 final long retainedSink = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBefore;
                 Assert.assertTrue("unexpected retained UTF8 sink bytes=" + retainedSink, retainedSink <= 128L);
-                Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - defBefore);
+                final long retainedDef = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - defBefore;
+                if (isBatch) {
+                    // Batch retains a small fixed native runtime handle on the factory until factory.close().
+                    Assert.assertTrue("unexpected retained native bytes=" + retainedDef, retainedDef <= 16 * 1024L);
+                    if (batchRetainedAfterFirst < 0) {
+                        batchRetainedAfterFirst = retainedDef;
+                    } else {
+                        Assert.assertEquals(batchRetainedAfterFirst, retainedDef);
+                    }
+                } else {
+                    Assert.assertEquals(0L, retainedDef);
+                }
             }
 
             // A 512 KiB limit rejects the 512 KiB JSON document (parser alone requires ~2.5 MiB)
@@ -1501,13 +1641,21 @@ public class JsonExtractMemoryTrackerTest extends AbstractCairoTest {
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
             }
             Assert.assertTrue(Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBefore <= 128L);
-            Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - defBefore);
+            if (isBatch) {
+                Assert.assertTrue(Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - defBefore <= 16 * 1024L);
+            } else {
+                Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - defBefore);
+            }
 
             try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                 assertCursorTwoPass(expected, cursor, factory.getMetadata());
             }
             Assert.assertTrue(Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBefore <= 128L);
-            Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - defBefore);
+            if (isBatch) {
+                Assert.assertTrue(Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - defBefore <= 16 * 1024L);
+            } else {
+                Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - defBefore);
+            }
         }
         Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBeforeFactory);
         Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - defBeforeFactory);

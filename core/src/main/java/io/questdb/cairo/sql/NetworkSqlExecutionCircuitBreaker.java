@@ -104,11 +104,12 @@ public class NetworkSqlExecutionCircuitBreaker implements SqlExecutionCircuitBre
 
     @Override
     public boolean checkIfTripped() {
-        final long now = timer.clock.getTicks();
-        if (now - timer.timeout > timer.powerUpTime) {
+        final NetworkSqlExecutionCircuitBreaker active = activeTimer();
+        final long now = active.clock.getTicks();
+        if (isTimedOut(now, active.powerUpTime, active.timeout)) {
             return true;
         }
-        if (cancellationBinding.isCancelled() || engine.isClosing()) {
+        if (isCancelled() || isSourceCancelled() || cancellationBinding.isCancelled() || engine.isClosing()) {
             return true;
         }
         return testConnectionTimeThrottled(now, fd);
@@ -116,11 +117,12 @@ public class NetworkSqlExecutionCircuitBreaker implements SqlExecutionCircuitBre
 
     @Override
     public boolean checkIfTrippedNoThrottle() {
-        final long now = timer.clock.getTicks();
-        if (now - timer.timeout > timer.powerUpTime) {
+        final NetworkSqlExecutionCircuitBreaker active = activeTimer();
+        final long now = active.clock.getTicks();
+        if (isTimedOut(now, active.powerUpTime, active.timeout)) {
             return true;
         }
-        if (cancellationBinding.isCancelled() || engine.isClosing()) {
+        if (isCancelled() || isSourceCancelled() || cancellationBinding.isCancelled() || engine.isClosing()) {
             return true;
         }
         lastConnectionCheckTime = now;
@@ -188,14 +190,19 @@ public class NetworkSqlExecutionCircuitBreaker implements SqlExecutionCircuitBre
 
     @Override
     public long getRemainingTimeoutMillis() {
-        if (!isTimerSet() || timer.timeout == Long.MAX_VALUE) {
+        final NetworkSqlExecutionCircuitBreaker active = activeTimer();
+        final long start = active.powerUpTime;
+        if (active.timeout == Long.MAX_VALUE) {
             return Long.MAX_VALUE;
         }
-        if (isCancelled()) {
+        if (isCancelled() || isSourceCancelled()) {
             return 0;
         }
-        final long elapsed = Math.max(0, timer.clock.getTicks() - timer.powerUpTime);
-        return Math.max(0, timer.timeout - elapsed);
+        if (start == Long.MIN_VALUE || start == Long.MAX_VALUE) {
+            return Long.MAX_VALUE;
+        }
+        final long elapsed = Math.max(0, active.clock.getTicks() - start);
+        return Math.max(0, active.timeout - elapsed);
     }
 
     public int getSecret() {
@@ -204,19 +211,24 @@ public class NetworkSqlExecutionCircuitBreaker implements SqlExecutionCircuitBre
 
     @Override
     public int getState() {
-        return getState(timer.powerUpTime, fd);
+        final NetworkSqlExecutionCircuitBreaker active = activeTimer();
+        return getState(active.powerUpTime, fd, active);
     }
 
     @Override
     public int getState(long millis, long fd) {
+        return getState(millis, fd, activeTimer());
+    }
+
+    private int getState(long millis, long fd, NetworkSqlExecutionCircuitBreaker active) {
         // A cancelled breaker carries the powerUpTime == MIN_VALUE sentinel, which the overflow-safe
         // timeout predicate below would otherwise report as STATE_TIMEOUT. Classify it as cancelled so
         // callers reading getState() see an honest reason.
-        if (isCancelled()) {
+        if (isCancelled() || isSourceCancelled()) {
             return STATE_CANCELLED;
         }
-        final long now = timer.clock.getTicks();
-        if (now - timer.timeout > millis) {
+        final long now = active.clock.getTicks();
+        if (isTimedOut(now, millis, active.timeout)) {
             return STATE_TIMEOUT;
         }
         if (cancellationBinding.isCancelled() || engine.isClosing()) {
@@ -262,7 +274,8 @@ public class NetworkSqlExecutionCircuitBreaker implements SqlExecutionCircuitBre
 
     @Override
     public boolean isTimerSet() {
-        return timer.powerUpTime < Long.MAX_VALUE;
+        final long start = activeTimer().powerUpTime;
+        return isCancelled() || isSourceCancelled() || (start != Long.MIN_VALUE && start < Long.MAX_VALUE);
     }
 
     public NetworkSqlExecutionCircuitBreaker of(long fd) {
@@ -352,9 +365,10 @@ public class NetworkSqlExecutionCircuitBreaker implements SqlExecutionCircuitBre
 
     @Override
     public void statefulThrowExceptionIfTrippedNoThrottle() {
-        final long now = timer.clock.getTicks();
+        final NetworkSqlExecutionCircuitBreaker active = activeTimer();
+        final long now = active.clock.getTicks();
         testCount = 0;
-        testTimeout(now);
+        testTimeout(now, active);
         testCancelled();
         lastConnectionCheckTime = now;
         if (testConnection(fd)) {
@@ -364,10 +378,11 @@ public class NetworkSqlExecutionCircuitBreaker implements SqlExecutionCircuitBre
 
     @Override
     public void statefulThrowExceptionIfTrippedTimeThrottled() {
-        final long now = timer.clock.getTicks();
+        final NetworkSqlExecutionCircuitBreaker active = activeTimer();
+        final long now = active.clock.getTicks();
         // Cancellation and timeout are cheap (no syscall) and must run every call so the query stays
         // promptly cancellable even at a per-frame, nested-loop-re-scanned call site.
-        testTimeout(now);
+        testTimeout(now, active);
         testCancelled();
         // Throttle only the heavy connection probe (a hangup-poll syscall) by elapsed wall-clock time.
         // The state lives on this breaker, which the execution context shares across every cursor in the
@@ -407,9 +422,23 @@ public class NetworkSqlExecutionCircuitBreaker implements SqlExecutionCircuitBre
         // that races QueryRegistry.register() before it binds the per-query flag leaves only the
         // sentinel, and testTimeout()'s now - MIN_VALUE arithmetic overflows without tripping, so this
         // is the single place that reliably turns such a cancel into a thrown queryCancelled().
-        if (isCancelled() || cancellationBinding.isCancelled() || engine.isClosing()) {
+        if (isCancelled() || isSourceCancelled() || cancellationBinding.isCancelled() || engine.isClosing()) {
             throw CairoException.queryCancelled(fd);
         }
+    }
+
+    // Falls back to this follower's own armed timer when the followed source has no timer set
+    // (powerUpTime == Long.MAX_VALUE), while still following the source for cancellation sentinels
+    // and once the source arms its timer.
+    private NetworkSqlExecutionCircuitBreaker activeTimer() {
+        return timer.powerUpTime == Long.MAX_VALUE ? this : timer;
+    }
+
+    // A follower without its own per-query cancellation binding (such as a compile-time PIVOT IN
+    // subquery running before QueryRegistry registration) shares the connection breaker's cancel
+    // sentinel; a follower with an explicit binding ignores the connection's sentinel.
+    private boolean isSourceCancelled() {
+        return timer != this && cancellationBinding.getFlag() == null && timer.powerUpTime == Long.MIN_VALUE;
     }
 
     private boolean testConnectionTimeThrottled(long now, long fd) {
@@ -420,13 +449,17 @@ public class NetworkSqlExecutionCircuitBreaker implements SqlExecutionCircuitBre
         return false;
     }
 
-    private void testTimeout(long now) {
-        long runtime = now - timer.powerUpTime;
-        if (runtime > timer.timeout) {
+    private static boolean isTimedOut(long now, long start, long timeout) {
+        return start != Long.MIN_VALUE && start < Long.MAX_VALUE && timeout < Long.MAX_VALUE && now - timeout > start;
+    }
+
+    private void testTimeout(long now, NetworkSqlExecutionCircuitBreaker active) {
+        final long start = active.powerUpTime;
+        if (isTimedOut(now, start, active.timeout)) {
             if (isCancelled()) {
                 throw CairoException.queryCancelled(fd);
             } else {
-                throw CairoException.queryTimedOut(fd, runtime, timer.timeout);
+                throw CairoException.queryTimedOut(fd, now - start, active.timeout);
             }
         }
     }

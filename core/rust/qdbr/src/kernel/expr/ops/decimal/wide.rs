@@ -156,18 +156,6 @@ pub fn mul_wide(a: u128, b: u128) -> U256 {
     }
 }
 
-/// `a * b`, all 192 bits of it.
-#[inline(always)]
-pub fn mul_wide_64(a: u128, b: u64) -> U256 {
-    let low = a as u64 as u128 * b as u128;
-    // below 2^128: the product of two limbs leaves room for a third
-    let high = (a >> LIMB) * b as u128 + (low >> LIMB);
-    U256 {
-        hi: high >> LIMB,
-        lo: (high << LIMB) | low as u64 as u128,
-    }
-}
-
 impl U256 {
     pub const ONE: Self = Self { hi: 0, lo: 1 };
     pub const ZERO: Self = Self { hi: 0, lo: 0 };
@@ -346,9 +334,40 @@ impl I256 {
         Self { hi: value >> 127, lo: value as u128 }
     }
 
+    /// `a * b`. The high limbs multiply with their signs and the low ones without
+    /// one, which takes half the time of a product of the magnitudes that turns
+    /// negative afterwards.
+    #[inline(always)]
+    pub const fn product(a: i128, b: i128) -> Self {
+        let (a0, a1) = (a as u64, (a >> LIMB) as i64 as i128);
+        let (b0, b1) = (b as u64, (b >> LIMB) as i64 as i128);
+        let low = a0 as u128 * b0 as u128;
+        let (cross1, cross2) = (a0 as i128 * b1, b0 as i128 * a1);
+        // three values below 2^64: no carry leaves the sum
+        let middle = (low >> LIMB) + (cross1 as u64 as u128) + (cross2 as u64 as u128);
+        Self {
+            hi: a1 * b1 + (cross1 >> LIMB) + (cross2 >> LIMB) + (middle >> LIMB) as i128,
+            lo: (middle << LIMB) | (low as u64 as u128),
+        }
+    }
+
+    /// [`I256::product`] by a factor of 64 bits.
+    #[inline(always)]
+    pub const fn product_64(a: i128, b: i64) -> Self {
+        let low = a as u64 as i128 * b as i128;
+        // below 2^127: the product of two limbs leaves room for a third
+        let high = (a >> LIMB) * b as i128 + (low >> LIMB);
+        Self {
+            hi: high >> LIMB,
+            lo: (high as u128) << LIMB | low as u64 as u128,
+        }
+    }
+
+    /// The highest 64 bits tell: the values with those of NULL have more than
+    /// the 76 digits of a decimal.
     #[inline(always)]
     pub const fn is_null(self) -> bool {
-        self.hi == i128::MIN && self.lo == 0
+        (self.hi >> 64) as i64 == i64::MIN
     }
 
     #[inline(always)]
@@ -388,6 +407,15 @@ impl I256 {
         let (lo, carry) = self.lo.overflowing_add(other.lo);
         Self {
             hi: self.hi.wrapping_add(other.hi).wrapping_add(carry as i128),
+            lo,
+        }
+    }
+
+    #[inline(always)]
+    pub const fn wrapping_sub(self, other: Self) -> Self {
+        let (lo, borrow) = self.lo.overflowing_sub(other.lo);
+        Self {
+            hi: self.hi.wrapping_sub(other.hi).wrapping_sub(borrow as i128),
             lo,
         }
     }
@@ -682,8 +710,48 @@ mod tests {
             assert_eq!(a.checked_mul(b), fits.then_some(low), "{a:?} * {b:?}");
             let expected = paper(U256::of(a.lo)).times(&paper(U256::of(b.lo)));
             assert_eq!(paper(mul_wide(a.lo, b.lo)), expected);
-            let expected = paper(U256::of(a.lo)).times(&paper(U256::of(b.lo as u64 as u128)));
-            assert_eq!(paper(mul_wide_64(a.lo, b.lo as u64)), expected);
+        }
+    }
+
+    #[test]
+    fn signed_products_match_paper() {
+        let signed = |value: I256| Paper::of_words(&value.words());
+        let product_of = |a: i128, b: i128| {
+            let product =
+                paper(U256::of(a.unsigned_abs())).times(&paper(U256::of(b.unsigned_abs())));
+            if (a < 0) == (b < 0) {
+                product
+            } else {
+                product.negated()
+            }
+        };
+        let edges = [
+            0,
+            1,
+            -1,
+            i64::MAX as i128,
+            i64::MIN as i128,
+            1 << 64,
+            -(1 << 64),
+            i128::MAX,
+            i128::MIN,
+        ];
+        for a in edges {
+            for b in edges {
+                assert_eq!(signed(I256::product(a, b)), product_of(a, b), "{a} * {b}");
+                let long = b as i64;
+                let expected = product_of(a, long as i128);
+                assert_eq!(signed(I256::product_64(a, long)), expected, "{a} * {long}");
+            }
+        }
+        let mut rng = rng();
+        for _ in 0..20_000 {
+            let mut any = || random(&mut rng).lo as i128 >> rng.random_range(0..127);
+            let (a, b) = (any(), any());
+            assert_eq!(signed(I256::product(a, b)), product_of(a, b), "{a} * {b}");
+            let long = b as i64;
+            let expected = product_of(a, long as i128);
+            assert_eq!(signed(I256::product_64(a, long)), expected, "{a} * {long}");
         }
     }
 

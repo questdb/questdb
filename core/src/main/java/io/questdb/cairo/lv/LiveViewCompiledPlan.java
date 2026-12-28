@@ -145,7 +145,7 @@ public final class LiveViewCompiledPlan {
         // are bound to this plan's lifetime and cannot be shared across views. A view
         // with no projection allocates none of them, which is every view that existed
         // before the projections were admitted.
-        final boolean batch = windowFactory instanceof BatchLiveViewWindowFactory;
+        final boolean batch = isBatch();
         this.outputProjectionCursor = batch ? null : projectingCursor(outputProjection);
         this.outputMappingCursor = mappingCursor(outputMapping);
         this.inputProjectionCursor = batch ? null : projectingCursor(inputProjection);
@@ -326,6 +326,13 @@ public final class LiveViewCompiledPlan {
      */
     public RecordMetadata getWindowInputMetadata() {
         return windowFactory.getBaseFactory().getMetadata();
+    }
+
+    /**
+     * Whether this plan compiled for the batch engine rather than the legacy row-wise path.
+     */
+    public boolean isBatch() {
+        return windowFactory instanceof BatchLiveViewWindowFactory;
     }
 
     /**

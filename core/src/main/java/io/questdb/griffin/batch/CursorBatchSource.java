@@ -24,6 +24,8 @@
 
 package io.questdb.griffin.batch;
 
+import io.questdb.griffin.batch.plan.ExplainNode;
+import io.questdb.griffin.batch.scan.BatchScanProvider;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GenericRecordMetadata;
@@ -43,6 +45,7 @@ import io.questdb.griffin.TextPlanSink;
 import io.questdb.griffin.engine.functions.cast.CastStrToSymbolFunctionFactory;
 import io.questdb.griffin.engine.functions.columns.RecordColumn;
 import io.questdb.griffin.engine.functions.constants.StrConstant;
+import io.questdb.griffin.engine.table.SelectedRecord;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
@@ -58,12 +61,23 @@ import org.jetbrains.annotations.Nullable;
  * The cursor opens in a waiting step of the open, so a wait of the function's arguments suspends the open. A read
  * that waits keeps the rows and the values of the current row it copied, and continues with the cursor's next call,
  * as a legacy consumer does.
+ * <p>
+ * A source with a filter evaluates it on the record of each row, and copies the rows that pass, for a cursor whose
+ * values cost more than such a call, see {@link BatchSourceProvider#isReadOnDemand}.
  */
 public final class CursorBatchSource implements BatchSource {
     private final BatchView batch;
     private final IntList columnIndexes;
     private final ObjList<Function> columns;
     private final RecordCursorFactory factory;
+    // a predicate over the columns of the source, whose waits are over when the cursor opens, or null
+    private final @Nullable Function filter;
+    private final @Nullable SelectedRecord filterRecord;
+    private final @Nullable CursorSymbols cursorSymbols;
+    // the dictionaries of the SYMBOL columns to which the cursor adds texts, null for another column
+    private final ObjList<RekeyedSymbols> rekeyedColumns = new ObjList<>();
+    // the dictionary of the keys of each SYMBOL column in the batches, null for a column of another type
+    private final ObjList<SymbolTable> symbolTables = new ObjList<>();
     // the next column of the current row to copy
     private int column;
     private RecordCursor cursor;
@@ -78,7 +92,18 @@ public final class CursorBatchSource implements BatchSource {
      * A source of the {@code columnIndexes} of the rows of {@code factory}'s cursor, which owns the factory.
      */
     public CursorBatchSource(RecordCursorFactory factory, IntList columnIndexes) {
+        this(factory, columnIndexes, null);
+    }
+
+    /**
+     * A source of the {@code columnIndexes} of the rows of {@code factory}'s cursor that {@code filter} accepts, all of them
+     * without a filter, which owns the factory and the filter.
+     */
+    CursorBatchSource(RecordCursorFactory factory, IntList columnIndexes, @Nullable Function filter) {
         this.factory = factory;
+        this.filter = filter;
+        this.filterRecord = filter != null ? new SelectedRecord(columnIndexes) : null;
+        this.cursorSymbols = filter != null ? new CursorSymbols() : null;
         this.columnIndexes = new IntList(columnIndexes.size());
         this.columnIndexes.addAll(columnIndexes);
         this.columns = new ObjList<>(columnIndexes.size());
@@ -90,7 +115,7 @@ public final class CursorBatchSource implements BatchSource {
     /**
      * Describes the source of {@code factory} for EXPLAIN: its provider's description, or the factory's own plan.
      */
-    static ExplainNode explain(RecordCursorFactory factory, ObjList<CharSequence> arguments, SqlExecutionContext executionContext) {
+    public static ExplainNode explain(RecordCursorFactory factory, ObjList<CharSequence> arguments, SqlExecutionContext executionContext) {
         if (factory instanceof BatchSourceProvider provider) {
             return provider.explain(arguments);
         }
@@ -129,6 +154,9 @@ public final class CursorBatchSource implements BatchSource {
         }
         batch.open(open.getExecutionContext().getMemoryTracker());
         open.await(this::openCursor);
+        if (filter != null) {
+            open.await(this::openFilter);
+        }
     }
 
     @Override
@@ -137,17 +165,21 @@ public final class CursorBatchSource implements BatchSource {
         failure = Misc.freeBestEffort(failure, batch);
         failure = Misc.freeObjListBestEffort(failure, columns);
         columns.clear();
+        failure = Misc.freeObjListBestEffort(failure, rekeyedColumns);
+        rekeyedColumns.clear();
+        failure = Misc.freeBestEffort(failure, filter);
         CairoException.rethrowCleanupFailure(Misc.freeBestEffort(failure, factory));
     }
 
     @Override
     public SymbolTable getSymbolTable(int columnIndex) {
-        return cursor.getSymbolTable(columnIndexes.getQuick(columnIndex));
+        return symbolTables.getQuick(columnIndex);
     }
 
     @Override
     public SymbolTable newSymbolTable(int columnIndex) {
-        return cursor.newSymbolTable(columnIndexes.getQuick(columnIndex));
+        final RekeyedSymbols symbols = rekeyedColumns.getQuiet(columnIndex);
+        return symbols != null ? symbols.newSymbolTable() : cursor.newSymbolTable(columnIndexes.getQuick(columnIndex));
     }
 
     @Override
@@ -169,6 +201,9 @@ public final class CursorBatchSource implements BatchSource {
                     isExhausted = true;
                     break;
                 }
+                if (filter != null && !filter.getBool(filterRecord)) {
+                    continue;
+                }
                 hasRow = true;
             }
             for (; column < columnCount; column++) {
@@ -182,8 +217,9 @@ public final class CursorBatchSource implements BatchSource {
             return null;
         }
         for (int i = 0; i < columnCount; i++) {
-            final int type = metadata.getColumnType(columnIndexes.getQuick(i));
-            batch.getBuffer(i, type).publish(batch.getColumn(i), ColumnType.isSymbol(type) ? getSymbolTable(i) : null);
+            final ColumnBuffer buffer = batch.getBuffer(i, metadata.getColumnType(columnIndexes.getQuick(i)));
+            RekeyedSymbols.rekey(rekeyedColumns, i, buffer);
+            buffer.publish(batch.getColumn(i), symbolTables.getQuick(i));
         }
         batch.setRowCount(rowCount);
         rowCount = 0;
@@ -197,6 +233,11 @@ public final class CursorBatchSource implements BatchSource {
 
     @Override
     public long reportedSize() {
+        return filter == null ? cursor.size() : -1;
+    }
+
+    @Override
+    public long rowBound() {
         return cursor.size();
     }
 
@@ -246,6 +287,11 @@ public final class CursorBatchSource implements BatchSource {
         hasRow = false;
         isExhausted = false;
         rowCount = 0;
+        symbolTables.clear();
+        if (filter != null) {
+            filterRecord.of(null);
+            failure = Function.cursorClosed(failure, filter);
+        }
         failure = Misc.freeBestEffort(failure, opened);
         for (int i = 0, n = columns.size(); i < n; i++) {
             if (columns.getQuick(i) instanceof CursorRecordColumn nested) {
@@ -256,9 +302,31 @@ public final class CursorBatchSource implements BatchSource {
     }
 
     private void openCursor(BatchOpen open) throws SqlException {
-        cursor = factory.getCursor(open.getExecutionContext());
-        record = cursor.getRecord();
+        if (cursor == null) {
+            cursor = factory.getCursor(open.getExecutionContext());
+            record = cursor.getRecord();
+            final RecordMetadata metadata = factory.getMetadata();
+            for (int i = 0, n = columnIndexes.size(); i < n; i++) {
+                final int index = columnIndexes.getQuick(i);
+                SymbolTable symbols = null;
+                if (ColumnType.isSymbol(metadata.getColumnType(index))) {
+                    symbols = cursor.getSymbolTable(index);
+                    if (!metadata.isSymbolTableStatic(index)) {
+                        symbols = RekeyedSymbols.open(rekeyedColumns, i, symbols, open.getExecutionContext());
+                    }
+                }
+                symbolTables.add(symbols);
+            }
+            if (filter != null) {
+                filterRecord.of(record);
+            }
+        }
     }
+
+    private void openFilter(BatchOpen open) throws SqlException {
+        filter.init(cursorSymbols, open.getExecutionContext());
+    }
+
     /**
      * Copies a legacy record's fields in order. Each level retains its current record and field across a waiting
      * getter. A nested SYMBOL has no cursor-level symbol table, so its text is interned for the entire execution.
@@ -343,4 +411,17 @@ public final class CursorBatchSource implements BatchSource {
         }
     }
 
+
+    // the symbol tables of the cursor by the columns of the source, whose keys the filter reads from the record
+    private final class CursorSymbols implements SymbolTableSource {
+        @Override
+        public SymbolTable getSymbolTable(int columnIndex) {
+            return cursor.getSymbolTable(columnIndexes.getQuick(columnIndex));
+        }
+
+        @Override
+        public SymbolTable newSymbolTable(int columnIndex) {
+            return cursor.newSymbolTable(columnIndexes.getQuick(columnIndex));
+        }
+    }
 }

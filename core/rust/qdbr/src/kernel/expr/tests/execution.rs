@@ -31,7 +31,7 @@
 use super::layouts::{read, utf16, Bytes, Column};
 use super::*;
 use crate::kernel::expr::output::{Lifetime, Values};
-use crate::kernel::expr::random::Rnd;
+use crate::kernel::expr::random::{Rnd, Sequence};
 use crate::kernel::expr::state::Options;
 use crate::kernel::expr::types::{null_bytes, tag};
 use crate::kernel::simd::Isa;
@@ -163,6 +163,47 @@ fn a_choice_evaluates_the_chosen_arm_alone() {
     }
 }
 
+/// The narrower type that a decimal is computed in stays inside the program.
+#[test]
+fn a_root_has_the_type_its_reader_asked_for() {
+    let tas = TestAllocatorState::new();
+    let (narrow, wide) = (SqlType::decimal(1, 0), SqlType::decimal(2, 0));
+    let mut w = Writer::default();
+    let nine = w.constant(narrow, &[9]);
+    let read = w.instr("READ", 0, wide, &[nine], &[]);
+    w.root(read);
+    let column = w.column(0, narrow);
+    let read = w.instr("READ", 0, wide, &[column], &[]);
+    w.root(read);
+    let mut s = state(&w, &tas);
+    let out = evaluate::<i8>(&mut s, &[fixed(narrow, &[7i8])], 1);
+    assert_eq!(out, [[9], [7]]);
+    assert_eq!(s.root_type(0), Some(wide));
+    assert_eq!(s.root_type(1), Some(wide));
+}
+
+/// CASE WHEN .. THEN NULL END has type NULL. Its rows can still fail.
+#[test]
+fn a_choice_between_untyped_nulls_is_a_column_that_is_not_there() {
+    let tas = TestAllocatorState::new();
+    let mut w = Writer::default();
+    let digit = digit(&mut w, 0);
+    let one = w.constant(SqlType::INT, &1i32.to_le_bytes());
+    let is_one = w.call("EQ_INT", SqlType::BOOLEAN, &[digit, one]);
+    let null = w.constant(SqlType::NULL, &[0]);
+    let root = w.call("CASE", SqlType::NULL, &[is_one, null]);
+    w.root(root);
+    let mut s = state(&w, &tas);
+    for (digits, failed) in [("123", 0), ("1x3", 1)] {
+        let digits: Vec<u16> = digits.encode_utf16().collect();
+        let columns = [fixed(SqlType::CHAR, &digits)];
+        // SAFETY: the column lives, and holds the rows.
+        unsafe { s.evaluate(&columns, 3) }.unwrap();
+        assert_eq!(s.outputs()[0].layout, layout::ABSENT);
+        assert_eq!(s.outputs()[0].error_count, failed);
+    }
+}
+
 /// CASE k WHEN .. of cheap arms, which are all computed, and of so many that
 /// the rows of each are.
 #[test]
@@ -291,6 +332,88 @@ fn a_switch_key_is_the_first_equal_value() {
         keys(SqlType::STRING, &texts, column.desc(), 5),
         [2, 3, -1, 0, -1]
     );
+}
+
+/// The key and the values of a decimal switch have as many digits as they need.
+#[test]
+fn a_switch_key_is_a_decimal_of_any_digits() {
+    let tas = TestAllocatorState::new();
+    for arms in [3, 40] {
+        let ty = SqlType::decimal(9, 2);
+        let mut w = Writer::default();
+        let column = w.column(0, SqlType::decimal_in(tag::DECIMAL32, 5, 2));
+        let key = w.instr("READ", 0, ty, &[column], &[]);
+        let mut args = vec![key];
+        args.extend((0..arms).map(|arm| w.constant(ty, &(arm * 100 + 5i32).to_le_bytes())));
+        args.push(w.constant(ty, &i32::MIN.to_le_bytes()));
+        let root = w.call("SWITCH_KEY", SqlType::INT, &args);
+        w.root(root);
+        let mut s = state(&w, &tas);
+        s.open().unwrap();
+        let columns = [fixed(
+            SqlType::decimal_in(tag::DECIMAL32, 5, 2),
+            &[205, i32::MIN, 5, 206],
+        )];
+        assert_eq!(evaluate::<i32>(&mut s, &columns, 4), [[2, arms, 0, -1]]);
+    }
+}
+
+/// A key takes the storage of the digits its values have, and the constants keep that of
+/// the type SQL gives the key: the two compare in one that holds both.
+#[test]
+fn a_switch_key_compares_in_a_storage_that_holds_every_value() {
+    let tas = TestAllocatorState::new();
+    let wide = SqlType::decimal(76, 4);
+    let of = |value: i128| -> Vec<u8> {
+        let high = ((value >> 127) as i64).to_le_bytes();
+        let words = [(value >> 64) as i64, value as i64].map(i64::to_le_bytes);
+        [high, high, words[0], words[1]].concat()
+    };
+    let null = [i64::MIN, 0, 0, 0].map(i64::to_le_bytes).concat();
+    // 1.5, -1.0, 99.9 and NULL, at one digit after the point
+    let rows = [15i16, -10, 999, i16::MIN];
+    let small = [of(-10_000), of(999_000), null.clone()];
+    let above_64_bits = of(10i128.pow(30));
+    // the constants, and what each row finds
+    let cases: [(Vec<Vec<u8>>, [i32; 4]); 4] = [
+        (small.to_vec(), [-1, 0, 1, 2]),
+        // no key has the digits of the first value, whose low 64 bits are those of the next
+        (
+            vec![
+                of((1i128 << 64) + 15_000),
+                of(15_000),
+                above_64_bits.clone(),
+            ],
+            [1, -1, -1, -1],
+        ),
+        // many values look the key up in a map
+        (
+            (0..40)
+                .map(|arm| of(15_000 - 25_000 * arm))
+                .chain([null])
+                .collect(),
+            [0, 1, -1, 40],
+        ),
+        (
+            (0..40)
+                .map(|arm| of(10i128.pow(30) + arm))
+                .chain([of(999_000)])
+                .collect(),
+            [-1, -1, 40, -1],
+        ),
+    ];
+    for (whens, expected) in cases {
+        let mut w = Writer::default();
+        let column = w.column(0, SqlType::decimal(3, 1));
+        let mut args = vec![w.call("CAST", wide, &[column])];
+        args.extend(whens.iter().map(|when| w.constant(wide, when)));
+        let root = w.call("SWITCH_KEY", SqlType::INT, &args);
+        w.root(root);
+        let mut s = state(&w, &tas);
+        s.open().unwrap();
+        let columns = [fixed(SqlType::decimal(3, 1), &rows)];
+        assert_eq!(evaluate::<i32>(&mut s, &columns, 4), [expected]);
+    }
 }
 
 /// Keys of several words, which differ in one of them alone, and which a hash
@@ -490,7 +613,7 @@ fn not_equal_to_all_of_an_array() {
     let key = w.column(0, SqlType::VARCHAR);
     let root = w.call("NOT_EQ_ALL", SqlType::BOOLEAN, &[key]);
     w.root(root);
-    let mut s = state(&w, &tas);
+    let mut s = slotted(&w, &tas);
     let bytes = |texts: &[Option<&str>]| -> Vec<Bytes> {
         texts
             .iter()
@@ -504,8 +627,7 @@ fn not_equal_to_all_of_an_array() {
         (vec![Some("a longer text"), Some("b")], [1, 0, 0, 0]),
     ] {
         let list = Column::varchar(&bytes(&elements));
-        // SAFETY: the list outlives the call.
-        unsafe { s.set_bind_list(0, &list.desc(), elements.len()) }.unwrap();
+        s.bind_list(0, list.desc(), elements.len());
         s.open().unwrap();
         let out = evaluate::<u8>(&mut s, &[column.desc()], 4);
         assert_eq!(out, [expected.to_vec(), vec![1; 4]]);
@@ -548,11 +670,11 @@ fn a_clock_reads_the_time_or_the_one_the_host_set() {
     let declared = SqlType::LONG.code() as i64;
     let root = w.instr("SYSTEM_CLOCK", 0, ty, &[fixed_time], &[declared, 1_000]);
     w.root(root);
-    let mut s = state(&w, &tas);
-    s.set_bind(0, Some(&77i64.to_le_bytes())).unwrap();
+    let mut s = slotted(&w, &tas);
+    s.bind_value(0, Some(&77i64.to_le_bytes()));
     s.open().unwrap();
     assert_eq!(evaluate::<i64>(&mut s, &[], 2), [[77, 77]]);
-    s.set_bind(0, None).unwrap();
+    s.bind_value(0, None);
     s.open().unwrap();
     let now = || {
         std::time::SystemTime::now()
@@ -694,6 +816,119 @@ fn extremes_skip_null_and_narrow() {
     assert!(floats[1].is_nan() && floats[3].is_nan());
 }
 
+/// A FLOAT without a value is NaN, and never the infinity the comparison starts
+/// from: one column, two and three, a whole block and a tail, and a constant.
+#[test]
+fn an_extreme_of_floats_without_a_value_is_null() {
+    let tas = TestAllocatorState::new();
+    let inputs = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1.5, -0.0];
+    let rows = inputs.len().pow(3);
+    let column = |digit: u32| -> Vec<f32> {
+        let value = |row: usize| inputs[row / inputs.len().pow(digit) % inputs.len()];
+        (0..rows).map(value).collect()
+    };
+    let held = [column(0), column(1), column(2)];
+    let columns = [0, 1, 2].map(|at: usize| fixed(SqlType::FLOAT, &held[at]));
+    for (name, is_greatest) in [("GREATEST", true), ("LEAST", false)] {
+        for count in 1..=3 {
+            for constant in [None, Some(f32::NAN), Some(0.5)] {
+                let mut w = Writer::default();
+                let mut args: Vec<_> = (0..count)
+                    .map(|slot| w.column(slot, SqlType::FLOAT))
+                    .collect();
+                args.extend(
+                    constant.map(|value: f32| w.constant(SqlType::FLOAT, &value.to_le_bytes())),
+                );
+                let root = w.call(name, SqlType::FLOAT, &args);
+                w.root(root);
+                let mut s = state(&w, &tas);
+                let out = evaluate::<f32>(&mut s, &columns[..count as usize], rows);
+                for row in 0..rows {
+                    let values = held.iter().take(count as usize).map(|held| held[row]);
+                    let present = values.chain(constant).filter(|value| value.is_finite());
+                    // no row holds both zeros
+                    let expected = present
+                        .reduce(|a, b| if (a > b) == is_greatest { a } else { b })
+                        .unwrap_or(f32::NAN);
+                    let actual = out[0][row];
+                    assert!(
+                        actual == expected || actual.is_nan() && expected.is_nan(),
+                        "{name} of {count} and {constant:?}, row {row}: {actual} for {expected}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Every statement that computes something parses a program, so a parse allocates few lists: the
+/// eight that the program keeps, which are the instructions, their arguments, immediates and
+/// constants, the bytes of these, the roots, their types and their outputs; eight that it reads the
+/// bytes with, which are the names, what it knows of each instruction, the arguments of one, their
+/// positions, its immediates, the conversions, the converted arguments and which instructions fail;
+/// and three to assign registers, which are the rooms, the open instructions and the free columns.
+#[test]
+fn a_program_of_numbers_takes_few_lists() {
+    for count in [1, 2, 4] {
+        let tas = TestAllocatorState::new();
+        let mut w = Writer::default();
+        for column in 0..count {
+            let args = [w.column(column, SqlType::LONG), w.long(7)];
+            let sum = w.call("ADD_LONG", SqlType::LONG, &args);
+            w.root(sum);
+        }
+        let mut s = state(&w, &tas);
+        assert_eq!(s.program().root_types().len(), count as usize);
+        let tas = TestAllocatorState::new();
+        let program = parse(&w, &tas).unwrap();
+        assert_eq!((tas.malloc_count(), tas.realloc_count()), (8 + 8 + 3, 0));
+        drop(program);
+        // no batch without a dictionary looks for what one could answer
+        s.open().unwrap();
+        let longs = [1i64, -5, LONG_NULL];
+        let columns = vec![fixed(SqlType::LONG, &longs); count as usize];
+        attempt(&mut s, &columns, 3);
+        let last = &s.outputs()[count as usize - 1];
+        assert_eq!(values::<i64>(last, 3), [8, 2, LONG_NULL]);
+        assert!(s.program().found_dict_sites().is_none());
+    }
+}
+
+/// A constant that a function reads as another type is a constant as well: no execution
+/// converts it.
+#[test]
+fn a_program_converts_its_constants() {
+    let tas = TestAllocatorState::new();
+    for value in [0, 7, -3, i32::MAX, INT_NULL] {
+        let mut w = Writer::default();
+        let args = [w.column(0, SqlType::LONG), w.int(value)];
+        let sum = w.call("ADD_LONG", SqlType::LONG, &args);
+        w.root(sum);
+        let args = [w.column(1, SqlType::DOUBLE), w.int(value)];
+        let sum = w.call("ADD_DOUBLE", SqlType::DOUBLE, &args);
+        w.root(sum);
+        assert_eq!(parse(&w, &tas).unwrap().layout().held(), [0u16; 0]);
+        let mut s = state(&w, &tas);
+        s.open().unwrap();
+        let (longs, doubles) = ([1i64, -5, LONG_NULL], [1.5, -5.0, f64::NAN]);
+        let columns = [
+            fixed(SqlType::LONG, &longs),
+            fixed(SqlType::DOUBLE, &doubles),
+        ];
+        attempt(&mut s, &columns, 3);
+        let is_null = value == INT_NULL;
+        let expected = [1, -5].map(|a| if is_null { LONG_NULL } else { a + value as i64 });
+        let actual = values::<i64>(&s.outputs()[0], 3);
+        assert_eq!(actual, [expected[0], expected[1], LONG_NULL]);
+        let expected = [1.5, -5.0].map(|a| if is_null { f64::NAN } else { a + value as f64 });
+        let actual = values::<f64>(&s.outputs()[1], 3);
+        assert_eq!(
+            format!("{actual:?}"),
+            format!("{:?}", [expected[0], expected[1], f64::NAN])
+        );
+    }
+}
+
 trait MapBits {
     fn map_bits(self) -> Vec<u64>;
 }
@@ -768,6 +1003,48 @@ fn random_calls_draw_row_by_row() {
     assert_eq!(rows_failed(&s), [(1, 1), (1, 3)]);
 }
 
+/// A row makes the second of two random calls when the first passes. Where that depends on
+/// more than the call, the rows evaluate one after another, so what lies between the calls
+/// and the rows kept takes the memory of a row.
+#[test]
+fn a_condition_between_random_calls_evaluates_row_by_row() {
+    let tas = TestAllocatorState::new();
+    let zeros = [0; 4096];
+    let columns = [fixed(SqlType::INT, &zeros)];
+    for has_column in [false, true] {
+        let mut w = Writer::default();
+        let is_negative = |w: &mut Writer, zero: u16| {
+            let args = [random_int(w), zero];
+            w.call("LT_INT", SqlType::BOOLEAN, &args)
+        };
+        let zero = if has_column {
+            w.column(0, SqlType::INT)
+        } else {
+            w.int(0)
+        };
+        let first = is_negative(&mut w, zero);
+        let zero = w.int(0);
+        let second = is_negative(&mut w, zero);
+        let root = w.call("AND", SqlType::BOOLEAN, &[first, second]);
+        w.root(root);
+        let mut s = state(&w, &tas);
+        s.set_random(Rnd::new(42, -7));
+        s.open().unwrap();
+        assert_eq!(s.program().order().walk().is_none(), has_column);
+        let mut reference = Rnd::new(42, -7);
+        let before = tas.rss_mem_used();
+        let mut kept = vec![0; zeros.len()];
+        for _ in 0..2 {
+            // SAFETY: the column outlives the evaluation.
+            let count = unsafe { s.filter(&columns, kept.len(), 0, 0, None, &mut kept) }.unwrap();
+            let passes = |_: &u32| reference.next_int() < 0 && reference.next_int() < 0;
+            let expected: Vec<u32> = (0..kept.len() as u32).filter(passes).collect();
+            assert_eq!(kept[..count], expected);
+        }
+        assert!(!has_column || tas.rss_mem_used() - before < kept.len());
+    }
+}
+
 #[test]
 fn a_random_call_fails_as_java_divides() {
     let tas = TestAllocatorState::new();
@@ -794,6 +1071,63 @@ fn a_random_call_fails_as_java_divides() {
     let first = expected[0].1 as usize;
     assert_eq!(s.values().completed_rows(rows), first);
     assert_eq!(s.values().desc().failure, s.errors().as_ptr() as u64);
+}
+
+/// The size of a range wraps in its type, and Java's remainder takes any size but 0.
+#[test]
+fn a_range_of_any_size_leaves_the_remainder_of_java() {
+    let tas = TestAllocatorState::new();
+    let (int, long) = (i32::MAX as i64, i64::MAX);
+    for (lo, hi) in [
+        (7, 7),
+        (0, 1),
+        (-9, 10),
+        (0, int),
+        (-int, int),
+        (0, long),
+        (-long, long),
+    ] {
+        for (is_long, rate) in [(false, 0), (true, 0), (false, 2), (true, 2)] {
+            let size = hi.wrapping_sub(lo).wrapping_add(1);
+            if !is_long && size as i32 == 0 {
+                continue;
+            }
+            let ty = if is_long { SqlType::LONG } else { SqlType::INT };
+            let mut w = Writer::default();
+            let args = [w.long(lo), w.long(hi), w.int(rate)];
+            let root = w.call("RND_RANGE", ty, &args);
+            w.root(root);
+            let mut s = state(&w, &tas);
+            s.set_random(Rnd::new(42, -7));
+            s.open().unwrap();
+            let mut rnd = Rnd::new(42, -7);
+            let expected = (0..1_000).map(|_| {
+                if rnd.next_int() % (rate + 1) == 1 {
+                    if is_long {
+                        LONG_NULL
+                    } else {
+                        INT_NULL as i64
+                    }
+                } else if is_long {
+                    lo.wrapping_add(rnd.next_positive_long().wrapping_rem(size))
+                } else {
+                    let offset = rnd.next_positive_int().wrapping_rem(size as i32);
+                    (lo as i32).wrapping_add(offset) as i64
+                }
+            });
+            let expected: Vec<i64> = expected.collect();
+            let actual = if is_long {
+                evaluate::<i64>(&mut s, &[], 1_000).remove(0)
+            } else {
+                let values = evaluate::<i32>(&mut s, &[], 1_000).remove(0);
+                values.into_iter().map(i64::from).collect()
+            };
+            assert_eq!(
+                actual, expected,
+                "{lo}..={hi}, 1 in {rate} NULL, long {is_long}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -847,9 +1181,8 @@ fn a_pattern_opens_once_java_named_its_characters() {
             ],
         );
         w.root(root);
-        let mut s = state(&w, &tas);
-        s.set_bind(0, Some(&utf16(&format!(r"\N{{DIGIT TWO}}|\N{{{name}}}"))))
-            .unwrap();
+        let mut s = slotted(&w, &tas);
+        s.bind_value(0, Some(&utf16(&format!(r"\N{{DIGIT TWO}}|\N{{{name}}}"))));
         for (asked, answer) in [("DIGIT TWO", Some('2' as u32)), (name, character)] {
             s.open().unwrap();
             let error = s.errors()[0];
@@ -914,8 +1247,10 @@ fn a_program_takes_the_memory_of_its_instructions() {
     }
     w.root(sum);
     let program = Program::parse(&w.bytes(), tas.allocator()).unwrap();
-    // 96 bytes for an instruction, and its indexes, types and constants
-    assert!(tas.rss_mem_used() <= (2 * terms + 1) * 120);
+    // the column, then a constant and a sum of two arguments for each term, and the program itself
+    let most = 80 + terms * (2 * 80 + 32 + 2 * 2) + 512;
+    let used = tas.rss_mem_used();
+    assert!(used <= most, "{used} > {most}");
     drop(program);
     assert_eq!(0, tas.rss_mem_used());
 }
@@ -998,12 +1333,11 @@ fn batches_after_the_first_allocate_nothing() {
     assert_eq!(allocated, (tas.malloc_count(), tas.realloc_count()));
 }
 
-/// A plan keeps its states: between two executions one holds no value and none
-/// of the memory of a query, and the next computes as the first did.
+/// Between two executions a state holds no value, and the next computes as the first did.
 #[test]
-fn a_renewed_state_holds_no_memory_of_the_query() {
+fn a_renewed_state_holds_no_value() {
     use SqlType as T;
-    let plan = TestAllocatorState::new();
+    let tas = TestAllocatorState::new().with_memory_tracker();
     let mut w = Writer::default();
     // a set and a pattern of the execution, a table by the keys of a dictionary, and a failure
     let args = [w.column(0, T::LONG), w.bind(0, T::LONG)];
@@ -1014,19 +1348,20 @@ fn a_renewed_state_holds_no_memory_of_the_query() {
     w.root(root);
     let root = digit(&mut w, 2);
     w.root(root);
-    let program = shared(parse(&w, &plan).unwrap(), &plan);
     let keys = [1i64, 2, LONG_NULL];
     let texts = Column::strings(&["a", "", "a text longer than a view"].map(|t| Some(utf16(t))));
     let chars: Vec<u16> = "1x3".encode_utf16().collect();
     let columns = [fixed(T::LONG, &keys), texts.desc(), fixed(T::CHAR, &chars)];
-    let first = TestAllocatorState::new().with_memory_tracker();
-    let mut s = State::new(Arc::clone(&program), Tier::detect(), first.allocator()).unwrap();
-    let mut idle = None;
-    for (key, suffix) in [(1i64, "-one"), (2, "-another, longer than a view")] {
-        let query = TestAllocatorState::new().with_memory_tracker();
-        s.renew(query.allocator());
-        s.set_bind(0, Some(&key.to_le_bytes())).unwrap();
-        s.set_bind(1, Some(&utf16(suffix))).unwrap();
+    let mut s = slotted(&w, &tas);
+    let mut values_of_execution = [(1i64, "-one"), (2, "-another, longer than a view")]
+        .into_iter()
+        .cycle();
+    assert_keeps_memory(&tas, false, |excess| {
+        // no value of the execution before stays
+        assert!(s.open().is_err());
+        let (key, suffix) = values_of_execution.next().unwrap();
+        s.bind_value(0, Some(&key.to_le_bytes()));
+        s.bind_value(1, Some(&utf16(suffix)));
         s.open().unwrap();
         attempt(&mut s, &columns, 3);
         let expected = keys.map(|k| (k == key) as u8);
@@ -1036,20 +1371,10 @@ fn a_renewed_state_holds_no_memory_of_the_query() {
         assert_eq!(strings(&s, 1, 3), expected);
         assert_eq!(values::<i32>(&s.outputs()[2], 3), [1, INT_NULL, 3]);
         assert_eq!(rows_failed(&s), [(2, 1)]);
-        assert!(query.tracker_used() > 0);
-        s.renew(plan.allocator());
-        assert_eq!((0, 0), (query.tracker_used(), query.rss_mem_used()));
-        // the second execution leaves what the first did
-        assert_eq!(
-            *idle.get_or_insert(plan.rss_mem_used()),
-            plan.rss_mem_used()
-        );
-        // no value of the execution stays
-        assert!(s.open().is_err());
-    }
-    assert_eq!(0, first.rss_mem_used());
-    drop((s, program));
-    assert_eq!(0, plan.rss_mem_used());
+        s.renew(&mut Excess::new(excess));
+    });
+    drop(s);
+    assert_eq!((0, 0), (tas.tracker_used(), tas.rss_mem_used()));
 }
 
 /// The errors of an evaluation belong to its values: each output tells its own,
@@ -1076,7 +1401,7 @@ fn errors_last_as_long_as_the_values() {
         })
     };
     for share in [0, 1] {
-        let options = Options { share, lifetime: Lifetime::Values };
+        let options = Options { share, lifetime: Lifetime::Values, first: 0 };
         let mut s = state(&w, &tas);
         s.open().unwrap();
         let mut values = [Values::new(&tas.allocator()), Values::new(&tas.allocator())];
@@ -1113,4 +1438,362 @@ fn errors_last_as_long_as_the_values() {
             }
         }
     }
+}
+
+/// FFI entry points `qdb_expr_evaluate` and `qdb_expr_filter` (and their Rust methods)
+/// reject out-of-bounds progress/cursor parameters and misaligned `values` pointers.
+#[test]
+fn ffi_evaluate_and_filter_validate_bounds_and_alignment() {
+    use crate::kernel::boundary::{failure_message, FAILED};
+    use crate::kernel::expr::ffi::{
+        qdb_expr_create_program, qdb_expr_create_state, qdb_expr_create_values,
+        qdb_expr_destroy_program, qdb_expr_destroy_state, qdb_expr_destroy_values,
+        qdb_expr_evaluate, qdb_expr_filter, qdb_expr_open, ProgramHandle,
+    };
+    use crate::kernel::expr::filter::Candidates;
+    use crate::kernel::expr::state::{Filtered, Known};
+
+    let tas = TestAllocatorState::new();
+    let allocator = tas.allocator();
+
+    // Evaluation program: `col0 + 1`.
+    let mut eval_w = Writer::default();
+    let col = eval_w.column(0, SqlType::LONG);
+    let one = eval_w.long(1);
+    let sum = eval_w.call("ADD_LONG", SqlType::LONG, &[col, one]);
+    eval_w.root(sum);
+    let eval_bytes = eval_w.bytes();
+
+    // Filter program: `col0 > 0` (`!(col0 < 1)`).
+    let mut filt_w = Writer::default();
+    let col = filt_w.column(0, SqlType::LONG);
+    let one = filt_w.long(1);
+    let pred = filt_w.call_flags("LT_LONG", flags::NEGATED, SqlType::BOOLEAN, &[col, one]);
+    filt_w.root(pred);
+    let filt_bytes = filt_w.bytes();
+
+    let eval_prog =
+        qdb_expr_create_program(&allocator, eval_bytes.as_ptr(), eval_bytes.len() as i32)
+            as *mut ProgramHandle;
+    assert_ne!(eval_prog as i64, FAILED);
+    let eval_state = qdb_expr_create_state(eval_prog, &allocator) as *mut State;
+    assert_ne!(eval_state as i64, FAILED);
+    assert_eq!(qdb_expr_open(eval_state), 0);
+    let ext_values = qdb_expr_create_values(&allocator) as *mut Values;
+    assert_ne!(ext_values as i64, FAILED);
+
+    let longs = [0i64, 1, 2, 3];
+    let columns = [fixed(SqlType::LONG, &longs)];
+
+    // 1. `qdb_expr_evaluate`: `first > rows` rejected for both own and external values.
+    assert_eq!(
+        qdb_expr_evaluate(
+            eval_state,
+            std::ptr::null_mut(),
+            columns.as_ptr(),
+            1,
+            4,
+            5,
+            0,
+            0
+        ),
+        FAILED
+    );
+    assert!(
+        failure_message().contains("first row 5 is past the batch [rows=4]"),
+        "{}",
+        failure_message()
+    );
+    assert_eq!(
+        qdb_expr_evaluate(eval_state, ext_values, columns.as_ptr(), 1, 4, 5, 0, 0),
+        FAILED
+    );
+
+    // 2. `qdb_expr_evaluate`: misaligned non-null `values` rejected cleanly without UB.
+    let misaligned = (ext_values as usize + 1) as *mut Values;
+    assert_eq!(
+        qdb_expr_evaluate(eval_state, misaligned, columns.as_ptr(), 1, 4, 0, 0, 0),
+        FAILED
+    );
+    assert!(
+        failure_message().contains("misaligned values pointer"),
+        "{}",
+        failure_message()
+    );
+
+    // 3. `qdb_expr_evaluate`: valid `first == rows` and `first == 0` succeed.
+    assert_eq!(
+        qdb_expr_evaluate(eval_state, ext_values, columns.as_ptr(), 1, 4, 0, 0, 0),
+        4
+    );
+    assert_eq!(
+        qdb_expr_evaluate(eval_state, ext_values, columns.as_ptr(), 1, 4, 4, 0, 0),
+        4
+    );
+
+    // Direct Rust API `State::evaluate_into` also validates `first <= rows`.
+    {
+        let mut s = state(&eval_w, &tas);
+        let mut vals = Values::new(&allocator);
+        let err = unsafe {
+            s.evaluate_into(
+                &mut vals,
+                &columns,
+                4,
+                Options { first: 5, ..Options::default() },
+            )
+        }
+        .unwrap_err();
+        assert!(
+            err.message().contains("first row 5 is past the batch"),
+            "{err:?}"
+        );
+    }
+
+    // Filter handle setup.
+    let filt_prog =
+        qdb_expr_create_program(&allocator, filt_bytes.as_ptr(), filt_bytes.len() as i32)
+            as *mut ProgramHandle;
+    assert_ne!(filt_prog as i64, FAILED);
+    let filt_state = qdb_expr_create_state(filt_prog, &allocator) as *mut State;
+    assert_ne!(filt_state as i64, FAILED);
+    assert_eq!(qdb_expr_open(filt_state), 0);
+
+    let mut target = [0u32; 4];
+    let bits = [u64::MAX];
+
+    // 4. `qdb_expr_filter`: `tested > rows` rejected.
+    assert_eq!(
+        qdb_expr_filter(
+            filt_state,
+            columns.as_ptr(),
+            1,
+            4,
+            0,
+            0,
+            std::ptr::null(),
+            0,
+            0,
+            0,
+            5,
+            0,
+            target.as_mut_ptr(),
+        ),
+        FAILED
+    );
+    assert!(
+        failure_message().contains("invalid filter progress"),
+        "{}",
+        failure_message()
+    );
+
+    // 5. `qdb_expr_filter`: `passed > tested` rejected.
+    assert_eq!(
+        qdb_expr_filter(
+            filt_state,
+            columns.as_ptr(),
+            1,
+            4,
+            0,
+            0,
+            std::ptr::null(),
+            0,
+            0,
+            0,
+            2,
+            3,
+            target.as_mut_ptr(),
+        ),
+        FAILED
+    );
+    assert!(
+        failure_message().contains("invalid filter progress"),
+        "{}",
+        failure_message()
+    );
+
+    // 6. `qdb_expr_filter`: `is_backward != 0` with `rows > 0 && first + 1 < rows` rejected.
+    assert_eq!(
+        qdb_expr_filter(
+            filt_state,
+            columns.as_ptr(),
+            1,
+            4,
+            0,
+            0,
+            bits.as_ptr(),
+            2,
+            1,
+            0,
+            0,
+            0,
+            target.as_mut_ptr(),
+        ),
+        FAILED
+    );
+    assert!(
+        failure_message().contains("before a backward batch"),
+        "{}",
+        failure_message()
+    );
+
+    // 7. Valid backward boundary cases: `rows == 0` and `first + 1 == rows` succeed.
+    assert_eq!(
+        qdb_expr_filter(
+            filt_state,
+            columns.as_ptr(),
+            1,
+            0,
+            0,
+            0,
+            bits.as_ptr(),
+            0,
+            1,
+            0,
+            0,
+            0,
+            target.as_mut_ptr(),
+        ),
+        0
+    );
+    let packed = qdb_expr_filter(
+        filt_state,
+        columns.as_ptr(),
+        1,
+        4,
+        0,
+        0,
+        bits.as_ptr(),
+        3,
+        1,
+        0,
+        0,
+        0,
+        target.as_mut_ptr(),
+    );
+    assert_eq!(packed, (4i64 << 32) | 3i64);
+    assert_eq!(&target[..3], &[1, 2, 3]);
+
+    // Direct Rust API `State::filter_next` also validates progress and backward candidates.
+    {
+        let mut s = state(&filt_w, &tas);
+        let err = unsafe {
+            s.filter_next::<false>(
+                &columns,
+                4,
+                0,
+                Known::default(),
+                Filtered { tested: 5, passed: 0 },
+                &mut target,
+            )
+        }
+        .unwrap_err();
+        assert!(err.message().contains("invalid filter progress"), "{err:?}");
+        let err = unsafe {
+            s.filter_next::<false>(
+                &columns,
+                4,
+                0,
+                Known::default(),
+                Filtered { tested: 1, passed: 2 },
+                &mut target,
+            )
+        }
+        .unwrap_err();
+        assert!(err.message().contains("invalid filter progress"), "{err:?}");
+        let bad = Known {
+            proven: 0,
+            candidates: Some(Candidates::new(&bits, 2, true)),
+            first: 0,
+        };
+        let err = unsafe {
+            s.filter_next::<false>(&columns, 4, 0, bad, Filtered::default(), &mut target)
+        }
+        .unwrap_err();
+        assert!(err.message().contains("before a backward batch"), "{err:?}");
+        // four rows from the last but two that a number tells
+        let far = Known { first: u32::MAX - 3, ..Known::default() };
+        let err = unsafe {
+            s.filter_next::<false>(&columns, 4, 0, far, Filtered::default(), &mut target)
+        }
+        .unwrap_err();
+        assert_eq!(
+            err.message(),
+            "too many rows in a batch [first=4294967292, rows=4]"
+        );
+    }
+
+    qdb_expr_destroy_values(ext_values);
+    qdb_expr_destroy_state(eval_state);
+    qdb_expr_destroy_program(eval_prog);
+    qdb_expr_destroy_state(filt_state);
+    qdb_expr_destroy_program(filt_prog);
+    assert_eq!(tas.rss_mem_used(), 0);
+}
+
+/// A constant conversion folded in `Builder::append_conversion` must be a leaf (`arg_count == 0`,
+/// `imm_count == 0`) so downstream resolution (`Context::constant`) recognizes it, and `SYMBOL`
+/// constants are never folded without a dictionary.
+#[test]
+fn folded_conversion_constant_is_a_leaf_recognized_by_context_constant() {
+    use crate::kernel::expr::registry::Scope;
+
+    let tas = TestAllocatorState::new();
+    // `ADD_DECIMAL(DECIMAL(10, 2), CAST(5i32 AS LONG))`:
+    // - `CAST(5i32 AS LONG)` folds via `append_conversion` into `Op::Constant` of `LONG`.
+    // - Because it is a leaf (`arg_count == 0`), `digits::constant_type` reads `cx.constant(...)`
+    //   and narrows the constant from 19-digit LONG (DECIMAL128) to 1-digit DECIMAL64(1, 0),
+    //   keeping the `ADD_DECIMAL` computation in 64-bit DECIMAL64!
+    let mut w = Writer::default();
+    let dec_in = SqlType::decimal(10, 2);
+    let dec_out = SqlType::decimal(21, 2);
+    let col = w.column(0, dec_in);
+    let five_int = w.int(5);
+    let five_long = w.call("CAST", SqlType::LONG, &[five_int]);
+    let sum = w.call("ADD_DECIMAL", dec_out, &[col, five_long]);
+    w.root(sum);
+
+    let program = parse(&w, &tas).unwrap();
+    // Find the folded conversion instruction (a non-initial Op::Constant of DECIMAL64 or LONG).
+    let folded_const = program
+        .instrs()
+        .iter()
+        .enumerate()
+        .find(|&(idx, instr)| {
+            idx > 0 && matches!(instr.op, Op::Constant { .. }) && instr.declared == SqlType::LONG
+        })
+        .map(|(_, instr)| instr)
+        .expect("expected folded conversion Op::Constant");
+    assert!(folded_const.is_leaf());
+    assert!(program.args(folded_const).is_empty());
+    assert!(program.imms(folded_const).is_empty());
+    assert!(!folded_const.can_fail);
+    assert_eq!(folded_const.work, 0);
+    assert_eq!(folded_const.scope, Scope::Program);
+    // `digits::constant_type` narrowed it to DECIMAL64(1, 0) via `Context::constant`!
+    assert_eq!(folded_const.ty, SqlType::decimal_in(tag::DECIMAL64, 1, 0));
+
+    // Also verify `ROUND_DOUBLE(col, CAST(2i16 AS INT))` folds `2i16 -> 2i32` as a leaf
+    // and evaluates accurately.
+    let mut w = Writer::default();
+    let col = w.column(0, SqlType::DOUBLE);
+    let two_short = w.constant(SqlType::SHORT, &2i16.to_le_bytes());
+    let two_int = w.call("CAST", SqlType::INT, &[two_short]);
+    let rounded = w.call("ROUND_DOUBLE", SqlType::DOUBLE, &[col, two_int]);
+    w.root(rounded);
+
+    let program = parse(&w, &tas).unwrap();
+    let folded_scale = program
+        .instrs()
+        .iter()
+        .find(|instr| matches!(instr.op, Op::Constant { .. }) && instr.ty == SqlType::INT)
+        .expect("expected folded INT constant");
+    assert!(folded_scale.is_leaf());
+    assert!(program.args(folded_scale).is_empty());
+    assert!(program.imms(folded_scale).is_empty());
+
+    let mut s = state(&w, &tas);
+    let xs = [1.234f64, -9.876, 0.0];
+    let out = evaluate::<f64>(&mut s, &[fixed(SqlType::DOUBLE, &xs)], 3);
+    assert_eq!(out, [[1.23, -9.88, 0.0]]);
 }

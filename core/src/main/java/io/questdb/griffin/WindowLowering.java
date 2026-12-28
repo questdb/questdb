@@ -28,7 +28,7 @@ package io.questdb.griffin;
  * Names the window algorithm a concrete factory implements, so the batch engine binds a native window kernel to
  * the resolved overload rather than updating the factory's function row by row. Argument types come from the overload,
  * constants from the bound call and the frame from the window's specification. A factory that declares no family has
- * no kernel yet: a window that calls it runs every call of its node through the legacy functions.
+ * no kernel: the batch engine rejects a window that calls it.
  *
  * <p>Built-in factories are registered in {@link BuiltinFunctionLowerings}; custom factories may override
  * {@link FunctionFactory#getWindowLowering()}.

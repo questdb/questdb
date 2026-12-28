@@ -158,6 +158,11 @@ public class StaleViewCheckFactory implements RecordCursorFactory {
     }
 
     @Override
+    public boolean hasNonNullTimestamp() {
+        return base.hasNonNullTimestamp();
+    }
+
+    @Override
     public boolean hasTableScanTimestamp() {
         // Must delegate to the immediate base, see hasParquetConvertedColumns().
         return base.hasTableScanTimestamp();

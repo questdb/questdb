@@ -34,18 +34,20 @@
 //!   but for a SYMBOL that a CHAR reads: it gives its first character, as in a
 //!   cast;
 //! - `PolicyTextFunctionFactory` reads as an operand does and gives NULL as a
-//!   cast does.
+//!   cast does. The cast to a decimal that an expiry policy states does so too, where any
+//!   other fails.
 
 use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::errors::{ErrorKind, Fault, RowError};
+use crate::kernel::expr::ops::decimal;
 use crate::kernel::expr::ops::digits::Float;
 use crate::kernel::expr::ops::kernels::{boolean, map1, rows, splat, V};
 use crate::kernel::expr::ops::text::format::{float, integer, Number};
 use crate::kernel::expr::ops::text::kernels::compute;
 use crate::kernel::expr::ops::text::parse;
 use crate::kernel::expr::ops::text::units::{Ascii, Units};
-use crate::kernel::expr::ops::text::{is_constant, reads_as_text, text_arg};
+use crate::kernel::expr::ops::text::{reads_as_text, text_arg};
 use crate::kernel::expr::ops::{convert_arg, Family};
 use crate::kernel::expr::prepared::{Prepared, PreparedKernel, Preparer, SetupArgs};
 use crate::kernel::expr::program::{flags, Context, RawInstr};
@@ -71,9 +73,9 @@ fn resolve(
         ("EQ_INT_STR", 2) if raw.ty.tag() == tag::BOOLEAN => equal_int_text(raw, cx, conversions),
         ("CAST_REGCLASS", 1) if raw.ty.tag() == tag::INT => {
             Ok(text_arg(raw, cx, 0, SqlType::STRING, conversions)?
-                .then_some(Op::Kernel(Kernel::new("CAST_REGCLASS", class_oid, false))))
+                .then_some(Op::Kernel(Kernel::new(class_oid, false))))
         }
-        ("POLICY_TEXT", 1) if is_number(raw.ty) => {
+        ("POLICY_TEXT", 1) if is_number(raw.ty) || raw.ty.is_decimal() => {
             // a CHAR reads as the STRING of it
             let source = cx.arg_type(raw, 0)?;
             let encoding = if source == SqlType::VARCHAR {
@@ -84,12 +86,15 @@ fn resolve(
             if !text_arg(raw, cx, 0, encoding, conversions)? {
                 return Ok(None);
             }
+            if raw.ty.is_decimal() {
+                return Ok(Some(Op::Kernel(decimal::text::policy_kernel(encoding))));
+            }
             let run: KernelFn = if encoding == SqlType::VARCHAR {
                 parse_leniently::<Utf8>
             } else {
                 parse_leniently::<Utf16>
             };
-            Ok(Some(Op::Kernel(Kernel::new("POLICY_TEXT", run, false))))
+            Ok(Some(Op::Kernel(Kernel::new(run, false))))
         }
         _ => Ok(None),
     }
@@ -109,7 +114,7 @@ fn conversion(source: SqlType, conversion: Conversion) -> Option<Op> {
         } else {
             number_to_text::<Utf8>(source)
         }?;
-        return Some(Op::Kernel(Kernel::new("NUMBER_TO_TEXT", run, false)));
+        return Some(Op::Kernel(Kernel::new(run, false)));
     }
     let is_utf8 = match source.tag() {
         tag::VARCHAR => true,
@@ -123,9 +128,9 @@ fn conversion(source: SqlType, conversion: Conversion) -> Option<Op> {
         (Mode::Implicit | Mode::Compare, _) if !is_number(target) => return None,
         (Mode::Implicit | Mode::Compare, true) => (parse_strictly::<Utf8>, true),
         (Mode::Implicit | Mode::Compare, false) => (parse_strictly::<Utf16>, true),
-        (Mode::Candidate | Mode::CompareOnce, _) => return None,
+        (Mode::Candidate | Mode::CompareOnce | Mode::Encoded, _) => return None,
     };
-    Some(Op::Kernel(Kernel::new("TEXT_TO_NUMBER", run, can_fail)))
+    Some(Op::Kernel(Kernel::new(run, can_fail)))
 }
 
 /// An encoding a text converts to a number from.
@@ -435,30 +440,25 @@ fn equal_int_text(
     cx: &Context,
     conversions: &mut AcVec<Option<Conversion>>,
 ) -> KernelResult<Option<Op>> {
-    if !is_constant(raw, cx, 1)? || !reads_as_text(cx.arg_type(raw, 1)?) {
+    let ty = cx.arg_type(raw, 1)?;
+    let Some(text) = cx.constant(raw, 1)?.filter(|_| reads_as_text(ty)) else {
         return Ok(None);
-    }
-    let text = cx.arg(raw, 1)?;
-    let is_number = match text.op {
-        // a CHAR, whose 0 is NULL, or the bare NULL
-        Op::Constant { offset } => {
-            let at = offset as usize;
-            text.ty.tag() == tag::NULL
-                || matches!(cx.pool().get(at..at + 2), Some(&[b'0'..=b'9' | 0, 0]))
-        }
-        Op::Fixed { value } => int_of(View::of_value_bytes(&value), text.ty).is_some(),
-        _ => return Ok(None),
+    };
+    let is_number = match ty.tag() {
+        tag::NULL => true,
+        // the CHAR 0 is NULL
+        tag::CHAR => matches!(text, [b'0'..=b'9' | 0, 0, ..]),
+        _ => int_of(View::of_value_bytes(&text), ty).is_some(),
     };
     if !is_number {
         let mut value = [0; 32];
         value[0] = (raw.flags & flags::NEGATED != 0) as u8;
-        return Ok(Some(Op::Fixed { value }));
+        return Ok(Some(cx.fixed(value)?));
     }
     convert_arg(raw, cx, 0, SqlType::INT, Mode::Compare, conversions)?;
     text_arg(raw, cx, 1, SqlType::STRING, conversions)?;
-    Ok(Some(Op::Prepared(Preparer {
-        name: "EQ_INT_STR",
-        prepare: |cx, args| {
+    Ok(Some(Op::Prepared(Preparer::new(
+        |cx, args| {
             let text = args.get(1)?.first::<View>()?;
             // the resolution read it
             let value = int_of(text, SqlType::STRING)
@@ -466,9 +466,8 @@ fn equal_int_text(
             let is_negated = cx.flags & flags::NEGATED != 0;
             Ok(Prepared::new(EqualInt { value, is_negated }, cx.allocator)?)
         },
-        setup: SetupArgs::at(1),
-        can_fail: false,
-    })))
+        SetupArgs::at(1),
+    ))))
 }
 
 /// The INT a constant text spells; NULL spells NULL.

@@ -1,0 +1,611 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+//! The groups of one thread: a number for each key, and an array of states by number.
+
+use crate::allocator::{AcVec, QdbAllocator};
+use crate::kernel::agg::heap::Heap;
+use crate::kernel::agg::{SharedStates, States};
+use crate::kernel::error::KernelResult;
+use crate::kernel::expr::arena::Arena;
+use crate::kernel::expr::input::{ColumnDesc, DictInput};
+use crate::kernel::expr::vector::Sel;
+use crate::kernel::group::dict_cache::{synthetic_dict_desc, DictGroupCache};
+use crate::kernel::group::spec::GroupSpec;
+use crate::kernel::key_columns::{hash_rows, KeyReader, PendingDict, StoredKeys, SymbolKeys};
+use crate::kernel::key_map::KeyMap;
+use crate::kernel::lists::{room_for, Excess, Renew};
+use crate::kernel::partition::{Partitioning, Spread};
+use crate::kernel::row_store::{copy_row, copy_rows, RowArray};
+use crate::kernel::simd::{Tier, CHUNK};
+use crate::kernel::BATCH_ROWS;
+
+/// The most bytes that the texts of the groups of a partition take ahead. The last chunk of each is
+/// half empty, so chunks that went on growing would leave a fifth of the memory unused.
+const TEXTS_AHEAD: usize = 1 << 16;
+
+/// Groups back to back in memory: the key and the states of the group `i` lie `i` strides
+/// after the first ones.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct GroupRun {
+    pub rows: usize,
+    pub keys: u64,
+    pub key_stride: usize,
+    pub states: u64,
+    pub state_stride: usize,
+}
+
+/// A part of a completed grouping result: `groups` consecutive groups in `run`, starting at `first`.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct GroupPart {
+    pub run: GroupRun,
+    pub first: usize,
+    pub groups: usize,
+}
+
+impl GroupRun {
+    /// No groups.
+    pub const EMPTY: Self = Self {
+        rows: 0,
+        keys: 0,
+        key_stride: 0,
+        states: 0,
+        state_stride: 0,
+    };
+
+    /// The address of the key of a group.
+    pub fn key(&self, group: usize) -> u64 {
+        self.keys + (group * self.key_stride) as u64
+    }
+
+    /// The address of the states of a group.
+    pub fn state(&self, group: usize) -> u64 {
+        self.states + (group * self.state_stride) as u64
+    }
+
+    /// The `rows` groups from `start` on that [`Groups::spread`] wrote.
+    pub fn of_rows(spec: &GroupSpec, start: u64, rows: usize) -> Self {
+        Self {
+            rows,
+            keys: start,
+            key_stride: spec.row_size(),
+            states: start + spec.key_size() as u64,
+            state_stride: spec.row_size(),
+        }
+    }
+}
+
+/// What merges of groups work in.
+pub(super) struct Merging {
+    keys: StoredKeys,
+    /// The number of each row's group. This list is as long as the largest run yet, and so are
+    /// the next ones.
+    numbers: AcVec<u32>,
+    /// The states to add, and those that take them.
+    sources: AcVec<u64>,
+    addresses: AcVec<u64>,
+}
+
+impl Merging {
+    pub fn new(spec: &GroupSpec, allocator: &QdbAllocator) -> Self {
+        Self {
+            keys: StoredKeys::new(spec.form(), allocator),
+            numbers: AcVec::new_in(allocator.clone()),
+            sources: AcVec::new_in(allocator.clone()),
+            addresses: AcVec::new_in(allocator.clone()),
+        }
+    }
+
+    /// Moves the addresses of the rows that brought no new key, and those of the states of
+    /// their groups, together. Returns their number. `added` has the other rows, whose states
+    /// it copies.
+    fn take_new(&mut self, spec: &GroupSpec, added: &[u32], states: &RowArray) -> usize {
+        let Self { numbers, sources, addresses, keys } = self;
+        let rows = keys.rows();
+        // lists of one length take one check of a row
+        let (sources, numbers) = match (sources.get_mut(..rows), numbers.get(..rows)) {
+            (Some(sources), Some(numbers)) => (sources, numbers),
+            _ => return 0,
+        };
+        let new = added.iter().filter_map(|&row| {
+            let (source, number) = (sources.get(row as usize)?, numbers.get(row as usize)?);
+            Some((*source, states.row(*number as usize)))
+        });
+        // SAFETY: both are the states of a group, in different memory.
+        unsafe { copy_rows(new, spec.state_size) };
+        if added.len() == rows {
+            return 0;
+        }
+        let (mut merged, mut copied) = (0, 0);
+        for (row, &number) in numbers.iter().enumerate() {
+            let source = sources.get(row).copied().unwrap_or(0);
+            if let (Some(into), Some(from)) = (addresses.get_mut(merged), sources.get_mut(merged)) {
+                *into = states.row(number as usize);
+                *from = source;
+            }
+            let is_copied = added.get(copied) == Some(&(row as u32));
+            copied += is_copied as usize;
+            merged += !is_copied as usize;
+        }
+        merged
+    }
+}
+
+/// The groups of a GROUP BY with a key.
+pub(super) struct Groups {
+    /// The number of each key.
+    map: KeyMap,
+    states: RowArray,
+    /// The number of each row's group, of a batch of the input. This list is as long as the
+    /// largest batch yet, and so are the next ones.
+    numbers: AcVec<u32>,
+    /// Lazily allocated per-RG `code -> group_id` cache for single-key `layout::DICT` inputs.
+    dict_cache: Option<Box<DictGroupCache, QdbAllocator>>,
+    tier: Tier,
+}
+
+impl Renew for Groups {
+    fn renew(&mut self, excess: &mut Excess) {
+        self.map.renew(excess);
+        self.states.renew(excess);
+        self.numbers.renew(excess);
+        if let Some(cache) = &mut self.dict_cache {
+            cache.renew(excess);
+            if excess.takes(size_of::<DictGroupCache>()) {
+                self.dict_cache = None;
+            }
+        }
+    }
+}
+
+impl Groups {
+    /// Groups of rows of the input.
+    pub fn new(spec: &GroupSpec, tier: Tier, allocator: &QdbAllocator) -> KernelResult<Self> {
+        let map = KeyMap::new(&spec.key()?.shape, tier, allocator)?;
+        Self::with_map(map, spec, tier, allocator)
+    }
+
+    /// Groups of a partition.
+    pub fn of_partition(
+        spec: &GroupSpec,
+        tier: Tier,
+        allocator: &QdbAllocator,
+    ) -> KernelResult<Self> {
+        let mut map = KeyMap::of_partition(&spec.key()?.shape, tier, allocator)?;
+        map.share_limit(1, TEXTS_AHEAD);
+        Self::with_map(map, spec, tier, allocator)
+    }
+
+    fn with_map(
+        map: KeyMap,
+        spec: &GroupSpec,
+        tier: Tier,
+        allocator: &QdbAllocator,
+    ) -> KernelResult<Self> {
+        Ok(Self {
+            states: RowArray::new(spec.state_size, allocator)?,
+            numbers: AcVec::new_in(allocator.clone()),
+            dict_cache: None,
+            tier,
+            map,
+        })
+    }
+
+    /// The number of groups.
+    pub fn len(&self) -> usize {
+        self.states.len()
+    }
+
+    /// Makes room for `groups` groups, those it has included.
+    pub fn reserve(&mut self, groups: usize) -> KernelResult<()> {
+        self.states.reserve(groups)?;
+        self.map.reserve(groups)
+    }
+
+    /// The groups in memory.
+    pub fn run(&self) -> GroupRun {
+        GroupRun {
+            rows: self.len(),
+            keys: self.map.keys().row(0),
+            key_stride: self.map.keys().stride(),
+            states: self.states.row(0),
+            state_stride: self.states.stride(),
+        }
+    }
+
+    /// The number of the group of each row of the last batch.
+    pub fn numbers(&self, rows: usize) -> &[u32] {
+        self.numbers.get(..rows).unwrap_or_default()
+    }
+
+    /// The states by number.
+    pub fn states(&self) -> &RowArray {
+        &self.states
+    }
+
+    /// Finds the group of each row of a batch by the code of its key, when the batches before had
+    /// the same few. Returns false when some row has another key, or a failed one: then the batch
+    /// is for [`Groups::find`]. The keys are those in `columns` of `spec`.
+    ///
+    /// # Safety
+    /// As for [`KeyCodes::read`](crate::kernel::key_columns::KeyCodes::read).
+    pub unsafe fn find_known(
+        &mut self,
+        spec: &GroupSpec,
+        keys: &mut KeyReader,
+        columns: &[ColumnDesc],
+        rows: usize,
+    ) -> KernelResult<bool> {
+        let codes = keys.codes();
+        if !self.map.takes_codes() {
+            codes.clear();
+            return Ok(false);
+        }
+        let key = spec.key()?;
+        // SAFETY: forwarded to the caller.
+        let has_codes = unsafe { codes.read(&key.shape, columns, &key.columns, rows) }?;
+        let numbers = room_for(rows, &mut self.numbers)?;
+        let is_known = has_codes && self.map.find_codes(codes, numbers);
+        if is_known {
+            // for this batch alone
+            codes.clear();
+        }
+        Ok(is_known)
+    }
+
+    /// Finds the group of each row of a batch, makes those that are new, without a row, and
+    /// returns the number of each and the states by number. The keys have their columns, and get
+    /// their words here if the search needs them.
+    ///
+    /// # Safety
+    /// As for [`KeyMap::number`].
+    pub unsafe fn find(
+        &mut self,
+        spec: &GroupSpec,
+        keys: &mut KeyReader,
+        rows: usize,
+    ) -> KernelResult<(&[u32], &RowArray)> {
+        let numbers = room_for(rows, &mut self.numbers)?;
+        if let Some(pending) = keys.take_pending_dict() {
+            // SAFETY: forwarded to the caller.
+            return unsafe { self.find_dict(spec, keys, pending, rows) };
+        }
+        let is_found = keys
+            .integers()
+            .is_some_and(|integers| self.map.find_integers(integers, numbers));
+        if !is_found {
+            keys.fill_words(rows, SymbolKeys::Own, self.tier)?;
+            // SAFETY: forwarded to the caller.
+            let result = (|| -> KernelResult<()> {
+                unsafe { self.map.number(keys, numbers) }?;
+                add_empty(&mut self.states, spec, self.map.added().len())
+            })();
+            if let Err(error) = result {
+                self.states.clear();
+                self.map.clear();
+                if let Some(cache) = &mut self.dict_cache {
+                    cache.invalidate();
+                }
+                return Err(error);
+            }
+        }
+        let codes = keys.codes();
+        if !is_found && codes.has_rows() && self.map.learn_codes(codes, numbers)? {
+            codes.take_long_texts();
+        }
+        // the next batch may come without a look at its codes
+        codes.clear();
+        Ok((self.numbers(rows), &self.states))
+    }
+
+    /// Resolves group numbers for a single-key [`layout::DICT`] batch via [`DictGroupCache`].
+    ///
+    /// Pass 1 reads `code_to_group` directly into `self.numbers` and deduplicates misses; on a
+    /// 100%-hit batch it returns immediately with zero string reads, zero hashing, and zero
+    /// `KeyMap` probes. Pass 2 resolves only unique missed codes once per row group in `self.map`.
+    ///
+    /// # Safety
+    /// As for [`Groups::find`].
+    unsafe fn find_dict(
+        &mut self,
+        spec: &GroupSpec,
+        keys: &mut KeyReader,
+        pending: PendingDict,
+        rows: usize,
+    ) -> KernelResult<(&[u32], &RowArray)> {
+        let ty = keys.single_ty();
+        // SAFETY: forwarded to the caller.
+        let dict =
+            unsafe { DictInput::parse(&pending.desc, pending.column, ty, rows, Sel::All(rows)) }?;
+        if rows == 0 {
+            return Ok((self.numbers(0), &self.states));
+        }
+        let allocator = self.numbers.allocator();
+        let cache = match &mut self.dict_cache {
+            Some(cache) => cache,
+            none => none.insert(Box::try_new_in(
+                DictGroupCache::new(allocator),
+                allocator.clone(),
+            )?),
+        };
+        cache.prepare(dict.dict_id, dict.dict_len)?;
+        let numbers = self.numbers.get_mut(..rows).unwrap_or_default();
+        let outcome = cache.probe_pass1(&dict, pending.column, rows, numbers)?;
+        if outcome.has_misses {
+            let miss_desc = match cache.build_missed_i32(outcome.null_missed) {
+                Ok(missed_i32) => synthetic_dict_desc(&pending.desc, missed_i32),
+                Err(err) => {
+                    cache.clear_pending();
+                    return Err(err);
+                }
+            };
+            let miss_count = (miss_desc.data_size / size_of::<i32>() as u64) as usize;
+            // SAFETY: `miss_desc` points into `dict_cache.missed_i32` and `pending.desc.aux`,
+            // both live for this call.
+            if let Err(err) =
+                unsafe { keys.read_single_dict(&miss_desc, pending.column, miss_count, self.tier) }
+            {
+                cache.clear_pending();
+                return Err(err);
+            }
+            let missed_groups = match cache.missed_groups_mut(miss_count) {
+                Ok(buf) => buf,
+                Err(err) => {
+                    cache.clear_pending();
+                    return Err(err);
+                }
+            };
+            let result = (|| -> KernelResult<()> {
+                // SAFETY: forwarded to the caller.
+                unsafe { self.map.number(keys, missed_groups) }?;
+                add_empty(&mut self.states, spec, self.map.added().len())
+            })();
+            if let Err(error) = result {
+                self.states.clear();
+                self.map.clear();
+                cache.invalidate();
+                return Err(error);
+            }
+            cache.commit_misses(outcome.null_missed);
+            let numbers = self.numbers.get_mut(..rows).unwrap_or_default();
+            cache.gather_pass3(&dict, rows, numbers);
+        }
+        Ok((self.numbers(rows), &self.states))
+    }
+
+    /// Adds the groups of `run`. The texts of their keys last as long as these groups, or the
+    /// table `keeps_texts`, a copy for each new key. The states that grow with their group move.
+    ///
+    /// # Safety
+    /// The run is one of groups of `spec` that no one writes, and whose states no one uses
+    /// afterwards.
+    pub unsafe fn merge(
+        &mut self,
+        spec: &GroupSpec,
+        run: &GroupRun,
+        keeps_texts: bool,
+        work: &mut Merging,
+        heaps: &mut [Heap],
+    ) -> KernelResult<()> {
+        let rows = run.rows.min(BATCH_ROWS);
+        room_for(rows, &mut work.addresses)?;
+        room_for(rows, &mut work.sources)?;
+        for from in (0..run.rows).step_by(BATCH_ROWS) {
+            let rows = BATCH_ROWS.min(run.rows - from);
+            let sources = work.sources.get_mut(..rows).unwrap_or_default();
+            address_run(run.state(from), run.state_stride, sources);
+            let numbers = room_for(rows, &mut work.numbers)?;
+            let added = (|| -> KernelResult<()> {
+                // SAFETY: the rows start with a key, whose texts last (caller).
+                unsafe {
+                    work.keys.read(run.key(from), run.key_stride, rows)?;
+                    self.map.number(&mut work.keys, numbers)?;
+                }
+                if keeps_texts {
+                    self.map.keep_added()?;
+                }
+                self.states.extend(self.map.added().len())
+            })();
+            if let Err(error) = added {
+                // Keep `map.len() == states.len()` on OOM so later drops/inspections never diverge.
+                self.states.clear();
+                self.map.clear();
+                if let Some(cache) = &mut self.dict_cache {
+                    cache.invalidate();
+                }
+                return Err(error);
+            }
+            let merged = work.take_new(spec, self.map.added(), &self.states);
+            let (into, from) = (work.addresses.get(..merged), work.sources.get(..merged));
+            let (into, from) = (into.unwrap_or_default(), from.unwrap_or_default());
+            // SAFETY: the states are those of groups of this table and of the run, which the
+            // caller gives up.
+            unsafe { merge_states(spec, into, from, heaps) }?;
+        }
+        Ok(())
+    }
+
+    /// Frees the memory that only merges need, for groups that wait for the next one.
+    pub fn rest(&mut self) {
+        self.map.rest();
+        if let Some(cache) = &mut self.dict_cache {
+            cache.rest();
+        }
+    }
+
+    /// Whether keys that the table has, or had since [`Groups::clear_texts`], point at texts of its
+    /// own.
+    pub fn has_texts(&self) -> bool {
+        self.map.has_texts()
+    }
+
+    /// Where the table keeps the texts of its keys and of those that it [spread](Groups::spread).
+    pub fn texts(&mut self) -> &mut Arena {
+        self.map.texts()
+    }
+
+    /// Drops the texts of the keys that the table spread, unless it has others.
+    pub fn clear_texts(&mut self) {
+        if self.map.is_empty() {
+            self.map.clear_texts();
+        }
+    }
+
+    /// Frees all but the texts, once the table spread its groups for the last time.
+    pub fn free_table(&mut self) {
+        self.map.free_keys();
+        self.states.renew(&mut Excess::new(usize::MAX));
+        self.dict_cache = None;
+    }
+
+    /// Copies all groups to `spread`, a row for each, and drops them. The texts of their keys stay
+    /// where they are, those of the table as well. The next groups find an index that is no larger
+    /// than `most` of them need.
+    pub fn spread(
+        &mut self,
+        spec: &GroupSpec,
+        partitioning: Partitioning,
+        most: usize,
+        spread: &mut Spread,
+    ) -> KernelResult<()> {
+        let run = self.run();
+        let (key_size, state_size) = (spec.key_size(), spec.state_size);
+        let mut hashes = [0; CHUNK];
+        let mut targets = [0; CHUNK];
+        for from in (0..run.rows).step_by(CHUNK) {
+            let rows = CHUNK.min(run.rows - from);
+            let (first, stride) = (run.key(from), run.key_stride);
+            // SAFETY: the rows of the keys are written and start with their word.
+            unsafe { hash_rows(spec.form(), self.tier, first, stride, rows, &mut hashes) };
+            let targets = targets.get_mut(..rows).unwrap_or_default();
+            spread.place(partitioning, &hashes, spec.row_size(), targets)?;
+            for (group, &target) in (from..).zip(targets.iter()) {
+                // SAFETY: the target has room for the key and the states of a group.
+                unsafe {
+                    copy_row(run.key(group), target, key_size);
+                    copy_row(run.state(group), target + key_size as u64, state_size);
+                }
+            }
+        }
+        self.states.clear();
+        self.map.clear_keys();
+        self.map.shrink_index(most);
+        if let Some(cache) = &mut self.dict_cache {
+            cache.invalidate();
+        }
+        Ok(())
+    }
+
+    /// Hands over the groups, which all came through [`Groups::merge`], and leaves the table as
+    /// it was when it was new.
+    pub fn take(&mut self) -> KernelResult<StoredGroups> {
+        let empty = RowArray::new(self.states.stride(), self.numbers.allocator())?;
+        let states = std::mem::replace(&mut self.states, empty);
+        if let Some(cache) = &mut self.dict_cache {
+            cache.invalidate();
+        }
+        Ok(StoredGroups { keys: self.map.take()?, states })
+    }
+
+    /// The groups, which take no more rows, and the texts of their keys.
+    pub fn end(self) -> (StoredGroups, Arena) {
+        let (keys, texts) = self.map.into_keys();
+        (StoredGroups { keys, states: self.states }, texts)
+    }
+}
+
+/// Adds each of the states at `from` to those at the same place of `into`.
+///
+/// # Safety
+/// Both are addresses of states of `spec` that no one else uses. Those in `from` are of no use
+/// afterwards.
+pub(crate) unsafe fn merge_states(
+    spec: &GroupSpec,
+    into: &[u64],
+    from: &[u64],
+    heaps: &mut [Heap],
+) -> KernelResult<()> {
+    if into.is_empty() {
+        return Ok(());
+    }
+    for (aggregation, heap) in spec.aggregations.iter().zip(heaps.iter_mut()) {
+        // SAFETY: forwarded to the caller.
+        let merged = unsafe {
+            let into = States::new(into, aggregation.offset);
+            let from = SharedStates::new(from, aggregation.offset);
+            aggregation.aggregate.merge(into, from, heap)
+        };
+        aggregation.located(merged)?;
+    }
+    Ok(())
+}
+
+/// Groups that take no more rows. Their owner has the texts of the keys.
+pub(super) struct StoredGroups {
+    pub keys: RowArray,
+    pub states: RowArray,
+}
+
+impl StoredGroups {
+    /// The groups in memory.
+    pub fn run(&self) -> GroupRun {
+        GroupRun {
+            rows: self.states.len(),
+            keys: self.keys.row(0),
+            key_stride: self.keys.stride(),
+            states: self.states.row(0),
+            state_stride: self.states.stride(),
+        }
+    }
+}
+
+/// Adds `count` groups with no rows.
+pub(crate) fn add_empty(states: &mut RowArray, spec: &GroupSpec, count: usize) -> KernelResult<()> {
+    let first = states.len();
+    states.extend(count)?;
+    let size = spec.state_size;
+    if count == 0 || size == 0 {
+        return Ok(());
+    }
+    let start = states.row(first) as *mut u8;
+    // SAFETY: the array has `count` rows of `size` bytes from `start` on, which no one else
+    // uses, and `empty` has `size` bytes.
+    unsafe {
+        start.copy_from_nonoverlapping(spec.empty.as_ptr() as *const u8, size);
+        let mut done = 1;
+        while done < count {
+            let more = done.min(count - done);
+            let next = start.add(done * size);
+            next.copy_from_nonoverlapping(start, more * size);
+            done += more;
+        }
+    }
+    Ok(())
+}
+
+/// Writes the addresses of rows that lie `stride` bytes apart, from `start` on.
+pub(crate) fn address_run(start: u64, stride: usize, addresses: &mut [u64]) {
+    for (at, address) in (0u32..).zip(addresses.iter_mut()) {
+        *address = start + at as u64 * stride as u64;
+    }
+}

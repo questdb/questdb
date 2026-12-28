@@ -2113,6 +2113,7 @@ public class ParquetColumnTypeConversionTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .timestamp("ts")
                     .withPlanContaining("Index forward scan on: s")
+                    .withBatchPlanContaining("Index Scan", "keys: s = 'x'")
                     .returns("""
                             b\tts\ts
                             bX\t2024-01-01T04:30:00.000000Z\tx
@@ -2207,6 +2208,7 @@ public class ParquetColumnTypeConversionTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .timestamp("ts")
                     .withPlanContaining("Index forward scan on: s")
+                    .withBatchPlanContaining("Frame Scan", "filter: s = 'a'", "selectivity:")
                     .returns("""
                             s\tts
                             a\t2024-01-01T00:00:00.000000Z
@@ -2223,6 +2225,7 @@ public class ParquetColumnTypeConversionTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .timestamp("ts")
                     .withPlanContaining("Index forward scan on: s")
+                    .withBatchPlanContaining("Frame Scan", "filter: s = 'a'", "selectivity:")
                     .returns("""
                             s\tts
                             a\t2024-01-01T00:00:00.000000Z
@@ -3776,7 +3779,21 @@ public class ParquetColumnTypeConversionTest extends AbstractCairoTest {
                 // pick the vectorized Rosti GroupBy. The parquet-converted-column guard must
                 // force the safe Async path instead (note: NOT "vectorized: true").
                 String query = "SELECT sym, sum(val) s FROM pt GROUP BY sym ORDER BY sym";
-                assertQuery(query).noLeakCheck().assertsPlan(
+                assertQuery(query).noLeakCheck()
+                        .withBatchPlan("""
+                                -----------------------------------------
+                                | Id | Operation      | Table | Workers |
+                                -----------------------------------------
+                                |  0 | Sort           |       |       1 |
+                                |  1 | └─Group By     |       |       1 |
+                                |  2 |   └─Table Scan | pt    |       1 |
+                                -----------------------------------------
+
+                                  0 - keys: [sym]
+                                  1 - keys: [sym]
+                                      values: [sum(val) AS s]
+                                """)
+                        .assertsPlan(
                         """
                                 Encode sort light
                                   keys: [sym]

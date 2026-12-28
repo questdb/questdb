@@ -1192,6 +1192,88 @@ public class FiberAffinitySchedulingTest {
     }
 
     @Test
+    public void testLongRunsShareTheWorkerBetweenGlobalAndLocalQueue() throws Exception {
+        // Each run lasts as long as the global probe allows local runs to add up to: one local run makes the probe due, and
+        // no run of an injected Fiber does. So the Worker takes turns between the two queues while both hold work.
+        TestUtils.assertMemoryLeak(() -> {
+            final int injectedCount = 5;
+            final WorkerPool pool = new WorkerPool(fiberConfiguration("fiber-long-runs", 1));
+            final FiberRuntime runtime = pool.getFiberRuntime();
+            final StringBuffer order = new StringBuffer();
+            final CountDownLatch done = new CountDownLatch(injectedCount + 1);
+            final CountDownLatch localStarted = new CountDownLatch(1);
+            final CountDownLatch injected = new CountDownLatch(1);
+            final AtomicBoolean isLaunchPending = new AtomicBoolean(true);
+            final AtomicReference<Throwable> error = new AtomicReference<>();
+            final FiberTask localTask = new FiberTask() {
+                private int runs;
+
+                @Override
+                protected void onDone() {
+                    done.countDown();
+                }
+
+                @Override
+                protected void onError(Throwable th) {
+                    error.compareAndSet(null, th);
+                    done.countDown();
+                }
+
+                @Override
+                protected void onParked() {
+                    runtime.launch(this);
+                }
+
+                @Override
+                protected boolean runStep() {
+                    if (runs++ == 0) {
+                        // the first run keeps the Worker until the global queue holds every injected Fiber
+                        localStarted.countDown();
+                        await(injected);
+                    } else {
+                        order.append('L');
+                    }
+                    runForOneProbe();
+                    return runs > injectedCount + 1;
+                }
+            };
+            pool.assign(0, workerContext -> {
+                if (isLaunchPending.compareAndSet(true, false)) {
+                    runtime.launch(localTask);
+                }
+                return false;
+            });
+            pool.start();
+            try {
+                Assert.assertTrue(localStarted.await(AWAIT_SECONDS, TimeUnit.SECONDS));
+                for (int i = 0; i < injectedCount; i++) {
+                    Assert.assertEquals(LaunchResult.LAUNCHED, runtime.launch(new FiberTask() {
+                        @Override
+                        protected void onDone() {
+                            done.countDown();
+                        }
+
+                        @Override
+                        protected boolean runStep() {
+                            order.append('G');
+                            runForOneProbe();
+                            return true;
+                        }
+                    }));
+                }
+                injected.countDown();
+                Assert.assertTrue(done.await(AWAIT_SECONDS, TimeUnit.SECONDS));
+                rethrow(error);
+                Assert.assertEquals("GL".repeat(injectedCount) + 'L', order.toString());
+                Assert.assertEquals(injectedCount, runtime.getGlobalSelectionCount());
+            } finally {
+                injected.countDown();
+                pool.halt();
+            }
+        });
+    }
+
+    @Test
     public void testBusyWorkerWithEmptyLocalQueueServicesExternalPublication() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             final WorkerPool pool = new WorkerPool(fiberConfiguration("fiber-busy-job-global-check", 1));
@@ -1999,6 +2081,21 @@ public class FiberAffinitySchedulingTest {
                 Thread.onSpinWait();
             }
         });
+    }
+
+    private static void await(CountDownLatch latch) {
+        try {
+            Assert.assertTrue(latch.await(AWAIT_SECONDS, TimeUnit.SECONDS));
+        } catch (InterruptedException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    private static void runForOneProbe() {
+        final long startNanos = System.nanoTime();
+        while (System.nanoTime() - startNanos < FiberRuntime.getGlobalProbeRunNanosForTesting()) {
+            Thread.onSpinWait();
+        }
     }
 
     /**

@@ -196,9 +196,14 @@ public class LateralOuterSourceBoundaryTest extends AbstractCairoTest {
                         .returns("sym\tc\nA\t2\nBB\t3\n");
                 assertQuery(query).returns("sym\tc\nA\t2\nBB\t3\n");
                 if (i == 0) {
-                    assertQuery(query).assertsPlanContaining("PostingIndex op: distinct", "Interval forward scan on: symbols");
+                    assertQuery(query)
+                            .withBatchPlanContaining("Distinct Index Scan", "intervals: ts in [1970-01-01T00:00:00.000001Z, 1970-01-01T00:00:00.000004Z)")
+                            .assertsPlanContaining("PostingIndex op: distinct", "Interval forward scan on: symbols");
                 } else {
-                    assertQuery(query).assertsPlanNotContaining("PostingIndex op: distinct");
+                    assertQuery(query)
+                            .withBatchPlanContaining("Frame Scan", "key filter: sym IN ('A', 'BB')", "filter: extra > 5")
+                            .withBatchPlanNotContaining("Distinct Index Scan")
+                            .assertsPlanNotContaining("PostingIndex op: distinct");
                 }
                 assertPostingSelection(query, i == 0);
             }
@@ -252,6 +257,7 @@ public class LateralOuterSourceBoundaryTest extends AbstractCairoTest {
             createTables();
             assertQuery(repeated("(SELECT ts, x FROM t SUBSAMPLE uniform(3) LIMIT 1, 2)"))
                     .withPlanContaining("CachedWindowLightSelect")
+                    .withBatchPlanContaining("Shared Result #1", "Cached Window", "uniform(3)")
                     .returns("ts\tx\tc\td\n1970-01-01T00:00:00.000101Z\t101\t50\t50\n");
         });
     }
@@ -298,7 +304,9 @@ public class LateralOuterSourceBoundaryTest extends AbstractCairoTest {
             execute("CREATE TABLE tail AS (SELECT x::TIMESTAMP ts, x FROM long_sequence(200)) TIMESTAMP(ts)");
             String query = repeated("(SELECT ts, max(x) AS x FROM t WHERE x IN (1, 101) GROUP BY ts "
                     + setOperation + " SELECT ts, x FROM tail WHERE x = 200)");
-            assertQuery(query).assertsPlanContaining("(Shared)");
+            assertQuery(query)
+                    .withBatchPlanContaining("Shared Result #1", "Shared Read #1")
+                    .assertsPlanContaining("(Shared)");
             assertQuery(query).returns("""
                     ts\tx\tc\td
                     1970-01-01T00:00:00.000001Z\t1\t1\t0
@@ -323,7 +331,10 @@ public class LateralOuterSourceBoundaryTest extends AbstractCairoTest {
                 String query = repeated("(SELECT ts, max(x) AS x FROM t WHERE x = 1 GROUP BY ts "
                         + setOperation + " " + nestedBranch + " "
                         + setOperation + " SELECT ts, x FROM tail WHERE x = 200)");
-                assertQuery(query).withPlanContaining("(Shared)").returns("""
+                assertQuery(query)
+                        .withPlanContaining("(Shared)")
+                        .withBatchPlanContaining("Shared Result #1", "Shared Read #1")
+                        .returns("""
                         ts\tx\tc\td
                         1970-01-01T00:00:00.000001Z\t1\t1\t0
                         1970-01-01T00:00:00.000101Z\t101\t50\t50
@@ -340,6 +351,24 @@ public class LateralOuterSourceBoundaryTest extends AbstractCairoTest {
         StringBuilder text = new StringBuilder();
         for (int i = 1; i <= plan.getLineCount(); i++) {
             text.append(plan.getLine(i)).append('\n');
+        }
+        if (isBatchEngine()) {
+            // The batch engine shares the entire UNION outer source once via Shared Result #1
+            // and applies filter: x = 200 directly on the single tail scan.
+            final String planText = text.toString();
+            TestUtils.assertContains(planText, "Shared Result #1");
+            TestUtils.assertContains(planText, "rows: stored for 3 readers");
+            int tailScans = 0;
+            for (int i = 1; i <= plan.getLineCount(); i++) {
+                String line = plan.getLine(i).toString();
+                if (line.contains("Table Scan table: tail")) {
+                    tailScans++;
+                    Assert.assertTrue("Missing tail filter below scan:\n" + planText,
+                            i < plan.getLineCount() && plan.getLine(i + 1).toString().contains("filter: x = 200"));
+                }
+            }
+            Assert.assertEquals(planText, 1, tailScans);
+            return;
         }
         int sources = 0;
         for (int i = 1; i <= plan.getLineCount(); i++) {
@@ -368,6 +397,22 @@ public class LateralOuterSourceBoundaryTest extends AbstractCairoTest {
         StringBuilder text = new StringBuilder();
         for (int i = 1; i <= plan.getLineCount(); i++) {
             text.append(plan.getLine(i)).append('\n');
+        }
+        if (isBatchEngine()) {
+            // The batch engine shares the outer distinct source once via Shared Result #1.
+            final String planText = text.toString();
+            TestUtils.assertContains(planText, "Shared Result #1");
+            TestUtils.assertContains(planText, "rows: stored for 2 readers");
+            if (isFastPath) {
+                TestUtils.assertContains(planText, "Distinct Index Scan table: symbols");
+                TestUtils.assertContains(planText, "intervals: ts in [1970-01-01T00:00:00.000001Z, 1970-01-01T00:00:00.000004Z)");
+            } else {
+                Assert.assertFalse(planText, planText.contains("Distinct Index Scan"));
+                TestUtils.assertContains(planText, "Index Scan table: symbols");
+                TestUtils.assertContains(planText, "keys: sym IN ('A', 'BB')");
+                TestUtils.assertContains(planText, "filter: extra > 5");
+            }
+            return;
         }
         int sources = 0;
         int distinctSources = 0;

@@ -78,7 +78,7 @@ import io.questdb.griffin.batch.BatchTestHooks;
 import io.questdb.griffin.batch.BatchView;
 import io.questdb.griffin.batch.LiveViewFrameScan;
 import io.questdb.griffin.batch.LiveViewWalScan;
-import io.questdb.griffin.batch.LiveViewWindowKernels;
+import io.questdb.griffin.batch.window.LiveViewWindowKernels;
 import io.questdb.griffin.engine.table.PageFrameRecordCursorFactory;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.griffin.engine.window.WindowFunction;
@@ -355,6 +355,10 @@ public class LiveViewRefreshCompatibilityTest extends AbstractLiveViewTest {
             long localFromTs
     ) throws SqlException {
         Assert.assertEquals(name, 0, engine.getLiveViewRegistry().getViewInstance(name).getRefreshFaultCount());
+        // A live view keeps the sum of a sliding frame as LEGACY does: it subtracts the rows that leave the frame.
+        // A query of the BATCH engine adds the rows of each frame, so the last digits of the two can differ.
+        final boolean isSlidingSum = !name.equals("lv2") && !name.equals("lv3");
+        final long inexactFromTs = isSlidingSum && context.getQueryEngine() == QueryEngine.BATCH ? Long.MIN_VALUE : localFromTs;
         try (RecordCursorFactory ref = engine.select(reference, context);
              RecordCursorFactory live = engine.select("select * from " + name, context);
              RecordCursor expected = ref.getCursor(context);
@@ -377,7 +381,7 @@ public class LiveViewRefreshCompatibilityTest extends AbstractLiveViewTest {
                         // The full-history reference starts at START FROM. Both server
                         // histories above are compared bit for bit, including this column.
                         if ("z".contentEquals(meta.getColumnName(c))
-                                && actual.getRecord().getTimestamp(0) >= localFromTs) {
+                                && actual.getRecord().getTimestamp(0) >= inexactFromTs) {
                             Assert.assertTrue(LiveViewCheckpointContracts.isWithinFloatingTolerance(refValue, value));
                         } else {
                             Assert.assertEquals(Double.doubleToRawLongBits(refValue), Double.doubleToRawLongBits(value));
@@ -518,22 +522,27 @@ public class LiveViewRefreshCompatibilityTest extends AbstractLiveViewTest {
         setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, "batch");
         assertMemoryLeak(() -> {
             setCurrentMicros(0);
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
-            execute("CREATE TABLE base (ts TIMESTAMP, g SYMBOL, s STRING, v VARCHAR) TIMESTAMP(ts) PARTITION BY DAY WAL");
-            execute("INSERT INTO base VALUES (1,'a','2','2'),(2,'a','4','4'),(3,'a',NULL,NULL)");
-            drainWalQueue();
-            execute("CREATE LIVE VIEW lv FLUSH EVERY 100ms START FROM BEGINNING AS SELECT ts, "
-                    + "avg(s) OVER (PARTITION BY g ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) a,"
-                    + "avg(v) OVER (PARTITION BY g ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) b FROM base");
-            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
-                driveSeedToCompletion(job, "lv");
-                driveRefreshToQuiescence(job);
-                Assert.assertNotNull(engine.getLiveViewRegistry().getViewInstance("lv").getCompiledPlan().getWindowFactory().getBatchWindow());
-                execute("INSERT INTO base VALUES (4,'a','8','8')");
-                driveRefreshToQuiescence(job);
-                assertLiveViewScan("SELECT a, b FROM lv ORDER BY ts").expectSize()
-                        .returns("a\tb\n2.0\t2.0\n3.0\t3.0\n4.0\t4.0\n8.0\t8.0\n");
-                Assert.assertEquals(0, engine.getLiveViewRegistry().getViewInstance("lv").getRefreshFaultCount());
+            try {
+                execute("CREATE TABLE base (ts TIMESTAMP, g SYMBOL, s STRING, v VARCHAR) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                execute("INSERT INTO base VALUES (1,'a','2','2'),(2,'a','4','4'),(3,'a',NULL,NULL)");
+                drainWalQueue();
+                execute("CREATE LIVE VIEW lv FLUSH EVERY 100ms START FROM BEGINNING AS SELECT ts, "
+                        + "avg(s) OVER (PARTITION BY g ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) a,"
+                        + "avg(v) OVER (PARTITION BY g ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) b FROM base");
+                try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                    driveSeedToCompletion(job, "lv");
+                    driveRefreshToQuiescence(job);
+                    Assert.assertNotNull(engine.getLiveViewRegistry().getViewInstance("lv").getCompiledPlan().getWindowFactory().getBatchWindow());
+                    execute("INSERT INTO base VALUES (4,'a','8','8')");
+                    driveRefreshToQuiescence(job);
+                    assertLiveViewScan("SELECT a, b FROM lv ORDER BY ts").expectSize()
+                            .returns("a\tb\n2.0\t2.0\n3.0\t3.0\n4.0\t4.0\n8.0\t8.0\n");
+                    Assert.assertEquals(0, engine.getLiveViewRegistry().getViewInstance("lv").getRefreshFaultCount());
+                }
+            } finally {
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
         });
     }
@@ -9245,14 +9254,6 @@ public class LiveViewRefreshCompatibilityTest extends AbstractLiveViewTest {
         engine.getBatchTestHooks().setCompileObserver(new BatchTestHooks.CompileObserver() {
             @Override
             public void onGenerate() {
-            }
-
-            @Override
-            public void onJitCompile() {
-            }
-
-            @Override
-            public void onJitSerialize() {
             }
 
             @Override

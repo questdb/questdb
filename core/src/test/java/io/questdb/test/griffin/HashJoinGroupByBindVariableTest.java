@@ -40,9 +40,11 @@ import io.questdb.mp.WorkerPoolMode;
 import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cairo.Overrides;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
+import org.junit.Before;
 import org.junit.Test;
 
 import static io.questdb.cairo.SqlJitMode.JIT_MODE_DISABLED;
@@ -65,6 +67,13 @@ public class HashJoinGroupByBindVariableTest extends AbstractCairoTest {
     private static final WorkerPoolMode[] POOL_MODES = {WorkerPoolMode.LEGACY, WorkerPoolMode.FIBER_HOST, null};
     private static final int WORKER_COUNT = 4;
     private boolean isParallelBuild;
+
+    @Before
+    @Override
+    public void setUp() {
+        super.setUp();
+        Overrides.assumeLegacyEngine("Tests legacy fused AsyncHashJoinGroupByRecordCursorFactory and BuildChoice bind-variable internals");
+    }
 
     @Test
     public void testBuildChoiceWithRoleSwitchingBindFilters() throws Exception {

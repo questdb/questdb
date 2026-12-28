@@ -25,7 +25,6 @@
 package io.questdb.griffin.plan.logical;
 
 import io.questdb.cairo.ColumnType;
-import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.GeoHashes;
 import io.questdb.cairo.RecordSinkFactory;
 import io.questdb.cairo.TableToken;
@@ -486,7 +485,7 @@ public final class PlanToFactoryRules {
                     ? InputAccess.REREAD : InputAccess.ONCE;
             case AggregatePlan _, DomainReadPlan _, FilterPlan _, FunctionSourcePlan _, GuardedReadPlan _,
                  ProjectPlan _,
-                 SampleByPlan _, ScanPlan _, SourceReadPlan _, WindowJoinPlan _ -> InputAccess.ONCE;
+                 SampleByPlan _, ScanPlan _, SharedReadPlan _, SourceReadPlan _, WindowJoinPlan _ -> InputAccess.ONCE;
         };
     }
 
@@ -530,7 +529,7 @@ public final class PlanToFactoryRules {
                     horizonRead(aggregate) != null && aggregate.getChild().getOutputCopy() != null;
             case DistinctPlan _, DomainReadPlan _, FillPlan _, FilterPlan _, FunctionSourcePlan _, GuardedReadPlan _,
                  HorizonJoinPlan _, JoinPlan _, LatestByPlan _, SampleByPlan _, ScanPlan _, SetOperationPlan _,
-                 SortPlan _, SourceReadPlan _, WindowJoinPlan _, WindowPlan _ -> false;
+                 SortPlan _, SharedReadPlan _, SourceReadPlan _, WindowJoinPlan _, WindowPlan _ -> false;
         };
     }
 
@@ -554,7 +553,7 @@ public final class PlanToFactoryRules {
             case AggregatePlan _, DistinctPlan _, DomainReadPlan _, FilterPlan _, FunctionSourcePlan _,
                  GuardedReadPlan _,
                  HorizonJoinPlan _, LimitPlan _, ProjectPlan _, SampleByPlan _, ScanPlan _,
-                 SourceReadPlan _, WindowJoinPlan _ -> false;
+                 SharedReadPlan _, SourceReadPlan _, WindowJoinPlan _ -> false;
         };
     }
 
@@ -641,11 +640,12 @@ public final class PlanToFactoryRules {
     /**
      * Whether the join step reads its master, the join of the inputs before it, back by row id, which requires that
      * master to have random access: a SPLICE or markout step, and a light hash join that hashes its master, see
-     * {@link BuildSide#MASTER}, or may hash it at execution, see {@link BuildSide#SMALLER}.
+     * {@link BuildSide#MASTER}, or may hash it at execution, see {@link BuildSide#SMALLER}. A step that builds its master
+     * as the leading hint asks runs in the batch engine, which copies the rows it builds.
      */
     public static boolean isMasterReadByRowId(JoinInput step) {
         return step.getJoinType() == JoinKind.SPLICE || step.getAlgorithm() == JoinInput.Algorithm.MARKOUT
-                || step.isAlgorithmDecided() && (step.getBuildSide() == BuildSide.MASTER || step.getBuildSide() == BuildSide.SMALLER);
+                || !step.isMasterBuildHinted() && step.isAlgorithmDecided() && (step.getBuildSide() == BuildSide.MASTER || step.getBuildSide() == BuildSide.SMALLER);
     }
 
     /**
@@ -1372,7 +1372,7 @@ public final class PlanToFactoryRules {
                     ? sort.getChild() : limit.inputAt(index);
             case DistinctPlan _, DomainReadPlan _, FilterPlan _, FunctionSourcePlan _, GuardedReadPlan _,
                  HorizonJoinPlan _, ProjectPlan _, SampleByPlan _, ScanPlan _, SetOperationPlan _, SortPlan _,
-                 SourceReadPlan _, WindowJoinPlan _,
+                 SharedReadPlan _, SourceReadPlan _, WindowJoinPlan _,
                  WindowPlan _ -> plan.inputAt(index);
         };
     }
@@ -1402,7 +1402,7 @@ public final class PlanToFactoryRules {
                     latestByScan(latest) != null || latest.getAlgorithm() != LatestByPlan.Algorithm.COPY;
             case DistinctPlan _, DomainReadPlan _, FillPlan _, FilterPlan _, FunctionSourcePlan _, GuardedReadPlan _,
                  HorizonJoinPlan _, LimitPlan _, ProjectPlan _, SampleByPlan _, ScanPlan _, SortPlan _,
-                 SourceReadPlan _,
+                 SharedReadPlan _, SourceReadPlan _,
                  WindowJoinPlan _, WindowPlan _ -> true;
         };
     }
@@ -1479,16 +1479,6 @@ public final class PlanToFactoryRules {
             return column;
         }
         return null;
-    }
-
-    /** See {@link PhysicalProperties#windowJoinMasterMetadata}. */
-    public static GenericRecordMetadata windowJoinMasterMetadata(
-            WindowJoinPlan plan,
-            int stepIndex,
-            RecordMetadata masterMetadata,
-            RecordMetadata joinMetadata
-    ) {
-        return PhysicalProperties.windowJoinMasterMetadata(plan, stepIndex, masterMetadata, joinMetadata);
     }
 
     /**

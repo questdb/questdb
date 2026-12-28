@@ -30,6 +30,7 @@ import io.questdb.cairo.NanosTimestampDriver;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.security.AllowAllSecurityContext;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.std.Chars;
@@ -568,9 +569,12 @@ public class LiveViewValidationTest extends AbstractCairoTest {
 
             final StringSink plan = new StringSink();
             printSql("EXPLAIN " + body, plan);
+            // EXPLAIN CREATE LIVE VIEW uses Batch Live View Window over Frame forward scan on BATCH, and must never use a symbol index on either engine.
             Assert.assertFalse(
                     "the live view plan must not use the symbol index [plan=" + plan + ']',
-                    Chars.contains(plan, "Index forward scan") || Chars.contains(plan, "Index backward scan")
+                    Chars.contains(plan, "Index forward scan")
+                            || Chars.contains(plan, "Index backward scan")
+                            || Chars.contains(plan, "Index Scan")
             );
             Assert.assertTrue("the plan must scan the base table [plan=" + plan + ']',
                     Chars.contains(plan, "Frame forward scan on: base"));
@@ -921,11 +925,14 @@ public class LiveViewValidationTest extends AbstractCairoTest {
             assertUnanchoredRankingRejected(
                     "SELECT ts, ts2, x, row_number() OVER () AS rn FROM base TIMESTAMP(ts2)", "row_number");
             // Every remaining eligible window declares an inner ORDER BY, so once ts2 is designated
-            // it needs a sort and the cached-window gate rejects it first - the override reject is
-            // no longer reachable through a valid live-view window shape.
+            // it needs a sort and the cached-window gate rejects it first on LEGACY, while BATCH
+            // rejects the overridden designated timestamp directly.
             assertLiveViewShapeRejected(
                     "SELECT ts2, x, count(*) OVER (PARTITION BY x ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS rn FROM base TIMESTAMP(ts2)",
-                    "requires caching or multi-pass evaluation");
+                    sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH
+                            ? "live view select cannot override the designated timestamp; expected 'ts', got 'ts2'"
+                            : "requires caching or multi-pass evaluation"
+            );
 
             // Positive controls - the reject must not widen to a view that merely PROJECTS a
             // second timestamp column, nor to one that names the base's own designated timestamp

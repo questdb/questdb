@@ -26,7 +26,6 @@ package io.questdb.test.griffin.batch;
 
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
-import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
@@ -41,10 +40,8 @@ import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.griffin.engine.functions.RecordFreeFunctionFactory;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
-import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
-import io.questdb.std.Unsafe;
 import io.questdb.test.AbstractCairoTest;
 import org.junit.Assert;
 import org.junit.Test;
@@ -64,9 +61,10 @@ public class BatchCursorFailureTest extends AbstractCairoTest {
     public void testFailedExecutionStartReleasesRegistration() throws Exception {
         assertMemoryLeak(() -> {
             final IllegalStateException failure = new IllegalStateException("execution start");
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             try (RecordCursorFactory factory = select("select x from long_sequence(2)");
-                 SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1) {
+                 SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 0) {
                      @Override
                      public ExecutionState getExecutionState() {
                          return ignored -> { throw failure; };
@@ -89,29 +87,25 @@ public class BatchCursorFailureTest extends AbstractCairoTest {
                     }
                 }
             } finally {
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
         });
     }
 
     @Test
-    public void testPlanSplitFailedDiscardStillReleasesCompiledCode() throws Exception {
-        // the plan's own execution fails to discard when the plan closes, and the plan still releases its reference
-        // on the native code of its JIT filter
+    public void testPlanSplitFailedDiscardStillReleasesThePlan() throws Exception {
+        // the plan's own execution fails to discard when the plan closes, and the plan still frees what it holds, as the
+        // memory check shows
         assertMemoryLeak(() -> {
             final FaultFactory fault = new FaultFactory();
             final var factories = engine.getFunctionFactoryCache().getFactories();
             factories.put("cursor_fault", new ObjList<>(new FunctionFactoryDescriptor(fault)));
             execute("CREATE TABLE t AS (SELECT x id, (x % 100)::DOUBLE v FROM long_sequence(5_000))");
-            final int jitMode = sqlExecutionContext.getJitMode();
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
-            sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
             try {
-                final long idle = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT);
                 final RecordCursorFactory factory = select("SELECT id, cursor_fault() f FROM t WHERE v > 97 AND id < 4_000");
                 try {
-                    Assert.assertTrue(factory.usesCompiledFilter());
-                    Assert.assertEquals(idle + 1, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT));
                     try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                         Assert.assertTrue(cursor.hasNext());
                         Assert.assertEquals(98, cursor.getRecord().getLong(0));
@@ -122,11 +116,9 @@ public class BatchCursorFailureTest extends AbstractCairoTest {
                     throw th;
                 }
                 Assert.assertSame(fault.discard, Assert.assertThrows(IllegalStateException.class, factory::close));
-                Assert.assertEquals(idle, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT));
             } finally {
                 factories.remove("cursor_fault");
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
-                sqlExecutionContext.setJitMode(jitMode);
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
         });
     }
@@ -136,6 +128,7 @@ public class BatchCursorFailureTest extends AbstractCairoTest {
             final FaultFactory fault = new FaultFactory();
             final var factories = engine.getFunctionFactoryCache().getFactories();
             factories.put("cursor_fault", new ObjList<>(new FunctionFactoryDescriptor(fault)));
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             try (RecordCursorFactory factory = select("select cursor_fault() from long_sequence(2)")) {
                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
@@ -159,7 +152,7 @@ public class BatchCursorFailureTest extends AbstractCairoTest {
                 Assert.assertNull(sqlExecutionContext.getMemoryTracker());
             } finally {
                 factories.remove("cursor_fault");
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
         });
     }

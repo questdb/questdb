@@ -38,7 +38,7 @@
 use crate::allocator::AcVec;
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::arena::Arena;
-use crate::kernel::expr::array::{count, derive, to_int, Array, Element, Extent, MAX_DIMS};
+use crate::kernel::expr::array::{count, derive, double, to_int, Array, Element, Extent, MAX_DIMS};
 use crate::kernel::expr::errors::{ErrorKind, Fault, RowError};
 use crate::kernel::expr::ops::array::kernels::{compute_values, is_shared, keep_rows, Arrays};
 use crate::kernel::expr::ops::array::{array_arg, check_call, extra};
@@ -68,11 +68,7 @@ fn resolve(
         for index in 0..raw.args.len() {
             convert_arg(raw, cx, index, SqlType::INT, Mode::Implicit, conversions)?;
         }
-        return Ok(Some(Op::Kernel(Kernel::new(
-            "INT_INTERVAL",
-            interval,
-            false,
-        ))));
+        return Ok(Some(Op::Kernel(Kernel::new(interval, false))));
     }
     if raw.name == "STRING_ARRAY_SUBSCRIPT" {
         let count = raw.args.len();
@@ -81,7 +77,7 @@ fn resolve(
         for index in 1..count {
             convert_arg(raw, cx, index, SqlType::STRING, Mode::Implicit, conversions)?;
         }
-        let kernel = Kernel::new("STRING_ARRAY_SUBSCRIPT", item, false);
+        let kernel = Kernel::new(item, false);
         return Ok(Some(Op::Kernel(kernel)));
     }
     if raw.name != "ARRAY_SUBSCRIPT" {
@@ -117,7 +113,7 @@ fn resolve(
             is_constant = false;
             continue;
         }
-        is_constant &= matches!(arg.op, Op::Constant { .. });
+        is_constant &= cx.constant(raw, index)?.is_some();
         is_null |= is_null_constant(cx, raw, index)?;
         convert_arg(raw, cx, index, SqlType::LONG, Mode::Implicit, conversions)?;
     }
@@ -125,7 +121,7 @@ fn resolve(
         // Java does not evaluate the array
         conversions.clear();
         let value = null_bytes(raw.ty).unwrap_or_default();
-        return Ok(Some(Op::Fixed { value }));
+        return Ok(Some(cx.fixed(value)?));
     }
     let run: KernelFn = match raw.ty.tag() {
         _ if is_element => element,
@@ -133,8 +129,8 @@ fn resolve(
         _ => return Ok(None),
     };
     Ok(Some(Op::Staged {
-        kernel: Kernel::new("ARRAY_SUBSCRIPT", run, true),
-        staging: Staging { operand: one_by_one, keep },
+        kernel: Kernel::new(run, true),
+        staging: &Staging { operand: one_by_one, keep },
     }))
 }
 
@@ -188,7 +184,7 @@ fn item(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
 /// Whether argument `index` is the constant NULL, of any integer type.
 fn is_null_constant(cx: &Context, raw: &RawInstr, index: usize) -> KernelResult<bool> {
     let arg = cx.arg(raw, index)?;
-    let Op::Constant { offset } = arg.op else {
+    let Some(value) = cx.constant(raw, index)? else {
         return Ok(false);
     };
     if arg.ty.tag() == tag::NULL {
@@ -198,8 +194,7 @@ fn is_null_constant(cx: &Context, raw: &RawInstr, index: usize) -> KernelResult<
         return Ok(false);
     };
     let has_null = matches!(arg.ty.tag(), tag::INT | tag::LONG | tag::CHAR);
-    let at = offset as usize;
-    Ok(has_null && cx.pool().get(at..at + width) == null.get(..width))
+    Ok(has_null && value.get(..width) == null.get(..width))
 }
 
 /// A subscript, for all rows.
@@ -314,6 +309,32 @@ fn element(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
     match args.len() {
         2 => {
             let (first, at_first) = (args.get(1)?.per_row::<i64>(rows)?, at(0));
+            if arrays.is_1d_double() {
+                return compute_values(
+                    cx,
+                    is_shared(args)?,
+                    out,
+                    #[inline(always)]
+                    |row, _| {
+                        if let Some(entry) = arrays.at_1d(row) {
+                            let Some(elems) = entry else {
+                                return Ok(NULL);
+                            };
+                            return match position(first.at(row), elems.len(), 1, 1, at_first)? {
+                                Position::At(at) => Ok(double(&elems[at])),
+                                Position::None => Ok(NULL),
+                            };
+                        }
+                        let Some(array) = arrays.at(row)? else {
+                            return Ok(NULL);
+                        };
+                        match position(first.at(row), array.length(0), 1, 1, at_first)? {
+                            Position::At(at) => Ok(array.element(at * array.stride(0))?),
+                            Position::None => Ok(NULL),
+                        }
+                    },
+                );
+            }
             compute_values(
                 cx,
                 is_shared(args)?,

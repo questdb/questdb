@@ -123,7 +123,9 @@ public class LiveViewHashJoinGroupByTest extends AbstractLiveViewTest {
                     } else {
                         leftAssertion.withPlanNotContaining("Hash Join Group By");
                     }
-                    leftAssertion.returns(expected);
+                    leftAssertion
+                            .withBatchPlanContaining("Group By", "Hash Left Join", "Hash Build", "Table Scan", "lv", "in memory: true")
+                            .returns(expected);
                     final QueryAssertion preservedAssertion = assertQuery(preservedSql)
                             .withContext(context)
                             .noLeakCheck()
@@ -133,13 +135,16 @@ public class LiveViewHashJoinGroupByTest extends AbstractLiveViewTest {
                     } else {
                         preservedAssertion.withPlanNotContaining("Hash Join Group By");
                     }
-                    preservedAssertion.returns(preservedExpected);
+                    preservedAssertion
+                            .withBatchPlanContaining("Group By", "Hash Right Join", "Hash Build", "Table Scan", "lv", "in memory: true")
+                            .returns(preservedExpected);
                     assertQuery(rightSql)
                             .withContext(context)
                             .noLeakCheck()
                             .expectSize()
                             .withPlanContaining("Hash Right Outer Join", "LiveView", "inMemory: true")
                             .withPlanNotContaining("Hash Join Group By")
+                            .withBatchPlanContaining("Group By", "Hash Right Join", "Table Scan", "lv", "in memory: true")
                             .returns(expected);
                 }
             }

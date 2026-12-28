@@ -29,36 +29,18 @@
 //! executes; its loads and stores go through pointers to arrays at least as
 //! large as the access, as each block states.
 
-use super::{
-    copy_tail, dst8, KeyRange, RowMask, Simd, Words, CHUNK, COMPRESS8, COUNT8, TUPLE_PADDING,
-};
+use super::{build_expand, KeyRange, Simd, Words, CHUNK, COMPRESS8};
 use crate::kernel::hash::{WORD_M0, WORD_M1, WORD_M2, WORD_M3, WORD_S0, WORD_S1};
 use std::arch::aarch64::*;
-use std::simd::u8x16;
+use std::hint::select_unpredictable;
+use std::mem::transmute;
+use std::simd::num::{SimdFloat, SimdInt};
+use std::simd::{
+    f32x16, f64x8, i16x32, i16x8, i32x16, i32x4, i64x8, mask32x16, mask64x8, u8x16, u8x64, Mask,
+};
 
 #[derive(Clone, Copy)]
 pub struct Neon;
-
-/// Lane numbers, compared with a count of valid lanes or selected by the
-/// equal lanes.
-static LANES_U64: [u64; 4] = [0, 1, 2, 3];
-static LANES_U32: [u32; 4] = [0, 1, 2, 3];
-
-/// The first lane of `equal` (all ones or zeros per lane) that is all ones,
-/// or 4 when none is. NEON has no movemask: one minimum over the lane
-/// numbers of the equal lanes finds the first.
-#[inline(always)]
-fn first_lane(equal: uint32x4_t) -> u32 {
-    // SAFETY: `LANES_U32` holds 4 lanes; the rest is register-only
-    // arithmetic.
-    unsafe {
-        vminvq_u32(vbslq_u32(
-            equal,
-            vld1q_u32(LANES_U32.as_ptr()),
-            vdupq_n_u32(4),
-        ))
-    }
-}
 
 /// The 32x32->64 products of `v`'s lanes 0, 1 and of lanes 2, 3 with `m`.
 #[inline(always)]
@@ -74,40 +56,61 @@ fn swap_halves(v: uint64x2_t) -> uint64x2_t {
     unsafe { vreinterpretq_u64_u32(vrev64q_u32(vreinterpretq_u32_u64(v))) }
 }
 
+/// The word hashes of 4 words.
+#[inline(always)]
+fn hash_four(src: &[u64; 4], dst: &mut [u64; 4]) {
+    // SAFETY: `src` and `dst` hold 4 words each.
+    unsafe {
+        // The low halves of the 4 words in `k.0`, the high halves in
+        // `k.1`: one multiply instruction then covers 2 words.
+        let k = vld2q_u32(src.as_ptr() as *const u32);
+        let lo = veorq_u32(k.0, vdupq_n_u32(WORD_S0));
+        let hi = veorq_u32(k.1, vdupq_n_u32(WORD_S1));
+        let (a01, a23) = mul_halves(lo, WORD_M0);
+        let (b01, b23) = mul_halves(hi, WORD_M1);
+        let x01 = vreinterpretq_u32_u64(veorq_u64(a01, swap_halves(b01)));
+        let x23 = vreinterpretq_u32_u64(veorq_u64(a23, swap_halves(b23)));
+        // Split the products into halves again; `x ^= x >> 32` only
+        // changes the low halves.
+        let x_hi = vuzp2q_u32(x01, x23);
+        let x_lo = veorq_u32(vuzp1q_u32(x01, x23), x_hi);
+        let (c01, c23) = mul_halves(x_lo, WORD_M2);
+        let (d01, d23) = mul_halves(x_hi, WORD_M3);
+        let y01 = veorq_u64(c01, swap_halves(d01));
+        let y23 = veorq_u64(c23, swap_halves(d23));
+        vst1q_u64(dst.as_mut_ptr(), veorq_u64(y01, vshlq_n_u64::<32>(y01)));
+        vst1q_u64(
+            dst.as_mut_ptr().add(2),
+            veorq_u64(y23, vshlq_n_u64::<32>(y23)),
+        );
+    }
+}
+
+/// See [`crate::kernel::hash::hash_lanes`].
+#[inline(always)]
+pub fn hash_lanes(words: &[u64; 8]) -> [u64; 8] {
+    let mut hashes = [0; 8];
+    for (words, hashes) in words.as_chunks().0.iter().zip(hashes.as_chunks_mut().0) {
+        hash_four(words, hashes);
+    }
+    hashes
+}
+
 impl Simd for Neon {
-    const U64_WINDOW: usize = 32;
-    const U32_WINDOW: usize = 16;
+    const REGISTER_BYTES: usize = 32 * 16;
+    const HAS_FMA: bool = true;
+    const COMPARES_WORDS: bool = true;
+    const HAS_I64_ORDER: bool = true;
+    const HAS_SHUFFLE: bool = true;
+    const COUNTS_FINITE: bool = true;
+    const HAS_LONG_CONVERSIONS: bool = true;
 
     #[inline(always)]
     fn hash_words(self, words: &Words, hashes: &mut [u64; CHUNK], len: usize) {
         let (sources, _) = words.0.as_chunks::<4>();
         let (targets, _) = hashes.as_chunks_mut::<4>();
         for (src, dst) in sources.iter().zip(targets).take(len.div_ceil(4)) {
-            // SAFETY: `src` and `dst` hold 4 words each.
-            unsafe {
-                // The low halves of the 4 words in `k.0`, the high halves in
-                // `k.1`: one multiply instruction then covers 2 words.
-                let k = vld2q_u32(src.as_ptr() as *const u32);
-                let lo = veorq_u32(k.0, vdupq_n_u32(WORD_S0));
-                let hi = veorq_u32(k.1, vdupq_n_u32(WORD_S1));
-                let (a01, a23) = mul_halves(lo, WORD_M0);
-                let (b01, b23) = mul_halves(hi, WORD_M1);
-                let x01 = vreinterpretq_u32_u64(veorq_u64(a01, swap_halves(b01)));
-                let x23 = vreinterpretq_u32_u64(veorq_u64(a23, swap_halves(b23)));
-                // Split the products into halves again; `x ^= x >> 32` only
-                // changes the low halves.
-                let x_hi = vuzp2q_u32(x01, x23);
-                let x_lo = veorq_u32(vuzp1q_u32(x01, x23), x_hi);
-                let (c01, c23) = mul_halves(x_lo, WORD_M2);
-                let (d01, d23) = mul_halves(x_hi, WORD_M3);
-                let y01 = veorq_u64(c01, swap_halves(d01));
-                let y23 = veorq_u64(c23, swap_halves(d23));
-                vst1q_u64(dst.as_mut_ptr(), veorq_u64(y01, vshlq_n_u64::<32>(y01)));
-                vst1q_u64(
-                    dst.as_mut_ptr().add(2),
-                    veorq_u64(y23, vshlq_n_u64::<32>(y23)),
-                );
-            }
+            hash_four(src, dst);
         }
     }
 
@@ -136,89 +139,54 @@ impl Simd for Neon {
     }
 
     #[inline(always)]
-    fn contains_u64(self, tuples: &[u8], begin: usize, end: usize, key: u64) -> bool {
-        let mut at = begin;
-        while at < end {
-            // 4 tuples per step; the padding keeps the load inside `tuples`.
-            let Some(quad) = tuples
-                .get(at * 8..)
-                .and_then(|rest| rest.first_chunk::<32>())
-            else {
-                return false;
-            };
-            let valid = (end - at).min(4) as u64;
-            // SAFETY: `quad` holds 32 bytes, `LANES_U64` 4 words.
-            let is_hit = unsafe {
-                let p = quad.as_ptr() as *const u64;
-                let keys = vdupq_n_u64(key);
-                let limit = vdupq_n_u64(valid);
-                let lanes = LANES_U64.as_ptr();
-                let low = vandq_u64(
-                    vceqq_u64(vld1q_u64(p), keys),
-                    vcltq_u64(vld1q_u64(lanes), limit),
-                );
-                let high = vandq_u64(
-                    vceqq_u64(vld1q_u64(p.add(2)), keys),
-                    vcltq_u64(vld1q_u64(lanes.add(2)), limit),
-                );
-                vmaxvq_u32(vreinterpretq_u32_u64(vorrq_u64(low, high))) != 0
-            };
-            if is_hit {
-                return true;
-            }
-            at += 4;
+    fn number_of_u64(self, line: &[u32; 16], word: u64) -> u32 {
+        // Not the position of the word, but the largest number whose word is equal: one
+        // step less than to find the position and load its number.
+        // SAFETY: `line` is 4-byte aligned with 16 u32s (64 bytes); loads through `vld1q_u32`
+        // require only 4-byte alignment and end at byte 56.
+        unsafe {
+            let words = line.as_ptr();
+            let numbers = vld1q_u32(words.add(10));
+            let wanted = vdupq_n_u64(word);
+            let load_u64 = |at: usize| vreinterpretq_u64_u32(vld1q_u32(words.add(at)));
+            let low = vreinterpretq_u32_u64(vceqq_u64(load_u64(0), wanted));
+            let high = vreinterpretq_u32_u64(vceqq_u64(load_u64(4), wanted));
+            let number = vmaxvq_u32(vandq_u32(vuzp1q_u32(low, high), numbers));
+            let is_fifth = words.add(8).cast::<u64>().read_unaligned() == word;
+            number.max(select_unpredictable(is_fifth, line[14], 0))
         }
-        false
     }
 
     #[inline(always)]
-    fn contains_u32(self, tuples: &[u8], begin: usize, end: usize, key: u32) -> bool {
-        let mut at = begin;
-        while at < end {
-            let Some(quad) = tuples
-                .get(at * 4..)
-                .and_then(|rest| rest.first_chunk::<16>())
-            else {
-                return false;
+    fn number_of_u32(self, line: &[u32; 16], word: u32) -> u32 {
+        // SAFETY: the loads end at byte 64 of `line`.
+        unsafe {
+            let words = line.as_ptr();
+            let wanted = vdupq_n_u32(word);
+            let equal = |at: usize| {
+                let equal = vceqq_u32(vld1q_u32(words.add(at)), wanted);
+                vandq_u32(equal, vld1q_u32(words.add(at + 8)))
             };
-            let valid = (end - at).min(4) as u32;
-            // SAFETY: `quad` holds 16 bytes, `LANES_U32` 4 lanes.
-            let is_hit = unsafe {
-                let equal = vceqq_u32(vld1q_u32(quad.as_ptr() as *const u32), vdupq_n_u32(key));
-                let in_slot = vcltq_u32(vld1q_u32(LANES_U32.as_ptr()), vdupq_n_u32(valid));
-                vmaxvq_u32(vandq_u32(equal, in_slot)) != 0
-            };
-            if is_hit {
-                return true;
-            }
-            at += 4;
+            vmaxvq_u32(vmaxq_u32(equal(0), equal(4)))
         }
-        false
     }
 
     #[inline(always)]
-    fn first_u64(self, window: &[u8; TUPLE_PADDING], key: u64) -> usize {
-        // SAFETY: `window` holds 32 bytes.
-        let first = unsafe {
-            let p = window.as_ptr() as *const u64;
-            let keys = vdupq_n_u64(key);
-            let low = vreinterpretq_u32_u64(vceqq_u64(vld1q_u64(p), keys));
-            let high = vreinterpretq_u32_u64(vceqq_u64(vld1q_u64(p.add(2)), keys));
-            first_lane(vuzp1q_u32(low, high))
-        };
-        first as usize
-    }
-
-    #[inline(always)]
-    fn first_u32(self, window: &[u8; TUPLE_PADDING], key: u32) -> usize {
-        // SAFETY: `window` holds 16 bytes and more.
-        let first = unsafe {
-            first_lane(vceqq_u32(
-                vld1q_u32(window.as_ptr() as *const u32),
-                vdupq_n_u32(key),
-            ))
-        };
-        first as usize
+    fn number_of_pair(self, line: &[u32; 16], pair: [u64; 2]) -> u32 {
+        // SAFETY: `line` is 4-byte aligned with 16 u32s (64 bytes), `pair` is 8-byte aligned;
+        // loads through `vld1q_u32` require only 4-byte alignment and end at byte 64.
+        unsafe {
+            let words = line.as_ptr();
+            let wanted = vld1q_u64(pair.as_ptr());
+            let equal = |at: usize| {
+                let loaded = vreinterpretq_u64_u32(vld1q_u32(words.add(at)));
+                vreinterpretq_u32_u64(vceqq_u64(loaded, wanted))
+            };
+            let low = vuzp1q_u32(equal(0), equal(4));
+            let high = vuzp1q_u32(equal(8), vdupq_n_u32(0));
+            let numbers = vld1q_u32(words.add(12));
+            vmaxvq_u32(vandq_u32(vpminq_u32(low, high), numbers))
+        }
     }
 
     #[inline(always)]
@@ -228,40 +196,390 @@ impl Simd for Neon {
     }
 
     #[inline(always)]
-    fn compress(self, mask: &RowMask, base: usize, out: &mut [i32], mut written: usize) -> usize {
-        for (w, &bits) in mask.iter().enumerate() {
-            if bits == 0 {
-                continue;
+    unsafe fn expand_u64(
+        self,
+        values: *const u64,
+        mask: u8,
+        null: [u64; 2],
+        out: *mut u64,
+    ) -> *const u64 {
+        let mut values = values;
+        for half in 0..2 {
+            let mask = (mask >> (4 * half) & 15) as usize;
+            // SAFETY: 4 words of the 8 at `out`, and 4 at `values`, behind at most the 4 that the
+            // first half took.
+            unsafe {
+                let words = vld1q_u8_x2(values as *const u8);
+                let null = vld1q_u8(null.as_ptr() as *const u8);
+                let words = uint8x16x3_t(words.0, words.1, null);
+                let bytes = vld1q_u8_x2(EXPAND4_U64[mask].as_ptr());
+                let out = out.add(4 * half) as *mut u8;
+                vst1q_u8(out, vqtbl3q_u8(words, bytes.0));
+                vst1q_u8(out.add(16), vqtbl3q_u8(words, bytes.1));
+                values = values.add(COUNT4[mask] as usize);
             }
-            for (b, byte) in bits.to_le_bytes().into_iter().enumerate() {
-                let first = (base + w * 64 + b * 8) as i32;
-                let count = COUNT8[byte as usize] as usize;
-                // SAFETY: the table row holds 8 bytes; `dst` and `buffer`
-                // hold 8 indexes.
-                unsafe {
-                    let offsets = vmovl_u8(vld1_u8(COMPRESS8[byte as usize].as_ptr()));
-                    let first = vdupq_n_s32(first);
-                    let low = vaddq_s32(
-                        vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(offsets))),
-                        first,
-                    );
-                    let high = vaddq_s32(vreinterpretq_s32_u32(vmovl_high_u16(offsets)), first);
-                    match dst8(out, written) {
-                        Some(dst) => {
-                            vst1q_s32(dst.as_mut_ptr(), low);
-                            vst1q_s32(dst.as_mut_ptr().add(4), high);
-                        }
-                        None => {
-                            let mut buffer = [0i32; 8];
-                            vst1q_s32(buffer.as_mut_ptr(), low);
-                            vst1q_s32(buffer.as_mut_ptr().add(4), high);
-                            copy_tail(out, written, &buffer, count);
-                        }
-                    }
-                }
-                written += count;
+        }
+        values
+    }
+
+    #[inline(always)]
+    unsafe fn expand_u32(
+        self,
+        values: *const u32,
+        mask: u8,
+        null: u32,
+        out: *mut u32,
+    ) -> *const u32 {
+        let mut values = values;
+        for half in 0..2 {
+            let mask = (mask >> (4 * half) & 15) as usize;
+            // SAFETY: as for `expand_u64`.
+            unsafe {
+                let null = vreinterpretq_u8_u32(vdupq_n_u32(null));
+                let words = uint8x16x2_t(vld1q_u8(values as *const u8), null);
+                let bytes = vld1q_u8(EXPAND4_U32[mask].as_ptr());
+                vst1q_u8(out.add(4 * half) as *mut u8, vqtbl2q_u8(words, bytes));
+                values = values.add(COUNT4[mask] as usize);
+            }
+        }
+        values
+    }
+
+    #[inline(always)]
+    fn shuffle_lanes(self, tables: u8x64, indexes: u8x64) -> u8x64 {
+        // SAFETY: 64 bytes are four registers of any bits, and the rest is register-only NEON
+        // arithmetic.
+        unsafe {
+            let tables: [uint8x16_t; 4] = transmute(tables);
+            let indexes: [uint8x16_t; 4] = transmute(indexes);
+            transmute([
+                vqtbl1q_u8(tables[0], indexes[0]),
+                vqtbl1q_u8(tables[1], indexes[1]),
+                vqtbl1q_u8(tables[2], indexes[2]),
+                vqtbl1q_u8(tables[3], indexes[3]),
+            ])
+        }
+    }
+
+    #[inline(always)]
+    fn add_pairs(self, sums: i32x16, values: i16x32) -> i32x16 {
+        let mut sums = sums.to_array();
+        let (targets, _) = sums.as_chunks_mut::<4>();
+        let (sources, _) = values.as_array().as_chunks::<8>();
+        for (target, source) in targets.iter_mut().zip(sources) {
+            // SAFETY: register-only NEON arithmetic.
+            let added = unsafe {
+                vpadalq_s16(
+                    i32x4::from_array(*target).into(),
+                    i16x8::from_array(*source).into(),
+                )
+            };
+            *target = i32x4::from(added).to_array();
+        }
+        i32x16::from_array(sums)
+    }
+
+    #[inline(always)]
+    fn is_finite_f32(self, values: f32x16) -> mask32x16 {
+        // SAFETY: register-only NEON arithmetic; `FACGT(+inf, x)` holds iff `|x| < +inf`
+        // (false for +/-inf and all NaNs) and yields 0 or all-ones per 32-bit lane.
+        unsafe {
+            let v: [float32x4_t; 4] = transmute(values);
+            let inf = vdupq_n_f32(f32::INFINITY);
+            let m: [int32x4_t; 4] = [
+                vreinterpretq_s32_u32(vcagtq_f32(inf, v[0])),
+                vreinterpretq_s32_u32(vcagtq_f32(inf, v[1])),
+                vreinterpretq_s32_u32(vcagtq_f32(inf, v[2])),
+                vreinterpretq_s32_u32(vcagtq_f32(inf, v[3])),
+            ];
+            Mask::from_simd_unchecked(transmute::<[int32x4_t; 4], i32x16>(m))
+        }
+    }
+
+    #[inline(always)]
+    fn is_finite_f64(self, values: f64x8) -> mask64x8 {
+        // SAFETY: register-only NEON arithmetic; `FACGT(+inf, x)` holds iff `|x| < +inf`
+        // (false for +/-inf and all NaNs) and yields 0 or all-ones per 64-bit lane.
+        unsafe {
+            let v: [float64x2_t; 4] = transmute(values);
+            let inf = vdupq_n_f64(f64::INFINITY);
+            let m: [int64x2_t; 4] = [
+                vreinterpretq_s64_u64(vcagtq_f64(inf, v[0])),
+                vreinterpretq_s64_u64(vcagtq_f64(inf, v[1])),
+                vreinterpretq_s64_u64(vcagtq_f64(inf, v[2])),
+                vreinterpretq_s64_u64(vcagtq_f64(inf, v[3])),
+            ];
+            Mask::from_simd_unchecked(transmute::<[int64x2_t; 4], i64x8>(m))
+        }
+    }
+
+    #[inline(always)]
+    fn is_nonfinite_f32(self, values: f32x16) -> mask32x16 {
+        !self.is_finite_f32(values)
+    }
+
+    #[inline(always)]
+    fn is_nonfinite_f64(self, values: f64x8) -> mask64x8 {
+        !self.is_finite_f64(values)
+    }
+
+    #[inline(always)]
+    fn i64_to_f64(self, values: i64x8) -> f64x8 {
+        values.cast()
+    }
+
+    #[inline(always)]
+    fn f64_to_i64_sat(self, values: f64x8) -> i64x8 {
+        values.cast()
+    }
+
+    #[inline(always)]
+    fn non_null_mask_f32_64(self, values: &[f32; 64]) -> u64 {
+        // SAFETY: `values` holds 64 `f32`s (256 bytes) and NEON intrinsics are always available.
+        unsafe {
+            let ptr = values.as_ptr();
+            let inf = vdupq_n_f32(f32::INFINITY);
+            let weights = vld1q_u8(BIT_WEIGHTS.as_ptr());
+            let pack16 = |base: usize| -> uint8x16_t {
+                let a = vcagtq_f32(inf, vld1q_f32(ptr.add(base)));
+                let b = vcagtq_f32(inf, vld1q_f32(ptr.add(base + 4)));
+                let c = vcagtq_f32(inf, vld1q_f32(ptr.add(base + 8)));
+                let d = vcagtq_f32(inf, vld1q_f32(ptr.add(base + 12)));
+                let lo = vuzp1q_u16(vreinterpretq_u16_u32(a), vreinterpretq_u16_u32(b));
+                let hi = vuzp1q_u16(vreinterpretq_u16_u32(c), vreinterpretq_u16_u32(d));
+                vandq_u8(
+                    weights,
+                    vuzp1q_u8(vreinterpretq_u8_u16(lo), vreinterpretq_u8_u16(hi)),
+                )
+            };
+            let p01 = vpaddq_u8(pack16(0), pack16(16));
+            let p23 = vpaddq_u8(pack16(32), pack16(48));
+            let q = vpaddq_u8(p01, p23);
+            let r = vpaddq_u8(q, q);
+            vgetq_lane_u64::<0>(vreinterpretq_u64_u8(r))
+        }
+    }
+
+    #[inline(always)]
+    fn non_null_mask_f64_64(self, values: &[f64; 64]) -> u64 {
+        // SAFETY: `values` holds 64 `f64`s (512 bytes) and NEON intrinsics are always available.
+        unsafe {
+            let ptr = values.as_ptr();
+            let inf = vdupq_n_f64(f64::INFINITY);
+            let weights = vld1q_u8(BIT_WEIGHTS.as_ptr());
+            let pack16 = |base: usize| -> uint8x16_t {
+                let is_finite = |off: usize| -> uint32x4_t {
+                    let a = vcagtq_f64(inf, vld1q_f64(ptr.add(base + off)));
+                    let b = vcagtq_f64(inf, vld1q_f64(ptr.add(base + off + 2)));
+                    vuzp1q_u32(vreinterpretq_u32_u64(a), vreinterpretq_u32_u64(b))
+                };
+                let lo = vuzp1q_u16(
+                    vreinterpretq_u16_u32(is_finite(0)),
+                    vreinterpretq_u16_u32(is_finite(4)),
+                );
+                let hi = vuzp1q_u16(
+                    vreinterpretq_u16_u32(is_finite(8)),
+                    vreinterpretq_u16_u32(is_finite(12)),
+                );
+                vandq_u8(
+                    weights,
+                    vuzp1q_u8(vreinterpretq_u8_u16(lo), vreinterpretq_u8_u16(hi)),
+                )
+            };
+            let p01 = vpaddq_u8(pack16(0), pack16(16));
+            let p23 = vpaddq_u8(pack16(32), pack16(48));
+            let q = vpaddq_u8(p01, p23);
+            let r = vpaddq_u8(q, q);
+            vgetq_lane_u64::<0>(vreinterpretq_u64_u8(r))
+        }
+    }
+
+    #[inline(always)]
+    fn ne_mask_u64_64(self, values: &[u64; 64], null: u64) -> u64 {
+        // SAFETY: `values` holds 64 `u64`s (512 bytes) and NEON intrinsics are always available.
+        unsafe {
+            let ptr = values.as_ptr();
+            let null = vdupq_n_u64(null);
+            let weights = vld1q_u8(BIT_WEIGHTS.as_ptr());
+            let pack16 = |base: usize| -> uint8x16_t {
+                let is_null = |off: usize| -> uint32x4_t {
+                    let a = vceqq_u64(vld1q_u64(ptr.add(base + off)), null);
+                    let b = vceqq_u64(vld1q_u64(ptr.add(base + off + 2)), null);
+                    vuzp1q_u32(vreinterpretq_u32_u64(a), vreinterpretq_u32_u64(b))
+                };
+                let lo = vuzp1q_u16(
+                    vreinterpretq_u16_u32(is_null(0)),
+                    vreinterpretq_u16_u32(is_null(4)),
+                );
+                let hi = vuzp1q_u16(
+                    vreinterpretq_u16_u32(is_null(8)),
+                    vreinterpretq_u16_u32(is_null(12)),
+                );
+                vbicq_u8(
+                    weights,
+                    vuzp1q_u8(vreinterpretq_u8_u16(lo), vreinterpretq_u8_u16(hi)),
+                )
+            };
+            let p01 = vpaddq_u8(pack16(0), pack16(16));
+            let p23 = vpaddq_u8(pack16(32), pack16(48));
+            let q = vpaddq_u8(p01, p23);
+            let r = vpaddq_u8(q, q);
+            vgetq_lane_u64::<0>(vreinterpretq_u64_u8(r))
+        }
+    }
+
+    #[inline(always)]
+    fn ne_mask_u32_64(self, values: &[u32; 64], null: u32) -> u64 {
+        // SAFETY: `values` holds 64 `u32`s (256 bytes) and NEON intrinsics are always available.
+        unsafe {
+            let ptr = values.as_ptr();
+            let null = vdupq_n_u32(null);
+            let weights = vld1q_u8(BIT_WEIGHTS.as_ptr());
+            let pack16 = |base: usize| -> uint8x16_t {
+                let a = vceqq_u32(vld1q_u32(ptr.add(base)), null);
+                let b = vceqq_u32(vld1q_u32(ptr.add(base + 4)), null);
+                let c = vceqq_u32(vld1q_u32(ptr.add(base + 8)), null);
+                let d = vceqq_u32(vld1q_u32(ptr.add(base + 12)), null);
+                let lo = vuzp1q_u16(vreinterpretq_u16_u32(a), vreinterpretq_u16_u32(b));
+                let hi = vuzp1q_u16(vreinterpretq_u16_u32(c), vreinterpretq_u16_u32(d));
+                vbicq_u8(
+                    weights,
+                    vuzp1q_u8(vreinterpretq_u8_u16(lo), vreinterpretq_u8_u16(hi)),
+                )
+            };
+            let p01 = vpaddq_u8(pack16(0), pack16(16));
+            let p23 = vpaddq_u8(pack16(32), pack16(48));
+            let q = vpaddq_u8(p01, p23);
+            let r = vpaddq_u8(q, q);
+            vgetq_lane_u64::<0>(vreinterpretq_u64_u8(r))
+        }
+    }
+
+    #[inline(always)]
+    fn ne_mask_u16_64(self, values: &[u16; 64], null: u16) -> u64 {
+        // SAFETY: `values` holds 64 `u16`s (128 bytes) and NEON intrinsics are always available.
+        unsafe {
+            let ptr = values.as_ptr();
+            let null = vdupq_n_u16(null);
+            let weights = vld1q_u8(BIT_WEIGHTS.as_ptr());
+            let pack16 = |base: usize| -> uint8x16_t {
+                let a = vceqq_u16(vld1q_u16(ptr.add(base)), null);
+                let b = vceqq_u16(vld1q_u16(ptr.add(base + 8)), null);
+                vbicq_u8(
+                    weights,
+                    vuzp1q_u8(vreinterpretq_u8_u16(a), vreinterpretq_u8_u16(b)),
+                )
+            };
+            let p01 = vpaddq_u8(pack16(0), pack16(16));
+            let p23 = vpaddq_u8(pack16(32), pack16(48));
+            let q = vpaddq_u8(p01, p23);
+            let r = vpaddq_u8(q, q);
+            vgetq_lane_u64::<0>(vreinterpretq_u64_u8(r))
+        }
+    }
+
+    #[inline(always)]
+    fn ne_mask_u8_64(self, values: &[u8; 64], null: u8) -> u64 {
+        // SAFETY: `values` holds 64 `u8`s (64 bytes) and NEON intrinsics are always available.
+        unsafe {
+            let ptr = values.as_ptr();
+            let null = vdupq_n_u8(null);
+            let weights = vld1q_u8(BIT_WEIGHTS.as_ptr());
+            let pack16 = |base: usize| -> uint8x16_t {
+                vbicq_u8(weights, vceqq_u8(vld1q_u8(ptr.add(base)), null))
+            };
+            let p01 = vpaddq_u8(pack16(0), pack16(16));
+            let p23 = vpaddq_u8(pack16(32), pack16(48));
+            let q = vpaddq_u8(p01, p23);
+            let r = vpaddq_u8(q, q);
+            vgetq_lane_u64::<0>(vreinterpretq_u64_u8(r))
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn write_rows(self, rows: u64, first: u32, out: *mut u32) -> usize {
+        let mut written = 0;
+        // SAFETY: the table row holds 8 bytes, and `out` has room for 8 rows from each count
+        // on, which grows by 8 at most.
+        unsafe {
+            let mut counts = vget_lane_u64::<0>(vreinterpret_u64_u8(vcnt_u8(vcreate_u8(rows))));
+            let mut first = vdupq_n_u32(first);
+            for byte in rows.to_le_bytes() {
+                let offsets = vmovl_u8(vld1_u8(COMPRESS8[byte as usize].as_ptr()));
+                let low = vaddw_u16(first, vget_low_u16(offsets));
+                let high = vaddw_high_u16(first, offsets);
+                vst1q_u32(out.add(written), low);
+                vst1q_u32(out.add(written + 4), high);
+                written += counts as u8 as usize;
+                counts >>= 8;
+                first = vaddq_u32(first, vdupq_n_u32(8));
             }
         }
         written
     }
+
+    #[inline(always)]
+    unsafe fn write_kept(self, rows: &[u32; 8], kept: u8, out: *mut u32) -> usize {
+        let (low, high) = (kept as usize & 15, kept as usize >> 4);
+        let count = low.count_ones() as usize;
+        // SAFETY: the table row holds 16 bytes, and `out` has room for 4 rows from each count
+        // on, the second at most 4.
+        unsafe {
+            let half = |at: usize, kept: usize| {
+                vreinterpretq_u32_u8(vqtbl1q_u8(
+                    vreinterpretq_u8_u32(vld1q_u32(rows.as_ptr().add(at))),
+                    vld1q_u8(COMPRESS4[kept].as_ptr()),
+                ))
+            };
+            vst1q_u32(out, half(0, low));
+            vst1q_u32(out.add(count), half(4, high));
+        }
+        count + high.count_ones() as usize
+    }
 }
+
+/// Bit weights for packing 16 lane masks into 2 bytes via `vpaddq_u8`.
+static BIT_WEIGHTS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+
+/// The bytes of the lanes of 4 bytes whose bits each mask of 4 has, in order, then zeros.
+static COMPRESS4: [[u8; 16]; 16] = {
+    let mut table = [[0; 16]; 16];
+    let mut at = 0;
+    while at < 16 * 16 {
+        let (mask, byte) = (at / 16, at % 16);
+        let (lane, found) = (COMPRESS8[mask][byte / 4], mask.count_ones() as usize);
+        if byte / 4 < found {
+            table[mask][byte] = lane * 4 + byte as u8 % 4;
+        }
+        at += 1;
+    }
+    table
+};
+
+/// For each mask of 4 lanes, `BYTES` bytes in all, the byte that each byte takes of the next 4 values
+/// and the register of nulls behind them, see [`build_expand`].
+const fn expand_bytes<const BYTES: usize>() -> [[u8; BYTES]; 16] {
+    let lanes = build_expand::<4, 16>();
+    let size = BYTES / 4;
+    let mut table = [[0; BYTES]; 16];
+    let mut at = 0;
+    while at < 16 * BYTES {
+        let (mask, byte) = (at / BYTES, at % BYTES);
+        let lane = byte / size;
+        let place = lanes[mask][lane] as usize;
+        let place = if place < 4 {
+            place
+        } else {
+            4 + lane % (16 / size)
+        };
+        table[mask][byte] = (place * size + byte % size) as u8;
+        at += 1;
+    }
+    table
+}
+
+static EXPAND4_U64: [[u8; 32]; 16] = expand_bytes();
+static EXPAND4_U32: [[u8; 16]; 16] = expand_bytes();
+
+/// The set bits of each mask of 4: one load, where the instructions that count bits work on vectors.
+static COUNT4: [u8; 16] = [0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4];

@@ -120,6 +120,7 @@ public class AllNotEqStrFunctionFactoryTest extends AbstractCairoTest {
             for (String lhs : new String[]{"s", "s::STRING"}) {
                 assertQuery("SELECT k FROM tab WHERE " + lhs + " <> ALL('{aaa,xyz}'::text[])")
                         .noLeakCheck()
+                        .withBatchPlanContaining("filter: <>all(s, '{aaa,xyz}'::text[])")
                         .withPlanContaining("filter: s <> all [aaa,xyz]")
                         .returns("""
                                 k

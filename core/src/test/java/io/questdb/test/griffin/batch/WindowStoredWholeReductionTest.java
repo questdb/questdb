@@ -49,8 +49,6 @@ public class WindowStoredWholeReductionTest extends AbstractCairoTest {
                 final AtomicInteger bindings = new AtomicInteger();
                 engine.getBatchTestHooks().setCompileObserver(new BatchTestHooks.CompileObserver() {
                     @Override public void onGenerate() { }
-                    @Override public void onJitCompile() { }
-                    @Override public void onJitSerialize() { }
                     @Override public void onLegacyWindow() { bindings.incrementAndGet(); }
                 });
                 sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);

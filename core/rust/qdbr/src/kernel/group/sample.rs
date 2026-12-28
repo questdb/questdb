@@ -1,0 +1,322 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+//! Whether the keys of rows that a driver does not look up come again.
+
+use crate::allocator::{AcVec, QdbAllocator};
+use crate::kernel::error::KernelResult;
+use crate::kernel::lists::{Excess, Renew};
+use crate::kernel::simd::{dispatch, first_rows, Simd, SimdTask, Tier, CHUNK, WORD};
+use std::simd::cmp::SimdPartialEq;
+use std::simd::u64x8;
+
+/// The most keys of a sample. That of as many keys as a table holds has at least half of them,
+/// and strays from its share by the root of its number, 3 in 100.
+const KEYS: usize = 1 << KEY_BITS;
+const KEY_BITS: u32 = 10;
+/// Maximum number of low zero bits used to select sampled hashes, leaving `KEY_BITS + 1`
+/// bits immediately above them for the open-table slot index.
+const MAX_ZEROS: u32 = u64::BITS - KEY_BITS - 1;
+/// The rows of the sample from which on it tells something.
+const MIN_ROWS: usize = 64;
+
+/// The keys whose hashes end in the most zero bits, of those of many rows: a key is in the
+/// sample with all its rows or with none. Sampling low bits keeps the sample independent of
+/// `Partitioning`, which takes the top hash bits. Rows whose key comes again after thousands of
+/// others, such as the readings of so many sensors in turn, look like rows with keys of their own
+/// to a driver that watches fewer.
+pub(super) struct Sample {
+    /// An open table of the hashes, each with its lowest bit set, and of 0 for the free places.
+    hashes: AcVec<u64>,
+    /// The number of lower bits that are 0 in all hashes of the sample.
+    zeros: u32,
+    keys: usize,
+    /// The number of keys in the sample of those that fill a table.
+    most: usize,
+    /// The rows with one of the keys, but for the first ones of each.
+    repeats: usize,
+}
+
+impl Renew for Sample {
+    fn renew(&mut self, excess: &mut Excess) {
+        self.hashes.renew(excess);
+        (self.zeros, self.keys, self.most, self.repeats) = (0, 0, 0, 0);
+    }
+}
+
+impl Sample {
+    pub fn new(allocator: &QdbAllocator) -> Self {
+        Self {
+            hashes: AcVec::new_in(allocator.clone()),
+            zeros: 0,
+            keys: 0,
+            most: 0,
+            repeats: 0,
+        }
+    }
+
+    /// Begins a sample of rows, to tell whether a table of `most` keys would have all of theirs.
+    pub fn begin(&mut self, most: usize) -> KernelResult<()> {
+        let ratio = most.div_ceil(KEYS);
+        self.zeros = if ratio <= 1 {
+            0
+        } else {
+            (usize::BITS - (ratio - 1).leading_zeros()).min(MAX_ZEROS)
+        };
+        self.most = (most >> self.zeros).min(KEYS);
+        (self.keys, self.repeats) = (0, 0);
+        self.hashes.clear();
+        // a batch does not end at the last key: the table never fills up
+        self.hashes.resize(2 * KEYS, 0)?;
+        Ok(())
+    }
+
+    /// Drops the sample, which takes no more rows.
+    pub fn end(&mut self) {
+        self.hashes.clear();
+    }
+
+    /// Takes `rows` rows by the hashes of their keys. A sample with more keys than a table holds
+    /// ends.
+    pub fn add(&mut self, tier: Tier, hashes: &[u64; CHUNK], rows: usize) {
+        if self.hashes.is_empty() {
+            return;
+        }
+        let sampled = dispatch(tier, Sampled { hashes, zeros: self.zeros });
+        let mut first = 0;
+        for (hashes, mut sampled) in hashes.as_chunks::<WORD>().0.iter().zip(sampled) {
+            sampled &= first_rows(rows.saturating_sub(first));
+            first += WORD;
+            while sampled != 0 {
+                self.add_sampled(hashes[sampled.trailing_zeros() as usize % WORD]);
+                if self.hashes.is_empty() {
+                    return;
+                }
+                sampled &= sampled - 1;
+            }
+        }
+    }
+
+    fn add_sampled(&mut self, hash: u64) {
+        let mut at = ((hash >> self.zeros) as usize) & (2 * KEYS - 1);
+        let hash = hash | 1;
+        while let Some(place) = self.hashes.get_mut(at & (2 * KEYS - 1)) {
+            if *place == hash {
+                self.repeats += 1;
+                return;
+            }
+            if *place == 0 {
+                *place = hash;
+                self.keys += 1;
+                if self.keys > self.most {
+                    self.end();
+                }
+                return;
+            }
+            at += 1;
+        }
+    }
+
+    /// Whether more than one row in four has the key of an earlier one, among no more keys than a
+    /// table holds.
+    pub fn finds_repeats(&self) -> bool {
+        let rows = self.keys + self.repeats;
+        !self.hashes.is_empty() && rows >= MIN_ROWS && self.repeats * 4 > rows
+    }
+}
+
+/// The rows of a chunk whose hash has `zeros` lower bits of 0, as the bits of words.
+struct Sampled<'a> {
+    hashes: &'a [u64; CHUNK],
+    zeros: u32,
+}
+
+impl SimdTask for Sampled<'_> {
+    type Output = [u64; CHUNK / WORD];
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) -> Self::Output {
+        debug_assert!(self.zeros <= MAX_ZEROS);
+        let lower = u64x8::splat((1u64 << self.zeros) - 1);
+        let mut sampled = [0; CHUNK / WORD];
+        for (word, hashes) in sampled.iter_mut().zip(self.hashes.as_chunks::<WORD>().0) {
+            for (at, hashes) in hashes.as_chunks().0.iter().enumerate() {
+                let is_sampled = (u64x8::from_array(*hashes) & lower).simd_eq(u64x8::splat(0));
+                *word |= is_sampled.to_bitmask() << (at * u64x8::LEN);
+            }
+        }
+        sampled
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::allocator::TestAllocatorState;
+    use crate::kernel::hash::hash_word;
+    use crate::kernel::simd::Isa;
+
+    /// The rows after which a sample for a table of `most` keys finds that `keys` keys, which come
+    /// one after the other again and again, repeat, or None after `rows` rows.
+    fn finds(sample: &mut Sample, most: usize, keys: u64, rows: u64) -> Option<u64> {
+        sample.begin(most).unwrap();
+        // the hashes behind the rows are no rows
+        const ROWS: usize = CHUNK - 9;
+        for first in (0..rows).step_by(ROWS) {
+            let key = |at: usize| (first + at as u64) % keys * 1_000;
+            let hashes = std::array::from_fn(|at| if at < ROWS { hash_word(key(at)) } else { 1 });
+            sample.add(Tier::detect(), &hashes, ROWS);
+            if sample.finds_repeats() {
+                return Some(first + ROWS as u64);
+            }
+        }
+        None
+    }
+
+    /// Takes the rows with the keys of `keys`.
+    fn add(sample: &mut Sample, keys: std::ops::Range<u64>) {
+        let hashes: Vec<u64> = keys.map(hash_word).collect();
+        for hashes in hashes.as_chunks().0 {
+            sample.add(Tier::detect(), hashes, CHUNK);
+        }
+    }
+
+    #[test]
+    fn every_tier_samples_the_same_rows() {
+        for zeros in [0, 1, 6, MAX_ZEROS] {
+            let mut hashes: [u64; CHUNK] = std::array::from_fn(|at| hash_word(at as u64));
+            let mask = (1u64 << zeros) - 1;
+            hashes[7..12].copy_from_slice(&[0, mask, mask.wrapping_add(1), !mask, u64::MAX]);
+            for &isa in Isa::ALL.iter().filter(|isa| isa.is_supported()) {
+                let task = Sampled { hashes: &hashes, zeros };
+                let sampled = dispatch(Tier::new(isa).unwrap(), task);
+                for (at, hash) in hashes.iter().enumerate() {
+                    let is_sampled = sampled[at / WORD] >> (at % WORD) & 1 == 1;
+                    assert_eq!(is_sampled, (*hash & mask) == 0, "{isa:?} {zeros} {at}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn finds_keys_that_come_again_if_a_table_holds_them() {
+        let tas = TestAllocatorState::new();
+        let mut sample = Sample::new(&tas.allocator());
+        assert!(!sample.finds_repeats());
+        for most in [500, 9_000, 1 << 14, 50_000, 1 << 16, 1 << 18] {
+            for keys in [most / 100, most / 3, most * 3 / 4] {
+                let found = finds(&mut sample, most, keys as u64, 4 * most as u64);
+                // a third as many rows as keys after the first round, but for the error of a sample
+                let found = found.expect("keys that repeat") as usize;
+                let least = keys.max(MIN_ROWS * most.div_ceil(KEYS) / 2);
+                assert!(
+                    found > keys && found < 4 * least + 1_000,
+                    "{found} rows of {keys} keys of {most}"
+                );
+            }
+            let keys = most as u64 * 3 / 2;
+            assert_eq!(finds(&mut sample, most, keys, 4 * keys), None);
+            // keys that never come again
+            assert_eq!(finds(&mut sample, most, u64::MAX, 4 * keys), None);
+        }
+    }
+
+    /// Keys that come again among more of them than a table holds do not count.
+    #[test]
+    fn a_sample_of_too_many_keys_ends() {
+        let tas = TestAllocatorState::new();
+        let mut sample = Sample::new(&tas.allocator());
+        for (keys, is_full) in [(200_000, true), (10_000, false)] {
+            sample.begin(1 << 16).unwrap();
+            add(&mut sample, 0..keys);
+            add(&mut sample, 0..keys);
+            assert_eq!(sample.finds_repeats(), !is_full);
+        }
+        sample.end();
+        assert!(!sample.finds_repeats());
+        sample.renew(&mut Excess::new(usize::MAX));
+        assert_eq!(
+            (sample.zeros, sample.keys, sample.most, sample.repeats),
+            (0, 0, 0, 0)
+        );
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn handles_extreme_most_prior_bits_and_stops_immediately_on_end() {
+        let tas = TestAllocatorState::new();
+        let mut sample = Sample::new(&tas.allocator());
+
+        // 1. Extreme `most` values must not underflow/overflow shifts or exceed `KEYS`.
+        for most in [0, 1, KEYS, usize::MAX / 2, 1usize << 63, usize::MAX] {
+            sample.begin(most).unwrap();
+            assert!(sample.zeros <= MAX_ZEROS, "most={most}");
+            assert!(sample.most <= KEYS, "most={most}");
+            let mut hashes = [0u64; CHUNK];
+            for (i, h) in hashes.iter_mut().enumerate() {
+                *h = (i as u64) << sample.zeros;
+            }
+            sample.add(Tier::detect(), &hashes, CHUNK);
+        }
+
+        // 2. Non-zero top bits (`prior_bits > 0` from upstream hash partitioning) must still sample.
+        let top_prefix: u64 = 0xBEEF_0000_0000_0000;
+        let top_mask: u64 = 0x0000_FFFF_FFFF_FFFF;
+        let most = 1 << 16;
+        let keys = (most / 3) as u64;
+        sample.begin(most).unwrap();
+        let mut found = false;
+        for first in (0..4 * most as u64).step_by(CHUNK) {
+            let hashes = std::array::from_fn(|at| {
+                let h = hash_word((first + at as u64) % keys * 1_000);
+                top_prefix | (h & top_mask)
+            });
+            sample.add(Tier::detect(), &hashes, CHUNK);
+            if sample.finds_repeats() {
+                found = true;
+                break;
+            }
+        }
+        assert!(
+            found,
+            "sampling with prior_bits=16 must still detect repeats"
+        );
+
+        // 3. `add` stops iterating immediately once `self.keys > self.most` ends the sample.
+        sample.begin(4).unwrap();
+        assert_eq!(sample.zeros, 0);
+        assert_eq!(sample.most, 4);
+        let hashes: [u64; CHUNK] = std::array::from_fn(|at| (at as u64 + 1) << 1);
+        sample.add(Tier::detect(), &hashes, CHUNK);
+        assert!(sample.hashes.is_empty());
+        assert_eq!(sample.keys, 5);
+        assert_eq!(sample.repeats, 0);
+
+        sample.renew(&mut Excess::new(usize::MAX));
+        assert_eq!(
+            (sample.zeros, sample.keys, sample.most, sample.repeats),
+            (0, 0, 0, 0)
+        );
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+}

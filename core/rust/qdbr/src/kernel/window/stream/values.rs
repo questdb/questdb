@@ -1,0 +1,556 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+
+//! The value of an earlier row of a stream: `lag`, `first_value`, `last_value`,
+//! `nth_value`.
+
+use crate::allocator::QdbAllocator;
+use crate::kernel::agg::heap::Heap;
+use crate::kernel::agg::types::{Decimal128, Decimal256, Nullable};
+use crate::kernel::error::{KernelError, KernelResult};
+use crate::kernel::expr::types::{null_bytes, tag, SqlType};
+use crate::kernel::expr::vector::Value;
+use crate::kernel::simd::{dispatch, Tier};
+use crate::kernel::sort::run::Loop;
+use crate::kernel::window::failures::Failures;
+use crate::kernel::window::frame::{has_time_entered, has_time_left, Frame};
+use crate::kernel::window::memory::{with_width, Buffer, Cells, Order};
+use crate::kernel::window::stream::frames::Span;
+use crate::kernel::window::stream::near::MOST_BYTES;
+use crate::kernel::window::stream::queue::Queue;
+use crate::kernel::window::stream::{size_of_state, Batch, Packed, States, Step};
+use crate::kernel::window::values::{Missing, Pick};
+use crate::kernel::BATCH_ROWS;
+
+/// What a partition keeps of its values.
+#[derive(Copy, Clone)]
+enum Keep {
+    /// Nothing: a row has its own value.
+    Own,
+    /// The last value, NULL before the first one.
+    Previous,
+    /// The last values: in the state, after their number and in a ring with so much room, or in a
+    /// queue.
+    Near {
+        place: Place,
+        room: u64,
+    },
+    Far(Place),
+    /// The value with so many others before it.
+    Nth(u64),
+    Last,
+    /// The values of the frame, and those that wait to join it.
+    Frame,
+}
+
+/// Which of the last values a row takes, for [`Keep::Near`] and [`Keep::Far`].
+#[derive(Copy, Clone)]
+enum Place {
+    /// The one so many before it.
+    Before(u64),
+    /// The one with `number` others before it in the frame of ROWS `span`, which begins no earlier
+    /// than the partition.
+    InFrame { span: Span, number: u64 },
+}
+
+impl Place {
+    /// How many of the last values the rows need.
+    fn kept(self) -> u64 {
+        match self {
+            Place::Before(rows) => rows,
+            Place::InFrame { span, number } => span.farthest.saturating_sub(number),
+        }
+    }
+
+    /// The number of the value for a row with `count` values before it: that of its own is
+    /// `count`.
+    #[inline(always)]
+    fn of(self, count: u64) -> Option<u64> {
+        match self {
+            Place::Before(rows) => count.checked_sub(rows),
+            Place::InFrame { span, number } => {
+                let taken = count.saturating_sub(span.farthest).saturating_add(number);
+                (taken.saturating_add(span.nearest) <= count).then_some(taken)
+            }
+        }
+    }
+}
+
+/// Copies the values of earlier rows.
+pub struct Earlier {
+    keep: Keep,
+    pick: Pick,
+    span: Span,
+    is_range: bool,
+    ty: SqlType,
+    width: usize,
+    /// What a row has for want of a value, unless there is a default.
+    null: [u8; 32],
+    is_ignoring_nulls: bool,
+    missing: Missing,
+    /// By row: whether the partition keeps its value.
+    is_kept: [bool; BATCH_ROWS],
+    /// The rows that took a value that failed.
+    failures: Failures,
+    tier: Tier,
+    heap: Heap,
+    values: Buffer,
+    results: Buffer,
+}
+
+/// A value, and how many there were up to it.
+#[derive(Copy, Clone)]
+#[repr(C, packed(8))]
+struct Kept<T> {
+    count: u64,
+    value: T,
+}
+
+/// The last values, in a queue that has them from the `count - n`th on.
+#[derive(Copy, Clone)]
+#[repr(C)]
+struct LastValues<T> {
+    count: u64,
+    queue: Queue<T>,
+}
+
+/// A value in a queue, with the number of its row or the timestamp.
+#[derive(Copy, Clone)]
+struct Entry<T> {
+    mark: i64,
+    value: T,
+}
+
+#[derive(Copy, Clone)]
+#[repr(C)]
+struct FrameValues<T> {
+    queue: Queue<Entry<T>>,
+    /// The first entry of the frame, the one after its last, and the one after all.
+    first: u64,
+    end: u64,
+    next: u64,
+    rows: i64,
+}
+
+impl Earlier {
+    /// The function that takes the values of type `ty` from the rows that `pick` names, only
+    /// counting those that are not NULL if `is_ignoring_nulls`. A row without such a row gets
+    /// the default if the call `has_default`, else what `missing` says.
+    pub fn new(
+        pick: Pick,
+        is_ignoring_nulls: bool,
+        missing: Missing,
+        has_default: bool,
+        ty: SqlType,
+        tier: Tier,
+        allocator: &QdbAllocator,
+    ) -> KernelResult<Self> {
+        let no_value = || KernelError::invalid("no window function takes values of the type");
+        let width = ty.fixed_width().ok_or_else(no_value)?;
+        let frame = match pick {
+            Pick::Nth(_, frame) | Pick::Last(frame) if !frame.is_whole() => frame,
+            _ => Frame::RUNNING,
+        };
+        let is_running = frame.is_running();
+        // a value that does not stay is written before the next one, over none that counts
+        let room = |rows: u64| {
+            rows.saturating_add(is_ignoring_nulls as u64)
+                .checked_next_power_of_two()
+        };
+        let last = |place: Place| match room(place.kept()) {
+            Some(room) if room.saturating_mul(width as u64) <= MOST_BYTES as u64 => {
+                Keep::Near { place, room }
+            }
+            _ => Keep::Far(place),
+        };
+        let span = Span::of(frame)?;
+        let keep = match pick {
+            Pick::Before(0) | Pick::After(0) => Keep::Own,
+            Pick::Before(1) if !has_default => Keep::Previous,
+            Pick::Before(rows) => last(Place::Before(rows as u64)),
+            Pick::After(_) => {
+                return Err(KernelError::invalid("a stream with values of later rows"))
+            }
+            Pick::Nth(number, _) if is_running => Keep::Nth(number as u64),
+            Pick::Last(_) if is_ignoring_nulls && is_running => Keep::Last,
+            Pick::Last(_) if !is_ignoring_nulls && frame.hi == 0 => Keep::Own,
+            // the row it ends at is in the frame, unless the partition has none there
+            Pick::Last(_) if !is_ignoring_nulls && !frame.is_range => {
+                last(Place::Before(span.nearest))
+            }
+            Pick::Nth(number, _) if !is_ignoring_nulls && !frame.is_range && !span.is_open => {
+                last(Place::InFrame { span, number: number as u64 })
+            }
+            Pick::Nth(..) | Pick::Last(_) => Keep::Frame,
+        };
+        Ok(Self {
+            keep,
+            pick,
+            span,
+            is_range: frame.is_range,
+            ty,
+            width,
+            null: null_bytes(ty).ok_or_else(no_value)?,
+            is_ignoring_nulls,
+            missing,
+            is_kept: [true; BATCH_ROWS],
+            failures: Failures::new(allocator),
+            tier,
+            heap: Heap::new(allocator.clone()),
+            values: Buffer::new(allocator.clone()),
+            results: Buffer::new(allocator.clone()),
+        })
+    }
+
+    /// Notes which values are not NULL.
+    ///
+    /// # Safety
+    /// As for [`Step::run`].
+    #[inline(always)]
+    unsafe fn mark(&mut self, values: Cells, rows: usize) -> KernelResult<()> {
+        macro_rules! mark {
+            ($ty:ty) => {{
+                // SAFETY: forwarded to the caller.
+                let values =
+                    unsafe { values.values::<$ty>(Order::Same(rows), 0..rows, &mut self.values) }?;
+                for (is_kept, value) in self.is_kept.iter_mut().zip(values) {
+                    *is_kept = !value.is_null();
+                }
+            }};
+        }
+        match self.ty.tag() {
+            tag::DOUBLE => mark!(f64),
+            tag::INT | tag::SYMBOL | tag::DECIMAL32 => mark!(i32),
+            tag::LONG | tag::DATE | tag::TIMESTAMP | tag::DECIMAL64 => mark!(i64),
+            tag::DECIMAL8 => mark!(i8),
+            tag::DECIMAL16 => mark!(i16),
+            tag::DECIMAL128 => mark!(Decimal128),
+            tag::DECIMAL256 => mark!(Decimal256),
+            _ => {
+                return Err(KernelError::invalid(
+                    "no window function finds the NULLs of the type",
+                ))
+            }
+        }
+        Ok(())
+    }
+
+    /// # Safety
+    /// As for [`Step::run`].
+    unsafe fn run_as<T: Value>(&mut self, batch: &Batch) -> KernelResult<()> {
+        let Self {
+            keep,
+            pick,
+            span,
+            null,
+            is_kept,
+            failures,
+            heap,
+            values,
+            results,
+            ..
+        } = self;
+        let (rows, is_kept, or_else) = (batch.rows, &is_kept[..batch.rows], self.missing);
+        let own = batch.arguments[0];
+        let default = batch.arguments.get(1).copied();
+        let times = if self.is_range { batch.times } else { None };
+        // SAFETY: a value has at most 32 bytes, and any bits make one. The rest is forwarded
+        // to the caller.
+        unsafe {
+            let null = (null.as_ptr() as *const T).read_unaligned();
+            let values = own.values::<T>(Order::Same(rows), 0..rows, values)?;
+            // fails a row that takes its value in a column where that failed
+            let take = |column: Cells, row: usize| match batch
+                .failed
+                .and_then(|failed| column.error(row, failed))
+            {
+                Some(error) => failures.push([row], *error),
+                None => Ok(()),
+            };
+            let missing = |row: usize| match default {
+                Some(default) => take(default, row).map(|()| default.read::<T>(row)),
+                None => Ok(null),
+            };
+            batch
+                .results
+                .write_all::<T>(Order::Same(rows), 0..rows, results, |out| match *keep {
+                    Keep::Own => {
+                        out.copy_from_slice(values);
+                        Ok(())
+                    }
+                    Keep::Previous => {
+                        if let (States::One(state), false) = (batch.states, self.is_ignoring_nulls)
+                        {
+                            let last = state as *mut T;
+                            let before = last.read_unaligned();
+                            shift(1, 1, values, out, missing, |_| before)?;
+                            last.write_unaligned(values.last().copied().unwrap_or(before));
+                            return Ok(());
+                        }
+                        let (values, is_keeping_all) = (&values[..rows], !self.is_ignoring_nulls);
+                        batch.states.for_each(rows, #[inline(always)] |row, last: &mut Packed<T>| {
+                            out[row] = last.0;
+                            if is_keeping_all || is_kept[row] {
+                                last.0 = values[row];
+                            }
+                            Ok(())
+                        })
+                    }
+                    Keep::Near { place, room } => {
+                        let ring = |state: usize, number: u64| {
+                            let first = (state + size_of::<u64>()) as *mut T;
+                            first.add((number & (room - 1)) as usize)
+                        };
+                        if let (States::One(state), false, Place::Before(rows)) =
+                            (batch.states, self.is_ignoring_nulls, place)
+                        {
+                            let count = &mut *(state as *mut u64);
+                            let read = |number| ring(state, number).read_unaligned();
+                            let last = shift(rows, *count, values, out, missing, read)?;
+                            let from = values.len() - last;
+                            for (number, &value) in (*count + from as u64..).zip(&values[from..]) {
+                                ring(state, number).write_unaligned(value);
+                            }
+                            *count += values.len() as u64;
+                            return Ok(());
+                        }
+                        for (row, out) in out.iter_mut().enumerate() {
+                            let state = batch.states.address(row);
+                            let count = *(state as *mut u64);
+                            *out = match place.of(count) {
+                                Some(number) if number == count => values[row],
+                                Some(number) => ring(state, number).read_unaligned(),
+                                None => missing(row)?,
+                            };
+                            ring(state, count).write_unaligned(values[row]);
+                            *(state as *mut u64) = count + is_kept[row] as u64;
+                        }
+                        Ok(())
+                    }
+                    Keep::Far(place) => {
+                        let kept = place.kept();
+                        let mut push = |state: &mut LastValues<T>, first: u64, value: T| {
+                            let LastValues { count, queue } = state;
+                            queue.reserve(first.max(count.saturating_sub(kept))..*count, heap)?;
+                            queue.write(*count, value);
+                            *count += 1;
+                            Ok(())
+                        };
+                        if let (States::One(state), false, Place::Before(rows)) =
+                            (batch.states, self.is_ignoring_nulls, place)
+                        {
+                            let state = &mut *(state as *mut LastValues<T>);
+                            let LastValues { count, queue } = *state;
+                            let last = shift(rows, count, values, out, missing, |number| {
+                                queue.read(number)
+                            })?;
+                            // when some of them leave at once, so do all before them
+                            let from = values.len() - last;
+                            let first = if from > 0 { count + from as u64 } else { 0 };
+                            state.count += from as u64;
+                            return values[from..]
+                                .iter()
+                                .try_for_each(|&value| push(state, first, value));
+                        }
+                        batch
+                            .states
+                            .for_each(values.len(), |row, state: &mut LastValues<T>| {
+                                let LastValues { count, queue } = *state;
+                                out[row] = match place.of(count) {
+                                    Some(number) if number == count => values[row],
+                                    Some(number) => queue.read(number),
+                                    None => missing(row)?,
+                                };
+                                if is_kept[row] {
+                                    push(state, 0, values[row])
+                                } else {
+                                    Ok(())
+                                }
+                            })
+                    }
+                    Keep::Nth(number) => batch.states.for_each(rows, #[inline(always)] |row, state: &mut Kept<T>| {
+                        if state.count <= number && is_kept[row] {
+                            *state = Kept { count: state.count + 1, value: values[row] };
+                            if state.count > number {
+                                take(own, row)?;
+                            }
+                        }
+                        out[row] = if state.count > number {
+                            state.value
+                        } else {
+                            missing(row)?
+                        };
+                        Ok(())
+                    }),
+                    Keep::Last => batch.states.for_each(rows, #[inline(always)] |row, state: &mut Kept<T>| {
+                        if is_kept[row] {
+                            *state = Kept { count: 1, value: values[row] };
+                        }
+                        out[row] = if state.count > 0 {
+                            state.value
+                        } else {
+                            missing(row)?
+                        };
+                        Ok(())
+                    }),
+                    Keep::Frame => {
+                        batch
+                            .states
+                            .for_each(rows, #[inline(always)] |row, state: &mut FrameValues<T>| {
+                                let Span { farthest, nearest, is_open } = *span;
+                                let FrameValues { queue, first, end, next, rows } = state;
+                                let now = times.map_or(*rows, |times| times.read(row));
+                                let entered = |queue: Queue<Entry<T>>, number| {
+                                    has_time_entered(queue.read(number).mark, now, nearest)
+                                };
+                                let left = |queue: Queue<Entry<T>>, number| {
+                                    has_time_left(queue.read(number).mark, now, farthest)
+                                };
+                                // an open frame never loses the value that it has
+                                let is_done =
+                                    matches!(*pick, Pick::Nth(number, _) if *next > number as u64);
+                                if is_kept[row] && !(is_open && is_done) {
+                                    queue.reserve(*first..*next, heap)?;
+                                    queue.write(*next, Entry { mark: now, value: values[row] });
+                                    *next += 1;
+                                    if matches!(*pick, Pick::Nth(number, _) if is_open && *next > number as u64) {
+                                        take(own, row)?;
+                                    }
+                                }
+                                while *end < *next && entered(*queue, *end) {
+                                    *end += 1;
+                                }
+                                while *first < *end && !is_open && left(*queue, *first) {
+                                    *first += 1;
+                                }
+                                let taken = match *pick {
+                                    Pick::Nth(number, _) => first.saturating_add(number as u64),
+                                    _ => {
+                                        // rows before the last one of an open frame are of no more use
+                                        *first = if is_open {
+                                            (*first).max(end.saturating_sub(1))
+                                        } else {
+                                            *first
+                                        };
+                                        end.wrapping_sub(1).max(*first)
+                                    }
+                                };
+                                out[row] = match or_else {
+                                    _ if taken < *end => queue.read(taken).value,
+                                    Missing::Own => values[row],
+                                    Missing::OwnAfterFirst if *rows > 0 => values[row],
+                                    _ => missing(row)?,
+                                };
+                                *rows += 1;
+                                Ok(())
+                            })
+                    }
+                })
+        }
+    }
+}
+
+/// Writes the results of the rows `values` of a window without a PARTITION BY, each of which
+/// takes the value `rows` rows before. `count` rows came before these, and `read` has the
+/// last of them by number. Returns how many of `values` later rows take.
+#[inline(always)]
+fn shift<T: Value>(
+    rows: u64,
+    count: u64,
+    values: &[T],
+    out: &mut [T],
+    missing: impl Fn(usize) -> KernelResult<T>,
+    read: impl Fn(u64) -> T,
+) -> KernelResult<usize> {
+    let earlier = usize::try_from(rows)
+        .unwrap_or(usize::MAX)
+        .min(values.len());
+    for (row, out) in out.iter_mut().take(earlier).enumerate() {
+        let number = (count + row as u64).checked_sub(rows);
+        *out = match number {
+            Some(number) => read(number),
+            None => missing(row)?,
+        };
+    }
+    out[earlier..].copy_from_slice(&values[..values.len() - earlier]);
+    Ok(earlier)
+}
+
+impl Step for Earlier {
+    fn clear(&mut self) {
+        self.heap.clear(true);
+    }
+
+    fn state_size(&self) -> usize {
+        with_width!(self.width, T => match self.keep {
+            Keep::Own => 0,
+            Keep::Previous => size_of_state::<Packed<T>>(),
+            Keep::Near { room, .. } => {
+                (size_of::<u64>() + room as usize * size_of::<T>()).next_multiple_of(8)
+            }
+            Keep::Far(_) => size_of_state::<LastValues<T>>(),
+            Keep::Nth(_) | Keep::Last => size_of_state::<Kept<T>>(),
+            Keep::Frame => size_of_state::<FrameValues<T>>(),
+        })
+    }
+
+    unsafe fn begin(&self, state: *mut u8) {
+        // SAFETY: forwarded to the caller. Zeros are a queue without memory, no values, and
+        // any value. A `Keep::Previous` has room for the value.
+        unsafe {
+            state.write_bytes(0, self.state_size());
+            if matches!(self.keep, Keep::Previous) {
+                state.copy_from_nonoverlapping(self.null.as_ptr(), self.width);
+            }
+        }
+    }
+
+    unsafe fn run(&mut self, batch: &Batch) -> KernelResult<()> {
+        let Some(&values) = batch.arguments.first() else {
+            return Err(KernelError::invalid("a call without its arguments"));
+        };
+        let tier = self.tier;
+        // SAFETY: forwarded to the caller, in both calls.
+        unsafe {
+            if self.is_ignoring_nulls {
+                let mark = Loop(
+                    #[inline(always)]
+                    || self.mark(values, batch.rows),
+                );
+                dispatch(tier, mark)?;
+                if let Some(failed) = batch.failed {
+                    // a value that failed would be one
+                    for (row, is_kept) in self.is_kept.iter_mut().enumerate().take(batch.rows) {
+                        *is_kept |= values.error(row, failed).is_some();
+                    }
+                }
+            }
+            with_width!(self.width, T => self.run_as::<T>(batch))
+        }
+    }
+
+    fn failures(&mut self) -> Option<&mut Failures> {
+        Some(&mut self.failures)
+    }
+}

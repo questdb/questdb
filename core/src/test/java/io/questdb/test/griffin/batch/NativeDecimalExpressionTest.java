@@ -26,12 +26,16 @@ package io.questdb.test.griffin.batch;
 
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TableWriter;
+import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.ScalarLowering;
-import io.questdb.griffin.batch.NativeExpressionLowering;
+import io.questdb.griffin.batch.expr.NativeExpressionLowering;
 import io.questdb.std.Decimal256;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
+import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -201,6 +205,11 @@ public class NativeDecimalExpressionTest extends AbstractCairoTest {
         // an operation that fails feeds others: which of the failures of a row Java raises depends on its order
         assertDecimals((rnd, t) -> {
             t.withLazyBounds();
+            // Pin an exact widening cast forwarded inside COALESCE so implicit conversion errors report the cast position.
+            t.compare(
+                    "coalesce(a_76_76 / nullif(b_19_0, 0::DECIMAL(4,2)), b_18_2::DECIMAL(30,2))",
+                    "coalesce(a_76_76, (b_18_2 / b_19_0)::DECIMAL(30,2))"
+            );
             for (int[] type : DECIMALS) {
                 final String a = column("a", type);
                 final String b = column("b", DECIMALS[rnd.nextInt(DECIMALS.length)]);
@@ -251,6 +260,29 @@ public class NativeDecimalExpressionTest extends AbstractCairoTest {
             t.assertOperations("ABS_DECIMAL", "NEG_DECIMAL", "SIGN_DECIMAL", "CEIL_DECIMAL", "FLOOR_DECIMAL", "ROUND_DECIMAL",
                     "ROUND_UP_DECIMAL", "ROUND_DOWN_DECIMAL", "ROUND_HALF_EVEN_DECIMAL");
             t.assertMessages("'round' operation failed: Overflow in rounding: result exceeds DECIMAL(N,N)");
+        });
+    }
+
+    /** The key of a CASE is stored in the digits of its values, which the WHEN values may exceed. */
+    @Test
+    public void testSwitchKeyWithFewerDigitsThanItsType() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (d1 DECIMAL(2,1), d2 DECIMAL(4,1), d3 DECIMAL(9,1), d4 DECIMAL(18,1), d5 DECIMAL(38,1), d6 DECIMAL(76,1), i INT)");
+            execute("INSERT INTO t VALUES (1.5m, 1.5m, 1.5m, 1.5m, 1.5m, 1.5m, 1), (-1m, -1m, -1m, -1m, -1m, -1m, 2),"
+                    + " (NULL, NULL, NULL, NULL, NULL, NULL, 3), (9.9m, 9.9m, 9.9m, 9.9m, 9.9m, 9.9m, 4), (0m, 0m, 0m, 0m, 0m, 0m, 5)");
+            final NativeExpressionComparison t = new NativeExpressionComparison(sqlExecutionContext, "d1, d2, d3, d4, d5, d6, i", "t");
+            for (String column : new String[]{"d1", "d2", "d3", "d4", "d5", "d6"}) {
+                final String[] keys = {column, column + "::DECIMAL(76,1)", column + "::DECIMAL(76,4)", column + "::DECIMAL(38,2)", "(" + column + " + 0m)"};
+                for (String key : keys) {
+                    t.assertValues("CASE " + key + " WHEN 1.5m THEN 1 WHEN -1 THEN 2 WHEN NULL THEN 3 ELSE 0 END", "1", "2", "3", "0", "0");
+                    // values of 11, 21 and 31 digits, which some of the keys can hold and none does
+                    t.assertValues("CASE " + key + " WHEN 10000000000 THEN 1 WHEN 100000000000000000000m THEN 2 "
+                            + "WHEN 1000000000000000000000000000000m THEN 3 WHEN 9.9m THEN 4 WHEN 0 THEN 5 END IN (1, 2, 3)", "false", "false", "false", "false", "false");
+                    t.assertValues("CASE " + key + " WHEN 10000000000 THEN 1 WHEN 100000000000000000000m THEN 2 "
+                            + "WHEN 1000000000000000000000000000000m THEN 3 WHEN 9.9m THEN 4 WHEN 0 THEN 5 ELSE 6 END", "6", "6", "6", "4", "5");
+                }
+            }
+            t.assertOperations("SWITCH");
         });
     }
 
@@ -358,6 +390,108 @@ public class NativeDecimalExpressionTest extends AbstractCairoTest {
             case 4, 5 -> rnd.nextInt(21) - 10;
             default -> rnd.nextLong() >> (64 - bits) >> rnd.nextInt(bits - 1);
         };
+    }
+
+    @Test
+    public void testCompactDecimalEndToEndAndMixedConsumers() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE t AS (
+                        SELECT
+                            timestamp_sequence('2024-01-01', 1_000_000L * (1 + (x % 3))) ts,
+                            (x % 5)::INT k,
+                            ('g' || (x % 3))::SYMBOL k2,
+                            (x % 2 = 0) flag,
+                            CASE WHEN x % 7 = 0 THEN NULL ELSE ((x - 100) * 1.25)::DECIMAL(12, 2) END a,
+                            CASE WHEN x % 11 = 0 THEN NULL ELSE ((x % 17 - 8) * 0.75)::DECIMAL(12, 2) END b,
+                            CASE WHEN x % 13 = 0 THEN NULL ELSE ((x - 50) * 10.50)::DECIMAL(15, 2) END d64
+                        FROM long_sequence(200)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            final String[] queries = {
+                    // Ungrouped SUM / AVG over compact product, sum, negation, abs, and cast
+                    "SELECT sum(a * b) sp, avg(a * b) ap, sum(a + b) ss, avg(a + b) as0, sum(-a) sn, avg(-a) an, sum(abs(a)) sa, avg(abs(a)) aa, sum(d64::DECIMAL(30, 4)) sc, avg(d64::DECIMAL(30, 4)) ac FROM t",
+                    // GROUP BY
+                    "SELECT k, sum(a * b) sp, avg(a * b) ap, sum(a + b) ss, avg(a + b) as0, sum(-a) sn, sum(abs(a)) sa, sum(d64::DECIMAL(30, 4)) sc FROM t GROUP BY k ORDER BY k",
+                    // SAMPLE BY + FILL(PREV / NULL / LINEAR on companion column)
+                    "SELECT ts, sum(a * b) sp, avg(a * b) ap, sum(k::DOUBLE) kd FROM t SAMPLE BY 5s FILL(PREV, NULL, LINEAR)",
+                    "SELECT ts, sum(a + b) ss, avg(d64::DECIMAL(30, 4)) ac FROM t SAMPLE BY 5s FILL(NULL)",
+                    "SELECT ts, sum(a * b) sp, avg(a * b) ap FROM t SAMPLE BY 5s FILL(PREV)",
+                    // GROUPING SETS
+                    "SELECT k, k2, sum(a * b) sp, avg(a + b) as0 FROM t GROUP BY GROUPING SETS ((k, k2), (k), ()) ORDER BY k, k2",
+                    // Mixed consumers: SUM + MIN + MAX, SUM + COUNT
+                    "SELECT k, sum(a * b) sp, min(a * b) mn, max(a * b) mx FROM t GROUP BY k ORDER BY k",
+                    "SELECT k, sum(a * b) sp, count(a * b) cnt, avg(a * b) ap FROM t GROUP BY k ORDER BY k",
+                    // GROUP BY a*b, ORDER BY a*b
+                    "SELECT a * b p, sum(a * b) sp, count() c FROM t GROUP BY a * b ORDER BY p",
+                    "SELECT k, a * b p FROM t ORDER BY p, k",
+                    // JOIN
+                    "SELECT sum(t1.a * t2.b) sp, avg(t1.a + t2.b) as0 FROM (SELECT k, a FROM t LIMIT 40) t1 JOIN (SELECT k, b FROM t LIMIT 40) t2 ON t1.k = t2.k",
+                    // WINDOW
+                    "SELECT k, ts, sum(a * b) OVER (PARTITION BY k ORDER BY ts) sp FROM t ORDER BY k, ts",
+                    // FILTER (WHERE ...)
+                    "SELECT k, sum(a * b) FILTER (WHERE flag) s1, avg(a * b) FILTER (WHERE NOT flag) a2, sum(d64::DECIMAL(30, 4)) FILTER (WHERE k > 1) s3 FROM t GROUP BY k ORDER BY k",
+            };
+            for (String sql : queries) {
+                assertSqlMatchesLegacy(sql);
+            }
+        });
+    }
+
+    @Test
+    public void testCompactDecimalOverflowCooldownRecoveryAndEmptyNull() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE empty_dec (k INT, a DECIMAL(18, 2), b DECIMAL(18, 2))");
+            assertSqlMatchesLegacy("SELECT sum(a * b) sp, avg(a * b) ap FROM empty_dec");
+            assertSqlMatchesLegacy("SELECT k, sum(a * b) sp, avg(a * b) ap FROM empty_dec GROUP BY k ORDER BY k");
+
+            execute("CREATE TABLE null_dec AS (SELECT (x % 4)::INT k, NULL::DECIMAL(18, 2) a, NULL::DECIMAL(18, 2) b FROM long_sequence(100))");
+            assertSqlMatchesLegacy("SELECT sum(a * b) sp, avg(a * b) ap FROM null_dec");
+            assertSqlMatchesLegacy("SELECT k, sum(a * b) sp, avg(a * b) ap FROM null_dec GROUP BY k ORDER BY k");
+
+            // Span >20 batches (45_000 rows): compact early batches, overflow batch at row 5000 forcing
+            // wide fallback + 16-batch cooldown, and later batches recovering back to compact.
+            execute("""
+                    CREATE TABLE big_dec AS (
+                        SELECT
+                            (x % 7)::INT k,
+                            CASE
+                                WHEN x = 5_000 THEN 100000000000.00m
+                                WHEN x % 97 = 0 THEN NULL::DECIMAL(18, 2)
+                                ELSE ((x % 200 - 100) * 0.25)::DECIMAL(18, 2)
+                            END a,
+                            CASE
+                                WHEN x = 5_000 THEN 100000000000.00m
+                                WHEN x % 101 = 0 THEN NULL::DECIMAL(18, 2)
+                                ELSE ((x % 50 - 25) * 0.50)::DECIMAL(18, 2)
+                            END b
+                        FROM long_sequence(45_000)
+                    )
+                    """);
+            assertSqlMatchesLegacy("SELECT sum(a * b) sp, avg(a * b) ap, sum(a + b) ss FROM big_dec");
+            assertSqlMatchesLegacy("SELECT k, sum(a * b) sp, avg(a * b) ap, sum(-a) sn, sum(abs(a)) sa FROM big_dec GROUP BY k ORDER BY k");
+            assertSqlMatchesLegacy("SELECT k, sum(a * b) sp, min(a * b) mn FROM big_dec GROUP BY k ORDER BY k");
+        });
+    }
+
+    private void assertSqlMatchesLegacy(String sql) throws Exception {
+        final StringSink expected = new StringSink();
+        final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+        TestUtils.printSql(engine, sqlExecutionContext, sql, expected);
+        sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+        try (RecordCursorFactory factory = select(sql)) {
+            // Run twice to exercise kept-operator reuse alongside first-run execution.
+            for (int run = 0; run < 2; run++) {
+                final StringSink actual = new StringSink();
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    println(factory.getMetadata(), cursor, actual);
+                }
+                TestUtils.assertEquals(sql + " (run " + run + ")", expected, actual);
+            }
+        } finally {
+            sqlExecutionContext.setQueryEngine(previousEngine);
+        }
     }
 
     private void assertDecimals(DecimalTest test) throws Exception {

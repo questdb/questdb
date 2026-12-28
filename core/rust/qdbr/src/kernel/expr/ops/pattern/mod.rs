@@ -32,5 +32,5 @@
 pub(super) mod like;
 
 mod case;
-mod search;
+pub(in crate::kernel::expr) mod search;
 mod segments;

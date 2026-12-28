@@ -217,6 +217,11 @@ public class HttpQueryRuntimeHandoffTest extends AbstractBootstrapTest {
                 final AtomicBoolean isPeerLate = new AtomicBoolean();
                 TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
                     @Override
+                    public boolean canReadAhead() {
+                        return true;
+                    }
+
+                    @Override
                     public boolean onGet(Record record, int count) {
                         final Thread current = Thread.currentThread();
                         if (first.compareAndSet(null, current)) {

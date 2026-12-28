@@ -31,24 +31,30 @@
 //! whether a text has a match needs no groups, so the automaton starts there.
 
 use crate::allocator::{AcVec, QdbAllocator};
-use crate::kernel::error::KernelResult;
+use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::ops::regex::automaton::{self, Automaton, Form, Goal};
+use crate::kernel::expr::ops::regex::direct::Direct;
 use crate::kernel::expr::ops::regex::machine::{Found, Machine};
 use crate::kernel::expr::ops::regex::program::Program;
 use crate::kernel::expr::ops::regex::syntax::{parse, Names, ParseError, Tree};
 use crate::kernel::expr::ops::regex::text::{Bytes, Text, Units};
 use crate::kernel::expr::ops::text::utf;
+use crate::kernel::expr::pieces::MAX_EFFORT;
+use crate::kernel::expr::services::Services;
 use crate::kernel::expr::view::{Encoding, Utf16};
+use crate::kernel::lists::{Excess, Renew};
+use crate::kernel::simd::{Simd as Isa, Tier};
 use alloc_checked::claim::Claim;
 use regex_automata::util::captures::Captures;
 use regex_automata::{meta, Input};
 
 type Unit16 = [u8; 2];
 
-/// The steps the backtracking matcher takes at most for the rows of a batch
-/// that need more than their length explains: seconds of work. Java has no
-/// limit, and a query cannot end it.
-pub const MAX_STEPS: u64 = if cfg!(test) { 1 << 16 } else { 1 << 31 };
+/// The steps the backtracking matcher takes at most for a text that needs more than its
+/// length explains: a second or two of work, for which a cancelled query waits at most, as
+/// it ends between two calls, and a call ends soon after [`MAX_EFFORT`]. Java has no limit,
+/// and there neither a cancel nor a timeout ends a match.
+pub const MAX_STEPS: u64 = if cfg!(test) { 1 << 16 } else { 1 << 27 };
 
 /// A pattern, for all states that run it.
 pub struct Regex {
@@ -127,6 +133,12 @@ impl Regex {
         })
     }
 
+    /// Whether the compiled regex uses the linear-time automaton (never hits step limits).
+    #[inline(always)]
+    pub fn has_automaton(&self) -> bool {
+        self.automaton.is_some()
+    }
+
     /// Lets every match have its places in UTF-16.
     pub fn read_units(&mut self) {
         self.automaton = None;
@@ -136,10 +148,12 @@ impl Regex {
 
 /// What a state needs to match a [`Regex`].
 pub struct Matcher {
+    tier: Tier,
     machine: Machine,
-    /// What the automaton needs, once it ran.
+    /// What the automaton needs, once it ran: the making of it takes the time of
+    /// thousands of texts that the table of a small pattern answers.
     cache: Option<(meta::Cache, Captures)>,
-    /// Whether the automaton takes the texts of the batch.
+    /// Whether the automaton takes the texts of the piece.
     runs_automaton: bool,
     charge: Charge,
     /// The text of a row as an engine reads it.
@@ -181,6 +195,7 @@ impl Matcher {
     pub fn new(regex: &Regex) -> Self {
         let allocator = &regex.charge.allocator;
         Self {
+            tier: Tier::detect(),
             machine: Machine::new(allocator),
             cache: None,
             runs_automaton: false,
@@ -190,8 +205,23 @@ impl Matcher {
         }
     }
 
-    /// Starts a batch.
-    pub fn begin(&mut self, regex: &Regex) {
+    /// Releases per-execution matcher state and frees reusable buffers while `excess` asks.
+    pub fn renew(&mut self, excess: &mut Excess) {
+        self.machine.renew(excess);
+        self.units.renew(excess);
+        self.bytes.renew(excess);
+        self.runs_automaton = false;
+        if let Some((cache, _)) = &self.cache {
+            if excess.takes(cache.memory_usage()) {
+                self.cache = None;
+                let _ = self.charge.set(0);
+            }
+        }
+    }
+
+    /// Starts the rows of a piece, which run on `tier`.
+    pub fn begin(&mut self, regex: &Regex, tier: Tier) {
+        self.tier = tier;
         self.machine.allow(MAX_STEPS);
         self.runs_automaton = false;
         if regex.is_test {
@@ -199,19 +229,43 @@ impl Matcher {
         }
     }
 
-    /// Lets the automaton take the rest of the batch, from the text on that ran
-    /// out of steps. Returns whether that changes anything.
-    pub fn run_automaton(&mut self, regex: &Regex) -> bool {
-        let Some(Automaton { regex, .. }) = &regex.automaton else {
-            return false;
-        };
-        self.cache
-            .get_or_insert_with(|| (regex.create_cache(), regex.create_captures()));
-        !std::mem::replace(&mut self.runs_automaton, true)
+    /// Starts the text of `row`. A piece whose rows before took their share of the work of a
+    /// call [ends](KernelError::cut) there.
+    #[inline(always)]
+    pub fn begin_row(&self, row: usize) -> KernelResult<()> {
+        check_effort(self.machine.taken(), row)
     }
 
-    /// Ends a batch.
-    pub fn end(&mut self) -> KernelResult<()> {
+    /// Starts the rows of a piece, as [`Self::begin`], for a pattern that needs no stack:
+    /// returns what takes `group` out of the first match of a text.
+    pub fn taker<'a>(
+        &'a mut self,
+        regex: &'a Regex,
+        group: Group,
+    ) -> KernelResult<Option<Taker<'a>>> {
+        let program = &regex.program;
+        let Some(direct) = &program.direct else {
+            return Ok(None);
+        };
+        self.machine.allow(MAX_STEPS);
+        let (slots, steps) = self.machine.slots(program)?;
+        Ok(Some(Taker {
+            direct,
+            slots,
+            steps,
+            group: group.index as usize * 2,
+        }))
+    }
+
+    /// Lets the automaton take the rest of the piece, from the text on that ran
+    /// out of steps. Returns whether that changes anything.
+    pub fn run_automaton(&mut self, regex: &Regex) -> bool {
+        regex.automaton.is_some() && !std::mem::replace(&mut self.runs_automaton, true)
+    }
+
+    /// Ends a piece, and adds its steps to the effort of the evaluation.
+    pub fn end(&mut self, services: &Services) -> KernelResult<()> {
+        services.spend(self.machine.taken());
         let memory = |(cache, _): &(meta::Cache, Captures)| cache.memory_usage();
         self.charge.set(self.cache.as_ref().map_or(0, memory))
     }
@@ -260,12 +314,12 @@ impl Matcher {
         regex: &'a Regex,
         subject: Subject<'a>,
     ) -> KernelResult<Option<Matches<'a>>> {
-        let Self { machine, cache, runs_automaton, units, bytes, .. } = self;
+        let Self {
+            machine, cache, runs_automaton, units, bytes, tier, ..
+        } = self;
         let program = &regex.program;
         let automaton = regex.automaton.as_ref();
-        if let (true, Some(automaton), Some((cache, captures))) =
-            (*runs_automaton, automaton, cache)
-        {
+        if let (true, Some(automaton)) = (*runs_automaton, automaton) {
             let form = match subject {
                 Subject::Bytes(_) => Form::Bytes,
                 _ => Form::Chars,
@@ -279,6 +333,8 @@ impl Matcher {
             if let Some((text, is_ascii)) = encoded {
                 if automaton.guard.admits(text, is_ascii, form) {
                     let regex = &automaton.regex;
+                    let (cache, captures) = cache
+                        .get_or_insert_with(|| (regex.create_cache(), regex.create_captures()));
                     let engine = Engine::Automaton { regex, cache, captures, text, form };
                     return Ok(Some(Matches { program, engine, from: 0 }));
                 }
@@ -300,8 +356,50 @@ impl Matcher {
             Source::Bytes(text) => text.len(),
         };
         machine.reset(len, automaton.is_some() && !*runs_automaton);
-        let engine = Engine::Machine { machine, text };
+        let engine = Engine::Machine { machine, text, tier: *tier };
         Ok(Some(Matches { program, engine, from: 0 }))
+    }
+}
+
+/// Ends a piece at `row`, see [`Matcher::begin_row`], when the rows before took `steps`.
+#[inline(always)]
+fn check_effort(steps: u64, row: usize) -> KernelResult<()> {
+    if steps < MAX_EFFORT {
+        Ok(())
+    } else {
+        Err(KernelError::cut(row))
+    }
+}
+
+/// See [`Matcher::taker`].
+pub struct Taker<'a> {
+    direct: &'a Direct,
+    slots: &'a mut [u32],
+    /// The steps of the piece.
+    steps: &'a mut u64,
+    /// The slot where the group starts.
+    group: usize,
+}
+
+impl Taker<'_> {
+    /// See [`Matcher::begin_row`].
+    #[inline(always)]
+    pub fn begin_row(&self, row: usize) -> KernelResult<()> {
+        check_effort(*self.steps, row)
+    }
+
+    /// Where the first match of `text` has the group, or `None` without a match.
+    #[inline(always)]
+    pub fn take<S: Isa>(&mut self, simd: S, text: &[u8]) -> Option<(usize, usize)> {
+        *self.steps += Direct::steps(text.len());
+        let end = self.direct.find(simd, Bytes(text), self.slots)?;
+        if self.group == 0 {
+            return Some((0, end));
+        }
+        match self.slots.get(self.group..self.group + 2) {
+            Some(&[start, end]) => Some((start as usize, end as usize)),
+            _ => None,
+        }
     }
 }
 
@@ -316,6 +414,7 @@ enum Engine<'a> {
     Machine {
         machine: &'a mut Machine,
         text: Source<'a>,
+        tier: Tier,
     },
 }
 
@@ -367,11 +466,11 @@ impl<'a> Matches<'a> {
                     };
                 }
             }
-            Engine::Machine { machine, text } => {
+            Engine::Machine { machine, text, tier } => {
                 let program = self.program;
                 let found = match *text {
-                    Source::Units(text) => machine.find(program, Units(text), self.from)?,
-                    Source::Bytes(text) => machine.find(program, Bytes(text), self.from)?,
+                    Source::Units(text) => machine.find(*tier, program, Units(text), self.from)?,
+                    Source::Bytes(text) => machine.find(*tier, program, Bytes(text), self.from)?,
                 };
                 match (found, machine.group(0)) {
                     (Ok(true), Some((start, end))) => self.from = end + (start == end) as usize,

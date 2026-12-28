@@ -41,10 +41,10 @@ import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.JoinInput;
-import io.questdb.griffin.plan.logical.JoinOrderHints;
 import io.questdb.griffin.plan.logical.LimitPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.OutputSchema;
+import io.questdb.griffin.plan.logical.PlanHints;
 import io.questdb.griffin.plan.logical.PlanNodePools;
 import io.questdb.griffin.plan.logical.PlanReadIds;
 import io.questdb.griffin.plan.logical.PlanStage;
@@ -91,6 +91,8 @@ public final class SqlOptimiser implements Mutable {
     private final WrittenOrderReduction outerJoinReduction;
     private final OperatorPlanning operatorPlanning;
     private final ObjList<OptimiserPass> passes = new ObjList<>(16);
+    private final RuntimeFilterCatalog runtimeFilterCatalog = new RuntimeFilterCatalog();
+    private final RuntimeFilterPlanning runtimeFilterPlanning;
     private final ColumnExpression tmpColumn = new ColumnExpression();
     private final IntIntHashMap tmpColumnMap = new IntIntHashMap();
     private final ObjList<BoundExpression> tmpConjuncts = new ObjList<>();
@@ -105,6 +107,7 @@ public final class SqlOptimiser implements Mutable {
     private final OutputSchema tmpSchema;
     private final ObjList<JoinInput> tmpSteps = new ObjList<>();
     private final WindowCallMerge windowCallMerge;
+    private long passClearCount;
     private PlanStage reachedStage;
     private final PlanVisitor stageMarks = plan -> {
         plan.setStage(reachedStage);
@@ -129,7 +132,7 @@ public final class SqlOptimiser implements Mutable {
             CallBinder callBinder,
             TableFunctionSources functionSources,
             PlanTables planTables,
-            JoinOrderHints joinOrderHints
+            PlanHints planHints
     ) {
         this.columnIds = temporaries.ids;
         final IntList tmpIndexes = temporaries.indexes;
@@ -143,7 +146,7 @@ public final class SqlOptimiser implements Mutable {
         this.tmpSchema = temporaries.scope;
         final IntIntHashMap substitution = temporaries.idMap;
         final UniqueColumnNames takenNames = temporaries.uniqueNames;
-        context = new OptimiserContext(rewriter, callBinder, functionSources, planNodes, planTables, joinOrderHints, characterStore);
+        context = new OptimiserContext(rewriter, callBinder, functionSources, planNodes, planTables, planHints, characterStore);
         nullRowEvaluator = new NullRowEvaluator(context);
         final ObjectPool<ConstantExpression> constants = planNodes.constants;
         final ObjectPool<FilterPlan> filters = planNodes.filters;
@@ -153,6 +156,9 @@ public final class SqlOptimiser implements Mutable {
         final ColumnReads columnReads = new ColumnReads();
         final LogicalPlanCopier copier = new LogicalPlanCopier(context, planNodes, new IntIntHashMap());
         passes.add(new SampleByLowering(context, planNodes, characterStore, takenNames));
+        final KeyColumns keyColumns = new KeyColumns(context, nullRowEvaluator, characterStore, takenNames);
+        // The order of a join follows its keys.
+        passes.add(new JoinKeyProjection(context, planNodes, keyColumns));
         final JoinOrdering joinOrdering = new JoinOrdering(context, columnReads, filters, new JoinOrderSolver(context, planNodes, columnIds, tmpIndexes, tmpValues, tmpSlaveKeys, tmpKeys,
                 tmpOrder, tmpPending, temporaries.readyInputs, temporaries.joinChildren, temporaries.joinChildrenPool, temporaries.joinTypes,
                 temporaries.joinDependencies, temporaries.longs), tmpConjuncts);
@@ -163,12 +169,23 @@ public final class SqlOptimiser implements Mutable {
         outerJoinReduction = new WrittenOrderReduction(context, joinOrdering, filterPushdown);
         final ProjectionMerge projectionMerge = new ProjectionMerge(context, tmpProjectionIds);
         passes.add(new LateralBodySimplification(filterPushdown, projectionMerge));
+        final JoinRegrouping joinRegrouping = new JoinRegrouping(context, planNodes.joins, planNodes.joinInputs, filters);
+        // Decorrelation keys a sub-query on the columns that equal one of the row outside.
+        passes.add(new CorrelationKeyProjection(context, planNodes, joinRegrouping, keyColumns));
         passes.add(new Decorrelation(context, planNodes, copier, characterStore, tmpConjuncts, tmpIndexes, tmpValues,
                 tmpKeys, tmpSlaveKeys, tmpOrder, tmpPending, tmpPairs, tmpPlans, tmpSchema, tmpSteps, substitution, tmpColumnMap, takenNames, planReadIds));
         passes.add(new SumNormalisation(context, characterStore, takenNames, tmpKeys, columnIds, substitution, tmpSlaveKeys, tmpIndexes, tmpValues));
         passes.add(new AggregateRewrite(context, projectionMerge, tmpProjection, tmpColumn, tmpKeys));
         passes.add(filterPushdown);
         passes.add(new NullExtendedFilterCopy(context, filterPushdown, nullRowEvaluator, filters));
+        // The passes that follow the hints of a join move the conditions that pushdown left on its steps.
+        // A window reads the join of the tables that a sub-query shares with the query before shaping nests any of them.
+        passes.add(new WindowRewrite(context, planNodes, joinRegrouping, characterStore, takenNames));
+        passes.add(new JoinShaping(context, joinRegrouping));
+        // Shaping joins the tables that a place_group_by hint names into one input.
+        passes.add(new PartialAggregation(context, planNodes, nullRowEvaluator, characterStore, takenNames));
+        // Lowering builds joins, whose inputs the passes after it reduce and place.
+        passes.add(new SetOperationLowering(context, planNodes));
         // Reduction reads the inputs placement filtered, before inlining copies the reads it can build again.
         passes.add(new SemiJoinReduction(context, planNodes));
         // Inlining copies a source after placement moved its filters into it.
@@ -177,19 +194,34 @@ public final class SqlOptimiser implements Mutable {
         passes.add(new SemiJoinPlacement(context));
         // Nesting comes before pruning, which fills the read sets of the join steps that nesting builds.
         passes.add(new JoinNesting(context, planNodes.joins, planNodes.joinInputs, filters));
+        // The steps before the one that gets a key nest, in the order that every pass before this one gave them.
+        passes.add(new StepKeyProjection(context, joinRegrouping, keyColumns));
+        passes.add(new WindowCallReduction(context, planNodes, tmpIndexes));
         // Window calls merge before pruning drops the columns a merge leaves unread.
         windowCallMerge = new WindowCallMerge(context, tmpPlans, tmpPlanPath, tmpIndexes, substitution, tmpOrder, tmpPairs, tmpColumnMap);
         passes.add(windowCallMerge);
+        // Sharing takes over a sub-query that a single expression reads.
+        passes.add(new SubqueryMerge(context));
+        // Sharing meets the plans of the statement with every column that its sub-queries, optimised already, may read.
+        passes.add(new SubplanSharing(context, planNodes));
+        // A projection of the arguments of an aggregate comes before pruning, which drops the columns it alone reads.
+        passes.add(new SymbolArgumentProjection(context, characterStore, takenNames));
+        passes.add(new WindowJoinDecomposition(configuration, context, planNodes, characterStore, takenNames));
         passes.add(new ColumnPruning(context, aggregateInputOrder, projectionMerge, columnReads, tmpExpressions, projects, tmpIndexes, tmpValues,
                 columnIds, tmpPlans, tmpPlanPath, tmpSchema));
         passes.add(projectionMerge);
+        passes.add(new ValueListMerge(context));
         // The endpoint LIMIT reads the input that the merge leaves, a table read through at most a filter.
-        passes.add(new TimestampEndpointLimit(constants, limits, sorts));
-        passes.add(new NegativeLimitReversal(constants, sorts, tmpIndexes, tmpPlans));
+        passes.add(new EndpointLimit(context, constants, limits));
+        passes.add(new NegativeLimitReversal(context, aggregateInputOrder, constants, limits, sorts, tmpIndexes, tmpPlans));
         passes.add(new GuardedReadSplit(configuration, context, planNodes, copier));
-        passes.add(new OrderPlanning(configuration, functionFactoryCache, columnIds));
+        passes.add(new CommonSubexpressionElimination(context, projects, characterStore, takenNames));
+        // Order planning pushes the order that these sorts ask for down to the scans.
+        passes.add(new TimeOrder(context));
+        passes.add(new OrderPlanning(context, configuration, functionFactoryCache, columnIds));
         operatorPlanning = new OperatorPlanning(configuration, context, planNodes);
         accessPathPlanning = new AccessPathPlanning(configuration, context, operatorPlanning, tmpConjuncts, tmpExpressions, tmpKeys, tmpValues);
+        runtimeFilterPlanning = new RuntimeFilterPlanning(context, runtimeFilterCatalog);
     }
 
     /**
@@ -215,6 +247,21 @@ public final class SqlOptimiser implements Mutable {
         return outerJoinReduction;
     }
 
+    /**
+     * Returns the runtime filter catalog planned by {@link RuntimeFilterPlanning} during {@link #planAccessPaths}.
+     */
+    public RuntimeFilterCatalog getRuntimeFilterCatalog() {
+        return runtimeFilterCatalog;
+    }
+
+    /**
+     * How often the passes gave up their state, over the life of the optimiser.
+     */
+    @TestOnly
+    public long getPassClearCount() {
+        return passClearCount;
+    }
+
     @TestOnly
     public long getTransitiveJoinStepCount() {
         return filterPushdown.getTransitiveJoinStepCount();
@@ -233,10 +280,13 @@ public final class SqlOptimiser implements Mutable {
      * statement consuming the plan requires its designated timestamp.
      */
     public LogicalPlan optimise(LogicalPlan root, boolean isTimestampRequired, SqlExecutionContext executionContext) throws SqlException {
-        clearPasses();
+        if (context.hasRun()) {
+            clearPasses();
+        }
         context.of(executionContext, isTimestampRequired);
         final PlanVerifier activeVerifier = verifier();
         if (activeVerifier != null) {
+            activeVerifier.setBatchEngine(executionContext.getQueryEngine() == QueryEngine.BATCH);
             reachStage(activeVerifier, root, PlanStage.BOUND, BINDING);
         }
         LogicalPlan plan = root;
@@ -274,6 +324,7 @@ public final class SqlOptimiser implements Mutable {
                 activeVerifier.verifySharedSources(subqueryRoot, hasSharedSources);
             }
         }
+        runtimeFilterPlanning.plan(root, accessPathPlanning.getSubqueries());
     }
 
     /**
@@ -282,10 +333,14 @@ public final class SqlOptimiser implements Mutable {
      * before it binds the statement, when it empties the plan-node pools.
      */
     public void reset() {
-        clearPasses();
-        accessPathPlanning.clear();
-        operatorPlanning.clear();
-        context.clear();
+        if (context.hasRun()) {
+            clearPasses();
+            accessPathPlanning.clear();
+            operatorPlanning.clear();
+            runtimeFilterPlanning.clear();
+            runtimeFilterCatalog.clear();
+            context.clear();
+        }
         reachedStage = null;
         if (verifier != null) {
             verifier.clear();
@@ -317,6 +372,7 @@ public final class SqlOptimiser implements Mutable {
     }
 
     private void clearPasses() {
+        passClearCount++;
         tmpColumn.clear();
         tmpColumnMap.clear();
         tmpConjuncts.clear();

@@ -45,7 +45,7 @@ import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.ScalarLowering;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.batch.HostFunctionFactory;
+import io.questdb.griffin.batch.expr.HostFunctionFactory;
 import io.questdb.griffin.batch.BatchRecordCursorFactory;
 import io.questdb.griffin.engine.functions.IntFunction;
 import io.questdb.griffin.engine.functions.RecordFreeFunctionFactory;
@@ -320,14 +320,12 @@ public class ScalarLoweringTest extends AbstractCairoTest {
                     WHERE r.v = $1
                     ORDER BY l.k, r.v
                     """;
-            // GROUP BY over LEFT JOIN marks the join fusible (isFrameReadRequired = true), so GuardedReadSplit keeps
-            // the unguarded v > 0 conjunct together with guarded_filter(eager_and(...), r.v + 0 = $1) and
-            // guarded_filter(eager_and(...), r.ts >= $2) in one FilterPlan, exercising forBatch, filterSelected,
-            // PASS_ALL.filterSelected, and eager_and guard failure handling.
+            // The same read keeps the unguarded v > 0 conjunct together with guarded_filter(eager_and(...), r.v + 0 <= $2)
+            // and guarded_filter(eager_and(...), r.ts >= $1) in one FilterPlan, also where the guard fails.
             final String compositeSql = """
                     SELECT l.k, sum(r.v) AS v
                     FROM gf_l l
-                    LEFT JOIN (SELECT k, v, ts FROM gf_r WHERE v > 0) r ON l.k = r.k
+                    LEFT JOIN (SELECT * FROM (SELECT k, v, ts FROM gf_r ORDER BY ts LIMIT 10) WHERE v > 0) r ON l.k = r.k
                     WHERE r.v + 0 <= $2 AND r.ts >= $1
                     GROUP BY l.k
                     ORDER BY l.k
@@ -436,11 +434,14 @@ public class ScalarLoweringTest extends AbstractCairoTest {
                         (2, 'c', 30, '2024-01-03T00:00:00.000000Z')
                     """);
             // The filter would drop rows of gr_r before the join, which may add rows the join NULL-extends: only an
-            // execution whose filter rejects such a row reads gr_r through it. The guard of the second query waits.
+            // execution whose filter rejects such a row reads gr_r through it. The guard of the second query waits. The
+            // operator that legacy fuses the GROUP BY of the third into reads one scan, so only batch splits it.
             final String[] queries = {
                     "SELECT l.k, r.s, r.v FROM gr_l l LEFT JOIN gr_r r ON l.k = r.k WHERE r.ts >= $1 ORDER BY l.k, r.v",
                     "SELECT l.k, r.s, r.v FROM gr_l l LEFT JOIN gr_r r ON l.k = r.k"
                             + " WHERE r.ts >= CASE WHEN wait_wal_table('gr_r') THEN $1::TIMESTAMP END ORDER BY l.k, r.v",
+                    "SELECT l.k, first(r.s) s, sum(r.v) v FROM gr_l l LEFT JOIN (SELECT * FROM gr_r WHERE v > 0) r ON l.k = r.k"
+                            + " WHERE r.ts >= $1 GROUP BY l.k ORDER BY l.k",
             };
             final String[][] executions = {
                     {"2024-01-02T00:00:00.000000Z", "k\ts\tv\n1\tb\t20\n2\tc\t30\n"},
@@ -462,11 +463,13 @@ public class ScalarLoweringTest extends AbstractCairoTest {
                         bindVariableService.setStr(0, executions[0][0]);
                         rows.clear();
                         TestUtils.printSql(compiler, sqlExecutionContext, "EXPLAIN " + queries[i], rows);
-                        TestUtils.assertContains(rows, "Conditional Filter");
+                        if (i < 2 || mode == QueryEngine.BATCH) {
+                            TestUtils.assertContains(rows, "Conditional Filter");
+                        }
                         try (RecordCursorFactory factory = select(queries[i])) {
                             for (String[] execution : executions) {
                                 bindVariableService.setStr(0, execution[0]);
-                                final boolean isFailing = i == 0 && "not-a-timestamp".equals(execution[0]);
+                                final boolean isFailing = i != 1 && "not-a-timestamp".equals(execution[0]);
                                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                                     rows.clear();
                                     CursorPrinter.println(cursor, factory.getMetadata(), rows);
@@ -485,6 +488,58 @@ public class ScalarLoweringTest extends AbstractCairoTest {
                 bindVariableService.clear();
             }
         });
+    }
+
+    @Test
+    public void testGuardedReadRunsInDrivers() throws Exception {
+        final TestWorkerPool pool = new TestWorkerPool(4, WorkerPoolMode.FIBER_HOST);
+        assertMemoryLeak(() -> TestUtils.execute(pool, (db, compiler, context) -> {
+            db.execute("CREATE TABLE l AS (SELECT x::INT k, 'l' || x % 7 n FROM long_sequence(2_000))", context);
+            db.execute("""
+                    CREATE TABLE r AS (
+                        SELECT (x % 1_900)::INT k, ('s' || x % 11)::SYMBOL s, x v, timestamp_sequence('2024-01-01', 2_000_000) ts
+                        FROM long_sequence(300_000)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """, context);
+            // the guarded read is the input that the drivers build in the first query and the one they probe in the second
+            final String[] queries = {
+                    "SELECT r.s, count() c, sum(r.v) v, sum(l.k) k FROM l LEFT JOIN r ON l.k = r.k WHERE r.ts >= $1 GROUP BY r.s ORDER BY r.s",
+                    "SELECT r.s, count() c, sum(r.v) v, sum(l.k) k FROM r RIGHT JOIN l ON l.k = r.k AND r.v % 3 != 0 WHERE r.ts >= $1 GROUP BY r.s ORDER BY r.s",
+            };
+            // some rows, those of the unmatched keys alone, every row, some again, and none
+            final String[] bounds = {"2024-01-04T10:00:00.000000Z", null, "2023-01-01T00:00:00.000000Z", "2024-01-07T00:00:00.000000Z", "2025-01-01T00:00:00.000000Z"};
+            final BindVariableService binds = context.getBindVariableService();
+            final StringSink expected = new StringSink();
+            final StringSink actual = new StringSink();
+            for (String query : queries) {
+                binds.setStr(0, bounds[0]);
+                context.setQueryEngine(QueryEngine.BATCH);
+                actual.clear();
+                TestUtils.printSql(compiler, context, "EXPLAIN " + query, actual);
+                final String plan = actual.toString();
+                final int guarded = plan.indexOf("Conditional Filter");
+                Assert.assertTrue(plan, guarded > 0);
+                // the drivers of the join read the rows of either read themselves
+                Assert.assertTrue(plan, plan.substring(guarded, plan.indexOf('\n', guarded)).endsWith(" 4 |"));
+                final String below = plan.substring(guarded, plan.indexOf("guard: "));
+                TestUtils.assertNotContains(below, "Gather");
+                TestUtils.assertNotContains(below, "Round Robin");
+                try (RecordCursorFactory factory = compiler.compile(query, context).getRecordCursorFactory()) {
+                    for (String bound : bounds) {
+                        binds.setStr(0, bound);
+                        context.setQueryEngine(QueryEngine.LEGACY);
+                        expected.clear();
+                        TestUtils.printSql(compiler, context, query, expected);
+                        context.setQueryEngine(QueryEngine.BATCH);
+                        actual.clear();
+                        try (RecordCursor cursor = factory.getCursor(context)) {
+                            CursorPrinter.println(cursor, factory.getMetadata(), actual);
+                        }
+                        TestUtils.assertEquals(query + " from " + bound, expected, actual);
+                    }
+                }
+            }
+        }, configuration, LOG));
     }
 
     @Test
@@ -551,9 +606,10 @@ public class ScalarLoweringTest extends AbstractCairoTest {
             }
         });
 
-        // Exercise the parallel ProbeSegmentPlanner + UnmatchedRows (both HashProbe and BlockJoin)
+        // Exercise parallel probes and UnmatchedRows, with and without an equality,
         // and parallel stream-ordered Aggregate (OrderedMap shards + backward stream sort) on 4 workers.
         assertMemoryLeak(() -> TestUtils.execute(new TestWorkerPool(4, WorkerPoolMode.FIBER_HOST), (db, compiler, context) -> {
+            db.getBatchTestHooks().setSmallDataShared(true);
             db.execute("CREATE TABLE prj_a (k INT, sym SYMBOL, vk VARCHAR, c8 SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR BYPASS WAL", context);
             db.execute("CREATE TABLE prj_b (k INT, sym SYMBOL, vk VARCHAR, c0 INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR BYPASS WAL", context);
             db.execute("""
@@ -1235,6 +1291,7 @@ public class ScalarLoweringTest extends AbstractCairoTest {
             for (int i = 0, n = binds.size(); i < n; i++) {
                 binds.getQuick(i).set(bindVariableService, i);
             }
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setQueryEngine(queryEngine);
             try (RecordCursorFactory factory = compile(queryEngine)) {
                 if (factory == null) {
@@ -1253,7 +1310,7 @@ public class ScalarLoweringTest extends AbstractCairoTest {
                 // legacy's own failures, which the batch engine reproduces
                 return "error " + e.getClass().getSimpleName() + ": " + e.getMessage() + '\n';
             } finally {
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                sqlExecutionContext.setQueryEngine(previousEngine);
                 bindVariableService.clear();
             }
         }

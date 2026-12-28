@@ -36,9 +36,9 @@
 //! each row. A pattern of digits has no other parts.
 
 use std::marker::PhantomData;
-use std::simd::cmp::SimdPartialOrd;
+use std::simd::cmp::{SimdPartialEq, SimdPartialOrd};
 use std::simd::num::{SimdInt, SimdUint};
-use std::simd::Simd;
+use std::simd::{Select, Simd};
 use std::sync::Arc;
 
 use crate::kernel::error::{KernelError, KernelResult};
@@ -53,7 +53,7 @@ use crate::kernel::expr::ops::time::pattern::{
 };
 use crate::kernel::expr::ops::time::rows::Chunks;
 use crate::kernel::expr::ops::time::scalar::{Date, Millis, Scale};
-use crate::kernel::expr::registry::Cx;
+use crate::kernel::expr::registry::{text_arena, Cx};
 use crate::kernel::expr::vector::{PerRow, Sel, Vector};
 use crate::kernel::expr::view::{Encoding, Utf16, Utf8, View};
 use crate::kernel::simd::{dispatch, Simd as Isa, SimdTask};
@@ -471,7 +471,7 @@ fn names_of(locale: &Locale, name: Name) -> &Names {
 
 struct Print<'a, 'c, S, E> {
     printer: &'a Printer<S>,
-    cx: &'a Cx<'c>,
+    cx: &'a mut Cx<'c>,
     instants: &'a Vector,
     out: &'a mut Vector,
     encoding: PhantomData<E>,
@@ -490,7 +490,8 @@ impl<S: PrintScale, E: Ink> SimdTask for Print<'_, '_, S, E> {
         } else {
             (cx.rows, cx.sel)
         };
-        let (views, arena) = out.views(rows)?;
+        let views = out.dense::<View>(rows)?;
+        let arena = text_arena(&mut cx.texts)?;
         let mut chunks = Chunks::<i64, ROWS>::new(sel, 0);
         while chunks.next(
             #[inline(always)]
@@ -882,6 +883,9 @@ impl PrintScale for Millis {
     fn fields(instants: V<i64>, needs: Needs, fields: &mut Fields, at: usize) {
         const SHIFT: u32 = Millis::DAY.trailing_zeros();
         let limit = splat(MAX_VECTOR_DAY * Self::DAY);
+        // a NULL prints nothing, and must not send its vector the long way
+        let is_null = instants.simd_eq(splat(LONG_NULL));
+        let instants = is_null.select(splat(0), instants);
         if (instants.simd_lt(limit) & instants.simd_gt(-limit)).all() {
             // as calendar::split
             let sign = instants >> splat(63);

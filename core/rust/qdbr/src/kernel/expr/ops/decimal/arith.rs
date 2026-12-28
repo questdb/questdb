@@ -29,28 +29,44 @@
 //! its kernel checks nothing. Only a type at the most digits a decimal has
 //! can lack the room; its kernel then checks each row and fails with the
 //! message of Java's `Decimal256`.
+//!
+//! The digits of the factors pick the multiplication. The times are those of a
+//! row on an Apple M4 Pro, the instructions those of the loop on AVX2:
+//!
+//! - Factors of 9 digits: 32 by 32 bits to 64, one instruction for two or more
+//!   rows; 0.20 ns, 2.0 instructions.
+//! - A product of 18 digits: 64 bits by 64, which only AVX-512 has. NEON computes
+//!   it in 0.31 ns from halves and the scalar registers in 0.28, which is too
+//!   little to give up the vectors of the other tiers; 3.8 instructions.
+//! - A product of 38 digits: 64 by 64 bits to 128. The scalar registers take two
+//!   instructions for it, 0.4 ns with NULL; vectors of four rows or more take
+//!   four products of halves, 9.6 instructions a row against 12 to 16.
+//! - Wider products take four multiplications of halves in scalar registers, with
+//!   their signs: 128 by 64 bits in 0.65 ns, 128 by 128 in 1.1. The magnitudes and
+//!   a negation took twice as long.
 
 use crate::allocator::AcVec;
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::errors::{ErrorKind, RowError};
-use crate::kernel::expr::ops::blocks::{self, Words};
+use crate::kernel::expr::ops::blocks::{each_word, Words};
 use crate::kernel::expr::ops::division::rem_long;
-use crate::kernel::expr::ops::kernels::{per_lane2, splat, ALL_LANES, V};
+use crate::kernel::expr::ops::kernels::{per_lane2, splat, V};
 use crate::kernel::expr::ops::Family;
 use crate::kernel::expr::program::{Context, RawInstr};
-use crate::kernel::expr::registry::{Args, Conversion, Cx, Kernel, KernelFn, Op};
+use crate::kernel::expr::registry::{Args, Conversion, Cx, Kernel, KernelFn, Op, Role};
 use crate::kernel::expr::vector::Vector;
-use std::simd::cmp::{SimdOrd, SimdPartialEq, SimdPartialOrd};
+use std::simd::cmp::{SimdPartialEq, SimdPartialOrd};
 use std::simd::num::{SimdInt, SimdUint};
 use std::simd::{Select, StdFloat};
 
 use super::operand::{
-    digits_of, lanes1, lanes2, reading, rows, storing, Cells, Class, Formula, Operand, Read,
-    Stored, DIGITS_64, NULL,
+    digits_of, form, in_class, in_narrowest_class, Cells, Class, Longs, Operand, Stored, Width,
+    DIGITS_128, DIGITS_32, DIGITS_64, NULL,
 };
-use super::vectors::{self, small, Vectors};
-use super::wide::{compare_half, mul_wide, mul_wide_64, pow10, Divisor, I256, MAX_DIGITS, U256};
-use super::{decimal_arg, guarded};
+use super::strips::{compute, compute_all, compute_pairs, compute_rows, compute_watched};
+use super::vectors::{self, magnitude, negate, Small};
+use super::wide::{compare_half, mul_wide, pow10, Divisor, I256, MAX_DIGITS, U256};
+use super::{decimal_arg, guarded, weighed, widest};
 
 /// The operators, as the character that names each in an error, and as the
 /// parameter of the kernels they share.
@@ -116,13 +132,13 @@ fn resolve(
     cx: &Context,
     conversions: &mut AcVec<Option<Conversion>>,
 ) -> KernelResult<Option<Op>> {
-    let unary: Option<(_, KernelFn)> = match raw.name {
-        "ABS_DECIMAL" => Some(("ABS_DECIMAL", sign::<ABS>)),
-        "NEG_DECIMAL" => Some(("NEG_DECIMAL", sign::<NEG>)),
-        "SIGN_DECIMAL" => Some(("SIGN_DECIMAL", sign::<SIGN>)),
+    let unary: Option<KernelFn> = match raw.name {
+        "ABS_DECIMAL" => Some(sign::<ABS>),
+        "NEG_DECIMAL" => Some(sign::<NEG>),
+        "SIGN_DECIMAL" => Some(sign::<SIGN>),
         _ => None,
     };
-    if let Some((name, run)) = unary {
+    if let Some(run) = unary {
         if raw.args.len() != 1 || !raw.ty.is_decimal() {
             return Ok(None);
         }
@@ -130,17 +146,20 @@ fn resolve(
             return Ok(None);
         };
         // ABS and NEG keep the type of their argument
-        if raw.name != "SIGN_DECIMAL" && cx.arg_type(raw, 0)? != raw.ty {
+        if raw.name != "SIGN_DECIMAL" && cx.arg(raw, 0)?.declared != raw.declared {
             return Ok(None);
         }
-        return Ok(Some(Op::Kernel(Kernel::new(name, run, false))));
+        let kernel = Kernel::new(run, false)
+            .of_role(Role::AnyStorage)
+            .taking_compact();
+        return Ok(Some(Op::Kernel(weighed(kernel, widest(raw, cx)?))));
     }
-    let (name, operator, run): (_, u8, KernelFn) = match raw.name {
-        "ADD_DECIMAL" => ("ADD_DECIMAL", ADD, sum::<false>),
-        "SUB_DECIMAL" => ("SUB_DECIMAL", SUB, sum::<true>),
-        "MUL_DECIMAL" => ("MUL_DECIMAL", MUL, product),
-        "DIV_DECIMAL" => ("DIV_DECIMAL", DIV, quotient),
-        "REM_DECIMAL" => ("REM_DECIMAL", REM, remainder),
+    let (operator, run): (u8, KernelFn) = match raw.name {
+        "ADD_DECIMAL" => (ADD, sum::<false>),
+        "SUB_DECIMAL" => (SUB, sum::<true>),
+        "MUL_DECIMAL" => (MUL, product),
+        "DIV_DECIMAL" => (DIV, quotient),
+        "REM_DECIMAL" => (REM, remainder),
         _ => return Ok(None),
     };
     if raw.args.len() != 2 || !raw.ty.is_decimal() {
@@ -152,7 +171,10 @@ fn resolve(
     ) else {
         return Ok(None);
     };
-    let (precision, scale) = (raw.ty.decimal_precision(), raw.ty.decimal_scale());
+    let (precision, scale) = (
+        raw.declared.decimal_precision(),
+        raw.declared.decimal_scale(),
+    );
     let is_widest = precision == MAX_DIGITS;
     // the types the binder gives each operation, see `ResultTypes`; with any
     // other, Java would cut the digits its type has no room for
@@ -163,7 +185,7 @@ fn resolve(
         }
         MUL => (
             is_widest && scale == (a.1 + b.1).min(MAX_DIGITS),
-            !is_exact_product(a, b),
+            product_digits(a, b).is_none(),
         ),
         DIV => (is_widest, true),
         _ => (
@@ -175,7 +197,11 @@ fn resolve(
     if !is_typed {
         return Ok(None);
     }
-    guarded(Kernel::new(name, run, can_fail), left).map(Some)
+    let mut kernel = Kernel::new(run, can_fail).taking_compact();
+    if !can_fail {
+        kernel = kernel.of_role(Role::AnyStorage);
+    }
+    guarded(weighed(kernel, widest(raw, cx)?), left).map(Some)
 }
 
 /// The digits that two decimals of the given digits and scales have at the
@@ -184,182 +210,322 @@ pub fn common_digits(a: (u32, u32), b: (u32, u32)) -> u32 {
     a.0.saturating_sub(a.1).max(b.0.saturating_sub(b.1)) + a.1.max(b.1)
 }
 
+/// The most digits of a sum of values of the digits and the scales `a` and `b`,
+/// at the larger scale.
+pub fn sum_digits(a: (u32, u32), b: (u32, u32)) -> u32 {
+    common_digits(a, b) + 1
+}
+
 /// Whether a sum of `precision` digits holds every sum of values of the
 /// digits and the scales `a` and `b`, as `DecimalDigits.isExact` tells: Java
 /// adds decimals of up to 64 bits in 18 digits, and others in 76.
 fn is_exact_sum(a: (u32, u32), b: (u32, u32), precision: u32) -> bool {
-    common_digits(a, b) < precision
+    sum_digits(a, b) <= precision
 }
 
-/// Whether every product of values of the digits and scales `a` and `b` is a
-/// decimal.
-fn is_exact_product(a: (u32, u32), b: (u32, u32)) -> bool {
-    a.0 + b.0 <= MAX_DIGITS && a.1 + b.1 <= MAX_DIGITS
+/// The most digits of a product of values of the digits and the scales `a` and
+/// `b`, at the sum of the scales, or `None` where a decimal has no room for one.
+pub fn product_digits(a: (u32, u32), b: (u32, u32)) -> Option<u32> {
+    let digits = a.0 + b.0;
+    (digits <= MAX_DIGITS && a.1 + b.1 <= MAX_DIGITS).then_some(digits)
 }
 
 const ABS: u8 = 0;
 const NEG: u8 = 1;
 const SIGN: u8 = 2;
 
-/// ABS, NEG or SIGN of the 64-bit class.
-#[derive(Copy, Clone)]
-struct Sign<const OP: u8>;
-
-impl<const OP: u8> Formula<1> for Sign<OP> {
-    type R = i64;
-
-    #[inline(always)]
-    fn apply(self, [a]: [V<i64>; 1]) -> (V<i64>, u64) {
-        // the negation of NULL, the smallest value, wraps to NULL
-        let value = match OP {
-            ABS => a.simd_lt(splat(0)).select(-a, a),
-            NEG => -a,
-            _ => a
-                .simd_eq(splat(NULL))
-                .select(a, a.simd_clamp(splat(-1), splat(1))),
-        };
-        (value, ALL_LANES)
-    }
+/// SIGN of values of one lane, of which NULL is the smallest, as the storage of
+/// a digit.
+macro_rules! signum {
+    ($a:expr) => {{
+        let a = $a;
+        // masks narrow for less than numbers, and are minus one in their lanes
+        let (is_negative, is_positive) = (a.simd_lt(splat(0)), a.simd_gt(splat(0)));
+        let sign = is_negative.cast::<i8>().to_simd() - is_positive.cast::<i8>().to_simd();
+        Longs {
+            value: sign.cast(),
+            is_null: a.simd_eq(splat(Class::NULL)).cast(),
+        }
+    }};
 }
 
-/// [`Sign`] of a wide decimal.
+/// SIGN of a wide decimal.
 #[inline(always)]
-fn signed<const OP: u8, const W: usize>(a: Words<W>) -> Words<W> {
-    match OP {
-        ABS => vectors::magnitude(a),
-        NEG => vectors::negate(a),
-        _ => {
-            let mut bits = splat(0);
-            for word in a {
-                bits |= word;
-            }
-            let sign = (a[0].cast::<i64>() >> splat(63)).cast::<u64>();
-            let mut value = [sign; W];
-            value[W - 1] = bits.simd_eq(splat(0)).select(bits, sign | splat(1));
-            vectors::or_null(vectors::is_null(a), value)
-        }
+fn signum_of_words<const W: usize>(a: Words<W>) -> Longs {
+    let mut bits = splat(0);
+    each_word::<W>(
+        #[inline(always)]
+        |word| bits |= a[word],
+    );
+    let sign = a[0].cast::<i64>().simd_lt(splat(0)).cast::<i8>().to_simd() | splat(1);
+    let is_zero = bits.simd_eq(splat(0)).cast::<i8>();
+    Longs {
+        value: is_zero.select(splat(0), sign).cast(),
+        is_null: vectors::is_null(a),
     }
 }
 
 fn sign<const OP: u8>(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
-    let a = Operand::of(cx, args, 0)?;
-    macro_rules! wide {
-        ($w:literal) => {
-            storing!(out.width(), S => blocks::map_operands::<_, S, 1>(
+    let a = [Operand::of(cx, args, 0)?];
+    macro_rules! each {
+        ($t:ty, |$a:ident: $lanes:ty| $signum:expr, $magnitude:expr, $negated:expr) => {
+            if OP == SIGN {
+                compute_all::<$t, i8, 1>(
+                    cx,
+                    a,
+                    out,
+                    #[inline(always)]
+                    move |[$a]: [$lanes; 1]| i8::lanes_of($signum),
+                )
+            } else {
+                compute_all::<$t, $t, 1>(
+                    cx,
+                    a,
+                    out,
+                    #[inline(always)]
+                    // NULL, the smallest value, is its own magnitude
+                    move |[$a]: [$lanes; 1]| if OP == ABS { $magnitude } else { $negated },
+                )
+            }
+        };
+    }
+    if OP != SIGN && args.get(0)?.is_compact() {
+        // which the magnitudes are as well
+        out.try_compact();
+    }
+    match a[0].width() {
+        ..=4 => each!(i32, |a: V<i32>| signum!(a), a.abs(), -a),
+        8 => each!(i64, |a: V<i64>| signum!(a), a.abs(), -a),
+        16 => each!(
+            i128,
+            |a: Words<2>| signum_of_words(a),
+            magnitude(a),
+            negate(a)
+        ),
+        _ => each!(
+            I256,
+            |a: Words<4>| signum_of_words(a),
+            magnitude(a),
+            negate(a)
+        ),
+    }
+}
+
+/// Which operand of a sum multiplies by a power of ten first.
+const NEITHER: u8 = 0;
+const LEFT: u8 = 1;
+const RIGHT: u8 = 2;
+
+/// `a + b` or `a - b` of operands of the class `T` in 64 bits, one of them times
+/// `power`, which `T` holds.
+#[inline(always)]
+fn long_sum<T: Class, const IS_SUB: bool, const SCALED: u8>(
+    cx: &mut Cx,
+    operands: [Operand; 2],
+    out: &mut Vector,
+    power: T,
+) -> KernelResult<()> {
+    let power = power.i64();
+    compute_pairs::<T, i64>(
+        cx,
+        operands,
+        out,
+        #[inline(always)]
+        move |a, b| {
+            let (a, b): (Longs, Longs) = (form::<T, _>(a), form::<T, _>(b));
+            let is_null = a.is_null | b.is_null;
+            let (a, b) = match SCALED {
+                LEFT => (factor::<T>(a.value) * factor::<T>(splat(power)), b.value),
+                RIGHT => (a.value, factor::<T>(b.value) * factor::<T>(splat(power))),
+                _ => (a.value, b.value),
+            };
+            Longs { value: if IS_SUB { a - b } else { a + b }, is_null }.or_null()
+        },
+    )
+}
+
+/// Values of the class `T` as factors: a vector multiplies two of 32 bits into 64
+/// in one instruction, but has none, or a slow one, for two of 64.
+#[inline(always)]
+fn factor<T: Class>(value: V<i64>) -> V<i64> {
+    if size_of::<T>() <= size_of::<i32>() {
+        value.cast::<i32>().cast()
+    } else {
+        value
+    }
+}
+
+/// `a + b` or `a - b` of a class that holds it, where neither is NULL.
+#[inline(always)]
+fn add<const IS_SUB: bool, T: Class>(a: T, b: T) -> T {
+    if IS_SUB {
+        a.sub(b)
+    } else {
+        a.add(b)
+    }
+}
+
+/// `a + b` or `a - b` of a wide class that holds it, each times a power of ten,
+/// one of which is 1.
+fn scaled_sum<T: Class, const IS_SUB: bool>(
+    cx: &mut Cx,
+    operands: [Operand; 2],
+    out: &mut Vector,
+    [up_a, up_b]: [u32; 2],
+) -> KernelResult<()> {
+    let (power_a, power_b) = (T::pow10(up_a), T::pow10(up_b));
+    compute_rows::<T, T, 2>(
+        cx,
+        operands,
+        out,
+        #[inline(always)]
+        move |[a, b]| {
+            if a.has_null(b) {
+                return Ok(T::NULL);
+            }
+            // the operand of the larger scale has no zeros to append
+            let a = if up_a > 0 { a.times_pow10(power_a) } else { a };
+            let b = if up_b > 0 { b.times_pow10(power_b) } else { b };
+            Ok(add::<IS_SUB, _>(a, b))
+        },
+    )
+}
+
+/// How a compact sum multiplies operand `index` of the scale `scale` first, see [`compact_sum`]:
+/// the zeros to append, or `None` where it cannot take the operand.
+fn compact_term(args: &Args, index: usize, scale: u32) -> KernelResult<Option<u32>> {
+    let vector = args.get(index)?;
+    let (digits, own) = digits(args, index)?;
+    let up = scale - own;
+    let is_taken = if vector.is_compact() {
+        up == 0
+    } else {
+        digits + up <= DIGITS_64
+    };
+    Ok(is_taken.then_some(up))
+}
+
+/// `a + b` or `a - b` in 64 bits, although its type has more, or false where it needs more.
+/// Operands may span the full compact 64-bit range (`i64::MIN + 1..=i64::MAX`), so overflow is
+/// detected directly from two's-complement sign bits and the `NULL` (`i64::MIN`) sentinel.
+fn compact_sum<const IS_SUB: bool>(
+    cx: &mut Cx,
+    operands: [Operand; 2],
+    out: &mut Vector,
+    [up_a, up_b]: [u32; 2],
+) -> KernelResult<bool> {
+    let (power_a, power_b) = (splat(i64::pow10(up_a)), splat(i64::pow10(up_b)));
+    macro_rules! watched {
+        (|$a:ident, $b:ident| $scaled:expr) => {
+            compute_watched(
                 cx,
-                [Vectors::of(&a)?],
+                operands,
                 out,
                 #[inline(always)]
-                |[a]| S::of_words(signed::<OP, $w>(a)),
-            ))
+                move |$a, $b| {
+                    let is_null = $a.simd_eq(splat(NULL)) | $b.simd_eq(splat(NULL));
+                    let (a, b) = $scaled;
+                    let sum = if IS_SUB { a - b } else { a + b };
+                    // Signed 64-bit overflow sets bit 63; a non-overflowing sum equal to `NULL`
+                    // (`i64::MIN`) also cannot be represented as a non-NULL compact value.
+                    let overflow = if IS_SUB {
+                        (a ^ b) & (a ^ sum)
+                    } else {
+                        (a ^ sum) & (b ^ sum)
+                    };
+                    let is_null_sum = sum.simd_eq(splat(NULL)).to_simd();
+                    let is_past = is_null.select(splat(0), overflow | is_null_sum);
+                    (is_null.select(splat(NULL), sum), [is_past])
+                },
+                #[inline(always)]
+                |[is_past]| is_past >= 0,
+            )
         };
     }
-    match args.get(0)?.width() {
-        16 => wide!(2),
-        32 => wide!(4),
-        _ => lanes1(cx, a, out, false, Sign::<OP>),
+    match (up_a, up_b) {
+        (0, 0) => watched!(|a, b| (a, b)),
+        (_, 0) => watched!(|a, b| (a * power_a, b)),
+        _ => watched!(|a, b| (a, b * power_b)),
     }
 }
 
-/// The powers of ten a sum multiplies its operands by.
-const UNSCALED: u8 = 0;
-const SCALED_A: u8 = 1;
-const SCALED_B: u8 = 2;
-
-/// `a + b` or `a - b` of the 64-bit class, one of them times a power of ten.
-#[derive(Copy, Clone)]
-struct Sum<const IS_SUB: bool, const SCALED: u8>(i64);
-
-impl<const IS_SUB: bool, const SCALED: u8> Formula<2> for Sum<IS_SUB, SCALED> {
-    type R = i64;
-
-    #[inline(always)]
-    fn apply(self, [a, b]: [V<i64>; 2]) -> (V<i64>, u64) {
-        let is_null = a.simd_eq(splat(NULL)) | b.simd_eq(splat(NULL));
-        let (a, b) = match SCALED {
-            SCALED_A => (a * splat(self.0), b),
-            SCALED_B => (a, b * splat(self.0)),
-            _ => (a, b),
-        };
-        let sum = if IS_SUB { a - b } else { a + b };
-        (is_null.select(splat(NULL), sum), ALL_LANES)
-    }
-}
+/// Maximum bit sum for compact 64-bit multiplication, see [`compact_product`].
+const COMPACT_BITS: u32 = 62;
 
 fn sum<const IS_SUB: bool>(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
     let (a, b) = (Operand::of(cx, args, 0)?, Operand::of(cx, args, 1)?);
-    let scale = a.scale.max(b.scale);
-    if cx.ty.fixed_width() == Some(32)
-        && !is_exact_sum(digits(args, 0)?, digits(args, 1)?, MAX_DIGITS)
-    {
-        return checked_sum::<IS_SUB>(cx, a, b, out);
-    }
-    let is_scalar = a.is_scalar() && b.is_scalar();
-    // 64 bits hold the sum of two values of 18 digits
-    let is_wide = common_digits(digits(args, 0)?, digits(args, 1)?) > DIGITS_64;
-    let ((a, up_a), (b, up_b)) = (a.at_scale(scale), b.at_scale(scale));
-    /// The sum of two rows of a class that holds it.
-    #[inline(always)]
-    fn add<const IS_SUB: bool, T: Class>(a: T, b: T) -> T {
-        if IS_SUB {
-            a.sub(b)
-        } else {
-            a.add(b)
-        }
-    }
-    macro_rules! wide {
-        ($t:ty, $s:ty, [$($cells:ident),*]) => {{
-            if up_a == 0 && up_b == 0 {
-                return reading!(a, $t, [$($cells),*], |a| reading!(b, $t, [$($cells),*], |b| {
-                    rows::<$s>(cx, out, is_scalar, |row| {
-                        let (a, b): ($t, $t) = (a.read(row), b.read(row));
-                        Ok(<$s>::of(if a.is_null() || b.is_null() {
-                            <$t>::NULL
-                        } else {
-                            add::<IS_SUB, _>(a, b)
-                        }))
-                    })
-                }));
+    if !(a.is_scalar() && b.is_scalar()) {
+        let scale = a.scale.max(b.scale);
+        let ups = (compact_term(args, 0, scale)?, compact_term(args, 1, scale)?);
+        if let (Some(up_a), Some(up_b)) = ups {
+            if out.try_compact() {
+                if compact_sum::<IS_SUB>(cx, [a, b], out, [up_a, up_b])? {
+                    return Ok(());
+                }
+                out.refuse_compact();
             }
-            let (power_a, power_b) = (<$t>::pow10(up_a), <$t>::pow10(up_b));
-            reading!(a, $t, [$($cells),*], |a| reading!(b, $t, [$($cells),*], |b| {
-                rows::<$s>(cx, out, is_scalar, |row| {
-                    let (a, b): ($t, $t) = (a.read(row), b.read(row));
-                    Ok(<$s>::of(if a.is_null() || b.is_null() {
-                        <$t>::NULL
-                    } else {
-                        // the operand of the larger scale has no zeros to append
-                        let a = if up_a > 0 { a.times_pow10(power_a) } else { a };
-                        let b = if up_b > 0 { b.times_pow10(power_b) } else { b };
-                        add::<IS_SUB, _>(a, b)
-                    }))
-                })
-            }))
-        }};
+        }
     }
-    match cx.ty.fixed_width() {
-        Some(16) if is_wide => wide!(i128, [u64; 2], [W64, W128]),
-        Some(32) if is_wide => wide!(I256, [u64; 4], [W128, W256]),
-        _ if up_a > 0 => {
-            let formula = Sum::<IS_SUB, SCALED_A>(i64::pow10(up_a));
-            lanes2(cx, a, b, out, false, formula)
+    let digits = common_digits(digits(args, 0)?, digits(args, 1)?);
+    if digits >= MAX_DIGITS {
+        return checked_sum::<IS_SUB>(cx, [a, b], out);
+    }
+    let scale = a.scale.max(b.scale);
+    let ((a, up_a), (b, up_b)) = (a.at_scale(scale), b.at_scale(scale));
+    let (operands, up) = ([a, b], [up_a, up_b]);
+    let is_scaled = up != [0, 0];
+    let is_int = a.width().max(b.width()) <= 4 && up_a.max(up_b) <= DIGITS_32;
+    macro_rules! long_sum {
+        ($t:ty) => {
+            match up {
+                [0, 0] => long_sum::<$t, IS_SUB, NEITHER>(cx, operands, out, 1),
+                [_, 0] => long_sum::<$t, IS_SUB, LEFT>(cx, operands, out, <$t>::pow10(up_a)),
+                _ => long_sum::<$t, IS_SUB, RIGHT>(cx, operands, out, <$t>::pow10(up_b)),
+            }
+        };
+    }
+    // 64 bits hold the sum of two values of 18 digits, and 128 bits that of two
+    // of 37, not of 38
+    let width = if digits > DIGITS_64 {
+        if digits < DIGITS_128 {
+            Width::W128
+        } else {
+            Width::W256
         }
-        _ if up_b > 0 => {
-            let formula = Sum::<IS_SUB, SCALED_B>(i64::pow10(up_b));
-            lanes2(cx, a, b, out, false, formula)
-        }
-        _ => lanes2(cx, a, b, out, false, Sum::<IS_SUB, UNSCALED>(1)),
+    } else if is_int {
+        Width::W32
+    } else {
+        Width::W64
+    };
+    match width {
+        Width::W32 => long_sum!(i32),
+        Width::W64 => long_sum!(i64),
+        Width::W128 if is_scaled => scaled_sum::<i128, IS_SUB>(cx, operands, out, up),
+        Width::W128 => compute_all::<i128, i128, 2>(
+            cx,
+            operands,
+            out,
+            #[inline(always)]
+            move |[a, b]| vectors::sum::<IS_SUB, 2>(a, b),
+        ),
+        Width::W256 if is_scaled => scaled_sum::<I256, IS_SUB>(cx, operands, out, up),
+        Width::W256 => compute_all::<I256, I256, 2>(
+            cx,
+            operands,
+            out,
+            #[inline(always)]
+            move |[a, b]| vectors::sum::<IS_SUB, 4>(a, b),
+        ),
     }
 }
 
 /// A sum of 76 digits whose operands can need more.
 fn checked_sum<const IS_SUB: bool>(
     cx: &mut Cx,
-    a: Operand,
-    b: Operand,
+    operands: [Operand; 2],
     out: &mut Vector,
 ) -> KernelResult<()> {
-    let is_scalar = a.is_scalar() && b.is_scalar();
+    let [a, b] = operands;
     let scale = a.scale.max(b.scale);
     let (up_a, up_b) = (scale - a.scale, scale - b.scale);
     let operator = if IS_SUB { SUB } else { ADD };
@@ -369,115 +535,206 @@ fn checked_sum<const IS_SUB: bool>(
         }
         Ok(scale_up(v.magnitude(), k, operator)?.signed(v.is_negative()))
     };
-    reading!(a, I256, [W128, W256], |a| reading!(
-        b,
-        I256,
-        [W128, W256],
-        |b| {
-            rows::<[u64; 4]>(cx, out, is_scalar, |row| {
-                let (a, b): (I256, I256) = (a.read(row), b.read(row));
-                if a.is_null() || b.is_null() {
-                    return Ok(I256::NULL.words());
-                }
-                let (a, b) = (scaled(a, up_a)?, scaled(b, up_b)?);
-                // both have at most 76 digits, so 256 bits hold their sum
-                let sum = if IS_SUB { a.sub(b) } else { a.add(b) };
-                if sum.magnitude() >= pow10(MAX_DIGITS) {
-                    return Err(error(operator, Message::SumPrecision, 0));
-                }
-                Ok(sum.words())
-            })
+    compute_rows::<I256, I256, 2>(cx, operands, out, move |[a, b]| {
+        if a.has_null(b) {
+            return Ok(I256::NULL);
         }
-    ))
+        // both have at most 76 digits, so 256 bits hold their sum
+        let sum = add::<IS_SUB, _>(scaled(a, up_a)?, scaled(b, up_b)?);
+        if sum.magnitude() >= pow10(MAX_DIGITS) {
+            return Err(error(operator, Message::SumPrecision, 0));
+        }
+        Ok(sum)
+    })
 }
 
-/// `a * b` where neither is NULL, exactly.
-trait Product<B>: Class {
-    fn times(self, b: B) -> I256;
+/// `a * b` of operands of the class `T` in 64 bits, which hold it. The class
+/// `FACTOR` holds the values of both.
+fn long_product<T: Class, FACTOR: Class>(
+    cx: &mut Cx,
+    operands: [Operand; 2],
+    out: &mut Vector,
+) -> KernelResult<()> {
+    compute_pairs::<T, i64>(
+        cx,
+        operands,
+        out,
+        #[inline(always)]
+        move |a, b| {
+            let (a, b): (Longs, Longs) = (form::<T, _>(a), form::<T, _>(b));
+            Longs {
+                value: factor::<FACTOR>(a.value) * factor::<FACTOR>(b.value),
+                is_null: a.is_null | b.is_null,
+            }
+            .or_null()
+        },
+    )
 }
 
-impl Product<i64> for i64 {
-    #[inline(always)]
-    fn times(self, b: i64) -> I256 {
-        I256::of(self as i128 * b as i128)
+/// `a * b` of operands of the class `T` in the class `R`, which holds it, as
+/// `multiply` computes it, whatever it does with NULL.
+fn wide_product<T: Class, R: Class>(
+    cx: &mut Cx,
+    operands: [Operand; 2],
+    out: &mut Vector,
+    multiply: impl Fn(T, T) -> R + Copy,
+) -> KernelResult<()> {
+    compute_rows::<T, R, 2>(
+        cx,
+        operands,
+        out,
+        #[inline(always)]
+        move |[a, b]| {
+            let product = multiply(a, b);
+            // no branch: the product costs less than a wrong guess
+            Ok(if a.has_null(b) { R::NULL } else { product })
+        },
+    )
+}
+
+/// The bits of the smallest power of two that is no less than the magnitude of any value whose
+/// [`magnitude_bits`] are among `bits`.
+#[inline(always)]
+fn bits_of(bits: i64) -> u32 {
+    i64::BITS - bits.leading_zeros()
+}
+
+/// `a * b` in 64 bits, although its type has more, or false where a product might need more: a
+/// value is below 2^p, and one of the other operand below 2^q, and p + q is at most
+/// [`COMPACT_BITS`]. The loops find p and q as they multiply, for a strip of rows.
+fn compact_product(cx: &mut Cx, operands: [Operand; 2], out: &mut Vector) -> KernelResult<bool> {
+    // most numbers are neither negative nor NULL, nor have more than 32 bits, of which a vector
+    // multiplies two in one instruction
+    let is_small = compute_watched(
+        cx,
+        operands,
+        out,
+        #[inline(always)]
+        |a, b| {
+            let low = |x: V<i64>| x.cast::<u32>().cast::<u64>();
+            ((low(a) * low(b)).cast(), [a, b])
+        },
+        #[inline(always)]
+        |[a, b]| {
+            let (a, b) = (bits_of(a), bits_of(b));
+            a.max(b) <= u32::BITS && a + b <= COMPACT_BITS
+        },
+    )?;
+    if is_small {
+        return Ok(true);
     }
-}
-
-impl Product<i64> for i128 {
-    #[inline(always)]
-    fn times(self, b: i64) -> I256 {
-        mul_wide_64(self.unsigned_abs(), b.unsigned_abs()).signed((self < 0) != (b < 0))
-    }
-}
-
-impl Product<i128> for i64 {
-    #[inline(always)]
-    fn times(self, b: i128) -> I256 {
-        b.times(self)
-    }
-}
-
-impl Product<i128> for i128 {
-    #[inline(always)]
-    fn times(self, b: i128) -> I256 {
-        mul_wide(self.unsigned_abs(), b.unsigned_abs()).signed((self < 0) != (b < 0))
-    }
+    compute_watched(
+        cx,
+        operands,
+        out,
+        #[inline(always)]
+        |a, b| {
+            let is_null = a.simd_eq(splat(NULL)) | b.simd_eq(splat(NULL));
+            // the magnitude, or one less for a negative value
+            let bits = |x: V<i64>| is_null.select(splat(0), x ^ (x >> splat(63)));
+            (is_null.select(splat(NULL), a * b), [bits(a), bits(b)])
+        },
+        #[inline(always)]
+        |[a, b]| bits_of(a) + bits_of(b) <= COMPACT_BITS,
+    )
 }
 
 fn product(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
-    let (a, b) = (Operand::of(cx, args, 0)?, Operand::of(cx, args, 1)?);
-    let is_scalar = a.is_scalar() && b.is_scalar();
-    if !is_exact_product(digits(args, 0)?, digits(args, 1)?) {
-        return checked_product(cx, a, b, out);
+    let operands = [Operand::of(cx, args, 0)?, Operand::of(cx, args, 1)?];
+    let (digits_a, digits_b) = (digits(args, 0)?, digits(args, 1)?);
+    let is_long = operands.iter().all(|operand| operand.width() <= 8);
+    let is_shared = operands.iter().all(Operand::is_scalar);
+    // a scale that no decimal has fails with every row
+    if is_long && !is_shared && digits_a.1 + digits_b.1 <= MAX_DIGITS && out.try_compact() {
+        if compact_product(cx, operands, out)? {
+            return Ok(());
+        }
+        out.refuse_compact();
     }
-    macro_rules! exact {
-        ($a:ty, [$($cells_a:ident),*], $b:ty, [$($cells_b:ident),*]) => {
-            reading!(a, $a, [$($cells_a),*], |a| reading!(b, $b, [$($cells_b),*], |b| {
-                rows::<[u64; 4]>(cx, out, is_scalar, |row| {
-                    let (a, b): ($a, $b) = (a.read(row), b.read(row));
-                    Ok(if a.is_null() || b.is_null() {
-                        I256::NULL
+    let Some(most) = product_digits(digits_a, digits_b) else {
+        return checked_product(cx, operands, out);
+    };
+    let widths = (operands[0].width(), operands[1].width());
+    let is_small = digits_a.0.max(digits_b.0) <= DIGITS_32;
+    let by_long = |a: i128, b: i128| I256::product_64(a, b as i64);
+    match (most, widths) {
+        (0..=DIGITS_64, (..=4, ..=4)) if is_small => long_product::<i32, i32>(cx, operands, out),
+        (0..=DIGITS_64, _) if is_small => long_product::<i64, i32>(cx, operands, out),
+        (_, (..=8, ..=8)) if out.width() == size_of::<I256>() && !vectors::multiplies(cx.tier) => {
+            // in the storage of the result, which needs no conversion then
+            compute_rows::<i64, I256, 2>(
+                cx,
+                operands,
+                out,
+                #[inline(always)]
+                |[a, b]| {
+                    let is_null = a.has_null(b);
+                    Ok(widened(if is_null {
+                        i128::NULL
                     } else {
-                        a.times(b)
-                    }
-                    .words())
-                })
-            }))
-        };
+                        a as i128 * b as i128
+                    }))
+                },
+            )
+        }
+        (0..=DIGITS_64, _) => long_product::<i64, i64>(cx, operands, out),
+        (_, (..=8, ..=8)) if vectors::multiplies(cx.tier) => compute_pairs::<i64, i128>(
+            cx,
+            operands,
+            out,
+            #[inline(always)]
+            move |a, b| vectors::product(form::<i64, _>(a), form::<i64, _>(b)),
+        ),
+        (_, (..=8, ..=8)) => wide_product::<i64, i128>(
+            cx,
+            operands,
+            out,
+            #[inline(always)]
+            |a, b| a as i128 * b as i128,
+        ),
+        (0..=DIGITS_128, _) => wide_product(cx, operands, out, i128::wrapping_mul),
+        // the digits leave neither factor more than 128 bits but where the
+        // other has a few: those take the checked product
+        (_, (..=8, 16)) => {
+            let [a, b] = operands;
+            wide_product(cx, [b, a], out, by_long)
+        }
+        (_, (16, ..=8)) => wide_product(cx, operands, out, by_long),
+        (_, (16, 16)) => wide_product(cx, operands, out, I256::product),
+        _ => checked_product(cx, operands, out),
     }
-    // the digits of an exact product leave neither factor more than 128 bits
-    // but where the other has a few: those take the checked product
-    match (args.get(0)?.width(), args.get(1)?.width()) {
-        (..=8, ..=8) => exact!(i64, [W32, W64], i64, [W32, W64]),
-        (..=8, 16) => exact!(i64, [W64], i128, [W128]),
-        (16, ..=8) => exact!(i128, [W128], i64, [W64]),
-        (16, 16) => exact!(i128, [W128], i128, [W128]),
-        _ => checked_product(cx, a, b, out),
+}
+
+/// A product of two longs in 256 bits. NULL alone has two highest bits that
+/// differ, which gives its words without a comparison.
+#[inline(always)]
+fn widened(product: i128) -> I256 {
+    let value = (product << 1) >> 1;
+    let null = product & i128::NULL;
+    I256 {
+        hi: null | (value >> 127) & i128::MAX,
+        lo: value as u128,
     }
 }
 
 /// A product whose digits or whose scale can exceed those of a decimal.
-fn checked_product(cx: &mut Cx, a: Operand, b: Operand, out: &mut Vector) -> KernelResult<()> {
-    let is_scalar = a.is_scalar() && b.is_scalar();
-    let scale = a.scale + b.scale;
-    reading!(a, I256, [W256], |a| reading!(b, I256, [W256], |b| {
-        rows::<[u64; 4]>(cx, out, is_scalar, |row| {
-            let (a, b): (I256, I256) = (a.read(row), b.read(row));
-            if a.is_null() || b.is_null() {
-                return Ok(I256::NULL.words());
+fn checked_product(cx: &mut Cx, operands: [Operand; 2], out: &mut Vector) -> KernelResult<()> {
+    let scale = operands[0].scale + operands[1].scale;
+    compute_rows::<I256, I256, 2>(cx, operands, out, move |[a, b]| {
+        if a.has_null(b) {
+            return Ok(I256::NULL);
+        }
+        if scale > MAX_DIGITS {
+            return Err(error(MUL, Message::InvalidScale, scale as i64));
+        }
+        let (x, y) = (a.magnitude(), b.magnitude());
+        match x.checked_mul(y) {
+            Some(product) if product < pow10(MAX_DIGITS) => {
+                Ok(product.signed(a.is_negative() != b.is_negative()))
             }
-            if scale > MAX_DIGITS {
-                return Err(error(MUL, Message::InvalidScale, scale as i64));
-            }
-            let (x, y) = (a.magnitude(), b.magnitude());
-            match x.checked_mul(y) {
-                Some(product) if product < pow10(MAX_DIGITS) => {
-                    Ok(product.signed(a.is_negative() != b.is_negative()).words())
-                }
-                product => Err(product_overflow(product, y)),
-            }
-        })
-    }))
+            product => Err(product_overflow(product, y)),
+        }
+    })
 }
 
 /// The failure of a product of more than 76 digits. Java multiplies by the
@@ -506,19 +763,35 @@ fn is_scale_refused(scale: u32, up: u32) -> bool {
     up > 0 && scale + up >= MAX_DIGITS
 }
 
-/// The quotient, rounded half to even, at the scale of the result.
-fn quotient(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
-    let (a, b) = (Operand::of(cx, args, 0)?, Operand::of(cx, args, 1)?);
-    let is_scalar = a.is_scalar() && b.is_scalar();
-    // a / 10^sa / (b / 10^sb) * 10^s = a * 10^(s + sb) / (b * 10^sa)
-    let (raised, lowered) = (cx.ty.decimal_scale() + b.scale, a.scale);
-    let (up_a, up_b) = (
-        raised.saturating_sub(lowered),
-        lowered.saturating_sub(raised),
-    );
-    let is_refused = is_scale_refused(a.scale, up_a) || is_scale_refused(b.scale, up_b);
-    let divide = |a: I256, b: I256, divisor: &Divisor| -> Result<I256, RowError> {
-        let dividend = scale_up(a.magnitude(), up_a, DIV)?;
+/// A division, rounded half to even at the scale of its result.
+#[derive(Copy, Clone)]
+struct Quotient {
+    /// The powers of ten the operands multiply by: `a / 10^sa / (b / 10^sb) *
+    /// 10^s` is `a * 10^(s + sb) / (b * 10^sa)`, less the zeros both have.
+    up_a: u32,
+    up_b: u32,
+    is_refused: bool,
+}
+
+impl Quotient {
+    fn of(a: &Operand, b: &Operand, scale: u32) -> Self {
+        let (raised, lowered) = (scale + b.scale, a.scale);
+        let (up_a, up_b) = (
+            raised.saturating_sub(lowered),
+            lowered.saturating_sub(raised),
+        );
+        let is_refused = is_scale_refused(a.scale, up_a) || is_scale_refused(b.scale, up_b);
+        Self { up_a, up_b, is_refused }
+    }
+
+    fn divisor(self, b: I256) -> Result<U256, RowError> {
+        scale_up(b.magnitude(), self.up_b, DIV)
+    }
+
+    /// `a / b`, whose rescaled magnitude `divisor` divides by.
+    #[inline(always)]
+    fn divide(self, a: I256, b: I256, divisor: &Divisor) -> Result<I256, RowError> {
+        let dividend = scale_up(a.magnitude(), self.up_a, DIV)?;
         if divisor.is_zero() {
             return Err(error(DIV, Message::DivisionByZero, 0));
         }
@@ -528,143 +801,160 @@ fn quotient(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
         let is_up = half.is_gt() | half.is_eq() & quotient.is_odd();
         let rounded = quotient.wrapping_add(U256::of(is_up as u128));
         Ok(rounded.signed(a.is_negative() != b.is_negative()))
-    };
-    let quotient_of = |a: I256, b: I256| -> Result<[u64; 4], RowError> {
-        if a.is_null() || b.is_null() {
-            return Ok(I256::NULL.words());
+    }
+
+    #[inline(always)]
+    fn compute(self, a: I256, b: I256) -> Result<I256, RowError> {
+        if a.has_null(b) {
+            return Ok(I256::NULL);
         }
-        if is_refused {
+        if self.is_refused {
             return Err(error(DIV, Message::DivisionScale, 0));
         }
-        let divisor = Divisor::of(scale_up(b.magnitude(), up_b, DIV)?);
-        Ok(divide(a, b, &divisor)?.words())
-    };
-    let (power_a, power_b) = (vectors::power(up_a), vectors::power(up_b));
-    let is_done = !is_refused
-        && small::<[u64; 4], 2>(
-            cx,
-            [a, b],
-            out,
-            #[inline(always)]
-            |[a, b]| {
-                let (x, y) = (a.times(power_a), b.times(power_b));
-                // no number for a divisor zero
-                let quotient = (x.value / y.value).round_ties_even();
-                let is_known = x.is_known & y.is_known;
-                vectors::stored::<[u64; 4]>(quotient, is_known, a.is_null | b.is_null)
-            },
-            |row| quotient_of(a.cells.at(row), b.cells.at(row)),
-        )?;
-    if is_done {
-        return Ok(());
+        self.divide(a, b, &Divisor::of(self.divisor(b)?))
     }
-    if let (Cells::Same(b), false) = (b.cells, is_refused || is_scalar) {
-        // one divisor for the batch: its reciprocal serves every row
-        if !b.is_null() {
-            if let Ok(value) = scale_up(b.magnitude(), up_b, DIV) {
-                let divisor = Divisor::prepared(value);
-                return reading!(a, I256, [W128], |a| {
-                    rows::<[u64; 4]>(cx, out, false, |row| {
-                        let a: I256 = a.read(row);
+}
+
+fn quotient(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
+    let (a, b) = (Operand::of(cx, args, 0)?, Operand::of(cx, args, 1)?);
+    let quotient = Quotient::of(&a, &b, cx.ty.decimal_scale());
+    // NaN leaves every row to the scalar code, which refuses them
+    let power = |up| {
+        if quotient.is_refused {
+            f64::NAN
+        } else {
+            vectors::power(up)
+        }
+    };
+    let (power_a, power_b) = (power(quotient.up_a), power(quotient.up_b));
+    // the type tells of the shortest decimals that a double holds every dividend
+    let has_long_dividends = digits(args, 0)?.0 + quotient.up_a > vectors::EXACT_DIGITS;
+    let fuses = has_long_dividends && vectors::fuses(cx.tier);
+    let small = {
+        #[inline(always)]
+        move |a: Small, b: Small, is_shared: bool| {
+            let (x, y) = (a.times(power_a), b.times(power_b));
+            let is_null = a.is_null | b.is_null;
+            // a divisor zero makes infinities and NaN, which are not exact
+            let (quotient, is_known) = if !fuses || (x.is_known | is_null).all() {
+                ((x.value / y.value).round_ties_even(), x.is_known)
+            } else {
+                let inverse = splat(1.0) / y.value;
+                let estimate = |x: V<f64>| if is_shared { x * inverse } else { x / y.value };
+                let quotient =
+                    vectors::rounded_quotient(a.value, splat(power_a), y.value, estimate);
+                (quotient, a.is_known)
+            };
+            let is_known = is_known & y.is_known & vectors::is_exact(quotient);
+            vectors::stored::<I256>(quotient, is_known, is_null)
+        }
+    };
+    if let (Cells::Same(divisor), Some(lanes)) = (b.cells, b.same::<I256>()) {
+        if !quotient.is_refused && !divisor.is_null() {
+            if let Ok(value) = quotient.divisor(divisor) {
+                // one divisor for the batch: its reciprocal serves every row
+                let prepared = Divisor::prepared(value);
+                let b = form::<I256, _>(lanes);
+                return in_narrowest_class!(a.width(), T => compute::<T, I256, 1>(
+                    cx,
+                    [a],
+                    out,
+                    #[inline(always)]
+                    move |[a]| small(form::<T, _>(a), b, true),
+                    move |[a]| {
                         if a.is_null() {
-                            return Ok(a.words());
+                            return Ok(I256::NULL);
                         }
-                        Ok(divide(a, b, &divisor)?.words())
-                    })
-                });
+                        quotient.divide(a.i256(), divisor, &prepared)
+                    },
+                ));
             }
         }
     }
-    reading!(a, I256, [W128], |a| reading!(b, I256, [W128], |b| {
-        rows::<[u64; 4]>(cx, out, is_scalar, |row| {
-            quotient_of(a.read(row), b.read(row))
-        })
-    }))
-}
-
-/// The remainder of the 64-bit class, whose operands multiply by powers of
-/// ten first.
-#[derive(Copy, Clone)]
-struct Remainder(i64, i64);
-
-impl Formula<2> for Remainder {
-    type R = i64;
-
-    #[inline(always)]
-    fn apply(self, [a, b]: [V<i64>; 2]) -> (V<i64>, u64) {
-        let is_null = a.simd_eq(splat(NULL)) | b.simd_eq(splat(NULL));
-        let (power_a, power_b) = (self.0, self.1);
-        let is_valid = is_null | b.simd_ne(splat(0));
-        let value = if cfg!(target_arch = "aarch64") {
-            // its products of longs and its divisions are scalar
-            let value = per_lane2(a, b, |a, b| {
-                a.wrapping_mul(power_a)
-                    .checked_rem(b.wrapping_mul(power_b))
-                    .unwrap_or(0)
-            });
-            is_null.select(splat(NULL), value)
-        } else {
-            let (a, b) = (a * splat(power_a), b * splat(power_b));
-            rem_long(a, b, is_null | !is_valid, NULL)
-        };
-        (value, is_valid.to_bitmask())
-    }
-
-    fn error(self, _: [i64; 2]) -> RowError {
-        error(REM, Message::DivisionByZero, 0)
-    }
+    in_narrowest_class!(a.width().max(b.width()), T => compute::<T, I256, 2>(
+        cx,
+        [a, b],
+        out,
+        #[inline(always)]
+        move |[a, b]| small(form::<T, _>(a), form::<T, _>(b), false),
+        move |[a, b]| quotient.compute(a.i256(), b.i256()),
+    ))
 }
 
 fn remainder(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
-    let (a, b) = (Operand::of(cx, args, 0)?, Operand::of(cx, args, 1)?);
-    let is_scalar = a.is_scalar() && b.is_scalar();
+    let operands = [Operand::of(cx, args, 0)?, Operand::of(cx, args, 1)?];
+    let [a, b] = operands;
     let scale = a.scale.max(b.scale);
     let (up_a, up_b) = (scale - a.scale, scale - b.scale);
+    let by_zero = || error(REM, Message::DivisionByZero, 0);
     let width = out.width();
     if width <= 8 && common_digits(digits(args, 0)?, digits(args, 1)?) <= DIGITS_64 {
-        let formula = Remainder(i64::pow10(up_a), i64::pow10(up_b));
-        return lanes2(cx, a, b, out, true, formula);
+        let (power_a, power_b) = (i64::pow10(up_a), i64::pow10(up_b));
+        return compute::<i64, i64, 2>(
+            cx,
+            operands,
+            out,
+            #[inline(always)]
+            move |[a, b]: [V<i64>; 2]| {
+                let is_null = a.simd_eq(splat(NULL)) | b.simd_eq(splat(NULL));
+                let is_valid = is_null | b.simd_ne(splat(0));
+                let value = if cfg!(target_arch = "aarch64") {
+                    // its products of longs and its divisions are scalar
+                    per_lane2(a, b, |a, b| {
+                        a.wrapping_mul(power_a)
+                            .checked_rem(b.wrapping_mul(power_b))
+                            .unwrap_or(0)
+                    })
+                } else {
+                    let (a, b) = (a * splat(power_a), b * splat(power_b));
+                    rem_long(a, b, is_null | !is_valid, NULL)
+                };
+                (Longs { value, is_null }.or_null(), is_valid.to_bitmask())
+            },
+            move |[a, b]| {
+                if a.has_null(b) {
+                    return Ok(NULL);
+                }
+                a.wrapping_mul(power_a)
+                    .checked_rem(b.wrapping_mul(power_b))
+                    .ok_or_else(by_zero)
+            },
+        );
     }
     if width <= 16 {
         let (power_a, power_b) = (i128::pow10(up_a), i128::pow10(up_b));
-        return storing!(width, S => reading!(a, i128, [W128], |a| reading!(b, i128, [W128], |b| {
-            rows(cx, out, is_scalar, |row| {
-                let (a, b): (i128, i128) = (a.read(row), b.read(row));
-                if a.is_null() || b.is_null() {
-                    return Ok(S::of(i128::NULL));
-                }
-                if b == 0 {
-                    return Err(error(REM, Message::DivisionByZero, 0));
-                }
-                let (a, b) = (a.times_pow10(power_a), b.times_pow10(power_b));
-                Ok(S::of(match (i64::try_from(a), i64::try_from(b)) {
-                    // the division instruction of the CPU
-                    (Ok(a), Ok(b)) => a.wrapping_rem(b) as i128,
-                    _ => a.wrapping_rem(b),
-                }))
+        return compute_rows::<i128, i128, 2>(cx, operands, out, move |[a, b]| {
+            if a.has_null(b) {
+                return Ok(i128::NULL);
+            }
+            if b == 0 {
+                return Err(by_zero());
+            }
+            let (a, b) = (a.times_pow10(power_a), b.times_pow10(power_b));
+            Ok(match (i64::try_from(a), i64::try_from(b)) {
+                // the division instruction of the CPU
+                (Ok(a), Ok(b)) => a.wrapping_rem(b) as i128,
+                _ => a.wrapping_rem(b),
             })
-        })));
+        });
     }
     // Java computes a - trunc(a / b) * b, which fails where its division does
     let is_refused = is_scale_refused(a.scale, up_a) || is_scale_refused(b.scale, up_b);
-    reading!(a, I256, [W256], |a| reading!(b, I256, [W256], |b| {
-        rows::<[u64; 4]>(cx, out, is_scalar, |row| {
-            let (a, b): (I256, I256) = (a.read(row), b.read(row));
-            if a.is_null() || b.is_null() {
-                return Ok(I256::NULL.words());
-            }
-            if b.is_zero() {
-                return Err(error(REM, Message::DivisionByZero, 0));
-            }
-            if is_refused {
-                return Err(error(REM, Message::DivisionScale, 0));
-            }
-            let dividend = scale_up(a.magnitude(), up_a, REM)?;
-            let divisor = scale_up(b.magnitude(), up_b, REM)?;
-            let (_, remainder) = Divisor::of(divisor).div_rem(dividend);
-            Ok(remainder.signed(a.is_negative()).words())
-        })
-    }))
+    compute_rows::<I256, I256, 2>(cx, operands, out, move |[a, b]| {
+        if a.has_null(b) {
+            return Ok(I256::NULL);
+        }
+        if b.is_zero() {
+            return Err(by_zero());
+        }
+        if is_refused {
+            return Err(error(REM, Message::DivisionScale, 0));
+        }
+        let dividend = scale_up(a.magnitude(), up_a, REM)?;
+        let divisor = scale_up(b.magnitude(), up_b, REM)?;
+        let (_, remainder) = Divisor::of(divisor).div_rem(dividend);
+        Ok(remainder.signed(a.is_negative()))
+    })
 }
 
 /// The digits and the scale of the type of argument `index`.

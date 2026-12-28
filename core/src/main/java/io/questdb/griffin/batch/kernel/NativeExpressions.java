@@ -33,9 +33,11 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.functions.math.LateralLimitFunctionFactory;
 import io.questdb.std.Decimal256;
 import io.questdb.std.IntList;
+import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.Unsafe;
 import io.questdb.std.json.SimdJsonParser;
+import io.questdb.std.str.DirectUtf8String;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8s;
@@ -85,6 +87,11 @@ public final class NativeExpressions {
     public static final int COLUMN_DESC_SIZE = 80;
     public static final int COLUMN_DESC_SYMBOLS_OFFSET = 72;
     public static final int COLUMN_DESC_TYPE_OFFSET = 4;
+    /**
+     * The layout of a LONG column of the numbers of rows: the value of the auxiliary address more than the LONG that the
+     * physical row has in the data, or than the physical row itself without data.
+     */
+    public static final int COLUMN_LAYOUT_ROW_ID = 7;
     /** The messages of an {@link #ERROR_DECIMAL_OPERATION}, those of the {@code NumericException}s of {@code Decimal256}. */
     public static final int DECIMAL_DIVISION_BY_ZERO = 6;
     public static final int DECIMAL_DIVISION_SCALE = 5;
@@ -95,6 +102,11 @@ public final class NativeExpressions {
     /** The number is the power of ten that scales a value up. */
     public static final int DECIMAL_SCALE_ADJUSTMENT = 1;
     public static final int DECIMAL_SUM_PRECISION = 2;
+    /**
+     * The keys of the first segment of a {@link #SYMBOLS_DESC_FLAG_SHARED shared} dictionary, as a power of two; each other
+     * segment has twice as many as the one before.
+     */
+    public static final int DIRECTORY_FIRST_SEGMENT_BITS = 10;
     /** A BAR of {@code c} characters, more than its limit {@code b}; {@code a} is the position of the width. */
     public static final int ERROR_BAR_LIMIT = 35;
     /**
@@ -174,6 +186,11 @@ public final class NativeExpressions {
     public static final int ERROR_INVALID_IPV4 = 48;
     /** The data, a text of the type {@code a} at the position {@code c}, is no IPv4 network. */
     public static final int ERROR_INVALID_NETWORK = 49;
+    /**
+     * The element {@code b} of an unnested JSON array has a value of more than {@code a} bytes in the field that the data
+     * names, UTF-8.
+     */
+    public static final int ERROR_JSON_VALUE_SIZE = 37;
     /** The limit {@code a} of a lateral sub-query is negative. */
     public static final int ERROR_NEGATIVE_LIMIT = 114;
     /** The start of an INTERVAL, at position {@code a}, is after its end. */
@@ -223,6 +240,13 @@ public final class NativeExpressions {
      * ends before the row.
      */
     public static final int ERROR_SERVER = 1;
+    /** Every reader of this root accepts compact 64-bit decimals, see {@link io.questdb.griffin.batch.ColumnView#LAYOUT_COMPACT}. */
+    public static final int FLAG_COMPACT = 1 << 10;
+    /**
+     * The last immediate of the call is the name of a {@link #SYMBOLS_DESC_LOOKUPS_OFFSET lookup} of the values that it
+     * compares a SYMBOL column with: it holds for the keys found, and with {@link #FLAG_NEGATED} for all others.
+     */
+    public static final int FLAG_LOOKED_UP = 1 << 9;
     public static final int FLAG_NEGATED = 1 << 8;
     /** The flags of a bound expression a program keeps: CONSTANT to RANDOM, the same bits. */
     public static final int FLAG_MASK = 0x1F;
@@ -244,12 +268,16 @@ public final class NativeExpressions {
     public static final int LIMITED_RPAD_FILL = 5;
     public static final int LIMITED_RPAD_VARCHAR = 6;
     public static final int LIMITED_RPAD_VARCHAR_FILL = 7;
+    public static final int LOOKUP_DESC_COUNT_OFFSET = 16;
+    /** The name of the lookup in the immediates of the calls. */
+    public static final int LOOKUP_DESC_ID_OFFSET = 0;
+    /** The address of the keys, an INT each. */
+    public static final int LOOKUP_DESC_KEYS_OFFSET = 8;
+    public static final int LOOKUP_DESC_SIZE = 24;
     /** The exceptions of an {@link #ERROR_MESSAGE}. */
     public static final int MESSAGE_CAIRO = 0;
     public static final int MESSAGE_IMPLICIT_CAST = 1;
     public static final int MESSAGE_NUMERIC = 2;
-    /** The length of a NULL value of a slot, see {@link #setBind}. */
-    public static final int NULL_LENGTH = -1;
     public static final int OUTPUT_DESC_AUX_OFFSET = 24;
     public static final int OUTPUT_DESC_AUX_SIZE_OFFSET = 32;
     public static final int OUTPUT_DESC_DATA_OFFSET = 8;
@@ -260,20 +288,44 @@ public final class NativeExpressions {
     public static final int OUTPUT_DESC_LAYOUT_OFFSET = 0;
     public static final int OUTPUT_DESC_ROWS_OFFSET = 4;
     public static final int OUTPUT_DESC_SIZE = 64;
-    /** The address of the {@link #SYMBOLS_DESC_SIZE dictionary} of a SYMBOL output, 0 for any other. */
+    /** The address of the {@link #SYMBOLS_DESC_SIZE dictionary} of a SYMBOL output, 0 for a NULL constant and any other. */
     public static final int OUTPUT_DESC_SYMBOLS_OFFSET = 40;
     /** "QXP1", little-endian. */
     public static final int PROGRAM_MAGIC = 0x3150_5851;
     public static final short PROGRAM_VERSION = 1;
+    /** The number of values in one chunk of a multi-chunk slot, whose column starts at offset 0. */
+    public static final int SLOT_CHUNK_DESC_COUNT_OFFSET = COLUMN_DESC_SIZE;
+    public static final int SLOT_CHUNK_DESC_SIZE = COLUMN_DESC_SIZE + Long.BYTES;
+    /** Address of a contiguous array of {@link #SLOT_CHUNK_DESC_SIZE} descriptors, or 0 for an inline single-chunk slot. */
+    public static final int SLOT_DESC_CHUNKS_OFFSET = COLUMN_DESC_SIZE + Long.BYTES;
+    /** Number of chunks at {@link #SLOT_DESC_CHUNKS_OFFSET}, or 0 for an inline single-chunk slot. */
+    public static final int SLOT_DESC_CHUNK_COUNT_OFFSET = COLUMN_DESC_SIZE + 2 * Long.BYTES;
+    /** The number of the values of the slot, whose column a {@link #COLUMN_DESC_SIZE descriptor} at the start describes. */
+    public static final int SLOT_DESC_COUNT_OFFSET = COLUMN_DESC_SIZE;
+    public static final int SLOT_DESC_SIZE = COLUMN_DESC_SIZE + 3 * Long.BYTES;
     public static final int SYMBOLS_DESC_COUNT_OFFSET = 40;
     public static final int SYMBOLS_DESC_FLAGS_OFFSET = 44;
-    /** No two keys of the dictionary have the same text. */
+    /** The offsets and the texts are in the files of a symbol map, which all descriptions of the map point at. */
+    public static final int SYMBOLS_DESC_FLAG_FILES = 4;
+    /**
+     * The threads of an execution add texts to the dictionary while others read it. The address at
+     * {@link #SYMBOLS_DESC_OFFSETS_OFFSET} is that of the addresses of its segments, each of which holds the address of
+     * the text of each of its keys, or 0 for a key without one; the count, the values and their size say nothing.
+     */
+    public static final int SYMBOLS_DESC_FLAG_SHARED = 2;
+    /** No two keys of the dictionary that a value has have the same text. */
     public static final int SYMBOLS_DESC_FLAG_UNIQUE = 1;
     public static final int SYMBOLS_DESC_GENERATION_OFFSET = 32;
     /** The identity of a dictionary: Java's are positive, those of the engine's own dictionaries negative. */
     public static final int SYMBOLS_DESC_ID_OFFSET = 24;
+    /**
+     * The address of the {@link #LOOKUP_DESC_SIZE descriptions} of the keys that Java found in the dictionary for the values
+     * that programs compare its symbols with. A lookup that is not among them has the program compare the texts.
+     */
+    public static final int SYMBOLS_DESC_LOOKUPS_OFFSET = 48;
+    public static final int SYMBOLS_DESC_LOOKUP_COUNT_OFFSET = 56;
     public static final int SYMBOLS_DESC_OFFSETS_OFFSET = 0;
-    public static final int SYMBOLS_DESC_SIZE = 48;
+    public static final int SYMBOLS_DESC_SIZE = 64;
     public static final int SYMBOLS_DESC_VALUES_OFFSET = 8;
     public static final int SYMBOLS_DESC_VALUES_SIZE_OFFSET = 16;
     public static final int VALUES_DESC_CAPACITY_OFFSET = 16;
@@ -290,18 +342,27 @@ public final class NativeExpressions {
     /** The message of an {@link #ERROR_NULL_ZONE} of DATEADD; the other is that of TO_TIMEZONE and TO_UTC. */
     public static final int ZONE_IS_NULL = 1;
     private static final MethodHandle ADD_ERROR = NativeCalls.bind("qdb_expr_add_error", JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_LONG, JAVA_INT, JAVA_INT);
+    private static final MethodHandle BIND = NativeCalls.bind("qdb_expr_bind", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT);
     private static final MethodHandle CAN_FAIL = NativeCalls.bindGetter("qdb_expr_can_fail", JAVA_LONG);
+    private static final MethodHandle CAN_FAIL_ROW = NativeCalls.bindGetter("qdb_expr_can_fail_row", JAVA_LONG);
     private static final MethodHandle COPY_ERROR = NativeCalls.bind("qdb_expr_copy_error", JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG);
+    private static final MethodHandle CREATE_DICTIONARIES = NativeCalls.bind("qdb_expr_create_dictionaries", JAVA_LONG, JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle CREATE_DICTIONARY = NativeCalls.bind("qdb_expr_create_dictionary", JAVA_LONG, JAVA_LONG);
     private static final MethodHandle CREATE_ERRORS = NativeCalls.bind("qdb_expr_create_errors", JAVA_LONG, JAVA_LONG);
     private static final MethodHandle CREATE_PROGRAM = NativeCalls.bind("qdb_expr_create_program", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT);
     private static final MethodHandle CREATE_STATE = NativeCalls.bind("qdb_expr_create_state", JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle CREATE_VALUES = NativeCalls.bind("qdb_expr_create_values", JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle DESTROY_DICTIONARIES = NativeCalls.bind("qdb_expr_destroy_dictionaries", null, JAVA_LONG);
+    private static final MethodHandle DESTROY_DICTIONARY = NativeCalls.bind("qdb_expr_destroy_dictionary", null, JAVA_LONG);
     private static final MethodHandle DESTROY_ERRORS = NativeCalls.bind("qdb_expr_destroy_errors", null, JAVA_LONG);
     private static final MethodHandle DESTROY_PROGRAM = NativeCalls.bind("qdb_expr_destroy_program", null, JAVA_LONG);
     private static final MethodHandle DESTROY_STATE = NativeCalls.bind("qdb_expr_destroy_state", null, JAVA_LONG);
     private static final MethodHandle DESTROY_VALUES = NativeCalls.bind("qdb_expr_destroy_values", null, JAVA_LONG);
-    private static final MethodHandle EVALUATE = NativeCalls.bind("qdb_expr_evaluate", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_BYTE, JAVA_LONG);
-    private static final MethodHandle IDLE_STATE_SIZE = NativeCalls.bindGetter("qdb_expr_idle_state_size", JAVA_LONG);
+    private static final MethodHandle DICTIONARY = NativeCalls.bind("qdb_expr_dictionary", JAVA_LONG, JAVA_LONG, JAVA_INT);
+    private static final MethodHandle EVALUATE = NativeCalls.bind("qdb_expr_evaluate", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_BYTE, JAVA_LONG);
+    private static final MethodHandle FILTER = NativeCalls.bind("qdb_expr_filter", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_BYTE, JAVA_BYTE, JAVA_INT, JAVA_INT, JAVA_LONG);
+    private static final MethodHandle GIVE_DICTIONARY = NativeCalls.bind("qdb_expr_give_dictionary", JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG);
+    private static final MethodHandle IS_BY_ROW = NativeCalls.bindGetter("qdb_expr_is_by_row", JAVA_LONG);
     private static final MethodHandle LINK_JSON = NativeCalls.bind("qdb_expr_link_json", JAVA_LONG, JAVA_LONG);
     private static final MethodHandle NAME_CHARACTER = NativeCalls.bind("qdb_expr_name_character", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT);
     private static final MethodHandle OPEN = NativeCalls.bind("qdb_expr_open", JAVA_LONG, JAVA_LONG);
@@ -310,14 +371,16 @@ public final class NativeExpressions {
     private static final MethodHandle REGISTER_TICK_CALENDARS = NativeCalls.bind("qdb_expr_register_tick_calendars", JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle REGISTER_TIME_ZONES = NativeCalls.bind("qdb_expr_register_time_zones", JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle RENEW_STATE = NativeCalls.bind("qdb_expr_renew_state", JAVA_LONG, JAVA_LONG, JAVA_LONG);
-    private static final MethodHandle SELECT = NativeCalls.bind("qdb_expr_select", JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_LONG);
-    private static final MethodHandle SET_BIND = NativeCalls.bind("qdb_expr_set_bind", JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT);
-    private static final MethodHandle SET_BIND_LIST = NativeCalls.bind("qdb_expr_set_bind_list", JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT);
+    private static final MethodHandle RENEW_VALUES = NativeCalls.bind("qdb_expr_renew_values", JAVA_LONG, JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle SHARE_DICTIONARIES = NativeCalls.bind("qdb_expr_share_dictionaries", JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle SIZE_OF_CELL_ERROR = NativeCalls.bindGetter("qdb_expr_cell_error_size");
     private static final MethodHandle SIZE_OF_COLUMN_DESC = NativeCalls.bindGetter("qdb_expr_column_desc_size");
+    private static final MethodHandle SIZE_OF_LOOKUP_DESC = NativeCalls.bindGetter("qdb_expr_lookup_desc_size");
     private static final MethodHandle SIZE_OF_OUTPUT_DESC = NativeCalls.bindGetter("qdb_expr_output_desc_size");
+    private static final MethodHandle SIZE_OF_SLOT_DESC = NativeCalls.bindGetter("qdb_expr_slot_desc_size");
     private static final MethodHandle SIZE_OF_SYMBOLS_DESC = NativeCalls.bindGetter("qdb_expr_symbols_desc_size");
     private static final MethodHandle SIZE_OF_VALUES_DESC = NativeCalls.bindGetter("qdb_expr_values_desc_size");
+    private static final MethodHandle TESTABLE_COLUMNS = NativeCalls.bind("qdb_expr_testable_columns", JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT);
     private static final MethodHandle TO_TOP = NativeCalls.bind("qdb_expr_to_top", JAVA_LONG, JAVA_LONG);
     private static final MethodHandle TRUNCATE_ERRORS = NativeCalls.bind("qdb_expr_truncate_errors", JAVA_LONG, JAVA_LONG, JAVA_INT);
     private static final MethodHandle VALUES = NativeCalls.bindGetter("qdb_expr_values", JAVA_LONG);
@@ -338,6 +401,19 @@ public final class NativeExpressions {
     public static long addError(long errors, int row, int kind, long argument, int position, int dataSize) {
         try {
             return NativeCalls.check((long) ADD_ERROR.invokeExact(errors, row, kind, argument, position, dataSize));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    /**
+     * Gives {@code state} the {@code count} {@link #SLOT_DESC_SIZE slots} of its execution at {@code slots}, by number. The
+     * slots and the values they describe stay where they are, for all states of the execution, until {@code state} receives
+     * others, is {@link #renewState renewed} or evaluates for the last time.
+     */
+    public static void bind(long state, long slots, int count) {
+        try {
+            NativeCalls.check((long) BIND.invokeExact(state, slots, count));
         } catch (Throwable th) {
             throw NativeCalls.rethrow(th);
         }
@@ -381,6 +457,11 @@ public final class NativeExpressions {
                  ERROR_ARRAY_SUB_SHAPE, ERROR_ARRAY_TOO_LARGE -> arrayError(kind, address);
             case ERROR_DIVISION_BY_ZERO -> new ArithmeticException("/ by zero");
             case ERROR_MESSAGE -> message(address);
+            case ERROR_JSON_VALUE_SIZE -> CairoException.nonCritical()
+                    .put("JSON UNNEST: value exceeds maximum size of ").put(a)
+                    .put(" bytes for column '").put(new DirectUtf8String().of(Unsafe.getLong(address + CELL_ERROR_DATA_OFFSET),
+                            Unsafe.getLong(address + CELL_ERROR_DATA_OFFSET) + Unsafe.getInt(address + CELL_ERROR_DATA_SIZE_OFFSET)))
+                    .put("' at array index ").put(b);
             case ERROR_NEGATIVE_LIMIT -> LateralLimitFunctionFactory.negativeLimit(a);
             case ERROR_RANDOM_ARRAY_SIZE -> randomArraySize(address);
             case ERROR_NULL_STRIDE -> CairoException.nonCritical().position((int) a).put("`null` is not a valid stride");
@@ -419,6 +500,15 @@ public final class NativeExpressions {
         }
     }
 
+    /** Whether a row of an expression of {@code program} can fail on a value, excluding pure symbol interning. */
+    public static boolean canFailRow(long program) {
+        try {
+            return NativeCalls.check((long) CAN_FAIL_ROW.invokeExact(program)) != 0;
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
     public static long cellErrorSize() {
         try {
             return NativeCalls.check((long) SIZE_OF_CELL_ERROR.invokeExact());
@@ -444,8 +534,7 @@ public final class NativeExpressions {
     }
 
     /**
-     * Makes a state of {@code program}, whose first execution takes its memory from {@code allocator}, see
-     * {@link #renewState}. What the state keeps from one execution to the next lies in the memory of the program.
+     * Makes a state of {@code program}, which takes its memory from {@code allocator}.
      */
     public static long createState(long program, long allocator) {
         try {
@@ -462,6 +551,72 @@ public final class NativeExpressions {
     public static long createValues(long allocator) {
         try {
             return NativeCalls.check((long) CREATE_VALUES.invokeExact(allocator));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    /**
+     * Makes the dictionaries of the SYMBOL results that {@code program} computes in one execution, empty ones, which take
+     * their memory from {@code allocator}: the states of the execution {@link #shareDictionaries share} them.
+     */
+    public static long createDictionaries(long program, long allocator) {
+        try {
+            return NativeCalls.check((long) CREATE_DICTIONARIES.invokeExact(program, allocator));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    /**
+     * Makes a dictionary, an empty one, which takes its memory from {@code allocator}, for the programs of an execution
+     * that {@link #giveDictionary get} it.
+     */
+    public static long createDictionary(long allocator) {
+        try {
+            return NativeCalls.check((long) CREATE_DICTIONARY.invokeExact(allocator));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    /** Lets go of {@code dictionaries}, which the states that share them keep. */
+    public static void destroyDictionaries(long dictionaries) {
+        try {
+            DESTROY_DICTIONARIES.invokeExact(dictionaries);
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    /** Lets go of {@code dictionary}, which the programs that have it keep. */
+    public static void destroyDictionary(long dictionary) {
+        try {
+            DESTROY_DICTIONARY.invokeExact(dictionary);
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    /**
+     * The address of the {@link #SYMBOLS_DESC_SIZE description} of the dictionary of root {@code root} in
+     * {@code dictionaries}, which stays the same as long as they live, or 0 for a root that computes no SYMBOL.
+     */
+    public static long dictionary(long dictionaries, int root) {
+        try {
+            return NativeCalls.check((long) DICTIONARY.invokeExact(dictionaries, root));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    /**
+     * Has root {@code root} of the program of {@code dictionaries}, which computes a SYMBOL, take its keys from
+     * {@code dictionary}, before any state shares {@code dictionaries}.
+     */
+    public static void giveDictionary(long dictionaries, int root, long dictionary) {
+        try {
+            NativeCalls.check((long) GIVE_DICTIONARY.invokeExact(dictionaries, root, dictionary));
         } catch (Throwable th) {
             throw NativeCalls.rethrow(th);
         }
@@ -541,32 +696,73 @@ public final class NativeExpressions {
      * {@link #values} of the state, without a memory limit, and returns the rows that completed.
      */
     public static int evaluate(long state, long columns, int columnCount, int rows) {
-        return evaluate(state, 0, columns, columnCount, rows, false, 0);
+        long result = -1;
+        while (result < 0) {
+            result = evaluate(state, 0, columns, columnCount, rows, (int) ~result, false, 0);
+        }
+        return (int) result;
     }
 
     /**
      * Evaluates the program over the {@code rows} rows of the columns that {@code columns} describes, and returns the rows
      * that completed: those before the first that failed other than with an error of a value, see
-     * {@link #VALUES_DESC_FAILURE_OFFSET}.
+     * {@link #VALUES_DESC_FAILURE_OFFSET}. Rows that take long, as those of some regular expressions do, may end the call
+     * before all of them are done. It then returns the complement of the first row that another call goes on with, which has
+     * all other arguments in common, so that the caller can see between them whether its query is cancelled.
      *
+     * @param first   0 to start with a batch, or the row to go on with
      * @param values  receives the outputs and their errors, or 0 for the {@link #values} of the state
      * @param isKept  the outputs may last longer than the columns, so they point at none of their memory
      * @param share   the bytes that the values between the columns and the outputs may take: the engine evaluates as
      *                many rows at once as keep within them; 0 without a memory limit
      */
-    public static int evaluate(long state, long values, long columns, int columnCount, int rows, boolean isKept, long share) {
+    public static long evaluate(long state, long values, long columns, int columnCount, int rows, int first, boolean isKept, long share) {
         try {
-            return (int) NativeCalls.check((long) EVALUATE.invokeExact(state, values, columns, columnCount, rows,
+            return NativeCalls.check((long) EVALUATE.invokeExact(state, values, columns, columnCount, rows, first,
                     (byte) (isKept ? 1 : 0), share));
         } catch (Throwable th) {
             throw NativeCalls.rethrow(th);
         }
     }
 
-    /** About the bytes that a state of {@code program} takes between two executions, see {@link #renewState}. */
-    public static long idleStateSize(long program) {
+    /**
+     * Writes the rows of the {@code rows} rows of the columns that {@code columns} describes for which the program holds,
+     * whose only expression is a BOOLEAN, to {@code target}, an array of an INT for each of the rows, in ascending order,
+     * and returns how many there are in the low INT, and in the high INT the rows it is done with. Where these are not all,
+     * as they take long, another call goes on with the others, see
+     * {@link #evaluate(long, long, long, int, int, int, boolean, long)}. The rows end before the first that fails, whose
+     * error is then the only one of the {@link #errors}. The operands of the ANDs at the top of the expression may evaluate
+     * in another order than the query has them, when that takes less time and changes neither the rows nor the error.
+     *
+     * @param share          as for {@link #evaluate(long, long, long, int, int, int, boolean, long)}
+     * @param proven         the operands that hold for every candidate, a bit for each of the first 64 in the order of the
+     *                       query
+     * @param candidates     the address of bits, from the lowest bit of the first word on, that are set for the candidates,
+     *                       the only rows that can pass or fail; 0 when every row is one
+     * @param firstCandidate the bit of the first row
+     * @param isBackward     whether the bits of the rows after the first descend from that bit
+     * @param isFromTail     whether the error is that of the last row that fails, for a reader of the last rows. The call
+     *                       returns no rows then
+     * @param done           what the call before returned, or 0 to start with a batch
+     */
+    public static long filter(long state, long columns, int columnCount, int rows, long share, long proven, long candidates, long firstCandidate,
+                              boolean isBackward, boolean isFromTail, long done, long target) {
         try {
-            return NativeCalls.check((long) IDLE_STATE_SIZE.invokeExact(program));
+            return NativeCalls.check((long) FILTER.invokeExact(state, columns, columnCount, rows, share, proven, candidates, firstCandidate,
+                    (byte) (isBackward ? 1 : 0), (byte) (isFromTail ? 1 : 0), Numbers.decodeHighInt(done), Numbers.decodeLowInt(done), target));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    /**
+     * Whether the last evaluation of {@code state} took one row after another, as conditions decide which random calls a
+     * row makes: the engine computes vectors where each condition reads either the row or one call. For tests, which see
+     * no other trace of it.
+     */
+    public static boolean isByRow(long state) {
+        try {
+            return NativeCalls.check((long) IS_BY_ROW.invokeExact(state)) != 0;
         } catch (Throwable th) {
             throw NativeCalls.rethrow(th);
         }
@@ -612,13 +808,29 @@ public final class NativeExpressions {
     }
 
     /**
-     * Prepares the kernels that depend on the slots, once an execution has set every slot and before it evaluates. A
+     * Whether the cell error at {@code address} is that of a function or a row source of ours, which holds its exception, see
+     * {@link #ERROR_SERVER}.
+     */
+    public static boolean isServerError(long address) {
+        return (Unsafe.getShort(address + CELL_ERROR_KIND_OFFSET) & 0xFFFF) == ERROR_SERVER;
+    }
+
+    /**
+     * Prepares the kernels that depend on the slots, once {@code state} received them and before it evaluates. A
      * value no kernel can be prepared from is an error of row 0, see {@link #errors}, which fails the execution with
      * {@link #cellError}, unless {@link #nameCharacter} has the state open again.
      */
     public static void open(long state) {
         try {
             NativeCalls.check((long) OPEN.invokeExact(state));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    public static long lookupDescSize() {
+        try {
+            return NativeCalls.check((long) SIZE_OF_LOOKUP_DESC.invokeExact());
         } catch (Throwable th) {
             throw NativeCalls.rethrow(th);
         }
@@ -687,27 +899,6 @@ public final class NativeExpressions {
     }
 
     /**
-     * Copies the value of {@code slot}: the little-endian bytes of a fixed-width value, the UTF-8 bytes of a VARCHAR
-     * or the UTF-16 bytes of a STRING. A length of {@link #NULL_LENGTH} sets NULL.
-     */
-    public static void setBind(long state, int slot, long value, int length) {
-        try {
-            NativeCalls.check((long) SET_BIND.invokeExact(state, slot, value, length));
-        } catch (Throwable th) {
-            throw NativeCalls.rethrow(th);
-        }
-    }
-
-    /** Copies the list of {@code slot}: the first {@code count} rows of the column descriptor at {@code values}. */
-    public static void setBindList(long state, int slot, long values, int count) {
-        try {
-            NativeCalls.check((long) SET_BIND_LIST.invokeExact(state, slot, values, count));
-        } catch (Throwable th) {
-            throw NativeCalls.rethrow(th);
-        }
-    }
-
-    /**
      * The bytes that the values of varying sizes of the last evaluation into the values of {@code state} take, but for
      * those that point into its input, and the memory of those between the columns and the outputs, which the state keeps.
      */
@@ -720,25 +911,23 @@ public final class NativeExpressions {
     }
 
     /**
-     * Ends the execution of {@code state}: frees every value it holds, those of its slots among them, and has the next
-     * execution take its memory from {@code allocator}.
+     * Ends the execution of {@code state}: it forgets its values and its slots, and keeps their memory for the next
+     * execution, but for {@code excess} bytes, or all that it has.
      */
-    public static void renewState(long state, long allocator) {
+    public static void renewState(long state, long excess) {
         try {
-            NativeCalls.check((long) RENEW_STATE.invokeExact(state, allocator));
+            NativeCalls.check((long) RENEW_STATE.invokeExact(state, excess));
         } catch (Throwable th) {
             throw NativeCalls.rethrow(th);
         }
     }
 
     /**
-     * Writes the rows of the last evaluation of {@code state}, one of {@code rows} rows, where its BOOLEAN root
-     * {@code root} is true to {@code target}, an array of an INT for each of the rows, in ascending order, and returns
-     * how many there are.
+     * Forgets what {@code values} hold, and keeps their memory but for {@code excess} bytes, or all that they have.
      */
-    public static int select(long state, int root, int rows, long target) {
+    public static void renewValues(long values, long excess) {
         try {
-            return (int) NativeCalls.check((long) SELECT.invokeExact(state, root, rows, target));
+            NativeCalls.check((long) RENEW_VALUES.invokeExact(values, excess));
         } catch (Throwable th) {
             throw NativeCalls.rethrow(th);
         }
@@ -767,9 +956,42 @@ public final class NativeExpressions {
         };
     }
 
+    /**
+     * Has {@code state} take the keys of the SYMBOL results it computes from {@code dictionaries}, those of its program,
+     * from the next {@link #open} on until it is {@link #renewState renewed}.
+     */
+    public static void shareDictionaries(long state, long dictionaries) {
+        try {
+            NativeCalls.check((long) SHARE_DICTIONARIES.invokeExact(state, dictionaries));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    public static long slotDescSize() {
+        try {
+            return NativeCalls.check((long) SIZE_OF_SLOT_DESC.invokeExact());
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
     public static long symbolsDescSize() {
         try {
             return NativeCalls.check((long) SIZE_OF_SYMBOLS_DESC.invokeExact());
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    /**
+     * Writes for each of the {@code count} operands of the ANDs at the top of {@code program}, in the order of the query,
+     * the column whose Parquet dictionary can decide it, or -1, to the INTs at {@code target}. The columns of the program
+     * before {@code columnCount} are those of a scan.
+     */
+    public static void testableColumns(long program, int columnCount, long target, int count) {
+        try {
+            NativeCalls.check((long) TESTABLE_COLUMNS.invokeExact(program, columnCount, target, count));
         } catch (Throwable th) {
             throw NativeCalls.rethrow(th);
         }

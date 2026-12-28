@@ -42,29 +42,34 @@ pub(crate) mod vmath;
 
 mod arith;
 mod array;
-mod cast;
+pub(in crate::kernel) mod cast;
 mod compare;
 mod conditional;
-mod decimal;
+pub(crate) mod decimal;
 mod encoding;
 mod execution;
 mod extreme;
 pub(crate) mod json;
-mod membership;
-mod pattern;
+pub(crate) mod membership;
+mod mixed;
+pub(in crate::kernel::expr) mod pattern;
 #[cfg(test)]
 mod probe;
 mod random;
+mod ranges;
 pub(crate) mod regex;
 mod round;
-mod sets;
+pub(crate) mod sets;
 mod switch;
 mod symbol;
-mod text;
-pub(super) mod time;
+pub(crate) mod text;
+pub(in crate::kernel) mod time;
 mod wide;
 
+pub(crate) use arith::negates;
 pub(crate) use symbol::interns;
+pub(crate) use text::kernels::settle;
+pub(crate) use text::utf::equal_bytes;
 
 use crate::allocator::AcVec;
 use crate::kernel::error::KernelResult;
@@ -196,7 +201,7 @@ pub fn conversion(source: SqlType, conversion: Conversion) -> Option<Op> {
 }
 
 /// Appends the conversion of argument `index` of `raw` to `target` in
-/// `mode`, or none when the argument already has that type.
+/// `mode`, or none when its values are those of that type as they are.
 pub(crate) fn convert_arg(
     raw: &RawInstr,
     cx: &Context,
@@ -206,7 +211,16 @@ pub(crate) fn convert_arg(
     conversions: &mut AcVec<Option<Conversion>>,
 ) -> KernelResult<()> {
     let source = cx.arg_type(raw, index)?;
-    let conversion = (source != target).then_some(Conversion { target, mode });
+    let conversion = (!source.is_stored_as(target)).then_some(Conversion { target, mode });
+    set_conversion(index, conversion, conversions)
+}
+
+/// Makes `conversion` that of argument `index`.
+fn set_conversion(
+    index: usize,
+    conversion: Option<Conversion>,
+    conversions: &mut AcVec<Option<Conversion>>,
+) -> KernelResult<()> {
     while conversions.len() < index {
         conversions.push(None)?;
     }

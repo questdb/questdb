@@ -1,4 +1,4 @@
-use super::{DecodeModeContext, FilterDecodeContext};
+use super::{make_room, DecodeModeContext, FilterDecodeContext};
 use crate::parquet::error::{fmt_err, ParquetResult};
 use crate::parquet::util::{align8b, ARRAY_NDIMS_LIMIT};
 use crate::parquet_read::array_levels::{ArrayLevels, LevelRuns};
@@ -147,12 +147,11 @@ fn decode_filtered_rows<T: DataPageSlicer, const FILL_NULLS: bool, const D: usiz
 }
 
 fn reserve_aux(buffers: &mut ColumnChunkBuffers, lo: usize, hi: usize) -> ParquetResult<()> {
-    let bytes = hi
+    let rows = hi
         .checked_sub(lo)
-        .and_then(|n| n.checked_mul(ARRAY_AUX_SIZE))
+        .filter(|rows| rows.checked_mul(ARRAY_AUX_SIZE).is_some())
         .ok_or_else(|| fmt_err!(Layout, "invalid array row range"))?;
-    buffers.aux_vec.reserve(bytes)?;
-    Ok(())
+    make_room(&mut buffers.aux_vec, rows, ARRAY_AUX_SIZE)
 }
 
 // A wide first row followed by short rows can greatly overestimate the page.

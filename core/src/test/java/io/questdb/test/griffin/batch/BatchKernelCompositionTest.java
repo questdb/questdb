@@ -39,9 +39,10 @@ import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.batch.HostFunctionFactory;
+import io.questdb.griffin.batch.expr.HostFunctionFactory;
 import io.questdb.griffin.engine.functions.IntFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
+import io.questdb.std.Decimal256;
 import io.questdb.std.IntList;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Numbers;
@@ -59,6 +60,31 @@ import java.util.concurrent.atomic.AtomicLong;
 
 public class BatchKernelCompositionTest extends AbstractCairoTest {
     @Test
+    public void testNestedAggregatesPlanInStepsLinearInTheirDepth() throws Exception {
+        // each aggregate of the nest reads the column of the one below twice, and the digits of its values grow from those
+        // of that column. No call counts the steps that derive digits: the deep nest compiles only when they are linear
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE nested AS (SELECT x a, x::DECIMAL(9, 2) d FROM long_sequence(3))");
+            String sql = "SELECT a, d FROM nested";
+            for (int i = 0; i < 40; i++) {
+                sql = "SELECT a, max(d + d) d FROM (" + sql + ") GROUP BY a";
+            }
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            try (RecordCursorFactory factory = select("SELECT sum(d) d FROM (" + sql + ")"); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                Assert.assertTrue(cursor.hasNext());
+                final Decimal256 sum = new Decimal256();
+                cursor.getRecord().getDecimal256(0, sum);
+                sum.setScale(2);
+                TestUtils.assertEquals(BigDecimal.valueOf(1 + 2 + 3).setScale(2).multiply(BigDecimal.TWO.pow(40)).toPlainString(), sum.toString());
+                Assert.assertFalse(cursor.hasNext());
+            } finally {
+                sqlExecutionContext.setQueryEngine(previousEngine);
+            }
+        });
+    }
+
+    @Test
     public void testNestedProjectionsPlanInStepsLinearInTheirDepth() throws Exception {
         // each projection of the nest reads the column the one below computes three times. Planning asks a call of the
         // expression whether it can fail each time it analyses the expression, so the asks grow by the same number with
@@ -69,6 +95,7 @@ public class BatchKernelCompositionTest extends AbstractCairoTest {
             final AnalysisProbe probe = new AnalysisProbe();
             final var factories = engine.getFunctionFactoryCache().getFactories();
             factories.put("analysis_probe", new ObjList<>(new FunctionFactoryDescriptor(probe)));
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             try {
                 for (String consumer : new String[]{"SELECT a FROM (%s)", "SELECT sum(a) a FROM (%s)", "SELECT a FROM (%s) ORDER BY a"}) {
@@ -105,7 +132,7 @@ public class BatchKernelCompositionTest extends AbstractCairoTest {
                         .returns("d\n" + BigDecimal.valueOf(1 + 2 + 3).setScale(2).multiply(BigDecimal.TWO.pow(40)).toPlainString() + "\n");
             } finally {
                 factories.remove("analysis_probe");
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
         });
     }
@@ -161,6 +188,7 @@ public class BatchKernelCompositionTest extends AbstractCairoTest {
             final Twice probe = new Twice();
             final var factories = engine.getFunctionFactoryCache().getFactories();
             factories.put("twice", new ObjList<>(new FunctionFactoryDescriptor(probe)));
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             try {
                 assertCalls(probe, "select twice(i)+1::long, twice(i)+1::float4, twice(i)+1::double from w", 48);
                 assertCalls(probe, "select twice(i)%twice(d) from w", 31);
@@ -168,7 +196,7 @@ public class BatchKernelCompositionTest extends AbstractCairoTest {
                 assertCalls(probe, "select round(twice(i), twice(d)) from w", 31);
             } finally {
                 factories.remove("twice");
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
         });
     }

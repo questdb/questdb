@@ -47,6 +47,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.TextPlanSink;
 import io.questdb.griffin.batch.BatchRecordCursorFactory;
+import io.questdb.griffin.batch.BatchRuntime;
 import io.questdb.griffin.batch.ExchangeEvidence;
 import io.questdb.griffin.batch.ResultBatch;
 import io.questdb.griffin.engine.EmptyTableRecordCursorFactory;
@@ -316,7 +317,7 @@ public class QueryRunner {
     // per execution. It shows that the generator's interval conjuncts reach that plan.
     private int buildChoiceRuns;
     // Differential queries of which a successful run, on any axis, read a table with explicit reads of its column
-    // files, which EXPLAIN shows as "read: io".
+    // files, which EXPLAIN shows as "read: io" or "read: direct_io".
     private int explicitReadQueries;
     private int faultsFired;
     // FILE faults that fired on a worker of the engine's file read pool, i.e. on an explicit read of a column file.
@@ -1575,7 +1576,7 @@ public class QueryRunner {
      * into the async filter (those two factories are the only ones that render it).
      * <p>
      * The optimiser introduces this limit not only for an explicit {@code LIMIT}
-     * but also implicitly: {@code TimestampEndpointLimit.limitEndpointInputs}
+     * but also implicitly: {@code EndpointLimit.limitEndpointInputs}
      * rewrites a lone {@code min} / {@code max} / {@code first} / {@code last} over
      * the designated timestamp (e.g. {@code SELECT max(ts) FROM t WHERE ...}) into
      * an {@code ORDER BY ts [DESC] LIMIT 1} scan, whose SQL text carries no
@@ -1584,7 +1585,7 @@ public class QueryRunner {
      * reduce a fired fault can land on a frame past the cutoff and be discarded.
      */
     /**
-     * The most drivers an operation of a batch plan runs on, as EXPLAIN shows them.
+     * The most workers of an operation of a batch plan, as EXPLAIN shows them.
      */
     static int maxPlanWorkers(CharSequence plan) {
         int workers = 0;
@@ -1592,6 +1593,15 @@ public class QueryRunner {
             workers = Math.max(workers, Integer.parseInt(matcher.group(1)));
         }
         return workers;
+    }
+
+    /**
+     * Whether a batch plan is known to run on one driver for {@code context}. EXPLAIN shows the workers of an operation
+     * beside the thread that runs the query, but at least one. So it shows one worker for an operation of one driver and
+     * for one of two, which only {@code context} tells apart: no operation runs two drivers unless the context does.
+     */
+    static boolean isPlanOfOneDriver(CharSequence plan, SqlExecutionContext context) {
+        return maxPlanWorkers(plan) < 2 && BatchRuntime.executionDriverCount(context) != 2;
     }
 
     /**
@@ -2075,7 +2085,7 @@ public class QueryRunner {
             }
             planSink.of(plan, executionContext);
             final CharSequence text = planSink.getSink();
-            if (maxPlanWorkers(text) < 2) {
+            if (isPlanOfOneDriver(text, executionContext)) {
                 throw new CursorCheckException(cursorFailureMessage(
                         "toTop re-iteration changed FLOAT or DOUBLE values of a plan that runs on one driver",
                         sql, firstPass, firstRowsRead, rowsToTop, secondRowsRead), null);
@@ -2871,7 +2881,8 @@ public class QueryRunner {
             if (Chars.indexOf(plan, 0, plan.length(), "Hash Join Group By Build Choice") >= 0) {
                 buildChoiceRuns++;
             }
-            isQueryReadExplicitly |= Chars.indexOf(plan, 0, plan.length(), "read: io") >= 0;
+            isQueryReadExplicitly |= Chars.indexOf(plan, 0, plan.length(), "read: io") >= 0
+                    || Chars.indexOf(plan, 0, plan.length(), "read: direct_io") >= 0;
             return Outcome.ok(rowsRead, Chars.indexOf(plan, 0, plan.length(), "Empty table") >= 0,
                     factoryAggregateRowsOverEmptyTable(factory), planUsesIndex(plan), usesParquet, isFusedHashJoinPlan(plan),
                     hasFusedEmptyInnerBuild,
@@ -2986,13 +2997,32 @@ public class QueryRunner {
         }
     }
 
+    /**
+     * Whether the schemas of the two engines differ in nothing but the designated timestamp, and the plan of {@code sql}
+     * leaves that open.
+     */
+    private boolean hasOpenDesignation(String sql) {
+        final int primaryColumns = Chars.indexOf(primarySchema, ' ');
+        final int peerColumns = Chars.indexOf(peerSchema, ' ');
+        if (!Chars.equals(primarySchema.subSequence(primaryColumns, primarySchema.length()), peerSchema.subSequence(peerColumns, peerSchema.length()))
+                || !Chars.startsWith(primarySchema, "-1 ") && !Chars.startsWith(peerSchema, "-1 ")) {
+            return false;
+        }
+        try {
+            return new PlanOrderOracle(engine, executionContext).hasOpenDesignation(sql);
+        } catch (SqlException e) {
+            throw new AssertionError("could not plan again: " + sql, e);
+        }
+    }
+
     private Result compareEngines(GeneratedQuery query, Outcome primaryOutcome) {
         final QueryEngine primary = executionContext.getQueryEngine();
         final QueryEngine peer = primary == QueryEngine.LEGACY ? QueryEngine.BATCH : QueryEngine.LEGACY;
         try {
             executionContext.setQueryEngine(peer);
             final Outcome other = runOnce(query.sql(), rowsC, variantRows, primaryHasAnyParquet, query.deterministic(), peerSchema);
-            if (primaryOutcome.failure == null && other.failure == null && !Chars.equals(primarySchema, peerSchema)) {
+            if (primaryOutcome.failure == null && other.failure == null && !Chars.equals(primarySchema, peerSchema)
+                    && !hasOpenDesignation(query.sql())) {
                 return Result.failed(query.sql(), new AssertionError("engine schema divergence [" + primary + '=' + primarySchema
                         + ", " + peer + '=' + peerSchema + ']'));
             }

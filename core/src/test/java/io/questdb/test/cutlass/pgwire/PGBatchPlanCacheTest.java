@@ -35,7 +35,6 @@ import io.questdb.client.cutlass.qwp.client.QwpColumnBatchHandler;
 import io.questdb.client.cutlass.qwp.client.QwpQueryClient;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.TableReader;
-import io.questdb.cairo.TableToken;
 import io.questdb.cairo.pool.ReaderPool;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.async.QueryParallelFiberDispatcher;
@@ -305,14 +304,6 @@ public class PGBatchPlanCacheTest extends AbstractBootstrapTest {
                     public void onInstantiate() {
                         instantiations.incrementAndGet();
                     }
-
-                    @Override
-                    public void onJitCompile() {
-                    }
-
-                    @Override
-                    public void onJitSerialize() {
-                    }
                 });
                 final int httpPort = server.getHttpServerPort();
                 final int pgPort = server.getPgWireServerPort();
@@ -457,7 +448,7 @@ public class PGBatchPlanCacheTest extends AbstractBootstrapTest {
     @Test
     public void testPreparedStatementAfterPartitionConvertedToParquet() throws Exception {
         // the cached plan of a prepared statement reads the column files explicitly, which a partition that turned to
-        // Parquet since refuses: its next execution compiles it again, into a plan that reads the partition through frames
+        // Parquet since refuses: its next execution compiles it again, into a plan that reads the pages of its file so
         assertMemoryLeak(() -> {
             createDummyConfiguration("metrics.enabled=true", "pg.select.cache.enabled=true", "cairo.sql.query.engine=batch",
                     "cairo.sql.batch.read.mode=io");
@@ -479,7 +470,7 @@ public class PGBatchPlanCacheTest extends AbstractBootstrapTest {
                         assertCountAndSum(statement, 90, 4_995);
                     }
                     Assert.assertEquals(before + 1, misses.getValue());
-                    Assert.assertFalse(explain(connection, "SELECT count(), sum(x) FROM t WHERE x > 10").contains("read: io"));
+                    Assert.assertTrue(explain(connection, "SELECT count(), sum(x) FROM t WHERE x > 10").contains("read: io"));
                 }
             }
         });

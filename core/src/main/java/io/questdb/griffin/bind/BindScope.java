@@ -64,6 +64,7 @@ final class BindScope implements Mutable {
     final IntList projectionAliasIndexes = new IntList();
     final IntList sourceProjectionIndexes = new IntList();
     LowerCaseCharSequenceObjHashMap<CharSequence> currentHints;
+    CharSequence currentQbName;
     boolean hasWithin;
     QueryModel hintAliasRoot;
     boolean isInsideJoin;
@@ -137,6 +138,7 @@ final class BindScope implements Mutable {
             window.clear();
         }
         currentHints = null;
+        currentQbName = null;
         hasWithin = false;
         hintAliasRoot = null;
         isInsideJoin = false;

@@ -190,6 +190,7 @@ public class NestedLoopOuterJoinInitFailureTest extends AbstractCairoTest {
                             + "WHERE a.k IS NOT NULL ORDER BY a.k, b.s"
             ).withPlanContaining("Nested Loop Left Join")
                     .withPlanContaining("GroupBy vectorized: true")
+                    .withBatchPlanContaining("Nested Loop Left Join", "Group By")
                     .returns("""
                             k\ts
                             1\t10
@@ -214,6 +215,7 @@ public class NestedLoopOuterJoinInitFailureTest extends AbstractCairoTest {
             ).noRandomAccess()
                     .withPlanContaining("Nested Loop Left Join")
                     .withPlanContaining("GroupBy vectorized: true")
+                    .withBatchPlanContaining("Nested Loop Left Join", "Group By")
                     .returns("k\ts\n");
 
             assertException(FULL_DOWNGRADE_SPLIT_PART_SQL, 132, "field position must not be zero");

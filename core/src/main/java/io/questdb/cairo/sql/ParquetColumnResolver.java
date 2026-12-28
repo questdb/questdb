@@ -29,9 +29,11 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.engine.table.parquet.ParquetDecodeProgress;
 import io.questdb.griffin.engine.table.parquet.ParquetDecoder;
+import io.questdb.griffin.engine.table.parquet.ParquetDictionaryFilter;
 import io.questdb.griffin.engine.table.parquet.ParquetFileDecoder;
 import io.questdb.griffin.engine.table.parquet.ParquetPartitionDecoder;
 import io.questdb.std.DirectIntList;
+import io.questdb.std.DirectLongList;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntIntHashMap;
 import io.questdb.std.IntList;
@@ -55,6 +57,9 @@ public class ParquetColumnResolver implements QuietCloseable {
     // Rebuilt each time openParquet() encounters a new file.
     private final IntIntHashMap columnIdToParquetIdx = new IntIntHashMap(16);
     private final CairoConfiguration configuration;
+    // Per-slot bitset telling Rust which slots in parquetColumns may emit LAYOUT_DICT codes.
+    // Lazily opened only when dictColumns is non-empty.
+    private final DirectLongList dictColumnWords = new DirectLongList(1, MemoryTag.NATIVE_DEFAULT, true);
     // Contains [parquet_column_index, column_type] pairs.
     // Each parquet column appears at most once even when multiple query
     // columns reference it (a SelectedRecord projection can list the same
@@ -86,6 +91,9 @@ public class ParquetColumnResolver implements QuietCloseable {
     private ParquetFileDecoder legacyDecoder;
     // Created lazily on the first parquet frame so the configuration's decoder factory is fully wired.
     private ParquetPartitionDecoder parquetMetaDecoder;
+    // The query columns that may decode directly into dictionary codes (LAYOUT_DICT), or null.
+    // Borrowed from the owner, never changed.
+    private @Nullable IntHashSet dictColumns;
     // The query columns that a Parquet frame resolves and decodes, or null for every column. Borrowed from the owner,
     // never changed.
     private @Nullable IntHashSet projection;
@@ -112,7 +120,68 @@ public class ParquetColumnResolver implements QuietCloseable {
         Misc.free(legacyDecoder);
         activeDecoder = null;
         Misc.free(parquetColumns);
+        Misc.free(dictColumnWords);
+        dictColumns = null;
         projection = null;
+    }
+
+    /**
+     * Tests the conjuncts of a filter over the query columns for rows {@code [rowLo, rowHi)} of row group {@code rowGroup}
+     * of the file of {@code frameDecoder} on the dictionaries of its columns, see
+     * {@link ParquetDecoder#filterByDictionaries}. A column that Java converts once it decoded is of no use to the test.
+     */
+    public boolean filterByDictionaries(ParquetDecoder frameDecoder, ParquetDictionaryFilter filter, long state, long share, int rowGroup, int rowLo, int rowHi,
+                                        ParquetDecodeProgress progress) {
+        return filterByDictionaries(frameDecoder, filter, null, state, share, rowGroup, rowLo, rowHi, progress);
+    }
+
+    /**
+     * Tests the conjuncts of a filter over the query columns for rows {@code [rowLo, rowHi)} of row group {@code rowGroup}
+     * of the file of {@code frameDecoder} on the dictionaries of its columns, see
+     * {@link ParquetDecoder#filterByDictionaries}. Columns omitted from {@code consumedColumns} are not read by stages
+     * after the filter, so their decompressed dictionary and data pages are discarded once the filter decides all rows.
+     */
+    public boolean filterByDictionaries(ParquetDecoder frameDecoder, ParquetDictionaryFilter filter, @Nullable IntHashSet consumedColumns, long state, long share,
+                                        int rowGroup, int rowLo, int rowHi, ParquetDecodeProgress progress) {
+        openParquet(frameDecoder);
+        populateDictionaryColumns(filter, consumedColumns);
+        try {
+            return activeDecoder.filterByDictionaries(filter, state, share, rowGroup, rowLo, rowHi, progress);
+        } catch (Throwable th) {
+            classifyReadFailure(th);
+            throw th;
+        }
+    }
+
+    /**
+     * Tests dynamic runtime filters registered on {@code filter} against the RLE dictionaries of rows
+     * {@code [rowLo, rowHi)} of {@code rowGroup}.
+     */
+    public boolean filterByDictionariesRf(ParquetDecoder frameDecoder, ParquetDictionaryFilter filter, @Nullable IntHashSet consumedColumns,
+                                          int rowGroup, int rowLo, int rowHi, ParquetDecodeProgress progress) {
+        openParquet(frameDecoder);
+        populateDictionaryColumns(filter, consumedColumns);
+        try {
+            return activeDecoder.filterByDictionariesRf(filter, rowGroup, rowLo, rowHi, progress);
+        } catch (Throwable th) {
+            classifyReadFailure(th);
+            throw th;
+        }
+    }
+
+    private void populateDictionaryColumns(ParquetDictionaryFilter filter, @Nullable IntHashSet consumedColumns) {
+        filter.clearColumns();
+        final int n = queryToSlot.size();
+        for (int i = 0; i < n; i++) {
+            final int slot = queryToSlot.getQuick(i);
+            if (slot < 0) {
+                filter.addColumn(ParquetDictionaryFilter.COLUMN_ABSENT, columnTypes.getQuick(i));
+            } else {
+                filter.addColumn(sourceColumnTypes.getQuick(i) == -1 ? parquetColumns.get(2L * slot) : ParquetDictionaryFilter.COLUMN_UNUSABLE,
+                        parquetColumns.get(2L * slot + 1));
+            }
+        }
+        filter.setConsumedColumns(consumedColumns, n);
     }
 
     /**
@@ -135,6 +204,73 @@ public class ParquetColumnResolver implements QuietCloseable {
     }
 
     /**
+     * Adds the file column indexes of the last {@link #openParquet} or {@link #listMissing} call into {@code target}.
+     */
+    public void addActiveFileColumns(IntHashSet target) {
+        for (long i = 0, n = parquetColumns.size(); i < n; i += 2) {
+            target.add(parquetColumns.get(i));
+        }
+    }
+
+    /**
+     * Number of active file columns resolved by the last {@link #openParquet} or {@link #listMissing} call.
+     */
+    public int getActiveFileColumnCount() {
+        return (int) (parquetColumns.size() >>> 1);
+    }
+
+    /**
+     * File column index at slot {@code index} of the last {@link #openParquet} or {@link #listMissing} call.
+     */
+    public int getActiveFileColumn(int index) {
+        return parquetColumns.get(2L * index);
+    }
+
+    /**
+     * Adds to {@code target} the columns of the file of {@code frameDecoder}, by their indexes there, that the query columns
+     * {@code columnIndexes} read, or every query column when null.
+     */
+    public void listFileColumns(ParquetDecoder frameDecoder, @Nullable IntHashSet columnIndexes, IntHashSet target) {
+        openParquet(frameDecoder, columnIndexes);
+        addActiveFileColumns(target);
+    }
+
+    /**
+     * Has the reader of the file of {@code frameDecoder}, which is not mapped, learn what it has to read before a decode of
+     * rows {@code [rowLo, rowHi)} of row group {@code rowGroup}, or of the {@code rowCount} rows among them at
+     * {@code rowsAddr} unless 0, see {@link ParquetPartitionDecoder#listMissing}: of the projection when
+     * {@code columnIndexes} is null, and otherwise of the columns it names, or of the others unless {@code isInclude}.
+     */
+    public void listMissing(
+            ParquetDecoder frameDecoder,
+            @Nullable IntHashSet columnIndexes,
+            boolean isInclude,
+            int rowGroup,
+            int rowLo,
+            int rowHi,
+            long rowsAddr,
+            long rowCount,
+            ParquetDecodeProgress progress,
+            @Nullable MemoryTracker memoryTracker
+    ) {
+        if (columnIndexes == null) {
+            openParquet(frameDecoder);
+        } else {
+            openParquet(frameDecoder, columnIndexes, isInclude, true);
+        }
+        if (parquetMetaDecoder == null) {
+            throw CairoException.critical(0).put("missing parquet partition decoder for explicit read");
+        }
+        try {
+            parquetMetaDecoder.listMissing(Unsafe.getNativeAllocator(MemoryTag.NATIVE_PARQUET_PARTITION_DECODER, memoryTracker), parquetColumns,
+                    rowGroup, rowLo, rowHi, rowsAddr, rowCount, progress);
+        } catch (Throwable th) {
+            parquetMetaDecoder.classifyReadFailure(th);
+            throw th;
+        }
+    }
+
+    /**
      * Binds the resolver to the query columns of {@code columnMapping}, of types {@code columnTypes}, and limits what a
      * frame resolves to the columns of {@code projection}, or every column when null. The resolver borrows all three
      * and closes the decoders of an earlier query.
@@ -151,7 +287,15 @@ public class ParquetColumnResolver implements QuietCloseable {
         this.columnMapping = columnMapping;
         this.columnTypes = columnTypes;
         this.projection = projection;
+        this.dictColumns = null;
         this.isExternal = isExternal;
+    }
+
+    public void setDictColumns(@Nullable IntHashSet dictColumns) {
+        if (this.dictColumns != dictColumns) {
+            this.dictColumns = dictColumns;
+            hasFullProjectionMap = false;
+        }
     }
 
     public void setExternal(boolean isExternal) {
@@ -173,6 +317,7 @@ public class ParquetColumnResolver implements QuietCloseable {
 
         parquetColumns.reopen();
         parquetColumns.clear();
+        dictColumnWords.clear();
         parquetIdxToDecodeSlot.clear();
 
         final int readParquetColumnCount = columnMapping.getColumnCount();
@@ -191,6 +336,7 @@ public class ParquetColumnResolver implements QuietCloseable {
             }
         }
         assert parquetColumns.size() % 2 == 0 : "parquetColumns must hold [parquetIdx, columnType] pairs";
+        buildDictColumnWords();
         hasFullProjectionMap = true;
     }
 
@@ -213,6 +359,7 @@ public class ParquetColumnResolver implements QuietCloseable {
 
         parquetColumns.reopen();
         parquetColumns.clear();
+        dictColumnWords.clear();
         parquetIdxToDecodeSlot.clear();
 
         final int readParquetColumnCount = columnMapping.getColumnCount();
@@ -237,13 +384,13 @@ public class ParquetColumnResolver implements QuietCloseable {
             resolveParquetColumn(i, activeDecoder);
         }
         assert parquetColumns.size() % 2 == 0 : "parquetColumns must hold [parquetIdx, columnType] pairs";
+        buildDictColumnWords();
     }
 
     /**
      * The bytes of the decompressed pages that decoding rows {@code [rowLo, rowHi)} of row group {@code rowGroup} of the
-     * file of {@code frameDecoder} would hold, see {@link ParquetDecoder#windowPageBytes}: of the projection, or of the
-     * columns {@code columnIndexes} names, through {@code progress}, and with a {@code remainingProgress}, of the other
-     * columns of the projection through it.
+     * file of {@code frameDecoder} through {@code progress} would hold, see {@link ParquetDecoder#windowPageBytes}: of the
+     * projection, or of the columns {@code columnIndexes} names.
      */
     public long windowPageBytes(
             ParquetDecoder frameDecoder,
@@ -252,20 +399,12 @@ public class ParquetColumnResolver implements QuietCloseable {
             int rowLo,
             int rowHi,
             ParquetDecodeProgress progress,
-            @Nullable ParquetDecodeProgress remainingProgress,
             @Nullable MemoryTracker memoryTracker
     ) {
         final long allocator = Unsafe.getNativeAllocator(MemoryTag.NATIVE_PARQUET_PARTITION_DECODER, memoryTracker);
         openParquet(frameDecoder, columnIndexes);
         try {
-            long bytes = activeDecoder.windowPageBytes(allocator, parquetColumns, rowGroup, rowLo, rowHi, progress);
-            if (remainingProgress != null) {
-                // the remaining columns are those the columns a filter reads first leave out
-                assert columnIndexes != null;
-                openParquet(frameDecoder, columnIndexes, false, true);
-                bytes += activeDecoder.windowPageBytes(allocator, parquetColumns, rowGroup, rowLo, rowHi, remainingProgress);
-            }
-            return bytes;
+            return activeDecoder.windowPageBytes(allocator, parquetColumns, rowGroup, rowLo, rowHi, progress);
         } catch (Throwable th) {
             classifyReadFailure(th);
             throw th;
@@ -281,6 +420,10 @@ public class ParquetColumnResolver implements QuietCloseable {
 
     DirectIntList getParquetColumns() {
         return parquetColumns;
+    }
+
+    @Nullable DirectLongList getDictColumnWords() {
+        return dictColumnWords.size() > 0 ? dictColumnWords : null;
     }
 
     @Nullable IntHashSet getProjection() {
@@ -317,9 +460,11 @@ public class ParquetColumnResolver implements QuietCloseable {
         columnMapping = null;
         columnTypes = null;
         projection = null;
+        dictColumns = null;
         hasFullProjectionMap = false;
         hasTypeCasts = false;
         parquetColumns.clear();
+        dictColumnWords.clear();
         parquetIdxToDecodeSlot.clear();
         columnIdToParquetIdx.clear();
         queryToSlot.clear();
@@ -338,8 +483,7 @@ public class ParquetColumnResolver implements QuietCloseable {
                 // Created lazily so the configuration's decoder factory is fully wired before first use.
                 parquetMetaDecoder = configuration.newParquetPartitionDecoder();
             }
-            if (activeDecoder != parquetMetaDecoder || parquetMetaDecoder.getParquetMetaAddr() != parquetMetaFrame.getParquetMetaAddr()
-                    || parquetMetaDecoder.getParquetMetaSize() != parquetMetaFrame.getParquetMetaSize()) {
+            if (activeDecoder != parquetMetaDecoder || !parquetMetaDecoder.isSamePageFrameBinding(parquetMetaFrame)) {
                 activeDecoder = null;
                 try {
                     parquetMetaDecoder.of(parquetMetaFrame);
@@ -380,6 +524,35 @@ public class ParquetColumnResolver implements QuietCloseable {
         parquetColumns.add(parquetIdx);
         parquetColumns.add(decodeType);
         return slot;
+    }
+
+    private void buildDictColumnWords() {
+        dictColumnWords.clear();
+        final IntHashSet dictColumns = this.dictColumns;
+        final int slotCount = (int) (parquetColumns.size() >>> 1);
+        if (dictColumns == null || dictColumns.size() == 0 || slotCount == 0) {
+            return;
+        }
+        final int words = (slotCount + 63) >>> 6;
+        boolean hasAny = false;
+        for (int q = 0, n = queryToSlot.size(); q < n; q++) {
+            final int slot = queryToSlot.getQuick(q);
+            if (slot < 0 || !dictColumns.contains(q) || sourceColumnTypes.getQuick(q) != -1) {
+                continue;
+            }
+            if (parquetColumns.get(2L * slot + 1) != ColumnType.VARCHAR_SLICE) {
+                continue;
+            }
+            if (!hasAny) {
+                dictColumnWords.reopen();
+                dictColumnWords.setCapacity(words);
+                dictColumnWords.zero();
+                dictColumnWords.setPos(words);
+                hasAny = true;
+            }
+            final int wordIdx = slot >>> 6;
+            dictColumnWords.set(wordIdx, dictColumnWords.get(wordIdx) | (1L << (slot & 63)));
+        }
     }
 
     private void buildColumnIdMap(ParquetDecoder decoder) {

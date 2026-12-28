@@ -25,6 +25,7 @@
 package io.questdb.test.griffin;
 
 import io.questdb.PropertyKey;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.LimitOverflowException;
 import io.questdb.test.AbstractCairoTest;
@@ -67,29 +68,34 @@ public class FullFatJoinNoLeakTest extends AbstractCairoTest {
     private void createTablesToJoin() throws SqlException {
         // ASKS
         execute("create table asks (ask int, ts timestamp) timestamp(ts) partition by none");
-        execute("insert into asks values(100, 0)");
-        execute("insert into asks values(101, 2);");
-        execute("insert into asks values(102, 4);");
+        execute("insert into asks select (99 + x)::int, ((x - 1) * 2)::timestamp from long_sequence(3)");
 
         // BIDS
         execute("create table bids (bid int, ts timestamp) timestamp(ts) partition by none");
-        execute("insert into bids values(101, 1);");
-        execute("insert into bids values(102, 3);");
-        execute("insert into bids values(103, 5);");
+        execute("insert into bids select (100 + x)::int, ((x - 1) * 2 + 1)::timestamp from long_sequence(3)");
     }
 
     private void testJoinThrowsLimitOverflowException(String sql) throws Exception {
-        node1.setProperty(PropertyKey.CAIRO_SQL_JOIN_METADATA_PAGE_SIZE, 10);
-        node1.setProperty(PropertyKey.CAIRO_SQL_JOIN_METADATA_MAX_RESIZES, 0);
+        final boolean isBatch = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH
+                || configuration.getSqlQueryEngine() == QueryEngine.BATCH;
+        if (!isBatch) {
+            node1.setProperty(PropertyKey.CAIRO_SQL_JOIN_METADATA_PAGE_SIZE, 10);
+            node1.setProperty(PropertyKey.CAIRO_SQL_JOIN_METADATA_MAX_RESIZES, 0);
+        }
 
         assertMemoryLeak(() -> {
-            try {
-                createTablesToJoin();
-                assertExceptionNoLeakCheck(sql, sqlExecutionContext, true);
-            } catch (LimitOverflowException ex) {
-                TestUtils.assertContains(ex.getFlyweightMessage(), "limit of 0 resizes exceeded in FastMap");
-                Assert.assertFalse(ex.isCritical());
+            createTablesToJoin();
+            if (!isBatch) {
+                try {
+                    assertExceptionNoLeakCheck(sql, sqlExecutionContext, true);
+                } catch (LimitOverflowException ex) {
+                    TestUtils.assertContains(ex.getFlyweightMessage(), "limit of 0 resizes exceeded in FastMap");
+                    Assert.assertFalse(ex.isCritical());
+                }
             }
+            // CAIRO_SQL_JOIN_METADATA_MAX_RESIZES caps LEGACY's FastMap only;
+            // BATCH guards join memory with CAIRO_QUERY_MEMORY_LIMIT_BYTES.
+            assertBatchMemoryLimit(sql, 64);
         });
     }
 }

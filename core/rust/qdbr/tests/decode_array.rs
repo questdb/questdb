@@ -19,7 +19,7 @@ use common::{
     required_byte_array_schema, Encoding, Null, ALL_NULLS, COUNT, VERSIONS,
 };
 use qdb_core::col_type::{encode_array_type, ColumnType, ColumnTypeTag};
-use questdbr::allocator::{MemTracking, QdbAllocator};
+use questdbr::allocator::{Accounts, MemTracking};
 use questdbr::parquet_read::{DecodeContext, ParquetDecoder, RowGroupBuffers};
 
 // ---- Raw ByteArray arrays ----
@@ -1077,7 +1077,13 @@ fn run_fuzz_case(base_seed: u64, seed: u64, case_idx: usize, dims: usize, kind: 
 
     let mem_tracking = Box::new(MemTracking::new());
     let tagged_used = Box::new(AtomicUsize::new(0));
-    let allocator = QdbAllocator::new(&*mem_tracking, std::ptr::null(), &*tagged_used, 65);
+    let accounts = Box::new(Accounts::new(
+        &*mem_tracking,
+        std::ptr::null(),
+        &*tagged_used,
+        65,
+    ));
+    let allocator = accounts.allocator();
     {
         let buf_len = buf.len() as u64;
         let mut reader = Cursor::new(buf.as_slice());

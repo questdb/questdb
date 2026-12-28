@@ -35,6 +35,7 @@ import io.questdb.cairo.sql.PageFrameMemoryRecord;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.engine.join.FrozenHashJoinBuild;
 import io.questdb.griffin.engine.join.MapHashJoinBuild;
 import io.questdb.griffin.engine.table.HashJoinBuildFrames;
@@ -55,6 +56,7 @@ import io.questdb.test.tools.LimitedMemoryTracker;
 import io.questdb.test.tools.TestUtils;
 import org.junit.After;
 import org.junit.Assert;
+import org.junit.Before;
 import org.junit.Test;
 
 import java.util.ArrayList;
@@ -83,6 +85,14 @@ public class MapHashJoinPartitionedBuildTest extends AbstractCairoTest {
     private static final SqlExecutionCircuitBreaker NOOP = SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER;
     // Columns of t: l LONG, i INT, s VARCHAR, v LONG, ts TIMESTAMP. v is the payload.
     private static final int PAYLOAD_COLUMN = 3;
+
+    @Override
+    @Before
+    public void setUp() {
+        super.setUp();
+        // HashJoinBuildFrames consumes legacy PageFrameCursor table scans.
+        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+    }
 
     @After
     public void restorePageFrameSizes() {

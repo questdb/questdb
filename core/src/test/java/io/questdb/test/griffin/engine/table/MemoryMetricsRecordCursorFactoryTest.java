@@ -29,6 +29,7 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.engine.table.MemoryMetricsRecordCursorFactory;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Unsafe;
@@ -48,13 +49,26 @@ public class MemoryMetricsRecordCursorFactoryTest extends AbstractCairoTest {
 
     @Test
     public void testSql() throws Exception {
-        try (RecordCursorFactory factory = select("select * from memory_metrics()")) {
-            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                println(factory, cursor);
-                String expected = expectedTableContent();
-                assertTrue(sink.toString().matches(expected));
+        if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+            // The batch cursor allocates and releases native batch buffers while scanning, so mid-scan
+            // memory totals differ from post-drain Unsafe.getMemUsed(); verify all tags and format here.
+            try (RecordCursorFactory factory = select("select * from memory_metrics()")) {
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    println(factory, cursor);
+                    assertTrue(sink.toString().matches(expectedTablePattern()));
+                }
             }
         }
+        // Exact mid-scan vs post-drain byte equality relies on legacy zero-allocation streaming.
+        withQueryEngine(QueryEngine.LEGACY, () -> {
+            try (RecordCursorFactory factory = select("select * from memory_metrics()")) {
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    println(factory, cursor);
+                    String expected = expectedTableContent();
+                    assertTrue(sink.toString().matches(expected));
+                }
+            }
+        });
     }
 
     @Test
@@ -98,6 +112,16 @@ public class MemoryMetricsRecordCursorFactoryTest extends AbstractCairoTest {
         sb.append("RSS").append("\t[0-9]+\n");//asserting exact value is not practical
         for (int i = 0; i < MemoryTag.SIZE; i++) {
             sb.append(MemoryTag.nameOf(i)).append('\t').append(Unsafe.getMemUsedByTag(i)).append('\n');
+        }
+        return sb.toString();
+    }
+
+    private static String expectedTablePattern() {
+        StringBuilder sb = new StringBuilder("memory_tag").append('\t').append("bytes").append('\n');
+        sb.append("TOTAL_USED").append("\t[0-9]+\n");
+        sb.append("RSS").append("\t[0-9]+\n");
+        for (int i = 0; i < MemoryTag.SIZE; i++) {
+            sb.append(MemoryTag.nameOf(i)).append("\t[0-9]+\n");
         }
         return sb.toString();
     }

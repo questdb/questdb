@@ -58,8 +58,7 @@ import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
-import io.questdb.griffin.batch.BatchArtifactCache;
-import io.questdb.griffin.batch.BatchExplain;
+import io.questdb.griffin.batch.plan.BatchExplain;
 import io.questdb.griffin.batch.BatchExecution;
 import io.questdb.griffin.batch.BatchRecordCursorFactory;
 import io.questdb.griffin.batch.BatchRuntime;
@@ -68,7 +67,7 @@ import io.questdb.griffin.batch.ExchangeEvidence;
 import io.questdb.griffin.batch.ExecutionScope;
 import io.questdb.griffin.batch.Handle;
 import io.questdb.griffin.batch.ResultBatch;
-import io.questdb.griffin.batch.TableScan;
+import io.questdb.griffin.batch.scan.TableScan;
 import io.questdb.griffin.engine.QueryProgress;
 import io.questdb.griffin.engine.ops.UpdateOperation;
 import io.questdb.griffin.engine.table.parquet.ParquetCompression;
@@ -114,6 +113,7 @@ import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
 import org.junit.Test;
+import org.junit.function.ThrowingRunnable;
 import java.util.Arrays;
 import java.util.IdentityHashMap;
 import java.util.List;
@@ -131,6 +131,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.regex.Pattern;
 
 
 public class BatchPlanExecutionTest extends AbstractCairoTest {
@@ -151,15 +152,15 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
     // aggregates and SAMPLE BY whose drivers keep partial states, a FILL over them, grouping sets, a linear fill from
     // FROM to TO and the fused order-sensitive aggregate
     private static final PlanSplitShape[] PLAN_SPLIT_AGGREGATE_ORDERED_SHAPES = {
-            new PlanSplitShape("SELECT count() c, sum(id) s, min(id) mn, max(ts) mx FROM t WHERE id < 7_000", true, false, true),
-            new PlanSplitShape("SELECT k, count() c, sum(id) s FROM t WHERE k = 'k1' GROUP BY k", true, false, true),
-            new PlanSplitShape("SELECT k, count() c, sum(v) s FROM t WHERE id < 7_000 GROUP BY ROLLUP(k)", true, false, true),
-            new PlanSplitShape("SELECT ts, count() c, sum(id) s FROM t WHERE id < 7_000 SAMPLE BY 30m ALIGN TO FIRST OBSERVATION", true, false, true),
+            new PlanSplitShape("SELECT count() c, sum(id) s, min(id) mn, max(ts) mx FROM t WHERE id < 7_000", false, true),
+            new PlanSplitShape("SELECT k, count() c, sum(id) s FROM t WHERE k = 'k1' GROUP BY k", false, true),
+            new PlanSplitShape("SELECT k, count() c, sum(v) s FROM t WHERE id < 7_000 GROUP BY ROLLUP(k)", false, true),
+            new PlanSplitShape("SELECT ts, count() c, sum(id) s FROM t WHERE id < 7_000 SAMPLE BY 30m ALIGN TO FIRST OBSERVATION", false, true),
             new PlanSplitShape("SELECT ts, count() c, sum(id) s FROM t WHERE id % 3_600 < 600 SAMPLE BY 10m FILL(PREV) ALIGN TO FIRST OBSERVATION",
-                    false, false, true),
+                    false, true),
             new PlanSplitShape("SELECT ts, avg(v) a, haversine_dist_deg(v % 80, v % 80, ts) h FROM t WHERE id % 3_600 < 600 SAMPLE BY 10m "
-                    + "FROM '1970-01-01' TO '1970-01-01T07' FILL(LINEAR)", false, false, true),
-            new PlanSplitShape("SELECT count() c, sum(id) s FROM (SELECT k, id, rnd_int(0, 9, 0) r FROM t WHERE id < 7_000) WHERE r >= 0", true, false, true)
+                    + "FROM '1970-01-01' TO '1970-01-01T07' FILL(LINEAR)", false, true),
+            new PlanSplitShape("SELECT count() c, sum(id) s FROM (SELECT k, id, rnd_int(0, 9, 0) r FROM t WHERE id < 7_000) WHERE r >= 0", false, true)
     };
 
     // the aggregate families with a LONG parameter, over the tables of createPlanSplitTables: keyed and global
@@ -217,10 +218,10 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
     };
 
     // the shapes of the converted families with a LONG parameter, over the tables of createPlanSplitTables and of
-    // createDescribedTables: JIT filters with a SYMBOL binding, computed and lazy projections, LIMITs over the scan,
+    // createDescribedTables: filters with a SYMBOL binding, computed and lazy projections, LIMITs over the scan,
     // symbol patterns, static intervals, an index read and a scan of Parquet partitions; the read of an index in key
     // order, whose fetch of the rows of each key generated each execution while it had no descriptor, under a LIMIT,
-    // under a JIT filter and a projection with an offset LIMIT, and under a filter over it; and a filter that reads the
+    // under a filter and a projection with an offset LIMIT, and under a filter over it; and a filter that reads the
     // frames of its scan, a volatile predicate over rows whose batches span whole frames, which generated each execution
     // while it had no descriptor
     private static final String[] PLAN_SPLIT_DESCRIBED_SHAPES = {
@@ -334,8 +335,12 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
             "SELECT id, v FROM t WHERE v > 40 ORDER BY id DESC LIMIT $1",
             "SELECT id, v FROM t WHERE id > $1 ORDER BY v, id LIMIT -4",
             "SELECT id, v FROM t WHERE id > $1 ORDER BY id LIMIT 3, 9",
-            // a sort over a backward scan, whose ties keep the order of the scan row ids
+            // a sort over a backward scan, by a key with ties, which follow the frames of the scan
             "SELECT id, k FROM (SELECT id, k, ts FROM t WHERE id > $1 ORDER BY ts DESC LIMIT 3_000) ORDER BY k",
+            // backward scan under multi-key ORDER BY ts DESC without a LIMIT, and delivered multi-key sort and window orders
+            "SELECT id, ts, k FROM t WHERE id > $1 AND v < 3 ORDER BY ts DESC, k",
+            "SELECT id, v, k FROM (SELECT id, v, k FROM t WHERE id > $1 ORDER BY v, k LIMIT 2_000) ORDER BY v, k",
+            "SELECT id, v, k, sum(id) OVER (ORDER BY v, k) s FROM (SELECT id, v, k FROM t WHERE id > $1 ORDER BY v, k LIMIT 2_000)",
             // windows: ROWS and RANGE frames over the delivered order, which stream, a ranking whose partitions the
             // drivers compute, and a materialized window whose retained rows keep the scan's pages for the columns it
             // passes on
@@ -405,8 +410,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
     // aggregate argument and a HORIZON slave's filter, serial and parallel
     private static final PlanSplitJoinShape[] PLAN_SPLIT_JOIN_SHAPES = {
             new PlanSplitJoinShape("SELECT t.id, u.w FROM t JOIN u ON k WHERE t.id % 1_000 < $1", true),
-            // a JIT filter of the scan the probes read, each driver's copy of which holds a reference on the plan's
-            // native code
+            // a filter of the scan the probes read
             new PlanSplitJoinShape("SELECT t.id, u.w FROM t LEFT JOIN u ON t.k = u.k WHERE t.v > $1 AND t.id < 3_000", true),
             new PlanSplitJoinShape("SELECT t.id, u.w FROM t LEFT JOIN u ON t.k = u.k WHERE t.id % 1_000 < $1", true),
             new PlanSplitJoinShape("SELECT t.id, u.w FROM (SELECT * FROM t WHERE id % 1_000 < $1 AND id % 5 < 3) t RIGHT JOIN u ON t.k = u.k", true),
@@ -502,77 +506,76 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
 
     // the shapes of BatchCachedPlanBenchmark, over the tables of createPlanSplitTables
     private static final PlanSplitShape[] PLAN_SPLIT_SHAPES = {
-            new PlanSplitShape("SELECT id, v FROM t WHERE v > 50 AND k = 'k1'", true, false, true),
+            new PlanSplitShape("SELECT id, v FROM t WHERE v > 50 AND k = 'k1'", false, true),
             // the sort over the aggregate, the hash join and the window have descriptors, so a later execution
             // instantiates them
-            new PlanSplitShape("SELECT k, count() c, sum(id) s FROM t GROUP BY k ORDER BY k", false, false, true),
-            new PlanSplitShape("SELECT t.id, u.w FROM t JOIN u ON k", false, false, true),
-            new PlanSplitShape("SELECT id, row_number() OVER (PARTITION BY k ORDER BY ts) rn FROM t", false, false, true),
+            new PlanSplitShape("SELECT k, count() c, sum(id) s FROM t GROUP BY k ORDER BY k", false, true),
+            new PlanSplitShape("SELECT t.id, u.w FROM t JOIN u ON k", false, true),
+            new PlanSplitShape("SELECT id, row_number() OVER (PARTITION BY k ORDER BY ts) rn FROM t", false, true),
             // the aggregate of the sub-query and the filter that reads it are both described, so a later execution
             // instantiates the sub-query of each driver from the sub-query's plan
-            new PlanSplitShape("SELECT id, v FROM t WHERE v > (SELECT avg(v) FROM t)", false, true, true),
-            new PlanSplitShape("SELECT k FROM t UNION SELECT k FROM u", false, false, true),
+            new PlanSplitShape("SELECT id, v FROM t WHERE v > (SELECT avg(v) FROM t)", true, true),
+            new PlanSplitShape("SELECT k FROM t UNION SELECT k FROM u", false, true),
             // the converted families: a projection that computes, a lazy projection whose columns read earlier ones, a
             // LIMIT over the scan, a symbol pattern, static intervals, and a CASE whose arms cast to a wide type
-            new PlanSplitShape("SELECT id, v * 2 w, k FROM t WHERE id < 7_000", true, false, true),
-            new PlanSplitShape("SELECT id + 1 a, a * 2 b FROM t WHERE k = 'k2'", true, false, true),
-            new PlanSplitShape("SELECT id, v FROM t WHERE v > 90 LIMIT -3", true, false, true),
-            // the IR has no regular expression, so this filter runs its kernel
-            new PlanSplitShape("SELECT id FROM t WHERE k ~ 'k[12]' AND id % 3 = 0", false, false, true),
-            new PlanSplitShape("SELECT id, v FROM t WHERE ts IN '1970-01-01T02' AND v < 2", true, false, true),
+            new PlanSplitShape("SELECT id, v * 2 w, k FROM t WHERE id < 7_000", false, true),
+            new PlanSplitShape("SELECT id + 1 a, a * 2 b FROM t WHERE k = 'k2'", false, true),
+            new PlanSplitShape("SELECT id, v FROM t WHERE v > 90 LIMIT -3", false, true),
+            // a filter whose regular expression matches the keys of the dictionary
+            new PlanSplitShape("SELECT id FROM t WHERE k ~ 'k[12]' AND id % 3 = 0", false, true),
+            new PlanSplitShape("SELECT id, v FROM t WHERE ts IN '1970-01-01T02' AND v < 2", false, true),
             new PlanSplitShape("SELECT id, CASE WHEN id % 2 = 0 THEN id::DECIMAL(30, 2) ELSE v::DECIMAL(25, 1) END d FROM t WHERE id < 50",
-                    true, false, true),
+                    false, true),
             // sorts: a full sort, one that computes its payload, Top K, a negative bound, and a sort over a scan the plan
             // proves empty, which generated each execution while sorts had no descriptors
-            new PlanSplitShape("SELECT id, v, k FROM t WHERE v < 2 ORDER BY v DESC, k, id", true, false, true),
-            new PlanSplitShape("SELECT id, v * 2 w FROM t WHERE v < 2 ORDER BY id DESC", true, false, true),
-            new PlanSplitShape("SELECT id, v FROM t ORDER BY id DESC LIMIT 5", false, false, true),
-            new PlanSplitShape("SELECT id, v FROM t WHERE v > 90 ORDER BY v, id LIMIT -4", true, false, true),
-            new PlanSplitShape("SELECT k, v FROM t WHERE 1 = 2 ORDER BY v", false, false, true),
+            new PlanSplitShape("SELECT id, v, k FROM t WHERE v < 2 ORDER BY v DESC, k, id", false, true),
+            new PlanSplitShape("SELECT id, v * 2 w FROM t WHERE v < 2 ORDER BY id DESC", false, true),
+            new PlanSplitShape("SELECT id, v FROM t ORDER BY id DESC LIMIT 5", false, true),
+            new PlanSplitShape("SELECT id, v FROM t WHERE v > 90 ORDER BY v, id LIMIT -4", false, true),
+            new PlanSplitShape("SELECT k, v FROM t WHERE 1 = 2 ORDER BY v", false, true),
             // windows: a streamed frame, a materialized ranking, and a window whose CASE argument casts its arms
-            new PlanSplitShape("SELECT id, sum(v) OVER (PARTITION BY k ORDER BY ts ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) s FROM t", false, false, true),
-            new PlanSplitShape("SELECT id, row_number() OVER (PARTITION BY k ORDER BY v DESC, id) rn FROM t WHERE id < 3_000", true, false, true),
+            new PlanSplitShape("SELECT id, sum(v) OVER (PARTITION BY k ORDER BY ts ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) s FROM t", false, true),
+            new PlanSplitShape("SELECT id, row_number() OVER (PARTITION BY k ORDER BY v DESC, id) rn FROM t WHERE id < 3_000", false, true),
             new PlanSplitShape("SELECT id, max(CASE WHEN id % 2 = 0 THEN id::DECIMAL(30, 2) ELSE v::DECIMAL(25, 1) END) OVER (PARTITION BY k) m FROM t WHERE id < 50",
-                    true, false, true),
+                    false, true),
             // LATEST ON and SELECT DISTINCT
-            new PlanSplitShape("SELECT id, k, v, ts FROM t LATEST ON ts PARTITION BY k", false, false, true),
-            new PlanSplitShape("SELECT DISTINCT k, max(v) OVER (PARTITION BY k) m FROM t", false, false, true),
+            new PlanSplitShape("SELECT id, k, v, ts FROM t LATEST ON ts PARTITION BY k", false, true),
+            new PlanSplitShape("SELECT DISTINCT k, max(v) OVER (PARTITION BY k) m FROM t", false, true),
             // set operations over branches of converted families: a UNION ALL that casts, an EXCEPT, an INTERSECT, a merge
             // in timestamp order, an EXCEPT over a UNION ALL, and a LIMIT over a UNION ALL
-            new PlanSplitShape("SELECT id, v FROM t WHERE v > 95 UNION ALL SELECT w, w FROM u", true, false, true),
-            new PlanSplitShape("SELECT k FROM t EXCEPT SELECT k FROM u WHERE w > 20", true, false, true),
-            new PlanSplitShape("SELECT k, id % 3 r FROM t INTERSECT SELECT k, w % 3 FROM u", false, false, true),
-            new PlanSplitShape("SELECT id, ts FROM t WHERE v > 98 UNION ALL SELECT id, ts FROM t ORDER BY ts", true, false, true),
-            new PlanSplitShape("(SELECT k FROM t UNION ALL SELECT k FROM u) EXCEPT SELECT k FROM u WHERE w > 30", true, false, true),
-            new PlanSplitShape("SELECT id, v FROM t UNION ALL SELECT w, w FROM u LIMIT -3", false, false, true),
-            // sub-queries of converted families, which hold no JIT filter: one that each driver of the scan reads, one
-            // in a projection, a symbol IN and a bound of the scan's intervals; runtime intervals, and table functions
-            new PlanSplitShape("SELECT id, v FROM t WHERE v - 95 > (SELECT id % 7 FROM t LIMIT 1)", false, true, true),
-            new PlanSplitShape("SELECT id, v < (SELECT v FROM t LIMIT 3, 4) l FROM t WHERE id < 30", true, false, 1, true),
-            new PlanSplitShape("SELECT id FROM t WHERE k IN (SELECT k FROM t LIMIT 2) AND id < 40", false, false, 1, true),
-            new PlanSplitShape("SELECT id, v FROM t WHERE ts < (SELECT ts FROM t LIMIT 5, 6)", false, false, 1, true),
-            new PlanSplitShape("SELECT id, v FROM t WHERE ts < dateadd('y', 100, now()) AND id < 9", true, false, true),
-            new PlanSplitShape("SELECT x, x * 2 y FROM long_sequence(100) WHERE x % 3 = 0", false, false, true),
-            new PlanSplitShape("SELECT * FROM generate_series(1, 9, 2)", false, false, true),
+            new PlanSplitShape("SELECT id, v FROM t WHERE v > 95 UNION ALL SELECT w, w FROM u", false, true),
+            new PlanSplitShape("SELECT k FROM t EXCEPT SELECT k FROM u WHERE w > 20", false, true),
+            new PlanSplitShape("SELECT k, id % 3 r FROM t INTERSECT SELECT k, w % 3 FROM u", false, true),
+            new PlanSplitShape("SELECT id, ts FROM t WHERE v > 98 UNION ALL SELECT id, ts FROM t ORDER BY ts", false, true),
+            new PlanSplitShape("(SELECT k FROM t UNION ALL SELECT k FROM u) EXCEPT SELECT k FROM u WHERE w > 30", false, true),
+            new PlanSplitShape("SELECT id, v FROM t UNION ALL SELECT w, w FROM u LIMIT -3", false, true),
+            // sub-queries of converted families: one that each driver of the scan reads, one in a projection, a symbol IN
+            // and a bound of the scan's intervals; runtime intervals, and table functions
+            new PlanSplitShape("SELECT id, v FROM t WHERE v - 95 > (SELECT id % 7 FROM t LIMIT 1)", true, true),
+            new PlanSplitShape("SELECT id, v < (SELECT v FROM t LIMIT 3, 4) l FROM t WHERE id < 30", false, 1, true),
+            new PlanSplitShape("SELECT id FROM t WHERE k IN (SELECT k FROM t LIMIT 2) AND id < 40", false, 1, true),
+            new PlanSplitShape("SELECT id, v FROM t WHERE ts < (SELECT ts FROM t LIMIT 5, 6)", false, 1, true),
+            new PlanSplitShape("SELECT id, v FROM t WHERE ts < dateadd('y', 100, now()) AND id < 9", false, true),
+            new PlanSplitShape("SELECT x, x * 2 y FROM long_sequence(100) WHERE x % 3 = 0", false, true),
+            new PlanSplitShape("SELECT * FROM generate_series(1, 9, 2)", false, true),
             // the join families: a hash join that preserves its master, a block join and a chain of hash joins
-            new PlanSplitShape("SELECT t.id, u.w FROM t LEFT JOIN u ON k", false, false, true),
-            new PlanSplitShape("SELECT t.id, u.w FROM t CROSS JOIN u WHERE t.id < 3_000", true, false, true),
-            new PlanSplitShape("SELECT t.id, u.w, v.k FROM t JOIN u ON t.k = u.k JOIN u v ON u.w = v.w", false, false, true)
+            new PlanSplitShape("SELECT t.id, u.w FROM t LEFT JOIN u ON k", false, true),
+            new PlanSplitShape("SELECT t.id, u.w FROM t CROSS JOIN u WHERE t.id < 3_000", false, true),
+            new PlanSplitShape("SELECT t.id, u.w, v.k FROM t JOIN u ON t.k = u.k JOIN u v ON u.w = v.w", false, true)
     };
 
-    // the shapes of the families that generated each execution while they had no descriptors, which hold no JIT filter,
-    // over the tables of createPlanSplitTables, of createDescribedTables and of createJoinTables: the read of an index in
-    // key order, a filter over the frames of its scan, lanes of the drivers of a UNION ALL's branches, of a fan-out
+    // the shapes of the families that generated each execution while they had no descriptors, over the tables of
+    // createPlanSplitTables, of createDescribedTables and of createJoinTables: the read of an index in key order, a filter over the frames of its scan, lanes of the drivers of a UNION ALL's branches, of a fan-out
     // over an EXCEPT and of a parallel DISTINCT, the master of a lookup over intervals now() bounds, and the newest
     // timestamp of a table, which a sub-query reads from the end of a backward scan
     private static final PlanSplitShape[] PLAN_SPLIT_CONVERTED_SHAPES = {
-            new PlanSplitShape("SELECT id, v FROM ti WHERE k IN ('k1', 'k3') AND ts IN '1970-01-01T02' ORDER BY k LIMIT 3", false, false, true),
-            new PlanSplitShape("SELECT id, rnd_int(1, 2, 0) > 0 z FROM t WHERE rnd_int(1, 2, 0) > 0 AND id % 97 = 0", false, false, true),
-            new PlanSplitShape("SELECT v, count() c FROM (SELECT v FROM t UNION ALL SELECT v FROM t) GROUP BY v ORDER BY v", false, false, true),
-            new PlanSplitShape("SELECT w, count() c FROM (SELECT id % 50 w FROM t EXCEPT SELECT w FROM u) GROUP BY w ORDER BY w", false, false, true),
-            new PlanSplitShape("SELECT count() c FROM (SELECT DISTINCT k, row_number() OVER (PARTITION BY k) % 2 p FROM t)", false, false, true),
-            new PlanSplitShape("SELECT t.id, q.p FROM t ASOF JOIN q ON k WHERE t.ts < dateadd('y', 100, now())", false, false, true),
-            new PlanSplitShape("SELECT id, v FROM ti WHERE ts >= (SELECT max(ts) FROM ti)", false, false, 1, true)
+            new PlanSplitShape("SELECT id, v FROM ti WHERE k IN ('k1', 'k3') AND ts IN '1970-01-01T02' ORDER BY k LIMIT 3", false, true),
+            new PlanSplitShape("SELECT id, rnd_int(1, 2, 0) > 0 z FROM t WHERE rnd_int(1, 2, 0) > 0 AND id % 97 = 0", false, true),
+            new PlanSplitShape("SELECT v, count() c FROM (SELECT v FROM t UNION ALL SELECT v FROM t) GROUP BY v ORDER BY v", false, true),
+            new PlanSplitShape("SELECT w, count() c FROM (SELECT id % 50 w FROM t EXCEPT SELECT w FROM u) GROUP BY w ORDER BY w", false, true),
+            new PlanSplitShape("SELECT count() c FROM (SELECT DISTINCT k, row_number() OVER (PARTITION BY k) % 2 p FROM t)", false, true),
+            new PlanSplitShape("SELECT t.id, q.p FROM t ASOF JOIN q ON k WHERE t.ts < dateadd('y', 100, now())", false, true),
+            new PlanSplitShape("SELECT id, v FROM ti WHERE ts >= (SELECT max(ts) FROM ti)", false, 1, true)
     };
 
     // a join whose ON condition waits for WAL, over the tables of createPlanSplitTables and the WAL table waiting
@@ -580,7 +583,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
             + "WHERE t.id % 1_000 < $1";
 
     @Test
-    public void testCompiledSymbolSlotInitializesOnce() throws Exception {
+    public void testSymbolSlotInitializesOncePerExecution() throws Exception {
         assertMemoryLeak(() -> {
             execute("create table input (k symbol, x int)");
             execute("insert into input values ('a',1),('b',2)");
@@ -598,11 +601,10 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                 }
             };
             variables.setStr(0, "b");
-            try (SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1).with(sqlExecutionContext.getSecurityContext(), variables)) {
+            try (SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 0).with(sqlExecutionContext.getSecurityContext(), variables)) {
                 context.setQueryEngine(QueryEngine.BATCH);
                 context.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
                 try (RecordCursorFactory plan = select("select x from input where k=$1", context)) {
-                    int interpreted = 0;
                     for (int mode : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_ENABLED}) {
                         calls.set(0);
                         context.setJitMode(mode);
@@ -611,11 +613,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                             Assert.assertEquals(2, cursor.getRecord().getInt(0));
                             Assert.assertFalse(cursor.hasNext());
                         }
-                        if (mode == SqlJitMode.JIT_MODE_DISABLED) {
-                            interpreted = calls.get();
-                        } else {
-                            Assert.assertEquals(interpreted + (plan.usesCompiledFilter() ? 1 : 0), calls.get());
-                        }
+                        Assert.assertEquals(1, calls.get());
                     }
                 }
             }
@@ -683,8 +681,8 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
             final BindVariableServiceImpl b = new BindVariableServiceImpl(configuration);
             a.setLong(0, 10);
             b.setLong(0, 20);
-            try (SqlExecutionContextImpl left = new SqlExecutionContextImpl(engine, 1).with(sqlExecutionContext.getSecurityContext(), a);
-                 SqlExecutionContextImpl right = new SqlExecutionContextImpl(engine, 1).with(sqlExecutionContext.getSecurityContext(), b);
+            try (SqlExecutionContextImpl left = new SqlExecutionContextImpl(engine, 0).with(sqlExecutionContext.getSecurityContext(), a);
+                 SqlExecutionContextImpl right = new SqlExecutionContextImpl(engine, 0).with(sqlExecutionContext.getSecurityContext(), b);
                  AssociativeCache<RecordCursorFactory> cache = new SimpleAssociativeCache<>(1, 1);
                  SqlCompiler compiler = engine.getSqlCompiler()) {
                 left.setQueryEngine(QueryEngine.BATCH);
@@ -761,8 +759,8 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                     + "pg_catalog.pg_get_expr('v',x::int), pg_catalog.pg_get_expr('v',x::int,false), "
                     + "pg_catalog.version(), pg_catalog.pg_get_userbyid(x::int), version(), "
                     + "pg_advisory_unlock_all(), build() from long_sequence(2051)";
-            try (SqlExecutionContextImpl left = new SqlExecutionContextImpl(engine, 1).with(new SessionIdentity("alice", "alice-login"));
-                 SqlExecutionContextImpl right = new SqlExecutionContextImpl(engine, 1).with(new SessionIdentity("bob", "bob-login"))) {
+            try (SqlExecutionContextImpl left = new SqlExecutionContextImpl(engine, 0).with(new SessionIdentity("alice", "alice-login"));
+                 SqlExecutionContextImpl right = new SqlExecutionContextImpl(engine, 0).with(new SessionIdentity("bob", "bob-login"))) {
                 left.setQueryEngine(QueryEngine.LEGACY);
                 final StringSink reference = new StringSink();
                 try (RecordCursorFactory oracle = select(sql, left); RecordCursor cursor = oracle.getCursor(left)) {
@@ -796,7 +794,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
     public void testVolatileResultReadsOnlyDemandedValues() throws Exception {
         assertMemoryLeak(() -> {
             execute("create table random_input as (select x from long_sequence(4103))");
-            try (SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1).with(sqlExecutionContext.getSecurityContext())) {
+            try (SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 0).with(sqlExecutionContext.getSecurityContext())) {
                 context.setQueryEngine(QueryEngine.BATCH);
                 final Rnd expected = new Rnd(42, 7);
                 final Rnd actual = new Rnd(42, 7);
@@ -821,8 +819,8 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
     @Test
     public void testSystemClockUsesTheReadingExecution() throws Exception {
         assertMemoryLeak(() -> {
-            try (SqlExecutionContextImpl left = new SqlExecutionContextImpl(engine, 1).with(sqlExecutionContext.getSecurityContext());
-                 SqlExecutionContextImpl right = new SqlExecutionContextImpl(engine, 1).with(sqlExecutionContext.getSecurityContext())) {
+            try (SqlExecutionContextImpl left = new SqlExecutionContextImpl(engine, 0).with(sqlExecutionContext.getSecurityContext());
+                 SqlExecutionContextImpl right = new SqlExecutionContextImpl(engine, 0).with(sqlExecutionContext.getSecurityContext())) {
                 left.setQueryEngine(QueryEngine.BATCH);
                 right.setQueryEngine(QueryEngine.BATCH);
                 final String sql = "select systimestamp() + 1L, systimestamp_ns() from long_sequence(8) where x%3=1";
@@ -851,7 +849,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
     public void testChangedBindSignatureFailsBeforeOpeningAnExecution() throws Exception {
         assertMemoryLeak(() -> {
             final BindVariableServiceImpl binds = new BindVariableServiceImpl(configuration);
-            try (SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1).with(sqlExecutionContext.getSecurityContext(), binds)) {
+            try (SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 0).with(sqlExecutionContext.getSecurityContext(), binds)) {
                 context.setQueryEngine(QueryEngine.BATCH);
                 for (String query : new String[]{"select x + $1::long from long_sequence(3)", "select x from long_sequence(:size)"}) {
                     binds.clear();
@@ -884,7 +882,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             try (AssociativeCache<RecordCursorFactory> shared = new ConcurrentAssociativeCache<>(DefaultConcurrentCacheConfiguration.DEFAULT);
                  AssociativeCache<RecordCursorFactory> local = new SimpleAssociativeCache<>(2, 1);
-                 SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1).with(sqlExecutionContext.getSecurityContext())) {
+                 SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 0).with(sqlExecutionContext.getSecurityContext())) {
                 context.setQueryEngine(QueryEngine.BATCH);
                 for (AssociativeCache<RecordCursorFactory> cache : List.of(shared, local)) {
                     try (RecordCursorFactory old = select("select 1::long", context);
@@ -923,8 +921,8 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
             final BindVariableServiceImpl rightBinds = new BindVariableServiceImpl(configuration);
             leftBinds.setLong(0, 10);
             rightBinds.setLong(0, 100);
-            try (SqlExecutionContextImpl left = new SqlExecutionContextImpl(engine, 1).with(sqlExecutionContext.getSecurityContext(), leftBinds);
-                 SqlExecutionContextImpl right = new SqlExecutionContextImpl(engine, 1).with(sqlExecutionContext.getSecurityContext(), rightBinds)) {
+            try (SqlExecutionContextImpl left = new SqlExecutionContextImpl(engine, 0).with(sqlExecutionContext.getSecurityContext(), leftBinds);
+                 SqlExecutionContextImpl right = new SqlExecutionContextImpl(engine, 0).with(sqlExecutionContext.getSecurityContext(), rightBinds)) {
                 left.setQueryEngine(QueryEngine.BATCH);
                 right.setQueryEngine(QueryEngine.BATCH);
                 RecordCursorFactory plan;
@@ -1031,10 +1029,82 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSecondOpenLeavesTheOpenCursorAlone() throws Exception {
+        // a plan with a cursor or frames open serves the next one from another execution
+        assertMemoryLeak(() -> {
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            execute("CREATE TABLE t AS (SELECT x v, x::TIMESTAMP ts FROM long_sequence(3)) TIMESTAMP(ts)");
+            try (RecordCursorFactory plan = selectFrames("SELECT v FROM t", sqlExecutionContext)) {
+                final BatchRecordCursorFactory physical = (BatchRecordCursorFactory) plan.getBaseFactory();
+                Assert.assertTrue(physical.hasFrameRows());
+                try (RecordCursor cursor = physical.getCursor(sqlExecutionContext)) {
+                    assertNext(cursor, 1);
+                    try (RecordCursor second = physical.getCursor(sqlExecutionContext)) {
+                        assertNext(second, 1);
+                        assertNext(second, 2);
+                        assertNext(second, 3);
+                        Assert.assertFalse(second.hasNext());
+                    }
+                    try (BatchExecution.Frames frames = physical.openFrames(sqlExecutionContext)) {
+                        Assert.assertEquals(3, frameRows(frames.getPageFrameCursor()));
+                    }
+                    assertNext(cursor, 2);
+                    cursor.toTop();
+                    assertNext(cursor, 1);
+                }
+                try (BatchExecution.Frames frames = physical.openFrames(sqlExecutionContext)) {
+                    try (RecordCursor cursor = physical.getCursor(sqlExecutionContext)) {
+                        assertNext(cursor, 1);
+                    }
+                    Assert.assertEquals(3, frameRows(frames.getPageFrameCursor()));
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testSecondPassRepeatsRandomValues() throws Exception {
+        // a cursor returns the same rows on each pass, also where the passes execute a query that draws random values,
+        // and a later execution goes on where the first pass ended, as if there had been no second one
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t AS (SELECT x, ('s' || x)::SYMBOL s FROM long_sequence(8))");
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            for (String sql : new String[]{
+                    "SELECT x FROM t WHERE x > (SELECT rnd_long(1, 7, 0) FROM t LIMIT 1)",
+                    "SELECT x FROM t WHERE s IN (SELECT rnd_symbol('s1', 's2', 's3', 's4') FROM t LIMIT 2)",
+                    "SELECT x FROM t WHERE rnd_boolean()"
+            }) {
+                final StringSink once = new StringSink();
+                final StringSink first = new StringSink();
+                final StringSink second = new StringSink();
+                try (RecordCursorFactory plan = select(sql)) {
+                    sqlExecutionContext.getRandom().reset(3, 5);
+                    for (int i = 0; i < 20; i++) {
+                        try (RecordCursor cursor = plan.getCursor(sqlExecutionContext)) {
+                            appendLongs(cursor, once);
+                        }
+                    }
+                    sqlExecutionContext.getRandom().reset(3, 5);
+                    for (int i = 0; i < 20; i++) {
+                        try (RecordCursor cursor = plan.getCursor(sqlExecutionContext)) {
+                            appendLongs(cursor, first);
+                            cursor.toTop();
+                            appendLongs(cursor, second);
+                        }
+                    }
+                }
+                TestUtils.assertEquals(sql, first, second);
+                TestUtils.assertEquals(sql, once, first);
+                Assert.assertTrue(sql, Arrays.stream(once.toString().split("\n")).distinct().count() > 1);
+            }
+        });
+    }
+
+    @Test
     public void testCancelledExecutionLeavesSiblingOpen() throws Exception {
         assertMemoryLeak(() -> {
-            try (SqlExecutionContextImpl left = new SqlExecutionContextImpl(engine, 1).with(sqlExecutionContext.getSecurityContext());
-                 SqlExecutionContextImpl right = new SqlExecutionContextImpl(engine, 1).with(sqlExecutionContext.getSecurityContext())) {
+            try (SqlExecutionContextImpl left = new SqlExecutionContextImpl(engine, 0).with(sqlExecutionContext.getSecurityContext());
+                 SqlExecutionContextImpl right = new SqlExecutionContextImpl(engine, 0).with(sqlExecutionContext.getSecurityContext())) {
                 final AtomicBooleanCircuitBreaker breaker = new AtomicBooleanCircuitBreaker(engine);
                 left.setQueryEngine(QueryEngine.BATCH);
                 right.setQueryEngine(QueryEngine.BATCH);
@@ -1067,8 +1137,8 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
     @Test
     public void testEvictedPlanKeepsActiveExecutions() throws Exception {
         assertMemoryLeak(() -> {
-            try (SqlExecutionContextImpl left = new SqlExecutionContextImpl(engine, 1).with(sqlExecutionContext.getSecurityContext());
-                 SqlExecutionContextImpl right = new SqlExecutionContextImpl(engine, 1).with(sqlExecutionContext.getSecurityContext())) {
+            try (SqlExecutionContextImpl left = new SqlExecutionContextImpl(engine, 0).with(sqlExecutionContext.getSecurityContext());
+                 SqlExecutionContextImpl right = new SqlExecutionContextImpl(engine, 0).with(sqlExecutionContext.getSecurityContext())) {
                 left.setQueryEngine(QueryEngine.BATCH);
                 right.setQueryEngine(QueryEngine.BATCH);
                 try (RecordCursorFactory plan = select("select x from long_sequence(3)", left);
@@ -1117,7 +1187,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
     @Test
     public void testTwoWorkerThreadsOpenOnePreparedFactory() throws Exception {
         assertMemoryLeak(() -> {
-            try (SqlExecutionContextImpl preparation = new SqlExecutionContextImpl(engine, 1).with(sqlExecutionContext.getSecurityContext());
+            try (SqlExecutionContextImpl preparation = new SqlExecutionContextImpl(engine, 0).with(sqlExecutionContext.getSecurityContext());
                  ExecutorService workers = Executors.newFixedThreadPool(2)) {
                 preparation.setQueryEngine(QueryEngine.BATCH);
                 try (RecordCursorFactory plan = select("select x from long_sequence(4099)", preparation)) {
@@ -1150,12 +1220,13 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                         final String sql = aggregate.sql();
                         try (PlanSplitCounts counts = new PlanSplitCounts(engine)) {
                             context.getBindVariableService().setLong(0, 10);
+                            final QueryEngine previousEngine = context.getQueryEngine();
                             context.setQueryEngine(QueryEngine.BATCH);
                             final RecordCursorFactory plan;
                             try {
                                 plan = compiler.compile(sql, context).getRecordCursorFactory();
                             } finally {
-                                context.setQueryEngine(QueryEngine.LEGACY);
+                                context.setQueryEngine(previousEngine);
                             }
                             try (plan) {
                                 final long[][] parameters = {{10, 20, 30}, {10, 20, 30}, {40, 60, 80}, {40, 60, 80}};
@@ -1181,7 +1252,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                                     assertPlanSplitRowsConcurrently(plan, contexts, expected, aggregate.isOrdered());
                                     final String executed = counts.take();
                                     if (aggregate.isDescribed()) {
-                                        TestUtils.assertContains(sql + ", step " + step, executed, counts(0, 0, 0) + " classes=0 programs=0");
+                                        TestUtils.assertContains(sql + ", step " + step, executed, counts(0) + " classes=0 programs=0");
                                     } else {
                                         // the plan's own execution and its spare serve two, the first round builds both
                                         TestUtils.assertContains(sql + ", step " + step, executed, "generations=" + (step == 0 ? 2 : 1) + " ");
@@ -1232,6 +1303,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                         final String expected = aggregate.rows(printPlanSplitRows(compiler, context, sql, QueryEngine.LEGACY));
                         try (InstantiationCounts counts = new InstantiationCounts(engine)) {
                             int compileFailures = 0;
+                            final QueryEngine previousEngine = context.getQueryEngine();
                             context.setQueryEngine(QueryEngine.BATCH);
                             RecordCursorFactory compiled = null;
                             try {
@@ -1246,7 +1318,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                                 }
                             } finally {
                                 counts.failAt(0);
-                                context.setQueryEngine(QueryEngine.LEGACY);
+                                context.setQueryEngine(previousEngine);
                             }
                             Assert.assertTrue(sql, compileFailures > 2);
                             try (RecordCursorFactory plan = compiled; RecordCursor first = plan.getCursor(contexts.getQuick(0))) {
@@ -1281,26 +1353,25 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testPlanSplitParallelSampleByReadsTheDriversBuckets() throws Exception {
-        // the SAMPLE BY over four drivers buckets each row in its driver, whose partial state appends the bucket to
-        // the first row of each group it passes on, and the SAMPLE BY that merges the partial states reads those
-        // buckets rather than computing them: each execution builds the bucket stage of each driver and one that reads
-        // the input's buckets, from its descriptors from the second on; on one driver the SAMPLE BY buckets its rows
-        // itself; both return legacy's rows
+    public void testPlanSplitParallelSampleByFindsBucketsInTheDrivers() throws Exception {
+        // each execution of the SAMPLE BY builds one stage per driver that finds the buckets of its rows, and no other,
+        // from its descriptors from the second execution on, and returns legacy's rows
         final String sql = "SELECT ts, k, count() c, max(id) m FROM t WHERE id > 10 SAMPLE BY 30m ALIGN TO FIRST OBSERVATION";
         for (int workers : new int[]{1, 4}) {
-            final int drivers = workers;
+            // those of the workers and that of the query's thread
+            final int drivers = workers + 1;
             runPlanSplit(workers, (engine, compiler, context) -> {
                 final String expected = printPlanSplitRows(compiler, context, sql, QueryEngine.LEGACY);
-                final ObjList<SqlExecutionContextImpl> contexts = newPlanSplitContexts(engine, drivers, 1);
+                final ObjList<SqlExecutionContextImpl> contexts = newPlanSplitContexts(engine, workers, 1);
+                final QueryEngine previousEngine = context.getQueryEngine();
                 context.setQueryEngine(QueryEngine.BATCH);
                 try (BucketCounts counts = new BucketCounts(engine);
                      RecordCursorFactory plan = compiler.compile(sql, context).getRecordCursorFactory()) {
-                    final String buckets = drivers > 1 ? "computed=4 read=1" : "computed=1 read=0";
+                    final String buckets = "computed=" + drivers;
                     Assert.assertEquals("generations=1 " + buckets, counts.take());
                     try (RecordCursor first = plan.getCursor(context)) {
                         // the plan's own execution, built as it compiled
-                        Assert.assertEquals("generations=0 computed=0 read=0", counts.take());
+                        Assert.assertEquals("generations=0 computed=0", counts.take());
                         try (RecordCursor second = plan.getCursor(contexts.getQuick(0))) {
                             Assert.assertEquals("generations=0 " + buckets, counts.take());
                             assertPlanSplitCursor(plan, second, expected);
@@ -1308,7 +1379,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                         assertPlanSplitCursor(plan, first, expected);
                     }
                 } finally {
-                    context.setQueryEngine(QueryEngine.LEGACY);
+                    context.setQueryEngine(previousEngine);
                     Misc.freeObjList(contexts);
                 }
             });
@@ -1337,6 +1408,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                 try {
                     for (int query = 0; query < queries.length; query++) {
                         final String sql = queries[query];
+                        final QueryEngine previousEngine = context.getQueryEngine();
                         context.setQueryEngine(QueryEngine.BATCH);
                         try (InstantiationCounts counts = new InstantiationCounts(engine);
                              RecordCursorFactory plan = compiler.compile(sql, context).getRecordCursorFactory()) {
@@ -1358,7 +1430,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                                 TestUtils.assertContains(sql + ", round " + round, counts.take(), "generations=0 ");
                             }
                         } finally {
-                            context.setQueryEngine(QueryEngine.LEGACY);
+                            context.setQueryEngine(previousEngine);
                         }
                     }
                 } finally {
@@ -1370,11 +1442,10 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
 
     @Test
     public void testPlanSplitCompilesNothing() throws Exception {
-        // an execution the plan generates after its first finds the code the first compiled: it repeats its
-        // generations and the IR serializations of its JIT filters, and compiles no JIT filter and defines no class;
-        // the first generation defines a class once for all its drivers, the same classes as with one driver, and
-        // serializes the IR of a JIT filter once for all of them; an execution of a plan made of converted families
-        // generates nothing, serializes no IR and builds no program, see testPlanSplitDescribedShapesMatchLegacy
+        // an execution the plan generates after its first finds the classes the first defined: it repeats its generations
+        // and defines no class; the first generation defines a class once for all its drivers, the same classes as with
+        // one driver; an execution of a plan made of converted families generates nothing and builds no program, see
+        // testPlanSplitDescribedShapesMatchLegacy
         final ObjList<PlanSplitShape> shapes = new ObjList<>(PLAN_SPLIT_SHAPES);
         shapes.addAll(new ObjList<>(PLAN_SPLIT_AGGREGATE_ORDERED_SHAPES));
         shapes.addAll(new ObjList<>(PLAN_SPLIT_CONVERTED_SHAPES));
@@ -1388,15 +1459,15 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                 try {
                     for (int index = 0; index < shapes.size(); index++) {
                         final PlanSplitShape shape = shapes.getQuick(index);
-                        final String expected = printPlanSplitRows(compiler, context, shape.sql, QueryEngine.LEGACY);
+                        final boolean isOrdered = hasOrder(shape.sql);
+                        final String expected = comparableRows(shape.sql, printPlanSplitRows(compiler, context, shape.sql, QueryEngine.LEGACY));
                         final int generations = 1 + (shape.hasDriverSubquery ? 1 : shape.subqueries);
-                        final int serializations = shape.hasJitFilter ? 1 : 0;
+                        final QueryEngine previousEngine = context.getQueryEngine();
                         context.setQueryEngine(QueryEngine.BATCH);
                         try (PlanSplitCounts counts = new PlanSplitCounts(engine);
                              RecordCursorFactory plan = compiler.compile(shape.sql, context).getRecordCursorFactory()) {
-                            Assert.assertEquals(shape.sql, shape.hasJitFilter, plan.usesCompiledFilter());
                             final String compiled = counts.take();
-                            TestUtils.assertContains(shape.sql, compiled, counts(generations, serializations, shape.hasJitFilter ? 1 : 0));
+                            TestUtils.assertContains(shape.sql, compiled, counts(generations));
                             final String classes = compiled.substring(compiled.indexOf(" classes="), compiled.indexOf(" programs="));
                             if (drivers == 1) {
                                 serialClasses[index] = classes;
@@ -1405,18 +1476,18 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                             }
                             // the plan's own execution serves executions one at a time
                             for (int i = 0; i < 3; i++) {
-                                assertPlanSplitRows(plan, context, expected);
+                                assertPlanSplitRows(plan, context, expected, isOrdered);
                             }
-                            Assert.assertEquals(shape.sql, counts(0, 0, 0) + " classes=0 programs=0", counts.take());
+                            Assert.assertEquals(shape.sql, counts(0) + " classes=0 programs=0", counts.take());
                             // three at once take the plan's execution and build two, of which one stays as the spare
                             for (int round = 0; round < 3; round++) {
                                 final int generated = shape.isDescribed ? 0 : round == 0 ? 2 : 1;
-                                assertPlanSplitRowsConcurrently(plan, contexts, expected);
+                                assertPlanSplitRowsConcurrently(plan, contexts, expected, isOrdered);
                                 TestUtils.assertContains(shape.sql + ", round " + round, counts.take(),
-                                        counts(generated * generations, generated * serializations, 0) + " classes=0 programs=" + (shape.isDescribed ? "0" : ""));
+                                        counts(generated * generations) + " classes=0 programs=" + (shape.isDescribed ? "0" : ""));
                             }
                         } finally {
-                            context.setQueryEngine(QueryEngine.LEGACY);
+                            context.setQueryEngine(previousEngine);
                         }
                     }
                 } finally {
@@ -1433,14 +1504,14 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
     public void testPlanSplitConcurrentInstantiationsOverlap() throws Exception {
         // four opens of a described plan at once: the plan's own execution serves one, and the three others
         // instantiate the plan's descriptors at the same time, each waiting inside its instantiation until the other two
-        // are inside theirs, which a lock over the instantiation would never let happen; they generate, serialize,
-        // compile, define and select nothing, and each returns legacy's rows
+        // are inside theirs, which a lock over the instantiation would never let happen; they generate, define and
+        // compile nothing, and each returns legacy's rows
         final ObjList<PlanSplitShape> shapes = new ObjList<>(PLAN_SPLIT_SHAPES);
         shapes.addAll(new ObjList<>(PLAN_SPLIT_AGGREGATE_ORDERED_SHAPES));
         shapes.addAll(new ObjList<>(PLAN_SPLIT_CONVERTED_SHAPES));
         // a set operation of 70 columns that casts two columns of its right branch, whose casts read a schema of the
         // description: its lookup index serves the instantiations at once
-        shapes.add(new PlanSplitShape("SELECT * FROM w1 UNION ALL SELECT * FROM w2", false, false, true));
+        shapes.add(new PlanSplitShape("SELECT * FROM w1 UNION ALL SELECT * FROM w2", false, true));
         runPlanSplit(4, (engine, compiler, context) -> {
             createDescribedTables(engine, context);
             createJoinTables(engine, context);
@@ -1458,19 +1529,20 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                 for (int index = 0; index < shapes.size(); index++) {
                     final PlanSplitShape shape = shapes.getQuick(index);
                     Assert.assertTrue(shape.sql, shape.isDescribed);
-                    final String expected = printPlanSplitRows(compiler, context, shape.sql, QueryEngine.LEGACY);
+                    final String expected = comparableRows(shape.sql, printPlanSplitRows(compiler, context, shape.sql, QueryEngine.LEGACY));
+                    final QueryEngine previousEngine = context.getQueryEngine();
                     context.setQueryEngine(QueryEngine.BATCH);
                     try (PlanSplitCounts counts = new PlanSplitCounts(engine);
                          RecordCursorFactory plan = compiler.compile(shape.sql, context).getRecordCursorFactory()) {
                         counts.take();
                         counts.overlapInstantiations(contexts.size() - 1);
-                        assertPlanSplitRowsConcurrently(plan, contexts, expected);
+                        assertPlanSplitRowsConcurrently(plan, contexts, expected, hasOrder(shape.sql));
                         Assert.assertEquals(shape.sql, contexts.size() - 1, counts.overlapInstantiations(0));
-                        Assert.assertEquals(shape.sql, counts(0, 0, 0) + " classes=0 programs=0", counts.take());
+                        Assert.assertEquals(shape.sql, counts(0) + " classes=0 programs=0", counts.take());
                     } catch (Throwable th) {
                         throw new AssertionError(shape.sql, th);
                     } finally {
-                        context.setQueryEngine(QueryEngine.LEGACY);
+                        context.setQueryEngine(previousEngine);
                     }
                 }
             } finally {
@@ -1486,33 +1558,26 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
 
     @Test
     public void testPlanSplitEvictedPlanKeepsActiveExecutions() throws Exception {
-        // the evicted plan releases its references on the native code of its filter, and the open executions, the
-        // plan's own and one instantiated later from the plan's descriptors, which runs the plan's code, keep theirs
-        // until they close
+        // the evicted plan releases its references on the program of its filter, and the open executions, the plan's own
+        // and one instantiated later from the plan's descriptors, which runs the plan's program, keep theirs until they
+        // close
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t AS (SELECT x id, (x % 100)::DOUBLE v FROM long_sequence(5_000))");
             try (SqlExecutionContextImpl left = newPlanSplitContext();
                  SqlExecutionContextImpl right = newPlanSplitContext();
                  PlanSplitCounts counts = new PlanSplitCounts(engine)) {
-                final long idle = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT);
                 try (RecordCursorFactory plan = select("SELECT id FROM t WHERE v > 97 AND id < 4_000", left)) {
-                    Assert.assertTrue(plan.usesCompiledFilter());
-                    Assert.assertEquals(idle + 1, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT));
                     counts.take();
                     try (RecordCursor first = plan.getCursor(left); RecordCursor second = plan.getCursor(right)) {
-                        Assert.assertEquals(counts(0, 0, 0) + " classes=0 programs=0", counts.take());
-                        Assert.assertEquals(idle + 1, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT));
+                        Assert.assertEquals(counts(0) + " classes=0 programs=0", counts.take());
                         assertNext(first, 98);
                         assertNext(second, 98);
                         plan.close();
                         Assert.assertThrows(IllegalStateException.class, () -> plan.getCursor(right));
-                        Assert.assertEquals(idle + 1, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT));
                         assertRemainingIds(second, 99);
                         second.close();
-                        Assert.assertEquals(idle + 1, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT));
                         assertRemainingIds(first, 99);
                     }
-                    Assert.assertEquals(idle, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT));
                 }
                 Assert.assertNull(left.getMemoryTracker());
                 Assert.assertNull(right.getMemoryTracker());
@@ -1521,10 +1586,52 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testPlanSplitFailedGenerationReleasesItsCode() throws Exception {
-        // a generation fails at the second of its three JIT filters after the first took its native code: at compile
-        // time the failure frees the plan's cache with that code; a later execution of the compiled plan instantiates it,
-        // sharing the plan's code, and serializes nothing, so the failure never fires there, also where the second
+    public void testPlanSplitExecutionsTakeNoMemoryForPrograms() throws Exception {
+        // the plan holds the programs of its expressions, which every execution runs, and the plan keeps nothing of an
+        // execution but its idle states
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t AS (SELECT x id, CASE WHEN x > 3 THEN x END v FROM long_sequence(5))");
+            final int argumentCount = 2_000;
+            final StringSink sql = new StringSink();
+            sql.put("SELECT coalesce(v");
+            for (int i = 1; i < argumentCount; i++) {
+                sql.put(", v + ").put(i);
+            }
+            sql.put(", id) c FROM t");
+            try (SqlExecutionContextImpl context = newPlanSplitContext()) {
+                final long idle = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_QUERY_PROGRAM);
+                try (RecordCursorFactory plan = select(sql, context)) {
+                    final long program = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_QUERY_PROGRAM) - idle;
+                    // an argument is a column, an INT constant, its conversion to LONG and their sum
+                    final int instructionCount = 4 * argumentCount;
+                    final long instructionBytes = program / instructionCount;
+                    Assert.assertTrue("bytes per instruction: " + instructionBytes, instructionBytes > 32 && instructionBytes < 128);
+                    final long before = Unsafe.getMemUsed();
+                    for (int i = 0; i < 3; i++) {
+                        sink.clear();
+                        try (RecordCursor cursor = plan.getCursor(context)) {
+                            CursorPrinter.println(cursor, plan.getMetadata(), sink);
+                            // the execution holds a descriptor of the values of each instruction, which a state small
+                            // enough to stay idle keeps for the next one
+                            final long stateBytes = (Unsafe.getMemUsedByTag(MemoryTag.NATIVE_QUERY_PROGRAM) - idle - program) / instructionCount;
+                            Assert.assertTrue("bytes per instruction of a state: " + stateBytes, stateBytes <= 128);
+                        }
+                        Assert.assertEquals(program, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_QUERY_PROGRAM) - idle);
+                        TestUtils.assertEquals("c\n1\n2\n3\n4\n5\n", sink);
+                        final long kept = Unsafe.getMemUsed() - before;
+                        Assert.assertTrue("kept bytes: " + kept, kept < 64 * 1024);
+                    }
+                }
+                Assert.assertEquals(idle, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_QUERY_PROGRAM));
+            }
+        });
+    }
+
+    @Test
+    public void testPlanSplitFailedGenerationReleasesItsPrograms() throws Exception {
+        // a generation fails at the second of its programs, which the memory check has it free the first after; a later
+        // execution of the compiled plan instantiates it, sharing the plan's programs, and builds none, so the failure
+        // never fires there, also where the second
         // branch's scan, whose runtime intervals keep no template under the test hook, extracts them again for each
         // execution, see BatchTestHooks#setIntervalTemplatesDeclined
         assertMemoryLeak(() -> {
@@ -1533,20 +1640,15 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                     + " UNION ALL SELECT id FROM t WHERE id = 1";
             engine.getBatchTestHooks().setIntervalTemplatesDeclined(true);
             try (SqlExecutionContextImpl left = newPlanSplitContext(); SqlExecutionContextImpl right = newPlanSplitContext()) {
-                final long idle = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT);
-                final AtomicInteger serialized = new AtomicInteger();
+                final AtomicInteger programs = new AtomicInteger();
                 final BatchTestHooks.CompileObserver failure = new BatchTestHooks.CompileObserver() {
                     @Override
                     public void onGenerate() {
                     }
 
                     @Override
-                    public void onJitCompile() {
-                    }
-
-                    @Override
-                    public void onJitSerialize() {
-                        if (serialized.incrementAndGet() == 2) {
+                    public void onNativeProgram() {
+                        if (programs.incrementAndGet() == 2) {
                             throw CairoException.nonCritical().put("injected generation failure");
                         }
                     }
@@ -1558,11 +1660,9 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                 } finally {
                     engine.getBatchTestHooks().setCompileObserver(null);
                 }
-                Assert.assertEquals(2, serialized.getAndSet(0));
-                Assert.assertEquals(idle, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT));
+                Assert.assertEquals(2, programs.getAndSet(0));
                 try (RecordCursorFactory plan = select(sql, left); RecordCursor first = plan.getCursor(left)) {
                     assertNext(first, 98);
-                    Assert.assertEquals(idle + 3, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT));
                     engine.getBatchTestHooks().setCompileObserver(failure);
                     final RecordCursor second;
                     try {
@@ -1571,14 +1671,12 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                         engine.getBatchTestHooks().setCompileObserver(null);
                     }
                     try (second) {
-                        Assert.assertEquals(0, serialized.get());
-                        Assert.assertEquals(idle + 3, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT));
+                        Assert.assertEquals(0, programs.get());
                         assertNext(second, 98);
                         assertRemainingUnionIds(second);
                     }
                     assertRemainingUnionIds(first);
                 }
-                Assert.assertEquals(idle, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT));
             } finally {
                 engine.getBatchTestHooks().setIntervalTemplatesDeclined(false);
             }
@@ -1586,18 +1684,18 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testPlanSplitJitSymbolKeysFollowEachExecution() throws Exception {
-        // executions that share the native code of k = 'x' look 'x' up in each batch's dictionary: absent, then
+    public void testPlanSplitSymbolKeysFollowEachExecution() throws Exception {
+        // executions that share the program of k = 'x' look 'x' up in each batch's dictionary: absent, then
         // present, then under another key after TRUNCATE rebuilt the dictionary
         runPlanSplit(4, (engine, compiler, context) -> {
             engine.execute("CREATE TABLE s (k SYMBOL, x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR", context);
             engine.execute("INSERT INTO s VALUES ('a', 1, 0), ('b', 2, 3_600_000_000)", context);
             final String sql = "SELECT x FROM s WHERE k = 'x'";
             final ObjList<SqlExecutionContextImpl> contexts = newPlanSplitContexts(engine, 4, 3);
+            final QueryEngine previousEngine = context.getQueryEngine();
             context.setQueryEngine(QueryEngine.BATCH);
             try (PlanSplitCounts counts = new PlanSplitCounts(engine);
                  RecordCursorFactory plan = compiler.compile(sql, context).getRecordCursorFactory()) {
-                Assert.assertTrue(plan.usesCompiledFilter());
                 final String[] inserts = {
                         null,
                         "INSERT INTO s VALUES ('x', 3, 7_200_000_000)",
@@ -1617,10 +1715,10 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                     for (int round = 0; round < 2; round++) {
                         assertPlanSplitRowsConcurrently(plan, contexts, expected[step]);
                     }
-                    TestUtils.assertContains(counts.take(), " jit=0 classes=0");
+                    TestUtils.assertContains(counts.take(), " classes=0");
                 }
             } finally {
-                context.setQueryEngine(QueryEngine.LEGACY);
+                context.setQueryEngine(previousEngine);
                 Misc.freeObjList(contexts);
             }
         });
@@ -1639,12 +1737,13 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                         final String sql = PLAN_SPLIT_BIND_SHAPES[shape];
                         try (PlanSplitCounts counts = new PlanSplitCounts(engine)) {
                             context.getBindVariableService().setLong(0, 10);
+                            final QueryEngine previousEngine = context.getQueryEngine();
                             context.setQueryEngine(QueryEngine.BATCH);
                             final RecordCursorFactory plan;
                             try {
                                 plan = compiler.compile(sql, context).getRecordCursorFactory();
                             } finally {
-                                context.setQueryEngine(QueryEngine.LEGACY);
+                                context.setQueryEngine(previousEngine);
                             }
                             try (plan) {
                                 final long[][] parameters = {{10, 20, 30}, {10, 20, 30}, {40, 60, 80}, {40, 60, 80}};
@@ -1664,11 +1763,11 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                                     for (int i = 0; i < contexts.size(); i++) {
                                         context.getBindVariableService().setLong(0, parameters[step][i]);
                                         contexts.getQuick(i).getBindVariableService().setLong(0, parameters[step][i]);
-                                        expected.add(printPlanSplitRows(compiler, context, sql, QueryEngine.LEGACY));
+                                        expected.add(comparableRows(sql, printPlanSplitRows(compiler, context, sql, QueryEngine.LEGACY)));
                                     }
                                     counts.take();
-                                    assertPlanSplitRowsConcurrently(plan, contexts, expected);
-                                    TestUtils.assertContains(sql + ", step " + step, counts.take(), " jit=0 classes=0");
+                                    assertPlanSplitRowsConcurrently(plan, contexts, expected, hasOrder(sql));
+                                    TestUtils.assertContains(sql + ", step " + step, counts.take(), " classes=0");
                                 }
                             }
                         } catch (AssertionError e) {
@@ -1685,18 +1784,17 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
     @Test
     public void testPlanSplitPlanClosedWhileAnExtractingExecutionInstantiates() throws Exception {
         // the plan closes as a later execution instantiates its first node: the instantiation completes over the nodes
-        // it holds a reference on, shares the plan's code and compiles nothing; the closed plan serves no later open,
-        // and its code lives until the last execution closes; the scan, whose runtime intervals keep no template under
+        // it holds a reference on, shares the plan's program and builds none; the closed plan serves no later open,
+        // and its program lives until the last execution closes; the scan, whose runtime intervals keep no template under
         // the test hook, extracts them again for the later execution
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t AS (SELECT x id, (x % 100)::DOUBLE v, (x * 1_000_000)::TIMESTAMP ts FROM long_sequence(5_000)) TIMESTAMP(ts)");
             engine.getBatchTestHooks().setIntervalTemplatesDeclined(true);
             try (SqlExecutionContextImpl left = newPlanSplitContext(); SqlExecutionContextImpl right = newPlanSplitContext()) {
-                final long idle = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT);
                 try (RecordCursorFactory plan = select("SELECT id FROM t WHERE ts < dateadd('y', 1, now()) AND v > 97 AND id < 4_000", left);
                      RecordCursor first = plan.getCursor(left)) {
                     assertNext(first, 98);
-                    final AtomicInteger compiles = new AtomicInteger();
+                    final AtomicInteger programs = new AtomicInteger();
                     final AtomicBoolean isClosePending = new AtomicBoolean(true);
                     engine.getBatchTestHooks().setCompileObserver(new BatchTestHooks.CompileObserver() {
                         @Override
@@ -1711,12 +1809,8 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                         }
 
                         @Override
-                        public void onJitCompile() {
-                            compiles.incrementAndGet();
-                        }
-
-                        @Override
-                        public void onJitSerialize() {
+                        public void onNativeProgram() {
+                            programs.incrementAndGet();
                         }
                     });
                     final RecordCursor second;
@@ -1727,16 +1821,13 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                     }
                     try (second) {
                         Assert.assertFalse(isClosePending.get());
-                        Assert.assertEquals(0, compiles.get());
-                        Assert.assertEquals(idle + 1, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT));
+                        Assert.assertEquals(0, programs.get());
                         assertNext(second, 98);
                         assertRemainingIds(second, 99);
                     }
-                    Assert.assertEquals(idle + 1, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT));
                     Assert.assertThrows(IllegalStateException.class, () -> plan.getCursor(right));
                     assertRemainingIds(first, 99);
                 }
-                Assert.assertEquals(idle, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT));
             } finally {
                 engine.getBatchTestHooks().setIntervalTemplatesDeclined(false);
             }
@@ -1744,10 +1835,9 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testPlanSplitRechecksJitModeAtOpen() throws Exception {
-        // a plan prepared with JIT enabled runs under contexts of other JIT modes: each later execution instantiates
-        // the plan, which compiles nothing, and runs the plan's compiled filter only under the mode of its compilation,
-        // which the scratch memory the compiled filter takes shows, and returns legacy's rows either way; so does a plan
+    public void testPlanSplitServesEveryJitMode() throws Exception {
+        // a plan prepared with JIT enabled serves contexts of every JIT mode, as no filter of the engine is JIT compiled:
+        // each later execution instantiates the plan, which compiles nothing, and returns legacy's rows; so does a plan
         // whose scan extracts its runtime intervals again for each execution, as one whose runtime intervals keep no
         // template under the test hook does
         assertMemoryLeak(() -> {
@@ -1755,12 +1845,11 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                     + "FROM long_sequence(5_000)) TIMESTAMP(ts)");
             engine.getBatchTestHooks().setIntervalTemplatesDeclined(true);
             try {
-                assertJitModesAtOpen("SELECT id, v FROM t WHERE ts < dateadd('y', 1, now()) AND v > 90 AND k = 'k1'", new String[]{"", "", ""},
-                        new String[]{"--+", "+--", "-+-"});
+                assertJitModesAtOpen("SELECT id, v FROM t WHERE ts < dateadd('y', 1, now()) AND v > 90 AND k = 'k1'");
             } finally {
                 engine.getBatchTestHooks().setIntervalTemplatesDeclined(false);
             }
-            assertJitModesAtOpen("SELECT id, v FROM t WHERE v > 90 AND k = 'k1'", new String[]{"", "", ""}, new String[]{"--+", "+--", "-+-"});
+            assertJitModesAtOpen("SELECT id, v FROM t WHERE v > 90 AND k = 'k1'");
         });
     }
 
@@ -1839,7 +1928,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                     try (RecordCursor other = plan.getCursor(contexts.getQuick(2));
                          HybridColumnMaterializer materializer = new HybridColumnMaterializer()) {
                         final ResultBatch batches = Objects.requireNonNull(ResultBatch.of(other));
-                        materializer.setUpBatch(batch, batches, contexts.getQuick(2).getMemoryTracker());
+                        materializer.setUpBatch(batch, other, batches, contexts.getQuick(2).getMemoryTracker());
                         Assert.assertNotNull(materializer.getBatchFrames());
                         Assert.assertSame(Objects.requireNonNull(batches.getProjectionScan()).getPageFrameCursor(), materializer.getBatchFrames());
                         Assert.assertNotSame(cursorFrames, materializer.getBatchFrames());
@@ -1856,7 +1945,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                             Assert.assertEquals(PLAN_SPLIT_T_ROWS, frameRows(frames.getPageFrameCursor()));
                         }
                     }
-                    Assert.assertEquals(counts(0, 0, 0) + " classes=0 programs=0", counts.take());
+                    Assert.assertEquals(counts(0) + " classes=0 programs=0", counts.take());
                 }
                 // the same readers on five threads, all open at once before any reads
                 final CyclicBarrier opened = new CyclicBarrier(contexts.size());
@@ -1941,6 +2030,33 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFailedRewindFailsWhatReadsTheCursor() throws Exception {
+        // the execution let go of what it read, so the cursor repeats its error instead of asking it
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t AS (SELECT x v, (x % 3)::SYMBOL s FROM long_sequence(10))");
+            final AtomicBooleanCircuitBreaker breaker = new AtomicBooleanCircuitBreaker(engine);
+            try (SqlExecutionContextImpl context = newPlanSplitContext(); RecordCursorFactory plan = engine.select("SELECT v, s FROM t", context.with(breaker))) {
+                final RecordCursorFactory physical = plan.getBaseFactory();
+                try (RecordCursor cursor = physical.getCursor(context)) {
+                    assertNext(cursor, 1);
+                    breaker.cancel();
+                    final CairoException failure = Assert.assertThrows(CairoException.class, cursor::toTop);
+                    Assert.assertTrue(failure.isInterruption());
+                    for (ThrowingRunnable read : new ThrowingRunnable[]{cursor::hasNext, cursor::size, () -> cursor.getSymbolTable(1), () -> cursor.newSymbolTable(1)}) {
+                        final CairoException repeated = Assert.assertThrows(CairoException.class, read);
+                        Assert.assertTrue(repeated.getFlyweightMessage().toString(), repeated.isInterruption());
+                    }
+                    breaker.reset();
+                }
+                try (RecordCursor cursor = physical.getCursor(context)) {
+                    Assert.assertEquals(10, cursor.size());
+                    assertNext(cursor, 1);
+                }
+            }
+        });
+    }
+
+    @Test
     public void testPlanSplitFailedOpensReturnTheirExecution() throws Exception {
         // an open of the frames or the cursor of a cached plan whose table changed fails with the out-of-date signal
         // and returns its execution to the plan: repeated failed opens generate no execution, and the plan closes with
@@ -1960,7 +2076,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                         Assert.assertThrows(TableReferenceOutOfDateException.class, () -> batch.openFrames(context));
                         Assert.assertThrows(TableReferenceOutOfDateException.class, () -> plan.getCursor(context));
                     }
-                    Assert.assertEquals(counts(0, 0, 0) + " classes=0 programs=0", counts.take());
+                    Assert.assertEquals(counts(0) + " classes=0 programs=0", counts.take());
                 }
                 Assert.assertEquals(0, registeredExecutions(sql));
                 Assert.assertNull(context.getMemoryTracker());
@@ -2038,6 +2154,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                     final boolean isDescribed = sql == described;
                     final String expected = printPlanSplitRows(compiler, context, sql, QueryEngine.LEGACY);
                     TestCloseCounterFunctionFactory.reset();
+                    final QueryEngine previousEngine = context.getQueryEngine();
                     context.setQueryEngine(QueryEngine.BATCH);
                     engine.getBatchTestHooks().setIntervalTemplatesDeclined(!isDescribed);
                     try (InstantiationCounts counts = new InstantiationCounts(engine);
@@ -2063,7 +2180,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                         }
                     } finally {
                         engine.getBatchTestHooks().setIntervalTemplatesDeclined(false);
-                        context.setQueryEngine(QueryEngine.LEGACY);
+                        context.setQueryEngine(previousEngine);
                     }
                     Assert.assertEquals(sql, TestCloseCounterFunctionFactory.created(), TestCloseCounterFunctionFactory.closeCalls());
                     Assert.assertEquals(sql, 0, TestCloseCounterFunctionFactory.multiClosed());
@@ -2161,18 +2278,18 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createPlanSplitTables(engine, sqlExecutionContext);
             // the descriptors each later execution instantiates: the pipeline, its source and its LIMIT, and the
-            // segment's scan and filter
+            // segment's input, scan and filter
             assertInstantiationIsInert("SELECT * FROM t WHERE 1 = 2 LIMIT $1", 3);
-            assertInstantiationIsInert("SELECT * FROM t WHERE v > 90 LIMIT $1", 5);
-            // the scan, whose runtime interval reads the bound: the pipeline, the segment and the scan
-            assertInstantiationIsInert("SELECT * FROM t WHERE ts < ($1 * 1_000_000)::TIMESTAMP", 3);
-            // the pipeline, the segment, its scan, the filter that reads the sub-query, which then instantiates the
-            // pipeline, the segment, the scan, the filter and the projection of the sub-query, and the LIMIT
-            assertInstantiationIsInert("SELECT * FROM t WHERE v > (SELECT v FROM t WHERE id = 7) AND id < 50 LIMIT $1", 10, true);
+            assertInstantiationIsInert("SELECT * FROM t WHERE v > 90 LIMIT $1", 6);
+            // the scan, whose runtime interval reads the bound: the pipeline, the segment, its input and the scan
+            assertInstantiationIsInert("SELECT * FROM t WHERE ts < ($1 * 1_000_000)::TIMESTAMP", 4);
+            // the pipeline, the segment, its input and scan, the filter that reads the sub-query, which then instantiates
+            // the pipeline, the segment, the input, the scan, the filter and the projection of the sub-query, and the LIMIT
+            assertInstantiationIsInert("SELECT * FROM t WHERE v > (SELECT v FROM t WHERE id = 7) AND id < 50 LIMIT $1", 12, true);
             // the keys of an index read: the scan instantiates the sub-query's descriptors before the filter of its
             // segment and the LIMIT
             createDescribedTables(engine, sqlExecutionContext);
-            assertInstantiationIsInert("SELECT * FROM ti WHERE k IN (SELECT k FROM ti WHERE id = 3) AND id < 60 LIMIT $1", 10, true);
+            assertInstantiationIsInert("SELECT * FROM ti WHERE k IN (SELECT k FROM ti WHERE id = 3) AND id < 60 LIMIT $1", 12, true);
         });
     }
 
@@ -2181,8 +2298,8 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
         // a plan whose scan extracts its runtime intervals again for each execution, as a scan whose runtime intervals
         // keep no template does under the test hook, see BatchTestHooks#setIntervalTemplatesDeclined, instantiates each
         // execution its pool builds from the plan's descriptors, with no generation, as it does without the hook, and
-        // each returns legacy's rows: under a LIMIT, under a JIT filter and a projection with an offset LIMIT, whose
-        // native code the plan holds, under a negative LIMIT, the read of an index in key order under a filter, the
+        // each returns legacy's rows: under a LIMIT, under a filter and a projection with an offset LIMIT, under a
+        // negative LIMIT, the read of an index in key order under a filter, the
         // master of a lookup, which the join reads directly, and the distinct keys of a posting index
         final String[] queries = {
                 "SELECT id, v FROM ti WHERE ts < dateadd('y', 1, now()) AND v > 90 LIMIT 3",
@@ -2203,6 +2320,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                 try {
                     for (String sql : queries) {
                         final String expected = printPlanSplitRows(compiler, context, sql, QueryEngine.LEGACY);
+                        final QueryEngine previousEngine = context.getQueryEngine();
                         context.setQueryEngine(QueryEngine.BATCH);
                         try (InstantiationCounts counts = new InstantiationCounts(engine);
                              RecordCursorFactory plan = compiler.compile(sql, context).getRecordCursorFactory()) {
@@ -2213,7 +2331,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                                 TestUtils.assertContains(sql + ", round " + round, counts.take(), "generations=0 ");
                             }
                         } finally {
-                            context.setQueryEngine(QueryEngine.LEGACY);
+                            context.setQueryEngine(previousEngine);
                         }
                     }
                 } finally {
@@ -2388,29 +2506,25 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
         // own object under a handle, a handle no descriptor filled names nothing, and a handle names one object
         final Handle<String> segment = new Handle<>("driver segment");
         final Handle<String> other = new Handle<>("driver segment");
-        try (BatchArtifactCache artifacts = new BatchArtifactCache()) {
-            final ExecutionScope first = new ExecutionScope(4, artifacts, null, null, null, null, sqlExecutionContext, new ObjList<>(), new ObjList<>());
-            final ExecutionScope second = new ExecutionScope(1, null, null, null, null, null, sqlExecutionContext, new ObjList<>(), new ObjList<>());
-            first.put(segment, "first");
-            second.put(segment, "second");
-            Assert.assertEquals("first", first.get(segment));
-            Assert.assertEquals("second", second.get(segment));
-            TestUtils.assertContains(Assert.assertThrows(IllegalStateException.class, () -> first.get(other)).getMessage(),
-                    "execution has no driver segment yet");
-            TestUtils.assertContains(Assert.assertThrows(IllegalStateException.class, () -> first.put(segment, "again")).getMessage(),
-                    "execution already has its driver segment");
-            Assert.assertEquals("first", first.get(segment));
-            Assert.assertThrows(NullPointerException.class, () -> first.put(other, null));
-            first.put(other, "other");
-            Assert.assertEquals("other", first.get(other));
-            Assert.assertEquals("first", first.get(segment));
-            Assert.assertEquals(4, first.getDriverCount());
-            Assert.assertEquals(1, second.getDriverCount());
-            Assert.assertSame(artifacts, first.getArtifacts());
-            Assert.assertNull(second.getArtifacts());
-            Assert.assertSame(sqlExecutionContext, first.getExecutionContext());
-            Assert.assertEquals("driver segment", segment.toString());
-        }
+        final ExecutionScope first = new ExecutionScope(4, null, null, null, sqlExecutionContext, new ObjList<>(), new ObjList<>());
+        final ExecutionScope second = new ExecutionScope(1, null, null, null, sqlExecutionContext, new ObjList<>(), new ObjList<>());
+        first.put(segment, "first");
+        second.put(segment, "second");
+        Assert.assertEquals("first", first.get(segment));
+        Assert.assertEquals("second", second.get(segment));
+        TestUtils.assertContains(Assert.assertThrows(IllegalStateException.class, () -> first.get(other)).getMessage(),
+                "execution has no driver segment yet");
+        TestUtils.assertContains(Assert.assertThrows(IllegalStateException.class, () -> first.put(segment, "again")).getMessage(),
+                "execution already has its driver segment");
+        Assert.assertEquals("first", first.get(segment));
+        Assert.assertThrows(NullPointerException.class, () -> first.put(other, null));
+        first.put(other, "other");
+        Assert.assertEquals("other", first.get(other));
+        Assert.assertEquals("first", first.get(segment));
+        Assert.assertEquals(4, first.getDriverCount());
+        Assert.assertEquals(1, second.getDriverCount());
+        Assert.assertSame(sqlExecutionContext, first.getExecutionContext());
+        Assert.assertEquals("driver segment", segment.toString());
     }
 
     @Test
@@ -2420,7 +2534,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
         // and its LIMIT read, from its own projection, and nothing of the rows past them
         assertMemoryLeak(() -> {
             execute("CREATE TABLE random_input AS (SELECT x FROM long_sequence(4_103))");
-            try (SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1).with(sqlExecutionContext.getSecurityContext());
+            try (SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 0).with(sqlExecutionContext.getSecurityContext());
                  InstantiationCounts counts = new InstantiationCounts(engine)) {
                 context.setQueryEngine(QueryEngine.BATCH);
                 try (RecordCursorFactory plan = select("SELECT x, a FROM (SELECT x, rnd_long() a FROM random_input) WHERE a > 0 LIMIT 7", context)) {
@@ -2456,9 +2570,9 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testPlanSplitJitBindingsFollowEachExecution() throws Exception {
-        // the compiled filter of each execution reads its own bindings: the symbol key of a named and of an indexed
-        // parameter, which each execution's context binds to another value, over the plan's one native code
+    public void testPlanSplitSymbolBindingsFollowEachExecution() throws Exception {
+        // the filter of each execution reads its own bindings: the symbol key of a named and of an indexed parameter,
+        // which each execution's context binds to another value, over the plan's one program
         runPlanSplit(4, (engine, compiler, context) -> {
             final ObjList<SqlExecutionContextImpl> contexts = newPlanSplitContexts(engine, 4, 3);
             try {
@@ -2471,17 +2585,17 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                         bind(contexts.getQuick(i), isNamed, keys[i]);
                         expected.add(printPlanSplitRows(compiler, context, sql, QueryEngine.LEGACY));
                     }
+                    final QueryEngine previousEngine = context.getQueryEngine();
                     context.setQueryEngine(QueryEngine.BATCH);
                     try (PlanSplitCounts counts = new PlanSplitCounts(engine);
                          RecordCursorFactory plan = compiler.compile(sql, context).getRecordCursorFactory()) {
-                        Assert.assertTrue(sql, plan.usesCompiledFilter());
                         counts.take();
                         for (int round = 0; round < 2; round++) {
                             assertPlanSplitRowsConcurrently(plan, contexts, expected);
                         }
-                        TestUtils.assertContains(sql, counts.take(), counts(0, 0, 0) + " classes=0 programs=0");
+                        TestUtils.assertContains(sql, counts.take(), counts(0) + " classes=0 programs=0");
                     } finally {
-                        context.setQueryEngine(QueryEngine.LEGACY);
+                        context.setQueryEngine(previousEngine);
                     }
                 }
             } finally {
@@ -2544,7 +2658,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                 execute("INSERT INTO waiting VALUES (1)");
                 drainWalQueue();
                 final StringSink expected = new StringSink();
-                printSql(sql, expected);
+                withQueryEngine(QueryEngine.LEGACY, () -> printSql(sql, expected));
                 try (SqlExecutionContextImpl owner = newPlanSplitContext();
                      SqlExecutionContextImpl reader = newPlanSplitContext();
                      InstantiationCounts counts = new InstantiationCounts(engine);
@@ -2575,12 +2689,13 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                         "SELECT id, v FROM t WHERE ts BETWEEN dateadd('s', -3, now()) AND now() AND v > 1",
                         "SELECT id, v FROM t WHERE ts IN '$today' AND id < 30"
                 }) {
+                    final QueryEngine previousEngine = context.getQueryEngine();
                     context.setQueryEngine(QueryEngine.BATCH);
                     final RecordCursorFactory plan;
                     try {
                         plan = compiler.compile(sql, context).getRecordCursorFactory();
                     } finally {
-                        context.setQueryEngine(QueryEngine.LEGACY);
+                        context.setQueryEngine(previousEngine);
                     }
                     try (plan) {
                         for (long round = 0; round < 3; round++) {
@@ -2593,7 +2708,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                             }
                             counts.take();
                             assertPlanSplitRowsConcurrently(plan, contexts, expected);
-                            Assert.assertEquals(sql + ", round " + round, counts(0, 0, 0) + " classes=0 programs=0", counts.take());
+                            Assert.assertEquals(sql + ", round " + round, counts(0) + " classes=0 programs=0", counts.take());
                         }
                     }
                 }
@@ -2623,15 +2738,16 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                     context.getBindVariableService().clear();
                     context.getBindVariableService().setTimestamp(0, 0);
                     context.getBindVariableService().setTimestamp(1, 0);
+                    final QueryEngine previousEngine = context.getQueryEngine();
                     context.setQueryEngine(QueryEngine.BATCH);
                     final RecordCursorFactory plan;
                     try {
                         plan = compiler.compile(sql, context).getRecordCursorFactory();
                     } finally {
-                        context.setQueryEngine(QueryEngine.LEGACY);
+                        context.setQueryEngine(previousEngine);
                     }
                     try (plan) {
-                        Assert.assertEquals(counts(1, 0, 0) + " classes=0 programs=0", counts.take());
+                        Assert.assertEquals(counts(1) + " classes=0 programs=0", counts.take());
                         for (int round = 0; round < 3; round++) {
                             final ObjList<String> expected = new ObjList<>();
                             for (int i = 0; i < contexts.size(); i++) {
@@ -2656,7 +2772,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                             if (round == 0) {
                                 Assert.assertEquals(contexts.size() - 1, counts.overlapInstantiations(0));
                             }
-                            Assert.assertEquals("round " + round, counts(0, 0, 0) + " classes=0 programs=0", counts.take());
+                            Assert.assertEquals("round " + round, counts(0) + " classes=0 programs=0", counts.take());
                         }
                     }
                 } finally {
@@ -2694,12 +2810,13 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
             final String expected = rows.toString();
             final ObjList<SqlExecutionContextImpl> contexts = newPlanSplitContexts(engine, 4, 4);
             try (PlanSplitCounts counts = new PlanSplitCounts(engine)) {
+                final QueryEngine previousEngine = context.getQueryEngine();
                 context.setQueryEngine(QueryEngine.BATCH);
                 final RecordCursorFactory plan;
                 try {
                     plan = compiler.compile(sql, context).getRecordCursorFactory();
                 } finally {
-                    context.setQueryEngine(QueryEngine.LEGACY);
+                    context.setQueryEngine(previousEngine);
                 }
                 try (plan) {
                     counts.take();
@@ -2711,7 +2828,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                         if (round == 0) {
                             Assert.assertEquals(contexts.size() - 1, counts.overlapInstantiations(0));
                         }
-                        Assert.assertEquals("round " + round, counts(0, 0, 0) + " classes=0 programs=0", counts.take());
+                        Assert.assertEquals("round " + round, counts(0) + " classes=0 programs=0", counts.take());
                     }
                 }
             } finally {
@@ -2721,37 +2838,24 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testPlanSplitDriversReadTheScalarSubqueryOnce() throws Exception {
-        // the four drivers of a scan whose predicate compares with a scalar sub-query read the value that one of them
-        // loads: in each execution the plan instantiates, the sub-query reads its row once, as legacy reads it, and the
-        // execution returns legacy's rows
+    public void testPlanSplitDriversReadTheSubqueryOfAnyStageOnce() throws Exception {
+        // the drivers of a stage share the value of a sub-query wherever the stage reads it, and none of them keeps the
+        // stage on one worker: a predicate, a projection, a key and an argument of a GROUP BY, the FILTER of an aggregate,
+        // the argument of a window function, a sort key, and an IN list
         runPlanSplit(4, (engine, compiler, context) -> {
-            final String sql = "SELECT id FROM t WHERE id - 19_990 > (SELECT x FROM long_sequence(1) WHERE test_latched_counter())";
-            TestLatchedCounterFunctionFactory.reset(null);
-            final String expected = printPlanSplitRows(compiler, context, sql, QueryEngine.LEGACY);
-            Assert.assertEquals(1, TestLatchedCounterFunctionFactory.getCount());
-            final ObjList<SqlExecutionContextImpl> contexts = newPlanSplitContexts(engine, 4, 1);
-            try (PlanSplitCounts counts = new PlanSplitCounts(engine)) {
-                context.setQueryEngine(QueryEngine.BATCH);
-                final RecordCursorFactory plan;
-                try {
-                    plan = compiler.compile(sql, context).getRecordCursorFactory();
-                } finally {
-                    context.setQueryEngine(QueryEngine.LEGACY);
-                }
-                try (plan; RecordCursor first = plan.getCursor(context)) {
-                    for (int round = 0; round < 3; round++) {
-                        counts.take();
-                        TestLatchedCounterFunctionFactory.reset(null);
-                        assertPlanSplitRows(plan, contexts.getQuick(0), expected);
-                        Assert.assertEquals("round " + round, 1, TestLatchedCounterFunctionFactory.getCount());
-                        TestUtils.assertContains(counts.take(), "generations=0 ");
-                    }
-                    assertPlanSplitCursor(plan, first, expected);
-                }
-            } finally {
-                Misc.freeObjList(contexts);
-                TestLatchedCounterFunctionFactory.reset(null);
+            final String scalar = "(SELECT x + 9_999 FROM long_sequence(1) WHERE test_latched_counter())";
+            final String[] queries = {
+                    "SELECT id FROM t WHERE id - 9_990 > " + scalar,
+                    "SELECT id, id < " + scalar + " b FROM t WHERE id % 1_000 = 0 ORDER BY id",
+                    "SELECT id < " + scalar + " b, count() FROM t ORDER BY b",
+                    "SELECT k, sum(CASE WHEN id < " + scalar + " THEN id ELSE 0 END) FROM t ORDER BY k",
+                    "SELECT k, sum(id) FILTER (WHERE id < " + scalar + ") FROM t ORDER BY k",
+                    "SELECT k, s, count() FROM (SELECT k, sum(CASE WHEN id < " + scalar + " THEN 1 ELSE 0 END) OVER (PARTITION BY k) s FROM t) ORDER BY k",
+                    "SELECT id, id < " + scalar + " b FROM t ORDER BY b, id LIMIT 5",
+                    "SELECT k IN (SELECT 'k' || x FROM long_sequence(1) WHERE test_latched_counter()) b, count() FROM t ORDER BY b"
+            };
+            for (String sql : queries) {
+                assertPlanSplitSubqueryReadOnce(engine, compiler, context, sql);
             }
         });
     }
@@ -2767,16 +2871,16 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
             createPlanSplitTables(engine, sqlExecutionContext);
             createDescribedTables(engine, sqlExecutionContext);
             final String[] queries = {
-                    // the pipeline, the segment, the scan, the filter of its drivers; the sub-query's pipeline, segment,
-                    // scan, filter and projection
+                    // the pipeline, the segment, its input, the scan, the filter of its drivers; the sub-query's pipeline,
+                    // segment, input, scan, filter and projection
                     "SELECT id, k FROM ti WHERE k IN (SELECT k FROM ti WHERE id = 3) AND id < 60",
-                    // the pipeline, the segment, the scan, the projection; the sub-query's pipeline, segment, scan,
-                    // filter and projection
+                    // the pipeline, the segment, its input, the scan, the projection; the sub-query's pipeline, segment,
+                    // input, scan, filter and projection
                     "SELECT id, v FROM t WHERE ts < (SELECT ts FROM t WHERE id = 12)",
                     // the pipeline and the source
                     "SELECT * FROM generate_series(1, 9, 2)"
             };
-            final String[] compiled = {instantiations(2, 9), instantiations(2, 9), instantiations(1, 2)};
+            final String[] compiled = {instantiations(2, 11), instantiations(2, 11), instantiations(1, 2)};
             try (SqlExecutionContextImpl left = newPlanSplitContext(); InstantiationCounts counts = new InstantiationCounts(engine)) {
                 for (int i = 0; i < queries.length; i++) {
                     final StringSink expected = new StringSink();
@@ -2810,12 +2914,13 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
             final ObjList<SqlExecutionContextImpl> contexts = newPlanSplitContexts(engine, 1, 3);
             try (PlanSplitCounts counts = new PlanSplitCounts(engine)) {
                 context.getBindVariableService().setStr(0, parameters[0][0]);
+                final QueryEngine previousEngine = context.getQueryEngine();
                 context.setQueryEngine(QueryEngine.BATCH);
                 final RecordCursorFactory plan;
                 try {
                     plan = compiler.compile(sql, context).getRecordCursorFactory();
                 } finally {
-                    context.setQueryEngine(QueryEngine.LEGACY);
+                    context.setQueryEngine(previousEngine);
                 }
                 try (plan) {
                     for (int step = 0; step < parameters.length; step++) {
@@ -2827,7 +2932,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                         }
                         counts.take();
                         assertPlanSplitRowsConcurrently(plan, contexts, expected);
-                        Assert.assertEquals("step " + step, counts(0, 0, 0) + " classes=0 programs=0", counts.take());
+                        Assert.assertEquals("step " + step, counts(0) + " classes=0 programs=0", counts.take());
                     }
                     // text that is no timestamp fails the open of an instantiated execution as legacy's open fails
                     context.getBindVariableService().setStr(0, "1970-13-45");
@@ -2859,12 +2964,13 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                     for (String sql : PLAN_SPLIT_FUNCTION_SHAPES) {
                         try (PlanSplitCounts counts = new PlanSplitCounts(engine)) {
                             context.getBindVariableService().setLong(0, 10);
+                            final QueryEngine previousEngine = context.getQueryEngine();
                             context.setQueryEngine(QueryEngine.BATCH);
                             final RecordCursorFactory plan;
                             try {
                                 plan = compiler.compile(sql, context).getRecordCursorFactory();
                             } finally {
-                                context.setQueryEngine(QueryEngine.LEGACY);
+                                context.setQueryEngine(previousEngine);
                             }
                             try (plan) {
                                 final long[][] parameters = {{10, 20, 30}, {40, 3, 0}, {7, 1, 25}};
@@ -2884,7 +2990,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                                     }
                                     counts.take();
                                     assertPlanSplitRowsConcurrently(plan, contexts, expected);
-                                    TestUtils.assertContains(sql + ", step " + step, counts.take(), counts(0, 0, 0) + " classes=0 programs=0");
+                                    TestUtils.assertContains(sql + ", step " + step, counts.take(), counts(0) + " classes=0 programs=0");
                                 }
                             }
                         } catch (AssertionError e) {
@@ -3081,12 +3187,13 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                         final String sql = PLAN_SPLIT_PARQUET_SHAPES[shape];
                         try (PlanSplitCounts counts = new PlanSplitCounts(engine)) {
                             context.getBindVariableService().setLong(0, 10);
+                            final QueryEngine previousEngine = context.getQueryEngine();
                             context.setQueryEngine(QueryEngine.BATCH);
                             final RecordCursorFactory plan;
                             try {
                                 plan = compiler.compile(sql, context).getRecordCursorFactory();
                             } finally {
-                                context.setQueryEngine(QueryEngine.LEGACY);
+                                context.setQueryEngine(previousEngine);
                             }
                             try (plan) {
                                 final long[][] parameters = {{10, 20, 30}, {10, 20, 30}, {4, 6, 8}, {4, 6, 8}};
@@ -3108,7 +3215,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                                     }
                                     counts.take();
                                     assertPlanSplitRowsConcurrently(plan, contexts, expected);
-                                    TestUtils.assertContains(sql + ", step " + step, counts.take(), counts(0, 0, 0) + " classes=0 programs=0");
+                                    TestUtils.assertContains(sql + ", step " + step, counts.take(), counts(0) + " classes=0 programs=0");
                                 }
                             }
                         } catch (AssertionError e) {
@@ -3282,8 +3389,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
         // a set operation over a branch whose scan extracts its runtime intervals again for each execution, as a scan
         // whose runtime intervals keep no template does under the test hook, instantiates each execution its pool
         // builds from the plan's descriptors, as it does without the hook: no execution generates the plan again, each
-        // returns legacy's rows, and the JIT filters of the branches take no native code from the plan once every
-        // execution closed; at one driver and at four
+        // returns legacy's rows; at one driver and at four
         for (int workers : new int[]{1, 4}) {
             final int drivers = workers;
             runPlanSplit(workers, (engine, compiler, context) -> {
@@ -3299,8 +3405,13 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                         for (int i = 0; i < contexts.size(); i++) {
                             contexts.getQuick(i).getBindVariableService().setLong(0, 10);
                         }
-                        final String expected = printPlanSplitRows(compiler, context, sql, QueryEngine.LEGACY);
-                        final long idle = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT);
+                        final boolean isOrdered = hasOrder(sql);
+                        final String legacy = printPlanSplitRows(compiler, context, sql, QueryEngine.LEGACY);
+                        final ObjList<String> expected = new ObjList<>();
+                        for (int i = 0; i < contexts.size(); i++) {
+                            expected.add(isOrdered ? legacy : sortedRows(legacy));
+                        }
+                        final QueryEngine previousEngine = context.getQueryEngine();
                         context.setQueryEngine(QueryEngine.BATCH);
                         engine.getBatchTestHooks().setIntervalTemplatesDeclined(isExtracted);
                         try (InstantiationCounts counts = new InstantiationCounts(engine);
@@ -3309,7 +3420,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                             final int generations = Integer.parseInt(compiled.substring("generations=".length(), compiled.indexOf(' ')));
                             Assert.assertTrue(sql, generations > 0);
                             for (int round = 0; round < 3; round++) {
-                                assertPlanSplitRowsConcurrently(plan, contexts, expected);
+                                assertPlanSplitRowsConcurrently(plan, contexts, expected, isOrdered);
                                 // three at once take the plan's execution and the spare, and instantiate the others from
                                 // the plan's descriptors
                                 TestUtils.assertContains(sql + ", round " + round, counts.take(), "generations=0 ");
@@ -3318,9 +3429,8 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                             throw new AssertionError(sql + ", workers " + drivers + ", extracted " + isExtracted, e);
                         } finally {
                             engine.getBatchTestHooks().setIntervalTemplatesDeclined(false);
-                            context.setQueryEngine(QueryEngine.LEGACY);
+                            context.setQueryEngine(previousEngine);
                         }
-                        Assert.assertEquals(sql, idle, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT));
                     }
                 } finally {
                     Misc.freeObjList(contexts);
@@ -3394,8 +3504,9 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                         for (int i = 0; i < contexts.size(); i++) {
                             contexts.getQuick(i).getBindVariableService().setLong(0, 10);
                         }
-                        final String expected = printPlanSplitRows(compiler, context, sql, QueryEngine.LEGACY);
-                        final long idle = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT);
+                        final boolean isOrdered = hasOrder(sql);
+                        final String expected = comparableRows(sql, printPlanSplitRows(compiler, context, sql, QueryEngine.LEGACY));
+                        final QueryEngine previousEngine = context.getQueryEngine();
                         context.setQueryEngine(QueryEngine.BATCH);
                         // the branch of an extracted shape extracts its runtime intervals again for each execution under the hook
                         engine.getBatchTestHooks().setIntervalTemplatesDeclined(shape >= extractedShapes);
@@ -3405,11 +3516,10 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                                 counts.failAt(failAt);
                                 try (RecordCursorFactory plan = compiler.compile(sql, context).getRecordCursorFactory()) {
                                     counts.failAt(0);
-                                    assertPlanSplitRows(plan, contexts.getQuick(0), expected);
+                                    assertPlanSplitRows(plan, contexts.getQuick(0), expected, isOrdered);
                                     break;
                                 } catch (CairoException e) {
                                     TestUtils.assertContains(sql, e.getFlyweightMessage(), "injected instantiation failure");
-                                    Assert.assertEquals(sql, idle, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT));
                                     failures++;
                                 }
                             }
@@ -3421,7 +3531,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                                     counts.failAt(failAt);
                                     try (RecordCursor second = plan.getCursor(contexts.getQuick(1))) {
                                         counts.failAt(0);
-                                        assertPlanSplitCursor(plan, second, expected);
+                                        assertPlanSplitCursor(plan, second, expected, isOrdered);
                                         break;
                                     } catch (CairoException e) {
                                         TestUtils.assertContains(sql, e.getFlyweightMessage(), "injected instantiation failure");
@@ -3430,15 +3540,14 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                                     }
                                 }
                                 Assert.assertEquals(sql, failures, laterFailures);
-                                assertPlanSplitCursor(plan, first, expected);
+                                assertPlanSplitCursor(plan, first, expected, isOrdered);
                             }
                         } catch (AssertionError e) {
                             throw new AssertionError(sql + ", workers " + drivers, e);
                         } finally {
                             engine.getBatchTestHooks().setIntervalTemplatesDeclined(false);
-                            context.setQueryEngine(QueryEngine.LEGACY);
+                            context.setQueryEngine(previousEngine);
                         }
-                        Assert.assertEquals(sql, idle, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT));
                     }
                 } finally {
                     Misc.freeObjList(contexts);
@@ -3457,13 +3566,13 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
         // pipelines to legacy's rows, see assertInstantiationIsInert
         assertMemoryLeak(() -> {
             createPlanSplitTables(engine, sqlExecutionContext);
-            // the pipeline, the concatenation, and of each branch its pipeline, segment and scan, the filter and the
+            // the pipeline, the concatenation, and of each branch its pipeline, segment, input and scan, the filter and the
             // projection of t's driver, and the LIMIT
-            assertInstantiationIsInert("SELECT id FROM t WHERE v > 90 UNION ALL SELECT w FROM u LIMIT $1", 11);
-            // the pipeline of the left branch, its segment and scan, the filter and the projection of its driver, the
-            // set filter, the pipeline of its right input, that segment and scan, its driver's filter and projection, and
-            // the LIMIT
-            assertInstantiationIsInert("SELECT k FROM t WHERE id < 50 EXCEPT SELECT k FROM u WHERE w > 20 LIMIT $1", 12);
+            assertInstantiationIsInert("SELECT id FROM t WHERE v > 90 UNION ALL SELECT w FROM u LIMIT $1", 13);
+            // the pipeline of the left branch, its segment, input and scan, the filter and the projection of its driver,
+            // the same six of the right branch, the build that collects them, and in the pipeline of the left branch the
+            // probe, the aggregate that drops the duplicates, and the sort that keeps the first rows
+            assertInstantiationIsInert("SELECT k FROM t WHERE id < 50 EXCEPT SELECT k FROM u WHERE w > 20 ORDER BY k LIMIT $1", 16);
         });
     }
 
@@ -3476,15 +3585,15 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE a AS (SELECT x FROM long_sequence(3_000))");
             execute("CREATE TABLE b AS (SELECT x FROM long_sequence(2_100))");
-            // the pipeline, the concatenation, of each branch its pipeline, segment, scan and lazy projection, the cast of
-            // the right branch, and the projection over the operation
+            // the pipeline, the concatenation, of each branch its pipeline, segment, input, scan and lazy projection, the
+            // cast of the right branch, and the projection over the operation
             assertDeferredSetMatchesLegacy("SELECT x + 1 y, r FROM (SELECT x, rnd_long() r FROM a UNION ALL SELECT x, rnd_int() FROM b)",
-                    "columns: [x, rnd_int::LONG]", 12);
+                    "columns: [x, rnd_int::LONG]", 14);
             // only the right branch computes volatile values, which it defers: the pipeline, the concatenation, of each
-            // branch its pipeline, segment and scan, the projection of a's driver, the lazy projection of the right branch,
-            // and the projection over the operation
+            // branch its pipeline, segment, input and scan, the projection of a's driver, the lazy projection of the right
+            // branch, and the projection over the operation
             assertDeferredSetMatchesLegacy("SELECT x + 1 y, r FROM (SELECT x, x * 2 r FROM a UNION ALL SELECT x, rnd_long() FROM b)",
-                    "columns: [x, rnd_long()]", 11);
+                    "columns: [x, rnd_long()]", 13);
         });
     }
 
@@ -3511,6 +3620,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                             contexts.getQuick(i).getBindVariableService().setLong(0, 10 * (i + 1));
                             expected.add(printPlanSplitRows(compiler, context, sql, QueryEngine.LEGACY));
                         }
+                        final QueryEngine previousEngine = context.getQueryEngine();
                         context.setQueryEngine(QueryEngine.BATCH);
                         try (PlanSplitCounts counts = new PlanSplitCounts(engine);
                              RecordCursorFactory plan = compiler.compile(sql, context).getRecordCursorFactory()) {
@@ -3518,9 +3628,9 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                             for (int round = 0; round < 2; round++) {
                                 assertPlanSplitRowsConcurrently(plan, contexts, expected);
                             }
-                            TestUtils.assertContains(sql, counts.take(), counts(0, 0, 0) + " classes=0 programs=0");
+                            TestUtils.assertContains(sql, counts.take(), counts(0) + " classes=0 programs=0");
                         } finally {
-                            context.setQueryEngine(QueryEngine.LEGACY);
+                            context.setQueryEngine(previousEngine);
                         }
                     }
                 } finally {
@@ -3562,7 +3672,9 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                         for (int i = 0; i < contexts.size(); i++) {
                             contexts.getQuick(i).getBindVariableService().setLong(0, 10);
                         }
-                        final String expected = printPlanSplitRows(compiler, context, sql, QueryEngine.LEGACY);
+                        final boolean isOrdered = hasOrder(sql);
+                        final String expected = comparableRows(sql, printPlanSplitRows(compiler, context, sql, QueryEngine.LEGACY));
+                        final QueryEngine previousEngine = context.getQueryEngine();
                         context.setQueryEngine(QueryEngine.BATCH);
                         try (InstantiationCounts counts = new InstantiationCounts(engine)) {
                             int failures = 0;
@@ -3570,7 +3682,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                                 counts.failAt(failAt);
                                 try (RecordCursorFactory plan = compiler.compile(sql, context).getRecordCursorFactory()) {
                                     counts.failAt(0);
-                                    assertPlanSplitRows(plan, contexts.getQuick(0), expected);
+                                    assertPlanSplitRows(plan, contexts.getQuick(0), expected, isOrdered);
                                     break;
                                 } catch (CairoException e) {
                                     TestUtils.assertContains(sql, e.getFlyweightMessage(), "injected instantiation failure");
@@ -3586,7 +3698,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                                     counts.failAt(failAt);
                                     try (RecordCursor second = plan.getCursor(contexts.getQuick(1))) {
                                         counts.failAt(0);
-                                        assertPlanSplitCursor(plan, second, expected);
+                                        assertPlanSplitCursor(plan, second, expected, isOrdered);
                                         break;
                                     } catch (CairoException e) {
                                         TestUtils.assertContains(sql, e.getFlyweightMessage(), "injected instantiation failure");
@@ -3597,12 +3709,12 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                                 // the pipeline, the segment, its scan, the stages of its drivers and those over it
                                 Assert.assertTrue(sql, laterFailures >= 4);
                                 TestUtils.assertContains(sql, counts.take(), "generations=0 ");
-                                assertPlanSplitCursor(plan, first, expected);
+                                assertPlanSplitCursor(plan, first, expected, isOrdered);
                             }
                         } catch (AssertionError e) {
                             throw new AssertionError(sql + ", workers " + drivers, e);
                         } finally {
-                            context.setQueryEngine(QueryEngine.LEGACY);
+                            context.setQueryEngine(previousEngine);
                         }
                     }
                 } finally {
@@ -3678,7 +3790,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                 for (int i = 0; i < queries.length; i++) {
                     final String sql = queries[i];
                     final StringSink expected = new StringSink();
-                    printSql(sql, expected);
+                    withQueryEngine(QueryEngine.LEGACY, () -> printSql(sql, expected));
                     try (InstantiationCounts counts = new InstantiationCounts(engine); RecordCursorFactory plan = select(sql, owner)) {
                         counts.take();
                         Assert.assertTrue(sql, readLimits[i] < payloadBytes[i]);
@@ -3703,16 +3815,17 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
         // legacy's rows, see testPlanSplitInstantiationIsInert
         assertMemoryLeak(() -> {
             createPlanSplitTables(engine, sqlExecutionContext);
-            // the pipeline, the segment, its scan, the filter of its driver, and the sort, whose payload drops k
-            assertInstantiationIsInert("SELECT id, v * 2 w FROM t WHERE v > 97 ORDER BY id DESC LIMIT $1", 6);
-            // the pipeline, the segment, its scan, the filter of its driver, the window and its functions, the projection
-            // over it and the LIMIT
-            assertInstantiationIsInert("SELECT id, row_number() OVER (ORDER BY v DESC, id) rn FROM t WHERE v > 97 LIMIT $1", 8);
-            // the pipeline, the segment, its scan, the filter of its driver, the LATEST ON and the LIMIT
-            assertInstantiationIsInert("SELECT id, k, v, ts FROM t WHERE v > 90 LATEST ON ts PARTITION BY k LIMIT $1", 6);
-            // the pipeline, the segment, its scan, the window and its functions, the projection over it, the DISTINCT and
+            // the pipeline, the segment, its input and scan, the filter of its driver, and the sort, whose payload drops k
+            assertInstantiationIsInert("SELECT id, v * 2 w FROM t WHERE v > 97 ORDER BY id DESC LIMIT $1", 7);
+            // the pipeline, the segment, its input and scan, the filter of its driver, the window, the projection over it and
             // the LIMIT
-            assertInstantiationIsInert("SELECT DISTINCT k, max(v) OVER (PARTITION BY k) m FROM t LIMIT $1", 8);
+            assertInstantiationIsInert("SELECT id, row_number() OVER (ORDER BY v DESC, id) rn FROM t WHERE v > 97 LIMIT $1", 8);
+            // the pipeline, the LATEST ON (in-pipeline BatchRounds on 1 thread without an outer segment), the segment
+            // under that, its input and scan, the filter of its driver, and the LIMIT
+            assertInstantiationIsInert("SELECT id, k, v, ts FROM t WHERE v > 90 LATEST ON ts PARTITION BY k LIMIT $1", 7);
+            // the pipeline, the segment, its input and scan, the window, the aggregate over it, which a DISTINCT is, and the
+            // LIMIT
+            assertInstantiationIsInert("SELECT DISTINCT k, max(v) OVER (PARTITION BY k) m FROM t LIMIT $1", 7);
         });
     }
 
@@ -3746,7 +3859,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                     execute("INSERT INTO waiting VALUES (1)");
                     drainWalQueue();
                     final StringSink expected = new StringSink();
-                    printSql(sql, expected);
+                    withQueryEngine(QueryEngine.LEGACY, () -> printSql(sql, expected));
                     try (InstantiationCounts counts = new InstantiationCounts(engine); RecordCursorFactory plan = select(sql, owner)) {
                         counts.take();
                         for (int execution = 0; execution < 3; execution++) {
@@ -3773,6 +3886,29 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
             }
             drainWalQueue();
         });
+    }
+
+    /**
+     * Rows of equal keys that come from a LIMIT over a backward scan go by the partitions in the order of the scan, the
+     * last one first, and within a partition in the order of the table, whatever drivers sort them.
+     */
+    @Test
+    public void testTiesOverALimitOfABackwardScan() throws Exception {
+        final String ties = "SELECT id, k FROM (SELECT id, k, ts FROM t ORDER BY ts DESC LIMIT 3_000) ORDER BY k";
+        final String order = "SELECT id, k FROM (SELECT id, k, ts FROM t ORDER BY ts DESC LIMIT 3_000) ORDER BY k, date_trunc('hour', ts) DESC, id";
+        for (int workers : new int[]{1, 4}) {
+            runPlanSplit(workers, (engine, compiler, context) -> {
+                final StringSink expected = new StringSink();
+                final StringSink actual = new StringSink();
+                context.setQueryEngine(QueryEngine.LEGACY);
+                TestUtils.printSql(compiler, context, order, expected);
+                TestUtils.printSql(compiler, context, ties, actual);
+                TestUtils.assertEquals(expected, actual);
+                context.setQueryEngine(QueryEngine.BATCH);
+                TestUtils.printSql(compiler, context, ties, actual);
+                TestUtils.assertEquals(expected, actual);
+            });
+        }
     }
 
     @Test
@@ -3827,6 +3963,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                 try {
                     for (String sql : queries) {
                         context.getBindVariableService().setLong(0, 10);
+                        final QueryEngine previousEngine = context.getQueryEngine();
                         context.setQueryEngine(QueryEngine.BATCH);
                         try (PlanSplitCounts counts = new PlanSplitCounts(engine);
                              RecordCursorFactory plan = compiler.compile(sql, context).getRecordCursorFactory()) {
@@ -3842,12 +3979,12 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                                 Assert.assertNotEquals(sql, expected.getQuick(0), expected.getQuick(1));
                                 counts.take();
                                 assertPlanSplitRowsConcurrently(plan, contexts, expected);
-                                TestUtils.assertContains(sql, counts.take(), counts(0, 0, 0) + " classes=0 programs=0");
+                                TestUtils.assertContains(sql, counts.take(), counts(0) + " classes=0 programs=0");
                             }
                         } catch (AssertionError e) {
                             throw new AssertionError(sql + ", workers " + drivers, e);
                         } finally {
-                            context.setQueryEngine(QueryEngine.LEGACY);
+                            context.setQueryEngine(previousEngine);
                         }
                     }
                 } finally {
@@ -3915,6 +4052,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                 for (String sql : new String[]{"SELECT id FROM t WHERE k ~ 'k[12]'", "SELECT count() c FROM t WHERE k ~ 'k[12]'"}) {
                     final boolean isDescribed = !sql.contains("count");
                     final String expected = printPlanSplitRows(compiler, context, sql, QueryEngine.LEGACY);
+                    final QueryEngine previousEngine = context.getQueryEngine();
                     context.setQueryEngine(QueryEngine.BATCH);
                     try (RecordCursorFactory plan = compiler.compile(sql, context).getRecordCursorFactory()) {
                         engine.getBatchTestHooks().setCompileObserver(new BatchTestHooks.CompileObserver() {
@@ -3926,14 +4064,6 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                             public void onInstantiate() {
                                 instantiations.incrementAndGet();
                             }
-
-                            @Override
-                            public void onJitCompile() {
-                            }
-
-                            @Override
-                            public void onJitSerialize() {
-                            }
                         });
                         try {
                             final SqlExecutionContextImpl reader = contexts.getQuick(0);
@@ -3943,9 +4073,9 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                                     instantiations.set(0);
                                     try (RecordCursor second = plan.getCursor(reader)) {
                                         if (round == 0 && isDescribed) {
-                                            // the pipeline, the segment, its scan, and in each of its four drivers the
-                                            // filter and the projection that drops k
-                                            Assert.assertEquals(sql, 11, instantiations.get());
+                                            // the pipeline, the segment, its input and scan, and in each of its five
+                                            // drivers the filter and the projection that drops k
+                                            Assert.assertEquals(sql, 4 + 2 * 5, instantiations.get());
                                         }
                                         assertPlanSplitCursor(plan, second, expected);
                                     }
@@ -3956,7 +4086,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                             engine.getBatchTestHooks().setCompileObserver(null);
                         }
                     } finally {
-                        context.setQueryEngine(QueryEngine.LEGACY);
+                        context.setQueryEngine(previousEngine);
                     }
                 }
             } finally {
@@ -3975,7 +4105,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
             execute("INSERT INTO priced SELECT timestamp_sequence(0, 100), CASE WHEN x <= 95 THEN 'A' ELSE 'B' END, x FROM long_sequence(100)");
             final BindVariableServiceImpl binds = new BindVariableServiceImpl(configuration);
             binds.setStr(0, "A");
-            try (SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1).with(sqlExecutionContext.getSecurityContext(), binds);
+            try (SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 0).with(sqlExecutionContext.getSecurityContext(), binds);
                  InstantiationCounts counts = new InstantiationCounts(engine)) {
                 context.setQueryEngine(QueryEngine.BATCH);
                 try (RecordCursorFactory plan = select("SELECT amount FROM priced WHERE k = $1", context);
@@ -4009,7 +4139,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
             execute("INSERT INTO priced SELECT timestamp_sequence(0, 100), 'A', x FROM long_sequence(100)");
             final BindVariableServiceImpl binds = new BindVariableServiceImpl(configuration);
             binds.setStr(0, "A");
-            try (SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1).with(sqlExecutionContext.getSecurityContext(), binds);
+            try (SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 0).with(sqlExecutionContext.getSecurityContext(), binds);
                  InstantiationCounts counts = new InstantiationCounts(engine)) {
                 context.setQueryEngine(QueryEngine.BATCH);
                 try (RecordCursorFactory plan = select("SELECT * FROM (SELECT amount FROM priced WHERE k = $1 LIMIT 3) WHERE 1 = 2", context);
@@ -4053,6 +4183,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                     context.getBindVariableService().setStr(0, "A");
                     reader.getBindVariableService().setStr(0, "A");
                     final String expected = printPlanSplitRows(compiler, context, sql, QueryEngine.LEGACY);
+                    final QueryEngine previousEngine = context.getQueryEngine();
                     context.setQueryEngine(QueryEngine.BATCH);
                     try (RecordCursorFactory plan = compiler.compile(sql, context).getRecordCursorFactory();
                          RecordCursor active = plan.getCursor(context)) {
@@ -4071,7 +4202,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                         active.toTop();
                         assertPlanSplitCursor(plan, active, expected);
                     } finally {
-                        context.setQueryEngine(QueryEngine.LEGACY);
+                        context.setQueryEngine(previousEngine);
                     }
                 }
             } finally {
@@ -4140,6 +4271,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                 for (String sql : new String[]{"SELECT id, v * 2 w FROM t WHERE k ~ 'k[12]' AND v > 90 LIMIT -3",
                         "SELECT id + 1 a, a * 2 b FROM t WHERE k = 'k2' AND v < 3"}) {
                     final String expected = printPlanSplitRows(compiler, context, sql, QueryEngine.LEGACY);
+                    final QueryEngine previousEngine = context.getQueryEngine();
                     context.setQueryEngine(QueryEngine.BATCH);
                     try (InstantiationCounts counts = new InstantiationCounts(engine);
                          RecordCursorFactory plan = compiler.compile(sql, context).getRecordCursorFactory();
@@ -4163,7 +4295,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                         TestUtils.assertContains(sql, counts.take(), "generations=0 ");
                         assertPlanSplitCursor(plan, first, expected);
                     } finally {
-                        context.setQueryEngine(QueryEngine.LEGACY);
+                        context.setQueryEngine(previousEngine);
                     }
                 }
             } finally {
@@ -4201,7 +4333,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                     counts.overlapInstantiations(contexts.size() - 1);
                     assertPlanSplitRowsConcurrently(plan, contexts, rows.toString());
                     Assert.assertEquals(contexts.size() - 1, counts.overlapInstantiations(0));
-                    Assert.assertEquals(counts(0, 0, 0) + " classes=0 programs=0", counts.take());
+                    Assert.assertEquals(counts(0) + " classes=0 programs=0", counts.take());
                 }
             } finally {
                 Misc.freeObjList(contexts);
@@ -4213,15 +4345,14 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
     public void testPlanSplitPlanClosedWhileAnExecutionInstantiates() throws Exception {
         // the plan closes on another thread while a later execution instantiates from its descriptors, and the close
         // returns at once: the instantiation holds its own reference on the descriptors, so it finishes over
-        // descriptors the close did not free, its filter takes a reference of its own on the plan's native code and
-        // runs it, which its scratch memory shows, and the instantiation frees the descriptors as it ends. The closed
-        // plan opens nothing more, and the code lives until the last execution that runs it closes. An instantiation
+        // descriptors the close did not free, its filter takes a reference of its own on the plan's program and runs it,
+        // and the instantiation frees the descriptors as it ends. The closed plan opens nothing more, and the program
+        // lives until the last execution that runs it closes. An instantiation
         // that fails after the close frees what it built and the descriptors as well
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t AS (SELECT x id, (x % 100)::DOUBLE v FROM long_sequence(5_000))");
             try (SqlExecutionContextImpl left = newPlanSplitContext(); SqlExecutionContextImpl right = newPlanSplitContext();
                  ExecutorService opener = Executors.newSingleThreadExecutor()) {
-                final long idle = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT);
                 for (boolean isFailing : new boolean[]{false, true}) {
                     final RecordCursorFactory plan = select("SELECT id FROM t WHERE v > 97 AND id < 4_000", left);
                     try (RecordCursor first = plan.getCursor(left)) {
@@ -4248,16 +4379,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                                     throw CairoException.nonCritical().put("injected instantiation failure");
                                 }
                             }
-
-                            @Override
-                            public void onJitCompile() {
-                            }
-
-                            @Override
-                            public void onJitSerialize() {
-                            }
                         });
-                        final long scratch = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT_LONG_LIST);
                         final Future<RecordCursor> second;
                         try {
                             second = opener.submit(() -> plan.getCursor(right));
@@ -4283,16 +4405,12 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                         if (!isFailing) {
                             try (RecordCursor cursor = second.get(30, TimeUnit.SECONDS)) {
                                 assertNext(cursor, 98);
-                                Assert.assertTrue(Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT_LONG_LIST) > scratch);
-                                Assert.assertEquals(idle + 1, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT));
                                 assertRemainingIds(cursor, 99);
                             }
                         }
-                        Assert.assertEquals(idle + 1, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT));
                         Assert.assertThrows(IllegalStateException.class, () -> plan.getCursor(right));
                         assertRemainingIds(first, 99);
                     }
-                    Assert.assertEquals(idle, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT));
                 }
             }
         });
@@ -4373,6 +4491,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
             }
             final int[] workerCounts = {4, 2, 1};
             final ObjList<SqlExecutionContextImpl> contexts = new ObjList<>(workerCounts.length);
+            final QueryEngine previousEngine = context.getQueryEngine();
             try {
                 for (int workerCount : workerCounts) {
                     contexts.addAll(newPlanSplitContexts(engine, workerCount, 1));
@@ -4385,21 +4504,21 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                 for (int i = 0, n = shapes.size(); i < n; i++) {
                     final String sql = shapes.getQuick(i);
                     try {
-                        final String expected = printPlanSplitRows(compiler, context, sql, QueryEngine.LEGACY);
-                        // the hash join over a filtered scan instantiates the pipeline, the probe segment, the first step's
-                        // build, which reads the input that reports fewer rows at open, the pipelines, segments and scans
-                        // of its two inputs, the projection, and of each driver the filter of the first input's scan and
-                        // the probe
+                        final String expected = comparableRows(sql, printPlanSplitRows(compiler, context, sql, QueryEngine.LEGACY));
+                        // the hash join over a filtered scan instantiates the pipeline, the segment whose drivers filter the
+                        // scan and probe with its rows, that segment's input and scan, the build, the pipeline, segment,
+                        // input and scan the build reads, and of each driver the filter, the probe and the projection
                         final IntList instantiations = new IntList();
                         if (sql.equals(PLAN_SPLIT_JOIN_SHAPES[0].sql)) {
                             for (int workerCount : workerCounts) {
-                                instantiations.add(10 + 2 * workerCount);
+                                instantiations.add(9 + 3 * (workerCount + 1));
                             }
                         }
                         final int prepared = assertDriversFollowEachContext(compiler, context, contexts, workerCounts, instantiations, sql, expected);
                         if (i < 3) {
-                            // a JIT filter, a keyed aggregate and a hash join run their scans in parallel drivers
-                            Assert.assertEquals(4, prepared);
+                            // a filter, a keyed aggregate and a hash join run their scans in parallel drivers, those of
+                            // four workers and that of the query's thread
+                            Assert.assertEquals(5, prepared);
                         }
                         if (prepared > 1) {
                             parallel++;
@@ -4413,7 +4532,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                 }
                 Assert.assertTrue(parallel + " of " + shapes.size() + " shapes ran parallel segments", parallel > shapes.size() / 2);
             } finally {
-                context.setQueryEngine(QueryEngine.LEGACY);
+                context.setQueryEngine(previousEngine);
                 Misc.freeObjList(contexts);
                 dropJoinTables(engine, context);
             }
@@ -4442,16 +4561,17 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                         contexts.getQuick(i).getBindVariableService().setLong(0, parameters[i]);
                         expected.add(sortedRows(printPlanSplitRows(compiler, context, sql, QueryEngine.LEGACY)));
                     }
+                    final QueryEngine previousEngine = context.getQueryEngine();
                     context.setQueryEngine(QueryEngine.BATCH);
                     try (PlanSplitCounts counts = new PlanSplitCounts(engine);
                          RecordCursorFactory plan = compiler.compile(sql, context).getRecordCursorFactory()) {
                         for (int round = 0; round < 2; round++) {
                             counts.take();
                             assertPlanSplitRowsConcurrently(plan, contexts, expected, false);
-                            TestUtils.assertContains("round " + round, counts.take(), counts(0, 0, 0) + " classes=0 programs=0");
+                            TestUtils.assertContains("round " + round, counts.take(), counts(0) + " classes=0 programs=0");
                         }
                     } finally {
-                        context.setQueryEngine(QueryEngine.LEGACY);
+                        context.setQueryEngine(previousEngine);
                     }
                 } finally {
                     Misc.freeObjList(contexts);
@@ -4471,9 +4591,9 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createPlanSplitTables(engine, sqlExecutionContext);
             execute("CREATE TABLE waiting (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
-            // the pipeline, the join's build, master and slave pipelines, segments and scans, the probe, the projection
-            // and the LIMIT
-            assertInstantiationIsInert("SELECT t.id, u.w FROM t LEFT JOIN u ON t.k = u.k AND (t.id = 1 OR wait_wal_table('waiting')) LIMIT $1", 11);
+            // the pipeline, segment, input and scan of each side, the build of the slave's, and in the pipeline of the
+            // master's the probe, the projection and the LIMIT
+            assertInstantiationIsInert("SELECT t.id, u.w FROM t LEFT JOIN u ON t.k = u.k AND (t.id = 1 OR wait_wal_table('waiting')) LIMIT $1", 12);
             final PlanSplitJoinShape shape = new PlanSplitJoinShape(PLAN_SPLIT_WAITING_JOIN, true);
             for (int workers : new int[]{1, 4}) {
                 final ObjList<SqlExecutionContextImpl> contexts = newPlanSplitContexts(engine, workers, 3);
@@ -4490,6 +4610,13 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
      * Binds {@code parameters}, the LONG, STRING and LONG parameters of the UPDATEs of testPlanSplitUpdateExecutedTwice,
      * in the contexts of the batch engine and in the legacy oracle's.
      */
+    private static void appendLongs(RecordCursor cursor, StringSink sink) {
+        while (cursor.hasNext()) {
+            sink.put(cursor.getRecord().getLong(0)).put(' ');
+        }
+        sink.put('\n');
+    }
+
     private static void bindUpdate(Object[] parameters, SqlExecutionContext batch, SqlExecutionContext reader) throws SqlException {
         for (SqlExecutionContext context : new SqlExecutionContext[]{batch, reader, sqlExecutionContext}) {
             context.getBindVariableService().setLong(0, (Long) parameters[0]);
@@ -4622,7 +4749,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
     }
 
     private static Void readOnWorker(RecordCursorFactory plan, CyclicBarrier ready) throws Exception {
-        try (SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1).with(sqlExecutionContext.getSecurityContext())) {
+        try (SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 0).with(sqlExecutionContext.getSecurityContext())) {
             context.setQueryEngine(QueryEngine.BATCH);
             ready.await(10, TimeUnit.SECONDS);
             try (RecordCursor cursor = plan.getCursor(context)) {
@@ -4666,11 +4793,6 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
         }
     }
 
-    /**
-     * Opens {@code sql}, prepared with JIT enabled, under contexts with JIT disabled, forced scalar and enabled, three at
-     * once in each of three rounds, and asserts legacy's rows, the work of the executions each round builds, and per open
-     * whether its execution runs the compiled filter, '+'.
-     */
     /**
      * Asserts that a later execution of {@code sql}, which instantiates {@code instantiations} descriptors, reads no
      * LIMIT bound and registers no wait as it instantiates, and resumes from every pending step to legacy's rows, see
@@ -4719,9 +4841,9 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
         };
         final BindVariableServiceImpl ownerVariables = new BindVariableServiceImpl(configuration);
         ownerVariables.setLong(0, 3);
-        try (SqlExecutionContextImpl owner = new SqlExecutionContextImpl(engine, 1).with(sqlExecutionContext.getSecurityContext(), ownerVariables);
-             SqlExecutionContextImpl denied = new SqlExecutionContextImpl(engine, 1).with(denying, variables);
-             SqlExecutionContextImpl reader = new SqlExecutionContextImpl(engine, 1).with(sqlExecutionContext.getSecurityContext(), variables)) {
+        try (SqlExecutionContextImpl owner = new SqlExecutionContextImpl(engine, 0).with(sqlExecutionContext.getSecurityContext(), ownerVariables);
+             SqlExecutionContextImpl denied = new SqlExecutionContextImpl(engine, 0).with(denying, variables);
+             SqlExecutionContextImpl reader = new SqlExecutionContextImpl(engine, 0).with(sqlExecutionContext.getSecurityContext(), variables)) {
             owner.setQueryEngine(QueryEngine.BATCH);
             denied.setQueryEngine(QueryEngine.BATCH);
             reader.setQueryEngine(QueryEngine.BATCH);
@@ -4773,7 +4895,8 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                     TestUtils.assertEquals(expected, actual);
                     Assert.assertTrue(openWaits.get() > 0);
                     Assert.assertTrue(pipelineWaits.get() > 0);
-                    Assert.assertEquals(1, reads.get());
+                    // the LIMIT reads its bound, and so do DISTINCT (which stops at that many groups) and indexed LIMIT (IndexScan.isBrief)
+                    Assert.assertEquals(sql.contains("DISTINCT") || sql.contains("FROM ti WHERE k IN") ? 2 : 1, reads.get());
                 } finally {
                     engine.getBatchTestHooks().setPendingInjection(null);
                 }
@@ -4794,7 +4917,9 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
         for (int i = 0; i < contexts.size(); i++) {
             contexts.getQuick(i).getBindVariableService().setLong(0, 10);
         }
-        final String expected = printPlanSplitRows(compiler, context, sql, QueryEngine.LEGACY);
+        final boolean isOrdered = hasOrder(sql);
+        final String expected = comparableRows(sql, printPlanSplitRows(compiler, context, sql, QueryEngine.LEGACY));
+        final QueryEngine previousEngine = context.getQueryEngine();
         context.setQueryEngine(QueryEngine.BATCH);
         try (InstantiationCounts counts = new InstantiationCounts(context.getCairoEngine())) {
             int failures = 0;
@@ -4802,7 +4927,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                 counts.failAt(failAt);
                 try (RecordCursorFactory plan = compiler.compile(sql, context).getRecordCursorFactory()) {
                     counts.failAt(0);
-                    assertPlanSplitRows(plan, contexts.getQuick(0), expected);
+                    assertPlanSplitRows(plan, contexts.getQuick(0), expected, isOrdered);
                     break;
                 } catch (CairoException e) {
                     TestUtils.assertContains(sql, e.getFlyweightMessage(), "injected instantiation failure");
@@ -4817,7 +4942,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                     counts.failAt(failAt);
                     try (RecordCursor second = plan.getCursor(contexts.getQuick(1))) {
                         counts.failAt(0);
-                        assertPlanSplitCursor(plan, second, expected);
+                        assertPlanSplitCursor(plan, second, expected, isOrdered);
                         break;
                     } catch (CairoException e) {
                         TestUtils.assertContains(sql, e.getFlyweightMessage(), "injected instantiation failure");
@@ -4826,11 +4951,11 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                     }
                 }
                 Assert.assertTrue(sql, failures > 0);
-                assertPlanSplitCursor(plan, first, expected);
+                assertPlanSplitCursor(plan, first, expected, isOrdered);
             }
             Assert.assertNull(contexts.getQuick(0).getMemoryTracker());
         } finally {
-            context.setQueryEngine(QueryEngine.LEGACY);
+            context.setQueryEngine(previousEngine);
         }
     }
 
@@ -4847,12 +4972,13 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
         final String sql = joinShape.sql;
         try (PlanSplitCounts counts = new PlanSplitCounts(engine)) {
             context.getBindVariableService().setLong(0, 10);
+            final QueryEngine previousEngine = context.getQueryEngine();
             context.setQueryEngine(QueryEngine.BATCH);
             final RecordCursorFactory plan;
             try {
                 plan = compiler.compile(sql, context).getRecordCursorFactory();
             } finally {
-                context.setQueryEngine(QueryEngine.LEGACY);
+                context.setQueryEngine(previousEngine);
             }
             try (plan) {
                 final long[][] parameters = {{10, 20, 30}, {10, 20, 30}, {40, 60, 80}, {40, 60, 80}};
@@ -4878,11 +5004,11 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                     assertPlanSplitRowsConcurrently(plan, contexts, expected);
                     final String executed = counts.take();
                     if (joinShape.isDescribed) {
-                        TestUtils.assertContains(sql + ", step " + step, executed, counts(0, 0, 0) + " classes=0 programs=0");
+                        TestUtils.assertContains(sql + ", step " + step, executed, counts(0) + " classes=0 programs=0");
                     } else {
                         // the first round builds the two executions the plan's own does not serve, a later one the third
                         TestUtils.assertContains(sql + ", step " + step, executed, "generations=" + (step == 0 ? 2 : 1) + " ");
-                        TestUtils.assertContains(sql + ", step " + step, executed, " jit=0 classes=0");
+                        TestUtils.assertContains(sql + ", step " + step, executed, " classes=0");
                     }
                 }
                 engine.execute("ALTER TABLE t ADD COLUMN extra" + shape + " INT", context);
@@ -4908,10 +5034,12 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
     private static void assertDeferredSetMatchesLegacy(String sql, String deferred, int instantiations) throws Exception {
         final StringSink expected = new StringSink();
         sqlExecutionContext.setRandom(new Rnd(42, 7));
-        try (RecordCursorFactory oracle = select(sql); RecordCursor cursor = oracle.getCursor(sqlExecutionContext)) {
-            CursorPrinter.println(cursor, oracle.getMetadata(), expected);
-        }
-        try (SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1).with(sqlExecutionContext.getSecurityContext());
+        withQueryEngine(QueryEngine.LEGACY, () -> {
+            try (RecordCursorFactory oracle = select(sql); RecordCursor cursor = oracle.getCursor(sqlExecutionContext)) {
+                CursorPrinter.println(cursor, oracle.getMetadata(), expected);
+            }
+        });
+        try (SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 0).with(sqlExecutionContext.getSecurityContext());
              InstantiationCounts counts = new InstantiationCounts(engine)) {
             context.setQueryEngine(QueryEngine.BATCH);
             final StringSink explained = new StringSink();
@@ -4944,14 +5072,16 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
      */
     private static void assertDescribedShapeMatchesLegacy(CairoEngine engine, SqlCompiler compiler, SqlExecutionContext context,
                                                          ObjList<SqlExecutionContextImpl> contexts, String sql, String table, int shape) throws Exception {
+        final boolean isOrdered = hasOrder(sql);
         try (PlanSplitCounts counts = new PlanSplitCounts(engine)) {
             context.getBindVariableService().setLong(0, 10);
+            final QueryEngine previousEngine = context.getQueryEngine();
             context.setQueryEngine(QueryEngine.BATCH);
             final RecordCursorFactory plan;
             try {
                 plan = compiler.compile(sql, context).getRecordCursorFactory();
             } finally {
-                context.setQueryEngine(QueryEngine.LEGACY);
+                context.setQueryEngine(previousEngine);
             }
             try (plan) {
                 final long[][] parameters = {{10, 20, 30}, {10, 20, 30}, {40, 60, 80}, {40, 60, 80}};
@@ -4971,12 +5101,13 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                     for (int i = 0; i < contexts.size(); i++) {
                         context.getBindVariableService().setLong(0, parameters[step][i]);
                         contexts.getQuick(i).getBindVariableService().setLong(0, parameters[step][i]);
-                        expected.add(printPlanSplitRows(compiler, context, sql, QueryEngine.LEGACY));
+                        final String rows = printPlanSplitRows(compiler, context, sql, QueryEngine.LEGACY);
+                        expected.add(isOrdered ? rows : sortedRows(rows));
                     }
                     counts.take();
-                    assertPlanSplitRowsConcurrently(plan, contexts, expected);
+                    assertPlanSplitRowsConcurrently(plan, contexts, expected, isOrdered);
                     // the first round builds the two executions the plan's own does not serve
-                    TestUtils.assertContains(sql + ", step " + step, counts.take(), counts(0, 0, 0) + " classes=0 programs=0");
+                    TestUtils.assertContains(sql + ", step " + step, counts.take(), counts(0) + " classes=0 programs=0");
                 }
                 engine.execute("ALTER TABLE " + table + " ADD COLUMN extra" + shape + " INT", context);
                 for (int i = 0; i < contexts.size(); i++) {
@@ -4987,11 +5118,16 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
             }
             context.getBindVariableService().setLong(0, 40);
             final String recompiled = printPlanSplitRows(compiler, context, sql, QueryEngine.BATCH);
-            TestUtils.assertEquals(printPlanSplitRows(compiler, context, sql, QueryEngine.LEGACY), recompiled);
+            final String rows = printPlanSplitRows(compiler, context, sql, QueryEngine.LEGACY);
+            TestUtils.assertEquals(isOrdered ? rows : sortedRows(rows), isOrdered ? recompiled : sortedRows(recompiled));
         }
     }
 
-    private static void assertJitModesAtOpen(String sql, String[] work, String[] compiledRuns) throws Exception {
+    /**
+     * Opens {@code sql}, prepared with JIT enabled, under contexts with JIT disabled, forced scalar and enabled, three at
+     * once in each of three rounds, and asserts legacy's rows and that no execution generates or builds anything.
+     */
+    private static void assertJitModesAtOpen(String sql) throws Exception {
         final StringSink expected = new StringSink();
         try (RecordCursorFactory oracle = select(sql); RecordCursor cursor = oracle.getCursor(sqlExecutionContext)) {
             CursorPrinter.println(cursor, oracle.getMetadata(), expected);
@@ -5003,32 +5139,23 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
             disabled.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
             scalar.setJitMode(SqlJitMode.JIT_MODE_FORCE_SCALAR);
             try (RecordCursorFactory plan = select(sql, enabled)) {
-                Assert.assertEquals(counts(1, 1, 1) + " classes=0 programs=1", counts.take());
+                Assert.assertEquals(counts(1) + " classes=0 programs=1", counts.take());
                 // opened in this order: the first takes the plan's execution, the second the spare from the round before
                 final SqlExecutionContextImpl[][] rounds = {{disabled, scalar, enabled}, {enabled, disabled, scalar}, {scalar, enabled, disabled}};
                 for (int round = 0; round < rounds.length; round++) {
                     final ObjList<RecordCursor> cursors = new ObjList<>();
-                    final StringBuilder generated = new StringBuilder();
-                    final StringBuilder runs = new StringBuilder();
                     try {
                         for (SqlExecutionContextImpl context : rounds[round]) {
-                            final long scratch = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT_LONG_LIST);
                             final RecordCursor cursor = plan.getCursor(context);
                             cursors.add(cursor);
-                            final String taken = counts.take();
-                            if (!taken.equals(counts(0, 0, 0) + " classes=0 programs=0")) {
-                                generated.append(generated.length() > 0 ? "|" : "").append(taken);
-                            }
+                            Assert.assertEquals("round " + round, counts(0) + " classes=0 programs=0", counts.take());
                             final StringSink actual = new StringSink();
                             CursorPrinter.println(cursor, plan.getMetadata(), actual);
                             TestUtils.assertEquals(expected, actual);
-                            runs.append(Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT_LONG_LIST) > scratch ? '+' : '-');
                         }
                     } finally {
                         Misc.freeObjList(cursors);
                     }
-                    Assert.assertEquals("round " + round, work[round], generated.toString());
-                    Assert.assertEquals("round " + round, compiledRuns[round], runs.toString());
                 }
             }
         }
@@ -5083,12 +5210,28 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
     }
 
     /**
+     * The printed {@code rows} of {@code sql}, sorted where the statement leaves their order open.
+     */
+    private static String comparableRows(String sql, String rows) {
+        return hasOrder(sql) ? rows : sortedRows(rows);
+    }
+
+    /**
      * The printed rows of {@code text} sorted, below their header.
      */
     private static String sortedRows(CharSequence text) {
         final String[] lines = text.toString().split("\n");
         Arrays.sort(lines, 1, lines.length);
         return String.join("\n", lines) + "\n";
+    }
+
+    /**
+     * Whether {@code sql} fixes the order of its rows. A relational join leaves it open, as do GROUP BY, DISTINCT and the
+     * set operations without ALL, which put them out in the order of a hash table, unless an ORDER BY sorts them.
+     */
+    private static boolean hasOrder(String sql) {
+        return sql.matches(".*ORDER BY [^()]*")
+                || !sql.matches(".*(DISTINCT|GROUP BY|(UNION|EXCEPT|INTERSECT) (?!ALL)|(?<!(ASOF|LT|SPLICE|WINDOW|HORIZON) )JOIN ).*");
     }
 
     /**
@@ -5118,19 +5261,32 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
     }
 
     private static void assertPlanSplitRows(RecordCursorFactory plan, SqlExecutionContext context, String expected) throws SqlException {
-        final StringSink sink = new StringSink();
+        assertPlanSplitRows(plan, context, expected, true);
+    }
+
+    /**
+     * {@code isOrdered}: the rows come in the order the plan promises, otherwise they compare sorted.
+     */
+    private static void assertPlanSplitRows(RecordCursorFactory plan, SqlExecutionContext context, String expected, boolean isOrdered) throws SqlException {
         try (RecordCursor cursor = plan.getCursor(context)) {
-            CursorPrinter.println(cursor, plan.getMetadata(), sink);
+            assertPlanSplitCursor(plan, cursor, expected, isOrdered);
         }
-        TestUtils.assertEquals(expected, sink);
     }
 
     private static void assertPlanSplitRowsConcurrently(RecordCursorFactory plan, ObjList<SqlExecutionContextImpl> contexts, String expected) throws Exception {
+        assertPlanSplitRowsConcurrently(plan, contexts, expected, true);
+    }
+
+    /**
+     * {@code isOrdered}: the rows come in the order the plan promises, otherwise they compare sorted.
+     */
+    private static void assertPlanSplitRowsConcurrently(RecordCursorFactory plan, ObjList<SqlExecutionContextImpl> contexts, String expected,
+                                                        boolean isOrdered) throws Exception {
         final ObjList<String> all = new ObjList<>(contexts.size());
         for (int i = 0; i < contexts.size(); i++) {
             all.add(expected);
         }
-        assertPlanSplitRowsConcurrently(plan, contexts, all);
+        assertPlanSplitRowsConcurrently(plan, contexts, all, isOrdered);
     }
 
     /**
@@ -5188,6 +5344,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
      */
     private static int assertDriversFollowEachContext(SqlCompiler compiler, SqlExecutionContext context, ObjList<SqlExecutionContextImpl> contexts,
                                                       int[] workerCounts, IntList instantiations, String sql, String expected) throws Exception {
+        final QueryEngine previousEngine = context.getQueryEngine();
         context.setQueryEngine(QueryEngine.BATCH);
         try (InstantiationCounts counts = new InstantiationCounts(context.getCairoEngine());
              RecordCursorFactory plan = compiler.compile(sql, context).getRecordCursorFactory()) {
@@ -5200,22 +5357,22 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                     cursors.add(batch.getCursor(contexts.getQuick(i)));
                     assertOpenInstantiates("open " + i, counts.take(), i > 0 ? instantiations : null, i);
                 }
-                drivers = readByTurns(batch, cursors, expected);
+                drivers = readByTurns(batch, cursors, expected, hasOrder(sql));
             } finally {
                 Misc.freeObjList(cursors);
             }
             final int prepared = drivers.getQuick(0);
             for (int i = 0; i < contexts.size(); i++) {
-                Assert.assertEquals("drivers of context " + i, prepared > 1 ? workerCounts[i] : prepared, drivers.getQuick(i));
+                Assert.assertEquals("drivers of context " + i, prepared > 1 ? workerCounts[i] + 1 : prepared, drivers.getQuick(i));
             }
             // the cursors closed in context order: the plan keeps its own execution and the first one back, of two
             for (int i = 0; i < contexts.size(); i++) {
-                Assert.assertEquals("reopen " + i, drivers.getQuick(i), readDrivers(batch, contexts.getQuick(i), expected));
+                Assert.assertEquals("reopen " + i, drivers.getQuick(i), readDrivers(batch, contexts.getQuick(i), expected, hasOrder(sql)));
                 assertOpenInstantiates("reopen " + i, counts.take(), i == 2 ? instantiations : null, i);
             }
             return prepared;
         } finally {
-            context.setQueryEngine(QueryEngine.LEGACY);
+            context.setQueryEngine(previousEngine);
         }
     }
 
@@ -5228,10 +5385,11 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                                                      String sql, String expected) throws Exception {
         try (RecordCursorFactory plan = compiler.compile(sql, preparing).getRecordCursorFactory()) {
             final RecordCursorFactory batch = plan.getBaseFactory();
-            final int prepared = readDrivers(batch, preparing, expected);
-            Assert.assertTrue("prepared drivers " + prepared, prepared <= preparing.getSharedQueryWorkerCount());
-            Assert.assertEquals("prepared for " + preparing.getSharedQueryWorkerCount() + " workers", prepared > 1 ? opening.getSharedQueryWorkerCount() : prepared,
-                    readDrivers(batch, opening, expected));
+            final int prepared = readDrivers(batch, preparing, expected, hasOrder(sql));
+            // the drivers of the workers and that of the query's thread
+            Assert.assertTrue("prepared drivers " + prepared, prepared <= preparing.getSharedQueryWorkerCount() + 1);
+            Assert.assertEquals("prepared for " + preparing.getSharedQueryWorkerCount() + " workers", prepared > 1 ? opening.getSharedQueryWorkerCount() + 1 : prepared,
+                    readDrivers(batch, opening, expected, hasOrder(sql)));
         }
     }
 
@@ -5252,10 +5410,10 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
 
     /**
      * Reads the open {@code cursors} of {@code plan}, each on a thread of its own, by turns of a hundred rows, asserts
-     * that each returns {@code expected} and returns the drivers of each one's execution, see
-     * {@link ExchangeEvidence#getDrivers()}.
+     * that each returns {@code expected}, sorted unless {@code isOrdered}, and returns the drivers of each one's
+     * execution, see {@link ExchangeEvidence#getDrivers()}.
      */
-    private static IntList readByTurns(RecordCursorFactory plan, ObjList<RecordCursor> cursors, String expected) throws Exception {
+    private static IntList readByTurns(RecordCursorFactory plan, ObjList<RecordCursor> cursors, String expected, boolean isOrdered) throws Exception {
         final CyclicBarrier turns = new CyclicBarrier(cursors.size());
         final IntList drivers = new IntList(cursors.size());
         try (ExecutorService threads = Executors.newFixedThreadPool(cursors.size())) {
@@ -5271,7 +5429,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                         }
                         CursorPrinter.println(cursor.getRecord(), plan.getMetadata(), sink);
                     }
-                    TestUtils.assertEquals(expected, sink);
+                    TestUtils.assertEquals(expected, isOrdered ? sink : sortedRows(sink));
                     final ExchangeEvidence evidence = new ExchangeEvidence();
                     BatchExecution.readExchangeEvidence(cursor, evidence);
                     return evidence.getDrivers();
@@ -5286,16 +5444,17 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
 
     /**
      * Reads an execution of {@code plan}, a batch plan's factory, for {@code context}, asserts it returns
-     * {@code expected} and returns the drivers its execution ran, see {@link ExchangeEvidence#getDrivers()}.
+     * {@code expected}, sorted unless {@code isOrdered}, and returns the drivers its execution ran, see
+     * {@link ExchangeEvidence#getDrivers()}.
      */
-    private static int readDrivers(RecordCursorFactory plan, SqlExecutionContext context, String expected) throws SqlException {
+    private static int readDrivers(RecordCursorFactory plan, SqlExecutionContext context, String expected, boolean isOrdered) throws SqlException {
         final StringSink sink = new StringSink();
         final ExchangeEvidence evidence = new ExchangeEvidence();
         try (RecordCursor cursor = plan.getCursor(context)) {
             CursorPrinter.println(cursor, plan.getMetadata(), sink);
             BatchExecution.readExchangeEvidence(cursor, evidence);
         }
-        TestUtils.assertEquals(expected, sink);
+        TestUtils.assertEquals(expected, isOrdered ? sink : sortedRows(sink));
         return evidence.getDrivers();
     }
 
@@ -5319,8 +5478,8 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
     /**
      * The rows of {@code text}, the header first, then the rows in their sorted order.
      */
-    private static String counts(int generations, int serializations, int compiles) {
-        return "generations=" + generations + " ir=" + serializations + " jit=" + compiles;
+    private static String counts(int generations) {
+        return "generations=" + generations;
     }
 
     private static void createPlanSplitTables(CairoEngine engine, SqlExecutionContext context) throws SqlException {
@@ -5400,7 +5559,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
     }
 
     private static SqlExecutionContextImpl newPlanSplitContext() {
-        final SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1).with(sqlExecutionContext.getSecurityContext());
+        final SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 0).with(sqlExecutionContext.getSecurityContext());
         context.setQueryEngine(QueryEngine.BATCH);
         context.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
         return context;
@@ -5462,6 +5621,41 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
         }
     }
 
+    /**
+     * Asserts that BATCH scans the table of {@code sql} with four drivers, which read the one row of its sub-query once in
+     * each execution, and returns legacy's rows.
+     */
+    private static void assertPlanSplitSubqueryReadOnce(CairoEngine engine, SqlCompiler compiler, SqlExecutionContext context, String sql) throws Exception {
+        TestLatchedCounterFunctionFactory.reset(null);
+        final String expected = printPlanSplitRows(compiler, context, sql, QueryEngine.LEGACY);
+        final String plan = printPlanSplitRows(compiler, context, "EXPLAIN " + sql, QueryEngine.BATCH);
+        Assert.assertTrue(sql + '\n' + plan, Pattern.compile("Table Scan +\\| t +\\| +4 \\|").matcher(plan).find());
+        final ObjList<SqlExecutionContextImpl> contexts = newPlanSplitContexts(engine, 4, 1);
+        try (PlanSplitCounts counts = new PlanSplitCounts(engine)) {
+            final QueryEngine previousEngine = context.getQueryEngine();
+            context.setQueryEngine(QueryEngine.BATCH);
+            final RecordCursorFactory factory;
+            try {
+                factory = compiler.compile(sql, context).getRecordCursorFactory();
+            } finally {
+                context.setQueryEngine(previousEngine);
+            }
+            try (factory; RecordCursor first = factory.getCursor(context)) {
+                for (int round = 0; round < 3; round++) {
+                    counts.take();
+                    TestLatchedCounterFunctionFactory.reset(null);
+                    assertPlanSplitRows(factory, contexts.getQuick(0), expected);
+                    Assert.assertEquals(sql + ", round " + round, 1, TestLatchedCounterFunctionFactory.getCount());
+                    TestUtils.assertContains(counts.take(), "generations=0 ");
+                }
+                assertPlanSplitCursor(factory, first, expected);
+            }
+        } finally {
+            Misc.freeObjList(contexts);
+            TestLatchedCounterFunctionFactory.reset(null);
+        }
+    }
+
     private static String printPlanSplitRows(SqlCompiler compiler, SqlExecutionContext context, String sql, QueryEngine queryEngine) throws SqlException {
         final QueryEngine previous = context.getQueryEngine();
         context.setQueryEngine(queryEngine);
@@ -5479,6 +5673,8 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
         final TestWorkerPool pool = new TestWorkerPool("plan-split", workers, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
         assertMemoryLeak(() -> TestUtils.execute(pool, (engine, compiler, context) -> {
             context.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
+            // the drivers of a few rows show what those of many do
+            engine.getBatchTestHooks().setSmallDataShared(true);
             createPlanSplitTables(engine, context);
             try {
                 runnable.run(engine, compiler, context);
@@ -5521,15 +5717,13 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
     }
 
     /**
-     * {@code hasJitFilter}: a filter of the shape compiles to a JIT filter, whose IR the generation serializes once and
-     * whose native code it compiles once for all drivers. {@code hasDriverSubquery}: each driver's filter instantiates the
-     * same scalar sub-query plan. {@code subqueries}: the sub-queries the compilation generates once each, otherwise.
+     * {@code hasDriverSubquery}: each driver's filter instantiates the same scalar sub-query plan. {@code subqueries}: the sub-queries the compilation generates once each, otherwise.
      * {@code isDescribed}: every family of the plan is converted, so a later execution instantiates its descriptors,
      * its sub-queries' included, and generates nothing.
      */
-    private record PlanSplitShape(String sql, boolean hasJitFilter, boolean hasDriverSubquery, int subqueries, boolean isDescribed) {
-        private PlanSplitShape(String sql, boolean hasJitFilter, boolean hasDriverSubquery, boolean isDescribed) {
-            this(sql, hasJitFilter, hasDriverSubquery, 0, isDescribed);
+    private record PlanSplitShape(String sql, boolean hasDriverSubquery, int subqueries, boolean isDescribed) {
+        private PlanSplitShape(String sql, boolean hasDriverSubquery, boolean isDescribed) {
+            this(sql, hasDriverSubquery, 0, isDescribed);
         }
     }
 
@@ -5549,14 +5743,12 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
     }
 
     /**
-     * Counts the plans generated and the SAMPLE BY bucket stages built while it is open: those that compute the bucket
-     * of each row and those that read the buckets of their input.
+     * Counts the plans generated and the stages built that find the buckets of a SAMPLE BY while it is open.
      */
     private static final class BucketCounts implements BatchTestHooks.CompileObserver, QuietCloseable {
         private final AtomicInteger computed = new AtomicInteger();
         private final AtomicInteger generations = new AtomicInteger();
         private final BatchTestHooks hooks;
-        private final AtomicInteger read = new AtomicInteger();
 
         private BucketCounts(CairoEngine engine) {
             hooks = engine.getBatchTestHooks();
@@ -5574,23 +5766,15 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
         }
 
         @Override
-        public void onJitCompile() {
-        }
-
-        @Override
-        public void onJitSerialize() {
-        }
-
-        @Override
-        public void onSampleByBucket(boolean hasInputBuckets) {
-            (hasInputBuckets ? read : computed).incrementAndGet();
+        public void onSampleByBucket() {
+            computed.incrementAndGet();
         }
 
         /**
          * The counts since the previous call.
          */
         private String take() {
-            return "generations=" + generations.getAndSet(0) + " computed=" + computed.getAndSet(0) + " read=" + read.getAndSet(0);
+            return "generations=" + generations.getAndSet(0) + " computed=" + computed.getAndSet(0);
         }
     }
 
@@ -5629,14 +5813,6 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
             if (instantiations.incrementAndGet() == failAt) {
                 throw CairoException.nonCritical().put("injected instantiation failure");
             }
-        }
-
-        @Override
-        public void onJitCompile() {
-        }
-
-        @Override
-        public void onJitSerialize() {
         }
 
         private void failGenerations(boolean isFailing) {
@@ -5695,14 +5871,12 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
     }
 
     /**
-     * Counts the plans generated, the JIT filter IR serialized and compiled and the classes defined while it is open.
+     * Counts the plans generated, the classes defined and the programs built while it is open.
      */
     private static final class PlanSplitCounts implements BatchTestHooks.CompileObserver, Runnable, QuietCloseable {
         private final AtomicInteger classes = new AtomicInteger();
         private final AtomicInteger generations = new AtomicInteger();
         private final BatchTestHooks hooks;
-        private final AtomicInteger jitCompiles = new AtomicInteger();
-        private final AtomicInteger jitSerializations = new AtomicInteger();
         private final AtomicInteger nativePrograms = new AtomicInteger();
         // the threads whose instantiations met at the barrier of overlapInstantiations
         private final Set<Thread> overlapping = ConcurrentHashMap.newKeySet();
@@ -5723,16 +5897,6 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
         @Override
         public void onGenerate() {
             generations.incrementAndGet();
-        }
-
-        @Override
-        public void onJitCompile() {
-            jitCompiles.incrementAndGet();
-        }
-
-        @Override
-        public void onJitSerialize() {
-            jitSerializations.incrementAndGet();
         }
 
         @Override
@@ -5772,8 +5936,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
          * The counts since the previous call.
          */
         private String take() {
-            return "generations=" + generations.getAndSet(0) + " ir=" + jitSerializations.getAndSet(0)
-                    + " jit=" + jitCompiles.getAndSet(0) + " classes=" + classes.getAndSet(0) + " programs=" + nativePrograms.getAndSet(0);
+            return "generations=" + generations.getAndSet(0) + " classes=" + classes.getAndSet(0) + " programs=" + nativePrograms.getAndSet(0);
         }
     }
 }

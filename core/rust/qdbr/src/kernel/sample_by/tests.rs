@@ -1,0 +1,488 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+
+use super::*;
+use crate::allocator::TestAllocatorState;
+use crate::kernel::expr::ops::time::buckets::Clock;
+use crate::kernel::fixtures::{failed, long, null_of, Cell, Relation};
+use crate::kernel::test_seed;
+use rand::rngs::StdRng;
+use rand::SeedableRng;
+
+const MICRO: SqlType = SqlType::TIMESTAMP_MICRO;
+const NANO: SqlType = SqlType::TIMESTAMP_NANO;
+const NULL: i64 = nulls::LONG;
+
+/// Buckets of ten from 3 on.
+fn tens(is_nano: bool) -> GridSpec<'static> {
+    GridSpec {
+        is_nano,
+        unit: b'U',
+        stride: 10,
+        clock: Clock::Ahead(0),
+        origin: 3,
+        first: 3,
+        end: 3,
+    }
+}
+
+/// Runs `run` with the column of `cells`, in one of its forms.
+fn with_column_typed<T>(
+    ty: SqlType,
+    cells: &[Cell],
+    rng: &mut StdRng,
+    run: impl FnOnce(&ColumnDesc) -> T,
+) -> T {
+    let rows = cells.iter().map(|cell| vec![cell.clone()]).collect();
+    let relation = Relation::new(vec![ty], rows, 1, rng);
+    let batch = relation.batch(&relation.rows, rng);
+    let result = run(&batch.descs[0]);
+    batch.end();
+    result
+}
+
+/// Runs `run` with the column of `cells`, in one of its forms.
+fn with_column<T>(cells: &[Cell], rng: &mut StdRng, run: impl FnOnce(&ColumnDesc) -> T) -> T {
+    with_column_typed(MICRO, cells, rng, run)
+}
+
+fn cells_typed(ty: SqlType, instants: &[i64]) -> Vec<Cell> {
+    let cell = |&at: &i64| if at == NULL { null_of(ty) } else { long(at) };
+    instants.iter().map(cell).collect()
+}
+
+fn cells(instants: &[i64]) -> Vec<Cell> {
+    cells_typed(MICRO, instants)
+}
+
+fn push(sampler: &mut Sampler, instants: &[i64], rng: &mut StdRng) -> KernelResult<Vec<i64>> {
+    with_column(&cells(instants), rng, |column| {
+        let mut buckets = vec![0; instants.len()];
+        // SAFETY: the column is there for the call.
+        let failed = unsafe { sampler.push(column, &mut buckets) }?;
+        assert!(failed.is_none());
+        Ok(buckets)
+    })
+}
+
+#[test]
+fn rows_fall_into_the_last_bucket_when_their_own_lies_before() {
+    let mut rng = StdRng::seed_from_u64(test_seed());
+    let tas = TestAllocatorState::new();
+    let mut sampler = Sampler::new(MICRO, false, false, &tas.allocator()).unwrap();
+    // no row has a timestamp yet
+    assert_eq!(
+        push(&mut sampler, &[NULL, NULL], &mut rng).unwrap(),
+        [NULL, NULL]
+    );
+    let first = with_column(&cells(&[NULL, 7, 4]), &mut rng, |column| unsafe {
+        sampler.first_instant(column, 3)
+    });
+    assert_eq!(first.unwrap(), Some(7));
+    let first = with_column(&cells(&[NULL, NULL]), &mut rng, |column| unsafe {
+        sampler.first_instant(column, 2)
+    });
+    assert_eq!(first.unwrap(), None);
+    let error = push(&mut sampler, &[NULL, 7], &mut rng).err().unwrap();
+    assert_eq!(error.message(), "a timestamp without a grid");
+    sampler.lay(&tens(false)).unwrap();
+    let buckets = push(&mut sampler, &[NULL, 7, 13, 12, 14, NULL, 40, 39], &mut rng);
+    assert_eq!(buckets.unwrap(), [NULL, 3, 13, 13, 13, 13, 33, 33]);
+    // the next batch goes on with the last bucket
+    let buckets = push(&mut sampler, &[5, 33, 43, 43], &mut rng);
+    assert_eq!(buckets.unwrap(), [33, 33, 43, 43]);
+    assert!(push(&mut sampler, &[], &mut rng).unwrap().is_empty());
+}
+
+#[test]
+fn rows_before_the_first_bucket_fall_into_it() {
+    let mut rng = StdRng::seed_from_u64(test_seed());
+    let tas = TestAllocatorState::new();
+    for (first, expected) in [(3, [3, 3, 3, 13]), (NULL, [-7, -7, 3, 13])] {
+        let mut sampler = Sampler::new(MICRO, false, false, &tas.allocator()).unwrap();
+        sampler.lay(&GridSpec { first, ..tens(false) }).unwrap();
+        let buckets = push(&mut sampler, &[-7, 2, 3, 13], &mut rng);
+        assert_eq!(buckets.unwrap(), expected);
+    }
+}
+
+#[test]
+fn a_strict_sampler_refuses_an_earlier_bucket() {
+    let mut rng = StdRng::seed_from_u64(test_seed());
+    let tas = TestAllocatorState::new();
+    for (first, next) in [
+        (&[4, 25, 24][..], &[13][..]),
+        (&[4], &[25, 13]),
+        (&[4], &[NULL]),
+    ] {
+        let mut sampler = Sampler::new(MICRO, true, false, &tas.allocator()).unwrap();
+        sampler.lay(&tens(false)).unwrap();
+        // an earlier timestamp of the same bucket is none
+        push(&mut sampler, first, &mut rng).unwrap();
+        let error = push(&mut sampler, next, &mut rng).err().unwrap();
+        assert!(error.is_query());
+        assert_eq!(
+            error.message(),
+            "SAMPLE BY FILL(LINEAR) requires ascending designated timestamp order"
+        );
+    }
+}
+
+#[test]
+fn a_failed_timestamp_has_no_bucket() {
+    let mut rng = StdRng::seed_from_u64(test_seed());
+    let tas = TestAllocatorState::new();
+    let mut sampler = Sampler::new(MICRO, false, false, &tas.allocator()).unwrap();
+    sampler.lay(&tens(false)).unwrap();
+    let cells = [long(3), failed(17), long(5), failed(18)];
+    with_column(&cells, &mut rng, |column| {
+        let mut buckets = [0; 4];
+        // SAFETY: the column is there for the call.
+        let failed = unsafe { sampler.push(column, &mut buckets) }.unwrap();
+        assert_eq!(
+            failed.map(|error| (error.row, error.position)),
+            Some((1, 17))
+        );
+    });
+}
+
+#[test]
+fn refuses_a_bucket_of_another_type() {
+    let tas = TestAllocatorState::new();
+    let error = Sampler::new(SqlType::LONG, false, false, &tas.allocator()).err();
+    assert_eq!(error.unwrap().message(), "no bucket of a LONG");
+}
+
+/// The errors of a batch are the only memory that a sampler takes.
+#[test]
+fn a_sampler_survives_a_failed_allocation() {
+    let mut rng = StdRng::seed_from_u64(test_seed());
+    let tas = TestAllocatorState::new().with_memory_tracker();
+    let mut run = |limit| {
+        tas.set_tracker_limit(limit);
+        let mut sampler = Sampler::new(MICRO, false, false, &tas.allocator())?;
+        sampler.lay(&tens(false))?;
+        push(&mut sampler, &[4, 13], &mut rng)
+    };
+    assert!(run(1).unwrap_err().is_out_of_memory());
+    assert_eq!(tas.rss_mem_used(), 0);
+    assert_eq!(run(1 << 10).unwrap(), [3, 13]);
+    assert_eq!(tas.rss_mem_used(), 0);
+}
+
+#[test]
+fn a_filled_sampler_distinguishes_null_from_bucket_below_range() {
+    const NULL_ERR: &str = "SAMPLE BY designated timestamp cannot be NULL";
+    const BELOW_ERR: &str = "SAMPLE BY FILL bucket starts below the smallest timestamp";
+    const ORDER_ERR: &str = "SAMPLE BY FILL(LINEAR) requires ascending designated timestamp order";
+    let mut rng = StdRng::seed_from_u64(test_seed());
+    let tas = TestAllocatorState::new();
+    for (ty, is_nano, later) in [
+        (MICRO, false, 0i64),
+        (NANO, true, 60 * 86_400_000_000_000i64),
+    ] {
+        let month_grid = GridSpec {
+            is_nano,
+            unit: b'M',
+            stride: 1,
+            clock: Clock::Ahead(0),
+            origin: 0,
+            first: NULL,
+            end: NULL,
+        };
+        let min_ts = i64::MIN + 1;
+        // 1. Unfilled sampler groups below-range timestamps into NULL without failing.
+        let mut unfilled = Sampler::new(ty, false, false, &tas.allocator()).unwrap();
+        unfilled.lay(&month_grid).unwrap();
+        with_column_typed(ty, &cells_typed(ty, &[min_ts, later]), &mut rng, |column| {
+            // SAFETY: the column holds 2 rows for the duration of the call.
+            let (buckets, errors) = unsafe { unfilled.read(column, 2) }.unwrap();
+            assert!(errors.is_empty());
+            assert_eq!(buckets[0], NULL);
+            assert_ne!(buckets[1], NULL);
+        });
+
+        // 2. Filled sampler (strict and non-strict, read_ordered / push) reports
+        //    bucket-below-range for non-NULL timestamps flooring below i64::MIN + 1 and
+        //    null-timestamp for leading NULLs (including [NULL, min_ts] and no-grid NULLs).
+        for is_strict in [false, true] {
+            for (input, expected_err) in [
+                (&[min_ts, later][..], BELOW_ERR),
+                (&[NULL, min_ts][..], NULL_ERR),
+                (&[NULL, later][..], NULL_ERR),
+            ] {
+                let mut s_read = Sampler::new(ty, is_strict, true, &tas.allocator()).unwrap();
+                s_read.lay(&month_grid).unwrap();
+                with_column_typed(ty, &cells_typed(ty, input), &mut rng, |column| {
+                    // SAFETY: the column holds `input.len()` rows for the duration of the call.
+                    let err = unsafe { s_read.read_ordered(column, input.len()) }.unwrap_err();
+                    assert!(err.is_query());
+                    assert_eq!(err.message(), expected_err);
+                });
+
+                let mut s_push = Sampler::new(ty, is_strict, true, &tas.allocator()).unwrap();
+                s_push.lay(&month_grid).unwrap();
+                with_column_typed(ty, &cells_typed(ty, input), &mut rng, |column| {
+                    let mut out = vec![0; input.len()];
+                    // SAFETY: the column holds `input.len()` rows for the duration of the call.
+                    let err = unsafe { s_push.push(column, &mut out) }.unwrap_err();
+                    assert!(err.is_query());
+                    assert_eq!(err.message(), expected_err);
+                });
+            }
+
+            // All-NULL batch with no grid laid yet reports NULL timestamp.
+            let mut no_grid = Sampler::new(ty, is_strict, true, &tas.allocator()).unwrap();
+            with_column_typed(ty, &cells_typed(ty, &[NULL, NULL]), &mut rng, |column| {
+                // SAFETY: the column holds 2 rows for the duration of the call.
+                let err = unsafe { no_grid.read_ordered(column, 2) }.unwrap_err();
+                assert!(err.is_query());
+                assert_eq!(err.message(), NULL_ERR);
+            });
+
+            // A FROM-anchored grid clamps non-NULL below-range timestamps up to `first`,
+            // while still rejecting a raw NULL timestamp.
+            let anchored = GridSpec { first: 0, ..month_grid };
+            let mut s_anchor = Sampler::new(ty, is_strict, true, &tas.allocator()).unwrap();
+            s_anchor.lay(&anchored).unwrap();
+            with_column_typed(ty, &cells_typed(ty, &[min_ts, later]), &mut rng, |column| {
+                // SAFETY: the column holds 2 rows for the duration of the call.
+                let (buckets, errors) = unsafe { s_anchor.read_ordered(column, 2) }.unwrap();
+                assert!(errors.is_empty());
+                assert_eq!(buckets[0], 0);
+            });
+            let mut s_anchor_null = Sampler::new(ty, is_strict, true, &tas.allocator()).unwrap();
+            s_anchor_null.lay(&anchored).unwrap();
+            with_column_typed(ty, &cells_typed(ty, &[NULL, later]), &mut rng, |column| {
+                // SAFETY: the column holds 2 rows for the duration of the call.
+                let err = unsafe { s_anchor_null.read_ordered(column, 2) }.unwrap_err();
+                assert!(err.is_query());
+                assert_eq!(err.message(), NULL_ERR);
+            });
+        }
+
+        // 3. Unordered trailing below-range timestamp after a valid bucket:
+        //    non-strict push clamps into the previous bucket; strict rejects order.
+        let mut unordered = Sampler::new(ty, false, true, &tas.allocator()).unwrap();
+        unordered.lay(&month_grid).unwrap();
+        with_column_typed(ty, &cells_typed(ty, &[later, min_ts]), &mut rng, |column| {
+            let mut out = [0; 2];
+            // SAFETY: the column holds 2 rows for the duration of the call.
+            assert!(unsafe { unordered.push(column, &mut out) }
+                .unwrap()
+                .is_none());
+            assert_eq!(out[0], out[1]);
+            assert_ne!(out[0], NULL);
+        });
+        let mut strict_unordered = Sampler::new(ty, true, true, &tas.allocator()).unwrap();
+        strict_unordered.lay(&month_grid).unwrap();
+        with_column_typed(ty, &cells_typed(ty, &[later, min_ts]), &mut rng, |column| {
+            let mut out = [0; 2];
+            // SAFETY: the column holds 2 rows for the duration of the call.
+            let err = unsafe { strict_unordered.push(column, &mut out) }.unwrap_err();
+            assert!(err.is_query());
+            assert_eq!(err.message(), ORDER_ERR);
+        });
+
+        // 4. Multi-batch non-strict filled read_ordered updates `last` on the first valid batch,
+        //    so a subsequent batch does not re-trigger the leading-row check.
+        let mut multi_read = Sampler::new(ty, false, true, &tas.allocator()).unwrap();
+        multi_read.lay(&month_grid).unwrap();
+        with_column_typed(ty, &cells_typed(ty, &[later]), &mut rng, |column| {
+            // SAFETY: the column holds 1 row for the duration of the call.
+            let (buckets, errors) = unsafe { multi_read.read_ordered(column, 1) }.unwrap();
+            assert!(errors.is_empty());
+            let first_bucket = buckets[0];
+            assert_ne!(first_bucket, NULL);
+            assert_eq!(multi_read.last(), first_bucket);
+        });
+        with_column_typed(ty, &cells_typed(ty, &[min_ts]), &mut rng, |column| {
+            // SAFETY: the column holds 1 row for the duration of the call.
+            let (buckets, errors) = unsafe { multi_read.read_ordered(column, 1) }.unwrap();
+            assert!(errors.is_empty());
+            assert_eq!(buckets[0], NULL);
+        });
+
+        // 5. Cell errors on row > 0 do not suppress row 0's NULL or bucket-below-range query error,
+        //    while a cell error on row 0 itself still wins.
+        for (input, expected_err) in [
+            ([long(min_ts), failed(17)], BELOW_ERR),
+            ([null_of(ty), failed(17)], NULL_ERR),
+        ] {
+            let mut s_read = Sampler::new(ty, false, true, &tas.allocator()).unwrap();
+            s_read.lay(&month_grid).unwrap();
+            with_column_typed(ty, &input, &mut rng, |column| {
+                // SAFETY: the column holds 2 rows for the duration of the call.
+                let err = unsafe { s_read.read_ordered(column, 2) }.unwrap_err();
+                assert!(err.is_query());
+                assert_eq!(err.message(), expected_err);
+            });
+
+            let mut s_push = Sampler::new(ty, false, true, &tas.allocator()).unwrap();
+            s_push.lay(&month_grid).unwrap();
+            with_column_typed(ty, &input, &mut rng, |column| {
+                let mut out = [0; 2];
+                // SAFETY: the column holds 2 rows for the duration of the call.
+                let err = unsafe { s_push.push(column, &mut out) }.unwrap_err();
+                assert!(err.is_query());
+                assert_eq!(err.message(), expected_err);
+            });
+        }
+        let mut s_row0_err = Sampler::new(ty, false, true, &tas.allocator()).unwrap();
+        s_row0_err.lay(&month_grid).unwrap();
+        with_column_typed(ty, &[failed(17), long(min_ts)], &mut rng, |column| {
+            // SAFETY: the column holds 2 rows for the duration of the call.
+            let (_, errors) = unsafe { s_row0_err.read_ordered(column, 2) }.unwrap();
+            assert_eq!(errors.len(), 1);
+            assert_eq!((errors[0].row, errors[0].position), (0, 17));
+        });
+        let mut s_row0_push = Sampler::new(ty, false, true, &tas.allocator()).unwrap();
+        s_row0_push.lay(&month_grid).unwrap();
+        with_column_typed(ty, &[failed(17), long(min_ts)], &mut rng, |column| {
+            let mut out = [0; 2];
+            // SAFETY: the column holds 2 rows for the duration of the call.
+            let cell_err = unsafe { s_row0_push.push(column, &mut out) }.unwrap();
+            assert_eq!(cell_err.map(|e| (e.row, e.position)), Some((0, 17)));
+        });
+    }
+    assert_eq!(tas.rss_mem_used(), 0);
+}
+
+/// The entry points as Java calls them.
+#[cfg(feature = "jni-exports")]
+mod calls {
+    use super::*;
+    use crate::kernel::boundary::failure_message;
+    use crate::kernel::expr::errors::CellError;
+    use crate::kernel::fixtures::calls::{address, FAILED_CALL};
+    use crate::kernel::sample_by::ffi::*;
+    use std::ptr::{null, null_mut};
+
+    #[test]
+    fn a_sampler_runs_through_the_entry_points() {
+        let mut rng = StdRng::seed_from_u64(1);
+        let tas = TestAllocatorState::new();
+        let allocator = tas.allocator();
+        let grid = GridDesc {
+            zone: null(),
+            zone_size: 0,
+            ahead: 0,
+            origin: 3,
+            first: 3,
+            end: 3,
+            stride: 10,
+            unit: b'U' as i32,
+            is_nano: 0,
+        };
+        let sampler = address(qdb_sample_by_create(MICRO.code(), 0, 0, &allocator));
+        with_column(&cells(&[NULL, 7, 24]), &mut rng, |column| {
+            let (mut first, mut buckets) = (0, [0; 3]);
+            assert_eq!(
+                qdb_sample_by_first_instant(sampler, column, 1, &mut first),
+                0
+            );
+            assert_eq!(first, 0);
+            assert_eq!(
+                qdb_sample_by_first_instant(sampler, column, 3, &mut first),
+                1
+            );
+            assert_eq!(first, 7);
+            assert_eq!(qdb_sample_by_lay_grid(sampler, &grid), 0);
+            assert_eq!(
+                qdb_sample_by_push(sampler, column, 3, buckets.as_mut_ptr()),
+                0
+            );
+            assert_eq!(buckets, [NULL, 3, 23]);
+            let refused = |result, message| {
+                assert_eq!(result, FAILED_CALL);
+                assert_eq!(failure_message(), format!("native SAMPLE BY: {message}"));
+            };
+            refused(
+                qdb_sample_by_first_instant(sampler, column, 3, null_mut()),
+                "instant pointer is null",
+            );
+            refused(
+                qdb_sample_by_push(sampler, null(), 3, buckets.as_mut_ptr()),
+                "column pointer is null",
+            );
+            refused(
+                qdb_sample_by_push(sampler, column, -1, buckets.as_mut_ptr()),
+                "row count must not be negative [value=-1]",
+            );
+            refused(
+                qdb_sample_by_lay_grid(sampler, null()),
+                "grid pointer is null",
+            );
+            for bad_unit in [-1, 256, 256 + b'U' as i32, i32::MIN, i32::MAX] {
+                let bad_grid = GridDesc { unit: bad_unit, ..grid };
+                assert_eq!(qdb_sample_by_lay_grid(sampler, &bad_grid), FAILED_CALL);
+                assert!(
+                    failure_message().contains("invalid grid unit"),
+                    "bad_unit={bad_unit}: {}",
+                    failure_message()
+                );
+            }
+        });
+        with_column(&[long(3), failed(17)], &mut rng, |column| {
+            let failed = qdb_sample_by_push(sampler, column, 2, [0; 2].as_mut_ptr());
+            // SAFETY: the address of an error that the sampler holds.
+            let failed = unsafe { &*(failed as *const CellError) };
+            assert_eq!((failed.row, failed.position), (1, 17));
+        });
+        qdb_sample_by_destroy(sampler);
+
+        // Filled sampler distinguishes NULL from bucket-below-range across the C ABI.
+        let month_grid = GridDesc {
+            zone: null(),
+            zone_size: 0,
+            ahead: 0,
+            origin: 0,
+            first: NULL,
+            end: NULL,
+            stride: 1,
+            unit: b'M' as i32,
+            is_nano: 0,
+        };
+        for (input, expected) in [
+            (
+                [i64::MIN + 1, 0],
+                "SAMPLE BY FILL bucket starts below the smallest timestamp",
+            ),
+            ([NULL, 0], "SAMPLE BY designated timestamp cannot be NULL"),
+        ] {
+            let filled = address(qdb_sample_by_create(MICRO.code(), 0, 1, &allocator));
+            assert_eq!(qdb_sample_by_lay_grid(filled, &month_grid), 0);
+            with_column(&cells(&input), &mut rng, |column| {
+                let mut out = [0; 2];
+                assert_eq!(
+                    qdb_sample_by_push(filled, column, 2, out.as_mut_ptr()),
+                    FAILED_CALL
+                );
+                assert_eq!(failure_message(), expected);
+            });
+            qdb_sample_by_destroy(filled);
+        }
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+}

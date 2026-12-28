@@ -37,6 +37,8 @@ import io.questdb.std.QuietCloseable;
  * are charged to the query of the decode; a window whose VARCHAR values point into a kept page shares it.
  */
 public final class ParquetDecodeProgress implements QuietCloseable {
+    // whether the next decode is the last one of its columns in the row group
+    private boolean isNextLast;
     private long ptr = create();
 
     @Override
@@ -52,7 +54,17 @@ public final class ParquetDecodeProgress implements QuietCloseable {
      * {@code isDescending}.
      */
     public void begin(boolean isDescending) {
+        isNextLast = false;
         begin(ptr, isDescending);
+    }
+
+    /**
+     * Tells that no decode after the next one reads its columns in the row group. That decode keeps no page, whichever rows
+     * behind its own the page has: one page after the other then takes the same memory, where each page that stays
+     * takes some of its own. A later decode of the columns decompresses their pages again.
+     */
+    public void endWithNext() {
+        isNextLast = true;
     }
 
     /**
@@ -60,6 +72,7 @@ public final class ParquetDecodeProgress implements QuietCloseable {
      * its directory again.
      */
     public void forget() {
+        isNextLast = false;
         forget(ptr);
     }
 
@@ -71,20 +84,31 @@ public final class ParquetDecodeProgress implements QuietCloseable {
     }
 
     /**
+     * Forgets where the decodes stand, as {@link #forget()} does, and keeps no page until {@link #begin(boolean)}, for a
+     * query whose memory holds a window but not a page of each column beside it: each window then decompresses its pages,
+     * one at a time.
+     */
+    public void keepNoPages() {
+        keepNoPages(ptr);
+    }
+
+    /**
      * Sets this progress on the decode context {@code decodeContextPtr} for the decodes through it until
      * {@link #unbind(long)}.
      */
     void bind(long decodeContextPtr) {
-        bind(decodeContextPtr, ptr);
+        final boolean isLast = isNextLast;
+        isNextLast = false;
+        bind(decodeContextPtr, ptr, isLast);
     }
 
     static void unbind(long decodeContextPtr) {
-        bind(decodeContextPtr, 0);
+        bind(decodeContextPtr, 0, false);
     }
 
     private static native void begin(long ptr, boolean isDescending);
 
-    private static native void bind(long decodeContextPtr, long progressPtr);
+    private static native void bind(long decodeContextPtr, long progressPtr, boolean isLast);
 
     private static native long create();
 
@@ -93,6 +117,8 @@ public final class ParquetDecodeProgress implements QuietCloseable {
     private static native void destroy(long ptr);
 
     private static native void forget(long ptr);
+
+    private static native void keepNoPages(long ptr);
 
     static {
         Os.init();

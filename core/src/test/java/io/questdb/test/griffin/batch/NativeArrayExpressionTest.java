@@ -36,6 +36,7 @@ import io.questdb.griffin.ScalarLowering;
 import io.questdb.griffin.SqlException;
 import io.questdb.std.Numbers;
 import io.questdb.std.Rnd;
+import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
@@ -196,7 +197,7 @@ public class NativeArrayExpressionTest extends AbstractCairoTest {
     @Test
     public void testConstruction() throws Exception {
         assertArrays((rnd, t) -> {
-            t.compare("ARRAY[d]", "ARRAY[d, e, 1, NULL, n, l, f, b, h]", "ARRAY[[d, e], [1.5, n]]", "ARRAY[[[d], [e]], [[1], [n]]]",
+            t.compare("ARRAY[d]", "ARRAY[d, e, 1, NULL, n, l, f, b, h]", "ARRAY[[d, e], [1.5, n]]", "ARRAY[[d, 2], [3]]", "ARRAY[[[d], [e]], [[1], [n]]]",
                     "ARRAY[1, 2.5, -3]", "ARRAY[[1, 2], [3, 4]]", "ARRAY[]", "ARRAY[]::DOUBLE[]", "ARRAY[flag, d > 1]", "ARRAY[d, l::TIMESTAMP]",
                     "ARRAY[ARRAY[d, e], ARRAY[e, 1] * 2]",
                     "array_build(1, 5, d)", "array_build(1, n, d)", "array_build(1, l, 0)", "array_build(1, a1, d)", "array_build(1, a1, b1)",
@@ -362,6 +363,7 @@ public class NativeArrayExpressionTest extends AbstractCairoTest {
                     {"dim_length($1, 3)", 22, "array dimension out of bounds [dim=3, dims=2]"},
                     {"($1 + $1)::DOUBLE[]", 11, "inconvertible types: DOUBLE[][] -> DOUBLE[]"},
             };
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             try (DoubleArrayParser matrix = new DoubleArrayParser(); DoubleArrayParser list = new DoubleArrayParser()) {
                 matrix.of("{{1,2}}");
                 list.of("{1,2}");
@@ -396,7 +398,7 @@ public class NativeArrayExpressionTest extends AbstractCairoTest {
                     }
                 }
             } finally {
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
         });
     }
@@ -407,7 +409,6 @@ public class NativeArrayExpressionTest extends AbstractCairoTest {
         assertArrays((rnd, t) -> {
             t.compareRejected("a1[0:]", 11, "array slice bounds must be non-zero [dim=1, lowerBound=0, upperBound=9223372036854775807]");
             t.compareRejected("a2[1:, 1:0]", 15, "array slice bounds must be non-zero [dim=2, lowerBound=1, upperBound=0]");
-            t.compareRejected("ARRAY[[d, 2], [3]]", 21, "element counts in sub-arrays don't match");
         });
     }
 
@@ -681,6 +682,44 @@ public class NativeArrayExpressionTest extends AbstractCairoTest {
             }
         }
         sink.append('}');
+    }
+
+    @Test
+    public void testArrayLiteralEndToEndWithFiltersAndNulls() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE arr_e2e AS (
+                        SELECT
+                            x,
+                            (x % 3 != 0) flag,
+                            CASE WHEN x % 7 = 0 THEN NULL::DOUBLE ELSE x * 1.5 END a,
+                            CASE WHEN x % 5 = 0 THEN NULL::DOUBLE ELSE -x * 0.25 END b,
+                            (x % 11)::DOUBLE c,
+                            (x % 13)::DOUBLE d
+                        FROM long_sequence(5_000)
+                    )
+                    """);
+            final String[] queries = {
+                    "SELECT ARRAY[a], ARRAY[a, b], ARRAY[a, b, c], ARRAY[a, b, c, d] FROM arr_e2e WHERE flag",
+                    "SELECT ARRAY[a, b, c, d, 5.0], ARRAY[]::DOUBLE[], ARRAY[[a, b], [c, d]], ARRAY[[[a], [b]], [[c], [d]]] FROM arr_e2e WHERE a IS NOT NULL",
+                    "SELECT ARRAY[flag, a > 0], CASE WHEN flag THEN ARRAY[a, b, c] END FROM arr_e2e",
+                    "SELECT ARRAY[1.0, 2.0, 3.0], CASE WHEN x % 2 = 0 THEN ARRAY[a, b, c] ELSE ARRAY[c, b, a] END FROM arr_e2e WHERE x <= 500",
+            };
+            for (String sql : queries) {
+                final StringSink expected = new StringSink();
+                final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                TestUtils.printSql(engine, sqlExecutionContext, sql, expected);
+                final StringSink actual = new StringSink();
+                sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+                try {
+                    TestUtils.printSql(engine, sqlExecutionContext, sql, actual);
+                } finally {
+                    sqlExecutionContext.setQueryEngine(previousEngine);
+                }
+                TestUtils.assertEquals(sql, expected, actual);
+            }
+        });
     }
 
     private void assertArrays(ArrayTest test) throws Exception {

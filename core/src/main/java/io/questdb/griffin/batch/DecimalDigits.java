@@ -25,15 +25,21 @@
 
 package io.questdb.griffin.batch;
 
+import io.questdb.griffin.batch.agg.BatchAggregateCompiler;
+import io.questdb.griffin.batch.plan.BatchFallibility;
 import io.questdb.cairo.ColumnType;
+import io.questdb.griffin.AggregateLowering;
 import io.questdb.griffin.ScalarLowering;
+import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.std.Decimals;
+import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
 
 /**
@@ -41,14 +47,15 @@ import org.jetbrains.annotations.Nullable;
  * a product takes the greatest precision whatever its operands hold, see
  * {@link io.questdb.griffin.ResultTypes#decimalProduct}. A value of a decimal type has at most the digits of the
  * type's precision, and a value of an integer type the digits of its largest value; a column that a projection computes
- * holds the values of its expression. A sum, a difference or a product of decimals, a negation or an absolute value of
+ * holds the values of its expression, a key of a GROUP BY those of the key's, and an aggregate that picks one of the
+ * values of its argument, or adds them up, has their digits, see {@link #ofOutput}. A sum, a difference or a product of decimals, a negation or an absolute value of
  * one, a CASE, a SWITCH or a COALESCE of decimal values, and a cast of a decimal or an integer to a decimal, whose
  * result has room for every result of its operands' digits, see {@link #isExact}, computes the result exactly and cannot
  * fail: the planner reads both facts, the first to tell which aggregates add up the same sum
  * in any order, see {@link BatchAggregateCompiler#mergeRule}, and the second to tell which calls cannot fail, see
  * {@link BatchFallibility#canCallFail} and {@link BatchFallibility#canFail}.
  */
-final class DecimalDigits {
+public final class DecimalDigits {
     // the digits of the largest Decimal64, through which a sum or a difference of a type of at most 8 bytes computes
     private static final int NARROW_DIGITS = 18;
     private static final int UNKNOWN = -1;
@@ -72,7 +79,7 @@ final class DecimalDigits {
      * </ul>
      * The digits of each operand are those of its type, see {@link #of}.
      */
-    static boolean isExact(FunctionExpression call) {
+    public static boolean isExact(FunctionExpression call) {
         return computedDigits(null, call) != UNKNOWN;
     }
 
@@ -80,23 +87,27 @@ final class DecimalDigits {
      * Whether {@code call}, an expression over the output of {@code input}, is exact, see {@link #isExact}, where its
      * operands have the digits of their values, see {@link #of}.
      */
-    static boolean isExact(LogicalPlan input, FunctionExpression call) {
+    public static boolean isExact(LogicalPlan input, FunctionExpression call) {
         return computedDigits(input, call) != UNKNOWN;
     }
 
     /**
      * The most digits of a value of {@code value}, an expression over the output of {@code input}, or -1 when neither
-     * the expression nor its type tells any: the digits of the values of the expression that computes a column, which a
-     * projection that the column reaches under its own id holds, and of the result of an exact call, see
-     * {@link #isExact}, else the precision of a decimal type, and the digits of the largest value of an integer type.
+     * the expression nor its type tells any: the digits of the values of the expression that computes a column, which the
+     * projection or the aggregate that owns it holds, see {@link LogicalPlans#columnOwner}, and of the result of an exact
+     * call, see {@link #isExact}, and of an INT or a LONG constant, else the precision of a decimal type, and the digits of
+     * the largest value of an integer type.
      * A null {@code input} follows no column.
      */
-    static int of(@Nullable LogicalPlan input, BoundExpression value) {
-        if (input != null && value instanceof ColumnExpression column && !column.isCast()
-                && LogicalPlans.columnSource(input, column.getColumnId()) instanceof ProjectPlan project) {
-            final int index = project.getOutput().getColumnIndexById(column.getColumnId());
-            if (index >= 0) {
+    public static int of(@Nullable LogicalPlan input, BoundExpression value) {
+        if (input != null && value instanceof ColumnExpression column && !column.isCast()) {
+            final LogicalPlan owner = LogicalPlans.columnOwner(input, column.getColumnId());
+            final int index = owner.getOutput().getColumnIndexById(column.getColumnId());
+            if (index >= 0 && owner instanceof ProjectPlan project) {
                 return project.hasValueFacts() ? project.getValueDigits(index) : of(project.getChild(), project.getExpressions().getQuick(index));
+            }
+            if (index >= 0 && owner instanceof AggregatePlan aggregate) {
+                return aggregate.hasValueDigits() ? aggregate.getValueDigits(index) : ofOutput(aggregate, index);
             }
         }
         if (value instanceof FunctionExpression call) {
@@ -106,17 +117,43 @@ final class DecimalDigits {
             }
         }
         final int type = value.getDataType();
-        if (ColumnType.isDecimal(type)) {
-            return ColumnType.getDecimalPrecision(type);
+        if (value instanceof ConstantExpression constant && (type == ColumnType.INT || type == ColumnType.LONG)) {
+            return constant.isNull() ? 0 : digitsOf(constant.getLongValue());
         }
-        return switch (ColumnType.tagOf(type)) {
-            case ColumnType.NULL -> 0;
-            case ColumnType.BYTE -> 3;
-            case ColumnType.SHORT -> 5;
-            case ColumnType.INT -> 10;
-            case ColumnType.LONG -> 19;
+        return typeDigits(type);
+    }
+
+    /**
+     * The most digits of a value of the output column at {@code index} of {@code aggregate}, whose keys come first, or
+     * -1, see {@link #of}.
+     */
+    public static int ofOutput(AggregatePlan aggregate, int index) {
+        final ObjList<BoundExpression> keys = aggregate.getGroupingExpressions();
+        assert aggregate.getOutput().getColumnCount() == keys.size() + aggregate.getAggregates().size();
+        final LogicalPlan input = aggregate.getChild();
+        return index < keys.size() ? of(input, keys.getQuick(index))
+                : aggregateDigits(input, aggregate.getAggregates().getQuick(index - keys.size()));
+    }
+
+    /**
+     * The digits of the result of {@code call}, an aggregate over the output of {@code input}: those of the values of its
+     * argument where it picks one of them, those and the digits of the number of rows of a group for their sum, and those
+     * of its type otherwise.
+     */
+    private static int aggregateDigits(LogicalPlan input, FunctionExpression call) {
+        final int type = call.getDataType();
+        final AggregateLowering.Family family = call.withoutAggregateFilters().getOverload().getAggregateLowering();
+        if (family == null || !ColumnType.isDecimal(type)) {
+            return typeDigits(type);
+        }
+        final int extraDigits = switch (family) {
+            case FIRST, FIRST_NOT_NULL, LAST, LAST_NOT_NULL, MAX, MIN -> 0;
+            case SUM -> BatchAggregateCompiler.GROUP_COUNT_DIGITS;
             default -> UNKNOWN;
         };
+        final int digits = extraDigits == UNKNOWN ? UNKNOWN
+                : rescaledDigits(input, call.withoutAggregateFilters().argumentAt(0), ColumnType.getDecimalScale(type));
+        return digits == UNKNOWN ? typeDigits(type) : Math.min(digits + extraDigits, ColumnType.getDecimalPrecision(type));
     }
 
     private static int arithmeticDigits(@Nullable LogicalPlan input, FunctionExpression call, boolean isProduct) {
@@ -205,6 +242,14 @@ final class DecimalDigits {
         };
     }
 
+    private static int digitsOf(long value) {
+        int digits = 1;
+        while ((value /= 10) != 0) {
+            digits++;
+        }
+        return digits;
+    }
+
     /**
      * The digits of {@code value} rescaled to {@code scale}, or -1 for a value of a larger scale, which would round.
      */
@@ -231,5 +276,19 @@ final class DecimalDigits {
 
     private static int scaleOf(int type) {
         return ColumnType.isDecimal(type) ? ColumnType.getDecimalScale(type) : 0;
+    }
+
+    private static int typeDigits(int type) {
+        if (ColumnType.isDecimal(type)) {
+            return ColumnType.getDecimalPrecision(type);
+        }
+        return switch (ColumnType.tagOf(type)) {
+            case ColumnType.NULL -> 0;
+            case ColumnType.BYTE -> 3;
+            case ColumnType.SHORT -> 5;
+            case ColumnType.INT -> 10;
+            case ColumnType.LONG -> 19;
+            default -> UNKNOWN;
+        };
     }
 }

@@ -37,6 +37,7 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SymbolTable;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.std.Misc;
@@ -183,8 +184,14 @@ public class HashJoinGroupBySemanticTest extends AbstractCairoTest {
                                 // so r JOIN p swaps only when a is smaller and p JOIN r only when b is.
                                 String rpPlan = plan(rpFactory, context);
                                 String prPlan = plan(prFactory, context);
-                                Assert.assertTrue(rpPlan, rpPlan.contains("inputSwapped: " + (step == 1)));
-                                Assert.assertTrue(prPlan, prPlan.contains("inputSwapped: " + (step == 2)));
+                                if (!isBatchEngine()) {
+                                    Assert.assertTrue(rpPlan, rpPlan.contains("inputSwapped: " + (step == 1)));
+                                    Assert.assertTrue(prPlan, prPlan.contains("inputSwapped: " + (step == 2)));
+                                } else {
+                                    // Batch does not print legacy inputSwapped; verify Hash Join + Group By on both orientations.
+                                    Assert.assertTrue(rpPlan, rpPlan.contains("Group By") && rpPlan.contains("Hash Join"));
+                                    Assert.assertTrue(prPlan, prPlan.contains("Group By") && prPlan.contains("Hash Join"));
+                                }
                                 Assert.assertEquals(rp, result(rpFactory, context), result(prFactory, context));
                             }
                         }
@@ -276,7 +283,10 @@ public class HashJoinGroupBySemanticTest extends AbstractCairoTest {
                                             + aggregates(3, true) + ",sum(case when p.s=$1 then 1.0 else 0.0 end) selected" + from(join, on)
                                             + (isKeyed ? " order by r.s,p.s,r.s2,p.s2" : "");
                                     try (RecordCursorFactory factory = engine.select(sql, context)) {
-                                        fused(factory);
+                                        // Batch executes Hash Join + Group By as separate vectorized operators.
+                                        if (!isBatchEngine()) {
+                                            fused(factory);
+                                        }
                                         // SYMBOL keys translate through each execution's dictionaries: new text on
                                         // both sides, dictionaries with only nulls, empty tables, and reassigned keys.
                                         for (int state = 0; state < 5; state++) {
@@ -520,8 +530,11 @@ public class HashJoinGroupBySemanticTest extends AbstractCairoTest {
                                     && !predicate.contains("!=")
                                     && !predicate.contains(" not in ");
                             try (RecordCursorFactory factory = engine.select("select count(*)" + from, context)) {
-                                String plan = plan(factory, context);
-                                Assert.assertEquals(plan, !join.equals(JOINS[0]) && !isNullRejecting, plan.contains("postJoinFilter:"));
+                                // Legacy fused plans mark post-join filters with postJoinFilter:; batch uses separate Filter nodes.
+                                if (!isBatchEngine()) {
+                                    String plan = plan(factory, context);
+                                    Assert.assertEquals(plan, !join.equals(JOINS[0]) && !isNullRejecting, plan.contains("postJoinFilter:"));
+                                }
                             }
                             assertDifferential("select " + aggregates(3, true) + from, context, true);
                             assertDifferential("select r.s,p.s," + aggregates(3, true) + from + " order by r.s,p.s", context, true);
@@ -541,8 +554,26 @@ public class HashJoinGroupBySemanticTest extends AbstractCairoTest {
                     for (String side : new String[]{"r", "p"}) {
                         for (String aggregate : new String[]{"count(" + side + ".t)", "first(" + side + ".d)",
                                 "last(" + side + ".d)", "count_distinct(" + side + ".s)", "count(" + side + ".i::short)"}) {
-                            assertDifferential("select " + aggregate + from(join), context, false);
-                            assertDifferential("select r.s,p.s," + aggregate + from(join) + " order by r.s,p.s", context, false);
+                            final boolean isOrderDependent = aggregate.startsWith("first(") || aggregate.startsWith("last(");
+                            if (isBatchEngine() && isOrderDependent) {
+                                // first()/last() over an unordered join depend on join scan order, which differs across engines;
+                                // verify schema, row count, group keys, and valid per-group value bounds against LEGACY.
+                                assertOrderDependentAggregateAgainstLegacy(
+                                        "select " + aggregate + from(join),
+                                        "select min(" + side + ".d), max(" + side + ".d), count(*), count(" + side + ".d)" + from(join),
+                                        false,
+                                        context
+                                );
+                                assertOrderDependentAggregateAgainstLegacy(
+                                        "select r.s,p.s," + aggregate + from(join) + " order by r.s,p.s",
+                                        "select r.s,p.s,min(" + side + ".d), max(" + side + ".d), count(*), count(" + side + ".d)" + from(join) + " order by r.s,p.s",
+                                        true,
+                                        context
+                                );
+                            } else {
+                                assertDifferential("select " + aggregate + from(join), context, false);
+                                assertDifferential("select r.s,p.s," + aggregate + from(join) + " order by r.s,p.s", context, false);
+                            }
                         }
                         // HashJoinGroupByAggregatesTest covers every admitted class; these flipped from excluded.
                         for (String aggregate : new String[]{"sum(" + side + ".i)", "sum(" + side + ".l)",
@@ -728,7 +759,8 @@ public class HashJoinGroupBySemanticTest extends AbstractCairoTest {
                                     final QueryAssertion assertion = assertQuery(sql)
                                             .withEngine(engine)
                                             .withContext(context)
-                                            .expectSize();
+                                            .expectSize()
+                                            .withBatchPlanContaining("Sort", "Group By", "Hash ");
                                     if (isFused && j != 1 && joins[i].equals(" LEFT JOIN ")) {
                                         assertion.withPlanContaining("Hash Join Group By");
                                     } else {
@@ -780,7 +812,8 @@ public class HashJoinGroupBySemanticTest extends AbstractCairoTest {
                                 .withContext(context)
                                 .timestamp("ts")
                                 .expectSize()
-                                .noRandomAccess();
+                                .noRandomAccess()
+                                .withBatchPlanContaining("Asof Join Sweep", "Group By", "Hash Left Join");
                         if (isFused) {
                             assertion.withPlanContaining("Hash Join Group By");
                         } else {
@@ -812,7 +845,16 @@ public class HashJoinGroupBySemanticTest extends AbstractCairoTest {
                                 "(" + rows + " ORDER BY r.t DESC) LATEST ON t PARTITION BY s, ps",
                                 "SELECT t, s, ps, d FROM (" + rows + ") LATEST ON t PARTITION BY s"
                         }) {
-                            assertOutcome(select + latest + (isKeyed ? ") ORDER BY s" : ")"), context, false);
+                            final String q = select + latest + (isKeyed ? ") ORDER BY s" : ")");
+                            if (isBatchEngine() && !latest.contains("PARTITION BY s, ps")) {
+                                // LATEST ON PARTITION BY s over an unordered join breaks timestamp ties by join output
+                                // order; compare schema, row count, group keys, partition count n, and valid value domains
+                                // against the independent LEGACY baseline. PARTITION BY s, ps has unique (r.t, r.s, p.s)
+                                // and runs full exact assertOutcome() below.
+                                assertTiedLatestOnAgainstLegacy(q, isKeyed, latest.contains("WHERE p.d > 0"), context);
+                            } else {
+                                assertOutcome(q, context, false);
+                            }
                         }
                     }
                 }
@@ -1067,8 +1109,11 @@ public class HashJoinGroupBySemanticTest extends AbstractCairoTest {
                         String sql = "SELECT sum(p.d) FROM a r" + join + "b p ON r.id = p.id WHERE "
                                 + input + ".t >= $1 AND " + input + ".d > $2";
                         try (RecordCursorFactory factory = engine.select(sql, context)) {
-                            String actualPlan = plan(factory, context);
-                            Assert.assertEquals(sql + '\n' + actualPlan, !join.equals(" right join ") || input.equals("r"), actualPlan.contains("Hash Join Group By"));
+                            // Batch executes Hash Join + Group By natively without the legacy fused operator.
+                            if (!isBatchEngine()) {
+                                String actualPlan = plan(factory, context);
+                                Assert.assertEquals(sql + '\n' + actualPlan, !join.equals(" right join ") || input.equals("r"), actualPlan.contains("Hash Join Group By"));
+                            }
                         }
                     }
                 }
@@ -1083,8 +1128,11 @@ public class HashJoinGroupBySemanticTest extends AbstractCairoTest {
                             bindOutcome(sql, context, true, ColumnType.UNDEFINED, "1"));
                     bindVariableService.clear();
                     try (RecordCursorFactory factory = engine.select(sql, context)) {
-                        String actualPlan = plan(factory, context);
-                        Assert.assertTrue(sql + '\n' + actualPlan, actualPlan.contains("Hash Join Group By"));
+                        // Batch executes Hash Join + Group By natively without the legacy fused operator.
+                        if (!isBatchEngine()) {
+                            String actualPlan = plan(factory, context);
+                            Assert.assertTrue(sql + '\n' + actualPlan, actualPlan.contains("Hash Join Group By"));
+                        }
                     }
                 }
             }
@@ -1155,19 +1203,163 @@ public class HashJoinGroupBySemanticTest extends AbstractCairoTest {
     // Compares outcomes before plans, so a regression reports the wrong answer rather than only the plan.
     private static void assertOutcome(String sql, SqlExecutionContextImpl context, boolean isFused) throws Exception {
         String expected;
+        final QueryEngine prevEngine = context.getQueryEngine();
         context.setParallelHashJoinGroupByEnabled(false);
+        context.setQueryEngine(QueryEngine.LEGACY);
         try (RecordCursorFactory baseline = context.getCairoEngine().select(sql, context)) {
             Assert.assertFalse(plan(baseline, context).contains("Hash Join Group By"));
             expected = outcome(baseline, context);
         } finally {
+            context.setQueryEngine(prevEngine);
             context.setParallelHashJoinGroupByEnabled(true);
         }
         try (RecordCursorFactory factory = context.getCairoEngine().select(sql, context)) {
             Assert.assertEquals(sql, expected, outcome(factory, context));
-            String actualPlan = plan(factory, context);
-            Assert.assertEquals(sql + "\n" + actualPlan, isFused, actualPlan.contains("Hash Join Group By"));
+            if (!isBatchEngine()) {
+                // Batch uses separate vectorized Hash Join and Group By operators rather than legacy fused HJGB.
+                String actualPlan = plan(factory, context);
+                Assert.assertEquals(sql + "\n" + actualPlan, isFused, actualPlan.contains("Hash Join Group By"));
+            }
         }
         Assert.assertNull(context.getMemoryTracker());
+    }
+
+    private static void assertOrderDependentAggregateAgainstLegacy(
+            String sql,
+            String boundsSql,
+            boolean isKeyed,
+            SqlExecutionContextImpl context
+    ) throws Exception {
+        final String legacyResult;
+        final String legacyBounds;
+        final int[] expectedTypes;
+        final String[] expectedNames;
+        final QueryEngine prevEngine = context.getQueryEngine();
+        context.setParallelHashJoinGroupByEnabled(false);
+        context.setQueryEngine(QueryEngine.LEGACY);
+        try (
+                RecordCursorFactory baseline = context.getCairoEngine().select(sql, context);
+                RecordCursorFactory bounds = context.getCairoEngine().select(boundsSql, context)
+        ) {
+            final int cols = baseline.getMetadata().getColumnCount();
+            expectedTypes = new int[cols];
+            expectedNames = new String[cols];
+            for (int c = 0; c < cols; c++) {
+                expectedTypes[c] = baseline.getMetadata().getColumnType(c);
+                expectedNames[c] = baseline.getMetadata().getColumnName(c);
+            }
+            legacyResult = result(baseline, context);
+            legacyBounds = result(bounds, context);
+        } finally {
+            context.setQueryEngine(prevEngine);
+            context.setParallelHashJoinGroupByEnabled(true);
+        }
+        try (RecordCursorFactory factory = context.getCairoEngine().select(sql, context)) {
+            Assert.assertEquals(sql, expectedTypes.length, factory.getMetadata().getColumnCount());
+            for (int c = 0; c < expectedTypes.length; c++) {
+                Assert.assertEquals(sql, expectedTypes[c], factory.getMetadata().getColumnType(c));
+                Assert.assertEquals(sql, expectedNames[c], factory.getMetadata().getColumnName(c));
+            }
+            final String actual = result(factory, context);
+            Assert.assertEquals(sql, actual, result(factory, context));
+            final String[] expectedLines = legacyResult.split("\n");
+            final String[] actualLines = actual.split("\n");
+            final String[] boundLines = legacyBounds.split("\n");
+            Assert.assertEquals(sql, expectedLines.length, actualLines.length);
+            Assert.assertEquals(sql, expectedLines.length, boundLines.length);
+            Assert.assertEquals(sql, expectedLines[0], actualLines[0]);
+            final int valCol = isKeyed ? 2 : 0;
+            for (int i = 1; i < actualLines.length; i++) {
+                final String[] expCols = expectedLines[i].split("\t");
+                final String[] actCols = actualLines[i].split("\t");
+                final String[] bndCols = boundLines[i].split("\t");
+                if (isKeyed) {
+                    Assert.assertEquals(sql, expCols[0], actCols[0]);
+                    Assert.assertEquals(sql, expCols[1], actCols[1]);
+                }
+                final String actVal = actCols[valCol];
+                final long totalRows = Long.parseLong(stripTypeSuffix(bndCols[valCol + 2]));
+                final long nonNullRows = Long.parseLong(stripTypeSuffix(bndCols[valCol + 3]));
+                if ("null:DOUBLE".equals(actVal)) {
+                    Assert.assertTrue(sql + " unexpected null in row " + i, totalRows > nonNullRows || totalRows == 0);
+                } else {
+                    Assert.assertTrue(sql + " unexpected non-null in row " + i, nonNullRows > 0);
+                    final double v = Double.parseDouble(stripTypeSuffix(actVal));
+                    final double min = Double.parseDouble(stripTypeSuffix(bndCols[valCol]));
+                    final double max = Double.parseDouble(stripTypeSuffix(bndCols[valCol + 1]));
+                    Assert.assertTrue(sql + " out of range [" + min + ", " + max + "]: " + v, v >= min && v <= max);
+                }
+            }
+        }
+        Assert.assertNull(context.getMemoryTracker());
+    }
+
+    private static void assertTiedLatestOnAgainstLegacy(
+            String sql,
+            boolean isKeyed,
+            boolean isPositiveD,
+            SqlExecutionContextImpl context
+    ) throws Exception {
+        final String legacyResult;
+        final int[] expectedTypes;
+        final String[] expectedNames;
+        final QueryEngine prevEngine = context.getQueryEngine();
+        context.setParallelHashJoinGroupByEnabled(false);
+        context.setQueryEngine(QueryEngine.LEGACY);
+        try (RecordCursorFactory baseline = context.getCairoEngine().select(sql, context)) {
+            final int cols = baseline.getMetadata().getColumnCount();
+            expectedTypes = new int[cols];
+            expectedNames = new String[cols];
+            for (int c = 0; c < cols; c++) {
+                expectedTypes[c] = baseline.getMetadata().getColumnType(c);
+                expectedNames[c] = baseline.getMetadata().getColumnName(c);
+            }
+            legacyResult = result(baseline, context);
+        } finally {
+            context.setQueryEngine(prevEngine);
+            context.setParallelHashJoinGroupByEnabled(true);
+        }
+        try (RecordCursorFactory factory = context.getCairoEngine().select(sql, context)) {
+            Assert.assertEquals(sql, expectedTypes.length, factory.getMetadata().getColumnCount());
+            for (int c = 0; c < expectedTypes.length; c++) {
+                Assert.assertEquals(sql, expectedTypes[c], factory.getMetadata().getColumnType(c));
+                Assert.assertEquals(sql, expectedNames[c], factory.getMetadata().getColumnName(c));
+            }
+            final String actual = result(factory, context);
+            Assert.assertEquals(sql, actual, result(factory, context));
+            final String[] expectedLines = legacyResult.split("\n");
+            final String[] actualLines = actual.split("\n");
+            Assert.assertEquals(sql, expectedLines.length, actualLines.length);
+            Assert.assertEquals(sql, expectedLines[0], actualLines[0]);
+            final int offset = isKeyed ? 1 : 0;
+            for (int i = 1; i < actualLines.length; i++) {
+                final String[] expCols = expectedLines[i].split("\t");
+                final String[] actCols = actualLines[i].split("\t");
+                if (isKeyed) {
+                    Assert.assertEquals(sql, expCols[0], actCols[0]);
+                }
+                // Partition row count n is invariant to timestamp tie-breaking.
+                Assert.assertEquals(sql, expCols[offset], actCols[offset]);
+                final long n = Long.parseLong(stripTypeSuffix(actCols[offset]));
+                final long ps = Long.parseLong(stripTypeSuffix(actCols[offset + 2]));
+                Assert.assertTrue(sql + " ps out of range [0, " + n + "]: " + ps, ps >= 0 && ps <= n);
+                if (isPositiveD) {
+                    Assert.assertEquals(sql, expCols[offset + 2], actCols[offset + 2]);
+                }
+                final String dStr = actCols[offset + 1];
+                if (!"null:DOUBLE".equals(dStr)) {
+                    final double d = Double.parseDouble(stripTypeSuffix(dStr));
+                    final double minSum = isPositiveD ? 0.5 * n : -0.5 * n;
+                    Assert.assertTrue(sql + " sum(d) out of range: " + d, d >= minSum && d <= 8.0 * n);
+                }
+            }
+        }
+        Assert.assertNull(context.getMemoryTracker());
+    }
+
+    private static String stripTypeSuffix(String typedValue) {
+        final int colon = typedValue.lastIndexOf(':');
+        return colon >= 0 ? typedValue.substring(0, colon) : typedValue;
     }
 
     // Checks a fused matrix query when the sample picks it. The caller builds the SQL either way, so
@@ -1234,7 +1426,10 @@ public class HashJoinGroupBySemanticTest extends AbstractCairoTest {
                 }
             }
         }
-        Assert.assertEquals(0, fused(factory).getAtom().getPerWorkerLocks().getAcquiredSlotCount());
+        if (!isBatchEngine()) {
+            // Batch does not expose legacy AsyncHashJoinGroupByAtom per-worker lock slots.
+            Assert.assertEquals(0, fused(factory).getAtom().getPerWorkerLocks().getAcquiredSlotCount());
+        }
         Assert.assertNull(context.getMemoryTracker());
     }
 
@@ -1259,7 +1454,14 @@ public class HashJoinGroupBySemanticTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .expectSize(isFused ? isFusedSizeKnown : isUnfusedSizeKnown)
-                        .timestamp("ts");
+                        .timestamp("ts")
+                        .withBatchPlanContaining(
+                                "Window Join",
+                                "Interval Scan",
+                                "wb",
+                                fusedSlaveScan.contains("Interval") ? "Interval Scan" : "Table Scan",
+                                "wc"
+                        );
                 if (isFused) {
                     assertion.withPlanContaining("Hash Join Group By", "Interval forward scan on: wb", fusedSlaveScan);
                 } else {
@@ -1287,7 +1489,12 @@ public class HashJoinGroupBySemanticTest extends AbstractCairoTest {
         if (type != ColumnType.UNDEFINED) {
             bindVariables.define(0, type, 0);
         }
+        final QueryEngine prevEngine = context.getQueryEngine();
         context.setParallelHashJoinGroupByEnabled(isEnabled);
+        if (!isEnabled && prevEngine == QueryEngine.BATCH) {
+            // Compare batch undefined/weak-dim bind inference against the LEGACY ordinary baseline.
+            context.setQueryEngine(QueryEngine.LEGACY);
+        }
         try (RecordCursorFactory factory = context.getCairoEngine().select(sql, context)) {
             // PG Describe reports these inferred types for parameters the client left unspecified.
             StringBuilder types = new StringBuilder("types:");
@@ -1312,6 +1519,7 @@ public class HashJoinGroupBySemanticTest extends AbstractCairoTest {
         } catch (SqlException e) {
             return "compile error: [" + e.getPosition() + "] " + e.getFlyweightMessage();
         } finally {
+            context.setQueryEngine(prevEngine);
             context.setParallelHashJoinGroupByEnabled(true);
         }
     }

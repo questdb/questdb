@@ -24,6 +24,7 @@
 
 package io.questdb.test.griffin;
 
+import io.questdb.griffin.QueryEngine;
 import io.questdb.test.AbstractCairoTest;
 import org.junit.Test;
 
@@ -170,6 +171,23 @@ public class FilterPushdownIntoUnionTest extends AbstractCairoTest {
                 WHERE ts > (SELECT rnd_timestamp('2024-01-01'::timestamp, '2024-12-31'::timestamp, 0))
                 """)
                 .ddl("CREATE TABLE a (x LONG, ts TIMESTAMP) TIMESTAMP(ts)", "CREATE TABLE b (x LONG, ts TIMESTAMP) TIMESTAMP(ts)")
+                .withBatchPlan("""
+                        ------------------------------------------------------
+                        | Id | Operation           | Table         | Workers |
+                        ------------------------------------------------------
+                        |* 0 | Filter              |               |       1 |
+                        |  1 | ├─Union All         |               |       1 |
+                        |  2 | │ ├─Table Scan      | a             |       1 |
+                        |  3 | │ └─Table Scan      | b             |       1 |
+                        |  4 | └─Subquery #1       |               |       1 |
+                        |  5 |   └─Projection      |               |       1 |
+                        |  6 |     └─Function Scan | long_sequence |       1 |
+                        ------------------------------------------------------
+
+                          0 - filter: ts > (subquery #1)
+                          5 - columns: [rnd_timestamp(1704067200000000::TIMESTAMP, 1735603200000000::TIMESTAMP, 0)]
+                          6 - count: 1
+                        """)
                 .assertsPlan("""
                         Filter filter: ts [thread-safe] > cursor\s
                             VirtualRecord
@@ -228,7 +246,8 @@ public class FilterPushdownIntoUnionTest extends AbstractCairoTest {
 
     @Test
     public void testPushDownTimestampFilterThroughUnion() throws Exception {
-        assertQuery("SELECT ts FROM (SELECT ts1 ts FROM t1 UNION SELECT ts2 ts FROM t2) WHERE ts IN '2025-12-01T01;2h'")
+        // Legacy logical-plan golden (BATCH runs extra logical rewrites)
+        withQueryEngine(QueryEngine.LEGACY, () -> assertQuery("SELECT ts FROM (SELECT ts1 ts FROM t1 UNION SELECT ts2 ts FROM t2) WHERE ts IN '2025-12-01T01;2h'")
                 .ddl("CREATE TABLE t1 (ts1 TIMESTAMP) TIMESTAMP(ts1)", "CREATE TABLE t2 (ts2 TIMESTAMP) TIMESTAMP(ts2)")
                 .assertsLogicalPlan("""
                         Project
@@ -248,7 +267,7 @@ public class FilterPushdownIntoUnionTest extends AbstractCairoTest {
                                 Scan
                                   table: t2
                                   columns: [ts2]
-                        """);
+                        """));
     }
 
     @Test
@@ -367,7 +386,8 @@ public class FilterPushdownIntoUnionTest extends AbstractCairoTest {
 
     @Test
     public void testPushDownTimestampFilterThroughUnionAllNonPushableBranch() throws Exception {
-        assertQuery("SELECT ts FROM (SELECT ts1 ts FROM t1 UNION ALL SELECT ts2 + 1 ts FROM t2) WHERE ts IN '2025-12-01T01;2h'")
+        // Legacy logical-plan golden (BATCH runs extra logical rewrites)
+        withQueryEngine(QueryEngine.LEGACY, () -> assertQuery("SELECT ts FROM (SELECT ts1 ts FROM t1 UNION ALL SELECT ts2 + 1 ts FROM t2) WHERE ts IN '2025-12-01T01;2h'")
                 .ddl("CREATE TABLE t1 (ts1 TIMESTAMP) TIMESTAMP(ts1)", "CREATE TABLE t2 (ts2 TIMESTAMP) TIMESTAMP(ts2)")
                 .assertsLogicalPlan("""
                         Project
@@ -387,7 +407,7 @@ public class FilterPushdownIntoUnionTest extends AbstractCairoTest {
                                 Scan
                                   table: t2
                                   columns: [ts2]
-                        """);
+                        """));
     }
 
     @Test
@@ -425,7 +445,8 @@ public class FilterPushdownIntoUnionTest extends AbstractCairoTest {
 
     @Test
     public void testPushFilterThroughUnionAllExprInAllBranches() throws Exception {
-        assertQuery("SELECT c FROM (SELECT x + y c FROM t1 UNION ALL SELECT x + y c FROM t2) WHERE c > 5")
+        // Legacy logical-plan golden (BATCH runs extra logical rewrites)
+        withQueryEngine(QueryEngine.LEGACY, () -> assertQuery("SELECT c FROM (SELECT x + y c FROM t1 UNION ALL SELECT x + y c FROM t2) WHERE c > 5")
                 .ddl("CREATE TABLE t1 (x INT, y INT)", "CREATE TABLE t2 (x INT, y INT)")
                 .assertsLogicalPlan("""
                         Project
@@ -443,12 +464,13 @@ public class FilterPushdownIntoUnionTest extends AbstractCairoTest {
                                 Scan
                                   table: t2
                                   columns: [x, y]
-                        """);
+                        """));
     }
 
     @Test
     public void testPushFilterThroughUnionAllMixedPushability() throws Exception {
-        assertQuery("SELECT ts, c FROM (SELECT ts1 ts, x + y c FROM t1 UNION ALL SELECT ts2 ts, x + y c FROM t2) WHERE ts IN '2025-12-01T01;2h' AND c > 5")
+        // Legacy logical-plan golden (BATCH runs extra logical rewrites)
+        withQueryEngine(QueryEngine.LEGACY, () -> assertQuery("SELECT ts, c FROM (SELECT ts1 ts, x + y c FROM t1 UNION ALL SELECT ts2 ts, x + y c FROM t2) WHERE ts IN '2025-12-01T01;2h' AND c > 5")
                 .ddl("CREATE TABLE t1 (ts1 TIMESTAMP, x INT, y INT) TIMESTAMP(ts1)", "CREATE TABLE t2 (ts2 TIMESTAMP, x INT, y INT) TIMESTAMP(ts2)")
                 .assertsLogicalPlan("""
                         Project
@@ -470,12 +492,13 @@ public class FilterPushdownIntoUnionTest extends AbstractCairoTest {
                                   Scan
                                     table: t2
                                     columns: [ts2, x, y]
-                        """);
+                        """));
     }
 
     @Test
     public void testPushFilterThroughUnionAllPartialPushdownToBranch1of2() throws Exception {
-        assertQuery("""
+        // Legacy logical-plan golden (BATCH runs extra logical rewrites)
+        withQueryEngine(QueryEngine.LEGACY, () -> assertQuery("""
                 SELECT ts, x FROM (
                     SELECT ts1 ts, x1 x FROM t1
                     UNION ALL
@@ -506,12 +529,13 @@ public class FilterPushdownIntoUnionTest extends AbstractCairoTest {
                                     Scan
                                       table: t2
                                       columns: [ts2, x2]
-                        """);
+                        """));
     }
 
     @Test
     public void testPushFilterThroughUnionAllPartialPushdownToBranch2of2() throws Exception {
-        assertQuery("""
+        // Legacy logical-plan golden (BATCH runs extra logical rewrites)
+        withQueryEngine(QueryEngine.LEGACY, () -> assertQuery("""
                 SELECT ts, x FROM (
                     SELECT ts1 ts, sum(x1) x FROM t1 SAMPLE BY 1h
                     UNION ALL
@@ -542,12 +566,13 @@ public class FilterPushdownIntoUnionTest extends AbstractCairoTest {
                                 Scan
                                   table: t2
                                   columns: [ts2, x2]
-                        """);
+                        """));
     }
 
     @Test
     public void testPushFilterThroughUnionAllPartialPushdownToBranches1and2of3() throws Exception {
-        assertQuery("""
+        // Legacy logical-plan golden (BATCH runs extra logical rewrites)
+        withQueryEngine(QueryEngine.LEGACY, () -> assertQuery("""
                 SELECT ts, x FROM (
                     SELECT ts1 ts, x1 x FROM t1
                     UNION ALL
@@ -588,12 +613,13 @@ public class FilterPushdownIntoUnionTest extends AbstractCairoTest {
                                     Scan
                                       table: t3
                                       columns: [ts3, x3]
-                        """);
+                        """));
     }
 
     @Test
     public void testPushFilterThroughUnionAllPartialPushdownToBranches1and3of3() throws Exception {
-        assertQuery("""
+        // Legacy logical-plan golden (BATCH runs extra logical rewrites)
+        withQueryEngine(QueryEngine.LEGACY, () -> assertQuery("""
                 SELECT ts, x FROM (
                     SELECT ts1 ts, x1 x FROM t1
                     UNION ALL
@@ -634,7 +660,7 @@ public class FilterPushdownIntoUnionTest extends AbstractCairoTest {
                                 Scan
                                   table: t3
                                   columns: [ts3, x3]
-                        """);
+                        """));
     }
 
     @Test
@@ -664,7 +690,8 @@ public class FilterPushdownIntoUnionTest extends AbstractCairoTest {
 
     @Test
     public void testPushFilterWithMultipleColumnsThroughUnionAll() throws Exception {
-        assertQuery("SELECT ts, v FROM (SELECT ts1 ts, val1 v FROM t1 UNION ALL SELECT ts2 ts, val2 v FROM t2) WHERE ts > v")
+        // Legacy logical-plan golden (BATCH runs extra logical rewrites)
+        withQueryEngine(QueryEngine.LEGACY, () -> assertQuery("SELECT ts, v FROM (SELECT ts1 ts, val1 v FROM t1 UNION ALL SELECT ts2 ts, val2 v FROM t2) WHERE ts > v")
                 .ddl("CREATE TABLE t1 (ts1 TIMESTAMP, val1 INT)", "CREATE TABLE t2 (ts2 TIMESTAMP, val2 INT)")
                 .assertsLogicalPlan("""
                         Project
@@ -682,6 +709,6 @@ public class FilterPushdownIntoUnionTest extends AbstractCairoTest {
                                 Scan
                                   table: t2
                                   columns: [ts2, val2]
-                        """);
+                        """));
     }
 }

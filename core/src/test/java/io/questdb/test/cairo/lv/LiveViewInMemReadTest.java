@@ -587,6 +587,7 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
             // below would still pass on the record-cursor path, testing nothing new.
             assertQuery("SELECT * FROM lv WHERE g = 'bb'")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Table Scan", "lv", "in memory: true", "filter: g = 'bb'")
                     .assertsPlanContaining("Async", "Filter", "LiveView", "inMemory: true");
 
             // g='bb' matches one disk-overlap row (rn=2) and one un-flushed lead row
@@ -838,6 +839,7 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
                     "RANGE FROM -2s TO 2s STEP 1s AS h " +
                     "ORDER BY sec_offs")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Horizon Join", "Interval Scan", "lv", "in memory: true")
                     .assertsPlanContaining("Horizon Join", "LiveView");
 
             StringSink sink = new StringSink();
@@ -885,7 +887,9 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
             // Pin the parallel horizon path over the LV, so this exercises the frame bridge
             // and ConcurrentTimeFrameState rather than the single-threaded time-frame path the
             // ASOF / LT arms cover.
-            assertQuery(horizonSql).noLeakCheck().assertsPlanContaining("Async Horizon Join", "LiveView");
+            assertQuery(horizonSql).noLeakCheck()
+                    .withBatchPlanContaining("Horizon Join", "Table Scan", "lv", "in memory: true")
+                    .assertsPlanContaining("Async Horizon Join", "LiveView");
 
             // Offset 0 -> ASOF ts 03 -> disk x = 3. Offset 1 -> ASOF ts 04 -> lead x = 4.
             // Offset 2 -> ASOF ts 05 -> lead x = 5. So the per-offset sum names which tier
@@ -1830,6 +1834,7 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
             // the whole slot, would drop or duplicate the 3 rows below the overlap.
             assertQuery("SELECT ts, x FROM lv WHERE x > 2 ORDER BY ts DESC")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Table Scan", "lv", "in memory: true", "filter: x > 2", "order: ts desc")
                     .assertsPlanContaining("Async", "Filter", "LiveView", "inMemory: true", "Row backward scan");
             assertQuery("SELECT ts, x FROM lv WHERE x > 2 ORDER BY ts DESC")
                     .timestampDesc("ts")
@@ -1866,6 +1871,7 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
             // path and test nothing new.
             assertQuery("SELECT ts, x FROM lv WHERE x > 2 ORDER BY ts DESC")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Table Scan", "lv", "in memory: true", "filter: x > 2", "order: ts desc")
                     .assertsPlanContaining("Async", "Filter", "LiveView", "inMemory: true", "Row backward scan");
 
             // Every arm here must skip the leak check: its battery calls engine.clear(),
@@ -2134,6 +2140,7 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
             // record path and test nothing about the frame cursor.
             assertQuery("SELECT ts, x FROM lv WHERE ts > '2023-11-14T22:13:20.000002Z' AND x > 2")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Interval Scan", "lv", "in memory: true", "filter: x > 2")
                     .assertsPlanContaining("Async", "Filter", "LiveView", "inMemory: true", "Interval forward scan");
 
             // Every arm here must skip the leak check: its battery calls engine.clear(),
@@ -4112,7 +4119,9 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
             final String sql = "SELECT /*+ asof_linear(p lv) */ p.ts, p.id, lv.x FROM probe p ASOF JOIN lv";
             // Pin the record-cursor light path: the fast time-frame join would not
             // read the tier at all and the test would prove nothing.
-            assertQuery(sql).noLeakCheck().assertsPlanContaining("AsOf Join", "LiveView");
+            assertQuery(sql).noLeakCheck()
+                    .withBatchPlanContaining("Asof Join Sweep", "lv", "in memory: true")
+                    .assertsPlanContaining("AsOf Join", "LiveView");
 
             // id 1 matches the ts-01 lv row (buffer row 0, x=1); id 2 matches the
             // ts-04 lead row (buffer row 3, x=4).
@@ -4151,7 +4160,9 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
 
             final String sql = "SELECT /*+ asof_linear(p lv) */ p.ts, p.id, lv.x " +
                     "FROM probe p ASOF JOIN lv ON g";
-            assertQuery(sql).noLeakCheck().assertsPlanContaining("AsOf Join", "LiveView");
+            assertQuery(sql).noLeakCheck()
+                    .withBatchPlanContaining("Asof Join Sweep", "lv", "in memory: true")
+                    .assertsPlanContaining("AsOf Join", "LiveView");
 
             // id 1 sits below every lv row, so it has no match and leaves the ts-01 row
             // (buffer row 0) dangling. id 2 must then match it.
@@ -4193,6 +4204,7 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("AsOf Join Light", "LiveView", "inMemory: true")
+                    .withBatchPlanContaining("Asof Join Sweep", "lv", "in memory: true")
                     .returns("""
                             id\tprobe_g\trhs_rn
                             1\t\t4
@@ -4226,7 +4238,9 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
             // Descending sort key, so buffer row 0 (x=1) sorts LAST - it has to survive
             // the map round-trip to land there at all.
             final String sql = "SELECT ts, (100 - x * 7) AS k FROM lv ORDER BY k DESC";
-            assertQuery(sql).noLeakCheck().assertsPlanContaining("Materialize sort keys", "LiveView");
+            assertQuery(sql).noLeakCheck()
+                    .withBatchPlanContaining("Sort", "Projection", "lv", "in memory: true")
+                    .assertsPlanContaining("Materialize sort keys", "LiveView");
 
             StringSink sink = new StringSink();
             printSql(sql, sink);
@@ -4269,7 +4283,9 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
             // The plan pins the fast (time-frame) ASOF path over the LV, so this is testing
             // the bridged time frames and not the record-cursor light path, which sees the
             // lead by an entirely different mechanism.
-            assertQuery(asofSql).noLeakCheck().assertsPlanContaining("AsOf Join Fast", "LiveView");
+            assertQuery(asofSql).noLeakCheck()
+                    .withBatchPlanContaining("Asof Join Sweep", "lv", "in memory: true")
+                    .assertsPlanContaining("AsOf Join Fast", "LiveView");
 
             // Each probe row matches the last lv row at or below it, lead included: ts 04.5
             // takes the lead's ts 04 (x=4) and ts 06 the lead's ts 05 (x=5). Disk's last row
@@ -4332,7 +4348,9 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
             // Pin the fast (time-frame) LT path over the LV, so this exercises the bridged
             // time frames and not the record-cursor light path, which sees the lead by an
             // entirely different mechanism.
-            assertQuery(ltSql).noLeakCheck().assertsPlanContaining("Lt Join Fast", "LiveView");
+            assertQuery(ltSql).noLeakCheck()
+                    .withBatchPlanContaining("Lt Join Sweep", "lv", "in memory: true")
+                    .assertsPlanContaining("Lt Join Fast", "LiveView");
 
             // ts 04.5 -> last lv ts < 04.5 = lead ts 04 (x=4). ts 05.0 -> LT REJECTS the equal
             // lead ts 05 and takes lead ts 04 (x=4); an ASOF here would take x=5. ts 06.0 ->
@@ -5960,11 +5978,12 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
             return select(sql);
         }
         final RecordCursorFactory reference;
+        final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
         sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
         try {
             reference = select(sql);
         } finally {
-            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            sqlExecutionContext.setQueryEngine(previousEngine);
         }
         try {
             final boolean routes;

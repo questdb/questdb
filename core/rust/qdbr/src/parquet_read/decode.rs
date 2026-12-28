@@ -1,4 +1,5 @@
 use crate::allocator::{AcVec, QdbAllocator};
+use crate::kernel::simd::{dispatch, Simd, SimdTask, Tier};
 use crate::parquet::error::{fmt_err, ParquetResult};
 use crate::parquet::qdb_metadata::{QdbMetaCol, QdbMetaColFormat};
 use crate::parquet_read::array_levels::LevelRuns;
@@ -6,11 +7,12 @@ use crate::parquet_read::column_sink::var::{
     BinaryColumnSink, RawArrayColumnSink, StringColumnSink, VarcharColumnSink,
     VarcharSliceColumnSink, VarcharSliceSpillSink,
 };
-use crate::parquet_read::column_sink::Pushable;
+use crate::parquet_read::column_sink::{Pushable, SparseRows, Values};
 use crate::parquet_read::decode::decimal::{
     decode_byte_array_decimal_dict_mode, decode_byte_array_decimal_mode,
     decode_fixed_decimal_dict_mode, decode_fixed_decimal_mode,
 };
+use crate::parquet_read::decode_progress::SharedPage;
 use crate::parquet_read::decoders::int128::Int128ToUuidConverter;
 use crate::parquet_read::decoders::int96::{Int96Timestamp, Int96ToTimestampConverter};
 use crate::parquet_read::decoders::{
@@ -18,29 +20,61 @@ use crate::parquet_read::decoders::{
     BaseVarDictDecoder, ConvertablePrimitiveDictDecoder, DeltaBinaryPackedDecoder,
     DeltaLAVarcharSliceDecoder, FixedDictDecoder, FloatToIntRangeCheckConverter,
     PlainBooleanDecoder, PlainPrimitiveDecoder, PrimitiveConverter, RleBooleanDecoder,
-    RleDictVarcharSliceDecoder, RleDictionaryDecoder, RleLocalIsGlobalSymbolDictDecoder,
-    F32_MAX_SAFE_FOR_I32, F32_MAX_SAFE_FOR_I64, F64_MAX_SAFE_FOR_I64,
+    RleDictCodesDecoder, RleDictVarcharSliceDecoder, RleDictionaryDecoder,
+    RleLocalIsGlobalSymbolDictDecoder, F32_MAX_SAFE_FOR_I32, F32_MAX_SAFE_FOR_I64,
+    F64_MAX_SAFE_FOR_I64,
 };
-use crate::parquet_read::page::{split_buffer, DataPage, DictPage};
+use crate::parquet_read::page::{
+    split_buffer, DataPage, DictPage, LevelPosition, StoredPage, ValuePosition,
+};
 use crate::parquet_read::slicer::rle::RleDictionarySlicer;
 use crate::parquet_read::slicer::{
     DataPageFixedSlicer, DeltaBytesArraySlicer, DeltaLengthArraySlicer, PlainVarSlicer,
 };
 use crate::parquet_read::{ColumnChunkBuffers, ExternalColumnView, PageBufferPool};
-use parquet2::deserialize::{HybridDecoderBitmapIter, HybridEncoded};
+use parquet2::compression::Compression;
+use parquet2::deserialize::HybridEncoded;
+use std::sync::Arc;
 
-use parquet2::encoding::{hybrid_rle, Encoding};
+use parquet2::encoding::{uleb128, Encoding};
 use parquet2::page::DataPageHeader;
 use parquet2::read::{SlicedDataPage, SlicedDictPage};
 use parquet2::schema::types::{PhysicalType, PrimitiveConvertedType, PrimitiveLogicalType};
 use qdb_core::col_type::{nulls, ColumnType, ColumnTypeTag, Long128, Long256};
-use std::cmp::min;
+use std::mem::MaybeUninit;
 use std::ptr;
 
 mod array;
 mod decimal;
 
 use self::array::decode_array_page;
+
+/// Makes room in `vec` for `count` more entries of `width` bytes. A vector that holds rows grows as
+/// a `Vec` does: it moves with its rows, to twice its memory at least. An empty one holds nothing but
+/// the bytes of an earlier decode, so it lets go of them and takes what the entries need.
+#[inline]
+pub(crate) fn make_room(vec: &mut AcVec<u8>, count: usize, width: usize) -> ParquetResult<()> {
+    match count.checked_mul(width) {
+        Some(bytes) if bytes <= vec.capacity() - vec.len() => Ok(()),
+        bytes => grow(vec, bytes),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn grow(vec: &mut AcVec<u8>, additional: Option<usize>) -> ParquetResult<()> {
+    let additional = additional
+        .filter(|&bytes| bytes <= isize::MAX as usize - vec.len())
+        .ok_or_else(|| fmt_err!(Layout, "column buffer size exceeds isize::MAX"))?;
+    if vec.is_empty() {
+        let allocator = vec.allocator().clone();
+        *vec = AcVec::new_in(allocator.clone());
+        *vec = AcVec::with_capacity_in(additional, allocator)?;
+    } else {
+        vec.reserve(additional)?;
+    }
+    Ok(())
+}
 
 impl ColumnChunkBuffers {
     pub fn new(allocator: QdbAllocator) -> Self {
@@ -59,7 +93,50 @@ impl ColumnChunkBuffers {
             page_buffers_capacity: 0,
             page_buffers_charged: 0,
             page_buffers_counted: 0,
+            borrowed_data: false,
+            borrowed_file_data: false,
+            dict_id: 0,
+            dict_aux: None,
+            dict_aux_owned: false,
+            borrowed_dict_bytes: false,
+            borrowed_varchar_bytes: false,
         }
+    }
+
+    /// Installs a `LAYOUT_DICT` dictionary aux table (`[u64; 2]` `VarcharSlice` entries)
+    /// and its monotonic non-zero `dict_id`. `owned_in_chunk` is true when `dict_aux` is not
+    /// shared via `WindowPages` so `retained_capacity` accounts for it exactly once.
+    pub(crate) fn install_dict_aux(
+        &mut self,
+        dict_id: u64,
+        dict_aux: Arc<SharedPage>,
+        owned_in_chunk: bool,
+    ) {
+        let bytes = dict_aux.bytes();
+        self.aux_vec.clear();
+        self.aux_ptr = bytes.as_ptr() as *mut u8;
+        self.aux_size = bytes.len();
+        self.dict_id = dict_id;
+        self.dict_aux = Some(dict_aux);
+        self.dict_aux_owned = owned_in_chunk;
+    }
+
+    /// Installs a zero-copy borrowed fixed-width PLAIN slice without allocating
+    /// `data_vec`. The caller must keep the backing storage pinned until `reset` / `Drop`
+    /// or the next decode: the mmap or `FileExtents` when `is_in_file`, or else a decompressed
+    /// page, in the `WindowPages` of the chunk.
+    pub(crate) fn install_borrowed_data(&mut self, values: &[u8], is_in_file: bool) {
+        self.data_vec.clear();
+        self.data_ptr = values.as_ptr() as *mut u8;
+        self.data_size = values.len();
+        self.borrowed_data = true;
+        self.borrowed_file_data = is_in_file;
+    }
+
+    /// Whether the decoded values lie in or point into the backing mmap or explicit-read
+    /// extents, which have to stay pinned as long as the values do.
+    pub(crate) fn refers_to_file(&self) -> bool {
+        self.borrowed_file_data || self.borrowed_dict_bytes || self.borrowed_varchar_bytes
     }
 
     /// Replace the exposed addresses with a borrowed view. `reset` and `Drop`
@@ -85,10 +162,23 @@ impl ColumnChunkBuffers {
         // allocation and invalidating any pointer cached by an earlier refresh.
         // The vectors are the single source of truth, so recomputing every time
         // is correct and yields identical results for the single-chunk callers.
-        self.data_size = self.data_vec.len();
-        self.data_ptr = self.data_vec.as_mut_ptr();
-        self.aux_size = self.aux_vec.len();
-        self.aux_ptr = self.aux_vec.as_mut_ptr();
+        if !self.borrowed_data {
+            self.data_size = self.data_vec.len();
+            self.data_ptr = self.data_vec.as_mut_ptr();
+        }
+        if self.dict_id != 0 {
+            if let Some(dict_aux) = self.dict_aux.as_ref() {
+                let bytes = dict_aux.bytes();
+                self.aux_size = bytes.len();
+                self.aux_ptr = bytes.as_ptr() as *mut u8;
+            } else {
+                self.aux_size = 0;
+                self.aux_ptr = ptr::null_mut();
+            }
+        } else {
+            self.aux_size = self.aux_vec.len();
+            self.aux_ptr = self.aux_vec.as_mut_ptr();
+        }
         self.refresh_top_rows_ptr();
 
         // Sum of decompressed page/dict buffer bytes referenced by VarcharSlice aux entries.
@@ -210,9 +300,16 @@ impl ColumnChunkBuffers {
         self.reset();
     }
 
-    // The inner tracker-aware data/aux vectors keep their capacity so the next decode grows
-    // them via realloc only when the new chunk exceeds the historical peak.
+    // The inner tracker-aware data/aux vectors keep their capacity, so the next decode allocates
+    // only when the new chunk exceeds the historical peak, see `make_room`.
     pub fn reset(&mut self) {
+        self.borrowed_data = false;
+        self.borrowed_file_data = false;
+        self.borrowed_dict_bytes = false;
+        self.borrowed_varchar_bytes = false;
+        self.dict_id = 0;
+        self.dict_aux = None;
+        self.dict_aux_owned = false;
         self.data_vec.clear();
         self.data_size = 0;
         self.data_ptr = ptr::null_mut();
@@ -455,6 +552,14 @@ impl<T: Pushable, const FILL_NULLS: bool> Pushable for TopRowRecorder<'_, '_, T,
     fn skip(&mut self, count: usize) -> ParquetResult<()> {
         self.sink.skip(count)
     }
+
+    fn position(&self, read: usize) -> ValuePosition {
+        self.sink.position(read)
+    }
+
+    fn resume(&mut self, at: ValuePosition) -> ParquetResult<()> {
+        self.sink.resume(at)
+    }
 }
 
 /// Decode a filtered data page.
@@ -505,6 +610,48 @@ pub fn decode_page(
 ) -> ParquetResult<()> {
     let mode = DecodeModeContext::unfiltered(row_lo, row_hi);
     decode_page_dispatch::<false, false>(page, dict, bufs, col_info, mode, top_rows)
+}
+
+/// Decodes `[row_lo, row_hi)` of an `RLE_DICTIONARY` / `PLAIN_DICTIONARY` `VARCHAR_SLICE`
+/// page straight into `i32` codes in `bufs.data_vec` (`-1` for NULL).
+pub(super) fn decode_dict_codes_page(
+    page: &DataPage,
+    dict_len: u32,
+    bufs: &mut ColumnChunkBuffers,
+    row_lo: usize,
+    row_hi: usize,
+) -> ParquetResult<()> {
+    let (_rep_levels, _, values_buffer) = split_buffer(page)?;
+    let mut decoder = RleDictCodesDecoder::try_new(values_buffer, dict_len, bufs)?;
+    decode_page0(page, row_lo, row_hi, &mut decoder)
+}
+
+/// Decodes filtered rows of an `RLE_DICTIONARY` / `PLAIN_DICTIONARY` `VARCHAR_SLICE`
+/// page straight into `i32` codes in `bufs.data_vec` (`-1` for NULL).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn decode_dict_codes_page_filtered<const FILL_NULLS: bool>(
+    page: &DataPage,
+    dict_len: u32,
+    bufs: &mut ColumnChunkBuffers,
+    page_row_start: usize,
+    page_row_count: usize,
+    row_group_lo: usize,
+    row_lo: usize,
+    row_hi: usize,
+    rows_filter: &[i64],
+) -> ParquetResult<()> {
+    let (_rep_levels, _, values_buffer) = split_buffer(page)?;
+    let mut decoder = RleDictCodesDecoder::try_new(values_buffer, dict_len, bufs)?;
+    decode_page0_filtered::<_, FILL_NULLS>(
+        page,
+        page_row_start,
+        page_row_count,
+        row_group_lo,
+        row_lo,
+        row_hi,
+        rows_filter,
+        &mut decoder,
+    )
 }
 
 fn decode_page_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
@@ -2635,7 +2782,7 @@ fn decode_other_fixed_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
     }
 }
 
-#[allow(clippy::while_let_on_iterator)]
+/// Decodes the rows `[row_lo, row_hi)` of a page.
 pub(super) fn decode_page0<T: Pushable>(
     page: &DataPage,
     row_lo: usize,
@@ -2643,212 +2790,443 @@ pub(super) fn decode_page0<T: Pushable>(
     sink: &mut T,
 ) -> ParquetResult<()> {
     sink.reserve(row_hi - row_lo)?;
-    let iter = decode_null_bitmap(page, row_hi)?;
-    if let Some(iter) = iter {
-        let mut skip_count = row_lo;
-        for run in iter {
-            let run = run?;
-            match run {
-                HybridEncoded::Bitmap(values, length) => {
-                    // Handle skip phase using popcnt for fast counting
-                    let local_skip_count = min(skip_count, length);
-                    skip_count -= local_skip_count;
-                    let mut bit_offset = 0usize;
-
-                    if local_skip_count > 0 {
-                        let to_skip = count_ones_in_bitmap(values, 0, local_skip_count);
-                        sink.skip(to_skip)?;
-                        bit_offset = local_skip_count;
-                    }
-
-                    // Process remaining bits using word-at-a-time approach
-                    let remaining = length - bit_offset;
-                    if remaining > 0 {
-                        decode_bitmap_runs(values, bit_offset, remaining, sink)?;
-                    }
-                }
-                HybridEncoded::Repeated(is_set, length) => {
-                    let local_skip_count = min(skip_count, length);
-                    let local_push_count = length - local_skip_count;
-                    skip_count -= local_skip_count;
-                    if is_set {
-                        if local_skip_count > 0 {
-                            sink.skip(local_skip_count)?;
-                        }
-                        if local_push_count > 0 {
-                            sink.push_slice(local_push_count)?;
-                        }
-                    } else if local_push_count > 0 {
-                        sink.push_nulls(local_push_count)?;
-                    }
-                }
-            };
-        }
-    } else {
-        sink.skip(row_lo)?;
+    let start = page.start(row_lo);
+    sink.resume(start.values)?;
+    // the values that the sink is behind
+    let mut read = start.values.values;
+    let Some(levels) = definition_levels(page)? else {
+        sink.skip(row_lo - read)?;
         sink.push_slice(row_hi - row_lo)?;
+        page.stop(row_hi, || (LevelPosition::default(), sink.position(row_hi)));
+        return Ok(());
+    };
+    let mut runs = NullRuns::new(levels, start.levels)?;
+    let mut merged = None;
+    // the values of the rows before the run
+    let mut values = start.levels.values;
+    loop {
+        // a sink that does not spread the values gets the runs one by one anyway
+        let run = match T::SPREADS {
+            true => runs.next_merged(row_hi, &mut merged)?,
+            false => runs.next(row_hi)?,
+        };
+        let Some((run_row, run)) = run else {
+            break;
+        };
+        let passed = row_lo.saturating_sub(run_row).min(run.len());
+        match run {
+            HybridEncoded::Bitmap(bits, length) => {
+                values += count_ones_in_bitmap(bits, 0, passed);
+                if passed < length {
+                    sink.skip(values - read)?;
+                    values += decode_bitmap_runs(bits, passed, length - passed, sink)?;
+                    read = values;
+                }
+            }
+            HybridEncoded::Repeated(true, length) => {
+                values += length;
+                if passed < length {
+                    sink.skip(values - (length - passed) - read)?;
+                    sink.push_slice(length - passed)?;
+                    read = values;
+                }
+            }
+            HybridEncoded::Repeated(false, length) => {
+                if passed < length {
+                    sink.push_nulls(length - passed)?;
+                }
+            }
+        }
     }
+    page.stop(row_hi, || (runs.stop(row_hi, values), sink.position(read)));
     Ok(())
 }
 
-/// Process bitmap runs using word-at-a-time approach with trailing_ones/trailing_zeros.
+/// The runs of the definition levels of a page, from a position on.
+struct NullRuns<'a> {
+    levels: &'a [u8],
+    /// The first row of the last run read, and its rows.
+    row: usize,
+    rows: usize,
+    /// The level of each of its rows, unless it is bit-packed.
+    level: Option<bool>,
+    /// Where it starts in `levels`, and where it ends. The bits of a bit-packed run lie before `end`.
+    offset: usize,
+    end: usize,
+    /// Whether it was read and is still to be returned.
+    is_ahead: bool,
+}
+
+/// The rows of a run of one level that is worth a call of the sink of its own. Shorter ones that follow
+/// each other are merged into one bitmap.
+const LONG_RUN: usize = 256;
+
+/// [`LONG_RUN`] for a bit-packed run. Those of other writers hold up to 504 rows, as many as a header of
+/// one byte can tell, and a page of them is one bitmap after the other.
+const LONG_BITMAP: usize = 512;
+
+impl<'a> NullRuns<'a> {
+    fn new(levels: &'a [u8], start: LevelPosition) -> ParquetResult<Self> {
+        let bytes = start.bits / 8;
+        if levels
+            .get(start.offset..)
+            .is_none_or(|rest| rest.len() < bytes)
+        {
+            return Err(fmt_err!(
+                Layout,
+                "position {} is outside the {} bytes of the definition levels",
+                start.offset,
+                levels.len()
+            ));
+        }
+        // the levels left of a bit-packed run are the first run
+        Ok(Self {
+            levels,
+            row: start.rows,
+            rows: 8 * bytes,
+            level: None,
+            offset: start.offset,
+            end: start.offset + bytes,
+            is_ahead: bytes > 0,
+        })
+    }
+
+    /// Reads the run behind the last one, which ends before row `row_hi`.
+    #[inline(always)]
+    fn read(&mut self, row_hi: usize) -> ParquetResult<()> {
+        self.row += self.rows;
+        self.offset = self.end;
+        let bytes = self.levels.get(self.end..).unwrap_or_default();
+        let (header, header_bytes) = match bytes.first() {
+            Some(&byte) if byte < 0x80 => (byte as usize, 1),
+            _ => {
+                let (header, header_bytes) = uleb128::decode(bytes)?;
+                (header as usize, header_bytes)
+            }
+        };
+        let left = bytes.len() - header_bytes;
+        let Some(&level) = bytes.get(header_bytes) else {
+            return Err(fmt_err!(
+                Layout,
+                "the definition levels of the page end at row {}, before row {row_hi}",
+                self.row
+            ));
+        };
+        let count = header >> 1;
+        let run_bytes = if header & 1 != 0 {
+            let run_bytes = count.min(left);
+            (self.level, self.rows) = (None, 8 * run_bytes);
+            run_bytes
+        } else {
+            (self.level, self.rows) = (Some(level == 1), count);
+            1
+        };
+        self.end += header_bytes + run_bytes;
+        Ok(())
+    }
+
+    /// The next run, cut at row `row_hi`, and its first row, if that is before `row_hi`.
+    #[inline(always)]
+    fn next(&mut self, row_hi: usize) -> ParquetResult<Option<(usize, HybridEncoded<'a>)>> {
+        if !self.is_ahead {
+            if self.rows >= row_hi - self.row {
+                return Ok(None);
+            }
+            self.read(row_hi)?;
+        }
+        self.is_ahead = false;
+        let rows = self.rows.min(row_hi - self.row);
+        let run = match self.level {
+            Some(level) => HybridEncoded::Repeated(level, rows),
+            None => HybridEncoded::Bitmap(&self.levels[self.end - self.rows / 8..self.end], rows),
+        };
+        Ok(Some((self.row, run)))
+    }
+
+    /// Whether the last run read is worth a call of the sink of its own.
+    #[inline(always)]
+    fn is_long(&self) -> bool {
+        self.rows
+            >= if self.level.is_some() {
+                LONG_RUN
+            } else {
+                LONG_BITMAP
+            }
+    }
+
+    /// [`NullRuns::next`], but for short runs that follow each other: they come as one bitmap, which
+    /// lies in `merged`.
+    #[inline(always)]
+    fn next_merged<'b>(
+        &mut self,
+        row_hi: usize,
+        merged: &'b mut Option<LevelBits>,
+    ) -> ParquetResult<Option<(usize, HybridEncoded<'b>)>>
+    where
+        'a: 'b,
+    {
+        let run = self.next(row_hi)?;
+        if self.is_long() || self.rows >= row_hi - self.row {
+            return Ok(run);
+        }
+        let row = self.row;
+        let merged = merged.get_or_insert_with(LevelBits::new);
+        self.merge(row_hi, merged)?;
+        Ok(Some((
+            row,
+            HybridEncoded::Bitmap(merged.bytes(), merged.len),
+        )))
+    }
+
+    /// Makes `merged` the levels of the last run and of the short ones behind it, up to row `row_hi`.
+    #[inline(never)]
+    fn merge(&mut self, row_hi: usize, merged: &mut LevelBits) -> ParquetResult<()> {
+        merged.clear();
+        loop {
+            let rows = self.rows.min(row_hi - self.row);
+            for row in (0..rows).step_by(64) {
+                let levels = match self.level {
+                    Some(true) => u64::MAX,
+                    Some(false) => 0,
+                    // of the bytes behind the run no level is taken
+                    None => bits_from(self.levels, self.end - self.rows / 8 + row / 8),
+                };
+                merged.push(levels, (rows - row).min(64));
+            }
+            if self.rows >= row_hi - self.row {
+                return Ok(());
+            }
+            self.merge_short(row_hi, merged);
+            if merged.len > LevelBits::ROWS - LONG_BITMAP {
+                return Ok(());
+            }
+            self.read(row_hi)?;
+            if self.is_long() {
+                self.is_ahead = true;
+                return Ok(());
+            }
+        }
+    }
+
+    /// Adds the runs behind the last one to `merged` up to one that [`NullRuns::merge`] has to look at:
+    /// one that is long, reaches row `row_hi`, or lies in the last bytes.
+    #[inline(always)]
+    fn merge_short(&mut self, row_hi: usize, merged: &mut LevelBits) {
+        let (mut row, mut offset) = (self.row + self.rows, self.end);
+        // no run may end behind this row, so that there is room for its levels
+        let end = row_hi.min(row + LevelBits::ROWS - merged.len);
+        while let Some(bytes) = self.levels.get(offset..offset + size_of::<u64>()) {
+            // the header and the first bytes of the levels
+            let word = bits_from(bytes, 0);
+            let header = word as usize & 0xff;
+            let count = header >> 1;
+            let is_packed = header & 1 != 0;
+            let (levels, rows, run_bytes) = if is_packed {
+                (word >> 8, 8 * count, count)
+            } else {
+                let is_set = word >> 8 & 0xff == 1;
+                (if is_set { u64::MAX } else { 0 }, count, 1)
+            };
+            // a header of more bytes, or of no row, or more levels than the word holds
+            if header.wrapping_sub(2) >= 0x7e || run_bytes >= size_of::<u64>() || row + rows >= end
+            {
+                break;
+            }
+            merged.push(levels, rows);
+            row += rows;
+            offset += 1 + run_bytes;
+        }
+        // the next run is still to be read
+        (self.row, self.rows, self.level) = (row, 0, None);
+        (self.offset, self.end) = (offset, offset);
+    }
+
+    /// Where the runs of the rows from `row_hi` on start, once all before it are returned. `values`
+    /// rows before it have a value.
+    fn stop(&self, row_hi: usize, values: usize) -> LevelPosition {
+        let passed = row_hi - self.row;
+        match self.level {
+            // the header of a repeated level tells how many of its rows are left
+            Some(level) => LevelPosition {
+                rows: self.row,
+                values: values - if level { passed } else { 0 },
+                offset: self.offset,
+                bits: 0,
+            },
+            None => {
+                let bits = self.rows - passed / 8 * 8;
+                let offset = self.end - bits / 8;
+                let last = passed % 8;
+                LevelPosition {
+                    rows: row_hi - last,
+                    values: values - count_ones_in_bitmap(&self.levels[offset..], 0, last),
+                    offset,
+                    bits,
+                }
+            }
+        }
+    }
+}
+
+/// The definition levels of some rows, a bit for each.
+struct LevelBits {
+    /// The bits behind `len` are clear in the word of the first of them.
+    words: [u64; Self::ROWS / 64 + 1],
+    len: usize,
+}
+
+impl LevelBits {
+    const ROWS: usize = 2048;
+
+    fn new() -> Self {
+        Self { words: [0; Self::ROWS / 64 + 1], len: 0 }
+    }
+
+    fn clear(&mut self) {
+        self.words[0] = 0;
+        self.len = 0;
+    }
+
+    /// Adds the first `rows` of `levels`: from 1 to 64, and no more than there is room for.
+    #[inline(always)]
+    fn push(&mut self, levels: u64, rows: usize) {
+        let levels = levels & (u64::MAX >> (64 - rows));
+        let (word, bit) = (self.len / 64, self.len % 64);
+        let words = &mut self.words[word..word + 2];
+        words[0] |= levels << bit;
+        words[1] = levels >> 1 >> (63 - bit);
+        self.len += rows;
+    }
+
+    /// The bits, up to the end of the last word.
+    fn bytes(&self) -> &[u8] {
+        bytes_of(&self.words[..self.len.div_ceil(64)])
+    }
+}
+
+/// The bytes of the words of a bitmap.
+fn bytes_of(words: &[u64]) -> &[u8] {
+    // SAFETY: the memory of the words, which are little-endian on every target of the kernels.
+    unsafe { std::slice::from_raw_parts(words.as_ptr().cast(), size_of_val(words)) }
+}
+
+/// Pushes `count` rows, which have a value where their bits are set, from bit `offset` of `bits` on: run
+/// by run, or, where short runs follow each other and the sink has a way to, all of them at once.
+/// Returns how many of the rows have a value.
 #[inline]
 fn decode_bitmap_runs<T: Pushable>(
-    values: &[u8],
-    bit_offset: usize,
+    bits: &[u8],
+    offset: usize,
     count: usize,
     sink: &mut T,
-) -> ParquetResult<()> {
-    let mut remaining = count;
-    let mut pos = bit_offset;
-    let mut consecutive_true = 0usize;
-    let mut consecutive_false = 0usize;
-
-    // Handle unaligned start bits to reach byte boundary
-    let start_bit = pos & 7;
-    if start_bit != 0 {
-        let bits_in_byte = (8 - start_bit).min(remaining);
-        let byte = values[pos >> 3] >> start_bit;
-        for i in 0..bits_in_byte {
-            if (byte >> i) & 1 == 1 {
-                if consecutive_false > 0 {
-                    sink.push_nulls(consecutive_false)?;
-                    consecutive_false = 0;
-                }
-                consecutive_true += 1;
+) -> ParquetResult<usize> {
+    let end = offset + count;
+    let mut values = 0;
+    let mut pos = offset;
+    // the rows before `pos` that are not pushed yet: some with a value, or some without one
+    let (mut set, mut clear) = (0, 0);
+    while pos < end {
+        // the whole words that continue the run; `pos` is at a byte once there is one
+        if set + clear > 0 {
+            let (run, solid) = if set > 0 {
+                (&mut set, u64::MAX)
             } else {
-                if consecutive_true > 0 {
-                    sink.push_slice(consecutive_true)?;
-                    consecutive_true = 0;
-                }
-                consecutive_false += 1;
+                (&mut clear, 0)
+            };
+            while end - pos >= 64 && bits_from(bits, pos / 8) == solid {
+                *run += 64;
+                pos += 64;
+            }
+            if pos == end {
+                break;
             }
         }
-        pos += bits_in_byte;
-        remaining -= bits_in_byte;
-    }
-
-    // Process 8 bytes (64 bits) at a time
-    while remaining >= 64 && (pos >> 3) + 8 <= values.len() {
-        let word = unsafe { (values.as_ptr().add(pos >> 3) as *const u64).read_unaligned() };
-
-        if word == u64::MAX {
-            // All 64 bits set
-            if consecutive_false > 0 {
-                sink.push_nulls(consecutive_false)?;
-                consecutive_false = 0;
+        let (word, rows) = rows_at(bits, pos, end);
+        if T::SPREADS && has_many_runs(word) {
+            if set > 0 {
+                sink.push_slice(set)?;
+            } else if clear > 0 {
+                sink.push_nulls(clear)?;
             }
-            consecutive_true += 64;
-        } else if word == 0 {
-            // All 64 bits clear
-            if consecutive_true > 0 {
-                sink.push_slice(consecutive_true)?;
-                consecutive_true = 0;
-            }
-            consecutive_false += 64;
-        } else {
-            // Mixed: scan runs using trailing_ones/trailing_zeros
-            let mut w = word;
-            let mut bits_left = 64usize;
-            while bits_left > 0 {
-                if w & 1 == 1 {
-                    let ones = (w.trailing_ones() as usize).min(bits_left);
-                    if consecutive_false > 0 {
-                        sink.push_nulls(consecutive_false)?;
-                        consecutive_false = 0;
-                    }
-                    consecutive_true += ones;
-                    w >>= ones;
-                    bits_left -= ones;
-                } else {
-                    let zeros = if w == 0 {
-                        bits_left
-                    } else {
-                        (w.trailing_zeros() as usize).min(bits_left)
-                    };
-                    if consecutive_true > 0 {
-                        sink.push_slice(consecutive_true)?;
-                        consecutive_true = 0;
-                    }
-                    consecutive_false += zeros;
-                    w >>= zeros;
-                    bits_left -= zeros;
-                }
-            }
+            let rows = sparse_rows_at(bits, pos, end);
+            sink.push_sparse(rows, Values::Next(rows.values))?;
+            values += set + rows.values;
+            (set, clear) = (0, 0);
+            pos += rows.len;
+            continue;
         }
-        pos += 64;
-        remaining -= 64;
-    }
-
-    // Process remaining full bytes
-    while remaining >= 8 {
-        let byte = values[pos >> 3];
-        if byte == 0xFF {
-            if consecutive_false > 0 {
-                sink.push_nulls(consecutive_false)?;
-                consecutive_false = 0;
-            }
-            consecutive_true += 8;
-        } else if byte == 0 {
-            if consecutive_true > 0 {
-                sink.push_slice(consecutive_true)?;
-                consecutive_true = 0;
-            }
-            consecutive_false += 8;
-        } else {
-            for i in 0..8 {
-                if (byte >> i) & 1 == 1 {
-                    if consecutive_false > 0 {
-                        sink.push_nulls(consecutive_false)?;
-                        consecutive_false = 0;
-                    }
-                    consecutive_true += 1;
-                } else {
-                    if consecutive_true > 0 {
-                        sink.push_slice(consecutive_true)?;
-                        consecutive_true = 0;
-                    }
-                    consecutive_false += 1;
+        pos += rows;
+        let (mut word, mut left) = (word, rows);
+        while left > 0 {
+            // the bits behind the rows are clear
+            let length = if word & 1 != 0 {
+                if clear > 0 {
+                    sink.push_nulls(clear)?;
+                    clear = 0;
                 }
-            }
-        }
-        pos += 8;
-        remaining -= 8;
-    }
-
-    // Handle remaining bits
-    if remaining > 0 {
-        let byte = values[pos >> 3];
-        for i in 0..remaining {
-            if (byte >> i) & 1 == 1 {
-                if consecutive_false > 0 {
-                    sink.push_nulls(consecutive_false)?;
-                    consecutive_false = 0;
-                }
-                consecutive_true += 1;
+                let length = word.trailing_ones() as usize;
+                set += length;
+                length
             } else {
-                if consecutive_true > 0 {
-                    sink.push_slice(consecutive_true)?;
-                    consecutive_true = 0;
+                if set > 0 {
+                    sink.push_slice(set)?;
+                    values += set;
+                    set = 0;
                 }
-                consecutive_false += 1;
-            }
+                let length = (word.trailing_zeros() as usize).min(left);
+                clear += length;
+                length
+            };
+            left -= length;
+            word = word.unbounded_shr(length as u32);
         }
     }
-
-    // Flush remaining runs
-    if consecutive_true > 0 {
-        sink.push_slice(consecutive_true)?;
+    if set > 0 {
+        sink.push_slice(set)?;
+    } else if clear > 0 {
+        sink.push_nulls(clear)?;
     }
-    if consecutive_false > 0 {
-        sink.push_nulls(consecutive_false)?;
-    }
+    Ok(values + set)
+}
 
-    Ok(())
+/// How many rows between two words with many runs are not worth an end of the rows pushed at once.
+const SPARSE_GAP: usize = 128;
+
+/// The rows from bit `pos` on, up to the last word with many runs before a gap or before `end`. The
+/// first word has many runs.
+fn sparse_rows_at(bits: &[u8], pos: usize, end: usize) -> SparseRows<'_> {
+    let mut sparse = SparseRows { bits, offset: pos, len: 0, values: 0 };
+    let (mut at, mut values) = (pos, 0);
+    while at < end && at - (pos + sparse.len) <= SPARSE_GAP {
+        let (word, rows) = rows_at(bits, at, end);
+        at += rows;
+        values += word.count_ones() as usize;
+        if has_many_runs(word) {
+            (sparse.len, sparse.values) = (at - pos, values);
+        }
+    }
+    sparse
+}
+
+/// The bits of the rows from bit `pos` on, up to `end` and to the end of the 64 bits from the byte of
+/// `pos` on, and how many rows they are. The other bits are clear.
+#[inline(always)]
+pub(crate) fn rows_at(bits: &[u8], pos: usize, end: usize) -> (u64, usize) {
+    let rows = (64 - pos % 8).min(end - pos);
+    let word = bits_from(bits, pos / 8) >> (pos % 8);
+    (word & (u64::MAX >> (64 - rows)), rows)
+}
+
+/// Whether more than two runs start in the rows of a word. To push the runs one by one then costs more
+/// than to push all the values and spread them.
+#[inline(always)]
+fn has_many_runs(word: u64) -> bool {
+    let starts = word ^ word << 1;
+    let others = starts & starts.wrapping_sub(1);
+    others & others.wrapping_sub(1) != 0
 }
 
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::while_let_on_iterator)]
 pub(super) fn decode_page0_filtered<T: Pushable, const FILL_NULLS: bool>(
     page: &DataPage,
     page_row_start: usize,
@@ -2860,125 +3238,93 @@ pub(super) fn decode_page0_filtered<T: Pushable, const FILL_NULLS: bool>(
     sink: &mut T,
 ) -> ParquetResult<()> {
     if FILL_NULLS {
-        let output_count = row_hi - row_lo;
-        sink.reserve(output_count)?;
-
-        if rows_filter.is_empty() {
-            sink.push_nulls(output_count)?;
-            return Ok(());
-        }
+        fill_page_rows(
+            page,
+            page_row_start,
+            page_row_count,
+            row_group_lo,
+            row_lo,
+            row_hi,
+            rows_filter,
+            sink,
+        )
     } else {
-        if rows_filter.is_empty() {
-            return Ok(());
-        }
-        sink.reserve(rows_filter.len())?;
+        // the row that the filter names when it means the first row of the page
+        let first_row = page_row_start as i64 - row_group_lo as i64;
+        pack_page_rows(page, page_row_count, first_row, rows_filter, sink)
+    }
+}
+
+/// Pushes rows `[row_lo, row_hi)` of a page: the value of each row that `rows_filter` names,
+/// ascending, and a NULL for the others. `page_row_start` is the first row of the page.
+#[allow(clippy::too_many_arguments)]
+fn fill_page_rows<T: Pushable>(
+    page: &DataPage,
+    page_row_start: usize,
+    page_row_count: usize,
+    row_group_lo: usize,
+    row_lo: usize,
+    row_hi: usize,
+    rows_filter: &[i64],
+    sink: &mut T,
+) -> ParquetResult<()> {
+    let output_count = row_hi - row_lo;
+    sink.reserve(output_count)?;
+    if rows_filter.is_empty() {
+        sink.push_nulls(output_count)?;
+        return Ok(());
     }
 
     let mut filter_idx = 0usize;
     let filter_len = rows_filter.len();
     let mut output_row = row_lo;
 
-    let iter = decode_null_bitmap(page, page_row_count)?;
-    if let Some(iter) = iter {
+    if let Some(levels) = definition_levels(page)? {
         let mut current_row = 0usize;
+        let mut runs = NullRuns::new(levels, LevelPosition::default())?;
 
-        for run in iter {
-            let run = run?;
+        while let Some((_, run)) = runs.next(row_hi)? {
             match run {
                 HybridEncoded::Bitmap(values, length) => {
-                    let run_start_pos = page_row_start + current_row;
                     let run_end_in_page = current_row + length;
-
-                    if FILL_NULLS {
-                        if run_end_in_page <= row_lo {
-                            sink.skip(count_ones_in_bitmap(values, 0, length))?;
-                            current_row += length;
-                            continue;
-                        }
-                        if current_row >= row_hi {
-                            break;
-                        }
-                    } else {
-                        if filter_idx >= filter_len {
-                            return Ok(());
-                        }
-                        let run_end_pos = run_start_pos + length;
-                        if (rows_filter[filter_idx] as usize + row_group_lo) >= run_end_pos {
-                            sink.skip(count_ones_in_bitmap(values, 0, length))?;
-                            current_row += length;
-                            continue;
-                        }
+                    if run_end_in_page <= row_lo {
+                        sink.skip(count_ones_in_bitmap(values, 0, length))?;
+                        current_row += length;
+                        continue;
                     }
+                    let mut bit_offset = row_lo.saturating_sub(current_row);
+                    sink.skip(count_ones_in_bitmap(values, 0, bit_offset))?;
 
-                    let mut bit_offset = if FILL_NULLS && current_row < row_lo {
-                        let skip_bits = row_lo - current_row;
-                        sink.skip(count_ones_in_bitmap(values, 0, skip_bits))?;
-                        skip_bits
-                    } else {
-                        0usize
-                    };
-
-                    if FILL_NULLS {
-                        while output_row < row_hi && (current_row + bit_offset) < run_end_in_page {
-                            let abs_row = page_row_start + current_row + bit_offset;
-                            while filter_idx < filter_len
-                                && (rows_filter[filter_idx] as usize + row_group_lo) < abs_row
-                            {
-                                filter_idx += 1;
-                            }
-                            let gap = if filter_idx < filter_len {
-                                (rows_filter[filter_idx] as usize + row_group_lo) - abs_row
-                            } else {
-                                row_hi - output_row
-                            };
-                            let bulk = gap
-                                .min(row_hi - output_row)
-                                .min(run_end_in_page - (current_row + bit_offset));
-                            if bulk > 0 {
-                                sink.skip(count_ones_in_bitmap(values, bit_offset, bulk))?;
-                                sink.push_nulls(bulk)?;
-                                bit_offset += bulk;
-                                output_row += bulk;
-                                continue;
-                            }
-                            if get_bit_at(values, bit_offset) {
-                                sink.push()?;
-                            } else {
-                                sink.push_null()?;
-                            }
+                    while output_row < row_hi && (current_row + bit_offset) < run_end_in_page {
+                        let abs_row = page_row_start + current_row + bit_offset;
+                        while filter_idx < filter_len
+                            && (rows_filter[filter_idx] as usize + row_group_lo) < abs_row
+                        {
                             filter_idx += 1;
-                            bit_offset += 1;
-                            output_row += 1;
                         }
-                    } else {
-                        while filter_idx < filter_len {
-                            let target_offset =
-                                (rows_filter[filter_idx] as usize + row_group_lo) - run_start_pos;
-                            if target_offset >= length {
-                                break;
-                            }
-
-                            if bit_offset < target_offset {
-                                sink.skip(count_ones_in_bitmap(
-                                    values,
-                                    bit_offset,
-                                    target_offset - bit_offset,
-                                ))?;
-                                bit_offset = target_offset;
-                            }
-
-                            if get_bit_at(values, bit_offset) {
-                                sink.push()?;
-                            } else {
-                                sink.push_null()?;
-                            }
-                            filter_idx += 1;
-                            bit_offset += 1;
+                        let gap = if filter_idx < filter_len {
+                            (rows_filter[filter_idx] as usize + row_group_lo) - abs_row
+                        } else {
+                            row_hi - output_row
+                        };
+                        let bulk = gap
+                            .min(row_hi - output_row)
+                            .min(run_end_in_page - (current_row + bit_offset));
+                        if bulk > 0 {
+                            sink.skip(count_ones_in_bitmap(values, bit_offset, bulk))?;
+                            sink.push_nulls(bulk)?;
+                            bit_offset += bulk;
+                            output_row += bulk;
+                            continue;
                         }
-
-                        if filter_idx >= filter_len {
-                            return Ok(());
+                        if get_bit_at(values, bit_offset) {
+                            sink.push()?;
+                        } else {
+                            sink.push_null()?;
                         }
+                        filter_idx += 1;
+                        bit_offset += 1;
+                        output_row += 1;
                     }
 
                     if bit_offset < length {
@@ -2988,260 +3334,400 @@ pub(super) fn decode_page0_filtered<T: Pushable, const FILL_NULLS: bool>(
                             length - bit_offset,
                         ))?;
                     }
-
                     current_row += length;
                 }
                 HybridEncoded::Repeated(is_set, length) => {
-                    let run_start_pos = page_row_start + current_row;
                     let run_end_in_page = current_row + length;
-
-                    if FILL_NULLS {
-                        if run_end_in_page <= row_lo {
-                            if is_set {
-                                sink.skip(length)?;
-                            }
-                            current_row += length;
-                            continue;
+                    if run_end_in_page <= row_lo {
+                        if is_set {
+                            sink.skip(length)?;
                         }
-                        if current_row >= row_hi {
-                            break;
-                        }
-                    } else {
-                        if filter_idx >= filter_len {
-                            return Ok(());
-                        }
-                        let run_end_pos = run_start_pos + length;
-                        if (rows_filter[filter_idx] as usize + row_group_lo) >= run_end_pos {
-                            if is_set {
-                                sink.skip(length)?;
-                            }
-                            current_row += length;
-                            continue;
-                        }
+                        current_row += length;
+                        continue;
+                    }
+                    let mut row_offset = row_lo.saturating_sub(current_row);
+                    if is_set {
+                        sink.skip(row_offset)?;
                     }
 
-                    let mut row_offset = if FILL_NULLS && current_row < row_lo {
-                        let skip_rows = row_lo - current_row;
+                    while output_row < row_hi && (current_row + row_offset) < run_end_in_page {
+                        let abs_row = page_row_start + current_row + row_offset;
+                        while filter_idx < filter_len
+                            && (rows_filter[filter_idx] as usize + row_group_lo) < abs_row
+                        {
+                            filter_idx += 1;
+                        }
+                        let gap = if filter_idx < filter_len {
+                            (rows_filter[filter_idx] as usize + row_group_lo) - abs_row
+                        } else {
+                            row_hi - output_row
+                        };
+                        let bulk = gap
+                            .min(row_hi - output_row)
+                            .min(run_end_in_page - (current_row + row_offset));
+                        if bulk > 0 {
+                            if is_set {
+                                sink.skip(bulk)?;
+                            }
+                            sink.push_nulls(bulk)?;
+                            row_offset += bulk;
+                            output_row += bulk;
+                            continue;
+                        }
                         if is_set {
-                            sink.skip(skip_rows)?;
+                            sink.push()?;
+                        } else {
+                            sink.push_null()?;
                         }
-                        skip_rows
-                    } else {
-                        0usize
-                    };
-
-                    if FILL_NULLS {
-                        while output_row < row_hi && (current_row + row_offset) < run_end_in_page {
-                            let abs_row = page_row_start + current_row + row_offset;
-                            while filter_idx < filter_len
-                                && (rows_filter[filter_idx] as usize + row_group_lo) < abs_row
-                            {
-                                filter_idx += 1;
-                            }
-                            let gap = if filter_idx < filter_len {
-                                (rows_filter[filter_idx] as usize + row_group_lo) - abs_row
-                            } else {
-                                row_hi - output_row
-                            };
-                            let bulk = gap
-                                .min(row_hi - output_row)
-                                .min(run_end_in_page - (current_row + row_offset));
-                            if bulk > 0 {
-                                if is_set {
-                                    sink.skip(bulk)?;
-                                }
-                                sink.push_nulls(bulk)?;
-                                row_offset += bulk;
-                                output_row += bulk;
-                                continue;
-                            }
-                            if is_set {
-                                sink.push()?;
-                            } else {
-                                sink.push_null()?;
-                            }
-                            filter_idx += 1;
-                            row_offset += 1;
-                            output_row += 1;
-                        }
-                    } else {
-                        while filter_idx < filter_len {
-                            let target_offset =
-                                (rows_filter[filter_idx] as usize + row_group_lo) - run_start_pos;
-
-                            if target_offset >= length {
-                                break;
-                            }
-
-                            if is_set && row_offset < target_offset {
-                                sink.skip(target_offset - row_offset)?;
-                            }
-                            row_offset = target_offset;
-
-                            if is_set {
-                                sink.push()?;
-                            } else {
-                                sink.push_null()?;
-                            }
-                            filter_idx += 1;
-                            row_offset += 1;
-                        }
-
-                        if filter_idx >= filter_len {
-                            return Ok(());
-                        }
+                        filter_idx += 1;
+                        row_offset += 1;
+                        output_row += 1;
                     }
 
                     if is_set && row_offset < length {
                         sink.skip(length - row_offset)?;
                     }
-
                     current_row += length;
                 }
             };
         }
     } else {
         // No null bitmap - all values are non-null
-        if FILL_NULLS {
-            let mut page_row = row_lo;
-            sink.skip(row_lo)?;
+        let mut page_row = row_lo;
+        sink.skip(row_lo)?;
 
-            while output_row < row_hi {
-                let abs_row = page_row_start + page_row;
-                while filter_idx < filter_len
-                    && (rows_filter[filter_idx] as usize + row_group_lo) < abs_row
-                {
-                    filter_idx += 1;
-                }
-                let gap = if filter_idx < filter_len {
-                    (rows_filter[filter_idx] as usize + row_group_lo) - abs_row
-                } else {
-                    row_hi - output_row
-                };
-                let bulk = gap.min(row_hi - output_row);
-                if bulk > 0 {
-                    sink.skip(bulk)?;
-                    sink.push_nulls(bulk)?;
-                    page_row += bulk;
-                    output_row += bulk;
-                    continue;
-                }
-                sink.push()?;
+        while output_row < row_hi {
+            let abs_row = page_row_start + page_row;
+            while filter_idx < filter_len
+                && (rows_filter[filter_idx] as usize + row_group_lo) < abs_row
+            {
                 filter_idx += 1;
-                page_row += 1;
-                output_row += 1;
             }
-
-            if page_row < page_row_count {
-                sink.skip(page_row_count - page_row)?;
+            let gap = if filter_idx < filter_len {
+                (rows_filter[filter_idx] as usize + row_group_lo) - abs_row
+            } else {
+                row_hi - output_row
+            };
+            let bulk = gap.min(row_hi - output_row);
+            if bulk > 0 {
+                sink.skip(bulk)?;
+                sink.push_nulls(bulk)?;
+                page_row += bulk;
+                output_row += bulk;
+                continue;
             }
-        } else {
-            let mut i = 0usize;
-            let mut prev_row_end = 0usize;
+            sink.push()?;
+            filter_idx += 1;
+            page_row += 1;
+            output_row += 1;
+        }
 
-            while i < filter_len {
-                let first_row = rows_filter[i] as usize + row_group_lo - page_row_start;
-                if first_row >= page_row_count {
-                    break;
-                }
-
-                let mut consecutive = 1usize;
-                while i + consecutive < filter_len {
-                    let curr = rows_filter[i + consecutive - 1] as usize;
-                    let next = rows_filter[i + consecutive] as usize;
-                    if next != curr + 1 {
-                        break;
-                    }
-                    let next_row = next + row_group_lo - page_row_start;
-                    if next_row >= page_row_count {
-                        break;
-                    }
-                    consecutive += 1;
-                }
-
-                sink.skip(first_row - prev_row_end)?;
-                sink.push_slice(consecutive)?;
-                prev_row_end = first_row + consecutive;
-                i += consecutive;
-            }
-
-            if prev_row_end < page_row_count {
-                sink.skip(page_row_count - prev_row_end)?;
-            }
+        if page_row < page_row_count {
+            sink.skip(page_row_count - page_row)?;
         }
     }
     Ok(())
 }
 
-#[inline]
-fn count_ones_in_bitmap(values: &[u8], offset: usize, length: usize) -> usize {
-    let byte_idx = offset >> 3;
-    let start_bit = offset & 7;
+/// Pushes the rows of a page that `rows` names, ascending, and nothing for the others. `first_row`
+/// is the first row of the page.
+fn pack_page_rows<T: Pushable>(
+    page: &DataPage,
+    page_row_count: usize,
+    first_row: i64,
+    rows: &[i64],
+    sink: &mut T,
+) -> ParquetResult<()> {
+    let page_end = first_row.saturating_add(page_row_count as i64);
+    let (Some(&first), Some(&last)) = (rows.first(), rows.last()) else {
+        return Ok(());
+    };
+    // negative where a row is, or does not follow the one before it: only with a negative row can the
+    // difference wrap
+    let mut sign = first;
+    for pair in rows.array_windows::<2>() {
+        sign |= pair[1].wrapping_sub(pair[0]).wrapping_sub(1) | pair[1];
+    }
+    if sign < 0 || first < first_row || last >= page_end {
+        check_rows(rows, first_row, page_end)?;
+    }
+    sink.reserve(rows.len())?;
+    let row_hi = (last - first_row) as usize + 1;
+    let start = page.start((first - first_row) as usize);
+    sink.resume(start.values)?;
+    // the values that the sink is behind
+    let mut read = start.values.values;
+    let Some(levels) = definition_levels(page)? else {
+        push_run_rows(rows, first_row, row_hi, 0, &mut read, sink)?;
+        page.stop(row_hi, || (LevelPosition::default(), sink.position(read)));
+        return Ok(());
+    };
+    let mut runs = NullRuns::new(levels, start.levels)?;
+    let mut merged = None;
+    let mut rows = rows;
+    // the values of the rows before the run
+    let mut values = start.levels.values;
+    // the values behind the last row stay encoded
+    while let Some((run_row, run)) = runs.next_merged(row_hi, &mut merged)? {
+        let run_row = first_row + run_row as i64;
+        let pushed = match run {
+            HybridEncoded::Bitmap(bits, length) => {
+                let (pushed, run_values) =
+                    push_bitmap_rows(rows, run_row, bits, length, values, &mut read, sink)?;
+                values += run_values;
+                pushed
+            }
+            HybridEncoded::Repeated(true, length) => {
+                let pushed = push_run_rows(rows, run_row, length, values, &mut read, sink)?;
+                values += length;
+                pushed
+            }
+            HybridEncoded::Repeated(false, length) => {
+                let nulls = rows_of_run(rows, run_row, length).len();
+                if nulls > 0 {
+                    sink.push_nulls(nulls)?;
+                }
+                nulls
+            }
+        };
+        rows = &rows[pushed..];
+    }
+    page.stop(row_hi, || (runs.stop(row_hi, values), sink.position(read)));
+    Ok(())
+}
 
-    match length {
-        0 => 0,
-        1 => {
-            let byte = unsafe { *values.get_unchecked(byte_idx) };
-            ((byte >> start_bit) & 1) as usize
+/// An error unless the rows ascend within `[first_row, page_end)`.
+#[cold]
+fn check_rows(rows: &[i64], first_row: i64, page_end: i64) -> ParquetResult<()> {
+    let mut min_row = first_row;
+    for &row in rows {
+        if row < min_row || row >= page_end {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "row filter index {} is out of ascending page bounds [{}..{})",
+                row,
+                min_row,
+                page_end
+            ));
         }
-        2 => {
-            let byte = unsafe { *values.get_unchecked(byte_idx) };
-            if start_bit <= 6 {
-                let two_bits = (byte >> start_bit) & 0b11;
-                ((two_bits & 1) + (two_bits >> 1)) as usize
-            } else {
-                let first = (byte >> 7) & 1;
-                let second = unsafe { *values.get_unchecked(byte_idx + 1) } & 1;
-                (first + second) as usize
-            }
-        }
-        3..=8 => {
-            let byte = unsafe { *values.get_unchecked(byte_idx) };
-            let end_bit = start_bit + length;
-            if end_bit <= 8 {
-                let mask = ((1u16 << length) - 1) << start_bit;
-                (byte & mask as u8).count_ones() as usize
-            } else {
-                let first_mask = 0xFFu8 << start_bit;
-                let mut count = (byte & first_mask).count_ones() as usize;
-                let second_bits = length - (8 - start_bit);
-                let second_mask = (1u8 << second_bits) - 1;
-                count += (unsafe { *values.get_unchecked(byte_idx + 1) } & second_mask).count_ones()
-                    as usize;
-                count
-            }
-        }
-        _ => {
-            let mut count = 0usize;
-            let mut bit_pos = offset;
-            let end_pos = offset + length;
+        min_row = row + 1;
+    }
+    Ok(())
+}
 
-            // Handle unaligned start
-            if start_bit != 0 {
-                let bits_in_first_byte = 8 - start_bit;
-                let mask = 0xFFu8 << start_bit;
-                count += (unsafe { *values.get_unchecked(byte_idx) } & mask).count_ones() as usize;
-                bit_pos += bits_in_first_byte;
-            }
+/// Pushes the values of the first of `rows` that lie in a run of `length` rows without a NULL,
+/// whose first one is `run_row` and has value `run_value` of the page, and returns how many of the
+/// rows do. The sink is behind `read` values.
+#[inline(always)]
+fn push_run_rows<T: Pushable>(
+    rows: &[i64],
+    run_row: i64,
+    length: usize,
+    run_value: usize,
+    read: &mut usize,
+    sink: &mut T,
+) -> ParquetResult<usize> {
+    let rows = rows_of_run(rows, run_row, length);
+    let Some(&last) = rows.last() else {
+        return Ok(0);
+    };
+    // the rows number the values: the one that the sink reads next has the number of this row
+    let next = run_row + *read as i64 - run_value as i64;
+    sink.push_values(Values::Numbers { numbers: rows, next })?;
+    *read = run_value + (last - run_row) as usize + 1;
+    Ok(rows.len())
+}
 
-            // Handle full bytes
-            let full_byte_start = bit_pos >> 3;
-            let full_byte_end = end_pos >> 3;
-            for &b in &values[full_byte_start..full_byte_end] {
-                count += b.count_ones() as usize;
-            }
+/// The first of `rows` that lie in a run of `length` rows whose first one is `run_row`.
+#[inline(always)]
+fn rows_of_run(rows: &[i64], run_row: i64, length: usize) -> &[i64] {
+    let end = run_row + length as i64;
+    match rows.last() {
+        Some(&last) if last >= end => &rows[..rows.partition_point(|&row| row < end)],
+        _ => rows,
+    }
+}
 
-            // Handle remaining bits
-            let remaining = end_pos & 7;
-            if remaining > 0 {
-                let mask = (1u8 << remaining) - 1;
-                count +=
-                    (unsafe { *values.get_unchecked(full_byte_end) } & mask).count_ones() as usize;
-            }
+/// How many rows of a filter [`push_bitmap_rows`] pushes at once.
+const FILTER_ROWS: usize = 256;
 
-            count
+/// [`push_run_rows`] for a run whose rows have a value where their bit is set, and NULL elsewhere.
+/// Returns the values of the run too.
+fn push_bitmap_rows<T: Pushable>(
+    rows: &[i64],
+    run_row: i64,
+    bits: &[u8],
+    length: usize,
+    run_value: usize,
+    read: &mut usize,
+    sink: &mut T,
+) -> ParquetResult<(usize, usize)> {
+    let rows = rows_of_run(rows, run_row, length);
+    let tier = Tier::detect();
+    let mut numbers = [MaybeUninit::uninit(); FILTER_ROWS];
+    let mut is_set = [0u64; FILTER_ROWS / 64];
+    let mut rank = BitRank::new(bits);
+    for rows in rows.chunks(FILTER_ROWS) {
+        let task = NumberValues {
+            rows,
+            run_row,
+            run_value,
+            rank: &mut rank,
+            numbers: &mut numbers,
+            is_set: &mut is_set,
+        };
+        let values = dispatch(tier, task);
+        let sparse = SparseRows {
+            bits: bytes_of(&is_set),
+            offset: 0,
+            len: rows.len(),
+            values,
+        };
+        // SAFETY: the task wrote as many.
+        let numbers = unsafe { numbers[..values].assume_init_ref() };
+        sink.push_sparse(sparse, Values::Numbers { numbers, next: *read as i64 })?;
+        if let Some(&last) = numbers.last() {
+            *read = last as usize + 1;
         }
     }
+    let run_values = rank.values + count_ones_in_bitmap(bits, rank.row, length - rank.row);
+    Ok((rows.len(), run_values))
+}
+
+/// A word of a bitmap, the first row of its bits, and the set bits before it.
+#[derive(Clone, Copy)]
+struct BitRank<'a> {
+    word: u64,
+    row: usize,
+    values: usize,
+    /// The bitmap behind the word.
+    rest: &'a [u8],
+}
+
+impl<'a> BitRank<'a> {
+    fn new(bits: &'a [u8]) -> Self {
+        let mut rank = Self { word: 0, row: 0, values: 0, rest: bits };
+        rank.read();
+        rank
+    }
+
+    /// Reads the next word, the bits behind the end of the bitmap clear.
+    #[inline(always)]
+    fn read(&mut self) {
+        (self.word, self.rest) = match self.rest.split_first_chunk::<8>() {
+            Some((word, rest)) => (u64::from_le_bytes(*word), rest),
+            None => (last_bits(self.rest), &[][..]),
+        };
+    }
+
+    /// Goes on to the next word.
+    #[inline(always)]
+    fn advance(&mut self) {
+        self.values += self.word.count_ones() as usize;
+        self.row += 64;
+        self.read();
+    }
+}
+
+/// Finds the values of up to [`FILTER_ROWS`] rows of a bit-packed run of definition levels: sets the
+/// bits of the rows that have one, writes their numbers in the page, and returns how many they are. A
+/// task of a tier, since x86-64 counts bits in one instruction only with AVX2.
+struct NumberValues<'a, 'b> {
+    rows: &'a [i64],
+    run_row: i64,
+    run_value: usize,
+    rank: &'a mut BitRank<'b>,
+    numbers: &'a mut [MaybeUninit<i64>; FILTER_ROWS],
+    is_set: &'a mut [u64; FILTER_ROWS / 64],
+}
+
+impl SimdTask for NumberValues<'_, '_> {
+    type Output = usize;
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) -> usize {
+        let Self { rows, run_row, run_value, rank, numbers, is_set } = self;
+        let numbers = numbers.as_mut_ptr() as *mut i64;
+        // a copy, which stays in registers
+        let mut at_word = *rank;
+        let mut count = 0;
+        for (rows, bits) in rows.chunks(64).zip(is_set) {
+            let last = rows[rows.len() - 1];
+            let mut at = 0;
+            // the levels of the rows, that of the last one lowest
+            let mut levels = 0;
+            loop {
+                // the rows of a word of the bitmap: its last one, and the value before its first one
+                let word = at_word.word;
+                let word_last = run_row + at_word.row as i64 + 63;
+                let before = (run_value + at_word.values) as i64 - 1;
+                let mut take = |row: i64| {
+                    // the levels of the word up to this row, which has the highest one
+                    let word = word << ((word_last - row) as u32 % 64);
+                    // SAFETY: `count` is less than the rows, which are no more than there are numbers.
+                    unsafe { *numbers.add(count) = before + word.count_ones() as i64 };
+                    count += (word >> 63) as usize;
+                    levels = levels << 1 | word >> 63;
+                };
+                if last <= word_last {
+                    rows[at..].iter().for_each(|&row| take(row));
+                    break;
+                }
+                loop {
+                    // SAFETY: the last of the rows, at the latest, ends the loop.
+                    let row = unsafe { *rows.get_unchecked(at) };
+                    if row > word_last {
+                        break;
+                    }
+                    take(row);
+                    at += 1;
+                }
+                at_word.advance();
+            }
+            *bits = (levels << (64 - rows.len())).reverse_bits();
+        }
+        *rank = at_word;
+        count
+    }
+}
+
+/// The 64 bits of a bitmap from byte `at` on, those behind its end clear.
+#[inline(always)]
+fn bits_from(bits: &[u8], at: usize) -> u64 {
+    match bits.get(at..).and_then(|bytes| bytes.first_chunk::<8>()) {
+        Some(word) => u64::from_le_bytes(*word),
+        None => last_bits(bits.get(at..).unwrap_or_default()),
+    }
+}
+
+/// The bits of fewer than 8 bytes, and clear ones behind them.
+#[cold]
+fn last_bits(bytes: &[u8]) -> u64 {
+    let mut word = [0; 8];
+    word[..bytes.len()].copy_from_slice(bytes);
+    u64::from_le_bytes(word)
+}
+
+/// How many of the `count` bits from bit `offset` on are set.
+#[inline]
+fn count_ones_in_bitmap(bits: &[u8], offset: usize, count: usize) -> usize {
+    let end = offset + count;
+    let ones = |pos| match pos < end {
+        true => rows_at(bits, pos, end).0.count_ones() as usize,
+        false => 0,
+    };
+    let first = ones(offset);
+    // the end, or a byte 57 to 64 bits on
+    let pos = offset + 64 - offset % 8;
+    if pos >= end {
+        return first;
+    }
+    let (words, _) = bits[pos / 8..end / 8].as_chunks::<8>();
+    let whole: u64 = words
+        .iter()
+        .map(|word| u64::from_le_bytes(*word).count_ones() as u64)
+        .sum();
+    first + whole as usize + ones(pos + 64 * words.len())
 }
 
 #[inline]
@@ -3254,62 +3740,27 @@ fn get_bit_at(values: &[u8], bit_offset: usize) -> bool {
         .is_some_and(|byte| (byte >> bit_idx) & 1 == 1)
 }
 
-fn decode_null_bitmap<'a>(
-    page: &DataPage<'a>,
-    count: usize,
-) -> ParquetResult<Option<HybridDecoderBitmapIter<'a>>> {
-    let nc = page.header.null_count();
-    if nc == Some(0) {
+/// The definition levels of a page that may hold NULLs, or None when all its rows have a value.
+fn definition_levels<'a>(page: &DataPage<'a>) -> ParquetResult<Option<&'a [u8]>> {
+    if page.header.null_count() == Some(0) {
         return Ok(None);
     }
-
-    let def_levels = split_buffer(page)?.1;
-    if def_levels.is_empty() {
-        return Ok(None);
-    }
-
-    let iter = hybrid_rle::Decoder::new(def_levels, 1);
-    let iter = HybridDecoderBitmapIter::new(iter, count);
-    Ok(Some(iter))
+    let levels = split_buffer(page)?.1;
+    Ok((!levels.is_empty()).then_some(levels))
 }
 
-/// Sizes `buffer` to hold a `size`-byte decompressed page using a fallible
-/// reservation, returning a clean error instead of aborting the process when the
-/// allocation fails.
+/// Makes room in `buffer` for a page of `size` bytes, or fails with a clean error where the
+/// allocation would abort the process.
 ///
-/// `size` is the page header's `uncompressed_page_size`. It is attacker-controlled
-/// up to `i32::MAX` and, unlike `compressed_page_size`, is NOT bounded by
-/// `max_page_size` on the read path: `max_page_size` is the compressed
-/// column-chunk size, and a highly compressible page can legitimately decompress
-/// to more than that, so the size cannot be range-checked up front. A plain
-/// `Vec::resize` aborts the JVM over JNI on allocation failure; `try_reserve`
-/// turns a decompression-bomb header into a recoverable out-of-memory error while
-/// still decoding any page that genuinely fits in memory. Every reachable `size`
-/// is `<= i32::MAX`, so a failure here is always an allocation shortfall, never a
-/// malformed layout: classifying it `OutOfMemory` lets a caller retry on transient
-/// memory pressure instead of treating the page as corrupt.
+/// `size` comes from the page header, which may claim up to `i32::MAX`: the bytes that a page has in
+/// the file do not bound it, since a page of equal values compresses to almost nothing. A failure is
+/// therefore a shortage of memory, which a caller may retry, and not a malformed page.
 ///
-/// The sizing is grow-only and deliberately does not `clear()`: callers thread one
-/// buffer through every page of a file, so clearing would force `resize` to memset
-/// the whole page on every call only for the decompressor to overwrite it. Growing
-/// in place zeros just the delta a larger page adds beyond the previous one. A
-/// malformed page whose codec under-fills the buffer (Snappy/LZ4 do not check the
-/// fill) thus keeps stale bytes from an earlier page of the same file in its tail;
-/// a caller needing a zeroed tail must `clear()` first (see
-/// `decompress_varchar_slice_dict`).
-pub(super) fn resize_decompress_buffer(
-    buffer: &mut Vec<u8>,
-    size: usize,
-    exact: bool,
-) -> ParquetResult<()> {
-    if size > buffer.len() {
-        let additional = size - buffer.len();
-        let reserved = if exact {
-            buffer.try_reserve_exact(additional)
-        } else {
-            buffer.try_reserve(additional)
-        };
-        reserved.map_err(|_| {
+/// A buffer that is too small goes before the new one comes: it holds nothing but an earlier page.
+fn make_page_room(buffer: &mut Vec<u8>, size: usize) -> ParquetResult<()> {
+    if size > buffer.capacity() {
+        *buffer = Vec::new();
+        buffer.try_reserve_exact(size).map_err(|_| {
             fmt_err!(
                 OutOfMemory(None),
                 "cannot allocate {} bytes for a decompressed page",
@@ -3317,7 +3768,85 @@ pub(super) fn resize_decompress_buffer(
             )
         })?;
     }
-    buffer.resize(size, 0);
+    Ok(())
+}
+
+/// Makes `buffer` a copy of `page`.
+pub(super) fn copy_page(page: &[u8], buffer: &mut Vec<u8>) -> ParquetResult<()> {
+    make_page_room(buffer, page.len())?;
+    buffer.clear();
+    buffer.extend_from_slice(page);
+    Ok(())
+}
+
+/// Makes `buffer` the `size` bytes of a page: `levels`, which a page may store uncompressed before
+/// its values, and `values` decompressed. A page that has fewer or more bytes is an error, which
+/// leaves the buffer empty.
+pub(super) fn decompress_page(
+    compression: Compression,
+    levels: &[u8],
+    values: &[u8],
+    size: usize,
+    buffer: &mut Vec<u8>,
+) -> ParquetResult<()> {
+    make_page_room(buffer, size)?;
+    if compression == Compression::Lz4Raw && size > levels.len() {
+        return decompress_lz4_page(levels, values, size, buffer);
+    }
+    parquet2::compression::decompress_page(compression, levels, values, size, buffer)?;
+    Ok(())
+}
+
+/// `decompress_page()` for the codec of the parquet files that QuestDB writes by default. The
+/// decoder gets the memory of the page as a pointer, so nobody has to zero it first.
+fn decompress_lz4_page(
+    levels: &[u8],
+    values: &[u8],
+    size: usize,
+    buffer: &mut Vec<u8>,
+) -> ParquetResult<()> {
+    buffer.clear();
+    buffer.extend_from_slice(levels);
+    let output = &mut buffer.spare_capacity_mut()[..size - levels.len()];
+    let (Ok(values_size), Ok(output_size)) =
+        (i32::try_from(values.len()), i32::try_from(output.len()))
+    else {
+        buffer.clear();
+        return Err(fmt_err!(
+            Layout,
+            "lz4: a page of {} bytes is too large",
+            size
+        ));
+    };
+    // SAFETY: the decoder reads the `values_size` bytes of `values` and writes to the `output_size`
+    // bytes of `output` only, whatever the page holds. It returns how many bytes it has written from
+    // the start of `output` on, or a negative number for a malformed page.
+    let written = unsafe {
+        lz4::liblz4::LZ4_decompress_safe(
+            values.as_ptr().cast(),
+            output.as_mut_ptr().cast(),
+            values_size,
+            output_size,
+        )
+    };
+    if written != output_size {
+        buffer.clear();
+        return Err(match written {
+            0.. => fmt_err!(
+                Layout,
+                "lz4: the page has {} bytes instead of {}",
+                written,
+                output_size
+            ),
+            _ => fmt_err!(
+                Layout,
+                "lz4: the block is malformed or has more than {} bytes",
+                output_size
+            ),
+        });
+    }
+    // SAFETY: the levels are written, and the decoder has just written all bytes of `output`.
+    unsafe { buffer.set_len(size) };
     Ok(())
 }
 
@@ -3325,9 +3854,14 @@ pub(crate) fn decompress_sliced_dict<'a>(
     page: SlicedDictPage<'a>,
     buffer: &'a mut Vec<u8>,
 ) -> ParquetResult<DictPage<'a>> {
-    let buf = if page.compression != parquet2::compression::Compression::Uncompressed {
-        resize_decompress_buffer(buffer, page.uncompressed_size, false)?;
-        parquet2::compression::decompress(page.compression, page.buffer, buffer)?;
+    let buf = if page.compression != Compression::Uncompressed {
+        decompress_page(
+            page.compression,
+            &[],
+            page.buffer,
+            page.uncompressed_size,
+            buffer,
+        )?;
         buffer
     } else {
         page.buffer
@@ -3343,74 +3877,74 @@ pub(crate) fn decompress_sliced_data<'a>(
     page: &'a SlicedDataPage<'a>,
     decompress_buffer: &'a mut Vec<u8>,
 ) -> ParquetResult<DataPage<'a>> {
-    let buffer = if sliced_data_requires_decompression(page) {
-        decompress_sliced_data_into(page, decompress_buffer, false)?;
+    decompress_stored(&page.into(), decompress_buffer)
+}
+
+/// The page that a chunk stores as `page`: where it lies, or decompressed into `buffer`.
+pub(super) fn decompress_stored<'a>(
+    page: &StoredPage<'a>,
+    decompress_buffer: &'a mut Vec<u8>,
+) -> ParquetResult<DataPage<'a>> {
+    let buffer = if page.is_compressed() {
+        decompress_stored_into(page, decompress_buffer)?;
         decompress_buffer
     } else {
         // A V2 page with is_compressed=false is already uncompressed even when
         // the column codec is not `Uncompressed`. Validate the header without
         // sizing a throwaway buffer. An `Uncompressed` column follows the prior
         // fast path and trusts the slice reader's size validation.
-        if page.compression != parquet2::compression::Compression::Uncompressed
-            && matches!(
-                &page.header,
-                DataPageHeader::V2(header) if !header.is_compressed.unwrap_or(true)
-            )
-            && page.uncompressed_size != page.buffer.len()
+        if page.compression != Compression::Uncompressed
+            && page.uncompressed_size != page.page.buffer.len()
         {
             return Err(fmt_err!(
                 Layout,
                 "V2 Page Header reported incorrect decompressed size"
             ));
         }
-        page.buffer
+        page.page.buffer
     };
-    Ok(DataPage {
-        buffer,
-        header: &page.header,
-        descriptor: &page.descriptor,
-    })
+    Ok(DataPage { buffer, ..page.page })
 }
 
 pub(super) fn decompress_sliced_data_into(
     page: &SlicedDataPage<'_>,
     decompress_buffer: &mut Vec<u8>,
-    exact: bool,
 ) -> ParquetResult<()> {
-    debug_assert!(sliced_data_requires_decompression(page));
-    resize_decompress_buffer(decompress_buffer, page.uncompressed_size, exact)?;
-    match &page.header {
-        DataPageHeader::V1(_) => {
-            parquet2::compression::decompress(page.compression, page.buffer, decompress_buffer)?;
-        }
+    decompress_stored_into(&page.into(), decompress_buffer)
+}
+
+pub(super) fn decompress_stored_into(
+    page: &StoredPage<'_>,
+    decompress_buffer: &mut Vec<u8>,
+) -> ParquetResult<()> {
+    debug_assert!(page.is_compressed());
+    let levels_size = match page.page.header {
+        DataPageHeader::V1(_) => 0,
         DataPageHeader::V2(header) => {
-            let offset = (header.definition_levels_byte_length
-                + header.repetition_levels_byte_length) as usize;
-            if offset > decompress_buffer.len() || offset > page.buffer.len() {
-                return Err(fmt_err!(
-                    Layout,
-                    "V2 Page Header reported incorrect offset to compressed data"
-                ));
-            }
-            decompress_buffer[..offset].copy_from_slice(&page.buffer[..offset]);
-            parquet2::compression::decompress(
-                page.compression,
-                &page.buffer[offset..],
-                &mut decompress_buffer[offset..],
-            )?;
+            (header.definition_levels_byte_length + header.repetition_levels_byte_length) as usize
         }
-    }
-    Ok(())
+    };
+    let (levels, values) = page
+        .page
+        .buffer
+        .split_at_checked(levels_size)
+        .ok_or_else(|| {
+            fmt_err!(
+                Layout,
+                "V2 Page Header reported incorrect offset to compressed data"
+            )
+        })?;
+    decompress_page(
+        page.compression,
+        levels,
+        values,
+        page.uncompressed_size,
+        decompress_buffer,
+    )
 }
 
 pub(super) fn sliced_data_requires_decompression(page: &SlicedDataPage<'_>) -> bool {
-    if page.compression == parquet2::compression::Compression::Uncompressed {
-        return false;
-    }
-    match &page.header {
-        DataPageHeader::V1(_) => true,
-        DataPageHeader::V2(header) => header.is_compressed.unwrap_or(true),
-    }
+    StoredPage::from(page).is_compressed()
 }
 
 pub(super) fn sliced_page_row_count(
@@ -3462,14 +3996,15 @@ pub(super) fn page_row_count(page: &DataPage, column_type: ColumnType) -> Parque
 #[cfg(test)]
 mod tests {
     use super::{
-        decode_page, decode_page_filtered, decompress_sliced_data, decompress_sliced_dict,
-        resize_decompress_buffer,
+        decode_dict_codes_page, decode_dict_codes_page_filtered, decode_page, decode_page_filtered,
+        decompress_page, decompress_sliced_data, decompress_sliced_dict, make_page_room,
     };
     use crate::allocator::{AcVec, TestAllocatorState};
-    use crate::parquet::error::ParquetErrorReason;
+    use crate::parquet::error::{ParquetErrorReason, ParquetResult};
     use crate::parquet::qdb_metadata::{QdbMetaCol, QdbMetaColFormat};
     use crate::parquet::tests::ColumnTypeTagExt;
-    use crate::parquet_read::page::{DataPage, DictPage};
+    use crate::parquet_read::page::{DataPage, DictPage, PagePosition};
+    use crate::parquet_read::room_tests::values;
     use crate::parquet_read::{
         ColumnChunkBuffers, DecodeContext, PageBufferPool, ParquetDecoder, RowGroupBuffers,
     };
@@ -3483,7 +4018,7 @@ mod tests {
     use arrow::datatypes::ToByteSlice;
     use parquet2::compression::{compress, Compression, CompressionOptions};
     use parquet2::encoding::hybrid_rle::encode_u32;
-    use parquet2::encoding::Encoding;
+    use parquet2::encoding::{uleb128, Encoding};
     use parquet2::metadata::Descriptor;
     use parquet2::page::{DataPageHeader, DataPageHeaderV1, DataPageHeaderV2};
     use parquet2::read::levels::get_bit_width;
@@ -3492,9 +4027,12 @@ mod tests {
     use parquet2::schema::Repetition;
     use parquet2::write::Version;
     use qdb_core::col_type::{encode_array_type, ColumnType, ColumnTypeTag};
-    use rand::RngExt;
+    use rand::rngs::StdRng;
+    use rand::{RngExt, SeedableRng};
+    use std::cell::Cell;
     use std::io::Cursor;
     use std::mem::size_of;
+    use std::ops::Range;
     use std::ptr::null;
 
     const INT_NULL: [u8; 4] = i32::MIN.to_le_bytes();
@@ -4270,6 +4808,7 @@ mod tests {
                 header: &self.header,
                 descriptor: &self.descriptor,
                 buffer: &self.buffer,
+                position: None,
             }
         }
     }
@@ -6066,19 +6605,12 @@ mod tests {
     }
 
     #[test]
-    fn resize_decompress_buffer_rejects_unsatisfiable_size_instead_of_aborting() {
-        // uncompressed_page_size is attacker-controlled and drives the up-front
-        // decompression-buffer allocation. Unlike compressed_page_size it is not
-        // bounded by max_page_size on the read path (a highly compressible page
-        // can legitimately decompress to more than the compressed chunk), so it
-        // cannot be range-checked; the buffer sizing must instead be fallible. A
-        // genuine i32::MAX (~2 GiB) request may succeed on a large host, so to pin
-        // the fallible path deterministically we ask for usize::MAX: try_reserve
-        // fails with CapacityOverflow without attempting (and aborting on) a real
-        // allocation. Proves the sizing surfaces a clean error rather than the
-        // process-aborting Vec::resize.
+    fn make_page_room_rejects_unsatisfiable_size_instead_of_aborting() {
+        // A genuine i32::MAX (~2 GiB) request may succeed on a large host, so to pin the fallible
+        // path deterministically we ask for usize::MAX: try_reserve_exact fails with
+        // CapacityOverflow without attempting (and aborting on) a real allocation.
         let mut buf = Vec::new();
-        let err = resize_decompress_buffer(&mut buf, usize::MAX, false)
+        let err = make_page_room(&mut buf, usize::MAX)
             .expect_err("an unsatisfiable decompressed size must error, not abort");
         assert!(
             err.to_string().contains("cannot allocate"),
@@ -6095,22 +6627,96 @@ mod tests {
     }
 
     #[test]
-    fn resize_decompress_buffer_grows_in_place_without_clearing() {
-        // The helper threads one buffer through every page of a file. It must
-        // size in place without clear()ing -- a clear() would make resize memset
-        // the whole uncompressed_page_size on every page (a per-page regression)
-        // only for the decompressor to overwrite it. Pin the observable contract:
-        // growing preserves the bytes already present (zeroing only the added
-        // tail), and shrinking truncates. A clear()-first implementation would
-        // zero byte 0 here and fail this assertion.
-        let mut buf = vec![0xAB_u8; 4];
-        resize_decompress_buffer(&mut buf, 8, false).unwrap();
-        assert_eq!(buf.len(), 8);
-        assert_eq!(&buf[..4], &[0xAB; 4], "grow must not memset existing bytes");
-        assert_eq!(&buf[4..], &[0; 4], "grown tail must be zeroed");
+    fn make_page_room_takes_what_the_page_needs() {
+        // One buffer goes through every page of a file. One that has the room stays as it is, and
+        // one that has not takes the bytes of the page, not twice what it had.
+        let mut buf = vec![0xAB_u8; 1_000];
+        let ptr = buf.as_ptr();
+        make_page_room(&mut buf, 1_000).unwrap();
+        make_page_room(&mut buf, 10).unwrap();
+        assert_eq!(
+            (ptr, 1_000, 1_000),
+            (buf.as_ptr(), buf.len(), buf.capacity())
+        );
+        make_page_room(&mut buf, 1_001).unwrap();
+        assert_eq!((0, 1_001), (buf.len(), buf.capacity()));
+    }
 
-        resize_decompress_buffer(&mut buf, 2, false).unwrap();
-        assert_eq!(buf.as_slice(), &[0xAB; 2], "shrink must truncate in place");
+    const PAGE_CODECS: [CompressionOptions; 5] = [
+        CompressionOptions::Lz4Raw,
+        CompressionOptions::Zstd(None),
+        CompressionOptions::Snappy,
+        CompressionOptions::Gzip(None),
+        CompressionOptions::Brotli(None),
+    ];
+
+    #[test]
+    fn a_page_is_decompressed_without_zeroing_its_memory() {
+        // The body ends early, so the codec fails with the end of the page still unwritten: those
+        // bytes are what they were. The buffer is empty, so nobody reads them.
+        let values: Vec<u8> = (0..1_000).map(|x| (x * x % 251) as u8).collect();
+        for options in PAGE_CODECS {
+            let mut body = Vec::new();
+            compress(options, &values, &mut body).unwrap();
+            body.truncate(body.len() / 2);
+            let mut buf = vec![0xAB_u8; 2_000];
+            decompress_page(options.into(), &[0xCC; 3], &body, 1_003, &mut buf).unwrap_err();
+            assert_eq!((0, 2_000), (buf.len(), buf.capacity()), "{options:?}");
+            // SAFETY: the vector was created with 2,000 bytes, none of which has become
+            // uninitialized since.
+            unsafe { buf.set_len(2_000) };
+            assert_eq!([0xAB_u8; 100], buf[903..1_003], "{options:?}");
+        }
+    }
+
+    #[test]
+    fn a_page_has_the_size_that_its_header_tells() {
+        let values: Vec<u8> = (0..1_000).map(|x| (x * x % 251) as u8).collect();
+        for options in PAGE_CODECS {
+            let mut body = Vec::new();
+            compress(options, &values, &mut body).unwrap();
+            let mut empty = Vec::new();
+            compress(options, &[], &mut empty).unwrap();
+            for levels in [&[][..], &[0xCC; 3]] {
+                let size = levels.len() + values.len();
+                for held in [0, 500, 2_000] {
+                    let page = |body: &[u8], size: usize| {
+                        let mut buf = vec![0xAB_u8; held];
+                        let result = decompress_page(options.into(), levels, body, size, &mut buf);
+                        assert!(result.is_ok() || buf.is_empty(), "{options:?}");
+                        result.map(|_| buf).map_err(|error| error.to_string())
+                    };
+                    assert_eq!(Ok([levels, &values].concat()), page(&body, size));
+                    // a page of nulls has levels only, and some writers store nothing after them
+                    assert_eq!(Ok(levels.to_vec()), page(&empty, levels.len()));
+                    assert_eq!(Ok(levels.to_vec()), page(&[], levels.len()));
+
+                    let short = page(&body, size + 1).unwrap_err();
+                    assert!(
+                        short.ends_with("the page has 1000 bytes instead of 1001"),
+                        "{options:?}: {short}"
+                    );
+                    page(&body, size - 1).expect_err("a page of more bytes");
+                    page(&body, levels.len()).expect_err("a page of more than no bytes");
+                    page(&[], size).expect_err("a page of no bytes");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_lz4_page_is_an_error_when_its_block_does_not_fit() {
+        let values: Vec<u8> = (0..1_000).map(|x| (x * x % 251) as u8).collect();
+        let mut body = Vec::new();
+        compress(CompressionOptions::Lz4Raw, &values, &mut body).unwrap();
+        for (body, size) in [(&body[..], 999), (&body[..body.len() - 1], 1_000), (&[], 7)] {
+            let mut buf = Vec::new();
+            let error = decompress_page(Compression::Lz4Raw, &[], body, size, &mut buf);
+            assert_eq!(
+                format!("lz4: the block is malformed or has more than {size} bytes"),
+                error.unwrap_err().to_string()
+            );
+        }
     }
 
     #[test]
@@ -6191,8 +6797,7 @@ mod tests {
 
     #[test]
     fn decompress_sliced_data_v1_compressed_round_trips() {
-        // V1 compressed arm: resize_decompress_buffer sizes the reused buffer to
-        // uncompressed_size, then the whole page body is decompressed into it.
+        // V1 compressed arm: the whole page body is decompressed into the buffer.
         let values: Vec<u8> = (0..64u8).collect();
         let compressed = snappy_compress(&values);
         let page = SlicedDataPage {
@@ -6267,9 +6872,7 @@ mod tests {
     #[test]
     fn decompress_sliced_data_compressed_lying_size_errors() {
         // A compressed page whose uncompressed_size under-claims the real
-        // decompressed length must surface a clean error, not panic or abort:
-        // resize_decompress_buffer sizes the output too small, so the codec
-        // cannot fill it and returns an error that propagates out.
+        // decompressed length must surface a clean error, not panic or abort.
         let values: Vec<u8> = (0..64u8).collect();
         let compressed = snappy_compress(&values);
         let page = SlicedDataPage {
@@ -6296,11 +6899,7 @@ mod tests {
     fn decompress_sliced_data_v2_compressed_lying_size_errors() {
         // V2 counterpart of the V1 lying-size test: a V2 compressed page whose
         // uncompressed_size under-claims the real decompressed length (levels +
-        // values) must surface a clean error, not panic or abort. The PR hoisted
-        // the buffer sizing into the can_decompress arm, so resize_decompress_buffer
-        // sizes decompress_buffer one byte short of levels+values, leaving its
-        // [offset..] values region too small for the codec to fill -- the error must
-        // propagate out rather than reach an unwritten tail.
+        // values) must surface a clean error, not panic or abort.
         let levels = [0xAAu8, 0xBB, 0xCC];
         let values: Vec<u8> = (0..40u8).collect();
         let mut body = levels.to_vec();
@@ -7413,7 +8012,7 @@ mod tests {
         assert_eq!(result, expected);
     }
 
-    use super::decode_bitmap_runs;
+    use super::{count_ones_in_bitmap, decode_bitmap_runs};
     use crate::parquet_read::column_sink::Pushable;
 
     /// Records push_slice / push_nulls calls for verification.
@@ -7711,5 +8310,644 @@ mod tests {
         values[1] = 0xFF;
         // bytes 2-7 already zero
         run_bitmap_test(&values, 0, 64);
+    }
+
+    /// A page of definition levels alone, whose runs hold the rows of `runs`: a bitmap, or one
+    /// level repeated.
+    fn page_of_levels(runs: &[(bool, Vec<bool>)]) -> TestDataPage {
+        let mut levels = Vec::new();
+        for (is_bitmap, rows) in runs {
+            let mut header = rows.len() << 1;
+            if *is_bitmap {
+                assert_eq!(0, rows.len() % 8);
+                header = rows.len() / 8 * 2 + 1;
+            }
+            while header >= 0x80 {
+                levels.push(header as u8 | 0x80);
+                header >>= 7;
+            }
+            levels.push(header as u8);
+            if *is_bitmap {
+                levels.extend(rows.chunks(8).map(|rows| {
+                    rows.iter()
+                        .enumerate()
+                        .fold(0u8, |byte, (i, &is_set)| byte | ((is_set as u8) << i))
+                }));
+            } else {
+                levels.push(rows[0] as u8);
+            }
+        }
+        let mut buffer = (levels.len() as u32).to_le_bytes().to_vec();
+        buffer.extend(levels);
+        let mut page = make_required_page(
+            make_date_type(),
+            Encoding::Plain,
+            buffer,
+            runs.iter().map(|(_, rows)| rows.len()).sum(),
+        );
+        page.descriptor.max_def_level = 1;
+        page.descriptor.primitive_type.field_info.repetition = Repetition::Optional;
+        page
+    }
+
+    /// Records the number of each value it reads, or -1 for a NULL. Takes rows with and without a
+    /// value at once when `SPREADS`.
+    #[derive(Default)]
+    struct NumberSink<const SPREADS: bool = false> {
+        next: i64,
+        numbers: Vec<i64>,
+    }
+
+    impl<const SPREADS: bool> Pushable for NumberSink<SPREADS> {
+        const SPREADS: bool = SPREADS;
+
+        fn reserve(&mut self, count: usize) -> ParquetResult<()> {
+            self.numbers.reserve(count);
+            Ok(())
+        }
+
+        fn push(&mut self) -> ParquetResult<()> {
+            self.push_slice(1)
+        }
+
+        fn push_slice(&mut self, count: usize) -> ParquetResult<()> {
+            let start = self.next;
+            self.next += count as i64;
+            self.numbers.extend(start..self.next);
+            Ok(())
+        }
+
+        fn push_null(&mut self) -> ParquetResult<()> {
+            self.push_nulls(1)
+        }
+
+        fn push_nulls(&mut self, count: usize) -> ParquetResult<()> {
+            self.numbers.extend(std::iter::repeat_n(-1, count));
+            Ok(())
+        }
+
+        fn skip(&mut self, count: usize) -> ParquetResult<()> {
+            self.next += count as i64;
+            Ok(())
+        }
+    }
+
+    /// The numbers of the values of rows `lo..hi` of a page. A sink that takes rows with and without
+    /// a value at once, and one that does not, have to agree.
+    fn page_numbers(page: &DataPage<'_>, lo: usize, hi: usize) -> Result<Vec<i64>, String> {
+        let mut runs = NumberSink::<false>::default();
+        let result = super::decode_page0(page, lo, hi, &mut runs);
+        let runs = result.map(|()| runs.numbers).map_err(|e| e.to_string());
+        let mut sparse = NumberSink::<true>::default();
+        let result = super::decode_page0(page, lo, hi, &mut sparse);
+        let sparse = result.map(|()| sparse.numbers).map_err(|e| e.to_string());
+        assert_eq!(runs, sparse, "rows {lo}..{hi}");
+        runs
+    }
+
+    #[test]
+    fn a_page_packs_the_rows_a_filter_names() {
+        let mut rng = StdRng::seed_from_u64(crate::kernel::test_seed());
+        for _ in 0..300 {
+            // few runs, or more short ones than are merged at once
+            let (count, bytes, repeats) = match rng.random_range(0..4) {
+                0 => (rng.random_range(100..400), 12, 60),
+                _ => (rng.random_range(1..7), 100, 800),
+            };
+            // the runs of the levels, and what each row of the page is: the number of its value or -1
+            let runs: Vec<(bool, Vec<bool>)> = (0..count)
+                .map(|_| {
+                    let set = rng.random_range(0..=4);
+                    if rng.random() {
+                        let rows = 8 * rng.random_range(1..bytes);
+                        (
+                            true,
+                            (0..rows).map(|_| rng.random_range(0..4) < set).collect(),
+                        )
+                    } else {
+                        (false, vec![set > 1; rng.random_range(1..repeats)])
+                    }
+                })
+                .collect();
+            let mut next = 0;
+            let rows: Vec<i64> = runs
+                .iter()
+                .flat_map(|(_, rows)| rows)
+                .map(|&is_set| {
+                    next += is_set as i64;
+                    if is_set {
+                        next - 1
+                    } else {
+                        -1
+                    }
+                })
+                .collect();
+            let page = page_of_levels(&runs);
+            let page = page.as_page();
+            assert_eq!(rows, page_numbers(&page, 0, rows.len()).unwrap());
+            for _ in 0..4 {
+                let lo = rng.random_range(0..rows.len());
+                let hi = rng.random_range(lo + 1..=rows.len());
+                assert_eq!(rows[lo..hi], page_numbers(&page, lo, hi).unwrap());
+            }
+            // the page starts at row 1,000 of its chunk, and the rows of the filter count from 300
+            for percent in [0, 1, 10, 50, 95, 100] {
+                let filter: Vec<i64> = (0..rows.len() as i64)
+                    .filter(|_| rng.random_range(0..100) < percent)
+                    .collect();
+                let expected: Vec<i64> = filter.iter().map(|&row| rows[row as usize]).collect();
+                let named: Vec<i64> = filter.iter().map(|&row| row + 700).collect();
+                let count = rows.len();
+                let mut sink = NumberSink::<false>::default();
+                super::decode_page0_filtered::<_, false>(
+                    &page, 1_000, count, 300, 0, count, &named, &mut sink,
+                )
+                .unwrap();
+                assert_eq!(expected, sink.numbers, "{percent}% of {runs:?}");
+                let mut sink = NumberSink::<true>::default();
+                super::decode_page0_filtered::<_, false>(
+                    &page, 1_000, count, 300, 0, count, &named, &mut sink,
+                )
+                .unwrap();
+                assert_eq!(expected, sink.numbers, "{percent}% of {runs:?}");
+            }
+        }
+    }
+
+    /// Appends a run of the RLE / bit-packing hybrid encoding: the values, a multiple of 8, packed,
+    /// or the first one repeated. Returns the bytes of its header.
+    fn push_run(
+        buffer: &mut Vec<u8>,
+        width: usize,
+        values: &[u32],
+        is_packed: bool,
+    ) -> Range<usize> {
+        let start = buffer.len();
+        let header = match is_packed {
+            true => values.len() / 8 * 2 + 1,
+            false => values.len() * 2,
+        };
+        let mut varint = [0; 10];
+        let len = uleb128::encode(header as u64, &mut varint);
+        buffer.extend_from_slice(&varint[..len]);
+        let body = buffer.len();
+        if is_packed {
+            assert_eq!(0, values.len() % 8);
+            buffer.resize(body + values.len() * width / 8, 0);
+            for (i, value) in values.iter().enumerate() {
+                for bit in (0..width).filter(|bit| value >> bit & 1 == 1) {
+                    let bit = i * width + bit;
+                    buffer[body + bit / 8] |= 1 << (bit % 8);
+                }
+            }
+        } else {
+            let value = values.first().copied().unwrap_or(0);
+            buffer.extend_from_slice(&value.to_le_bytes()[..width.div_ceil(8)]);
+        }
+        start..body
+    }
+
+    /// The length of a random run, 0 now and then, and whether it is bit-packed.
+    fn random_run(rng: &mut StdRng) -> (usize, bool) {
+        let is_packed = rng.random();
+        let len = match rng.random_range(0..10) {
+            0 => 0,
+            1..5 => rng.random_range(1..30),
+            _ => rng.random_range(30..400),
+        };
+        (if is_packed { len / 8 * 8 } else { len }, is_packed)
+    }
+
+    /// How a page of a test holds its values.
+    #[derive(Clone, Copy, Debug)]
+    enum Stored {
+        Plain,
+        /// Indexes of this many bits.
+        Dict(usize),
+        /// As `Dict`, and decoded to the indexes.
+        Codes(usize),
+    }
+
+    /// A page whose runs the test lays out, so that it knows which bytes a window is done with.
+    struct RunPage {
+        page: TestDataPage,
+        dict: Option<TestDictPage>,
+        stored: Stored,
+        tag: ColumnTypeTag,
+        /// The value of each row by its number, none for a NULL, and the values.
+        rows: Vec<Option<usize>>,
+        values: Vec<Vec<u8>>,
+        /// Bytes of the levels, each with the row at which a window ends that is done with them.
+        levels: Vec<(Range<usize>, usize)>,
+        /// Bytes of the values, each with how many values a window reads that is done with them.
+        reads: Vec<(Range<usize>, usize)>,
+    }
+
+    impl RunPage {
+        fn random(rng: &mut StdRng, tag: ColumnTypeTag, stored: Stored, is_optional: bool) -> Self {
+            let mut buffer = Vec::new();
+            let mut levels = Vec::new();
+            let mut is_set = Vec::new();
+            if is_optional {
+                buffer.extend([0; 4]);
+                let runs = rng.random_range(1..12);
+                for run in 0..runs {
+                    let (mut len, is_packed) = random_run(rng);
+                    if run + 1 == runs {
+                        len += 8;
+                    }
+                    let set = rng.random_range(0..=4);
+                    let mut run: Vec<bool> = match is_packed {
+                        true => (0..len).map(|_| rng.random_range(0..4) < set).collect(),
+                        false => vec![set > 1; len],
+                    };
+                    let row = is_set.len();
+                    let values: Vec<u32> = run.iter().map(|&is_set| is_set as u32).collect();
+                    let header = push_run(&mut buffer, 1, &values, is_packed);
+                    if is_packed {
+                        let body = header.end;
+                        levels.push((header, row + 1));
+                        levels.extend(
+                            (0..len / 8).map(|i| (body + i..body + i + 1, row + 8 * i + 8)),
+                        );
+                    } else {
+                        // the header tells how many rows of the run are left, also when none are
+                        levels.push((header.start..buffer.len(), row + len + 1));
+                    }
+                    is_set.append(&mut run);
+                }
+                let len = (buffer.len() - 4) as u32;
+                buffer[..4].copy_from_slice(&len.to_le_bytes());
+                // the last levels of a packed run belong to no row
+                let padding = if rng.random() {
+                    rng.random_range(0..8)
+                } else {
+                    0
+                };
+                is_set.truncate(is_set.len() - padding);
+            } else {
+                is_set = vec![true; rng.random_range(1..2_000)];
+            }
+            let count = is_set.iter().filter(|&&is_set| is_set).count();
+            let mut next = 0..count;
+            let rows: Vec<_> = is_set
+                .iter()
+                .map(|&is_set| is_set.then(|| next.next().unwrap()))
+                .collect();
+
+            let value = |number: usize| match tag {
+                ColumnTypeTag::Long => (number as i64 * 1_000_003).to_le_bytes().to_vec(),
+                _ => format!("value-{number:09}-{}", "x".repeat(number % 13)).into_bytes(),
+            };
+            let encode = |values: &[Vec<u8>]| match tag {
+                ColumnTypeTag::Long => values.concat(),
+                _ => encode_plain_byte_array(values),
+            };
+            let mut reads = Vec::new();
+            let (dict, values) = match stored {
+                Stored::Plain => {
+                    let values: Vec<_> = (0..count).map(value).collect();
+                    for (i, value) in values.iter().enumerate() {
+                        let start = buffer.len();
+                        buffer.extend(encode(std::slice::from_ref(value)));
+                        reads.push((start..buffer.len(), i + 1));
+                    }
+                    (None, values)
+                }
+                Stored::Dict(width) | Stored::Codes(width) => {
+                    let entries: Vec<_> = (0..500.min(1usize << width)).map(value).collect();
+                    let mut indexes: Vec<u32> = Vec::new();
+                    buffer.push(width as u8);
+                    while width > 0 && indexes.len() < count {
+                        let (len, is_packed) = random_run(rng);
+                        let mut run: Vec<_> = (0..len)
+                            .map(|_| rng.random_range(0..entries.len() as u32))
+                            .collect();
+                        if !is_packed {
+                            let index = run.first().copied().unwrap_or(0);
+                            run.fill(index);
+                        }
+                        let header = push_run(&mut buffer, width, &run, is_packed);
+                        indexes.append(&mut run);
+                        // a run is read from its header on until a value behind it is
+                        reads.push((header.start..buffer.len(), indexes.len() + 1));
+                    }
+                    indexes.resize(count, 0);
+                    let values = indexes
+                        .iter()
+                        .map(|&i| entries[i as usize].clone())
+                        .collect();
+                    let dict = TestDictPage {
+                        buffer: encode(&entries),
+                        num_values: entries.len(),
+                        is_sorted: false,
+                    };
+                    (Some(dict), values)
+                }
+            };
+            // these decoders go over the runs from the first one on
+            let is_sliced = matches!(stored, Stored::Dict(_))
+                && !matches!(tag, ColumnTypeTag::Long | ColumnTypeTag::VarcharSlice);
+            if is_sliced {
+                reads.clear();
+            }
+            let primitive_type = match tag {
+                ColumnTypeTag::Long => {
+                    let mut int64 = make_int32_type();
+                    int64.physical_type = PhysicalType::Int64;
+                    int64
+                }
+                _ => make_byte_array_type(),
+            };
+            let encoding = match stored {
+                Stored::Plain => Encoding::Plain,
+                _ => Encoding::RleDictionary,
+            };
+            let mut page = make_required_page(primitive_type, encoding, buffer, rows.len());
+            if is_optional {
+                page.descriptor.max_def_level = 1;
+                page.descriptor.primitive_type.field_info.repetition = Repetition::Optional;
+            }
+            Self {
+                page,
+                dict,
+                stored,
+                tag,
+                rows,
+                values,
+                levels,
+                reads,
+            }
+        }
+
+        /// Decodes the rows of a window, or those of its rows that the filter names from the first
+        /// one on, and checks them.
+        fn check(&self, position: &Cell<PagePosition>, rows: Range<usize>, filter: Option<&[i64]>) {
+            let page = DataPage { position: Some(position), ..self.page.as_page() };
+            let dict = self.dict.as_ref().map(TestDictPage::as_page);
+            let tas = TestAllocatorState::new();
+            let mut bufs = ColumnChunkBuffers::new(tas.allocator());
+            let col_info = QdbMetaCol {
+                column_type: self.tag.into_type(),
+                column_top: 0,
+                format: None,
+                ascii: None,
+                id: None,
+            };
+            let (lo, hi, count) = (rows.start, rows.end, self.rows.len());
+            let is_codes = matches!(self.stored, Stored::Codes(_));
+            let dict_len = dict.as_ref().map_or(0, |dict| dict.num_values as u32);
+            match (is_codes, filter) {
+                (true, None) => decode_dict_codes_page(&page, dict_len, &mut bufs, lo, hi),
+                (true, Some(filter)) => decode_dict_codes_page_filtered::<false>(
+                    &page, dict_len, &mut bufs, 0, count, lo, lo, hi, filter,
+                ),
+                (false, None) => {
+                    decode_page(&page, dict.as_ref(), &mut bufs, col_info, lo, hi, None)
+                }
+                (false, Some(filter)) => decode_page_filtered::<false>(
+                    &page,
+                    dict.as_ref(),
+                    &mut bufs,
+                    col_info,
+                    0,
+                    count,
+                    lo,
+                    lo,
+                    hi,
+                    filter,
+                    None,
+                ),
+            }
+            .unwrap();
+            bufs.refresh_ptrs().unwrap();
+            let decoded: Vec<Option<Vec<u8>>> = if is_codes {
+                let entries = &self.dict.as_ref().unwrap().buffer;
+                let mut entries = entries.as_slice();
+                let mut texts = Vec::new();
+                while let Some((len, rest)) = entries.split_first_chunk::<4>() {
+                    let (text, rest) = rest.split_at(u32::from_le_bytes(*len) as usize);
+                    texts.push(text);
+                    entries = rest;
+                }
+                let codes = bufs.data_vec.as_chunks::<4>().0.iter();
+                codes
+                    .map(|code| usize::try_from(i32::from_le_bytes(*code)).ok())
+                    .map(|code| code.map(|code| texts[code].to_vec()))
+                    .collect()
+            } else {
+                values(&bufs, self.tag)
+            };
+            let value = |row: usize| self.rows[row].map(|number| self.values[number].clone());
+            let expected: Vec<_> = match filter {
+                None => rows.clone().map(value).collect(),
+                Some(filter) => filter.iter().map(|&row| value(lo + row as usize)).collect(),
+            };
+            assert_eq!(
+                expected, decoded,
+                "{:?} {:?}, rows {rows:?} of {count}, filter {filter:?}",
+                self.tag, self.stored
+            );
+        }
+
+        /// Destroys the bytes that no window needs any more once one ended at `row` and read the
+        /// first `values` values.
+        fn destroy(&mut self, row: usize, values: usize) {
+            let levels = self.levels.iter().filter(|(_, end)| *end <= row);
+            let reads = self.reads.iter().filter(|(_, end)| *end <= values);
+            for (bytes, _) in levels.chain(reads) {
+                self.page.buffer[bytes.clone()].fill(0xFF);
+            }
+        }
+    }
+
+    /// Every other window decodes the rows that a random filter names.
+    fn random_filter(rng: &mut StdRng, rows: usize) -> Option<Vec<i64>> {
+        let percent = rng.random_range(1..100);
+        rng.random::<bool>().then(|| {
+            (0..rows as i64)
+                .filter(|_| rng.random_range(0..100) < percent)
+                .collect()
+        })
+    }
+
+    #[test]
+    fn a_window_starts_where_the_last_one_stopped_in_the_page() {
+        use ColumnTypeTag::*;
+        let mut rng = StdRng::seed_from_u64(crate::kernel::test_seed());
+        let mut cases = vec![(Long, Stored::Plain)];
+        cases
+            .extend([Varchar, VarcharSlice, String, Binary, Array].map(|tag| (tag, Stored::Plain)));
+        cases.extend([Varchar, String, Binary].map(|tag| (tag, Stored::Dict(9))));
+        for width in [0, 1, 3, 8, 9, 16, 17, 32] {
+            cases.push((Long, Stored::Dict(width)));
+            cases.push((VarcharSlice, Stored::Dict(width)));
+            cases.push((VarcharSlice, Stored::Codes(width)));
+        }
+        for (tag, stored) in cases {
+            for round in 0..40 {
+                let mut page = RunPage::random(&mut rng, tag, stored, round % 4 != 0);
+                let bytes = page.page.buffer.clone();
+                let count = page.rows.len();
+                // each window finds the runs destroyed that the windows before it are done with
+                let position = Cell::default();
+                let (mut lo, mut read) = (0, 0);
+                while lo < count {
+                    let hi = count.min(lo + rng.random_range(1..300));
+                    let filter = random_filter(&mut rng, hi - lo);
+                    page.check(&position, lo..hi, filter.as_deref());
+                    let end = match &filter {
+                        None => Some(hi),
+                        Some(filter) => filter.last().map(|&row| lo + row as usize + 1),
+                    };
+                    if let Some(end) = end {
+                        // of the rows of the window, those that the decode looked at
+                        let kept = |row: &usize| match &filter {
+                            None => true,
+                            Some(filter) => filter.contains(&((row - lo) as i64)),
+                        };
+                        let last = (lo..end).filter(kept).rev().find_map(|row| page.rows[row]);
+                        read = last.map_or(read, |number| number + 1);
+                        page.destroy(end, read);
+                    }
+                    lo = hi;
+                    if rng.random_ratio(1, 4) {
+                        lo += rng.random_range(0..300);
+                    }
+                }
+                // windows in any order
+                page.page.buffer = bytes;
+                let position = Cell::default();
+                for _ in 0..15 {
+                    let lo = rng.random_range(0..count);
+                    let hi = count.min(lo + rng.random_range(1..300));
+                    let filter = random_filter(&mut rng, hi - lo);
+                    page.check(&position, lo..hi, filter.as_deref());
+                    if rng.random() {
+                        page.check(&position, lo..hi, None);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_bitmap_is_pushed_from_any_bit_to_any_other() {
+        let mut rng = StdRng::seed_from_u64(crate::kernel::test_seed());
+        for _ in 0..3_000 {
+            // stretches of rows that all have a value, none has, or some have
+            let mut is_set: Vec<bool> = Vec::new();
+            for _ in 0..rng.random_range(1..6) {
+                let percent = [0, 3, 50, 97, 100][rng.random_range(0..5)];
+                let rows = rng.random_range(1..200);
+                is_set.extend((0..rows).map(|_| rng.random_range(0..100) < percent));
+            }
+            let bits: Vec<u8> = is_set
+                .chunks(8)
+                .map(|bits| (0..bits.len()).fold(0, |byte, i| byte | (bits[i] as u8) << i))
+                .collect();
+            let offset = rng.random_range(0..is_set.len());
+            let count = rng.random_range(0..=is_set.len() - offset);
+            let mut next = 0;
+            let expected: Vec<i64> = is_set[offset..offset + count]
+                .iter()
+                .map(|&is_set| {
+                    next += is_set as i64;
+                    if is_set {
+                        next - 1
+                    } else {
+                        -1
+                    }
+                })
+                .collect();
+            let values = expected.iter().filter(|&&number| number >= 0).count();
+            assert_eq!(values, count_ones_in_bitmap(&bits, offset, count));
+            let mut runs = NumberSink::<false>::default();
+            decode_bitmap_runs(&bits, offset, count, &mut runs).unwrap();
+            assert_eq!(
+                expected, runs.numbers,
+                "{count} rows from {offset} of {bits:x?}"
+            );
+            let mut sparse = NumberSink::<true>::default();
+            decode_bitmap_runs(&bits, offset, count, &mut sparse).unwrap();
+            assert_eq!(
+                expected, sparse.numbers,
+                "{count} rows from {offset} of {bits:x?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_page_whose_levels_end_early_is_an_error() {
+        let runs = [
+            (true, [[true; 4], [false; 4]].concat()),
+            (false, vec![true; 12]),
+        ];
+        let mut page = page_of_levels(&runs);
+        page.header = make_required_page(make_date_type(), Encoding::Plain, vec![], 30).header;
+        let page = page.as_page();
+        let message =
+            |rows| format!("the definition levels of the page end at row 20, before row {rows}");
+        let expected: Vec<i64> = [3, -1, -1, -1, -1].into_iter().chain(4..16).collect();
+        assert_eq!(expected, page_numbers(&page, 3, 20).unwrap());
+        for (lo, hi) in [(3, 21), (20, 30), (25, 30)] {
+            let error = page_numbers(&page, lo, hi).unwrap_err();
+            assert!(error.contains(&message(hi)), "rows {lo}..{hi}: {error}");
+        }
+
+        let mut sink = NumberSink::<false>::default();
+        super::decode_page0_filtered::<_, false>(&page, 0, 30, 0, 0, 30, &[1, 19], &mut sink)
+            .unwrap();
+        assert_eq!(vec![1, 15], sink.numbers);
+        let mut sink = NumberSink::<false>::default();
+        super::decode_page0_filtered::<_, true>(&page, 0, 30, 0, 18, 20, &[19], &mut sink).unwrap();
+        assert_eq!(vec![-1, 15], sink.numbers);
+        let rows = [1, 24];
+        let sink = &mut NumberSink::<false>::default();
+        let error = super::decode_page0_filtered::<_, false>(&page, 0, 30, 0, 0, 30, &rows, sink)
+            .unwrap_err();
+        assert!(error.to_string().contains(&message(25)), "{error}");
+        let error = super::decode_page0_filtered::<_, true>(&page, 0, 30, 0, 0, 30, &rows, sink)
+            .unwrap_err();
+        assert!(error.to_string().contains(&message(30)), "{error}");
+
+        // a bitmap that says 24 rows and holds 16
+        let mut page = page_of_levels(&[(true, vec![true; 24])]);
+        page.buffer.pop();
+        page.buffer[0] -= 1;
+        let page = page.as_page();
+        let expected: Vec<i64> = (3..16).collect();
+        assert_eq!(expected, page_numbers(&page, 3, 16).unwrap());
+        let error = page_numbers(&page, 3, 17).unwrap_err();
+        let message = "the definition levels of the page end at row 16, before row 17";
+        assert!(error.contains(message), "{error}");
+    }
+
+    #[test]
+    fn pack_page_rows_rejects_unsorted_or_out_of_bounds_rows() {
+        let page = page_of_levels(&[(false, vec![true; 20])]);
+        let page = page.as_page();
+        // page_row_start = 100, row_group_lo = 10 -> first_row = 90, page_end = 110.
+        // each row follows the one before it by less than half of all numbers, twice around
+        let wrapped = [95, i64::MAX, i64::MIN, -1, 96];
+        // the distance of the smallest number to each of the others is negative
+        let smallest = [i64::MIN, 0, 95];
+        for bad in [
+            &[95i64, 93][..],
+            &[95, 95],
+            &[89],
+            &[110],
+            &wrapped,
+            &smallest,
+        ] {
+            let mut sink = NumberSink::<false>::default();
+            let err =
+                super::decode_page0_filtered::<_, false>(&page, 100, 20, 10, 0, 20, bad, &mut sink)
+                    .unwrap_err();
+            assert!(
+                format!("{err}").contains("out of ascending page bounds"),
+                "bad={bad:?}, err={err}"
+            );
+        }
     }
 }

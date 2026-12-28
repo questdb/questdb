@@ -33,24 +33,37 @@ use crate::kernel::expr::errors::{CellError, ErrorKind};
 use crate::kernel::expr::input::{layout, ColumnDesc};
 use crate::kernel::expr::output::OutputDesc;
 use crate::kernel::expr::program::{flags, Program};
+use crate::kernel::expr::registry::Op;
+use crate::kernel::expr::slots::SlotDesc;
 use crate::kernel::expr::state::State;
 use crate::kernel::expr::types::SqlType;
-use crate::kernel::simd::Tier;
+use crate::kernel::lists::{Excess, Renew};
+use crate::kernel::simd::{Isa, Tier};
+use layouts::Column;
+use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
+mod adaptive;
 mod array;
-pub(super) mod decimal;
+pub(crate) mod decimal;
+mod dictionaries;
+mod draws;
+mod effort;
 mod encoding;
 mod execution;
+mod filter;
 pub mod layouts;
+mod mixed;
 mod pattern;
 mod pieces;
 mod prepared;
+mod ranges;
 mod regex;
+mod registers;
 mod symbols;
 mod text;
 mod text_functions;
-mod time;
+pub(crate) mod time;
 mod views;
 mod wide;
 
@@ -60,7 +73,7 @@ type RawInstr = (u16, u16, i32, i32, Vec<u16>, Vec<i64>);
 
 /// Writes the wire format of a program, as Java's lowering does.
 #[derive(Default)]
-struct Writer {
+pub(crate) struct Writer {
     names: Vec<String>,
     instrs: Vec<RawInstr>,
     types: Vec<SqlType>,
@@ -81,7 +94,14 @@ impl Writer {
         }
     }
 
-    fn instr(&mut self, name: &str, flags: u16, ty: SqlType, args: &[u16], imms: &[i64]) -> u16 {
+    pub(crate) fn instr(
+        &mut self,
+        name: &str,
+        flags: u16,
+        ty: SqlType,
+        args: &[u16],
+        imms: &[i64],
+    ) -> u16 {
         let name = self.name(name);
         self.instrs.push((
             name,
@@ -95,11 +115,11 @@ impl Writer {
         (self.instrs.len() - 1) as u16
     }
 
-    fn column(&mut self, index: u32, ty: SqlType) -> u16 {
+    pub(crate) fn column(&mut self, index: u32, ty: SqlType) -> u16 {
         self.instr("COLUMN", 0, ty, &[], &[index as i64])
     }
 
-    fn constant(&mut self, ty: SqlType, bytes: &[u8]) -> u16 {
+    pub(crate) fn constant(&mut self, ty: SqlType, bytes: &[u8]) -> u16 {
         let offset = self.pool.len();
         self.pool.extend_from_slice(bytes);
         self.instr(
@@ -115,7 +135,7 @@ impl Writer {
         self.constant(SqlType::INT, &value.to_le_bytes())
     }
 
-    fn long(&mut self, value: i64) -> u16 {
+    pub(crate) fn long(&mut self, value: i64) -> u16 {
         self.constant(SqlType::LONG, &value.to_le_bytes())
     }
 
@@ -146,24 +166,28 @@ impl Writer {
     }
 
     /// A call, which declares the types of its arguments as its first
-    /// immediates.
-    fn call(&mut self, name: &str, ty: SqlType, args: &[u16]) -> u16 {
-        self.call_flags(name, 0, ty, args)
+    /// immediates. One that draws a random number is random, and so is one over it.
+    pub(crate) fn call(&mut self, name: &str, ty: SqlType, args: &[u16]) -> u16 {
+        let is_random = name.starts_with("RND_");
+        self.call_flags(name, if is_random { flags::RANDOM } else { 0 }, ty, args)
     }
 
-    fn call_flags(&mut self, name: &str, flags: u16, ty: SqlType, args: &[u16]) -> u16 {
+    pub(crate) fn call_flags(&mut self, name: &str, flags: u16, ty: SqlType, args: &[u16]) -> u16 {
         let declared: Vec<i64> = args
             .iter()
             .map(|&a| self.types[a as usize].code() as i64)
             .collect();
-        self.instr(name, flags, ty, args, &declared)
+        let inherited = args
+            .iter()
+            .fold(0, |all, &a| all | self.instrs[a as usize].1 & flags::RANDOM);
+        self.instr(name, flags | inherited, ty, args, &declared)
     }
 
-    fn root(&mut self, instr: u16) {
+    pub(crate) fn root(&mut self, instr: u16) {
         self.roots.push(instr);
     }
 
-    fn bytes(&self) -> Vec<u8> {
+    pub(crate) fn bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(&u32::from_le_bytes(*b"QXP1").to_le_bytes());
         out.extend_from_slice(&1u16.to_le_bytes());
@@ -198,7 +222,7 @@ impl Writer {
 }
 
 /// A fixed-width column over `values`, read row for row.
-fn fixed<T: Copy>(ty: SqlType, values: &[T]) -> ColumnDesc {
+pub(crate) fn fixed<T: Copy>(ty: SqlType, values: &[T]) -> ColumnDesc {
     ColumnDesc {
         layout: layout::FIXED,
         ty: ty.code(),
@@ -230,14 +254,156 @@ fn shared(program: Program, tas: &TestAllocatorState) -> Arc<Program, QdbAllocat
     Arc::try_new_in(program, tas.allocator()).unwrap()
 }
 
-fn state(writer: &Writer, tas: &TestAllocatorState) -> State {
+/// A state with the slots of its executions, which Java holds.
+struct SlottedState {
+    state: State,
+    slots: Vec<SlotDesc>,
+    /// The memory of the values of each slot.
+    values: Vec<Option<Column>>,
+}
+
+impl SlottedState {
+    fn new(state: State) -> Self {
+        Self { state, slots: vec![], values: vec![] }
+    }
+
+    /// Has `slot` hold `value`, or NULL: the bytes that [`Column::of_value`] takes, for
+    /// an ARRAY whose dimensions the slot does not know behind the code of its type.
+    fn bind_value(&mut self, slot: u32, value: Option<&[u8]>) {
+        let declared = self.declared(slot);
+        let (ty, value) = match value {
+            Some(value) if declared.has_weak_dims() => {
+                let (code, value) = value.split_first_chunk().unwrap();
+                (SqlType::of(i64::from_le_bytes(*code) as i32), Some(value))
+            }
+            _ => (declared, value),
+        };
+        let column = Column::of_value(declared, ty, value.map(<[u8]>::to_vec));
+        let values = ColumnDesc { identity_step: 0, ..column.desc() };
+        self.bind(slot, SlotDesc { values, count: 1, ..SlotDesc::default() });
+        self.values.resize_with(self.slots.len(), || None);
+        self.values[slot as usize] = Some(column);
+    }
+
+    /// Has `slot` hold the first `count` values of `values`, a column that stays valid
+    /// until the slot holds others.
+    fn bind_list(&mut self, slot: u32, values: ColumnDesc, count: usize) {
+        self.bind(
+            slot,
+            SlotDesc { values, count: count as u64, ..SlotDesc::default() },
+        );
+    }
+
+    fn bind(&mut self, slot: u32, desc: SlotDesc) {
+        let count = self.slots.len().max(slot as usize + 1);
+        self.slots.resize(count, SlotDesc::default());
+        self.slots[slot as usize] = desc;
+        // SAFETY: the slots live as long as the state, which receives them again when
+        // they change; the values are the caller's.
+        unsafe { self.state.bind(&self.slots) };
+    }
+
+    /// The type in which the program reads `slot`.
+    fn declared(&self, slot: u32) -> SqlType {
+        let instrs = self.state.program().instrs().iter();
+        let mut types = instrs.filter_map(|instr| match instr.op {
+            Op::Bind { slot: read } if read == slot => Some(instr.ty),
+            _ => None,
+        });
+        types.next().unwrap_or(SqlType::NULL)
+    }
+}
+
+impl Deref for SlottedState {
+    type Target = State;
+
+    fn deref(&self) -> &State {
+        &self.state
+    }
+}
+
+impl DerefMut for SlottedState {
+    fn deref_mut(&mut self) -> &mut State {
+        &mut self.state
+    }
+}
+
+/// Expects that executions, which `execute` ends with an excess of so many bytes, leave their
+/// memory to the next one where there is no excess, and free it otherwise. The second one takes
+/// no more memory where it `is_sufficient`.
+fn assert_keeps_memory(
+    tas: &TestAllocatorState,
+    is_sufficient: bool,
+    mut execute: impl FnMut(usize),
+) {
+    let fresh = tas.rss_mem_used();
+    execute(0);
+    let kept = tas.rss_mem_used();
+    assert!(kept > fresh);
+    let calls = || (tas.malloc_count(), tas.realloc_count());
+    let before = calls();
+    execute(0);
+    assert_eq!(before == calls(), is_sufficient);
+    execute(1);
+    assert!(tas.rss_mem_used() < kept);
+    execute(usize::MAX);
+    // what is left are lists of lists that have no memory
+    let left = tas.rss_mem_used() - fresh;
+    assert!(left <= 1 << 10, "{left} bytes of {}", kept - fresh);
+    execute(0);
+}
+
+/// A BOOLEAN that is true in every row, and takes a few thousand steps to find out, see
+/// [`MAX_EFFORT`](super::pieces::MAX_EFFORT): the digits of `value`, a LONG, and what pads them
+/// have no b, which a pattern looks for from each start.
+pub(crate) fn slow_truth(w: &mut Writer, value: u16) -> u16 {
+    let string = SqlType::STRING.code() as i64;
+    let digits = w.call("CAST", SqlType::STRING, &[value]);
+    let size = w.int(60);
+    let imms = [string, SqlType::INT.code() as i64, 1 << 20];
+    let padded = w.instr("RPAD", 0, SqlType::STRING, &[digits, size], &imms);
+    let pattern = w.constant(SqlType::STRING, &layouts::utf16(".*b(?!c)"));
+    let args = [padded, pattern];
+    w.instr(
+        "NOT_MATCH",
+        0,
+        SqlType::BOOLEAN,
+        &args,
+        &[string, string, 1],
+    )
+}
+
+/// A state of a program without slots.
+pub(crate) fn state(writer: &Writer, tas: &TestAllocatorState) -> State {
+    state_on(writer, Tier::detect(), tas)
+}
+
+/// A state of a program whose slots the test sets.
+fn slotted(writer: &Writer, tas: &TestAllocatorState) -> SlottedState {
+    SlottedState::new(state(writer, tas))
+}
+
+fn slotted_on(writer: &Writer, tier: Tier, tas: &TestAllocatorState) -> SlottedState {
+    SlottedState::new(state_on(writer, tier, tas))
+}
+
+/// The instruction sets of this machine.
+pub(crate) fn tiers() -> Vec<Tier> {
+    Isa::ALL
+        .iter()
+        .filter_map(|&isa| Tier::new(isa).ok())
+        .collect()
+}
+
+/// A state whose kernels compute with the instructions of `tier`.
+pub(crate) fn state_on(writer: &Writer, tier: Tier, tas: &TestAllocatorState) -> State {
     let program = parse(writer, tas).unwrap_or_else(|e| panic!("{e}"));
-    State::new(shared(program, tas), Tier::detect(), tas.allocator()).unwrap()
+    State::new(shared(program, tas), tier, tas.allocator()).unwrap()
 }
 
 /// The values of a FIXED output of `rows` rows: one value per row, or one
 /// value every row shares.
-fn values<T: Copy>(output: &OutputDesc, rows: usize) -> Vec<T> {
+pub(crate) fn values<T: Copy>(output: &OutputDesc, rows: usize) -> Vec<T> {
     assert_eq!(output.layout, layout::FIXED);
     let held = output.rows as usize;
     assert!(
@@ -288,8 +454,8 @@ fn converts_arguments_to_the_operand_type() {
     let sum = w.call("ADD_LONG", SqlType::LONG, &[a, b]);
     w.root(sum);
     let program = parse(&w, &tas).unwrap_or_else(|e| panic!("{e}"));
-    // COLUMN, CONSTANT, the inserted conversion, ADD_LONG
-    assert_eq!(program.instrs().len(), 4);
+    // COLUMN, CONSTANT and ADD_LONG, whose kernel widens the INT itself
+    assert_eq!(program.instrs().len(), 3);
     let mut s = State::new(shared(program, &tas), Tier::detect(), tas.allocator()).unwrap();
     let column = [i32::MAX, INT_NULL, -1];
     let out = evaluate::<i64>(&mut s, &[fixed(SqlType::INT, &column)], 3);
@@ -304,8 +470,8 @@ fn scalar_operands_stay_scalar() {
     let b = w.bind(0, SqlType::INT);
     let product = w.call("MUL_INT", SqlType::INT, &[a, b]);
     w.root(product);
-    let mut s = state(&w, &tas);
-    s.set_bind(0, Some(&7i32.to_le_bytes())).unwrap();
+    let mut s = slotted(&w, &tas);
+    s.bind_value(0, Some(&7i32.to_le_bytes()));
     let out = evaluate::<i32>(&mut s, &[], 3);
     assert_eq!(out, vec![vec![42, 42, 42]]);
     assert_eq!(s.outputs()[0].rows, 1);
@@ -338,7 +504,7 @@ fn a_long_divides_by_a_shared_divisor_as_by_one_per_row() {
     dividends.extend((-20..20).map(|k| k * 7 + 3 * (k % 3)));
     dividends.extend((1..40).map(|k| (i64::MAX / 41 * k) ^ -(k % 2)));
     let rows = dividends.len();
-    for divisor in [1i64, 2, 7, 10, 1 << 40, i64::MAX, 0, LONG_NULL] {
+    for divisor in [1i64, 2, 7, 10, 1 << 40, 1 << 62, i64::MAX, 0, LONG_NULL] {
         for divisor in [divisor, divisor.wrapping_neg()] {
             let mut w = Writer::default();
             for name in ["DIV_LONG", "REM_LONG"] {

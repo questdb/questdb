@@ -59,6 +59,23 @@ public class MultiJoinTest extends AbstractCairoTest {
                                 Row forward scan
                                 Frame forward scan on: b
                     """;
+            final String rightJoinBatchPlan = """
+                    ----------------------------------------------
+                    | Id | Operation           | Table | Workers |
+                    ----------------------------------------------
+                    |  0 | Projection          |       |       1 |
+                    |  1 | └─Outer Cross Join  |       |       1 |
+                    |* 2 |   ├─Hash Right Join |       |       1 |
+                    |  3 |   │ ├─Table Scan    | a     |       1 |
+                    |  4 |   │ └─Hash Build    |       |       1 |
+                    |  5 |   │   └─Table Scan  | c     |       1 |
+                    |  6 |   └─Build           |       |       1 |
+                    |  7 |     └─Table Scan    | b     |       1 |
+                    ----------------------------------------------
+
+                      0 - columns: [a.x, b.x AS x1, c.x AS x2]
+                      2 - condition: a.x = c.x
+                    """;
             final String rightJoinRows = """
                     x	x1	x2
                     1	1	1
@@ -71,11 +88,13 @@ public class MultiJoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlan(rightJoinPlan)
+                    .withBatchPlan(rightJoinBatchPlan)
                     .returns(rightJoinRows);
             assertQuery("SELECT * FROM a CROSS JOIN b RIGHT JOIN c ON c.x = a.x")
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlan(rightJoinPlan)
+                    .withBatchPlan(rightJoinBatchPlan)
                     .returns(rightJoinRows);
             assertQuery("SELECT a.x ax, b.x bx, c.x cx FROM a, b FULL JOIN c ON c.x = a.x + 1 ORDER BY cx, ax, bx")
                     .noLeakCheck()
@@ -85,6 +104,7 @@ public class MultiJoinTest extends AbstractCairoTest {
                                           filter: c.x=a.x+1
                                             Filter filter: exists(b)
                             """)
+                    .withBatchPlanContaining("Outer Cross Join", "Hash Full Join", "condition: a.x + 1 = c.x", "columns: [a.x, a.x + 1 AS key]")
                     .returns("""
                             ax	bx	cx
                             2	1	null
@@ -102,6 +122,7 @@ public class MultiJoinTest extends AbstractCairoTest {
                                           condition: c.x=px
                                             Filter filter: exists(b)
                             """)
+                    .withBatchPlanContaining("Outer Cross Join", "Hash Right Join", "condition: p.px = c.x")
                     .returns("""
                             px	bx	cx
                             1	1	1
@@ -138,6 +159,7 @@ public class MultiJoinTest extends AbstractCairoTest {
                                                         Hash Right Outer Join Light
                                                           condition: c.x=b.x
                             """)
+                    .withBatchPlanContaining("Outer Cross Join", "Hash Full Join", "Cross Join", "Hash Right Join", "condition: c.x = q.px", "condition: b.x = c.x")
                     .returns("""
                             ax	bx	cx	dx	qx
                             null	null	null	null	5
@@ -191,6 +213,7 @@ public class MultiJoinTest extends AbstractCairoTest {
                     assertQuery("SELECT * FROM a, (SELECT x, count() n FROM b GROUP BY x) b FULL JOIN c ON c.x = b.x ORDER BY 1, 4")
                             .noLeakCheck()
                             .withPlanContaining("Materialize\n")
+                            .withBatchPlanContaining("Cross Join", "Build", "Hash Full Join", "Group By")
                             .returns("""
                                     x\tx1\tn\tx2
                                     1\t3\t1\tnull
@@ -215,6 +238,7 @@ public class MultiJoinTest extends AbstractCairoTest {
                                 Cross Join
                                     Hash Join Light
                             """)
+                    .withBatchPlanContaining("Cross Join", "Hash Join", "condition: b.x = c.x")
                     .returns("""
                             x\tx1\tx2
                             1\t1\t1
@@ -228,6 +252,7 @@ public class MultiJoinTest extends AbstractCairoTest {
                                 Cross Join
                                     Hash Left Outer Join Light
                             """)
+                    .withBatchPlanContaining("Cross Join", "Hash Left Join", "condition: b.x = c.x")
                     .returns("""
                             x\tx1\tx2
                             1\t1\t1
@@ -242,6 +267,7 @@ public class MultiJoinTest extends AbstractCairoTest {
                                         Materialize
                                             Hash Join Light
                             """)
+                    .withBatchPlanContaining("Cross Join", "Filter", "filter: rnd_int(0, 1, 0) >= 0", "Build", "Hash Join")
                     .returns("""
                             x\tx1\tx2
                             1\t1\t1
@@ -256,6 +282,7 @@ public class MultiJoinTest extends AbstractCairoTest {
                                               condition: d.x=b.x
                                                 Hash Left Outer Join Light
                             """)
+                    .withBatchPlanContaining("Cross Join", "Build", "Hash Full Join", "Hash Left Join", "condition: b.x = d.x", "condition: b.x = c.x")
                     .returns("""
                             x\tx1\tx2\tx3
                             1\tnull\tnull\t2
@@ -283,10 +310,13 @@ public class MultiJoinTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM p, b CROSS JOIN a RIGHT JOIN c ON c.x = b.x ORDER BY 1, 4, 3")
                     .noLeakCheck()
                     .withPlanContaining("Materialize\n", "Outer Cross Join\n")
+                    .withBatchPlanContaining("Cross Join", "Build", "Outer Cross Join", "Hash Right Join")
                     .returns(gated);
             assertQuery("SELECT * FROM p, b CROSS JOIN (SELECT x FROM a WHERE rnd_int(0, 1, 0) >= 0) a RIGHT JOIN c ON c.x = b.x ORDER BY 1, 4, 3")
                     .noLeakCheck()
                     .withPlanNotContaining("Materialize")
+                    .withBatchPlanContaining("Hash Right Join", "Cross Join", "filter: rnd_int(0, 1, 0) >= 0")
+                    .withBatchPlanNotContaining("Outer Cross Join")
                     .returns(gated);
             // a non-deterministic ON condition or input may yield other rows on another rewind
             final String full = """
@@ -303,10 +333,12 @@ public class MultiJoinTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM a, b FULL JOIN c ON c.x = b.x AND rnd_int(0, 1, 0) >= 0 ORDER BY 1, 3, 2")
                     .noLeakCheck()
                     .withPlanNotContaining("Materialize")
+                    .withBatchPlanContaining("Cross Join", "Hash Full Join", "filter: rnd_int(0, 1, 0) >= 0")
                     .returns(full);
             assertQuery("SELECT * FROM a, (SELECT x FROM b WHERE rnd_int(0, 1, 0) >= 0) b FULL JOIN c ON c.x = b.x ORDER BY 1, 3, 2")
                     .noLeakCheck()
                     .withPlanNotContaining("Materialize")
+                    .withBatchPlanContaining("Cross Join", "Hash Full Join", "filter: rnd_int(0, 1, 0) >= 0")
                     .returns(full);
             // the nested join builds the domain of its LATERAL join from a itself, so it yields the same rows on every
             // rewind; c holds two values above 1 and one above 2
@@ -314,6 +346,7 @@ public class MultiJoinTest extends AbstractCairoTest {
                     + " (SELECT count() n FROM c WHERE c.x > a.x) l) s FULL JOIN d ON d.x = s.x ORDER BY 1, 4, 2")
                     .noLeakCheck()
                     .withPlanContaining("Materialize\n")
+                    .withBatchPlanContaining("Cross Join", "Build", "Hash Full Join", "Hash Left Join", "Group By")
                     .returns("""
                             px\tx\tn\tx1
                             1\t1\t2\tnull
@@ -337,6 +370,7 @@ public class MultiJoinTest extends AbstractCairoTest {
                                                         Frame forward scan on: a
                                                     Hash Right Outer Join
                             """, "source: p\n")
+                    .withBatchPlanContaining("Shared Result #1", "Shared Read #1", "Hash Right Join", "filter: rnd_int(0, 1, 0) >= 0")
                     .returns("""
                             px\tax\tbx\tcx
                             1\t1\t1\t1
@@ -359,6 +393,7 @@ public class MultiJoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .withPlanContaining("(Shared)\n")
                     .withPlanNotContaining("Materialize")
+                    .withBatchPlanContaining("Shared Result #1", "Shared Read #1", "Hash Full Join", "Hash Left Join")
                     .returns("""
                             px\tx\tk\tn\tx1
                             1\t1\t1\t2\tnull
@@ -397,6 +432,24 @@ public class MultiJoinTest extends AbstractCairoTest {
                                                     Row forward scan
                                                     Frame forward scan on: c
                             """)
+                    .withBatchPlan("""
+                            ------------------------------------------------
+                            | Id | Operation             | Table | Workers |
+                            ------------------------------------------------
+                            |  0 | Projection            |       |       1 |
+                            |* 1 | └─Hash Join           |       |       1 |
+                            |  2 |   ├─Table Scan        | a     |       1 |
+                            |  3 |   └─Hash Build        |       |       1 |
+                            |* 4 |     └─Hash Right Join |       |       1 |
+                            |  5 |       ├─Table Scan    | b     |       1 |
+                            |  6 |       └─Hash Build    |       |       1 |
+                            |  7 |         └─Table Scan  | c     |       1 |
+                            ------------------------------------------------
+
+                              0 - columns: [a.x, b.x AS x1, c.x AS x2]
+                              1 - condition: a.x = c.x
+                              4 - condition: b.x = c.x
+                            """)
                     .returns("""
                             x	x1	x2
                             1	1	1
@@ -413,6 +466,7 @@ public class MultiJoinTest extends AbstractCairoTest {
                                     Materialize
                                         Hash Full Outer Join Light
                             """)
+                    .withBatchPlanContaining("Cross Join", "Build", "Hash Full Join", "condition: b.x = c.x")
                     .returns("""
                             x	x1	x2
                             1	1	1
@@ -435,6 +489,7 @@ public class MultiJoinTest extends AbstractCairoTest {
                                             Nested Loop Right Join
                                               filter: q.px=q.px
                             """)
+                    .withBatchPlanContaining("Cross Join", "Build", "Nested Loop Right Join", "filter: q.px = q.px")
                     .returns("""
                             ppx	bx	qpx
                             1	1	1
@@ -478,6 +533,27 @@ public class MultiJoinTest extends AbstractCairoTest {
                                     RecordAsAField
                                         Empty table
                             """)
+                    .withBatchPlan("""
+                            --------------------------------------------------------------------------------
+                            |  Id | Operation               | Table                              | Workers |
+                            --------------------------------------------------------------------------------
+                            |   0 | Projection              |                                    |       1 |
+                            |   1 | └─Cross Join            |                                    |       1 |
+                            |   2 |   ├─Cross Join          |                                    |       1 |
+                            |*  3 |   │ ├─Hash Join         |                                    |       1 |
+                            |   4 |   │ │ ├─Table Scan      | b                                  |       1 |
+                            |   5 |   │ │ └─Hash Build      |                                    |       1 |
+                            |   6 |   │ │   └─Table Scan    | c                                  |       1 |
+                            |   7 |   │ └─Build             |                                    |       1 |
+                            |   8 |   │   └─Table Scan      | a                                  |       1 |
+                            |   9 |   └─Build               |                                    |       1 |
+                            |  10 |     └─Record Projection |                                    |       1 |
+                            |  11 |       └─Function Scan   | information_schema._pg_expandarray |       1 |
+                            --------------------------------------------------------------------------------
+
+                               0 - columns: [a.v, _xQdbA1.k]
+                               3 - condition: b.id = c.id
+                            """)
                     .returns("v\tk\n");
         });
     }
@@ -516,6 +592,26 @@ public class MultiJoinTest extends AbstractCairoTest {
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: lp_multi_c
+                            """,
+                    """
+                            Top K workers: 1
+                              keys: [cid desc, aid, bid]
+                              limit: 2
+                                Projection workers: 1
+                                  columns: [a.id AS aid, b.id AS bid, c.id AS cid]
+                                    Filter workers: 1
+                                      filter: a.value < c.v
+                                        Hash Join workers: 1
+                                          condition: b.k = c.k
+                                            Hash Join workers: 1
+                                              condition: a.k = b.k
+                                                Projection workers: 1
+                                                  columns: [id, k, v + 1 AS value]
+                                                    Table Scan table: lp_multi_a workers: 1
+                                                Hash Build workers: 1
+                                                    Table Scan table: lp_multi_b workers: 1
+                                            Hash Build workers: 1
+                                                Table Scan table: lp_multi_c workers: 1
                             """);
             assertRows("SELECT b.k,count() n,sum(a.v) total FROM lp_multi_a a "
                             + "JOIN lp_multi_b b ON a.k=b.k JOIN lp_multi_c c ON b.k=c.k GROUP BY b.k ORDER BY b.k", false,
@@ -546,6 +642,23 @@ public class MultiJoinTest extends AbstractCairoTest {
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: lp_multi_c
+                            """,
+                    """
+                            Sort workers: 1
+                              keys: [k]
+                                Group By workers: 1
+                                  keys: [b.k]
+                                  values: [count() AS n, sum(a.v) AS total]
+                                  groups: by build row where join keys are unique and far apart
+                                    Hash Join workers: 1
+                                      condition: b.k = c.k
+                                        Hash Join workers: 1
+                                          condition: a.k = b.k
+                                            Table Scan table: lp_multi_a workers: 1
+                                            Hash Build workers: 1
+                                                Table Scan table: lp_multi_b workers: 1
+                                        Hash Build workers: 1
+                                            Table Scan table: lp_multi_c workers: 1
                             """);
             assertRows("SELECT cid FROM (SELECT a.id aid,b.id bid,c.id cid FROM lp_multi_a a "
                             + "JOIN lp_multi_b b ON a.k=b.k JOIN lp_multi_c c ON b.k=c.k) q WHERE aid>1 AND bid>0 ORDER BY cid", false,
@@ -577,6 +690,23 @@ public class MultiJoinTest extends AbstractCairoTest {
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: lp_multi_c
+                            """,
+                    """
+                            Sort workers: 1
+                              keys: [cid]
+                                Projection workers: 1
+                                  columns: [c.id AS cid]
+                                    Hash Join workers: 1
+                                      condition: b.k = c.k
+                                        Hash Join workers: 1
+                                          condition: a.k = b.k
+                                            Table Scan table: lp_multi_a workers: 1
+                                              filter: a.id > 1
+                                            Hash Build workers: 1
+                                                Table Scan table: lp_multi_b workers: 1
+                                                  filter: b.id > 0
+                                        Hash Build workers: 1
+                                            Table Scan table: lp_multi_c workers: 1
                             """);
             assertRows("SELECT a.id aid,b.id bid,c.id cid FROM (SELECT id,k FROM lp_multi_a ORDER BY id DESC LIMIT 2) a "
                             + "JOIN lp_multi_b b ON a.k=b.k JOIN lp_multi_c c ON b.k=c.k ORDER BY aid,bid,cid", false,
@@ -607,6 +737,24 @@ public class MultiJoinTest extends AbstractCairoTest {
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: lp_multi_c
+                            """,
+                    """
+                            Sort workers: 1
+                              keys: [aid, bid, cid]
+                                Projection workers: 1
+                                  columns: [a.id AS aid, b.id AS bid, c.id AS cid]
+                                    Hash Join workers: 1
+                                      condition: b.k = c.k
+                                        Hash Join workers: 1
+                                          condition: a.k = b.k
+                                            Table Scan table: lp_multi_b workers: 1
+                                            Hash Build workers: 1
+                                                Top K workers: 1
+                                                  keys: [id desc]
+                                                  limit: 2
+                                                    Table Scan table: lp_multi_a workers: 1
+                                        Hash Build workers: 1
+                                            Table Scan table: lp_multi_c workers: 1
                             """);
         });
     }
@@ -703,6 +851,23 @@ public class MultiJoinTest extends AbstractCairoTest {
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: a
+                            """)
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection         |       |       1 |
+                            |  1 | └─Cross Join       |       |       1 |
+                            |* 2 |   ├─Hash Join      |       |       1 |
+                            |  3 |   │ ├─Table Scan   | b     |       1 |
+                            |  4 |   │ └─Hash Build   |       |       1 |
+                            |  5 |   │   └─Table Scan | c     |       1 |
+                            |  6 |   └─Build          |       |       1 |
+                            |  7 |     └─Table Scan   | a     |       1 |
+                            ---------------------------------------------
+
+                              0 - columns: [a.v, b.w, c.u]
+                              2 - condition: b.id = c.id
                             """)
                     .returns("""
                             v\tw\tu
@@ -867,6 +1032,59 @@ public class MultiJoinTest extends AbstractCairoTest {
     public void testLexicalWildcardOrderWithUnkeyedFirstSource() throws Exception {
         assertMemoryLeak(() -> {
             createRows();
+            final String batchCrossStar = """
+                    Projection workers: 1
+                      columns: [a.id, a.k, a.v, a.s, a.ts, b.id AS id1, b.k AS k1, b.v AS v1, b.s AS s1, b.ts AS ts1, c.id AS id2, c.k AS k2, c.v AS v2, c.s AS s2, c.ts AS ts2]
+                        Cross Join workers: 1
+                            Hash Join workers: 1
+                              condition: b.k = c.k
+                                Table Scan table: lp_multi_b workers: 1
+                                Hash Build workers: 1
+                                    Table Scan table: lp_multi_c workers: 1
+                            Build workers: 1
+                                Table Scan table: lp_multi_a workers: 1
+                    """;
+            final String batchCrossStarSorted = """
+                    Sort workers: 1
+                      keys: [id, id1, id2]
+                        Projection workers: 1
+                          columns: [a.id, a.k, a.v, a.s, a.ts, b.id AS id1, b.k AS k1, b.v AS v1, b.s AS s1, b.ts AS ts1, c.id AS id2, c.k AS k2, c.v AS v2, c.s AS s2, c.ts AS ts2]
+                            Cross Join workers: 1
+                                Hash Join workers: 1
+                                  condition: b.k = c.k
+                                    Table Scan table: lp_multi_b workers: 1
+                                    Hash Build workers: 1
+                                        Table Scan table: lp_multi_c workers: 1
+                                Build workers: 1
+                                    Table Scan table: lp_multi_a workers: 1
+                    """;
+            final String batchCrossCStarSorted = """
+                    Sort workers: 1
+                      keys: [aid, bid, id]
+                        Projection workers: 1
+                          columns: [c.id, c.k, c.v, c.s, c.ts, a.id AS aid, b.id AS bid]
+                            Cross Join workers: 1
+                                Hash Join workers: 1
+                                  condition: b.k = c.k
+                                    Table Scan table: lp_multi_b workers: 1
+                                    Hash Build workers: 1
+                                        Table Scan table: lp_multi_c workers: 1
+                                Build workers: 1
+                                    Table Scan table: lp_multi_a workers: 1
+                    """;
+            final String batchTripleCross = """
+                    Sort workers: 1
+                      keys: [aid, bid, cid]
+                        Projection workers: 1
+                          columns: [a.id AS aid, b.id AS bid, c.id AS cid]
+                            Cross Join workers: 1
+                                Cross Join workers: 1
+                                    Table Scan table: lp_multi_a workers: 1
+                                    Build workers: 1
+                                        Table Scan table: lp_multi_b workers: 1
+                                Build workers: 1
+                                    Table Scan table: lp_multi_c workers: 1
+                    """;
             {
                 // No condition keys the first source, so it joins last and the rows follow b,
                 // while SELECT * keeps a,b,c column order and names.
@@ -899,7 +1117,8 @@ public class MultiJoinTest extends AbstractCairoTest {
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: lp_multi_a
-                                """);
+                                """,
+                        batchCrossStar);
                 assertRows("SELECT * FROM lp_multi_a a CROSS JOIN lp_multi_b b JOIN lp_multi_c c ON b.k=c.k "
                                 + "ORDER BY 1,6,11", false,
                         """
@@ -931,7 +1150,8 @@ public class MultiJoinTest extends AbstractCairoTest {
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: lp_multi_a
-                                """);
+                                """,
+                        batchCrossStarSorted);
                 assertRows("SELECT c.*,a.id aid,b.id bid FROM lp_multi_a a CROSS JOIN lp_multi_b b "
                                 + "JOIN lp_multi_c c ON b.k=c.k ORDER BY aid,bid,id", false,
                         """
@@ -963,7 +1183,8 @@ public class MultiJoinTest extends AbstractCairoTest {
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: lp_multi_a
-                                """);
+                                """,
+                        batchCrossCStarSorted);
                 assertRows("SELECT a.id aid,b.id bid,c.id cid FROM lp_multi_a a CROSS JOIN lp_multi_b b "
                                 + "CROSS JOIN lp_multi_c c ORDER BY aid,bid,cid", false,
                         """
@@ -1011,7 +1232,8 @@ public class MultiJoinTest extends AbstractCairoTest {
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: lp_multi_c
-                                """);
+                                """,
+                        batchTripleCross);
             }
             {
                 // No condition keys the first source, so it joins last and the rows follow b,
@@ -1045,7 +1267,8 @@ public class MultiJoinTest extends AbstractCairoTest {
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: lp_multi_a
-                                """);
+                                """,
+                        batchCrossStar);
                 assertRows("SELECT * FROM lp_multi_a a CROSS JOIN lp_multi_b b JOIN lp_multi_c c ON b.k=c.k "
                                 + "ORDER BY 1,6,11", true,
                         """
@@ -1077,7 +1300,8 @@ public class MultiJoinTest extends AbstractCairoTest {
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: lp_multi_a
-                                """);
+                                """,
+                        batchCrossStarSorted);
                 assertRows("SELECT c.*,a.id aid,b.id bid FROM lp_multi_a a CROSS JOIN lp_multi_b b "
                                 + "JOIN lp_multi_c c ON b.k=c.k ORDER BY aid,bid,id", true,
                         """
@@ -1109,7 +1333,8 @@ public class MultiJoinTest extends AbstractCairoTest {
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: lp_multi_a
-                                """);
+                                """,
+                        batchCrossCStarSorted);
                 assertRows("SELECT a.id aid,b.id bid,c.id cid FROM lp_multi_a a CROSS JOIN lp_multi_b b "
                                 + "CROSS JOIN lp_multi_c c ORDER BY aid,bid,cid", true,
                         """
@@ -1157,7 +1382,8 @@ public class MultiJoinTest extends AbstractCairoTest {
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: lp_multi_c
-                                """);
+                                """,
+                        batchTripleCross);
             }
         });
     }
@@ -1198,6 +1424,27 @@ public class MultiJoinTest extends AbstractCairoTest {
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: d
+                            """)
+                    .withBatchPlan("""
+                            -------------------------------------------------
+                            |  Id | Operation             | Table | Workers |
+                            -------------------------------------------------
+                            |   0 | Projection            |       |       1 |
+                            |   1 | └─Cross Join          |       |       1 |
+                            |*  2 |   ├─Hash Right Join   |       |       1 |
+                            |   3 |   │ ├─Table Scan      | a     |       1 |
+                            |   4 |   │ └─Hash Build      |       |       1 |
+                            |   5 |   │   └─Table Scan    | b     |       1 |
+                            |   6 |   └─Build             |       |       1 |
+                            |*  7 |     └─Hash Right Join |       |       1 |
+                            |   8 |       ├─Table Scan    | c     |       1 |
+                            |   9 |       └─Hash Build    |       |       1 |
+                            |  10 |         └─Table Scan  | d     |       1 |
+                            -------------------------------------------------
+
+                               0 - columns: [a.k AS ak, b.k AS bk, c.k AS ck, d.k AS dk]
+                               2 - condition: a.k = b.k
+                               7 - condition: c.k = d.k
                             """)
                     .returns("""
                             ak	bk	ck	dk
@@ -1260,6 +1507,31 @@ public class MultiJoinTest extends AbstractCairoTest {
                                                         Frame forward scan on: d
                             """,
                     """
+                            --------------------------------------------------
+                            |  Id | Operation              | Table | Workers |
+                            --------------------------------------------------
+                            |   0 | Sort                   |       |       1 |
+                            |   1 | └─Projection           |       |       1 |
+                            |   2 |   └─Cross Join         |       |       1 |
+                            |*  3 |     ├─Hash Right Join  |       |       1 |
+                            |   4 |     │ ├─Table Scan     | a     |       1 |
+                            |   5 |     │ └─Hash Build     |       |       1 |
+                            |   6 |     │   └─Table Scan   | b     |       1 |
+                            |   7 |     └─Build            |       |       1 |
+                            |*  8 |       └─Hash Full Join |       |       1 |
+                            |   9 |         ├─Table Scan   | c     |       1 |
+                            |  10 |         └─Table Scan   | d     |       1 |
+                            --------------------------------------------------
+
+                               0 - keys: [ak, bk, ck, dk]
+                               1 - columns: [a.k AS ak, b.k AS bk, c.k AS ck, d.k AS dk]
+                               3 - condition: a.k = b.k
+                               8 - condition: c.k = d.k
+
+                            Note
+                              - operation 8 builds the input that reports fewer rows when it executes and probes the other
+                            """,
+                    """
                             ak	bk	ck	dk
                             null	3	null	null
                             null	3	null	5
@@ -1298,6 +1570,33 @@ public class MultiJoinTest extends AbstractCairoTest {
                                                             Frame forward scan on: d
                             """,
                     """
+                            -----------------------------------------------------
+                            |  Id | Operation                 | Table | Workers |
+                            -----------------------------------------------------
+                            |   0 | Sort                      |       |       1 |
+                            |   1 | └─Projection              |       |       1 |
+                            |   2 |   └─Cross Join            |       |       1 |
+                            |*  3 |     ├─Filter              |       |       1 |
+                            |*  4 |     │ └─Hash Right Join   |       |       1 |
+                            |   5 |     │   ├─Table Scan      | a     |       1 |
+                            |   6 |     │   └─Hash Build      |       |       1 |
+                            |   7 |     │     └─Table Scan    | b     |       1 |
+                            |   8 |     └─Build               |       |       1 |
+                            |*  9 |       └─Filter            |       |       1 |
+                            |* 10 |         └─Hash Right Join |       |       1 |
+                            |  11 |           ├─Table Scan    | c     |       1 |
+                            |  12 |           └─Hash Build    |       |       1 |
+                            |  13 |             └─Table Scan  | d     |       1 |
+                            -----------------------------------------------------
+
+                               0 - keys: [ak, bk, ck, dk]
+                               1 - columns: [a.k AS ak, b.k AS bk, c.k AS ck, d.k AS dk]
+                               3 - filter: a.k IS NULL
+                               4 - condition: a.k = b.k
+                               9 - filter: c.k IS NULL
+                              10 - condition: c.k = d.k
+                            """,
+                    """
                             ak	bk	ck	dk
                             null	3	null	null
                             null	3	null	5
@@ -1327,6 +1626,32 @@ public class MultiJoinTest extends AbstractCairoTest {
                                                     PageFrame
                                                         Row forward scan
                                                         Frame forward scan on: d
+                            """,
+                    """
+                            ---------------------------------------------------
+                            |  Id | Operation               | Table | Workers |
+                            ---------------------------------------------------
+                            |   0 | Sort                    |       |       1 |
+                            |   1 | └─Projection            |       |       1 |
+                            |*  2 |   └─Hash Join           |       |       1 |
+                            |*  3 |     ├─Hash Full Join    |       |       1 |
+                            |   4 |     │ ├─Table Scan      | a     |       1 |
+                            |   5 |     │ └─Table Scan      | b     |       1 |
+                            |   6 |     └─Hash Build        |       |       1 |
+                            |*  7 |       └─Hash Right Join |       |       1 |
+                            |   8 |         ├─Table Scan    | c     |       1 |
+                            |   9 |         └─Hash Build    |       |       1 |
+                            |  10 |           └─Table Scan  | d     |       1 |
+                            ---------------------------------------------------
+
+                               0 - keys: [ak, bk, ck, dk]
+                               1 - columns: [a.k AS ak, b.k AS bk, c.k AS ck, d.k AS dk]
+                               2 - condition: b.k = d.k
+                               3 - condition: a.k = b.k
+                               7 - condition: c.k = d.k
+
+                            Note
+                              - operation 3 builds the input that reports fewer rows when it executes and probes the other
                             """,
                     """
                             ak	bk	ck	dk
@@ -1359,6 +1684,33 @@ public class MultiJoinTest extends AbstractCairoTest {
                                                         PageFrame
                                                             Row forward scan
                                                             Frame forward scan on: d
+                            """,
+                    """
+                            ----------------------------------------------------
+                            |  Id | Operation                | Table | Workers |
+                            ----------------------------------------------------
+                            |   0 | Sort                     |       |       1 |
+                            |   1 | └─Projection             |       |       1 |
+                            |*  2 |   └─Filter               |       |       1 |
+                            |   3 |     └─Cross Join         |       |       1 |
+                            |*  4 |       ├─Hash Full Join   |       |       1 |
+                            |   5 |       │ ├─Table Scan     | a     |       1 |
+                            |   6 |       │ └─Table Scan     | b     |       1 |
+                            |   7 |       └─Build            |       |       1 |
+                            |*  8 |         └─Hash Full Join |       |       1 |
+                            |   9 |           ├─Table Scan   | c     |       1 |
+                            |  10 |           └─Table Scan   | d     |       1 |
+                            ----------------------------------------------------
+
+                               0 - keys: [ak, bk, ck, dk]
+                               1 - columns: [a.k AS ak, b.k AS bk, c.k AS ck, d.k AS dk]
+                               2 - filter: d.k = 5 OR a.k = 2
+                               4 - condition: a.k = b.k
+                               8 - condition: c.k = d.k
+
+                            Note
+                              - operation 4 builds the input that reports fewer rows when it executes and probes the other
+                              - operation 8 builds the input that reports fewer rows when it executes and probes the other
                             """,
                     """
                             ak	bk	ck	dk
@@ -1409,6 +1761,37 @@ public class MultiJoinTest extends AbstractCairoTest {
     public void testMixedForwardOnReference() throws Exception {
         assertMemoryLeak(() -> {
             createRows();
+            final String batchForward1 = """
+                    Sort workers: 1
+                      keys: [aid, bid, cid]
+                        Projection workers: 1
+                          columns: [a.id AS aid, b.id AS bid, c.id AS cid]
+                            Nested Loop Left Join workers: 1
+                              filter: a.k = c.k
+                                Hash Join workers: 1
+                                  condition: a.k = c.k
+                                    Table Scan table: lp_multi_a workers: 1
+                                    Hash Build workers: 1
+                                        Table Scan table: lp_multi_c workers: 1
+                                Build workers: 1
+                                    Table Scan table: lp_multi_b workers: 1
+                    """;
+            final String batchForward2 = """
+                    Sort workers: 1
+                      keys: [aid, bid, cid]
+                        Projection workers: 1
+                          columns: [a.id AS aid, b.id AS bid, c.id AS cid]
+                            Hash Left Join workers: 1
+                              condition: k = b.k
+                                Hash Join workers: 1
+                                  condition: a.k = k
+                                    Table Scan table: lp_multi_a workers: 1
+                                    Hash Build workers: 1
+                                        Table Scan table: lp_multi_c workers: 1
+                                Hash Build workers: 1
+                                    Table Scan table: lp_multi_b workers: 1
+                                      filter: b.v > 11
+                    """;
             {
                 assertRows("SELECT a.id aid,b.id bid,c.id cid FROM lp_multi_a a LEFT JOIN lp_multi_b b "
                                 + "ON a.k=c.k JOIN lp_multi_c c ON a.k=c.k ORDER BY aid,bid,cid", false,
@@ -1442,7 +1825,8 @@ public class MultiJoinTest extends AbstractCairoTest {
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: lp_multi_b
-                                """);
+                                """,
+                        batchForward1);
                 assertRows("SELECT a.id aid,b.id bid,c.id cid FROM lp_multi_a a LEFT JOIN lp_multi_b b "
                                 + "ON b.k=c.k AND b.v>11 JOIN lp_multi_c c ON a.k=c.k ORDER BY aid,bid,cid", false,
                         """
@@ -1470,7 +1854,8 @@ public class MultiJoinTest extends AbstractCairoTest {
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: lp_multi_b
-                                """);
+                                """,
+                        batchForward2);
             }
             {
                 assertRows("SELECT a.id aid,b.id bid,c.id cid FROM lp_multi_a a LEFT JOIN lp_multi_b b "
@@ -1505,7 +1890,8 @@ public class MultiJoinTest extends AbstractCairoTest {
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: lp_multi_b
-                                """);
+                                """,
+                        batchForward1);
                 assertRows("SELECT a.id aid,b.id bid,c.id cid FROM lp_multi_a a LEFT JOIN lp_multi_b b "
                                 + "ON b.k=c.k AND b.v>11 JOIN lp_multi_c c ON a.k=c.k ORDER BY aid,bid,cid", true,
                         """
@@ -1533,7 +1919,8 @@ public class MultiJoinTest extends AbstractCairoTest {
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: lp_multi_b
-                                """);
+                                """,
+                        batchForward2);
             }
         });
     }
@@ -1542,6 +1929,21 @@ public class MultiJoinTest extends AbstractCairoTest {
     public void testMixedOuterRegionUsesOrderedJoinInputs() throws Exception {
         assertMemoryLeak(() -> {
             createRows();
+            final String batchMixedOuter = """
+                    Sort workers: 1
+                      keys: [aid, bid, cid]
+                        Projection workers: 1
+                          columns: [a.id AS aid, b.id AS bid, c.id AS cid]
+                            Hash Join workers: 1
+                              condition: a.k = c.k
+                                Hash Left Join workers: 1
+                                  condition: a.k = b.k
+                                    Table Scan table: lp_multi_a workers: 1
+                                    Hash Build workers: 1
+                                        Table Scan table: lp_multi_b workers: 1
+                                Hash Build workers: 1
+                                    Table Scan table: lp_multi_c workers: 1
+                    """;
             {
                 assertRows("SELECT a.id aid,b.id bid,c.id cid FROM lp_multi_a a LEFT JOIN lp_multi_b b "
                                 + "ON a.k=b.k JOIN lp_multi_c c ON a.k=c.k ORDER BY aid,bid,cid", false,
@@ -1570,7 +1972,8 @@ public class MultiJoinTest extends AbstractCairoTest {
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: lp_multi_c
-                                """);
+                                """,
+                        batchMixedOuter);
             }
             {
                 assertRows("SELECT a.id aid,b.id bid,c.id cid FROM lp_multi_a a LEFT JOIN lp_multi_b b "
@@ -1600,7 +2003,8 @@ public class MultiJoinTest extends AbstractCairoTest {
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: lp_multi_c
-                                """);
+                                """,
+                        batchMixedOuter);
             }
         });
     }
@@ -1658,6 +2062,23 @@ public class MultiJoinTest extends AbstractCairoTest {
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: lp_multi_c
+                            """,
+                    """
+                            Sort workers: 1
+                              keys: [aid, bid, cid]
+                                Projection workers: 1
+                                  columns: [a.id AS aid, b.id AS bid, c.id AS cid]
+                                    Hash Join workers: 1
+                                      condition: b.k = c.k
+                                        Hash Join workers: 1
+                                          condition: a.k = b.k
+                                            Table Scan table: lp_multi_b workers: 1
+                                            Hash Build workers: 1
+                                                Interval Scan table: lp_multi_a workers: 1
+                                                  intervals: ts in [-inf, 2020-01-01T00:00:00.000001Z)
+                                        Hash Build workers: 1
+                                            Table Scan table: lp_multi_c workers: 1
+                                              filter: c.v > 0
                             """);
             assertRows("SELECT a.id aid,b.id bid,c.id cid FROM lp_multi_a a JOIN lp_multi_b b ON a.k=b.k "
                             + "JOIN lp_multi_c c ON b.k=c.k WHERE a.ts>='2020-01-01T00:00:00.000000001Z' "
@@ -1690,6 +2111,24 @@ public class MultiJoinTest extends AbstractCairoTest {
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: lp_multi_c
+                            """,
+                    """
+                            Sort workers: 1
+                              keys: [aid, bid, cid]
+                                Projection workers: 1
+                                  columns: [a.id AS aid, b.id AS bid, c.id AS cid]
+                                    Hash Join workers: 1
+                                      condition: b.k = c.k
+                                        Hash Join workers: 1
+                                          condition: a.k = b.k
+                                            Interval Scan table: lp_multi_a workers: 1
+                                              intervals: ts in [2020-01-01T00:00:00.000001Z, +inf)
+                                            Hash Build workers: 1
+                                                Table Scan table: lp_multi_b workers: 1
+                                                  filter: b.v IN (11, 21)
+                                        Hash Build workers: 1
+                                            Table Scan table: lp_multi_c workers: 1
+                                              filter: c.v > 0
                             """);
         });
     }
@@ -1786,6 +2225,7 @@ public class MultiJoinTest extends AbstractCairoTest {
                             """);
             assertQuery("SELECT * FROM a, b RIGHT JOIN d ON b.id = d.id")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Cross Join", "Hash Right Join")
                     .assertsPlanContaining("Cross Join");
         });
     }
@@ -1826,6 +2266,23 @@ public class MultiJoinTest extends AbstractCairoTest {
                                                 Row forward scan
                                                 Frame forward scan on: c
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation            | Table | Workers |
+                            -----------------------------------------------
+                            |  0 | Sort                 |       |       1 |
+                            |  1 | └─Projection         |       |       1 |
+                            |  2 |   └─Cross Join       |       |       1 |
+                            |  3 |     ├─Table Scan     | a     |       1 |
+                            |  4 |     └─Build          |       |       1 |
+                            |  5 |       └─Splice Join  |       |       1 |
+                            |  6 |         ├─Table Scan | b     |       1 |
+                            |  7 |         └─Table Scan | c     |       1 |
+                            -----------------------------------------------
+
+                              0 - keys: [ak, bk, ck]
+                              1 - columns: [a.k AS ak, b.k AS bk, c.k AS ck]
+                            """)
                     .returns(expected);
             assertQuery("SELECT a.k ak, bk, ck FROM a CROSS JOIN (SELECT b.k bk, c.k ck FROM b SPLICE JOIN c) ORDER BY 1, 2, 3")
                     .noLeakCheck()
@@ -1837,6 +2294,70 @@ public class MultiJoinTest extends AbstractCairoTest {
     public void testThreeAndFourSourceKeysForwardReferencesAndShorthand() throws Exception {
         assertMemoryLeak(() -> {
             createRows();
+            final String batch3Chain = """
+                    Sort workers: 1
+                      keys: [aid, bid, cid]
+                        Projection workers: 1
+                          columns: [a.id AS aid, b.id AS bid, c.id AS cid]
+                            Hash Join workers: 1
+                              condition: b.k = c.k
+                                Hash Join workers: 1
+                                  condition: a.k = b.k
+                                    Table Scan table: lp_multi_a workers: 1
+                                    Hash Build workers: 1
+                                        Table Scan table: lp_multi_b workers: 1
+                                Hash Build workers: 1
+                                    Table Scan table: lp_multi_c workers: 1
+                    """;
+            final String batch3Star = """
+                    Sort workers: 1
+                      keys: [aid, bid, cid]
+                        Projection workers: 1
+                          columns: [a.id AS aid, b.id AS bid, c.id AS cid]
+                            Hash Join workers: 1
+                              condition: a.k = c.k
+                                Hash Join workers: 1
+                                  condition: a.k = b.k
+                                    Table Scan table: lp_multi_a workers: 1
+                                    Hash Build workers: 1
+                                        Table Scan table: lp_multi_b workers: 1
+                                Hash Build workers: 1
+                                    Table Scan table: lp_multi_c workers: 1
+                    """;
+            final String batch4Chain = """
+                    Sort workers: 1
+                      keys: [aid, bid, cid, did]
+                        Projection workers: 1
+                          columns: [a.id AS aid, b.id AS bid, c.id AS cid, d.id AS did]
+                            Hash Join workers: 1
+                              condition: c.k = d.k
+                                Hash Join workers: 1
+                                  condition: b.k = c.k
+                                    Hash Join workers: 1
+                                      condition: a.k = b.k
+                                        Table Scan table: lp_multi_a workers: 1
+                                        Hash Build workers: 1
+                                            Table Scan table: lp_multi_b workers: 1
+                                    Hash Build workers: 1
+                                        Table Scan table: lp_multi_c workers: 1
+                                Hash Build workers: 1
+                                    Table Scan table: lp_multi_d workers: 1
+                    """;
+            final String batch3Sym = """
+                    Sort workers: 1
+                      keys: [aid, bid, cid]
+                        Projection workers: 1
+                          columns: [a.id AS aid, b.id AS bid, c.id AS cid]
+                            Hash Join workers: 1
+                              condition: b.s = c.s
+                                Hash Join workers: 1
+                                  condition: a.s = b.s
+                                    Table Scan table: lp_multi_a workers: 1
+                                    Hash Build workers: 1
+                                        Table Scan table: lp_multi_b workers: 1
+                                Hash Build workers: 1
+                                    Table Scan table: lp_multi_c workers: 1
+                    """;
             {
                 assertRows("SELECT a.id aid,b.id bid,c.id cid FROM lp_multi_a a JOIN lp_multi_b b ON a.k=b.k "
                                 + "JOIN lp_multi_c c ON b.k=c.k ORDER BY aid,bid,cid", false,
@@ -1865,7 +2386,8 @@ public class MultiJoinTest extends AbstractCairoTest {
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: lp_multi_c
-                                """);
+                                """,
+                        batch3Chain);
                 assertRows("SELECT a.id aid,b.id bid,c.id cid FROM lp_multi_a a JOIN lp_multi_b b ON a.k=c.k "
                                 + "JOIN lp_multi_c c ON a.k=b.k ORDER BY aid,bid,cid", false,
                         """
@@ -1893,7 +2415,8 @@ public class MultiJoinTest extends AbstractCairoTest {
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: lp_multi_c
-                                """);
+                                """,
+                        batch3Star);
                 assertRows("SELECT a.id aid,b.id bid,c.id cid FROM lp_multi_a a JOIN lp_multi_b b ON(k) "
                                 + "JOIN lp_multi_c c ON(k) ORDER BY aid,bid,cid", false,
                         """
@@ -1921,7 +2444,8 @@ public class MultiJoinTest extends AbstractCairoTest {
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: lp_multi_c
-                                """);
+                                """,
+                        batch3Star);
                 assertRows("SELECT a.id aid,b.id bid,c.id cid,d.id did FROM lp_multi_a a JOIN lp_multi_b b ON a.k=b.k "
                                 + "JOIN lp_multi_c c ON b.k=c.k JOIN lp_multi_d d ON c.k=d.k ORDER BY aid,bid,cid,did", false,
                         """
@@ -1955,7 +2479,8 @@ public class MultiJoinTest extends AbstractCairoTest {
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: lp_multi_d
-                                """);
+                                """,
+                        batch4Chain);
                 assertRows("SELECT a.id aid,b.id bid,c.id cid FROM lp_multi_a a JOIN lp_multi_b b ON a.s=b.s "
                                 + "JOIN lp_multi_c c ON b.s=c.s ORDER BY aid,bid,cid", false,
                         """
@@ -1985,7 +2510,8 @@ public class MultiJoinTest extends AbstractCairoTest {
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: lp_multi_c
-                                """);
+                                """,
+                        batch3Sym);
             }
             {
                 assertRows("SELECT a.id aid,b.id bid,c.id cid FROM lp_multi_a a JOIN lp_multi_b b ON a.k=b.k "
@@ -2015,7 +2541,8 @@ public class MultiJoinTest extends AbstractCairoTest {
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: lp_multi_c
-                                """);
+                                """,
+                        batch3Chain);
                 assertRows("SELECT a.id aid,b.id bid,c.id cid FROM lp_multi_a a JOIN lp_multi_b b ON a.k=c.k "
                                 + "JOIN lp_multi_c c ON a.k=b.k ORDER BY aid,bid,cid", true,
                         """
@@ -2043,7 +2570,8 @@ public class MultiJoinTest extends AbstractCairoTest {
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: lp_multi_c
-                                """);
+                                """,
+                        batch3Star);
                 assertRows("SELECT a.id aid,b.id bid,c.id cid FROM lp_multi_a a JOIN lp_multi_b b ON(k) "
                                 + "JOIN lp_multi_c c ON(k) ORDER BY aid,bid,cid", true,
                         """
@@ -2071,7 +2599,8 @@ public class MultiJoinTest extends AbstractCairoTest {
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: lp_multi_c
-                                """);
+                                """,
+                        batch3Star);
                 assertRows("SELECT a.id aid,b.id bid,c.id cid,d.id did FROM lp_multi_a a JOIN lp_multi_b b ON a.k=b.k "
                                 + "JOIN lp_multi_c c ON b.k=c.k JOIN lp_multi_d d ON c.k=d.k ORDER BY aid,bid,cid,did", true,
                         """
@@ -2105,7 +2634,8 @@ public class MultiJoinTest extends AbstractCairoTest {
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: lp_multi_d
-                                """);
+                                """,
+                        batch4Chain);
                 assertRows("SELECT a.id aid,b.id bid,c.id cid FROM lp_multi_a a JOIN lp_multi_b b ON a.s=b.s "
                                 + "JOIN lp_multi_c c ON b.s=c.s ORDER BY aid,bid,cid", true,
                         """
@@ -2135,7 +2665,8 @@ public class MultiJoinTest extends AbstractCairoTest {
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: lp_multi_c
-                                """);
+                                """,
+                        batch3Sym);
             }
         });
     }
@@ -2196,6 +2727,36 @@ public class MultiJoinTest extends AbstractCairoTest {
                                                         Row forward scan
                                                         Frame forward scan on: b
                             """)
+                    .withBatchPlan("""
+                            ----------------------------------------------------
+                            |  Id | Operation                | Table | Workers |
+                            ----------------------------------------------------
+                            |   0 | Sort                     |       |       1 |
+                            |   1 | └─Projection             |       |       1 |
+                            |   2 |   └─Cross Join           |       |       1 |
+                            |*  3 |     ├─Hash Left Join     |       |       1 |
+                            |   4 |     │ ├─Cross Join       |       |       1 |
+                            |*  5 |     │ │ ├─Hash Join      |       |       1 |
+                            |   6 |     │ │ │ ├─Table Scan   | a     |       1 |
+                            |   7 |     │ │ │ └─Hash Build   |       |       1 |
+                            |   8 |     │ │ │   └─Table Scan | b     |       1 |
+                            |   9 |     │ │ └─Build          |       |       1 |
+                            |  10 |     │ │   └─Table Scan   | c     |       1 |
+                            |  11 |     │ └─Hash Build       |       |       1 |
+                            |  12 |     │   └─Table Scan     | d     |       1 |
+                            |  13 |     └─Build              |       |       1 |
+                            |* 14 |       └─Hash Right Join  |       |       1 |
+                            |  15 |         ├─Table Scan     | d     |       1 |
+                            |  16 |         └─Hash Build     |       |       1 |
+                            |  17 |           └─Table Scan   | b     |       1 |
+                            ----------------------------------------------------
+
+                               0 - keys: [ak, bk, ck, dk, d2k]
+                               1 - columns: [a.k AS ak, b.k AS bk, c.k AS ck, d.k AS dk, d2.k AS d2k, b2.k AS b2k]
+                               3 - condition: c.k = d.k
+                               5 - condition: a.k = b.k
+                              14 - condition: d2.k = b2.k
+                            """)
                     .returns(expected);
             assertQuery("SELECT ak, bk, ck, dk, d2k, b2k FROM (SELECT a.k ak, b.k bk FROM a JOIN b ON a.k = b.k) "
                     + "CROSS JOIN (SELECT c.k ck, d.k dk FROM c LEFT JOIN d ON c.k = d.k) "
@@ -2234,12 +2795,13 @@ public class MultiJoinTest extends AbstractCairoTest {
                 """);
     }
 
-    private void assertCommaGroups(String left, String right, String where, boolean isSizeKnown, String plan, String expected) throws Exception {
+    private void assertCommaGroups(String left, String right, String where, boolean isSizeKnown, String plan, String batchPlan, String expected) throws Exception {
         assertQuery("SELECT a.k ak, b.k bk, c.k ck, d.k dk FROM a " + left + " JOIN b ON a.k = b.k, c " + right + " JOIN d ON c.k = d.k"
                 + where + " ORDER BY 1, 2, 3, 4")
                 .noLeakCheck()
                 .expectSize(isSizeKnown)
                 .withPlan(plan)
+                .withBatchPlan(batchPlan)
                 .returns(expected);
         assertQuery("SELECT ak, bk, ck, dk FROM (SELECT a.k ak, b.k bk FROM a " + left + " JOIN b ON a.k = b.k) "
                 + "CROSS JOIN (SELECT c.k ck, d.k dk FROM c " + right + " JOIN d ON c.k = d.k)"
@@ -2250,15 +2812,19 @@ public class MultiJoinTest extends AbstractCairoTest {
     }
 
     private void assertRows(String sql, boolean isFullFat, String expected) throws Exception {
-        assertRows(sql, isFullFat, expected, null);
+        assertRows(sql, isFullFat, expected, null, null);
     }
 
-    private void assertRows(String sql, boolean isFullFat, String expected, String expectedPlan) throws Exception {
+    private void assertRows(String sql, boolean isFullFat, String expected, String expectedPlan, String expectedBatchPlan) throws Exception {
         try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
             compiler.setFullFatJoins(isFullFat);
             try (RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
                 assertFactory(factory).withContext(sqlExecutionContext).inferTimestamp().inferRandomAccess().sizeMayVary().returns(expected);
-                if (expectedPlan != null) {
+                if (isBatchEngine()) {
+                    if (expectedBatchPlan != null) {
+                        TestUtils.assertEquals(expectedBatchPlan, planText(factory));
+                    }
+                } else if (expectedPlan != null) {
                     TestUtils.assertEquals(JitUtil.isJitSupported() ? expectedPlan : expectedPlan.replace("Async JIT", "Async"), planText(factory));
                 }
             }

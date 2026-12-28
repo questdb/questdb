@@ -31,6 +31,7 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.griffin.engine.functions.PerWorkerFunctionList;
 import io.questdb.griffin.engine.table.AsyncFilterContext;
@@ -421,7 +422,8 @@ public class AsyncFilterContextTest extends AbstractCairoTest {
             final WorkerPool pool = new TestWorkerPool(4, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)));
             TestUtils.execute(
                     pool,
-                    (engine, compiler, sqlExecutionContext) -> {
+                    (engine, compiler, sqlExecutionContext) -> withQueryEngine(QueryEngine.LEGACY, sqlExecutionContext, () -> {
+                        // Exercises legacy AsyncGroupByRecordCursorFactory + AsyncFilterContext.clear() teardown.
                         sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
                         engine.execute(
                                 "CREATE TABLE tab AS (" +
@@ -468,7 +470,7 @@ public class AsyncFilterContextTest extends AbstractCairoTest {
                                     residual < thresholdBytes
                             );
                         }
-                    },
+                    }),
                     configuration,
                     LOG
             );

@@ -37,9 +37,12 @@ use crate::kernel::expr::arena::Arena;
 use crate::kernel::expr::ops::arith::DOUBLE_TOLERANCE;
 use crate::kernel::expr::ops::blocks::equal;
 use crate::kernel::expr::ops::kernels::{gather, splat, LANES, V};
-use crate::kernel::expr::ops::text::kernels::{heads, keys, longer_than, settle, Views};
-use crate::kernel::expr::ops::text::utf::equal_bytes;
-use crate::kernel::expr::view::{Encoding, View, KEY_MASK};
+use crate::kernel::expr::ops::text::kernels::{
+    heads, is_ascii, is_null, keys, longer_than, settle, Views,
+};
+use crate::kernel::expr::ops::text::utf::{equal_bytes, equal_encodings};
+use crate::kernel::expr::types::SqlType;
+use crate::kernel::expr::view::{Encoding, Utf16, Utf8, View, KEY_MASK};
 use crate::kernel::hash::hash_var;
 use std::array::from_fn;
 use std::marker::PhantomData;
@@ -66,7 +69,7 @@ pub struct WordSet {
 }
 
 /// The largest set that compares every element, or every word of its values.
-const MAX_LISTED: usize = 16;
+pub const MAX_LISTED: usize = 16;
 /// The largest set, whose table has slots a hash of 32 bits indexes.
 const MAX_ELEMENTS: usize = 1 << 30;
 
@@ -88,7 +91,7 @@ impl WordSet {
             empty = element.wrapping_add(1);
         }
         if count > MAX_ELEMENTS {
-            return Err(KernelError::invalid(format!(
+            return Err(KernelError::query(format!(
                 "a set of too many values [count={count}, max={MAX_ELEMENTS}]"
             )));
         }
@@ -159,19 +162,23 @@ impl WordSet {
     fn probe(&self, keys: V<i64>, mut on_found: impl FnMut(Lanes, V<u32>)) -> Lanes {
         let last = splat(self.slots.len() as u32 - 1);
         let empty = splat(self.empty);
-        // an empty slot is no element
-        let keyed = keys.simd_ne(empty);
         let mut at = hash(keys) >> splat(self.shift);
         let mut found = Mask::splat(false);
-        let mut open = keyed;
+        // an empty slot is no element
+        let mut open = keys.simd_ne(empty);
         // the table has an empty slot, so every probe ends
         while open.any() {
-            let slots = gather(&self.slots, at.cast(), Mask::splat(true));
+            at &= last;
+            let slots = V::from_array(from_fn(
+                #[inline(always)]
+                // SAFETY: a table has slots, of which `last` is the last one.
+                |lane| unsafe { *self.slots.get_unchecked(at.as_array()[lane] as usize) },
+            ));
             let equal = open & slots.simd_eq(keys);
             on_found(equal, at);
             found |= equal;
             open &= slots.simd_ne(keys) & slots.simd_ne(empty);
-            at = (at + splat(1)) & last;
+            at += splat(1);
         }
         found
     }
@@ -639,7 +646,15 @@ fn key_of(text: &View) -> i64 {
 pub struct TextSet<E> {
     heads: WordSet,
     long: LongTexts<E>,
+    /// The texts of a set of at most [`MAX_FEW`], in the memory of `long`, which has no
+    /// table then: they compare with a key in less time than its hash takes.
+    few: AcVec<View>,
+    /// The STRING of a set of [spellings](TextSet::of_spellings), in the memory of `long`.
+    spelled: Option<View>,
 }
+
+/// The most texts that [`TextSet::few`] tells.
+pub const MAX_FEW: usize = 4;
 
 impl<E: Encoding> TextSet<E> {
     /// The set of `texts`, which it copies.
@@ -651,11 +666,82 @@ impl<E: Encoding> TextSet<E> {
         for text in texts {
             words.push(key_of(text))?;
         }
+        let is_few = texts.len() <= MAX_FEW;
+        // SAFETY: forwarded to the caller.
+        let mut long = unsafe { LongTexts::new(if is_few { &[] } else { texts }, allocator) }?;
+        let mut few = AcVec::new_in(allocator.clone());
+        for text in texts.iter().filter(|_| is_few) {
+            // SAFETY: forwarded to the caller.
+            few.push(unsafe { text.copy_to(E::TYPE, &mut long.texts) }?)?;
+        }
         Ok(Self {
             heads: WordSet::new(words)?,
-            // SAFETY: forwarded to the caller.
-            long: unsafe { LongTexts::new(texts, allocator) }?,
+            long,
+            few,
+            spelled: None,
         })
+    }
+
+    /// The set of every VARCHAR that `Utf8s.equalsUtf16` finds equal to the STRING `string`, of
+    /// which `text` is one. The others are no UTF-8, if `text` is.
+    ///
+    /// # Safety
+    /// As for [`View::units`], for both.
+    pub unsafe fn of_spellings(
+        text: View,
+        string: View,
+        allocator: &QdbAllocator,
+    ) -> KernelResult<Self> {
+        // SAFETY: forwarded to the caller, here and below.
+        let mut set = unsafe { Self::new(&[text], allocator) }?;
+        set.spelled = Some(unsafe { string.copy_to(SqlType::STRING, &mut set.long.texts) }?);
+        Ok(set)
+    }
+
+    /// Whether a key that is not ASCII may be an element that [`TextSet::few`] does not tell.
+    pub fn has_spellings(&self) -> bool {
+        self.spelled.is_some()
+    }
+
+    /// The texts of a small set, none of a larger one or of an empty one.
+    pub fn few(&self) -> &[View] {
+        &self.few
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.heads.slots.is_empty()
+    }
+
+    /// Whether NULL is an element.
+    pub fn has_null(&self) -> bool {
+        self.heads.contains(splat(key_of(&View::NULL))).test(0)
+    }
+
+    /// Whether the text of `view` is an element of a set that has [`TextSet::few`].
+    ///
+    /// # Safety
+    /// As for [`View::units`].
+    #[inline(always)]
+    pub unsafe fn is_one_of_few(&self, view: &View) -> bool {
+        let is_spelled = |string: &View| {
+            !view.is_null()
+                && !view.is_ascii()
+                // SAFETY: as below; the keys of such a set are VARCHARs.
+                && unsafe { equal_encodings(string.units::<Utf16>(), view.units::<Utf8>()) }
+        };
+        let is_listed = self.few.iter().any(
+            #[inline(always)]
+            |text| {
+                key_of(text) == key_of(view)
+                    && (text.len() <= E::PREFIX_UNITS
+                        // SAFETY: the set owns its texts; the other one is forwarded to the
+                        // caller.
+                        || unsafe {
+                            equal_bytes(E::bytes(text.units::<E>()), E::bytes(view.units::<E>()))
+                        })
+            },
+        );
+        is_listed || self.spelled.as_ref().is_some_and(is_spelled)
     }
 
     /// The lanes of `views` that are elements.
@@ -666,13 +752,26 @@ impl<E: Encoding> TextSet<E> {
     pub unsafe fn contains(&self, views: &Views) -> Mask<i8, LANES> {
         let heads = heads(views);
         let found = self.heads.contains(keys(heads).cast::<i64>());
-        let open = found & longer_than(heads, E::PREFIX_UNITS);
+        let mut open = found & longer_than(heads, E::PREFIX_UNITS);
+        let mut found = found;
+        if self.has_spellings() {
+            let others = !(is_ascii(heads) | is_null(heads));
+            (found, open) = (found | others, open | others);
+        }
         Mask::from_bitmask(settle(
             found.to_bitmask(),
             open.to_bitmask(),
             #[inline(always)]
-            // SAFETY: forwarded to the caller.
-            |lane| unsafe { self.long.find(&views[lane]) }.is_some(),
+            |lane| {
+                // SAFETY: forwarded to the caller.
+                unsafe {
+                    if self.few.is_empty() {
+                        self.long.find(&views[lane]).is_some()
+                    } else {
+                        self.is_one_of_few(&views[lane])
+                    }
+                }
+            },
         ))
     }
 }

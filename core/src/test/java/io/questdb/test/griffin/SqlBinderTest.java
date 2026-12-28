@@ -33,6 +33,7 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.TableMetadata;
 import io.questdb.cairo.view.ViewDefinition;
 import io.questdb.griffin.FunctionParser;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompilerFactory;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
@@ -710,8 +711,16 @@ public class SqlBinderTest extends AbstractCairoTest {
                 final StringSink actual = new StringSink();
                 TestUtils.printSql(statementEngine, executionContext,
                         "EXPLAIN CREATE VIEW lp_explained AS (SELECT * FROM lp_source)", actual);
-                TestUtils.assertContains(actual, "Create view table: lp_explained");
-                TestUtils.assertContains(actual, "Frame forward scan on: lp_source");
+                if (executionContext.getQueryEngine() == QueryEngine.BATCH) {
+                    // BATCH EXPLAIN formats CREATE VIEW AS SELECT as a tabular Create View over Table Scan.
+                    TestUtils.assertContains(actual, "Create View");
+                    TestUtils.assertContains(actual, "lp_explained");
+                    TestUtils.assertContains(actual, "Table Scan");
+                    TestUtils.assertContains(actual, "lp_source");
+                } else {
+                    TestUtils.assertContains(actual, "Create view table: lp_explained");
+                    TestUtils.assertContains(actual, "Frame forward scan on: lp_source");
+                }
                 // EXPLAIN generates the plan it explains, and nothing else.
                 Assert.assertEquals(queriesAfterViewCompilation + 1, generatedQueries[0]);
                 Assert.assertNull(statementEngine.getTableTokenIfExists("lp_explained"));
@@ -736,9 +745,16 @@ public class SqlBinderTest extends AbstractCairoTest {
             createRows();
             execute("CREATE TABLE lp_target (id LONG)");
             try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
-                assertExplainContains(compiler, "EXPLAIN SELECT id FROM lp_rows WHERE active", "Frame forward scan on: lp_rows");
-                assertExplainContains(compiler, "EXPLAIN INSERT INTO lp_target SELECT id FROM lp_rows", "Insert into table: lp_target");
-                assertExplainContains(compiler, "EXPLAIN CREATE TABLE lp_copy AS (SELECT id FROM lp_rows)", "Create table: lp_copy");
+                if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                    // BATCH EXPLAIN formats SELECT, INSERT SELECT, and CTAS in tabular operator rows.
+                    assertExplainContains(compiler, "EXPLAIN SELECT id FROM lp_rows WHERE active", "Table Scan");
+                    assertExplainContains(compiler, "EXPLAIN INSERT INTO lp_target SELECT id FROM lp_rows", "Insert", "lp_target");
+                    assertExplainContains(compiler, "EXPLAIN CREATE TABLE lp_copy AS (SELECT id FROM lp_rows)", "Create Table", "lp_copy");
+                } else {
+                    assertExplainContains(compiler, "EXPLAIN SELECT id FROM lp_rows WHERE active", "Frame forward scan on: lp_rows");
+                    assertExplainContains(compiler, "EXPLAIN INSERT INTO lp_target SELECT id FROM lp_rows", "Insert into table: lp_target");
+                    assertExplainContains(compiler, "EXPLAIN CREATE TABLE lp_copy AS (SELECT id FROM lp_rows)", "Create table: lp_copy");
+                }
                 Assert.assertNull(engine.getTableTokenIfExists("lp_copy"));
                 try (RecordCursorFactory factory = compiler.compile(
                         "SELECT id FROM lp_target", sqlExecutionContext
@@ -1406,7 +1422,7 @@ public class SqlBinderTest extends AbstractCairoTest {
         }
     }
 
-    private void assertExplainContains(SqlCompilerImpl compiler, String sql, String expected) throws Exception {
+    private void assertExplainContains(SqlCompilerImpl compiler, String sql, String... expectedParts) throws Exception {
         try (
                 RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory();
                 RecordCursor cursor = factory.getCursor(sqlExecutionContext)
@@ -1416,8 +1432,16 @@ public class SqlBinderTest extends AbstractCairoTest {
             while (cursor.hasNext()) {
                 plan.put(cursor.getRecord().getStrA(0)).put('\n');
             }
-            TestUtils.assertContains(plan, expected);
-            TestUtils.assertContains(plan, "Frame forward scan on: lp_rows");
+            for (String expected : expectedParts) {
+                TestUtils.assertContains(plan, expected);
+            }
+            if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                // BATCH EXPLAIN formats the scan as a tabular Table Scan over lp_rows instead of legacy PageFrame lines.
+                TestUtils.assertContains(plan, "Table Scan");
+                TestUtils.assertContains(plan, "lp_rows");
+            } else {
+                TestUtils.assertContains(plan, "Frame forward scan on: lp_rows");
+            }
         }
     }
 

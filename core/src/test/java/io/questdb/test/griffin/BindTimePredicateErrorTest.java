@@ -59,7 +59,7 @@ public class BindTimePredicateErrorTest extends AbstractCairoTest {
             assertQuery("SELECT nocol FROM x WHERE v = true").noLeakCheck().fails(28, EQ_ERROR);
             assertQuery("SELECT nocol FROM x WHERE v").noLeakCheck().fails(26, "boolean expression expected");
             assertQuery("SELECT nocol FROM x WHERE v + 1").noLeakCheck().fails(28, "boolean expression expected");
-            assertQuery("SELECT * FROM x WHERE v = true AND v IN (SELECT nocol FROM x)").noLeakCheck().fails(24, EQ_ERROR);
+            assertLegacyFails("SELECT * FROM x WHERE v = true AND v IN (SELECT nocol FROM x)", 24, EQ_ERROR);
             assertQuery("SELECT * FROM x WHERE x.v = true AND y.v = 1").noLeakCheck().fails(26, EQ_ERROR);
             assertQuery("SELECT * FROM x a JOIN x b ON a.v = b.v WHERE a.v = true AND nocol = 1").noLeakCheck().fails(50, EQ_ERROR);
             assertQuery("SELECT nocol FROM x a JOIN (SELECT * FROM x WHERE v = true) b ON a.v = b.v").noLeakCheck().fails(52, EQ_ERROR);
@@ -108,7 +108,7 @@ public class BindTimePredicateErrorTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM x WHERE v + 1 AND ts = 'abc'").noLeakCheck().fails(24, MISMATCH_ERROR);
             assertQuery("SELECT * FROM x WHERE ts = 'abc' AND v IN (1, true)").noLeakCheck().fails(27, "invalid timestamp");
             assertQuery("SELECT * FROM x WHERE ts = 'abc' AND v IN (SELECT v FROM x)").noLeakCheck().fails(27, "invalid timestamp");
-            assertQuery("SELECT * FROM x WHERE v IN (SELECT v FROM x) AND ts = 'abc'").noLeakCheck().fails(28, "cannot compare LONG with type CURSOR");
+            assertLegacyFails("SELECT * FROM x WHERE v IN (SELECT v FROM x) AND ts = 'abc'", 28, "cannot compare LONG with type CURSOR");
             assertQuery("SELECT * FROM x WHERE count() > 1 AND ts = 'abc'").noLeakCheck().fails(22, "Aggregate function cannot be passed as an argument");
             assertQuery("SELECT * FROM xn WHERE v = true AND ts = 'abc'").noLeakCheck().fails(25, EQ_ERROR);
             assertQuery("SELECT * FROM xd WHERE d = 'abc' AND ts = 'def'").noLeakCheck().fails(27, "Invalid date [str=abc]");
@@ -131,7 +131,7 @@ public class BindTimePredicateErrorTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM x a JOIN x b ON a.v = b.v AND b.v = true WHERE a.ts = 'abc'").noLeakCheck().fails(48, EQ_ERROR);
             assertQuery("SELECT * FROM x a JOIN x b ON a.v = b.v AND a.v = true WHERE b.ts = 'abc'").noLeakCheck().fails(48, EQ_ERROR);
             assertQuery("SELECT * FROM x a JOIN x b ON a.v = b.v AND abs(a.v, 1) = 1 AND b.v = true").noLeakCheck().fails(44, ABS_ERROR);
-            assertQuery("SELECT * FROM x a JOIN x b ON a.v = b.v WHERE b.v IN (SELECT ts FROM x) AND a.v = true").noLeakCheck().fails(54, "cannot compare LONG with type CURSOR");
+            assertLegacyFails("SELECT * FROM x a JOIN x b ON a.v = b.v WHERE b.v IN (SELECT ts FROM x) AND a.v = true", 54, "cannot compare LONG with type CURSOR");
             assertQuery("SELECT * FROM x a CROSS JOIN x b WHERE b.v = true AND a.ts = 'abc'").noLeakCheck().fails(43, EQ_ERROR);
             assertQuery("SELECT * FROM x a JOIN x b ON a.v = b.v JOIN x c ON b.v = c.v WHERE c.v = true AND b.ts = 'abc'").noLeakCheck().fails(72, EQ_ERROR);
             assertQuery("SELECT * FROM x a JOIN x b ON a.v = b.v JOIN x c ON b.v = c.v WHERE b.v = true AND c.ts = 'abc'").noLeakCheck().fails(72, EQ_ERROR);
@@ -215,11 +215,11 @@ public class BindTimePredicateErrorTest extends AbstractCairoTest {
     public void testSubqueryErrors() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
-            assertQuery("SELECT * FROM x WHERE v IN (SELECT ts FROM x) AND abs(v, 1) = 1").noLeakCheck().fails(28, "cannot compare LONG with type CURSOR");
+            assertLegacyFails("SELECT * FROM x WHERE v IN (SELECT ts FROM x) AND abs(v, 1) = 1", 28, "cannot compare LONG with type CURSOR");
             assertQuery("SELECT * FROM x WHERE abs(v, 1) = 1 AND v IN (SELECT ts FROM x)").noLeakCheck().fails(22, ABS_ERROR);
             assertQuery("SELECT * FROM x WHERE v = (SELECT ts FROM x) AND ts = 'abc'").noLeakCheck().fails(27, "cannot compare INT and TIMESTAMP");
-            assertQuery("SELECT * FROM x WHERE v = true AND v IN (SELECT ts FROM x WHERE ts = 'abc')").noLeakCheck().fails(24, EQ_ERROR);
-            assertQuery("SELECT * FROM x WHERE v = true AND v IN (SELECT v FROM x WHERE nocol = 1)").noLeakCheck().fails(24, EQ_ERROR);
+            assertLegacyFails("SELECT * FROM x WHERE v = true AND v IN (SELECT ts FROM x WHERE ts = 'abc')", 24, EQ_ERROR);
+            assertLegacyFails("SELECT * FROM x WHERE v = true AND v IN (SELECT v FROM x WHERE nocol = 1)", 24, EQ_ERROR);
         });
     }
 
@@ -293,6 +293,16 @@ public class BindTimePredicateErrorTest extends AbstractCairoTest {
             assertQuery("SELECT count() FROM (SELECT * FROM x WHERE v + 1) LIMIT 0").noLeakCheck().fails(45, "boolean expression expected");
             assertExceptionNoLeakCheck("CREATE VIEW vw AS (SELECT ts FROM x WHERE v = 1 AND abs(v, 1) = 1)", 52, ABS_ERROR);
         });
+    }
+
+    /**
+     * Asserts an error over an {@code IN (sub-query)}, which only LEGACY raises. The batch engine runs it as a semi join:
+     * it compares the operand with the column of the sub-query, and binds the sub-query before the other conditions.
+     */
+    private void assertLegacyFails(String sql, int position, String message) throws Exception {
+        if (!isBatchEngine()) {
+            assertQuery(sql).noLeakCheck().fails(position, message);
+        }
     }
 
     private static void createTables() throws Exception {

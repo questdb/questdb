@@ -4,9 +4,11 @@ use crate::allocator::QdbAllocator;
 use crate::parquet::error::{fmt_err, ParquetResult};
 use crate::parquet_metadata::jni::reader::JniParquetMetaReader;
 use crate::parquet_metadata::reader::ParquetMetaReader;
+use crate::parquet_read::column_chunk::FileExtents;
+use crate::parquet_read::decode_progress::WantedRows;
 use crate::parquet_read::jni::validate_jni_column_types;
 use crate::parquet_read::parquet_meta_decode::{
-    decode_row_group, decode_row_group_filtered, window_page_bytes, ColumnChunkSource,
+    decode_row_group, decode_row_group_filtered, list_missing, window_page_bytes, ColumnChunkSource,
 };
 use crate::parquet_read::row_groups::ParquetColumnIndex;
 use crate::parquet_read::{DecodeContext, RowGroupBuffers};
@@ -220,6 +222,106 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetParti
             err.into_cairo_exception().throw(env)
         }
     }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetPartitionDecoder_decodeRowGroupRangeStepFromBuffers(
+    mut env: JNIEnv,
+    _class: JClass,
+    ctx: *mut DecodeContext,
+    parquet_meta_reader_ptr: *const JniParquetMetaReader,
+    row_group_bufs: *mut RowGroupBuffers,
+    columns: *const (ParquetColumnIndex, ColumnType),
+    column_count: u32,
+    row_group_index: u32,
+    chunks_ptr: *const u64,
+    prior_decoded_rows: u32,
+    is_first: u8,
+    is_last: u8,
+) -> u32 {
+    let env = &mut env;
+    let res = parquet_meta_decode_row_group_range_step_from_buffers_impl(
+        ctx,
+        parquet_meta_reader_ptr,
+        row_group_bufs,
+        columns,
+        column_count,
+        row_group_index,
+        chunks_ptr,
+        prior_decoded_rows,
+        is_first != 0,
+        is_last != 0,
+    );
+    match res {
+        Ok(count) => count as u32,
+        Err(mut err) => {
+            err.add_context("error in ParquetPartitionDecoder.decodeRowGroupRangeStepFromBuffers");
+            err.into_cairo_exception().throw(env)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parquet_meta_decode_row_group_range_step_from_buffers_impl(
+    ctx: *mut DecodeContext,
+    parquet_meta_reader_ptr: *const JniParquetMetaReader,
+    row_group_bufs: *mut RowGroupBuffers,
+    columns: *const (ParquetColumnIndex, ColumnType),
+    column_count: u32,
+    row_group_index: u32,
+    chunks_ptr: *const u64,
+    prior_decoded_rows: u32,
+    is_first: bool,
+    is_last: bool,
+) -> ParquetResult<usize> {
+    if ctx.is_null() {
+        return Err(fmt_err!(InvalidType, "decode context pointer is null"));
+    }
+    if row_group_bufs.is_null() {
+        return Err(fmt_err!(InvalidType, "row group buffers pointer is null"));
+    }
+    if columns.is_null() && column_count > 0 {
+        return Err(fmt_err!(InvalidType, "columns pointer is null"));
+    }
+    if column_count > 0 {
+        let col_pairs = unsafe { slice::from_raw_parts(columns, column_count as usize) };
+        validate_jni_column_types(col_pairs)?;
+    }
+    if parquet_meta_reader_ptr.is_null() {
+        return Err(fmt_err!(
+            InvalidType,
+            "JniParquetMetaReader pointer is null"
+        ));
+    }
+    if chunks_ptr.is_null() && column_count > 0 {
+        return Err(fmt_err!(InvalidType, "chunks pointer is null"));
+    }
+
+    let parquet_meta_reader: &ParquetMetaReader = unsafe { &*parquet_meta_reader_ptr }.reader();
+    let ctx = unsafe { &mut *ctx };
+    let row_group_bufs = unsafe { &mut *row_group_bufs };
+    let col_pairs = if columns.is_null() {
+        &[][..]
+    } else {
+        unsafe { slice::from_raw_parts(columns, column_count as usize) }
+    };
+    let chunks = if chunks_ptr.is_null() {
+        &[][..]
+    } else {
+        unsafe { slice::from_raw_parts(chunks_ptr, 2 * column_count as usize) }
+    };
+
+    crate::parquet_read::parquet_meta_decode::decode_row_group_range_step_from_buffers(
+        ctx,
+        row_group_bufs,
+        chunks,
+        parquet_meta_reader,
+        col_pairs,
+        row_group_index as usize,
+        prior_decoded_rows as usize,
+        is_first,
+        is_last,
+    )
 }
 
 #[no_mangle]
@@ -463,44 +565,20 @@ fn parquet_meta_decode_row_group_filtered_impl<const FILL_NULLS: bool>(
     filtered_rows_ptr: *const i64,
     filtered_rows_count: usize,
 ) -> ParquetResult<usize> {
-    if ctx.is_null() {
-        return Err(fmt_err!(InvalidType, "decode context pointer is null"));
-    }
     if row_group_bufs.is_null() {
         return Err(fmt_err!(InvalidType, "row group buffers pointer is null"));
-    }
-    if columns.is_null() && column_count > 0 {
-        return Err(fmt_err!(InvalidType, "columns pointer is null"));
-    }
-    if column_count > 0 {
-        let col_pairs = unsafe { slice::from_raw_parts(columns, column_count as usize) };
-        validate_jni_column_types(col_pairs)?;
     }
     if filtered_rows_ptr.is_null() && filtered_rows_count > 0 {
         return Err(fmt_err!(InvalidType, "filtered rows pointer is null"));
     }
-    if parquet_meta_reader_ptr.is_null() {
-        return Err(fmt_err!(
-            InvalidType,
-            "JniParquetMetaReader pointer is null"
-        ));
-    }
-    if parquet_file_ptr.is_null() || parquet_file_size == 0 {
-        return Err(fmt_err!(
-            InvalidType,
-            "parquet file pointer is null or size is zero"
-        ));
-    }
-
-    let parquet_meta_reader: &ParquetMetaReader = unsafe { &*parquet_meta_reader_ptr }.reader();
-    let file_data = unsafe { slice::from_raw_parts(parquet_file_ptr, parquet_file_size as usize) };
-    let ctx = unsafe { &mut *ctx };
-    let row_group_bufs = unsafe { &mut *row_group_bufs };
-    let col_pairs = if columns.is_null() {
-        &[]
-    } else {
-        unsafe { slice::from_raw_parts(columns, column_count as usize) }
-    };
+    let call = PmCall::of(
+        ctx,
+        parquet_file_ptr,
+        parquet_file_size,
+        parquet_meta_reader_ptr,
+        columns,
+        column_count,
+    )?;
     let filtered_rows = if filtered_rows_ptr.is_null() {
         &[]
     } else {
@@ -508,12 +586,12 @@ fn parquet_meta_decode_row_group_filtered_impl<const FILL_NULLS: bool>(
     };
 
     decode_row_group_filtered::<FILL_NULLS>(
-        ctx,
-        row_group_bufs,
-        ColumnChunkSource::File(file_data),
-        parquet_meta_reader,
+        call.ctx,
+        unsafe { &mut *row_group_bufs },
+        call.source,
+        call.parquet_meta_reader,
         column_offset,
-        col_pairs,
+        call.col_pairs,
         row_group_index as usize,
         row_group_lo as usize,
         row_group_hi as usize,
@@ -548,7 +626,7 @@ fn parquet_meta_decode_row_group_impl(
     decode_row_group(
         call.ctx,
         unsafe { &mut *row_group_bufs },
-        ColumnChunkSource::File(call.file_data),
+        call.source,
         call.parquet_meta_reader,
         call.col_pairs,
         row_group_index as usize,
@@ -589,7 +667,7 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetParti
         window_page_bytes(
             call.ctx,
             allocator,
-            ColumnChunkSource::File(call.file_data),
+            call.source,
             call.parquet_meta_reader,
             call.col_pairs,
             row_group_index as usize,
@@ -606,16 +684,88 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetParti
     }
 }
 
+/// Tells the owner of the extents of the decode context which ranges of the file it has to read
+/// before a decode of rows `[row_group_lo, row_group_hi)`, or of the `row_count` rows at the
+/// offsets `rows` from the first of them unless `rows` is null, see
+/// `parquet_meta_decode::list_missing`.
+#[no_mangle]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetPartitionDecoder_listMissing(
+    mut env: JNIEnv,
+    _class: JClass,
+    ctx: *mut DecodeContext,
+    parquet_meta_reader_ptr: *const JniParquetMetaReader,
+    allocator: *const QdbAllocator,
+    columns: *const (ParquetColumnIndex, ColumnType),
+    column_count: u32,
+    row_group_index: u32,
+    row_group_lo: u32,
+    row_group_hi: u32,
+    rows: *const i64,
+    row_count: usize,
+) {
+    let res = PmCall::of(
+        ctx,
+        std::ptr::null(),
+        0,
+        parquet_meta_reader_ptr,
+        columns,
+        column_count,
+    )
+    .and_then(|call| {
+        let allocator = unsafe { allocator.as_ref() }
+            .ok_or_else(|| fmt_err!(InvalidType, "allocator pointer is null"))?;
+        let ColumnChunkSource::Extents(extents) = call.source else {
+            return Err(fmt_err!(InvalidType, "a mapped file misses nothing"));
+        };
+        let first = row_group_lo as usize;
+        let wanted = if rows.is_null() {
+            WantedRows::Range(first..row_group_hi as usize)
+        } else {
+            // SAFETY: Java passes `row_count` rows.
+            let offsets = unsafe { slice::from_raw_parts(rows, row_count) };
+            WantedRows::List { first, offsets }
+        };
+        list_missing(
+            call.ctx,
+            allocator,
+            extents,
+            call.parquet_meta_reader,
+            call.col_pairs,
+            row_group_index as usize,
+            &wanted,
+        )
+    });
+    if let Err(mut err) = res {
+        err.add_context("error in ParquetPartitionDecoder.listMissing");
+        err.into_cairo_exception().throw(&mut env)
+    }
+}
+
+/// Sets the parts of a file without a mapping that the calls through `ctx` read, or none for null,
+/// see `DecodeContext::extents`.
+#[no_mangle]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetPartitionDecoder_setExtents(
+    _env: JNIEnv,
+    _class: JClass,
+    ctx: *mut DecodeContext,
+    extents: *const FileExtents,
+) {
+    if let Some(ctx) = unsafe { ctx.as_mut() } {
+        ctx.extents = extents;
+    }
+}
+
 /// The parts of a row-group call of the `_pm` decoder, read from their JNI pointers.
-struct PmCall<'a> {
-    ctx: &'a mut DecodeContext,
-    file_data: &'a [u8],
-    parquet_meta_reader: &'a ParquetMetaReader<'a>,
-    col_pairs: &'a [(ParquetColumnIndex, ColumnType)],
+pub(super) struct PmCall<'a> {
+    pub ctx: &'a mut DecodeContext,
+    /// The mapping of the file, or for a null address what the owner of `ctx` read of it.
+    pub source: ColumnChunkSource<'a>,
+    pub parquet_meta_reader: &'a ParquetMetaReader<'a>,
+    pub col_pairs: &'a [(ParquetColumnIndex, ColumnType)],
 }
 
 impl<'a> PmCall<'a> {
-    fn of(
+    pub fn of(
         ctx: *mut DecodeContext,
         parquet_file_ptr: *const u8,
         parquet_file_size: u64,
@@ -639,17 +789,25 @@ impl<'a> PmCall<'a> {
                 "JniParquetMetaReader pointer is null"
             ));
         }
-        if parquet_file_ptr.is_null() || parquet_file_size == 0 {
-            return Err(fmt_err!(
-                InvalidType,
-                "parquet file pointer is null or size is zero"
-            ));
-        }
+        let ctx = unsafe { &mut *ctx };
+        // SAFETY: the owner of the context keeps the extents for the calls it sets them for.
+        let source = match unsafe { ctx.extents.as_ref() } {
+            Some(extents) if parquet_file_ptr.is_null() => ColumnChunkSource::Extents(extents),
+            _ if !parquet_file_ptr.is_null() && parquet_file_size > 0 => {
+                ColumnChunkSource::File(unsafe {
+                    slice::from_raw_parts(parquet_file_ptr, parquet_file_size as usize)
+                })
+            }
+            _ => {
+                return Err(fmt_err!(
+                    InvalidType,
+                    "parquet file pointer is null or size is zero"
+                ))
+            }
+        };
         Ok(PmCall {
-            ctx: unsafe { &mut *ctx },
-            file_data: unsafe {
-                slice::from_raw_parts(parquet_file_ptr, parquet_file_size as usize)
-            },
+            ctx,
+            source,
             parquet_meta_reader: unsafe { &*parquet_meta_reader_ptr }.reader(),
             col_pairs: if columns.is_null() {
                 &[]

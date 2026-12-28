@@ -37,6 +37,7 @@ import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.griffin.SqlCompiler;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.LimitRecordCursorFactory;
@@ -122,6 +123,19 @@ public class LimitTest extends AbstractCairoTest {
         testLimit(expected, expected2, query);
         assertQuery(query)
                 .noLeakCheck()
+                .withBatchPlan("""
+                        ---------------------------------------
+                        | Id | Operation    | Table | Workers |
+                        ---------------------------------------
+                        |  0 | Limit        |       |       1 |
+                        |  1 | └─Table Scan | y     |       1 |
+                        ---------------------------------------
+
+                          0 - limit: -6, -2
+
+                        Note
+                          - output ordered by timestamp
+                        """)
                 .assertsPlan("""
                         Limit left: -6 right: -2 skip-rows: 54 take-rows: 4
                             PageFrame
@@ -145,6 +159,19 @@ public class LimitTest extends AbstractCairoTest {
         testLimit(expected, expected2, query);
         assertQuery(query)
                 .noLeakCheck()
+                .withBatchPlan("""
+                        ---------------------------------------
+                        | Id | Operation    | Table | Workers |
+                        ---------------------------------------
+                        |  0 | Limit        |       |       1 |
+                        |  1 | └─Table Scan | y     |       1 |
+                        ---------------------------------------
+
+                          0 - limit: -33, -31
+
+                        Note
+                          - output ordered by timestamp
+                        """)
                 .assertsPlan("""
                         Limit left: -33 right: -31 skip-rows: 27 take-rows: 2
                             PageFrame
@@ -469,7 +496,9 @@ public class LimitTest extends AbstractCairoTest {
                         final String timestamp = orders[i].isEmpty() ? "ts" : null;
                         final String path = orders[i].isEmpty() ? "PageFrame" : source.equals(sources[0]) ? "SortedSymbolIndex"
                                                                                 : isEncoded ? "Encode sort light" : "Sort light";
+                        final String batchPath = orders[i].isEmpty() ? "Interval Scan" : source.equals(sources[0]) ? "Index Scan" : "Top K";
                         assertQuery(query + "-3").noLeakCheck().timestamp(timestamp).inferRandomAccess().sizeMayVary().withPlanContaining(path)
+                                .withBatchPlanContaining(batchPath)
                                 .returns(lastThree[i]);
                         assertQuery(query + "-3, -1").noLeakCheck().timestamp(timestamp).inferRandomAccess().sizeMayVary().returns(lastThreeButOne[i]);
                     }
@@ -592,6 +621,23 @@ public class LimitTest extends AbstractCairoTest {
                                                 Row forward scan
                                                 Frame forward scan on: sp
                             """)
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Limit              |       |       1 |
+                            |  1 | └─Projection       |       |       1 |
+                            |* 2 |   └─Hash Join      |       |       1 |
+                            |* 3 |     ├─Table Scan   | t     |       1 |
+                            |  4 |     └─Hash Build   |       |       1 |
+                            |  5 |       └─Table Scan | sp    |       1 |
+                            ---------------------------------------------
+
+                              0 - limit: 3
+                              1 - columns: [a.ts, a.l, b.v]
+                              2 - condition: a.l = b.l
+                              3 - filter: a.i > 5
+                            """)
                     .returns("""
                             ts\tl\tv
                             1970-01-01T00:00:06.000000Z\t1\t102
@@ -668,6 +714,28 @@ public class LimitTest extends AbstractCairoTest {
                                                     Row forward scan
                                                     Frame forward scan on: sp
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation            | Table | Workers |
+                            -----------------------------------------------
+                            |  0 | Limit                |       |       1 |
+                            |  1 | └─Projection         |       |       1 |
+                            |* 2 |   └─Filter           |       |       1 |
+                            |* 3 |     └─Hash Left Join |       |       1 |
+                            |* 4 |       ├─Table Scan   | t     |       1 |
+                            |  5 |       └─Hash Build   |       |       1 |
+                            |  6 |         └─Table Scan | sp    |       1 |
+                            -----------------------------------------------
+
+                              0 - limit: 2
+                              1 - columns: [a.ts, a.l, b.v]
+                              2 - filter: coalesce(b.v, 104) > 102
+                              3 - condition: a.l = b.l
+                              4 - filter: a.i > 5
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns("""
                             ts\tl\tv
                             1970-01-01T00:00:07.000000Z\t2\t103
@@ -694,6 +762,24 @@ public class LimitTest extends AbstractCairoTest {
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: sp
+                            """)
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Limit              |       |       1 |
+                            |  1 | └─Projection       |       |       1 |
+                            |* 2 |   └─Hash Join      |       |       1 |
+                            |* 3 |     ├─Table Scan   | t     |       1 |
+                            |  4 |     └─Hash Build   |       |       1 |
+                            |* 5 |       └─Table Scan | sp    |       1 |
+                            ---------------------------------------------
+
+                              0 - limit: 2
+                              1 - columns: [a.ts, a.l, b.v]
+                              2 - condition: a.l = b.l
+                              3 - filter: a.i > 5
+                              5 - filter: coalesce(b.v, 0) > 102
                             """)
                     .returns("""
                             ts\tl\tv
@@ -725,6 +811,27 @@ public class LimitTest extends AbstractCairoTest {
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: sp
+                            """)
+                    .withBatchPlan("""
+                            -------------------------------------------------------
+                            | Id | Operation                    | Table | Workers |
+                            -------------------------------------------------------
+                            |  0 | Limit                        |       |       1 |
+                            |  1 | └─Projection                 |       |       1 |
+                            |* 2 |   └─Filter                   |       |       1 |
+                            |* 3 |     └─Asof Join Frame Lookup |       |       1 |
+                            |* 4 |       ├─Table Scan           | t     |       1 |
+                            |  5 |       └─Table Scan           | sp    |       1 |
+                            -------------------------------------------------------
+
+                              0 - limit: 3
+                              1 - columns: [a.ts, a.l, b.v]
+                              2 - filter: b.v > 101
+                              3 - condition: a.l = b.l
+                              4 - filter: a.i > 5
+
+                            Note
+                              - output ordered by ts
                             """)
                     .returns(asOfRows);
             assertQuery("SELECT a.ts, a.l, b.v FROM t a LT JOIN sp b ON (l) WHERE a.i > 5 AND b.v > 101 LIMIT 3")
@@ -767,6 +874,23 @@ public class LimitTest extends AbstractCairoTest {
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: table1
+                            """)
+                    .withBatchPlan("""
+                            -------------------------------------------------
+                            | Id | Operation             | Table  | Workers |
+                            -------------------------------------------------
+                            |  0 | Limit                 |        |       1 |
+                            |  1 | └─Projection          |        |       1 |
+                            |  2 |   └─Limit             |        |       1 |
+                            |  3 |     └─Stream Group By |        |       1 |
+                            |  4 |       └─Table Scan    | table1 |       1 |
+                            -------------------------------------------------
+
+                              0 - limit: 1
+                              1 - columns: [ts, v_max]
+                              2 - limit: -2
+                              3 - keys: [ts, k]
+                                  values: [max(v) AS v_max]
                             """)
                     .returns("""
                             ts\tv_max
@@ -886,6 +1010,21 @@ public class LimitTest extends AbstractCairoTest {
             sqlExecutionContext.setParallelGroupByEnabled(false);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Limit          |       |       1 |
+                            |  1 | └─Group By     |       |       1 |
+                            |* 2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+
+                              0 - limit: 30
+                              1 - keys: [k + k AS kk]
+                                  values: []
+                                  limit: 30
+                              2 - filter: k > 0
+                            """)
                     .assertsPlan("""
                             Limit value: 30 skip-rows-max: 0 take-rows-max: 30
                                 GroupBy vectorized: false
@@ -929,6 +1068,22 @@ public class LimitTest extends AbstractCairoTest {
             sqlExecutionContext.setParallelGroupByEnabled(false);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Limit            |       |       1 |
+                            |  1 | └─Projection     |       |       1 |
+                            |  2 |   └─Group By     |       |       1 |
+                            |* 3 |     └─Table Scan | tab   |       1 |
+                            -------------------------------------------
+
+                              0 - limit: 30
+                              1 - columns: [kk, DECIMAL(38,5) constant AS lit, a0]
+                              2 - keys: [k + k AS kk]
+                                  values: [first(true) AS a0]
+                              3 - filter: k > 0
+                            """)
                     .assertsPlan("""
                             Limit value: 30 skip-rows-max: 0 take-rows-max: 30
                                 VirtualRecord
@@ -1046,6 +1201,23 @@ public class LimitTest extends AbstractCairoTest {
             String query = "SELECT k, row_number() OVER (ORDER BY ts) AS rn FROM tab WHERE k > 0 LIMIT 30";
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Limit            |       |       1 |
+                            |  1 | └─Projection     |       |       1 |
+                            |  2 |   └─Window       |       |       1 |
+                            |* 3 |     └─Table Scan | tab   |       1 |
+                            -------------------------------------------
+
+                              0 - limit: 30
+                              1 - columns: [k, rn]
+                              2 - functions: [row_number() AS rn]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                              3 - filter: k > 0
+                            """)
                     .assertsPlan("""
                             Limit value: 30 skip-rows-max: 0 take-rows-max: 30
                                 Window
@@ -1090,6 +1262,19 @@ public class LimitTest extends AbstractCairoTest {
                                     Row forward scan
                                     Frame forward scan on: y
                             """)
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Limit        |       |       1 |
+                            |  1 | └─Table Scan | y     |       1 |
+                            ---------------------------------------
+
+                              0 - limit: $1, $2
+
+                            Note
+                              - output ordered by timestamp
+                            """)
                     .returns("""
                             i\tsym2\tprice\ttimestamp\tb\tc\td\te\tf\tg\tik\tj\tk\tl\tm\tn
                             1\tmsft\t0.509\t2018-01-01T00:02:00.000000Z\tfalse\tU\t0.5243722859289777\t0.8072372\t365\t2015-05-02T19:30:57.935Z\t\t-4485747798769957016\t1970-01-01T00:00:00.000000Z\t19\t00000000 19 c4 95 94 36 53 49 b4 59 7e 3b 08 a1 1e\tYSBEOUOJSHRUEDRQ
@@ -1098,6 +1283,19 @@ public class LimitTest extends AbstractCairoTest {
 
             assertQuery("select * from y limit -2")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Limit        |       |       1 |
+                            |  1 | └─Table Scan | y     |       1 |
+                            ---------------------------------------
+
+                              0 - limit: -2
+
+                            Note
+                              - output ordered by timestamp
+                            """)
                     .assertsPlan("""
                             Limit value: -2 skip-rows: 58 take-rows: 2
                                 PageFrame
@@ -1116,6 +1314,19 @@ public class LimitTest extends AbstractCairoTest {
                                 PageFrame
                                     Row forward scan
                                     Frame forward scan on: y
+                            """)
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Limit        |       |       1 |
+                            |  1 | └─Table Scan | y     |       1 |
+                            ---------------------------------------
+
+                              0 - limit: $1, $2
+
+                            Note
+                              - output ordered by timestamp
                             """)
                     .returns("""
                             i\tsym2\tprice\ttimestamp\tb\tc\td\te\tf\tg\tik\tj\tk\tl\tm\tn
@@ -1149,6 +1360,25 @@ public class LimitTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: sp
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------------------
+                            | Id | Operation                  | Table | Workers |
+                            -----------------------------------------------------
+                            |  0 | Limit                      |       |       1 |
+                            |  1 | └─Projection               |       |       1 |
+                            |* 2 |   └─Asof Join Frame Lookup |       |       1 |
+                            |* 3 |     ├─Table Scan           | t     |       1 |
+                            |  4 |     └─Table Scan           | sp    |       1 |
+                            -----------------------------------------------------
+
+                              0 - limit: -3
+                              1 - columns: [a.ts, a.l, b.v]
+                              2 - condition: a.l = b.l
+                              3 - filter: a.i > 5
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns("""
                             ts\tl\tv
                             1970-01-01T00:00:18.000000Z\t3\tnull
@@ -1174,6 +1404,25 @@ public class LimitTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: sp
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------------------
+                            | Id | Operation                  | Table | Workers |
+                            -----------------------------------------------------
+                            |  0 | Limit                      |       |       1 |
+                            |  1 | └─Projection               |       |       1 |
+                            |* 2 |   └─Asof Join Frame Lookup |       |       1 |
+                            |* 3 |     ├─Table Scan           | t     |       1 |
+                            |  4 |     └─Table Scan           | sp    |       1 |
+                            -----------------------------------------------------
+
+                              0 - limit: 3
+                              1 - columns: [a.ts, a.l, b.v]
+                              2 - condition: a.l = b.l
+                              3 - filter: a.i > 5
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns("""
                             ts\tl\tv
                             1970-01-01T00:00:06.000000Z\t1\t102
@@ -1196,6 +1445,24 @@ public class LimitTest extends AbstractCairoTest {
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: sp
+                            """)
+                    .withBatchPlan("""
+                            -----------------------------------------------------
+                            | Id | Operation                  | Table | Workers |
+                            -----------------------------------------------------
+                            |  0 | Limit                      |       |       1 |
+                            |  1 | └─Projection               |       |       1 |
+                            |* 2 |   └─Asof Join Frame Lookup |       |       1 |
+                            |  3 |     ├─Table Scan           | t     |       1 |
+                            |  4 |     └─Table Scan           | sp    |       1 |
+                            -----------------------------------------------------
+
+                              0 - limit: -3
+                              1 - columns: [a.ts, a.l, b.v]
+                              2 - condition: a.l = b.l
+
+                            Note
+                              - output ordered by ts
                             """)
                     .returns("""
                             ts\tl\tv
@@ -1232,6 +1499,26 @@ public class LimitTest extends AbstractCairoTest {
                                                 Row forward scan
                                                 Frame forward scan on: sp
                             """)
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Limit              |       |       1 |
+                            |  1 | └─Projection       |       |       1 |
+                            |* 2 |   └─Hash Left Join |       |       1 |
+                            |* 3 |     ├─Table Scan   | t     |       1 |
+                            |  4 |     └─Hash Build   |       |       1 |
+                            |  5 |       └─Table Scan | sp    |       1 |
+                            ---------------------------------------------
+
+                              0 - limit: -3
+                              1 - columns: [a.ts, a.l, b.v]
+                              2 - condition: a.l = b.l
+                              3 - filter: a.i > 5
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns("""
                             ts\tl\tv
                             1970-01-01T00:00:19.000000Z\t4\tnull
@@ -1258,6 +1545,26 @@ public class LimitTest extends AbstractCairoTest {
                                                 Row forward scan
                                                 Frame forward scan on: sp
                             """)
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Limit              |       |       1 |
+                            |  1 | └─Projection       |       |       1 |
+                            |* 2 |   └─Hash Left Join |       |       1 |
+                            |* 3 |     ├─Table Scan   | t     |       1 |
+                            |  4 |     └─Hash Build   |       |       1 |
+                            |  5 |       └─Table Scan | sp    |       1 |
+                            ---------------------------------------------
+
+                              0 - limit: 3
+                              1 - columns: [a.ts, a.l, b.v]
+                              2 - condition: a.l = b.l
+                              3 - filter: a.i > 5
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns("""
                             ts\tl\tv
                             1970-01-01T00:00:06.000000Z\t1\t102
@@ -1283,6 +1590,25 @@ public class LimitTest extends AbstractCairoTest {
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: sp
+                            """)
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Limit              |       |       1 |
+                            |  1 | └─Projection       |       |       1 |
+                            |* 2 |   └─Hash Left Join |       |       1 |
+                            |  3 |     ├─Table Scan   | t     |       1 |
+                            |  4 |     └─Hash Build   |       |       1 |
+                            |  5 |       └─Table Scan | sp    |       1 |
+                            ---------------------------------------------
+
+                              0 - limit: -3
+                              1 - columns: [a.ts, a.l, b.v]
+                              2 - condition: a.l = b.l
+
+                            Note
+                              - output ordered by ts
                             """)
                     .returns("""
                             ts\tl\tv
@@ -1317,6 +1643,25 @@ public class LimitTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: sp
                             """)
+                    .withBatchPlan("""
+                            ---------------------------------------------------
+                            | Id | Operation                | Table | Workers |
+                            ---------------------------------------------------
+                            |  0 | Limit                    |       |       1 |
+                            |  1 | └─Projection             |       |       1 |
+                            |* 2 |   └─Lt Join Frame Lookup |       |       1 |
+                            |* 3 |     ├─Table Scan         | t     |       1 |
+                            |  4 |     └─Table Scan         | sp    |       1 |
+                            ---------------------------------------------------
+
+                              0 - limit: -3
+                              1 - columns: [a.ts, a.l, b.v]
+                              2 - condition: a.l = b.l
+                              3 - filter: a.i > 5
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns("""
                             ts\tl\tv
                             1970-01-01T00:00:18.000000Z\t3\tnull
@@ -1341,6 +1686,25 @@ public class LimitTest extends AbstractCairoTest {
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: sp
+                            """)
+                    .withBatchPlan("""
+                            ---------------------------------------------------
+                            | Id | Operation                | Table | Workers |
+                            ---------------------------------------------------
+                            |  0 | Limit                    |       |       1 |
+                            |  1 | └─Projection             |       |       1 |
+                            |* 2 |   └─Lt Join Frame Lookup |       |       1 |
+                            |* 3 |     ├─Table Scan         | t     |       1 |
+                            |  4 |     └─Table Scan         | sp    |       1 |
+                            ---------------------------------------------------
+
+                              0 - limit: 3
+                              1 - columns: [a.ts, a.l, b.v]
+                              2 - condition: a.l = b.l
+                              3 - filter: a.i > 5
+
+                            Note
+                              - output ordered by ts
                             """)
                     .returns("""
                             ts\tl\tv
@@ -1419,6 +1783,23 @@ public class LimitTest extends AbstractCairoTest {
                                         Row backward scan
                                         Frame backward scan on: t
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Top K        |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+
+                              0 - keys: [ts, v]
+                              1 - keys: [ts desc, v desc]
+                                  limit: 3
+                              2 - order: ts desc
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns(lastThree);
             assertQuery("SELECT ts, v FROM t ORDER BY ts, v LIMIT 3").noLeakCheck().timestamp("ts").expectSize().returns(firstThree);
             assertQuery("SELECT ts, v FROM t ORDER BY ts, v LIMIT 0").noLeakCheck().timestamp("ts").expectSize().returns(none);
@@ -1433,6 +1814,20 @@ public class LimitTest extends AbstractCairoTest {
                                     Row forward scan
                                     Frame forward scan on: t
                             """)
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Top K        |       |       1 |
+                            |  1 | └─Table Scan | t     |       1 |
+                            ---------------------------------------
+
+                              0 - keys: [ts, v]
+                                  limit: null
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns(all);
             assertQuery("SELECT ts, v FROM t ORDER BY ts, v LIMIT NULL::INT")
                     .noLeakCheck()
@@ -1444,6 +1839,20 @@ public class LimitTest extends AbstractCairoTest {
                                 PageFrame
                                     Row forward scan
                                     Frame forward scan on: t
+                            """)
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Top K        |       |       1 |
+                            |  1 | └─Table Scan | t     |       1 |
+                            ---------------------------------------
+
+                              0 - keys: [ts, v]
+                                  limit: null
+
+                            Note
+                              - output ordered by ts
                             """)
                     .returns(all);
 
@@ -1465,6 +1874,23 @@ public class LimitTest extends AbstractCairoTest {
                                             Row backward scan
                                             Frame backward scan on: t
                                 """.formatted(ColumnType.nameOf(types[i]).toLowerCase()))
+                        .withBatchPlan("""
+                                -----------------------------------------
+                                | Id | Operation      | Table | Workers |
+                                -----------------------------------------
+                                |  0 | Sort           |       |       1 |
+                                |  1 | └─Top K        |       |       1 |
+                                |  2 |   └─Table Scan | t     |       1 |
+                                -----------------------------------------
+
+                                  0 - keys: [ts, v]
+                                  1 - keys: [ts desc, v desc]
+                                      limit: $1
+                                  2 - order: ts desc
+
+                                Note
+                                  - output ordered by ts
+                                """)
                         .returns(lastThree);
                 try (RecordCursorFactory factory = select(query)) {
                     assertFactory(factory).withContext(sqlExecutionContext).timestamp("ts").expectSize().returns(lastThree);
@@ -1490,6 +1916,7 @@ public class LimitTest extends AbstractCairoTest {
             bindVariableService.setLong(0, -5);
             assertQuery("SELECT i FROM t WHERE i > 5 LIMIT $1")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Limit", "limit: $1", "filter: i > 5")
                     .assertsPlanContaining("limit: -5", "Row forward scan");
             final String[] filters = {
                     "SELECT i FROM t WHERE i > 5",
@@ -1568,6 +1995,22 @@ public class LimitTest extends AbstractCairoTest {
                                             Row backward scan
                                             Frame backward scan on: t
                             """)
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |  1 | └─Sort           |       |       1 |
+                            |  2 |   └─Top K        |       |       1 |
+                            |  3 |     └─Table Scan | t     |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [v]
+                              1 - keys: [ts, v]
+                              2 - keys: [ts desc, v desc]
+                                  limit: 3
+                              3 - order: ts desc
+                            """)
                     .returns("""
                             v
                             7
@@ -1587,6 +2030,25 @@ public class LimitTest extends AbstractCairoTest {
                                         PageFrame
                                             Row backward scan
                                             Frame backward scan on: t
+                            """)
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |  1 | └─Sort           |       |       1 |
+                            |  2 |   └─Top K        |       |       1 |
+                            |  3 |     └─Table Scan | t     |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [ts]
+                              1 - keys: [ts, v]
+                              2 - keys: [ts desc, v desc]
+                                  limit: 3
+                              3 - order: ts desc
+
+                            Note
+                              - output ordered by ts
                             """)
                     .returns("""
                             ts
@@ -1747,6 +2209,33 @@ public class LimitTest extends AbstractCairoTest {
                     // the left part of as-of join
                     assertQuery("with cte as (select * from x order by ts, a desc limit -4) select * from (y order by ts, a limit -10) y asof join cte order by y.ts, y.a")
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    ---------------------------------------------
+                                    | Id | Operation          | Table | Workers |
+                                    ---------------------------------------------
+                                    |  0 | Projection         |       |       1 |
+                                    |  1 | └─Asof Join Sweep  |       |       1 |
+                                    |  2 |   ├─Sort           |       |       1 |
+                                    |  3 |   │ └─Top K        |       |       1 |
+                                    |  4 |   │   └─Table Scan | y     |       1 |
+                                    |  5 |   └─Sort           |       |       1 |
+                                    |  6 |     └─Top K        |       |       1 |
+                                    |  7 |       └─Table Scan | x     |       1 |
+                                    ---------------------------------------------
+
+                                      0 - columns: [y.a, y.ts, cte.a AS a1, cte.ts AS ts1]
+                                      2 - keys: [ts, a]
+                                      3 - keys: [ts desc, a desc]
+                                          limit: 10
+                                      4 - order: ts desc
+                                      5 - keys: [ts, a desc]
+                                      6 - keys: [ts desc, a]
+                                          limit: 4
+                                      7 - order: ts desc
+
+                                    Note
+                                      - output ordered by ts
+                                    """)
                             .assertsPlan("""
                                     Encode sort
                                       keys: [ts, a]
@@ -1772,6 +2261,33 @@ public class LimitTest extends AbstractCairoTest {
                     // the left part of lt-join. There could be an optimisation opportunity here to remove
                     assertQuery("with cte as (select * from x order by ts, a desc limit -4) select * from (y order by ts, a limit -10) y lt join cte order by y.ts, y.a")
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    ---------------------------------------------
+                                    | Id | Operation          | Table | Workers |
+                                    ---------------------------------------------
+                                    |  0 | Projection         |       |       1 |
+                                    |  1 | └─Lt Join Sweep    |       |       1 |
+                                    |  2 |   ├─Sort           |       |       1 |
+                                    |  3 |   │ └─Top K        |       |       1 |
+                                    |  4 |   │   └─Table Scan | y     |       1 |
+                                    |  5 |   └─Sort           |       |       1 |
+                                    |  6 |     └─Top K        |       |       1 |
+                                    |  7 |       └─Table Scan | x     |       1 |
+                                    ---------------------------------------------
+
+                                      0 - columns: [y.a, y.ts, cte.a AS a1, cte.ts AS ts1]
+                                      2 - keys: [ts, a]
+                                      3 - keys: [ts desc, a desc]
+                                          limit: 10
+                                      4 - order: ts desc
+                                      5 - keys: [ts, a desc]
+                                      6 - keys: [ts desc, a]
+                                          limit: 4
+                                      7 - order: ts desc
+
+                                    Note
+                                      - output ordered by ts
+                                    """)
                             .assertsPlan("""
                                     Encode sort
                                       keys: [ts, a]
@@ -1798,6 +2314,33 @@ public class LimitTest extends AbstractCairoTest {
                     // required to be presented in ascending timestamp order.
                     assertQuery("with cte as (select * from x order by ts, a desc limit -4) select * from (y order by ts, a limit -10) y asof join cte")
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    ---------------------------------------------
+                                    | Id | Operation          | Table | Workers |
+                                    ---------------------------------------------
+                                    |  0 | Projection         |       |       1 |
+                                    |  1 | └─Asof Join Sweep  |       |       1 |
+                                    |  2 |   ├─Sort           |       |       1 |
+                                    |  3 |   │ └─Top K        |       |       1 |
+                                    |  4 |   │   └─Table Scan | y     |       1 |
+                                    |  5 |   └─Sort           |       |       1 |
+                                    |  6 |     └─Top K        |       |       1 |
+                                    |  7 |       └─Table Scan | x     |       1 |
+                                    ---------------------------------------------
+
+                                      0 - columns: [y.a, y.ts, cte.a AS a1, cte.ts AS ts1]
+                                      2 - keys: [ts, a]
+                                      3 - keys: [ts desc, a desc]
+                                          limit: 10
+                                      4 - order: ts desc
+                                      5 - keys: [ts, a desc]
+                                      6 - keys: [ts desc, a]
+                                          limit: 4
+                                      7 - order: ts desc
+
+                                    Note
+                                      - output ordered by ts
+                                    """)
                             .assertsPlan("""
                                     SelectedRecord
                                         AsOf Join
@@ -1856,6 +2399,28 @@ public class LimitTest extends AbstractCairoTest {
                             " union all " +
                             "(select * from y order by ts, a limit -10)")
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    -------------------------------------------
+                                    | Id | Operation        | Table | Workers |
+                                    -------------------------------------------
+                                    |  0 | Union All        |       |       1 |
+                                    |  1 | ├─Sort           |       |       1 |
+                                    |  2 | │ └─Top K        |       |       1 |
+                                    |  3 | │   └─Table Scan | x     |       1 |
+                                    |  4 | └─Sort           |       |       1 |
+                                    |  5 |   └─Top K        |       |       1 |
+                                    |  6 |     └─Table Scan | y     |       1 |
+                                    -------------------------------------------
+
+                                      1 - keys: [ts, a desc]
+                                      2 - keys: [ts desc, a]
+                                          limit: 4
+                                      3 - order: ts desc
+                                      4 - keys: [ts, a]
+                                      5 - keys: [ts desc, a desc]
+                                          limit: 10
+                                      6 - order: ts desc
+                                    """)
                             .assertsPlan("""
                                     Union All
                                         Encode sort light
@@ -1989,7 +2554,25 @@ public class LimitTest extends AbstractCairoTest {
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: s
-                    """).returns(lastRows);
+                    """)
+                    .withBatchPlan("""
+                            ----------------------------------------------
+                            | Id | Operation           | Table | Workers |
+                            ----------------------------------------------
+                            |  0 | Limit               |       |       1 |
+                            |  1 | └─Projection        |       |       1 |
+                            |* 2 |   └─Hash Join       |       |       1 |
+                            |* 3 |     ├─Interval Scan | m     |       1 |
+                            |  4 |     └─Hash Build    |       |       1 |
+                            |  5 |       └─Table Scan  | s     |       1 |
+                            ----------------------------------------------
+
+                              0 - limit: -2
+                              1 - columns: [m.i, s.k]
+                              2 - condition: m.i = s.k
+                              3 - intervals: ts in [1970-01-02, 1970-01-03)
+                            """)
+                    .returns(lastRows);
             try (RecordCursorFactory factory = select(query)) {
                 // the choice holds while s holds at most 500 rows, twice the 250 rows m keeps at least
                 execute("INSERT INTO s SELECT (x + 100)::INT FROM long_sequence(400)");
@@ -2017,7 +2600,25 @@ public class LimitTest extends AbstractCairoTest {
                                         Row forward scan
                                         Interval forward scan on: m
                                           intervals: [("1970-01-02T00:00:00.000000Z","1970-01-02T23:59:59.999999Z")]
-                    """).returns(lastRows);
+                    """)
+                    .withBatchPlan("""
+                            ------------------------------------------------
+                            | Id | Operation             | Table | Workers |
+                            ------------------------------------------------
+                            |  0 | Limit                 |       |       1 |
+                            |  1 | └─Projection          |       |       1 |
+                            |* 2 |   └─Hash Join         |       |       1 |
+                            |  3 |     ├─Table Scan      | s     |       1 |
+                            |  4 |     └─Hash Build      |       |       1 |
+                            |* 5 |       └─Interval Scan | m     |       1 |
+                            ------------------------------------------------
+
+                              0 - limit: -2
+                              1 - columns: [m.i, s.k]
+                              2 - condition: m.i = s.k
+                              5 - intervals: ts in [1970-01-02, 1970-01-03)
+                            """)
+                    .returns(lastRows);
         });
     }
 
@@ -2044,6 +2645,7 @@ public class LimitTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("Interval backward scan on: m")
+                    .withBatchPlanContaining("Limit", "limit: -2", "Hash Join", "Interval Scan")
                     .returns(lastRows);
             assertQuery(join + " LIMIT $2")
                     .noLeakCheck()
@@ -2059,6 +2661,7 @@ public class LimitTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("Interval backward scan on: e")
+                    .withBatchPlanContaining("Limit", "limit: -2", "Hash Join", "Interval Scan")
                     .returns("i\tk\n");
             try (RecordCursorFactory factory = select(join + " LIMIT -2")) {
                 execute("INSERT INTO s SELECT (x + 201)::INT FROM long_sequence(800)");
@@ -2123,6 +2726,25 @@ public class LimitTest extends AbstractCairoTest {
                                                     Row forward scan
                                                     Frame forward scan on: s
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation            | Table | Workers |
+                            -----------------------------------------------
+                            |  0 | Limit                |       |       1 |
+                            |  1 | └─Projection         |       |       1 |
+                            |* 2 |   └─Hash Join        |       |       1 |
+                            |* 3 |     ├─Table Scan     | m     |       1 |
+                            |  4 |     └─Hash Build     |       |       1 |
+                            |* 5 |       └─Filter       |       |       1 |
+                            |  6 |         └─Table Scan | s     |       1 |
+                            -----------------------------------------------
+
+                              0 - limit: -2
+                              1 - columns: [m.i, s.k]
+                              2 - condition: m.i = s.k
+                              3 - filter: m.i > 0
+                              5 - filter: test_latched_counter()
+                            """)
                     .returns("""
                             i\tk
                             102\t102
@@ -2160,7 +2782,7 @@ public class LimitTest extends AbstractCairoTest {
             };
             TestLatchedCounterFunctionFactory.reset(callback);
             final String query = "SELECT m.i, s.k FROM (SELECT * FROM m WHERE i > 0 AND test_latched_counter()) m JOIN s ON m.i = s.k LIMIT -1";
-            assertQuery(query).noLeakCheck().assertsPlanContaining("limit: 1");
+            assertQuery(query).noLeakCheck().withBatchPlanContaining("Limit", "limit: -1", "Hash Join").assertsPlanContaining("limit: 1");
             try (RecordCursorFactory factory = select(query)) {
                 for (int call : new int[]{1, 11, 41, 301, 500}) {
                     for (boolean isDisconnect : new boolean[]{false, true}) {
@@ -2385,9 +3007,9 @@ public class LimitTest extends AbstractCairoTest {
                 for (int n = 1; n < 5; n++) {
                     final String query = join + " LIMIT -" + n;
                     if (join.contains(" LT JOIN ")) {
-                        assertQuery(query).noLeakCheck().assertsPlanNotContaining("limit: ");
+                        assertQuery(query).noLeakCheck().withBatchPlanContaining("Limit", "limit: -" + n).assertsPlanNotContaining("limit: ");
                     } else {
-                        assertQuery(query).noLeakCheck().assertsPlanContaining("limit: " + n);
+                        assertQuery(query).noLeakCheck().withBatchPlanContaining("Limit", "limit: -" + n).assertsPlanContaining("limit: " + n);
                     }
                     assertQuery(query).noLeakCheck().noRandomAccess().expectSize().returns(lastRows(all, n));
                     assertQuery(query).noLeakCheck().noRandomAccess().expectSize().fullFatJoins().returns(lastRows(all, n));
@@ -2490,6 +3112,23 @@ public class LimitTest extends AbstractCairoTest {
                                                 Row forward scan
                                                 Frame forward scan on: s
                             """)
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Limit              |       |       1 |
+                            |  1 | └─Projection       |       |       1 |
+                            |* 2 |   └─Hash Join      |       |       1 |
+                            |* 3 |     ├─Table Scan   | m     |       1 |
+                            |  4 |     └─Hash Build   |       |       1 |
+                            |  5 |       └─Table Scan | s     |       1 |
+                            ---------------------------------------------
+
+                              0 - limit: -2
+                              1 - columns: [m.i, s.v]
+                              2 - condition: m.i = s.k
+                              3 - filter: m.i > 0
+                            """)
                     .returns("""
                             i\tv
                             5\t2
@@ -2520,11 +3159,14 @@ public class LimitTest extends AbstractCairoTest {
                     final String query = join + " LIMIT -" + n;
                     try (RecordCursorFactory factory = select(query)) {
                         assertFactory(factory).withContext(sqlExecutionContext).noRandomAccess().expectSize().returns(lastRows(all, n));
-                        RecordCursorFactory limit = factory;
-                        while (!(limit instanceof LimitRecordCursorFactory)) {
-                            limit = limit.getBaseFactory();
+                        if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                            // LimitRecordCursorFactory.getWalkedRowCount() is specific to the legacy physical limit factory.
+                            RecordCursorFactory limit = factory;
+                            while (!(limit instanceof LimitRecordCursorFactory)) {
+                                limit = limit.getBaseFactory();
+                            }
+                            Assert.assertEquals(1, ((LimitRecordCursorFactory) limit).getWalkedRowCount());
                         }
-                        Assert.assertEquals(1, ((LimitRecordCursorFactory) limit).getWalkedRowCount());
                     }
                 }
             }
@@ -2555,9 +3197,9 @@ public class LimitTest extends AbstractCairoTest {
                 for (int n : new int[]{1, 3, 64, 100}) {
                     final String query = join + " LIMIT -" + n;
                     if (join.contains(" LT JOIN ")) {
-                        assertQuery(query).noLeakCheck().assertsPlanNotContaining("limit: ");
+                        assertQuery(query).noLeakCheck().withBatchPlanContaining("Limit", "limit: -" + n).assertsPlanNotContaining("limit: ");
                     } else {
-                        assertQuery(query).noLeakCheck().assertsPlanContaining("limit: " + n);
+                        assertQuery(query).noLeakCheck().withBatchPlanContaining("Limit", "limit: -" + n).assertsPlanContaining("limit: " + n);
                     }
                     assertQuery(query).noLeakCheck().noRandomAccess().expectSize().returns(lastRows(all, n));
                     assertQuery(query).noLeakCheck().noRandomAccess().expectSize().fullFatJoins().returns(lastRows(all, n));
@@ -2702,6 +3344,27 @@ public class LimitTest extends AbstractCairoTest {
                                                 Row forward scan
                                                 Frame forward scan on: sp
                             """)
+                    .withBatchPlan("""
+                            -------------------------------------------------------
+                            | Id | Operation                    | Table | Workers |
+                            -------------------------------------------------------
+                            |  0 | Limit                        |       |       1 |
+                            |  1 | └─Projection                 |       |       1 |
+                            |* 2 |   └─Filter                   |       |       1 |
+                            |* 3 |     └─Asof Join Frame Lookup |       |       1 |
+                            |* 4 |       ├─Table Scan           | t     |       1 |
+                            |  5 |       └─Table Scan           | sp    |       1 |
+                            -------------------------------------------------------
+
+                              0 - limit: -3
+                              1 - columns: [a.ts, a.l, b.v]
+                              2 - filter: b.v > 100
+                              3 - condition: a.l = b.l
+                              4 - filter: a.i > 5
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns("""
                             ts\tl\tv
                             1970-01-01T00:00:16.000000Z\t1\t102
@@ -2729,6 +3392,27 @@ public class LimitTest extends AbstractCairoTest {
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: sp
+                            """)
+                    .withBatchPlan("""
+                            -----------------------------------------------------
+                            | Id | Operation                  | Table | Workers |
+                            -----------------------------------------------------
+                            |  0 | Limit                      |       |       1 |
+                            |  1 | └─Projection               |       |       1 |
+                            |* 2 |   └─Filter                 |       |       1 |
+                            |* 3 |     └─Lt Join Frame Lookup |       |       1 |
+                            |* 4 |       ├─Table Scan         | t     |       1 |
+                            |  5 |       └─Table Scan         | sp    |       1 |
+                            -----------------------------------------------------
+
+                              0 - limit: -3
+                              1 - columns: [a.ts, a.l, b.v]
+                              2 - filter: b.v > 100
+                              3 - condition: a.l = b.l
+                              4 - filter: a.i > 5
+
+                            Note
+                              - output ordered by ts
                             """)
                     .returns("""
                             ts\tl\tv
@@ -2764,6 +3448,26 @@ public class LimitTest extends AbstractCairoTest {
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: sp
+                            """)
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Limit              |       |       1 |
+                            |  1 | └─Projection       |       |       1 |
+                            |* 2 |   └─Hash Join      |       |       1 |
+                            |* 3 |     ├─Table Scan   | t     |       1 |
+                            |  4 |     └─Hash Build   |       |       1 |
+                            |  5 |       └─Table Scan | sp    |       1 |
+                            ---------------------------------------------
+
+                              0 - limit: -3
+                              1 - columns: [a.ts, a.l, b.v]
+                              2 - condition: a.l = b.l
+                              3 - filter: a.i > 5
+
+                            Note
+                              - output ordered by ts
                             """)
                     .returns("""
                             ts\tl\tv
@@ -2846,22 +3550,48 @@ public class LimitTest extends AbstractCairoTest {
             bindVariableService.clear();
             bindVariableService.setLong(0, -3);
             final String query = "SELECT a.ts, a.l, b.v FROM t a JOIN sp b ON a.l = b.l WHERE a.i > 5 LIMIT $1";
+            // Without ORDER BY b.v, equal-key join matches have unconstrained tie order:
+            // LEGACY hash-join chains emit LIFO (101, 100); BATCH hash-join emits build order (100, 101).
+            final boolean isBatch = isBatchEngine();
             try (RecordCursorFactory factory = select(query)) {
-                assertFactory(factory).withContext(sqlExecutionContext).inferTimestamp().noRandomAccess().expectSize().returns("""
+                assertFactory(factory).withContext(sqlExecutionContext).inferTimestamp().noRandomAccess().expectSize().returns(isBatch
+                        ? """
+                        ts\tl\tv
+                        1970-01-01T00:00:17.000000Z\t2\t103
+                        1970-01-01T00:00:20.000000Z\t0\t100
+                        1970-01-01T00:00:20.000000Z\t0\t101
+                        """
+                        : """
                         ts\tl\tv
                         1970-01-01T00:00:17.000000Z\t2\t103
                         1970-01-01T00:00:20.000000Z\t0\t101
                         1970-01-01T00:00:20.000000Z\t0\t100
                         """);
                 bindVariableService.setLong(0, 3);
-                assertFactory(factory).withContext(sqlExecutionContext).inferTimestamp().noRandomAccess().returns("""
+                assertFactory(factory).withContext(sqlExecutionContext).inferTimestamp().noRandomAccess().returns(isBatch
+                        ? """
+                        ts\tl\tv
+                        1970-01-01T00:00:06.000000Z\t1\t102
+                        1970-01-01T00:00:07.000000Z\t2\t103
+                        1970-01-01T00:00:10.000000Z\t0\t100
+                        """
+                        : """
                         ts\tl\tv
                         1970-01-01T00:00:06.000000Z\t1\t102
                         1970-01-01T00:00:07.000000Z\t2\t103
                         1970-01-01T00:00:10.000000Z\t0\t101
                         """);
                 bindVariableService.setLong(0, -5);
-                assertFactory(factory).withContext(sqlExecutionContext).inferTimestamp().noRandomAccess().expectSize().returns("""
+                assertFactory(factory).withContext(sqlExecutionContext).inferTimestamp().noRandomAccess().expectSize().returns(isBatch
+                        ? """
+                        ts\tl\tv
+                        1970-01-01T00:00:15.000000Z\t0\t101
+                        1970-01-01T00:00:16.000000Z\t1\t102
+                        1970-01-01T00:00:17.000000Z\t2\t103
+                        1970-01-01T00:00:20.000000Z\t0\t100
+                        1970-01-01T00:00:20.000000Z\t0\t101
+                        """
+                        : """
                         ts\tl\tv
                         1970-01-01T00:00:15.000000Z\t0\t100
                         1970-01-01T00:00:16.000000Z\t1\t102
@@ -2898,6 +3628,23 @@ public class LimitTest extends AbstractCairoTest {
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: k
+                            """)
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Limit              |       |       1 |
+                            |  1 | └─Projection       |       |       1 |
+                            |* 2 |   └─Hash Join      |       |       1 |
+                            |* 3 |     ├─Table Scan   | m     |       1 |
+                            |  4 |     └─Hash Build   |       |       1 |
+                            |  5 |       └─Table Scan | k     |       1 |
+                            ---------------------------------------------
+
+                              0 - limit: -2
+                              1 - columns: [m.i, k.v]
+                              2 - condition: m.i = k.ki
+                              3 - filter: m.i > 0
                             """)
                     .returns("""
                             i\tv
@@ -2945,6 +3692,23 @@ public class LimitTest extends AbstractCairoTest {
                                                 Row forward scan
                                                 Frame forward scan on: sp
                             """)
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Limit              |       |       1 |
+                            |  1 | └─Projection       |       |       1 |
+                            |* 2 |   └─Hash Join      |       |       1 |
+                            |* 3 |     ├─Table Scan   | t     |       1 |
+                            |  4 |     └─Hash Build   |       |       1 |
+                            |  5 |       └─Table Scan | sp    |       1 |
+                            ---------------------------------------------
+
+                              0 - limit: -5
+                              1 - columns: [a.ts, a.l, b.v]
+                              2 - condition: a.l = b.l
+                              3 - filter: a.i > 5
+                            """)
                     .returns("""
                             ts\tl\tv
                             1970-01-01T00:00:15.000000Z\t0\t100
@@ -2983,6 +3747,28 @@ public class LimitTest extends AbstractCairoTest {
                                                     Row forward scan
                                                     Frame forward scan on: sp
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation            | Table | Workers |
+                            -----------------------------------------------
+                            |  0 | Limit                |       |       1 |
+                            |  1 | └─Projection         |       |       1 |
+                            |* 2 |   └─Filter           |       |       1 |
+                            |* 3 |     └─Hash Left Join |       |       1 |
+                            |* 4 |       ├─Table Scan   | t     |       1 |
+                            |  5 |       └─Hash Build   |       |       1 |
+                            |  6 |         └─Table Scan | sp    |       1 |
+                            -----------------------------------------------
+
+                              0 - limit: -3
+                              1 - columns: [a.ts, a.l, b.v]
+                              2 - filter: coalesce(b.v, 101) > 100
+                              3 - condition: a.l = b.l
+                              4 - filter: a.i > 5
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns("""
                             ts\tl\tv
                             1970-01-01T00:00:18.000000Z\t3\tnull
@@ -2996,6 +3782,7 @@ public class LimitTest extends AbstractCairoTest {
             );
             assertQuery("SELECT a.ts, a.l, b.v FROM t a LEFT JOIN sp b ON a.l = b.l WHERE a.i > 5 AND coalesce(b.v, 0) > 100 LIMIT -3")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Limit", "limit: -3", "Hash Join", "filter: coalesce(b.v, 0) > 100")
                     .assertsPlanContaining("Hash Join Light", "filter: 100<coalesce(v,0)");
             assertQuery("SELECT a.ts, a.l, b.v FROM t a LEFT JOIN sp b ON a.l = b.l WHERE a.i > 5 AND b.v > 100 LIMIT -3")
                     .noLeakCheck()
@@ -3019,6 +3806,27 @@ public class LimitTest extends AbstractCairoTest {
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: sp
+                            """)
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Limit              |       |       1 |
+                            |  1 | └─Projection       |       |       1 |
+                            |* 2 |   └─Hash Join      |       |       1 |
+                            |* 3 |     ├─Table Scan   | t     |       1 |
+                            |  4 |     └─Hash Build   |       |       1 |
+                            |* 5 |       └─Table Scan | sp    |       1 |
+                            ---------------------------------------------
+
+                              0 - limit: -3
+                              1 - columns: [a.ts, a.l, b.v]
+                              2 - condition: a.l = b.l
+                              3 - filter: a.i > 5
+                              5 - filter: b.v > 100
+
+                            Note
+                              - output ordered by ts
                             """)
                     .returns("""
                             ts\tl\tv
@@ -3050,7 +3858,10 @@ public class LimitTest extends AbstractCairoTest {
     public void testNegativeLoPositiveHiFailsOnEveryLimitPath() throws Exception {
         assertMemoryLeak(() -> assertEveryLimitPath((queryPrefix, planFragment, firstThreeRows) -> {
             final String error = "LIMIT <negative>, <positive> is not allowed";
-            assertQuery(queryPrefix + "0, 3").noLeakCheck().assertsPlanContaining(planFragment);
+            assertQuery(queryPrefix + "0, 3")
+                    .noLeakCheck()
+                    .withBatchPlanContaining(queryPrefix.contains("ORDER BY") ? "Top K" : "Limit", "limit: 0, 3")
+                    .assertsPlanContaining(planFragment);
             assertQuery(queryPrefix + "-3, 2").noLeakCheck().fails(queryPrefix.length(), error);
 
             final ObjList<BindVarTuple> cases = new ObjList<>();
@@ -3073,7 +3884,10 @@ public class LimitTest extends AbstractCairoTest {
     @Test
     public void testNullLoReadsFromStartOnEveryLimitPath() throws Exception {
         assertMemoryLeak(() -> assertEveryLimitPath((queryPrefix, planFragment, firstThreeRows) -> {
-            assertQuery(queryPrefix + "null::long, 3").noLeakCheck().assertsPlanContaining(planFragment);
+            assertQuery(queryPrefix + "null::long, 3")
+                    .noLeakCheck()
+                    .withBatchPlanContaining(queryPrefix.contains("ORDER BY") ? "Top K" : "Limit", "limit: null, 3")
+                    .assertsPlanContaining(planFragment);
             assertQuery(queryPrefix + "null::long, 3").noLeakCheck().expectSize().returns(firstThreeRows);
 
             final ObjList<BindVarTuple> cases = new ObjList<>();
@@ -3130,6 +3944,17 @@ public class LimitTest extends AbstractCairoTest {
             execute("CREATE TABLE tango (name VARCHAR)");
             assertQuery("tango WHERE name <> 'a' LIMIT 2, -3")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Limit        |       |       1 |
+                            |* 1 | └─Table Scan | tango |       1 |
+                            ---------------------------------------
+
+                              0 - limit: 2, -3
+                              1 - filter: name != 'a'
+                            """)
                     .assertsPlan("""
                             Limit left: 2 right: -3 skip-rows-max: 2 take-rows: baseRows-5
                                 Async Filter workers: 1
@@ -3140,6 +3965,19 @@ public class LimitTest extends AbstractCairoTest {
                             """);
             assertQuery("(tango WHERE name <> 'a' LIMIT 2, -3) LIMIT 2, -3")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Limit          |       |       1 |
+                            |  1 | └─Limit        |       |       1 |
+                            |* 2 |   └─Table Scan | tango |       1 |
+                            -----------------------------------------
+
+                              0 - limit: 2, -3
+                              1 - limit: 2, -3
+                              2 - filter: name != 'a'
+                            """)
                     .assertsPlan("""
                             Limit left: 2 right: -3 skip-rows-max: 2 take-rows: baseRows-5
                                 Limit left: 2 right: -3 skip-rows-max: 2 take-rows: baseRows-5
@@ -3176,6 +4014,17 @@ public class LimitTest extends AbstractCairoTest {
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: tango
+                            """)
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Limit        |       |       1 |
+                            |* 1 | └─Table Scan | tango |       1 |
+                            ---------------------------------------
+
+                              0 - limit: 2, 2
+                              1 - filter: name != 'a'
                             """)
                     .returns("""
                             name
@@ -3292,6 +4141,21 @@ public class LimitTest extends AbstractCairoTest {
                                     Interval backward scan on: intervaltest
                                       intervals: [("2023-04-06T00:09:59.000001Z","MAX")]
                             """)
+                    .withBatchPlan("""
+                            -------------------------------------------------
+                            | Id | Operation       | Table        | Workers |
+                            -------------------------------------------------
+                            |  0 | Limit           |              |       1 |
+                            |* 1 | └─Interval Scan | intervaltest |       1 |
+                            -------------------------------------------------
+
+                              0 - limit: 10
+                              1 - intervals: ts in [2023-04-06T00:09:59.000001Z, +inf)
+                                  order: ts desc
+
+                            Note
+                              - output ordered by ts desc
+                            """)
                     .returns("""
                             id\tts
                             600000\t2023-04-06T00:10:00.000000Z
@@ -3352,6 +4216,20 @@ public class LimitTest extends AbstractCairoTest {
                                     Row forward scan
                                     Frame forward scan on: y
                             """)
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Top K        |       |       1 |
+                            |  1 | └─Table Scan | y     |       1 |
+                            ---------------------------------------
+
+                              0 - keys: [timestamp desc, c]
+                                  limit: $1, $2
+
+                            Note
+                              - output ordered by timestamp desc
+                            """)
                     .returns("""
                             i\tsym2\tprice\ttimestamp\tb\tc\td\te\tf\tg\tik\tj\tk\tl\tm\tn
                             58\tibm\t0.445\t2018-01-01T01:56:00.000000Z\ttrue\tCDE\t0.7613115945849444\tnull\t118\t\tHGKR\t-5065534156372441821\t1970-01-01T07:30:00.000000Z\t4\t00000000 cd 98 7d ba 9d 68 2a 79 76 fc\tBGCKOSB
@@ -3373,6 +4251,20 @@ public class LimitTest extends AbstractCairoTest {
                                     Row forward scan
                                     Frame forward scan on: y
                             """)
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Top K        |       |       1 |
+                            |  1 | └─Table Scan | y     |       1 |
+                            ---------------------------------------
+
+                              0 - keys: [timestamp desc, c]
+                                  limit: $1, $2
+
+                            Note
+                              - output ordered by timestamp desc
+                            """)
                     .returns("""
                             i\tsym2\tprice\ttimestamp\tb\tc\td\te\tf\tg\tik\tj\tk\tl\tm\tn
                             52\tgoogl\t0.512\t2018-01-01T01:44:00.000000Z\tfalse\tABC\t0.4112208369860437\t0.27559507\t740\t2015-02-23T09:03:19.389Z\tHGKR\t1930705357282501293\t1970-01-01T05:50:00.000000Z\t19\t\t
@@ -3393,6 +4285,20 @@ public class LimitTest extends AbstractCairoTest {
                                 PageFrame
                                     Row forward scan
                                     Frame forward scan on: y
+                            """)
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Top K        |       |       1 |
+                            |  1 | └─Table Scan | y     |       1 |
+                            ---------------------------------------
+
+                              0 - keys: [timestamp desc, c]
+                                  limit: -10, -3
+
+                            Note
+                              - output ordered by timestamp desc
                             """)
                     .returns("""
                             i\tsym2\tprice\ttimestamp\tb\tc\td\te\tf\tg\tik\tj\tk\tl\tm\tn
@@ -3418,6 +4324,20 @@ public class LimitTest extends AbstractCairoTest {
                                 PageFrame
                                     Row forward scan
                                     Frame forward scan on: y
+                            """)
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Top K        |       |       1 |
+                            |  1 | └─Table Scan | y     |       1 |
+                            ---------------------------------------
+
+                              0 - keys: [timestamp desc, c]
+                                  limit: $1, $2
+
+                            Note
+                              - output ordered by timestamp desc
                             """)
                     .returns("""
                             i\tsym2\tprice\ttimestamp\tb\tc\td\te\tf\tg\tik\tj\tk\tl\tm\tn
@@ -3455,6 +4375,20 @@ public class LimitTest extends AbstractCairoTest {
                                     Row forward scan
                                     Frame forward scan on: y
                             """)
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Top K        |       |       1 |
+                            |  1 | └─Table Scan | y     |       1 |
+                            ---------------------------------------
+
+                              0 - keys: [timestamp, c]
+                                  limit: :lo, :hi
+
+                            Note
+                              - output ordered by timestamp
+                            """)
                     .returns("""
                             i	sym2	price	timestamp	b	c	d	e	f	g	ik	j	k	l	m	n
                             3	googl	0.17400000000000002	2018-01-01T00:06:00.000000Z	false	W	0.8828228366697741	0.72300154	845	2015-08-26T10:57:26.275Z	VTJW	9029468389542245059	1970-01-01T00:33:20.000000Z	46	00000000 e5 61 2f 64 0e 2c 7f d7 6f b8 c9 ae 28 c7 84 47	DSWUGSHOLNV
@@ -3475,6 +4409,20 @@ public class LimitTest extends AbstractCairoTest {
                                 PageFrame
                                     Row forward scan
                                     Frame forward scan on: y
+                            """)
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Top K        |       |       1 |
+                            |  1 | └─Table Scan | y     |       1 |
+                            ---------------------------------------
+
+                              0 - keys: [timestamp, c]
+                                  limit: :lo, :hi
+
+                            Note
+                              - output ordered by timestamp
                             """)
                     .returns("""
                             i	sym2	price	timestamp	b	c	d	e	f	g	ik	j	k	l	m	n
@@ -3795,12 +4743,15 @@ public class LimitTest extends AbstractCairoTest {
                     .returns("count\n10\n");
 
             // Verify calculateSize() -> toTop() -> skipRows() -> hasNext() -> recordAt() lifecycle.
+            final boolean isBatch = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH;
             try (RecordCursorFactory factory = select("select x, ts, s from t where ts between '2024-01-01T00:10:00' and '2024-01-01T02:50:00' limit -5");
                  RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                 final RecordCursor.Counter counter = new RecordCursor.Counter();
                 cursor.calculateSize(sqlExecutionContext.getCircuitBreaker(), counter);
                 Assert.assertEquals(5L, counter.get());
-                Assert.assertEquals(5L, cursor.size());
+                if (!isBatch) {
+                    Assert.assertEquals(5L, cursor.size());
+                }
 
                 cursor.toTop();
                 counter.set(2);
@@ -3809,10 +4760,13 @@ public class LimitTest extends AbstractCairoTest {
                 Assert.assertTrue(cursor.hasNext());
                 final io.questdb.cairo.sql.Record rec = cursor.getRecord();
                 Assert.assertEquals(169L, rec.getLong(0));
-                final long rowId = rec.getRowId();
-                final io.questdb.cairo.sql.Record recB = cursor.getRecordB();
-                cursor.recordAt(recB, rowId);
-                Assert.assertEquals(169L, recB.getLong(0));
+                if (!isBatch) {
+                    // Random-access recordAt() is a LEGACY ReverseLimitPageFrameRecordCursor capability.
+                    final long rowId = rec.getRowId();
+                    final io.questdb.cairo.sql.Record recB = cursor.getRecordB();
+                    cursor.recordAt(recB, rowId);
+                    Assert.assertEquals(169L, recB.getLong(0));
+                }
             }
         });
     }
@@ -3870,6 +4824,26 @@ public class LimitTest extends AbstractCairoTest {
                                                     Row backward scan
                                                     Frame backward scan on: a
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation            | Table | Workers |
+                            -----------------------------------------------
+                            |  0 | Limit                |       |       1 |
+                            |  1 | └─Projection         |       |       1 |
+                            |  2 |   └─Cross Join       |       |       1 |
+                            |* 3 |     ├─Hash Join      |       |       1 |
+                            |  4 |     │ ├─Table Scan   | b     |       1 |
+                            |  5 |     │ └─Hash Build   |       |       1 |
+                            |  6 |     │   └─Table Scan | c     |       1 |
+                            |  7 |     └─Build          |       |       1 |
+                            |* 8 |       └─Table Scan   | a     |       1 |
+                            -----------------------------------------------
+
+                              0 - limit: -5
+                              1 - columns: [a.aid, b.bid]
+                              3 - condition: b.bid = c.cid
+                              8 - filter: a.aid > 1
+                            """)
                     .returns("""
                             aid\tbid
                             16\t2
@@ -3902,6 +4876,26 @@ public class LimitTest extends AbstractCairoTest {
                                                     Row forward scan
                                                     Frame forward scan on: a
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation            | Table | Workers |
+                            -----------------------------------------------
+                            |  0 | Limit                |       |       1 |
+                            |  1 | └─Projection         |       |       1 |
+                            |  2 |   └─Cross Join       |       |       1 |
+                            |* 3 |     ├─Hash Join      |       |       1 |
+                            |  4 |     │ ├─Table Scan   | b     |       1 |
+                            |  5 |     │ └─Hash Build   |       |       1 |
+                            |  6 |     │   └─Table Scan | c     |       1 |
+                            |  7 |     └─Build          |       |       1 |
+                            |* 8 |       └─Table Scan   | a     |       1 |
+                            -----------------------------------------------
+
+                              0 - limit: 5
+                              1 - columns: [a.aid, b.bid]
+                              3 - condition: b.bid = c.cid
+                              8 - filter: a.aid > 1
+                            """)
                     .returns("""
                             aid\tbid
                             2\t1
@@ -3930,6 +4924,22 @@ public class LimitTest extends AbstractCairoTest {
                                                 PageFrame
                                                     Row backward scan
                                                     Frame backward scan on: a
+                            """)
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Limit              |       |       1 |
+                            |  1 | └─Projection       |       |       1 |
+                            |  2 |   └─Cross Join     |       |       1 |
+                            |  3 |     ├─Table Scan   | b     |       1 |
+                            |  4 |     └─Build        |       |       1 |
+                            |* 5 |       └─Table Scan | a     |       1 |
+                            ---------------------------------------------
+
+                              0 - limit: -5
+                              1 - columns: [b.bid, a.aid]
+                              5 - filter: a.aid > 1
                             """)
                     .returns("""
                             bid\taid
@@ -3967,6 +4977,23 @@ public class LimitTest extends AbstractCairoTest {
                                                 Row forward scan
                                                 Frame forward scan on: a
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation            | Table | Workers |
+                            -----------------------------------------------
+                            |  0 | Limit                |       |       1 |
+                            |  1 | └─Projection         |       |       1 |
+                            |* 2 |   └─Filter           |       |       1 |
+                            |  3 |     └─Cross Join     |       |       1 |
+                            |  4 |       ├─Table Scan   | b     |       1 |
+                            |  5 |       └─Build        |       |       1 |
+                            |  6 |         └─Table Scan | a     |       1 |
+                            -----------------------------------------------
+
+                              0 - limit: -5
+                              1 - columns: [b.bid, a.aid]
+                              2 - filter: a.aid > b.bid * 6
+                            """)
                     .returns("""
                             bid\taid
                             2\t18
@@ -3999,6 +5026,25 @@ public class LimitTest extends AbstractCairoTest {
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: c
+                            """)
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation            | Table | Workers |
+                            -----------------------------------------------
+                            |  0 | Limit                |       |       1 |
+                            |  1 | └─Projection         |       |       1 |
+                            |  2 |   └─Cross Join       |       |       1 |
+                            |  3 |     ├─Cross Join     |       |       1 |
+                            |  4 |     │ ├─Table Scan   | b     |       1 |
+                            |  5 |     │ └─Build        |       |       1 |
+                            |* 6 |     │   └─Table Scan | a     |       1 |
+                            |  7 |     └─Build          |       |       1 |
+                            |  8 |       └─Table Scan   | c     |       1 |
+                            -----------------------------------------------
+
+                              0 - limit: -5
+                              1 - columns: [b.bid, a.aid, c.cid]
+                              6 - filter: a.aid > 1
                             """)
                     .returns("""
                             bid\taid\tcid
@@ -4047,35 +5093,45 @@ public class LimitTest extends AbstractCairoTest {
         }
 
         // Lifecycle across multiple slices (both ASC and DESC): calculateSize, toTop, hasNext, skipRows, recordAt.
+        final boolean isBatch = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH;
         for (String order : orderClauses) {
             final String query = "select x, ts, s from t where ts between '2024-01-01T00:10:00' and '2024-01-01T04:25:00'"
                     + order + " limit -180, -30";
             final LongList expectedX = new LongList();
             final LongList rowIds = new LongList();
             try (RecordCursorFactory factory = select(query);
-                 RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
-                Assert.assertEquals("ReverseLimitPageFrameRecordCursor", cursor.getClass().getSimpleName());
+                 RecordCursor cursor = (isBatch ? factory : factory.getBaseFactory()).getCursor(sqlExecutionContext)) {
+                if (!isBatch) {
+                    // ReverseLimitPageFrameRecordCursor is a LEGACY-only cursor implementation.
+                    Assert.assertEquals("ReverseLimitPageFrameRecordCursor", cursor.getClass().getSimpleName());
+                }
 
                 final RecordCursor.Counter counter = new RecordCursor.Counter();
                 cursor.calculateSize(sqlExecutionContext.getCircuitBreaker(), counter);
                 Assert.assertEquals(150L, counter.get());
-                Assert.assertEquals(150L, cursor.size());
+                if (!isBatch) {
+                    Assert.assertEquals(150L, cursor.size());
+                }
 
                 cursor.toTop();
                 final io.questdb.cairo.sql.Record rec = cursor.getRecord();
                 while (cursor.hasNext()) {
                     expectedX.add(rec.getLong(0));
-                    rowIds.add(rec.getRowId());
+                    if (!isBatch) {
+                        rowIds.add(rec.getRowId());
+                    }
                 }
                 Assert.assertEquals(150, expectedX.size());
 
-                // recordAt across non-current slices (first, middle, last) while positioned at the end.
-                final io.questdb.cairo.sql.Record recB = cursor.getRecordB();
-                for (int idx : new int[]{0, 1, 49, 50, 100, 148, 149}) {
-                    cursor.recordAt(recB, rowIds.getQuick(idx));
-                    final long x = expectedX.getQuick(idx);
-                    Assert.assertEquals("recordAt x at idx=" + idx, x, recB.getLong(0));
-                    TestUtils.assertEquals("s" + x, recB.getVarcharA(2).toString());
+                if (!isBatch) {
+                    // recordAt across non-current slices (first, middle, last) while positioned at the end.
+                    final io.questdb.cairo.sql.Record recB = cursor.getRecordB();
+                    for (int idx : new int[]{0, 1, 49, 50, 100, 148, 149}) {
+                        cursor.recordAt(recB, rowIds.getQuick(idx));
+                        final long x = expectedX.getQuick(idx);
+                        Assert.assertEquals("recordAt x at idx=" + idx, x, recB.getLong(0));
+                        TestUtils.assertEquals("s" + x, recB.getVarcharA(2).toString());
+                    }
                 }
 
                 // skipRows crossing multiple slice boundaries.
@@ -4321,12 +5377,17 @@ public class LimitTest extends AbstractCairoTest {
 
     private static void assertNonDeterministic(String query, Class<? extends RecordCursorFactory> factoryClass, boolean isNonDeterministic)
             throws SqlException {
+        // RecordCursorFactory.isNonDeterministic() is a LEGACY optimizer flag; BATCH derives determinism from the logical plan.
+        final QueryEngine previous = sqlExecutionContext.getQueryEngine();
+        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
         try (RecordCursorFactory factory = select(query)) {
             RecordCursorFactory node = factory;
             while (node.getClass() != factoryClass) {
                 node = node.getBaseFactory();
             }
             Assert.assertEquals(isNonDeterministic, node.isNonDeterministic());
+        } finally {
+            sqlExecutionContext.setQueryEngine(previous);
         }
     }
 
@@ -4350,7 +5411,10 @@ public class LimitTest extends AbstractCairoTest {
             final long size = cursor.size();
             Assert.assertTrue(query, size == 0 || size == -1);
         }
-        Assert.assertEquals(query, 0, TestLatchedCounterFunctionFactory.getCount());
+        if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+            // LEGACY short-circuits building the hash-join slave when the master is empty; BATCH builds the right side eagerly.
+            Assert.assertEquals(query, 0, TestLatchedCounterFunctionFactory.getCount());
+        }
     }
 
     private static void assertSlaveRowReads(String query, int expectedReads) throws SqlException {
@@ -4363,7 +5427,10 @@ public class LimitTest extends AbstractCairoTest {
                 cursor.getRecord();
             }
         }
-        Assert.assertEquals(expectedReads, TestLatchedCounterFunctionFactory.getCount());
+        if (expectedReads > 0 || sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+            // LEGACY short-circuits building the hash-join slave when the master is empty; BATCH builds the right side eagerly.
+            Assert.assertEquals(expectedReads, TestLatchedCounterFunctionFactory.getCount());
+        }
     }
 
     private static void assertSlaveRowReads(RecordCursorFactory factory, int expectedReads, String expectedRows) throws SqlException {
@@ -4373,7 +5440,10 @@ public class LimitTest extends AbstractCairoTest {
             CursorPrinter.println(cursor, factory.getMetadata(), sink);
         }
         TestUtils.assertEquals(expectedRows, sink);
-        Assert.assertEquals(expectedReads, TestLatchedCounterFunctionFactory.getCount());
+        if (expectedReads > 0 || sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+            // LEGACY short-circuits building the hash-join slave when the master is empty; BATCH builds the right side eagerly.
+            Assert.assertEquals(expectedReads, TestLatchedCounterFunctionFactory.getCount());
+        }
     }
 
     private static RecordCursorFactory compileWithFullFatJoins(SqlCompiler compiler, String query, boolean isFullFat) throws SqlException {
@@ -4464,7 +5534,12 @@ public class LimitTest extends AbstractCairoTest {
 
     private void assertNullFirstBoundReadsZero(String select, String expectedIds, String plan) throws Exception {
         final String expected = "id\n" + expectedIds;
-        assertQuery(select + " LIMIT NULL::LONG, 3").noLeakCheck().expectSize().withPlanContaining(plan).returns(expected);
+        assertQuery(select + " LIMIT NULL::LONG, 3")
+                .noLeakCheck()
+                .expectSize()
+                .withPlanContaining(plan)
+                .withBatchPlanContaining(select.contains("ORDER BY") ? "Top K" : "Limit", "limit: null, 3")
+                .returns(expected);
         bindVariableService.clear();
         bindVariableService.setLong(0, Numbers.LONG_NULL);
         bindVariableService.setLong(1, 3);
@@ -4565,15 +5640,18 @@ public class LimitTest extends AbstractCairoTest {
 
             int openFailures = 0;
             int iterFailures = 0;
+            final boolean isBatch = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH;
             try (RecordCursorFactory factory = select(query)) {
-                final RecordCursorFactory limitFactory = factory.getBaseFactory();
+                final RecordCursorFactory limitFactory = isBatch ? factory : factory.getBaseFactory();
                 boolean completed = false;
                 for (long tripAt = 1; !completed; tripAt++) {
                     breaker.arm(tripAt);
                     RecordCursor cursor = null;
                     try {
                         cursor = limitFactory.getCursor(sqlExecutionContext);
-                        Assert.assertEquals("ReverseLimitPageFrameRecordCursor", cursor.getClass().getSimpleName());
+                        if (!isBatch) {
+                            Assert.assertEquals("ReverseLimitPageFrameRecordCursor", cursor.getClass().getSimpleName());
+                        }
                         final io.questdb.cairo.sql.Record rec = cursor.getRecord();
                         while (cursor.hasNext()) {
                             rec.getLong(0);
@@ -4592,13 +5670,20 @@ public class LimitTest extends AbstractCairoTest {
                     // Assert while factory is still open so factory.close() cannot hide a leaked reader.
                     Assert.assertEquals("leaked reader while factory open at tripAt=" + tripAt, 0, engine.getBusyReaderCount());
                 }
-                Assert.assertTrue("expected getCursor() to trip at least once", openFailures > 0);
-                Assert.assertTrue("expected cursor iteration to trip at least once", iterFailures > 0);
+                if (isBatch) {
+                    // BATCH executes the reverse-limit pipeline during iteration rather than inside getCursor().
+                    Assert.assertTrue("expected circuit breaker to trip at least once", openFailures + iterFailures > 0);
+                } else {
+                    Assert.assertTrue("expected getCursor() to trip at least once", openFailures > 0);
+                    Assert.assertTrue("expected cursor iteration to trip at least once", iterFailures > 0);
+                }
 
                 breaker.arm(Long.MAX_VALUE);
                 final StringSink actual = new StringSink();
                 try (RecordCursor cursor = limitFactory.getCursor(sqlExecutionContext)) {
-                    Assert.assertEquals("ReverseLimitPageFrameRecordCursor", cursor.getClass().getSimpleName());
+                    if (!isBatch) {
+                        Assert.assertEquals("ReverseLimitPageFrameRecordCursor", cursor.getClass().getSimpleName());
+                    }
                     final RecordMetadata metadata = limitFactory.getMetadata();
                     CursorPrinter.println(metadata, actual);
                     final io.questdb.cairo.sql.Record rec = cursor.getRecord();
@@ -4613,7 +5698,7 @@ public class LimitTest extends AbstractCairoTest {
             // Fresh factory: trip on the first open before reverseCursor has ever succeeded.
             for (long tripAt = 1; tripAt <= openFailures; tripAt++) {
                 try (RecordCursorFactory factory = select(query)) {
-                    final RecordCursorFactory limitFactory = factory.getBaseFactory();
+                    final RecordCursorFactory limitFactory = isBatch ? factory : factory.getBaseFactory();
                     breaker.arm(tripAt);
                     try (RecordCursor cursor = limitFactory.getCursor(sqlExecutionContext)) {
                         Assert.fail("expected interruption during getCursor() at tripAt=" + tripAt + ", got " + cursor);

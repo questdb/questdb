@@ -67,6 +67,17 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE x (t TIMESTAMP, tt TIMESTAMP)");
             assertQuery("select t from x where t between '2020-01-01' and '2021-01-02' and tt between '2021-01-02' and '2021-01-31'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |* 1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [t]
+                              1 - filter: t BETWEEN '2020-01-01'::TIMESTAMP AND '2021-01-02'::TIMESTAMP AND tt BETWEEN '2021-01-02'::TIMESTAMP AND '2021-01-31'::TIMESTAMP
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Async Filter workers: 1
@@ -94,6 +105,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE xyz (a INT, b INT, c INT, ts TIMESTAMP) TIMESTAMP(ts)");
             assertQuery("select a,b, avg(c) over (partition by b order by ts rows between current row and current row) from xyz")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | xyz   |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [a, b, avg]
+                              1 - functions: [avg(c)]
+                                  frame: rows between current row and current row
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [avg(c) over ()]
@@ -106,6 +130,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .fails(12, "function not implemented for given window parameters");
             assertQuery("select a,b, avg(c) over (partition by b order by ts range between current row and current row) from xyz")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | xyz   |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [a, b, avg]
+                              1 - functions: [avg(c)]
+                                  partition by: [b]
+                                  order by: [ts]
+                                  frame: range between current row and current row
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [avg(c) over (partition by [b] range between 0 preceding and current row)]
@@ -122,6 +161,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE xyz (a INT, b INT, c INT, ts TIMESTAMP) TIMESTAMP(ts)");
             assertQuery("select a,b, avg(c) over (partition by b order by ts rows between current row and 4+3 following) from xyz")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Cached Window", "functions: [avg(c)]", "partition by: [b]", "frame: rows between current row and 7 following")
                     .assertsPlanContaining("avg(c) over (partition by [b] rows between current row and 7 following)");
             assertQuery("select a,b, avg(c) over (partition by b order by ts groups between current row and 4+3 following) from xyz")
                     .noLeakCheck()
@@ -278,6 +318,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE xyz (a INT, b INT, c INT, ts TIMESTAMP) TIMESTAMP(ts)");
             assertQuery("select a,b, avg(c) over (partition by b order by ts rows between 1 preceding and current row) from xyz")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | xyz   |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [a, b, avg]
+                              1 - functions: [avg(c)]
+                                  partition by: [b]
+                                  order by: [ts]
+                                  frame: rows between 1 preceding and current row
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [avg(c) over (partition by [b] rows between 1 preceding and current row)]
@@ -290,6 +345,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .fails(12, "function not implemented for given window parameters");
             assertQuery("select a,b, avg(c) over (partition by b order by ts range between 1 preceding and current row) from xyz")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | xyz   |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [a, b, avg]
+                              1 - functions: [avg(c)]
+                                  partition by: [b]
+                                  order by: [ts]
+                                  frame: range between 1 preceding and current row
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [avg(c) over (partition by [b] range between 1 preceding and current row)]
@@ -315,6 +385,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE xyz (a INT, b INT, c INT, ts TIMESTAMP) TIMESTAMP(ts)");
             assertQuery("select a,b, avg(c) over (partition by b order by ts rows between 10 preceding and 10 following) from xyz")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Cached Window", "functions: [avg(c)]", "partition by: [b]", "frame: rows between 10 preceding and 10 following")
                     .assertsPlanContaining("avg(c) over (partition by [b] rows between 10 preceding and 10 following)");
             assertQuery("select a,b, avg(c) over (partition by b order by ts groups between 10 preceding and 10 following) from xyz")
                     .noLeakCheck()
@@ -377,6 +448,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE xyz (a INT, b INT, c INT, ts TIMESTAMP) TIMESTAMP(ts)");
             assertQuery("select a,b, avg(c) over (partition by b order by ts rows between 28 preceding and 12 preceding) from xyz")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | xyz   |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [a, b, avg]
+                              1 - functions: [avg(c)]
+                                  partition by: [b]
+                                  order by: [ts]
+                                  frame: rows between 28 preceding and 12 preceding
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [avg(c) over (partition by [b] rows between 28 preceding and 11 preceding)]
@@ -389,6 +475,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .fails(12, "function not implemented for given window parameters");
             assertQuery("select a,b, avg(c) over (partition by b order by ts range between 28 preceding and 12 preceding) from xyz")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | xyz   |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [a, b, avg]
+                              1 - functions: [avg(c)]
+                                  partition by: [b]
+                                  order by: [ts]
+                                  frame: range between 28 preceding and 12 preceding
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [avg(c) over (partition by [b] range between 28 preceding and 12 preceding)]
@@ -405,6 +506,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE xyz (a INT, b INT, c INT, ts TIMESTAMP) TIMESTAMP(ts)");
             assertQuery("select a,b, avg(c) over (partition by b order by ts rows between 20 preceding and 10 preceding) from xyz")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | xyz   |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [a, b, avg]
+                              1 - functions: [avg(c)]
+                                  partition by: [b]
+                                  order by: [ts]
+                                  frame: rows between 20 preceding and 10 preceding
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [avg(c) over (partition by [b] rows between 20 preceding and 9 preceding)]
@@ -417,6 +533,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .fails(12, "function not implemented for given window parameters");
             assertQuery("select a,b, avg(c) over (partition by b order by ts range between 20 preceding and 10 preceding) from xyz")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | xyz   |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [a, b, avg]
+                              1 - functions: [avg(c)]
+                                  partition by: [b]
+                                  order by: [ts]
+                                  frame: range between 20 preceding and 10 preceding
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [avg(c) over (partition by [b] range between 20 preceding and 10 preceding)]
@@ -433,6 +564,16 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE xyz (a INT, b INT, c INT, ts TIMESTAMP) TIMESTAMP(ts)");
             assertQuery("select a,b, avg(c) over (partition by b order by ts rows between 10 preceding and 20 preceding) from xyz")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | xyz   |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [a, b, NaN AS avg]
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [avg(c) over (partition by [b] rows between 10 preceding and 20 preceding)]
@@ -445,6 +586,16 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .fails(12, "function not implemented for given window parameters");
             assertQuery("select a,b, avg(c) over (partition by b order by ts range between 10 preceding and 20 preceding) from xyz")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | xyz   |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [a, b, NaN AS avg]
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [avg(c) over (partition by [b] range between 10 preceding and 20 preceding)]
@@ -461,6 +612,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE xyz (a INT, b INT, c INT, ts TIMESTAMP) TIMESTAMP(ts)");
             assertQuery("select a, b, c from xyz union all select a,b, avg(c) over (partition by b order by ts rows between 10 preceding and 20 preceding) from xyz")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Union All      |       |       1 |
+                            |  1 | ├─Projection   |       |       1 |
+                            |  2 | │ └─Table Scan | xyz   |       1 |
+                            |  3 | └─Projection   |       |       1 |
+                            |  4 |   └─Table Scan | xyz   |       1 |
+                            -----------------------------------------
+
+                              1 - columns: [a, b, c::DOUBLE]
+                              3 - columns: [a, b, NaN AS avg]
+                            """)
                     .assertsPlan("""
                             Union All
                                 PageFrame
@@ -477,6 +642,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .fails(46, "function not implemented for given window parameters");
             assertQuery("select a, b, c from xyz union all select a,b, avg(c) over (partition by b order by ts range between 10 preceding and 20 preceding) from xyz")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Union All      |       |       1 |
+                            |  1 | ├─Projection   |       |       1 |
+                            |  2 | │ └─Table Scan | xyz   |       1 |
+                            |  3 | └─Projection   |       |       1 |
+                            |  4 |   └─Table Scan | xyz   |       1 |
+                            -----------------------------------------
+
+                              1 - columns: [a, b, c::DOUBLE]
+                              3 - columns: [a, b, NaN AS avg]
+                            """)
                     .assertsPlan("""
                             Union All
                                 PageFrame
@@ -670,11 +849,40 @@ public class SqlParserTest extends AbstractSqlParserTest {
                 864_000_000_000L,
                 864_000_000_000L
         };
+        final String[] batchOffsets = {
+                "10u",
+                "10u",
+                "10T",
+                "10T",
+                "10s",
+                "10s",
+                "10m",
+                "10m",
+                "10h",
+                "10h",
+                "10d",
+                "10d"
+        };
         assertMemoryLeak(() -> {
             execute("CREATE TABLE xyz (a INT, b INT, c INT, ts TIMESTAMP) TIMESTAMP(ts)");
             for (int i = 0; i < units.length; i++) {
                 assertQuery("select a,b, avg(c) over (partition by b order by ts range 10 " + units[i] + " preceding) from xyz")
                         .noLeakCheck()
+                        .withBatchPlan("""
+                                -----------------------------------------
+                                | Id | Operation      | Table | Workers |
+                                -----------------------------------------
+                                |  0 | Projection     |       |       1 |
+                                |  1 | └─Window       |       |       1 |
+                                |  2 |   └─Table Scan | xyz   |       1 |
+                                -----------------------------------------
+
+                                  0 - columns: [a, b, avg]
+                                  1 - functions: [avg(c)]
+                                      partition by: [b]
+                                      order by: [ts]
+                                      frame: range between %s preceding and current row
+                                """.formatted(batchOffsets[i]))
                         .assertsPlan(
                                 "Window\n" +
                                         "  functions: [avg(c) over (partition by [b] range between " + precedingMicros[i] + " preceding and current row)]\n" +
@@ -783,6 +991,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE xyz (a INT, b INT, c INT, ts TIMESTAMP) TIMESTAMP(ts)");
             assertQuery("select a,b, avg(c) over (partition by b order by ts rows current row) from xyz")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | xyz   |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [a, b, avg]
+                              1 - functions: [avg(c)]
+                                  frame: rows between current row and current row
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [avg(c) over ()]
@@ -795,6 +1016,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .fails(12, "function not implemented for given window parameters");
             assertQuery("select a,b, avg(c) over (partition by b order by ts range current row) from xyz")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | xyz   |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [a, b, avg]
+                              1 - functions: [avg(c)]
+                                  partition by: [b]
+                                  order by: [ts]
+                                  frame: range between current row and current row
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [avg(c) over (partition by [b] range between 0 preceding and current row)]
@@ -825,6 +1061,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE xyz (a INT, b INT, c INT, ts TIMESTAMP) TIMESTAMP(ts)");
             assertQuery("select a,b, avg(c) over (partition by b order by ts rows 12 preceding) from xyz")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | xyz   |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [a, b, avg]
+                              1 - functions: [avg(c)]
+                                  partition by: [b]
+                                  order by: [ts]
+                                  frame: rows between 12 preceding and current row
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [avg(c) over (partition by [b] rows between 12 preceding and current row)]
@@ -837,6 +1088,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .fails(12, "function not implemented for given window parameters");
             assertQuery("select a,b, avg(c) over (partition by b order by ts range 12 preceding) from xyz")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | xyz   |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [a, b, avg]
+                              1 - functions: [avg(c)]
+                                  partition by: [b]
+                                  order by: [ts]
+                                  frame: range between 12 preceding and current row
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [avg(c) over (partition by [b] range between 12 preceding and current row)]
@@ -865,6 +1131,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .fails(12, "function not implemented for given window parameters");
             assertQuery("select a,b, avg(c) over (partition by b order by ts ROWS unbounded preceding) from xyz")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | xyz   |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [a, b, avg]
+                              1 - functions: [avg(c)]
+                                  partition by: [b]
+                                  order by: [ts]
+                                  frame: rows between unbounded preceding and current row
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [avg(c) over (partition by [b] rows between unbounded preceding and current row)]
@@ -875,6 +1156,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertColumnNames("select a,b, avg(c) over (partition by b order by ts ROWS unbounded preceding) from xyz", "a", "b", "avg");
             assertQuery("select a,b, avg(c) over (partition by b order by ts RANGE unbounded preceding) from xyz")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | xyz   |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [a, b, avg]
+                              1 - functions: [avg(c)]
+                                  partition by: [b]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [avg(c) over (partition by [b] rows between unbounded preceding and current row)]
@@ -904,6 +1200,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .fails(12, "function not implemented for given window parameters");
             assertQuery("select a,b, avg(c) over (partition by b order by ts ROWS between unbounded preceding and current row) from xyz")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | xyz   |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [a, b, avg]
+                              1 - functions: [avg(c)]
+                                  partition by: [b]
+                                  order by: [ts]
+                                  frame: rows between unbounded preceding and current row
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [avg(c) over (partition by [b] rows between unbounded preceding and current row)]
@@ -914,6 +1225,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertColumnNames("select a,b, avg(c) over (partition by b order by ts ROWS between unbounded preceding and current row) from xyz", "a", "b", "avg");
             assertQuery("select a,b, avg(c) over (partition by b order by ts RANGE between unbounded preceding and current row) from xyz")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | xyz   |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [a, b, avg]
+                              1 - functions: [avg(c)]
+                                  partition by: [b]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [avg(c) over (partition by [b] rows between unbounded preceding and current row)]
@@ -931,6 +1257,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE xyz (a INT, b INT, c INT, ts TIMESTAMP) TIMESTAMP(ts)");
             assertQuery("select a,b, avg(c) over (partition by b order by ts rows between unbounded preceding and 10 following) from xyz")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Cached Window", "functions: [avg(c)]", "partition by: [b]", "frame: rows between unbounded preceding and 10 following")
                     .assertsPlanContaining("avg(c) over (partition by [b] rows between unbounded preceding and 10 following)");
             assertQuery("select a,b, avg(c) over (partition by b order by ts groups between unbounded preceding and 10 following) from xyz")
                     .noLeakCheck()
@@ -947,6 +1274,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE xyz (a INT, b INT, c INT, ts TIMESTAMP) TIMESTAMP(ts)");
             assertQuery("select a,b, avg(c) over (partition by b order by ts rows between unbounded preceding and unbounded following) from xyz")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | xyz   |       1 |
+                            ------------------------------------------
+
+                              0 - columns: [a, b, avg]
+                              1 - functions: [avg(c)]
+                                  partition by: [b]
+                                  order by: [ts]
+                                  frame: rows between unbounded preceding and unbounded following
+                            """)
                     .assertsPlan("""
                             CachedWindowLight
                               unorderedFunctions: [avg(c) over (partition by [b])]
@@ -959,6 +1301,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .fails(12, "function not implemented for given window parameters");
             assertQuery("select a,b, avg(c) over (partition by b order by ts range between unbounded preceding and unbounded following) from xyz")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | xyz   |       1 |
+                            ------------------------------------------
+
+                              0 - columns: [a, b, avg]
+                              1 - functions: [avg(c)]
+                                  partition by: [b]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and unbounded following
+                            """)
                     .assertsPlan("""
                             CachedWindowLight
                               unorderedFunctions: [avg(c) over (partition by [b])]
@@ -1016,6 +1373,25 @@ public class SqlParserTest extends AbstractSqlParserTest {
                         a.event + b.event""";
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------------
+                            | Id | Operation          | Table     | Workers |
+                            -------------------------------------------------
+                            |  0 | Projection         |           |       1 |
+                            |  1 | └─Group By         |           |       1 |
+                            |* 2 |   └─Hash Join      |           |       1 |
+                            |* 3 |     ├─Table Scan   | telemetry |       1 |
+                            |  4 |     └─Hash Build   |           |       1 |
+                            |* 5 |       └─Table Scan | telemetry |       1 |
+                            -------------------------------------------------
+
+                              0 - columns: [count]
+                              1 - keys: [a.event + b.event AS column]
+                                  values: [count(a.event)]
+                              2 - condition: a.created = b.created
+                              3 - filter: a.event > 0
+                              5 - filter: b.event < 1
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 GroupBy vectorized: false
@@ -1055,6 +1431,23 @@ public class SqlParserTest extends AbstractSqlParserTest {
                       and b.event < 1""";
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation        | Table     | Workers |
+                            -----------------------------------------------
+                            |  0 | Group By         |           |       1 |
+                            |* 1 | └─Hash Join      |           |       1 |
+                            |* 2 |   ├─Table Scan   | telemetry |       1 |
+                            |  3 |   └─Hash Build   |           |       1 |
+                            |* 4 |     └─Table Scan | telemetry |       1 |
+                            -----------------------------------------------
+
+                              0 - keys: [a.event + b.event AS column]
+                                  values: [count(a.event)]
+                              1 - condition: a.created = b.created
+                              2 - filter: a.event > 0
+                              4 - filter: b.event < 1
+                            """)
                     .assertsPlan("""
                             GroupBy vectorized: false
                               keys: [column]
@@ -1084,6 +1477,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE y (yid INT, a INT, b INT)");
             assertQuery("select tx.a, tx.b from x as tx left join y as ty on xid = yid where ty.a = 1 or ty.b=2")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |* 1 | └─Hash Join      |       |       1 |
+                            |  2 |   ├─Table Scan   | x     |       1 |
+                            |  3 |   └─Hash Build   |       |       1 |
+                            |* 4 |     └─Table Scan | y     |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [tx.a, tx.b]
+                              1 - condition: tx.xid = ty.yid
+                              4 - filter: ty.a = 1 OR ty.b = 2
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -1101,6 +1509,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertColumnNames("select tx.a, tx.b from x as tx left join y as ty on xid = yid where ty.a = 1 or ty.b=2", "a", "b");
             assertQuery("select tx.a, tx.b from x as tx right join y as ty on xid = yid where ty.a = 1 or ty.b=2")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Projection        |       |       1 |
+                            |* 1 | └─Hash Right Join |       |       1 |
+                            |  2 |   ├─Table Scan    | x     |       1 |
+                            |  3 |   └─Hash Build    |       |       1 |
+                            |* 4 |     └─Table Scan  | y     |       1 |
+                            --------------------------------------------
+
+                              0 - columns: [tx.a, tx.b]
+                              1 - condition: tx.xid = ty.yid
+                              4 - filter: ty.a = 1 OR ty.b = 2
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Hash Right Outer Join Light
@@ -1118,6 +1541,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertColumnNames("select tx.a, tx.b from x as tx right join y as ty on xid = yid where ty.a = 1 or ty.b=2", "a", "b");
             assertQuery("select tx.a, tx.b from x as tx full join y as ty on xid = yid where ty.a = 1 or ty.b=2")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Projection        |       |       1 |
+                            |* 1 | └─Hash Right Join |       |       1 |
+                            |  2 |   ├─Table Scan    | x     |       1 |
+                            |  3 |   └─Hash Build    |       |       1 |
+                            |* 4 |     └─Table Scan  | y     |       1 |
+                            --------------------------------------------
+
+                              0 - columns: [tx.a, tx.b]
+                              1 - condition: tx.xid = ty.yid
+                              4 - filter: ty.a = 1 OR ty.b = 2
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Hash Right Outer Join Light
@@ -1143,6 +1581,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE y (yid INT, a INT, b INT)");
             assertQuery("select tx.a, tx.b from x as tx left join y as ty on xid = yid where tx.a = 1 or tx.b=2")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |* 1 | └─Hash Left Join |       |       1 |
+                            |* 2 |   ├─Table Scan   | x     |       1 |
+                            |  3 |   └─Hash Build   |       |       1 |
+                            |  4 |     └─Table Scan | y     |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [tx.a, tx.b]
+                              1 - condition: tx.xid = ty.yid
+                              2 - filter: tx.a = 1 OR tx.b = 2
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Hash Left Outer Join Light
@@ -1160,6 +1613,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertColumnNames("select tx.a, tx.b from x as tx left join y as ty on xid = yid where tx.a = 1 or tx.b=2", "a", "b");
             assertQuery("select tx.a, tx.b from x as tx right join y as ty on xid = yid where tx.a = 1 or tx.b=2")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |* 1 | └─Hash Join      |       |       1 |
+                            |* 2 |   ├─Table Scan   | x     |       1 |
+                            |  3 |   └─Hash Build   |       |       1 |
+                            |  4 |     └─Table Scan | y     |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [tx.a, tx.b]
+                              1 - condition: tx.xid = ty.yid
+                              2 - filter: tx.a = 1 OR tx.b = 2
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -1177,6 +1645,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertColumnNames("select tx.a, tx.b from x as tx right join y as ty on xid = yid where tx.a = 1 or tx.b=2", "a", "b");
             assertQuery("select tx.a, tx.b from x as tx full join y as ty on xid = yid where tx.a = 1 or tx.b=2")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |* 1 | └─Hash Left Join |       |       1 |
+                            |* 2 |   ├─Table Scan   | x     |       1 |
+                            |  3 |   └─Hash Build   |       |       1 |
+                            |  4 |     └─Table Scan | y     |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [tx.a, tx.b]
+                              1 - condition: tx.xid = ty.yid
+                              2 - filter: tx.a = 1 OR tx.b = 2
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Hash Left Outer Join Light
@@ -1201,6 +1684,15 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE x (x INT)");
             assertQuery("x \"as\" where x > 1")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Table Scan | x     |       1 |
+                            -------------------------------------
+
+                              0 - filter: x > 1
+                            """)
                     .assertsPlan("""
                             Async JIT Filter workers: 1
                               filter: 1<x
@@ -1218,6 +1710,15 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE x (x INT)");
             assertQuery("x \"b a\" where x > 1")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Table Scan | x     |       1 |
+                            -------------------------------------
+
+                              0 - filter: x > 1
+                            """)
                     .assertsPlan("""
                             Async JIT Filter workers: 1
                               filter: 1<x
@@ -1240,6 +1741,16 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE x (a INT, b INT)");
             assertQuery("select a as a1, * from x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [a AS a1, a, b]
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 PageFrame
@@ -1256,6 +1767,16 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE x (a INT, b INT)");
             assertQuery("select a::long as a1, * from x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [a::LONG AS a1, a, b]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [a::long,a,b]
@@ -1273,6 +1794,16 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE x (a INT, b INT)");
             assertQuery("select cast(a as long) a1, * from x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [a::LONG AS a1, a, b]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [a::long,a,b]
@@ -1290,6 +1821,16 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE x (a INT, b INT)");
             assertQuery("select *, cast(a as long) a1 from x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [a, b, a::LONG AS a1]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [a,b,a::long]
@@ -1365,6 +1906,22 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE quotes (timestamp TIMESTAMP) TIMESTAMP(timestamp)");
             assertQuery("trades t ASOF JOIN quotes q WHERE tag = null")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------------
+                            | Id | Operation                | Table  | Workers |
+                            ----------------------------------------------------
+                            |  0 | Projection               |        |       1 |
+                            |  1 | └─Asof Join Frame Lookup |        |       1 |
+                            |* 2 |   ├─Table Scan           | trades |       1 |
+                            |  3 |   └─Table Scan           | quotes |       1 |
+                            ----------------------------------------------------
+
+                              0 - columns: [t.timestamp, t.tag, q.timestamp AS timestamp1]
+                              2 - filter: t.tag IS NULL
+
+                            Note
+                              - output ordered by timestamp
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 AsOf Join Fast
@@ -1388,6 +1945,24 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE orders (customerId INT, ts TIMESTAMP) TIMESTAMP(ts)");
             assertQuery("(select c.customerId, o.customerId kk, count() from customers c asof join orders o on c.customerId = o.customerId)  where kk = null limit 10")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------------------------
+                            | Id | Operation                    | Table     | Workers |
+                            -----------------------------------------------------------
+                            |  0 | Limit                        |           |       1 |
+                            |  1 | └─Group By                   |           |       1 |
+                            |* 2 |   └─Filter                   |           |       1 |
+                            |* 3 |     └─Asof Join Frame Lookup |           |       1 |
+                            |  4 |       ├─Table Scan           | customers |       1 |
+                            |  5 |       └─Table Scan           | orders    |       1 |
+                            -----------------------------------------------------------
+
+                              0 - limit: 10
+                              1 - keys: [c.customerId, o.customerId AS kk]
+                                  values: [count()]
+                              2 - filter: o.customerId IS NULL
+                              3 - condition: c.customerId = o.customerId
+                            """)
                     .assertsPlan("""
                             Limit value: 10 skip-rows-max: 0 take-rows-max: 10
                                 GroupBy vectorized: false
@@ -1415,6 +1990,26 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE orders (customerId SYMBOL, ts TIMESTAMP) TIMESTAMP(ts)");
             assertQuery("customers c asof join employees e on c.customerId = e.employeeId join orders o on c.customerId = o.customerId")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------------------
+                            | Id | Operation                  | Table     | Workers |
+                            ---------------------------------------------------------
+                            |  0 | Projection                 |           |       1 |
+                            |* 1 | └─Hash Join                |           |       1 |
+                            |* 2 |   ├─Asof Join Frame Lookup |           |       1 |
+                            |  3 |   │ ├─Table Scan           | customers |       1 |
+                            |  4 |   │ └─Table Scan           | employees |       1 |
+                            |  5 |   └─Hash Build             |           |       1 |
+                            |  6 |     └─Table Scan           | orders    |       1 |
+                            ---------------------------------------------------------
+
+                              0 - columns: [c.customerId, c.ts, e.employeeId, e.ts AS ts1, o.customerId AS customerId1, o.ts AS ts2]
+                              1 - condition: c.customerId = o.customerId
+                              2 - condition: c.customerId = e.employeeId
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -1459,6 +2054,25 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     where quote_price != NaN;""";
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------------------
+                            | Id | Operation                    | Table | Workers |
+                            -------------------------------------------------------
+                            |  0 | Projection                   |       |       1 |
+                            |* 1 | └─Filter                     |       |       1 |
+                            |* 2 |   └─Filter                   |       |       1 |
+                            |  3 |     └─Asof Join Frame Lookup |       |       1 |
+                            |  4 |       ├─Table Scan           | trade |       1 |
+                            |  5 |       └─Table Scan           | book  |       1 |
+                            -------------------------------------------------------
+
+                              0 - columns: [trade.ts AS trade_time, book.ts AS quote_time, trade.price AS trade_price, trade.size AS trade_size, book.price AS quote_price, book.size AS quote_size]
+                              1 - filter: book.price IS NOT NULL
+                              2 - filter: trade.sym = book.sym
+
+                            Note
+                              - output ordered by trade_time
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Filter filter: (trade.sym=book.sym and book.price is not null)
@@ -1482,6 +2096,30 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE orders (customerId SYMBOL, ts TIMESTAMP) TIMESTAMP(ts)");
             assertQuery("customers c asof join (select '1' blah, lastName, employeeId, timestamp from employees order by timestamp) e on c.customerId = e.employeeId join orders o on c.customerId = o.customerId where e.lastName = 'x' and e.blah = 'y'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------------
+                            | Id | Operation             | Table     | Workers |
+                            ----------------------------------------------------
+                            |  0 | Projection            |           |       1 |
+                            |* 1 | └─Hash Join           |           |       1 |
+                            |* 2 |   ├─Filter            |           |       1 |
+                            |* 3 |   │ └─Asof Join Sweep |           |       1 |
+                            |  4 |   │   ├─Table Scan    | customers |       1 |
+                            |  5 |   │   └─Projection    |           |       1 |
+                            |  6 |   │     └─Table Scan  | employees |       1 |
+                            |  7 |   └─Hash Build        |           |       1 |
+                            |  8 |     └─Table Scan      | orders    |       1 |
+                            ----------------------------------------------------
+
+                              0 - columns: [c.customerId, c.ts, e.blah, e.lastName, e.employeeId, e.timestamp, o.customerId AS customerId1, o.ts AS ts1]
+                              1 - condition: c.customerId = o.customerId
+                              2 - filter: e.lastName = 'x' AND e.blah = 'y'
+                              3 - condition: c.customerId = e.employeeId
+                              5 - columns: ['1' AS blah, lastName, employeeId, timestamp]
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -1515,6 +2153,30 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE orders (customerId SYMBOL, ts TIMESTAMP) TIMESTAMP(ts)");
             assertQuery("customers c asof join (select '1' blah, lastName, employeeId, timestamp from employees order by timestamp) e on c.customerId = e.employeeId join orders o on c.customerId = o.customerId and e.lastName = 'x' and e.blah = 'y'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------------
+                            | Id | Operation             | Table     | Workers |
+                            ----------------------------------------------------
+                            |  0 | Projection            |           |       1 |
+                            |* 1 | └─Hash Join           |           |       1 |
+                            |* 2 |   ├─Filter            |           |       1 |
+                            |* 3 |   │ └─Asof Join Sweep |           |       1 |
+                            |  4 |   │   ├─Table Scan    | customers |       1 |
+                            |  5 |   │   └─Projection    |           |       1 |
+                            |  6 |   │     └─Table Scan  | employees |       1 |
+                            |  7 |   └─Hash Build        |           |       1 |
+                            |  8 |     └─Table Scan      | orders    |       1 |
+                            ----------------------------------------------------
+
+                              0 - columns: [c.customerId, c.ts, e.blah, e.lastName, e.employeeId, e.timestamp, o.customerId AS customerId1, o.ts AS ts1]
+                              1 - condition: c.customerId = o.customerId
+                              2 - filter: e.lastName = 'x' AND e.blah = 'y'
+                              3 - condition: c.customerId = e.employeeId
+                              5 - columns: ['1' AS blah, lastName, employeeId, timestamp]
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -1547,6 +2209,24 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE employees (employeeId STRING, lastName STRING, timestamp TIMESTAMP) TIMESTAMP(timestamp)");
             assertQuery("customers c asof join (select '1' blah, lastName, employeeId customerId, timestamp from employees order by timestamp) a on (customerId)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------------
+                            | Id | Operation         | Table     | Workers |
+                            ------------------------------------------------
+                            |  0 | Projection        |           |       1 |
+                            |* 1 | └─Asof Join Sweep |           |       1 |
+                            |  2 |   ├─Table Scan    | customers |       1 |
+                            |  3 |   └─Projection    |           |       1 |
+                            |  4 |     └─Table Scan  | employees |       1 |
+                            ------------------------------------------------
+
+                              0 - columns: [c.customerId, c.ts, a.blah, a.lastName, a.customerId AS customerId1, a.timestamp]
+                              1 - condition: c.customerId = a.customerId
+                              3 - columns: ['1' AS blah, lastName, employeeId AS customerId, timestamp]
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 AsOf Join Light
@@ -1571,6 +2251,24 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE employees (employeeId STRING, lastName STRING, timestamp TIMESTAMP) TIMESTAMP(timestamp)");
             assertQuery("customers c asof join (select '1' blah, lastName, employeeId customerId, timestamp from employees order by timestamp) on (customerId)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------------
+                            | Id | Operation         | Table     | Workers |
+                            ------------------------------------------------
+                            |  0 | Projection        |           |       1 |
+                            |* 1 | └─Asof Join Sweep |           |       1 |
+                            |  2 |   ├─Table Scan    | customers |       1 |
+                            |  3 |   └─Projection    |           |       1 |
+                            |  4 |     └─Table Scan  | employees |       1 |
+                            ------------------------------------------------
+
+                              0 - columns: [c.customerId, c.ts, _xQdbA0.blah, _xQdbA0.lastName, _xQdbA0.customerId AS customerId1, _xQdbA0.timestamp]
+                              1 - condition: c.customerId = _xQdbA0.customerId
+                              3 - columns: ['1' AS blah, lastName, employeeId AS customerId, timestamp]
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 AsOf Join Light
@@ -1595,6 +2293,25 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE quotes (timestamp TIMESTAMP, tag SYMBOL) TIMESTAMP(timestamp)");
             assertQuery("select * from trades t ASOF JOIN quotes q on tag TOLERANCE 10m WHERE q.tag is null")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------------------
+                            | Id | Operation                  | Table  | Workers |
+                            ------------------------------------------------------
+                            |  0 | Projection                 |        |       1 |
+                            |* 1 | └─Filter                   |        |       1 |
+                            |* 2 |   └─Asof Join Frame Lookup |        |       1 |
+                            |  3 |     ├─Table Scan           | trades |       1 |
+                            |  4 |     └─Table Scan           | quotes |       1 |
+                            ------------------------------------------------------
+
+                              0 - columns: [t.timestamp, t.tag, q.timestamp AS timestamp1, q.tag AS tag1]
+                              1 - filter: q.tag IS NULL
+                              2 - condition: t.tag = q.tag
+                                  tolerance: 10m
+
+                            Note
+                              - output ordered by timestamp
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Filter filter: q.tag is null
@@ -1700,6 +2417,16 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE testat (l INT, ts TIMESTAMP) TIMESTAMP(ts)");
             assertQuery("select l at from testat")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------
+                            | Id | Operation    | Table  | Workers |
+                            ----------------------------------------
+                            |  0 | Projection   |        |       1 |
+                            |  1 | └─Table Scan | testat |       1 |
+                            ----------------------------------------
+
+                              0 - columns: [l AS at]
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 PageFrame
@@ -1716,6 +2443,13 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE testat (at INT, ts TIMESTAMP) TIMESTAMP(ts)");
             assertQuery("select at from testat")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------
+                            | Id | Operation  | Table  | Workers |
+                            --------------------------------------
+                            |  0 | Table Scan | testat |       1 |
+                            --------------------------------------
+                            """)
                     .assertsPlan("""
                             PageFrame
                                 Row forward scan
@@ -1731,6 +2465,16 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE testat (l INT, ts TIMESTAMP) TIMESTAMP(ts)");
             assertQuery("select at.l, at.ts from testat at")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------
+                            | Id | Operation  | Table  | Workers |
+                            --------------------------------------
+                            |  0 | Table Scan | testat |       1 |
+                            --------------------------------------
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             PageFrame
                                 Row forward scan
@@ -1746,6 +2490,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE testat (l INT, ts TIMESTAMP) TIMESTAMP(ts)");
             assertQuery("select * from testat at join testat at2 on at.l = at2.l")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation        | Table  | Workers |
+                            --------------------------------------------
+                            |  0 | Projection       |        |       1 |
+                            |* 1 | └─Hash Join      |        |       1 |
+                            |  2 |   ├─Table Scan   | testat |       1 |
+                            |  3 |   └─Hash Build   |        |       1 |
+                            |  4 |     └─Table Scan | testat |       1 |
+                            --------------------------------------------
+
+                              0 - columns: [at.l, at.ts, at2.l AS l1, at2.ts AS ts1]
+                              1 - condition: at.l = at2.l
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -1768,6 +2526,13 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE testat (l INT, ts TIMESTAMP) TIMESTAMP(ts)");
             assertQuery("select at.l from testat as at")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------
+                            | Id | Operation  | Table  | Workers |
+                            --------------------------------------
+                            |  0 | Table Scan | testat |       1 |
+                            --------------------------------------
+                            """)
                     .assertsPlan("""
                             PageFrame
                                 Row forward scan
@@ -1783,6 +2548,16 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE testat (l INT, ts TIMESTAMP) TIMESTAMP(ts)");
             assertQuery("select at.* from testat at")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------
+                            | Id | Operation  | Table  | Workers |
+                            --------------------------------------
+                            |  0 | Table Scan | testat |       1 |
+                            --------------------------------------
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             PageFrame
                                 Row forward scan
@@ -1798,6 +2573,13 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE at (at INT, ts TIMESTAMP) TIMESTAMP(ts)");
             assertQuery("select at.at from at")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |  0 | Table Scan | at    |       1 |
+                            -------------------------------------
+                            """)
                     .assertsPlan("""
                             PageFrame
                                 Row forward scan
@@ -1813,6 +2595,16 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE at (at INT, ts TIMESTAMP) TIMESTAMP(ts)");
             assertQuery("select (at.at + at) from at")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | at    |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [at + at AS column]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [at+at]
@@ -1830,6 +2622,16 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE testat (l INT, ts TIMESTAMP) TIMESTAMP(ts)");
             assertQuery("with at as (select * from testat )  selecT * from at")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------
+                            | Id | Operation  | Table  | Workers |
+                            --------------------------------------
+                            |  0 | Table Scan | testat |       1 |
+                            --------------------------------------
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             PageFrame
                                 Row forward scan
@@ -1916,6 +2718,15 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE x (t TIMESTAMP)");
             assertQuery("x where t between '2020-01-01' and '2021-01-02'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Table Scan | x     |       1 |
+                            -------------------------------------
+
+                              0 - filter: t BETWEEN '2020-01-01'::TIMESTAMP AND '2021-01-02'::TIMESTAMP
+                            """)
                     .assertsPlan("""
                             Async Filter workers: 1
                               filter: t between 1577836800000000 and 1609545600000000
@@ -1933,6 +2744,16 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE x (t TIMESTAMP, tt TIMESTAMP)");
             assertQuery("select CAST(t between CAST('2020-01-01' AS TIMESTAMP) and '2021-01-02' AS INT) + 1 from x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [(t BETWEEN 1577836800000000::TIMESTAMP AND '2021-01-02'::TIMESTAMP)::INT + 1 AS column]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [t between 1577836800000000 and 1609545600000000::int+1]
@@ -1960,6 +2781,16 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE x (t TIMESTAMP, tt TIMESTAMP)");
             assertQuery("select case when t between CAST('2020-01-01' AS TIMESTAMP) and '2021-01-02' then 'a' else 'b' end from x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [case(t BETWEEN 1577836800000000::TIMESTAMP AND '2021-01-02'::TIMESTAMP, 'a', 'b')]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [case([t between 1577836800000000 and 1609545600000000,'a','b'])]
@@ -1977,6 +2808,15 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE x (t TIMESTAMP, tt TIMESTAMP)");
             assertQuery("select t from x where t between CAST('2020-01-01' AS TIMESTAMP) and '2021-01-02'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Table Scan | x     |       1 |
+                            -------------------------------------
+
+                              0 - filter: t BETWEEN 1577836800000000::TIMESTAMP AND '2021-01-02'::TIMESTAMP
+                            """)
                     .assertsPlan("""
                             Async Filter workers: 1
                               filter: t between 1577836800000000 and 1609545600000000
@@ -1994,6 +2834,17 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE x (t TIMESTAMP, tt TIMESTAMP)");
             assertQuery("select tt from x where t between '2020-01-01' and (now() + CAST(NULL AS LONG))")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |* 1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [tt]
+                              1 - filter: t BETWEEN '2020-01-01'::TIMESTAMP AND now() + null
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Async Filter workers: 1
@@ -2012,6 +2863,17 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE x (t TIMESTAMP, tt TIMESTAMP)");
             assertQuery("select tt from x where t between (now() + CAST(NULL AS LONG)) and '2020-01-01'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |* 1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [tt]
+                              1 - filter: t BETWEEN now() + null AND '2020-01-01'::TIMESTAMP
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Async Filter workers: 1
@@ -2046,6 +2908,15 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE x (x INT, a INT)");
             assertQuery("(x where /*this is a random comment */a > 1) 'b a' where x > 1")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Table Scan | x     |       1 |
+                            -------------------------------------
+
+                              0 - filter: a > 1 AND x > 1
+                            """)
                     .assertsPlan("""
                             Async JIT Filter workers: 1
                               filter: (1<a and 1<x)
@@ -2063,6 +2934,15 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE x (x INT, a INT)");
             assertQuery("(x where a > 1) /* comment /* ok */  whatever */'b a' where x > 1")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Table Scan | x     |       1 |
+                            -------------------------------------
+
+                              0 - filter: a > 1 AND x > 1
+                            """)
                     .assertsPlan("""
                             Async JIT Filter workers: 1
                               filter: (1<a and 1<x)
@@ -2080,6 +2960,15 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE x (x INT, a INT)");
             assertQuery("(x where a > 1) 'b a' where x > 1 /* this block comment")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Table Scan | x     |       1 |
+                            -------------------------------------
+
+                              0 - filter: a > 1 AND x > 1
+                            """)
                     .assertsPlan("""
                             Async JIT Filter workers: 1
                               filter: (1<a and 1<x)
@@ -2096,6 +2985,17 @@ public class SqlParserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             assertQuery("select cast((500000000000L + case when x > 400 then x - 1 else x end) as timestamp) ts from long_sequence(1000)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------------
+                            | Id | Operation       | Table         | Workers |
+                            --------------------------------------------------
+                            |  0 | Projection      |               |       1 |
+                            |  1 | └─Function Scan | long_sequence |       1 |
+                            --------------------------------------------------
+
+                              0 - columns: [(500000000000 + case(x > 400, x - 1, x))::TIMESTAMP AS ts]
+                              1 - count: 1000
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [500000000000L+case([400<x,x-1,x])::timestamp]
@@ -2104,6 +3004,17 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertColumnNames("select cast((500000000000L + case when x > 400 then x - 1 else x end) as timestamp) ts from long_sequence(1000)", "ts");
             assertQuery("select cast((500000000000L +   case when x > 400     then ((x - 1) / 4) * 1000L + (4 - (x - 1) % 4) * 89   else x end) as timestamp) ts from long_sequence(1000)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------------
+                            | Id | Operation       | Table         | Workers |
+                            --------------------------------------------------
+                            |  0 | Projection      |               |       1 |
+                            |  1 | └─Function Scan | long_sequence |       1 |
+                            --------------------------------------------------
+
+                              0 - columns: [(500000000000 + case(x > 400, (x - 1) / 4 * 1000 + (4 - (x - 1) % 4) * 89, x))::TIMESTAMP AS ts]
+                              1 - count: 1000
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [500000000000L+case([400<x,x-1/4*1000L+4-x-1%4*89,x])::timestamp]
@@ -2112,6 +3023,17 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertColumnNames("select cast((500000000000L +   case when x > 400     then ((x - 1) / 4) * 1000L + (4 - (x - 1) % 4) * 89   else x end) as timestamp) ts from long_sequence(1000)", "ts");
             assertQuery("select (x - (1 - x)) as t1 from long_sequence(1000)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------------
+                            | Id | Operation       | Table         | Workers |
+                            --------------------------------------------------
+                            |  0 | Projection      |               |       1 |
+                            |  1 | └─Function Scan | long_sequence |       1 |
+                            --------------------------------------------------
+
+                              0 - columns: [x - (1 - x) AS t1]
+                              1 - count: 1000
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [x-1-x]
@@ -2127,6 +3049,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tango (ts TIMESTAMP)");
             assertQuery("WITH samba AS (tango), rhumba AS (samba TIMESTAMP(ts)), chacha AS (rhumba), unused AS (chacha) SELECT * FROM chacha")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | tango |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [ts]
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 PageFrame
@@ -2166,6 +3101,16 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab (a INT, b INT)");
             assertQuery("select case when a = 1 then 'A' when 2 = b then 'B' else 'C' end+1, b from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | tab   |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [case(a = 1, 'A', 2 = b, 'B', 'C') + 1 AS column, b]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [case([a=1,'A',2=b,'B','C'])+1,b]
@@ -2183,6 +3128,16 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab (a INT, b INT)");
             assertQuery("select case when a = 1 then 'A' when 2 + b = a then 'B' else 'C' end+1, b from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | tab   |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [case(a = 1, 'A', 2 + b = a, 'B', 'C') + 1 AS column, b]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [case([a=1,'A',2+b=a,'B','C'])+1,b]
@@ -2200,6 +3155,16 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab (a INT, b INT)");
             assertQuery("select case when a = 1 then 'A' when 2 = b then 'B' end+1, b from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | tab   |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [case(a = 1, 'A', 2 = b, 'B') + 1 AS column, b]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [case([a=1,'A',2=b,'B'])+1,b]
@@ -2217,6 +3182,16 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab (a INT, b INT)");
             assertQuery("select case when a = 1 then 'A' when a = 2 then 'B' else 'C' end+1, b from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | tab   |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [switch(a, 1, 'A', 2, 'B', 'C') + 1 AS column, b]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [case(['A','B','C',a])+1,b]
@@ -2234,6 +3209,16 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab (a INT, b INT)");
             assertQuery("select case when a = 1 then 'A' when 2 = a then 'B' else 'C' end+1, b from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | tab   |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [switch(a, 1, 'A', 2, 'B', 'C') + 1 AS column, b]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [case(['A','B','C',a])+1,b]
@@ -2251,6 +3236,16 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE x (a INT)");
             assertQuery("select case when a = 10 then '2' when a = 20 then '3' end k from x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [switch(a, 10, '2', 20, '3', null) AS k]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [case(['2','3','\\u0000',a])]
@@ -2268,6 +3263,17 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE x (x INT)");
             assertQuery("select x \"aaaasssss\" from x where x > 1")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |* 1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [x AS aaaasssss]
+                              1 - filter: x > 1
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Async JIT Filter workers: 1
@@ -2287,6 +3293,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE y (price DOUBLE, sym2 SYMBOL, trader SYMBOL, timestamp TIMESTAMP) TIMESTAMP(timestamp)");
             assertQuery("select x.i, x.sym, x.amt, price, x.timestamp, y.timestamp from x splice join y on y.sym2 = x.sym where trader = 'ABC'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |* 1 | └─Filter         |       |       1 |
+                            |* 2 |   └─Splice Join  |       |       1 |
+                            |  3 |     ├─Table Scan | x     |       1 |
+                            |  4 |     └─Table Scan | y     |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [x.i, x.sym, x.amt, y.price, x.timestamp, y.timestamp AS timestamp1]
+                              1 - filter: y.trader = 'ABC'
+                              2 - condition: x.sym = y.sym2
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Filter filter: y.trader='ABC'
@@ -2315,6 +3336,16 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab (x STRING)");
             assertQuery("select 1, x, concat('2', x, '3') from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | tab   |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [1 AS 1, x, concat('2', x, '3')]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [1,x,concat(['2',x,'3'])]
@@ -2332,6 +3363,16 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab (x STRING)");
             assertQuery("select 1, x, '2' || x from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | tab   |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [1 AS 1, x, concat('2', x)]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [1,x,concat(['2',x])]
@@ -2350,6 +3391,28 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE quotes (timestamp TIMESTAMP, tag SYMBOL, price DOUBLE) TIMESTAMP(timestamp)");
             assertQuery("select sum(q.price), sum(q1.price) from trades t WINDOW JOIN quotes q on tag range between 2 preceding and current row window join quotes q1 on tag range between 2 preceding and current row")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation        | Table  | Workers |
+                            --------------------------------------------
+                            |  0 | Projection       |        |       1 |
+                            |* 1 | └─Window Join    |        |       1 |
+                            |* 2 |   ├─Window Join  |        |       1 |
+                            |  3 |   │ ├─Table Scan | trades |       1 |
+                            |  4 |   │ └─Table Scan | quotes |       1 |
+                            |  5 |   └─Table Scan   | quotes |       1 |
+                            --------------------------------------------
+
+                              0 - columns: [sum, sum1]
+                              1 - range: between 2 preceding and current row
+                                  prevailing: include
+                                  condition: tag = tag
+                                  values: [sum(price) AS sum1]
+                              2 - range: between 2 preceding and current row
+                                  prevailing: include
+                                  condition: tag = tag
+                                  values: [sum(price)]
+                            """)
                     .assertsPlan("""
                             Window Fast Join
                               vectorized: true
@@ -2374,23 +3437,44 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertColumnNames("select sum(q.price), sum(q1.price) from trades t WINDOW JOIN quotes q on tag range between 2 preceding and current row window join quotes q1 on tag range between 2 preceding and current row", "sum", "sum1");
             assertQuery("select sum(t.price + q.price) from trades t asof JOIN quotes q on tag window join quotes q1 on tag range between 2 preceding and current row")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------------------
+                            | Id | Operation                  | Table  | Workers |
+                            ------------------------------------------------------
+                            |  0 | Projection                 |        |       1 |
+                            |* 1 | └─Window Join              |        |       1 |
+                            |* 2 |   ├─Asof Join Frame Lookup |        |       1 |
+                            |  3 |   │ ├─Table Scan           | trades |       1 |
+                            |  4 |   │ └─Table Scan           | quotes |       1 |
+                            |  5 |   └─Table Scan             | quotes |       1 |
+                            ------------------------------------------------------
+
+                              0 - columns: [case(count > 0, (t.price + q.price) * count::DOUBLE) AS sum]
+                              1 - range: between 2 preceding and current row
+                                  prevailing: include
+                                  condition: t.tag = tag
+                                  values: [count()]
+                              2 - condition: t.tag = q.tag
+                            """)
                     .assertsPlan("""
-                            Window Fast Join
-                              vectorized: false
-                              symbol: t.tag=tag
-                              window lo: 2 preceding (include prevailing)
-                              window hi: current row
-                                AsOf Join Fast
-                                  condition: q.tag=t.tag
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: trades
+                            VirtualRecord
+                              functions: [case([0L<count,t.price+q.price*count::double])]
+                                Window Fast Join
+                                  vectorized: true
+                                  symbol: t.tag=tag
+                                  window lo: 2 preceding (include prevailing)
+                                  window hi: current row
+                                    AsOf Join Fast
+                                      condition: q.tag=t.tag
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: trades
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: quotes
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: quotes
-                                PageFrame
-                                    Row forward scan
-                                    Frame forward scan on: quotes
                             """);
             assertColumnNames("select sum(t.price + q.price) from trades t asof JOIN quotes q on tag window join quotes q1 on tag range between 2 preceding and current row", "sum");
             assertQuery("select sum(t.price + q.price) from trades t WINDOW JOIN quotes q on tag range between 2 preceding and current row inner join quotes q1 on tag")
@@ -2404,6 +3488,17 @@ public class SqlParserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             assertQuery("select * from (select rnd_int(), rnd_int(0, 30, 2), rnd_boolean(), rnd_str(3,3,2), rnd_double(2), rnd_float(2), rnd_short(10,1024), rnd_short(), rnd_date(to_date('2015', 'yyyy'), to_date('2016', 'yyyy'), 2), rnd_timestamp(to_timestamp('2015', 'yyyy'), to_timestamp('2016', 'yyyy'), 2), rnd_symbol(4,4,4,2), rnd_long(100,200,2), rnd_long(), timestamp_sequence(0, 1000000000) ts, rnd_byte(2,50), rnd_bin(10, 20, 2) from long_sequence(20))")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------------
+                            | Id | Operation       | Table         | Workers |
+                            --------------------------------------------------
+                            |  0 | Projection      |               |       1 |
+                            |  1 | └─Function Scan | long_sequence |       1 |
+                            --------------------------------------------------
+
+                              0 - columns: [rnd_int(), rnd_int(0, 30, 2) AS rnd_int1, rnd_boolean(), rnd_str(3, 3, 2), rnd_double(2), rnd_float(2), rnd_short(10, 1024), rnd_short() AS rnd_short1, rnd_date(1420070400000, 1451606400000, 2), rnd_timestamp(1420070400000000::TIMESTAMP, 1451606400000000::TIMESTAMP, 2), rnd_symbol(4, 4, 4, 2), rnd_long(100, 200, 2), rnd_long() AS rnd_long1, timestamp_sequence(0, 1000000000) AS ts, rnd_byte(2, 50), rnd_bin(10, 20, 2)]
+                              1 - count: 20
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [rnd_int(),rnd_int(0,30,2),rnd_boolean(),rnd_str(3,3,2),rnd_double(3),rnd_float(3),rnd_short(10,1024),rnd_short(),rnd_date(1420070400000,31536000001,3),rnd_timestamp(1420070400000000,1451606400000000,2),rnd_symbol(4,4,4,2),rnd_long(100,200,2),rnd_long(),timestamp_sequence(0,1000000000),rnd_byte(2,49),rnd_bin(10,20,2)]
@@ -2419,6 +3514,13 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE customers (customerId INT)");
             assertQuery("select * from customers where ceil(1.2) > 1")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation  | Table     | Workers |
+                            -----------------------------------------
+                            |  0 | Table Scan | customers |       1 |
+                            -----------------------------------------
+                            """)
                     .assertsPlan("""
                             PageFrame
                                 Row forward scan
@@ -2435,6 +3537,16 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab2 (y INT)");
             assertQuery("tab1 join tab2 on tab1.x = tab2.y where null is not null")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------
+                            | Id | Operation    | Workers |
+                            -------------------------------
+                            |  0 | Projection   |       1 |
+                            |  1 | └─Empty Scan |       1 |
+                            -------------------------------
+
+                              0 - columns: [tab1.ts, tab1.x, tab2.y]
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Empty table
@@ -2442,6 +3554,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertColumnNames("tab1 join tab2 on tab1.x = tab2.y where null is not null", "ts", "x", "y");
             assertQuery("tab1 join tab2 on tab1.x = tab2.y where 'null' is not null")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |* 1 | └─Hash Join      |       |       1 |
+                            |  2 |   ├─Table Scan   | tab1  |       1 |
+                            |  3 |   └─Hash Build   |       |       1 |
+                            |  4 |     └─Table Scan | tab2  |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [tab1.ts, tab1.x, tab2.y]
+                              1 - condition: tab1.x = tab2.y
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -2465,6 +3591,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab2 (y INT)");
             assertQuery("tab1 join tab2 on tab1.x = tab2.y where null is null")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |* 1 | └─Hash Join      |       |       1 |
+                            |  2 |   ├─Table Scan   | tab1  |       1 |
+                            |  3 |   └─Hash Build   |       |       1 |
+                            |  4 |     └─Table Scan | tab2  |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [tab1.ts, tab1.x, tab2.y]
+                              1 - condition: tab1.x = tab2.y
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -2480,6 +3620,16 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertColumnNames("tab1 join tab2 on tab1.x = tab2.y where null is null", "ts", "x", "y");
             assertQuery("tab1 join tab2 on tab1.x = tab2.y where 'null' is null")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------
+                            | Id | Operation    | Workers |
+                            -------------------------------
+                            |  0 | Projection   |       1 |
+                            |  1 | └─Empty Scan |       1 |
+                            -------------------------------
+
+                              0 - columns: [tab1.ts, tab1.x, tab2.y]
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Empty table
@@ -2507,6 +3657,23 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE orders (customerId INT, product STRING)");
             assertQuery("select c.customerId, count() from customers c left join orders o on c.customerId = o.customerId  where o.customerId = NaN")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------------
+                            | Id | Operation          | Table     | Workers |
+                            -------------------------------------------------
+                            |  0 | Group By           |           |       1 |
+                            |* 1 | └─Filter           |           |       1 |
+                            |* 2 |   └─Hash Left Join |           |       1 |
+                            |  3 |     ├─Table Scan   | customers |       1 |
+                            |  4 |     └─Hash Build   |           |       1 |
+                            |  5 |       └─Table Scan | orders    |       1 |
+                            -------------------------------------------------
+
+                              0 - keys: [c.customerId]
+                                  values: [count()]
+                              1 - filter: o.customerId IS NULL
+                              2 - condition: c.customerId = o.customerId
+                            """)
                     .assertsPlan("""
                             Async Hash Join Group By workers: 1
                               logicalJoinType: left outer
@@ -2530,6 +3697,22 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertColumnNames("select c.customerId, count() from customers c left join orders o on c.customerId = o.customerId  where o.customerId = NaN", "customerId", "count");
             assertQuery("select c.customerId, count() from customers c right join orders o on c.customerId = o.customerId  where o.customerId = NaN")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------------
+                            | Id | Operation         | Table     | Workers |
+                            ------------------------------------------------
+                            |  0 | Group By          |           |       1 |
+                            |* 1 | └─Hash Right Join |           |       1 |
+                            |  2 |   ├─Table Scan    | customers |       1 |
+                            |  3 |   └─Hash Build    |           |       1 |
+                            |* 4 |     └─Table Scan  | orders    |       1 |
+                            ------------------------------------------------
+
+                              0 - keys: [c.customerId]
+                                  values: [count()]
+                              1 - condition: c.customerId = o.customerId
+                              4 - filter: o.customerId IS NULL
+                            """)
                     .assertsPlan("""
                             GroupBy vectorized: false
                               keys: [customerId]
@@ -2549,6 +3732,26 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertColumnNames("select c.customerId, count() from customers c right join orders o on c.customerId = o.customerId  where o.customerId = NaN", "customerId", "count");
             assertQuery("select c.customerId, count() from customers c full join orders o on c.customerId = o.customerId  where o.customerId = NaN")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------------
+                            | Id | Operation          | Table     | Workers |
+                            -------------------------------------------------
+                            |  0 | Group By           |           |       1 |
+                            |* 1 | └─Filter           |           |       1 |
+                            |* 2 |   └─Hash Full Join |           |       1 |
+                            |  3 |     ├─Table Scan   | customers |       1 |
+                            |  4 |     └─Table Scan   | orders    |       1 |
+                            -------------------------------------------------
+
+                              0 - keys: [c.customerId]
+                                  values: [count()]
+                                  groups: by build row where join keys are unique and far apart
+                              1 - filter: o.customerId IS NULL
+                              2 - condition: c.customerId = o.customerId
+
+                            Note
+                              - operation 2 builds the input that reports fewer rows when it executes and probes the other
+                            """)
                     .assertsPlan("""
                             GroupBy vectorized: false
                               keys: [customerId]
@@ -2573,6 +3776,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             assertQuery("select count(*), x from long_sequence(10)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------------
+                            | Id | Operation         | Table         | Workers |
+                            ----------------------------------------------------
+                            |  0 | Projection        |               |       1 |
+                            |  1 | └─Stream Group By |               |       1 |
+                            |  2 |   └─Function Scan | long_sequence |       1 |
+                            ----------------------------------------------------
+
+                              0 - columns: [count, x]
+                              1 - keys: [x]
+                                  values: [count()]
+                              2 - count: 10
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Stream Group By
@@ -2589,6 +3806,18 @@ public class SqlParserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             assertQuery("select x, count(2*x) from long_sequence(10)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------------
+                            | Id | Operation       | Table         | Workers |
+                            --------------------------------------------------
+                            |  0 | Stream Group By |               |       1 |
+                            |  1 | └─Function Scan | long_sequence |       1 |
+                            --------------------------------------------------
+
+                              0 - keys: [x]
+                                  values: [count(2 * x)]
+                              1 - count: 10
+                            """)
                     .assertsPlan("""
                             Stream Group By
                               keys: [x]
@@ -5655,6 +6884,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE b (x INT)");
             assertQuery("select a.x from a a cross join b z")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |  1 | └─Cross Join     |       |       1 |
+                            |  2 |   ├─Table Scan   | a     |       1 |
+                            |  3 |   └─Build        |       |       1 |
+                            |  4 |     └─Table Scan | b     |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [a.x]
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Cross Join
@@ -5677,6 +6919,23 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE c (x INT)");
             assertQuery("select a.x from a a cross join b z join c on a.x = c.x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection         |       |       1 |
+                            |  1 | └─Cross Join       |       |       1 |
+                            |* 2 |   ├─Hash Join      |       |       1 |
+                            |  3 |   │ ├─Table Scan   | a     |       1 |
+                            |  4 |   │ └─Hash Build   |       |       1 |
+                            |  5 |   │   └─Table Scan | c     |       1 |
+                            |  6 |   └─Build          |       |       1 |
+                            |  7 |     └─Table Scan   | b     |       1 |
+                            ---------------------------------------------
+
+                              0 - columns: [a.x]
+                              2 - condition: a.x = c.x
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Cross Join
@@ -5705,6 +6964,23 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE c (x INT)");
             assertQuery("select a.x from a a cross join b join c on a.x = c.x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection         |       |       1 |
+                            |  1 | └─Cross Join       |       |       1 |
+                            |* 2 |   ├─Hash Join      |       |       1 |
+                            |  3 |   │ ├─Table Scan   | a     |       1 |
+                            |  4 |   │ └─Hash Build   |       |       1 |
+                            |  5 |   │   └─Table Scan | c     |       1 |
+                            |  6 |   └─Build          |       |       1 |
+                            |  7 |     └─Table Scan   | b     |       1 |
+                            ---------------------------------------------
+
+                              0 - columns: [a.x]
+                              2 - condition: a.x = c.x
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Cross Join
@@ -5732,6 +7008,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab2 (x INT, z INT)");
             assertQuery("select * from tab1 cross join tab2  where tab1.x = tab2.x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |* 1 | └─Hash Join      |       |       1 |
+                            |  2 |   ├─Table Scan   | tab1  |       1 |
+                            |  3 |   └─Hash Build   |       |       1 |
+                            |  4 |     └─Table Scan | tab2  |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [tab1.x, tab1.y, tab2.x AS x1, tab2.z]
+                              1 - condition: tab1.x = tab2.x
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -5755,6 +7045,23 @@ public class SqlParserTest extends AbstractSqlParserTest {
             // the first 10 rows of the CROSS join read at most 10 rows of either input
             assertQuery("with cust as (customers where name ~ 'X') select * from cust c cross join cust c1 where c1.age = 30  limit 10")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------------
+                            | Id | Operation          | Table     | Workers |
+                            -------------------------------------------------
+                            |  0 | Limit              |           |       1 |
+                            |  1 | └─Projection       |           |       1 |
+                            |  2 |   └─Cross Join     |           |       1 |
+                            |* 3 |     ├─Table Scan   | customers |       1 |
+                            |  4 |     └─Build        |           |       1 |
+                            |* 5 |       └─Table Scan | customers |       1 |
+                            -------------------------------------------------
+
+                              0 - limit: 10
+                              1 - columns: [c.customerId, c.name, c.age, c1.customerId AS customerId1, c1.name AS name1, c1.age AS age1]
+                              3 - filter: name ~ 'X'
+                              5 - filter: name ~ 'X' AND age = 30
+                            """)
                     .assertsPlan("""
                             Limit value: 10 skip-rows-max: 0 take-rows-max: 10
                                 SelectedRecord
@@ -5783,6 +7090,27 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE trades (timestamp TIMESTAMP, amount DOUBLE) TIMESTAMP(timestamp)");
             assertQuery("WITH Test AS (( SELECT timestamp AS ts, amount FROM (  SELECT timestamp, amount FROM trades  WHERE timestamp IN '2024-03-08'  OR timestamp BETWEEN('2024-03-10T08:00:00Z', '2024-03-12') ) timestamp(timestamp))) SELECT ts, sum(amount) FROM Test SAMPLE BY 1d ALIGN TO CALENDAR TIME ZONE 'America/New_York'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation      | Table  | Workers |
+                            ------------------------------------------
+                            |  0 | Sample By      |        |       1 |
+                            |  1 | └─Projection   |        |       1 |
+                            |* 2 |   └─Table Scan | trades |       1 |
+                            ------------------------------------------
+
+                              0 - stride: 1d
+                                  keys: [ts]
+                                  values: [sum(amount)]
+                                  align: calendar
+                                  timezone: 'America/New_York'
+                                  offset: '00:00'
+                              1 - columns: [timestamp AS ts, amount]
+                              2 - filter: timestamp IN ('2024-03-08') OR timestamp BETWEEN '2024-03-10T08:00:00Z'::TIMESTAMP AND '2024-03-12'::TIMESTAMP
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Sample By
                               fill: none
@@ -5803,6 +7131,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             assertQuery("select pg_catalog.pg_class() x from long_sequence(2)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------------------
+                            | Id | Operation               | Table         | Workers |
+                            ----------------------------------------------------------
+                            |  0 | Projection              |               |       1 |
+                            |  1 | └─Cross Join            |               |       1 |
+                            |  2 |   ├─Function Scan       | long_sequence |       1 |
+                            |  3 |   └─Build               |               |       1 |
+                            |  4 |     └─Record Projection |               |       1 |
+                            |  5 |       └─Function Scan   | pg_class      |       1 |
+                            ----------------------------------------------------------
+
+                              0 - columns: [_xQdbA1.x1]
+                              2 - count: 2
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Cross Join
@@ -5819,6 +7162,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             assertQuery("select pg_catalog.pg_class() z from long_sequence(2)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------------------
+                            | Id | Operation               | Table         | Workers |
+                            ----------------------------------------------------------
+                            |  0 | Projection              |               |       1 |
+                            |  1 | └─Cross Join            |               |       1 |
+                            |  2 |   ├─Function Scan       | long_sequence |       1 |
+                            |  3 |   └─Build               |               |       1 |
+                            |  4 |     └─Record Projection |               |       1 |
+                            |  5 |       └─Function Scan   | pg_class      |       1 |
+                            ----------------------------------------------------------
+
+                              0 - columns: [_xQdbA1.z]
+                              2 - count: 2
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Cross Join
@@ -5835,6 +7193,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             assertQuery("select pg_catalog.pg_class() x, (pg_catalog.pg_class()).oid from long_sequence(2)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------------------
+                            | Id | Operation               | Table         | Workers |
+                            ----------------------------------------------------------
+                            |  0 | Projection              |               |       1 |
+                            |  1 | └─Cross Join            |               |       1 |
+                            |  2 |   ├─Function Scan       | long_sequence |       1 |
+                            |  3 |   └─Build               |               |       1 |
+                            |  4 |     └─Record Projection |               |       1 |
+                            |  5 |       └─Function Scan   | pg_class      |       1 |
+                            ----------------------------------------------------------
+
+                              0 - columns: [_xQdbA1.x1, _xQdbA1.x1 . 'oid' AS column]
+                              2 - count: 2
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [_xQdbA1.x1,_xQdbA1.x1.'oid']
@@ -5858,6 +7231,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             assertQuery("select (pg_catalog.pg_class()).oid, pg_catalog.pg_class() x from long_sequence(2)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------------------
+                            | Id | Operation               | Table         | Workers |
+                            ----------------------------------------------------------
+                            |  0 | Projection              |               |       1 |
+                            |  1 | └─Cross Join            |               |       1 |
+                            |  2 |   ├─Function Scan       | long_sequence |       1 |
+                            |  3 |   └─Build               |               |       1 |
+                            |  4 |     └─Record Projection |               |       1 |
+                            |  5 |       └─Function Scan   | pg_class      |       1 |
+                            ----------------------------------------------------------
+
+                              0 - columns: [_xQdbA1.pg_class . 'oid' AS column, _xQdbA1.pg_class AS x]
+                              2 - count: 2
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [_xQdbA1.pg_class.'oid',_xQdbA1.pg_class]
@@ -5875,6 +7263,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             assertQuery("select pg_catalog.pg_class(), (pg_catalog.pg_class()).oid from long_sequence(2)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------------------
+                            | Id | Operation               | Table         | Workers |
+                            ----------------------------------------------------------
+                            |  0 | Projection              |               |       1 |
+                            |  1 | └─Cross Join            |               |       1 |
+                            |  2 |   ├─Function Scan       | long_sequence |       1 |
+                            |  3 |   └─Build               |               |       1 |
+                            |  4 |     └─Record Projection |               |       1 |
+                            |  5 |       └─Function Scan   | pg_class      |       1 |
+                            ----------------------------------------------------------
+
+                              0 - columns: [_xQdbA1.pg_class, _xQdbA1.pg_class . 'oid' AS column]
+                              2 - count: 2
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [_xQdbA1.pg_class,_xQdbA1.pg_class.'oid']
@@ -5892,6 +7295,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             assertQuery("select pg_catalog.pg_class() x from long_sequence(2)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------------------
+                            | Id | Operation               | Table         | Workers |
+                            ----------------------------------------------------------
+                            |  0 | Projection              |               |       1 |
+                            |  1 | └─Cross Join            |               |       1 |
+                            |  2 |   ├─Function Scan       | long_sequence |       1 |
+                            |  3 |   └─Build               |               |       1 |
+                            |  4 |     └─Record Projection |               |       1 |
+                            |  5 |       └─Function Scan   | pg_class      |       1 |
+                            ----------------------------------------------------------
+
+                              0 - columns: [_xQdbA1.x1]
+                              2 - count: 2
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Cross Join
@@ -5908,6 +7326,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             assertQuery("select pg_catalog.pg_class() from long_sequence(2)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------------------
+                            | Id | Operation               | Table         | Workers |
+                            ----------------------------------------------------------
+                            |  0 | Projection              |               |       1 |
+                            |  1 | └─Cross Join            |               |       1 |
+                            |  2 |   ├─Function Scan       | long_sequence |       1 |
+                            |  3 |   └─Build               |               |       1 |
+                            |  4 |     └─Record Projection |               |       1 |
+                            |  5 |       └─Function Scan   | pg_class      |       1 |
+                            ----------------------------------------------------------
+
+                              0 - columns: [_xQdbA1.pg_class]
+                              2 - count: 2
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Cross Join
@@ -5924,6 +7357,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             assertQuery("select (pg_catalog.pg_class()).oid, pg_catalog.pg_class() x from long_sequence(2)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------------------
+                            | Id | Operation               | Table         | Workers |
+                            ----------------------------------------------------------
+                            |  0 | Projection              |               |       1 |
+                            |  1 | └─Cross Join            |               |       1 |
+                            |  2 |   ├─Function Scan       | long_sequence |       1 |
+                            |  3 |   └─Build               |               |       1 |
+                            |  4 |     └─Record Projection |               |       1 |
+                            |  5 |       └─Function Scan   | pg_class      |       1 |
+                            ----------------------------------------------------------
+
+                              0 - columns: [_xQdbA1.pg_class . 'oid' AS column, _xQdbA1.pg_class AS x]
+                              2 - count: 2
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [_xQdbA1.pg_class.'oid',_xQdbA1.pg_class]
@@ -5941,6 +7389,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             assertQuery("select (pg_catalog.pg_class()).oid, pg_catalog.pg_class() pg_class from long_sequence(2)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------------------
+                            | Id | Operation               | Table         | Workers |
+                            ----------------------------------------------------------
+                            |  0 | Projection              |               |       1 |
+                            |  1 | └─Cross Join            |               |       1 |
+                            |  2 |   ├─Function Scan       | long_sequence |       1 |
+                            |  3 |   └─Build               |               |       1 |
+                            |  4 |     └─Record Projection |               |       1 |
+                            |  5 |       └─Function Scan   | pg_class      |       1 |
+                            ----------------------------------------------------------
+
+                              0 - columns: [_xQdbA1.pg_class . 'oid' AS column, _xQdbA1.pg_class]
+                              2 - count: 2
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [_xQdbA1.pg_class.'oid',_xQdbA1.pg_class]
@@ -5982,6 +7445,25 @@ public class SqlParserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             assertQuery("select pg_catalog.pg_class(), pg_catalog.pg_description() from long_sequence(2)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------------------------
+                            | Id | Operation                 | Table          | Workers |
+                            -------------------------------------------------------------
+                            |  0 | Projection                |                |       1 |
+                            |  1 | └─Cross Join              |                |       1 |
+                            |  2 |   ├─Cross Join            |                |       1 |
+                            |  3 |   │ ├─Function Scan       | long_sequence  |       1 |
+                            |  4 |   │ └─Build               |                |       1 |
+                            |  5 |   │   └─Record Projection |                |       1 |
+                            |  6 |   │     └─Function Scan   | pg_class       |       1 |
+                            |  7 |   └─Build                 |                |       1 |
+                            |  8 |     └─Record Projection   |                |       1 |
+                            |  9 |       └─Function Scan     | pg_description |       1 |
+                            -------------------------------------------------------------
+
+                              0 - columns: [_xQdbA1.pg_class, _xQdbA2.pg_description]
+                              3 - count: 2
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Cross Join
@@ -6020,6 +7502,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE trades (price DOUBLE, timestamp TIMESTAMP) TIMESTAMP(timestamp)");
             assertQuery("SELECT * FROM (SELECT dateadd('d', -1, timestamp) as ts, price FROM trades) WHERE ts > dateadd('d', -7, now())")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation       | Table  | Workers |
+                            -------------------------------------------
+                            |  0 | Projection      |        |       1 |
+                            |* 1 | └─Interval Scan | trades |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [dateadd('d', -1, timestamp) AS ts, price]
+                              1 - intervals: dateadd('d', -1, timestamp) > dateadd('d', -7, now())
+                                  filter: dateadd('d', -1, timestamp) > dateadd('d', -7, now())
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Filter filter: dateadd('d',-7,now())<ts
                                 VirtualRecord
@@ -6048,6 +7545,16 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab1 (x INT, z INT)");
             assertQuery("select x+z, x-z, x*z, x/z, x%z, x^z from tab1")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | tab1  |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [x + z AS column, x - z AS column1, x * z AS column2, x / z AS column3, x % z AS column4, x ^ z AS column5]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [x+z,x-z,x*z,x/z,x%z,x^z]
@@ -6350,6 +7857,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("select b, sum(a), k k1, k from x y sample by 3h align to first observation")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Sample By    |       |       1 |
+                            |  2 |   └─Table Scan | x     |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [b, sum, k1, k1 AS k]
+                              1 - stride: 3h
+                                  keys: [b, k AS k1]
+                                  values: [sum(a)]
+                                  align: first observation
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Sample By
@@ -6370,6 +7892,16 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("select b, a, k k1, k from x")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [b, a, k AS k1, k]
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 PageFrame
@@ -6397,6 +7929,16 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("select b+a, k k1, k from x")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [b + a AS column, k AS k1, k]
+                            """)
                     .withPlan("""
                             VirtualRecord
                               functions: [b+a,k,k]
@@ -6417,6 +7959,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation        | Table     | Workers |
+                            -----------------------------------------------
+                            |  0 | Projection       |           |       1 |
+                            |  1 | └─Cross Join     |           |       1 |
+                            |  2 |   ├─Table Scan   | customers |       1 |
+                            |  3 |   └─Build        |           |       1 |
+                            |  4 |     └─Table Scan | customers |       1 |
+                            -----------------------------------------------
+
+                              0 - columns: [customers.customerId, customers.customerName, cust.customerId AS customerId1, cust.customerName AS customerName1]
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Cross Join
@@ -6486,6 +8041,22 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "left"))
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation        | Table     | Workers |
+                            -----------------------------------------------
+                            |  0 | Projection       |           |       1 |
+                            |* 1 | └─Hash Left Join |           |       1 |
+                            |* 2 |   ├─Table Scan   | customers |       1 |
+                            |  3 |   └─Hash Build   |           |       1 |
+                            |* 4 |     └─Table Scan | orders    |       1 |
+                            -----------------------------------------------
+
+                              0 - columns: [c.customerId, o.customerId AS customerId1]
+                              1 - condition: c.customerId = o.customerId
+                              2 - filter: 100 = c.customerId
+                              4 - filter: o.customerId = 100
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Left Outer Join Light
@@ -6506,6 +8077,22 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "right"))
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation        | Table     | Workers |
+                            -----------------------------------------------
+                            |  0 | Projection       |           |       1 |
+                            |* 1 | └─Hash Join      |           |       1 |
+                            |* 2 |   ├─Table Scan   | customers |       1 |
+                            |  3 |   └─Hash Build   |           |       1 |
+                            |* 4 |     └─Table Scan | orders    |       1 |
+                            -----------------------------------------------
+
+                              0 - columns: [c.customerId, o.customerId AS customerId1]
+                              1 - condition: c.customerId = o.customerId
+                              2 - filter: 100 = c.customerId
+                              4 - filter: o.customerId = 100
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -6526,6 +8113,22 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "full"))
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation        | Table     | Workers |
+                            -----------------------------------------------
+                            |  0 | Projection       |           |       1 |
+                            |* 1 | └─Hash Left Join |           |       1 |
+                            |* 2 |   ├─Table Scan   | customers |       1 |
+                            |  3 |   └─Hash Build   |           |       1 |
+                            |* 4 |     └─Table Scan | orders    |       1 |
+                            -----------------------------------------------
+
+                              0 - columns: [c.customerId, o.customerId AS customerId1]
+                              1 - condition: c.customerId = o.customerId
+                              2 - filter: 100 = c.customerId
+                              4 - filter: o.customerId = 100
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Left Outer Join Light
@@ -6557,6 +8160,22 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "left"))
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation        | Table     | Workers |
+                            -----------------------------------------------
+                            |  0 | Projection       |           |       1 |
+                            |* 1 | └─Hash Left Join |           |       1 |
+                            |* 2 |   ├─Table Scan   | customers |       1 |
+                            |  3 |   └─Hash Build   |           |       1 |
+                            |* 4 |     └─Table Scan | orders    |       1 |
+                            -----------------------------------------------
+
+                              0 - columns: [c.customerId, o.customerId AS customerId1]
+                              1 - condition: c.customerId = o.customerId
+                              2 - filter: c.customerId = 100
+                              4 - filter: o.customerId = 100
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Left Outer Join Light
@@ -6577,6 +8196,22 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "right"))
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation        | Table     | Workers |
+                            -----------------------------------------------
+                            |  0 | Projection       |           |       1 |
+                            |* 1 | └─Hash Join      |           |       1 |
+                            |* 2 |   ├─Table Scan   | customers |       1 |
+                            |  3 |   └─Hash Build   |           |       1 |
+                            |* 4 |     └─Table Scan | orders    |       1 |
+                            -----------------------------------------------
+
+                              0 - columns: [c.customerId, o.customerId AS customerId1]
+                              1 - condition: c.customerId = o.customerId
+                              2 - filter: c.customerId = 100
+                              4 - filter: o.customerId = 100
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -6597,6 +8232,22 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "full"))
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation        | Table     | Workers |
+                            -----------------------------------------------
+                            |  0 | Projection       |           |       1 |
+                            |* 1 | └─Hash Left Join |           |       1 |
+                            |* 2 |   ├─Table Scan   | customers |       1 |
+                            |  3 |   └─Hash Build   |           |       1 |
+                            |* 4 |     └─Table Scan | orders    |       1 |
+                            -----------------------------------------------
+
+                              0 - columns: [c.customerId, o.customerId AS customerId1]
+                              1 - condition: c.customerId = o.customerId
+                              2 - filter: c.customerId = 100
+                              4 - filter: o.customerId = 100
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Left Outer Join Light
@@ -6623,6 +8274,15 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE cust (name STRING)");
             assertQuery("cust where cust.name ~ 'x'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Table Scan | cust  |       1 |
+                            -------------------------------------
+
+                              0 - filter: name ~ 'x'
+                            """)
                     .withPlan("""
                             Async Filter workers: 1
                               filter: name ~ x
@@ -6645,6 +8305,22 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "left"))
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation        | Table     | Workers |
+                            -----------------------------------------------
+                            |  0 | Projection       |           |       1 |
+                            |* 1 | └─Hash Left Join |           |       1 |
+                            |* 2 |   ├─Table Scan   | customers |       1 |
+                            |  3 |   └─Hash Build   |           |       1 |
+                            |* 4 |     └─Table Scan | orders    |       1 |
+                            -----------------------------------------------
+
+                              0 - columns: [c.customerId, o.customerId AS customerId1, o.x]
+                              1 - condition: c.customerId = o.customerId
+                              2 - filter: c.customerId = 100
+                              4 - filter: x = 10 AND customerId = 100
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Left Outer Join Light
@@ -6665,6 +8341,22 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "right"))
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation        | Table     | Workers |
+                            -----------------------------------------------
+                            |  0 | Projection       |           |       1 |
+                            |* 1 | └─Hash Join      |           |       1 |
+                            |* 2 |   ├─Table Scan   | customers |       1 |
+                            |  3 |   └─Hash Build   |           |       1 |
+                            |* 4 |     └─Table Scan | orders    |       1 |
+                            -----------------------------------------------
+
+                              0 - columns: [c.customerId, o.customerId AS customerId1, o.x]
+                              1 - condition: c.customerId = o.customerId
+                              2 - filter: c.customerId = 100
+                              4 - filter: x = 10 AND customerId = 100
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -6685,6 +8377,22 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "full"))
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation        | Table     | Workers |
+                            -----------------------------------------------
+                            |  0 | Projection       |           |       1 |
+                            |* 1 | └─Hash Left Join |           |       1 |
+                            |* 2 |   ├─Table Scan   | customers |       1 |
+                            |  3 |   └─Hash Build   |           |       1 |
+                            |* 4 |     └─Table Scan | orders    |       1 |
+                            -----------------------------------------------
+
+                              0 - columns: [c.customerId, o.customerId AS customerId1, o.x]
+                              1 - condition: c.customerId = o.customerId
+                              2 - filter: c.customerId = 100
+                              4 - filter: x = 10 AND customerId = 100
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Left Outer Join Light
@@ -6716,6 +8424,28 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "left"))
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ---------------------------------------------------
+                            | Id | Operation            | Table     | Workers |
+                            ---------------------------------------------------
+                            |  0 | Projection           |           |       1 |
+                            |* 1 | └─Hash Left Join     |           |       1 |
+                            |* 2 |   ├─Table Scan       | customers |       1 |
+                            |  3 |   └─Hash Build       |           |       1 |
+                            |  4 |     └─Group By       |           |       1 |
+                            |  5 |       └─Union All    |           |       1 |
+                            |* 6 |         ├─Table Scan | orders    |       1 |
+                            |* 7 |         └─Table Scan | orders    |       1 |
+                            ---------------------------------------------------
+
+                              0 - columns: [c.customerId, o.customerId AS customerId1, o.x]
+                              1 - condition: c.customerId = o.customerId
+                              2 - filter: c.customerId = 100
+                              4 - keys: [customerId, x]
+                                  values: []
+                              6 - filter: x = 10 AND customerId = 100
+                              7 - filter: x = 10 AND customerId = 100
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Left Outer Join
@@ -6739,6 +8469,28 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "right"))
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ---------------------------------------------------
+                            | Id | Operation            | Table     | Workers |
+                            ---------------------------------------------------
+                            |  0 | Projection           |           |       1 |
+                            |* 1 | └─Hash Join          |           |       1 |
+                            |* 2 |   ├─Table Scan       | customers |       1 |
+                            |  3 |   └─Hash Build       |           |       1 |
+                            |  4 |     └─Group By       |           |       1 |
+                            |  5 |       └─Union All    |           |       1 |
+                            |* 6 |         ├─Table Scan | orders    |       1 |
+                            |* 7 |         └─Table Scan | orders    |       1 |
+                            ---------------------------------------------------
+
+                              0 - columns: [c.customerId, o.customerId AS customerId1, o.x]
+                              1 - condition: c.customerId = o.customerId
+                              2 - filter: c.customerId = 100
+                              4 - keys: [customerId, x]
+                                  values: []
+                              6 - filter: x = 10 AND customerId = 100
+                              7 - filter: x = 10 AND customerId = 100
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join
@@ -6762,6 +8514,28 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "full"))
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ---------------------------------------------------
+                            | Id | Operation            | Table     | Workers |
+                            ---------------------------------------------------
+                            |  0 | Projection           |           |       1 |
+                            |* 1 | └─Hash Left Join     |           |       1 |
+                            |* 2 |   ├─Table Scan       | customers |       1 |
+                            |  3 |   └─Hash Build       |           |       1 |
+                            |  4 |     └─Group By       |           |       1 |
+                            |  5 |       └─Union All    |           |       1 |
+                            |* 6 |         ├─Table Scan | orders    |       1 |
+                            |* 7 |         └─Table Scan | orders    |       1 |
+                            ---------------------------------------------------
+
+                              0 - columns: [c.customerId, o.customerId AS customerId1, o.x]
+                              1 - condition: c.customerId = o.customerId
+                              2 - filter: c.customerId = 100
+                              4 - keys: [customerId, x]
+                                  values: []
+                              6 - filter: x = 10 AND customerId = 100
+                              7 - filter: x = 10 AND customerId = 100
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Left Outer Join
@@ -6802,6 +8576,34 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "left"))
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ----------------------------------------------------
+                            |  Id | Operation            | Table     | Workers |
+                            ----------------------------------------------------
+                            |   0 | Union All            |           |       1 |
+                            |   1 | ├─Projection         |           |       1 |
+                            |*  2 | │ └─Hash Left Join   |           |       1 |
+                            |*  3 | │   ├─Table Scan     | customers |       1 |
+                            |   4 | │   └─Hash Build     |           |       1 |
+                            |   5 | │     └─Projection   |           |       1 |
+                            |*  6 | │       └─Table Scan | orders    |       1 |
+                            |   7 | └─Projection         |           |       1 |
+                            |*  8 |   └─Hash Left Join   |           |       1 |
+                            |*  9 |     ├─Table Scan     | customers |       1 |
+                            |  10 |     └─Hash Build     |           |       1 |
+                            |* 11 |       └─Table Scan   | orders    |       1 |
+                            ----------------------------------------------------
+
+                               1 - columns: [c.customerId]
+                               2 - condition: c.customerId = o.customerId
+                               3 - filter: c.customerId = 100
+                               5 - columns: [customerId]
+                               6 - filter: x = 10 AND customerId = 100
+                               7 - columns: [c.customerId]
+                               8 - condition: c.customerId = o.customerId
+                               9 - filter: c.customerId = 100
+                              11 - filter: o.customerId = 100
+                            """)
                     .withPlan("""
                             Union All
                                 SelectedRecord
@@ -6838,6 +8640,34 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "right"))
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ----------------------------------------------------
+                            |  Id | Operation            | Table     | Workers |
+                            ----------------------------------------------------
+                            |   0 | Union All            |           |       1 |
+                            |   1 | ├─Projection         |           |       1 |
+                            |*  2 | │ └─Hash Join        |           |       1 |
+                            |*  3 | │   ├─Table Scan     | customers |       1 |
+                            |   4 | │   └─Hash Build     |           |       1 |
+                            |   5 | │     └─Projection   |           |       1 |
+                            |*  6 | │       └─Table Scan | orders    |       1 |
+                            |   7 | └─Projection         |           |       1 |
+                            |*  8 |   └─Hash Join        |           |       1 |
+                            |*  9 |     ├─Table Scan     | customers |       1 |
+                            |  10 |     └─Hash Build     |           |       1 |
+                            |* 11 |       └─Table Scan   | orders    |       1 |
+                            ----------------------------------------------------
+
+                               1 - columns: [c.customerId]
+                               2 - condition: c.customerId = o.customerId
+                               3 - filter: c.customerId = 100
+                               5 - columns: [customerId]
+                               6 - filter: x = 10 AND customerId = 100
+                               7 - columns: [c.customerId]
+                               8 - condition: c.customerId = o.customerId
+                               9 - filter: c.customerId = 100
+                              11 - filter: o.customerId = 100
+                            """)
                     .withPlan("""
                             Union All
                                 SelectedRecord
@@ -6874,6 +8704,34 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "full"))
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ----------------------------------------------------
+                            |  Id | Operation            | Table     | Workers |
+                            ----------------------------------------------------
+                            |   0 | Union All            |           |       1 |
+                            |   1 | ├─Projection         |           |       1 |
+                            |*  2 | │ └─Hash Left Join   |           |       1 |
+                            |*  3 | │   ├─Table Scan     | customers |       1 |
+                            |   4 | │   └─Hash Build     |           |       1 |
+                            |   5 | │     └─Projection   |           |       1 |
+                            |*  6 | │       └─Table Scan | orders    |       1 |
+                            |   7 | └─Projection         |           |       1 |
+                            |*  8 |   └─Hash Left Join   |           |       1 |
+                            |*  9 |     ├─Table Scan     | customers |       1 |
+                            |  10 |     └─Hash Build     |           |       1 |
+                            |* 11 |       └─Table Scan   | orders    |       1 |
+                            ----------------------------------------------------
+
+                               1 - columns: [c.customerId]
+                               2 - condition: c.customerId = o.customerId
+                               3 - filter: c.customerId = 100
+                               5 - columns: [customerId]
+                               6 - filter: x = 10 AND customerId = 100
+                               7 - columns: [c.customerId]
+                               8 - condition: c.customerId = o.customerId
+                               9 - filter: c.customerId = 100
+                              11 - filter: o.customerId = 100
+                            """)
                     .withPlan("""
                             Union All
                                 SelectedRecord
@@ -6945,6 +8803,50 @@ public class SqlParserTest extends AbstractSqlParserTest {
                         """
         )
                 .expectSize()
+                .withBatchPlan("""
+                        --------------------------------------------------------------------
+                        |  Id | Operation                         | Table        | Workers |
+                        --------------------------------------------------------------------
+                        |   0 | Sort                              |              |       1 |
+                        |   1 | └─Projection                      |              |       1 |
+                        |*  2 |   └─Hash Join                     |              |       1 |
+                        |*  3 |     ├─Hash Join                   |              |       1 |
+                        |*  4 |     │ ├─Filter                    |              |       1 |
+                        |*  5 |     │ │ └─Hash Join               |              |       1 |
+                        |*  6 |     │ │   ├─Hash Join             |              |       1 |
+                        |*  7 |     │ │   │ ├─Hash Join           |              |       1 |
+                        |*  8 |     │ │   │ │ ├─Filter            |              |       1 |
+                        |   9 |     │ │   │ │ │ └─Function Scan   | pg_attribute |       1 |
+                        |  10 |     │ │   │ │ └─Hash Build        |              |       1 |
+                        |* 11 |     │ │   │ │   └─Filter          |              |       1 |
+                        |  12 |     │ │   │ │     └─Function Scan | pg_class     |       1 |
+                        |  13 |     │ │   │ └─Hash Build          |              |       1 |
+                        |* 14 |     │ │   │   └─Filter            |              |       1 |
+                        |  15 |     │ │   │     └─Function Scan   | pg_index     |       1 |
+                        |  16 |     │ │   └─Hash Build            |              |       1 |
+                        |* 17 |     │ │     └─Filter              |              |       1 |
+                        |  18 |     │ │       └─Function Scan     | pg_attribute |       1 |
+                        |  19 |     │ └─Hash Build                |              |       1 |
+                        |* 20 |     │   └─Filter                  |              |       1 |
+                        |  21 |     │     └─Function Scan         | pg_namespace |       1 |
+                        |  22 |     └─Hash Build                  |              |       1 |
+                        |  23 |       └─Function Scan             | pg_class     |       1 |
+                        --------------------------------------------------------------------
+
+                           0 - keys: [attnum]
+                           1 - columns: [ta.attname, ia.attnum, ic.relname, n.nspname, tc.relname AS relname1]
+                           2 - condition: i.indexrelid = ic.oid
+                           3 - condition: tc.relnamespace = n.oid
+                           4 - filter: ta.attnum = [](i.indkey, ia.attnum - 1)
+                           5 - condition: i.indexrelid = ia.attrelid
+                           6 - condition: ta.attrelid = i.indrelid
+                           7 - condition: ta.attrelid = tc.oid
+                           8 - filter: NOT ta.attisdropped
+                          11 - filter: tc.relname = 'telemetry_config'
+                          14 - filter: i.indisprimary = 't'
+                          17 - filter: NOT ia.attisdropped
+                          20 - filter: n.nspname = 'public'
+                        """)
                 .withPlan("""
                         Encode sort
                           keys: [attnum]
@@ -7012,6 +8914,44 @@ public class SqlParserTest extends AbstractSqlParserTest {
                         """
         )
                 .expectSize()
+                .withBatchPlan("""
+                        ----------------------------------------------------------------
+                        |  Id | Operation                     | Table        | Workers |
+                        ----------------------------------------------------------------
+                        |   0 | Sort                          |              |       1 |
+                        |   1 | └─Projection                  |              |       1 |
+                        |*  2 |   └─Hash Join                 |              |       1 |
+                        |*  3 |     ├─Hash Join               |              |       1 |
+                        |*  4 |     │ ├─Filter                |              |       1 |
+                        |*  5 |     │ │ └─Hash Join           |              |       1 |
+                        |*  6 |     │ │   ├─Hash Join         |              |       1 |
+                        |*  7 |     │ │   │ ├─Filter          |              |       1 |
+                        |   8 |     │ │   │ │ └─Function Scan | pg_attribute |       1 |
+                        |   9 |     │ │   │ └─Hash Build      |              |       1 |
+                        |  10 |     │ │   │   └─Function Scan | pg_index     |       1 |
+                        |  11 |     │ │   └─Hash Build        |              |       1 |
+                        |* 12 |     │ │     └─Filter          |              |       1 |
+                        |  13 |     │ │       └─Function Scan | pg_attribute |       1 |
+                        |  14 |     │ └─Hash Build            |              |       1 |
+                        |* 15 |     │   └─Filter              |              |       1 |
+                        |  16 |     │     └─Function Scan     | pg_class     |       1 |
+                        |  17 |     └─Hash Build              |              |       1 |
+                        |* 18 |       └─Filter                |              |       1 |
+                        |  19 |         └─Function Scan       | pg_namespace |       1 |
+                        ----------------------------------------------------------------
+
+                           0 - keys: [attnum]
+                           1 - columns: [ta.attname, ia.attnum, ic.relname, n.nspname, null AS NULL]
+                           2 - condition: ic.relnamespace = n.oid
+                           3 - condition: ia.attrelid = ic.oid
+                           4 - filter: ta.attnum = [](i.indkey, ia.attnum - 1)
+                           5 - condition: i.indexrelid = ia.attrelid
+                           6 - condition: ta.attrelid = i.indrelid
+                           7 - filter: NOT ta.attisdropped
+                          12 - filter: NOT ia.attisdropped
+                          15 - filter: ic.relname = 'telemetry_config_pkey'
+                          18 - filter: n.nspname = 'public'
+                        """)
                 .withPlan("""
                         Encode sort
                           keys: [attnum]
@@ -7050,6 +8990,24 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE t2 (ts TIMESTAMP, x INT)");
             assertQuery("(t1 except t2)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Group By         |       |       1 |
+                            |* 1 | └─Hash Anti Join |       |       1 |
+                            |  2 |   ├─Table Scan   | t1    |       1 |
+                            |  3 |   └─Hash Build   |       |       1 |
+                            |  4 |     └─Table Scan | t2    |       1 |
+                            -------------------------------------------
+
+                              0 - keys: [ts, x]
+                                  values: []
+                              1 - condition: ts = right.ts AND x = right.x
+
+                            Note
+                              - operation 3 keeps the keys of its rows
+                            """)
                     .withPlan("""
                             Except
                                 PageFrame
@@ -7219,6 +9177,16 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("select trim(a), floor(b) from xyz")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | xyz   |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [trim(a) AS trim(a), floor(b) AS floor(b)]
+                            """)
                     .withPlan("""
                             VirtualRecord
                               functions: [trim(a),floor(b)]
@@ -7238,6 +9206,16 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("select a*2+b/(d-c) from xyz")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | xyz   |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [a * 2 + b / (d - c) AS a * 2 + b / (d - c)]
+                            """)
                     .withPlan("""
                             VirtualRecord
                               functions: [a*2+b/d-c]
@@ -7257,6 +9235,16 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("select trim(a), 1 + 1 from xyz")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | xyz   |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [trim(a), 2 AS column]
+                            """)
                     .withPlan("""
                             VirtualRecord
                               functions: [trim(a),2]
@@ -7276,6 +9264,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("tab1 join tab2 on tab1.x = tab2.y where coalesce(tab1.x, 42) is not null")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |* 1 | └─Hash Join      |       |       1 |
+                            |* 2 |   ├─Table Scan   | tab1  |       1 |
+                            |  3 |   └─Hash Build   |       |       1 |
+                            |  4 |     └─Table Scan | tab2  |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [tab1.ts, tab1.x, tab2.y]
+                              1 - condition: tab1.x = tab2.y
+                              2 - filter: coalesce(tab1.x, 42) IS NOT NULL
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -7302,6 +9305,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("tab1 join tab2 on tab1.x = tab2.y where coalesce(tab1.x, 42) is null")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |* 1 | └─Hash Join      |       |       1 |
+                            |* 2 |   ├─Table Scan   | tab1  |       1 |
+                            |  3 |   └─Hash Build   |       |       1 |
+                            |  4 |     └─Table Scan | tab2  |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [tab1.ts, tab1.x, tab2.y]
+                              1 - condition: tab1.x = tab2.y
+                              2 - filter: coalesce(tab1.x, 42) IS NULL
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -7398,6 +9416,24 @@ public class SqlParserTest extends AbstractSqlParserTest {
     @Test
     public void testFilter1() throws Exception {
         assertQuery("select x, cast(x+10 as timestamp) from (select x, rnd_double() rnd from long_sequence(100000)) where rnd<0.9999")
+                .withBatchPlan("""
+                        ------------------------------------------------------
+                        | Id | Operation           | Table         | Workers |
+                        ------------------------------------------------------
+                        |  0 | Projection          |               |       1 |
+                        |* 1 | └─Filter            |               |       1 |
+                        |  2 |   └─Projection      |               |       1 |
+                        |  3 |     └─Function Scan | long_sequence |       1 |
+                        ------------------------------------------------------
+
+                          0 - columns: [x, (x + 10)::TIMESTAMP]
+                          1 - filter: rnd < 0.9999
+                          2 - columns: [x, rnd_double() AS rnd]
+                          3 - count: 100000
+
+                        Note
+                          - operation 2 computes each value when an operation above it first reads it
+                        """)
                 .assertsPlan("""
                         VirtualRecord
                           functions: [x,x+10::timestamp]
@@ -7415,6 +9451,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE orders (orderId INT, customerId INT)");
             assertQuery("select customerId+1, name, count from (select customerId, customerName name, count() count from customers) where name = 'X'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation      | Table     | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection     |           |       1 |
+                            |  1 | └─Group By     |           |       1 |
+                            |* 2 |   └─Table Scan | customers |       1 |
+                            ---------------------------------------------
+
+                              0 - columns: [customerId + 1 AS column, name, count]
+                              1 - keys: [customerId, customerName AS name]
+                                  values: [count()]
+                              2 - filter: customerName = 'X'
+                            """)
                     .withPlan("""
                             VirtualRecord
                               functions: [customerId+1,name,count]
@@ -7436,6 +9486,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE 'transactions.csv' (hash LONG256)");
             assertQuery("select * from (select hash, count() from 'transactions.csv') where count > 1;")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------------
+                            | Id | Operation      | Table            | Workers |
+                            ----------------------------------------------------
+                            |* 0 | Filter         |                  |       1 |
+                            |  1 | └─Group By     |                  |       1 |
+                            |  2 |   └─Table Scan | transactions.csv |       1 |
+                            ----------------------------------------------------
+
+                              0 - filter: count > 1
+                              1 - keys: [hash]
+                                  values: [count()]
+                            """)
                     .withPlan("""
                             Filter filter: 1<count
                                 Async Group By workers: 1
@@ -7460,6 +9523,30 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     " where o.orderId = NaN and c.customerId > 400 and c.customerId < 1200 and count > 1 order by c.customerId";
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "left"))
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------------------
+                            | Id | Operation              | Table     | Workers |
+                            -----------------------------------------------------
+                            |  0 | Sort                   |           |       1 |
+                            |  1 | └─Projection           |           |       1 |
+                            |* 2 |   └─Filter             |           |       1 |
+                            |* 3 |     └─Hash Left Join   |           |       1 |
+                            |* 4 |       ├─Filter         |           |       1 |
+                            |  5 |       │ └─Group By     |           |       1 |
+                            |* 6 |       │   └─Table Scan | customers |       1 |
+                            |  7 |       └─Hash Build     |           |       1 |
+                            |  8 |         └─Table Scan   | orders    |       1 |
+                            -----------------------------------------------------
+
+                              0 - keys: [customerId]
+                              1 - columns: [c.customerId, c.customerName, c.count, o.orderId, o.customerId AS customerId1]
+                              2 - filter: o.orderId IS NULL
+                              3 - condition: c.customerId = o.customerId
+                              4 - filter: count > 1
+                              5 - keys: [customerId, customerName]
+                                  values: [count()]
+                              6 - filter: customerId > 400 AND customerId < 1200
+                            """)
                     .withPlan("""
                             Encode sort
                               keys: [customerId]
@@ -7483,6 +9570,29 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .returns("customerId\tcustomerName\tcount\torderId\tcustomerId1\n");
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "right"))
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------------
+                            | Id | Operation            | Table     | Workers |
+                            ---------------------------------------------------
+                            |  0 | Sort                 |           |       1 |
+                            |  1 | └─Projection         |           |       1 |
+                            |* 2 |   └─Hash Join        |           |       1 |
+                            |* 3 |     ├─Filter         |           |       1 |
+                            |  4 |     │ └─Group By     |           |       1 |
+                            |* 5 |     │   └─Table Scan | customers |       1 |
+                            |  6 |     └─Hash Build     |           |       1 |
+                            |* 7 |       └─Table Scan   | orders    |       1 |
+                            ---------------------------------------------------
+
+                              0 - keys: [customerId]
+                              1 - columns: [c.customerId, c.customerName, c.count, o.orderId, o.customerId AS customerId1]
+                              2 - condition: c.customerId = o.customerId
+                              3 - filter: count > 1
+                              4 - keys: [customerId, customerName]
+                                  values: [count()]
+                              5 - filter: customerId > 400 AND customerId < 1200
+                              7 - filter: o.orderId IS NULL
+                            """)
                     .withPlan("""
                             Encode sort
                               keys: [customerId]
@@ -7507,6 +9617,30 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .returns("customerId\tcustomerName\tcount\torderId\tcustomerId1\n");
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "full"))
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------------------
+                            | Id | Operation              | Table     | Workers |
+                            -----------------------------------------------------
+                            |  0 | Sort                   |           |       1 |
+                            |  1 | └─Projection           |           |       1 |
+                            |* 2 |   └─Filter             |           |       1 |
+                            |* 3 |     └─Hash Left Join   |           |       1 |
+                            |* 4 |       ├─Filter         |           |       1 |
+                            |  5 |       │ └─Group By     |           |       1 |
+                            |* 6 |       │   └─Table Scan | customers |       1 |
+                            |  7 |       └─Hash Build     |           |       1 |
+                            |  8 |         └─Table Scan   | orders    |       1 |
+                            -----------------------------------------------------
+
+                              0 - keys: [customerId]
+                              1 - columns: [c.customerId, c.customerName, c.count, o.orderId, o.customerId AS customerId1]
+                              2 - filter: o.orderId IS NULL
+                              3 - condition: c.customerId = o.customerId
+                              4 - filter: count > 1
+                              5 - keys: [customerId, customerName]
+                                  values: [count()]
+                              6 - filter: customerId > 400 AND customerId < 1200
+                            """)
                     .withPlan("""
                             Encode sort
                               keys: [customerId]
@@ -7538,6 +9672,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("select a.tag, a.seq hi, b.seq lo from tab a asof join tab b on (tag) where b.seq < a.seq")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -----------------------------------------------------
+                            | Id | Operation                  | Table | Workers |
+                            -----------------------------------------------------
+                            |  0 | Projection                 |       |       1 |
+                            |* 1 | └─Filter                   |       |       1 |
+                            |* 2 |   └─Asof Join Frame Lookup |       |       1 |
+                            |  3 |     ├─Table Scan           | tab   |       1 |
+                            |  4 |     └─Table Scan           | tab   |       1 |
+                            -----------------------------------------------------
+
+                              0 - columns: [a.tag, a.seq AS hi, b.seq AS lo]
+                              1 - filter: b.seq < a.seq
+                              2 - condition: a.tag = b.tag
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Filter filter: b.seq<a.seq
@@ -7561,6 +9710,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("(select a.tag, a.seq hi, b.seq lo from tab a asof join tab b on (tag)) where hi > lo + 1")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -----------------------------------------------------
+                            | Id | Operation                  | Table | Workers |
+                            -----------------------------------------------------
+                            |  0 | Projection                 |       |       1 |
+                            |* 1 | └─Filter                   |       |       1 |
+                            |* 2 |   └─Asof Join Frame Lookup |       |       1 |
+                            |  3 |     ├─Table Scan           | tab   |       1 |
+                            |  4 |     └─Table Scan           | tab   |       1 |
+                            -----------------------------------------------------
+
+                              0 - columns: [a.tag, a.seq AS hi, b.seq AS lo]
+                              1 - filter: a.seq > b.seq + 1
+                              2 - condition: a.tag = b.tag
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Filter filter: b.seq+1<a.seq
@@ -7584,6 +9748,18 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("select y from tab order by tab.x")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Sort         |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [y]
+                              1 - keys: [x]
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Encode sort light
@@ -7603,6 +9779,23 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("select 2*y+x from tab order by x")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |  1 | └─Projection     |       |       1 |
+                            |  2 |   └─Sort         |       |       1 |
+                            |  3 |     └─Table Scan | tab   |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [column]
+                              1 - columns: [2 * y + x AS column, x]
+                              2 - keys: [x]
+
+                            Note
+                              - operation 1 computes the rows the sort below it emits
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Encode sort light
@@ -7624,6 +9817,23 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("select 2*y+x, 3/x from tab order by x")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |  1 | └─Projection     |       |       1 |
+                            |  2 |   └─Sort         |       |       1 |
+                            |  3 |     └─Table Scan | tab   |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [column, column1]
+                              1 - columns: [2 * y + x AS column, 3 / x AS column1, x]
+                              2 - keys: [x]
+
+                            Note
+                              - operation 1 computes the rows the sort below it emits
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Encode sort light
@@ -7644,6 +9854,17 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE x (x INT, y INT)");
             assertQuery("select abs(x), x from x where x > 1")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |* 1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [abs(x), x]
+                              1 - filter: x > 1
+                            """)
                     .withPlan("""
                             VirtualRecord
                               functions: [abs(x),x]
@@ -7668,6 +9889,22 @@ public class SqlParserTest extends AbstractSqlParserTest {
             )
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation        | Table     | Workers |
+                            -----------------------------------------------
+                            |  0 | Projection       |           |       1 |
+                            |* 1 | └─Hash Join      |           |       1 |
+                            |* 2 |   ├─Table Scan   | customers |       1 |
+                            |  3 |   └─Hash Build   |           |       1 |
+                            |* 4 |     └─Table Scan | orders    |       1 |
+                            -----------------------------------------------
+
+                              0 - columns: [customers.customerName, orders.orderId, orders.productId]
+                              1 - condition: customers.customerId = orders.customerId
+                              2 - filter: customers.customerName ~ 'WTBHZVPVZZ'
+                              4 - filter: orders.product = 'X'
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -7725,6 +9962,32 @@ public class SqlParserTest extends AbstractSqlParserTest {
             )
                     .noLeakCheck()
                     .timestamp("tsXYZ")
+                    .withBatchPlan("""
+                            ------------------------------------------------------------
+                            | Id | Operation                 | Table         | Workers |
+                            ------------------------------------------------------------
+                            |  0 | Sort                      |               |       1 |
+                            |  1 | └─Projection              |               |       1 |
+                            |  2 |   └─Cross Join            |               |       1 |
+                            |  3 |     ├─Limit               |               |       1 |
+                            |* 4 |     │ └─Interval Scan     | trades        |       1 |
+                            |  5 |     └─Build               |               |       1 |
+                            |  6 |       └─Projection        |               |       1 |
+                            |  7 |         └─Projection      |               |       1 |
+                            |  8 |           └─Function Scan | long_sequence |       1 |
+                            ------------------------------------------------------------
+
+                              0 - keys: [tsXYZ]
+                              1 - columns: [orders.symbol, orders.side, orders.price, orders.amount, orders.timestamp, offsets.usec_offs * 0.001 AS msec_offs, offsets.offs, orders.timestamp + offsets.usec_offs AS tsXYZ]
+                              3 - limit: 10
+                              4 - intervals: timestamp in [2025-05-21, 2025-05-22)
+                              6 - columns: [offs * 100000 AS usec_offs, offs]
+                              7 - columns: [x - 51 AS offs]
+                              8 - count: 101
+
+                            Note
+                              - output ordered by tsXYZ
+                            """)
                     .withPlan("""
                             Encode sort
                               keys: [tsXYZ]
@@ -7752,6 +10015,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tt (dts TIMESTAMP, nts TIMESTAMP) TIMESTAMP(dts)");
             assertQuery("select 'nts', now(), min(nts) from tt where nts > '2020-01-01T00:00:00.000000Z'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Group By     |       |       1 |
+                            |* 2 |   └─Table Scan | tt    |       1 |
+                            -----------------------------------------
+
+                              0 - columns: ['nts' AS nts, now(), min]
+                              1 - values: [min(nts)]
+                              2 - filter: nts > '2020-01-01T00:00:00.000000Z'::TIMESTAMP
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: ['nts',now(),min]
@@ -7774,6 +10050,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Group By     |       |       1 |
+                            |* 2 |   └─Table Scan | tt    |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [min, 'a' AS a]
+                              1 - values: [min(nts)]
+                              2 - filter: nts > '2020-01-01T00:00:00.000000Z'::TIMESTAMP
+                            """)
                     .withPlan("""
                             VirtualRecord
                               functions: [min,'a']
@@ -7800,6 +10089,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Group By     |       |       1 |
+                            |* 2 |   └─Table Scan | tt    |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [2 AS column, min]
+                              1 - values: [min(nts)]
+                              2 - filter: nts > '2020-01-01T00:00:00.000000Z'::TIMESTAMP
+                            """)
                     .withPlan("""
                             VirtualRecord
                               functions: [2,min]
@@ -7826,6 +10128,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Group By     |       |       1 |
+                            |* 2 |   └─Table Scan | tt    |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [min, 7 AS column]
+                              1 - values: [min(nts)]
+                              2 - filter: nts > '2020-01-01T00:00:00.000000Z'::TIMESTAMP
+                            """)
                     .withPlan("""
                             VirtualRecord
                               functions: [min,7]
@@ -7850,6 +10165,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tt (dts TIMESTAMP, nts TIMESTAMP) TIMESTAMP(dts)");
             assertQuery("select min(nts), 1 + now() * 3 from tt where nts > '2020-01-01T00:00:00.000000Z'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Group By     |       |       1 |
+                            |* 2 |   └─Table Scan | tt    |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [min, 1 + now() * 3 AS column]
+                              1 - values: [min(nts)]
+                              2 - filter: nts > '2020-01-01T00:00:00.000000Z'::TIMESTAMP
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [min,1+now()*3]
@@ -7870,6 +10198,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tt (dts TIMESTAMP, nts TIMESTAMP) TIMESTAMP(dts)");
             assertQuery("select now() + now(), min(nts) from tt where nts > '2020-01-01T00:00:00.000000Z'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Group By     |       |       1 |
+                            |* 2 |   └─Table Scan | tt    |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [now() + now() AS column, min]
+                              1 - values: [min(nts)]
+                              2 - filter: nts > '2020-01-01T00:00:00.000000Z'::TIMESTAMP
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [now()+now(),min]
@@ -7890,6 +10231,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tt (dts TIMESTAMP, nts TIMESTAMP) TIMESTAMP(dts)");
             assertQuery("select now(), min(nts) from tt where nts > '2020-01-01T00:00:00.000000Z'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Group By     |       |       1 |
+                            |* 2 |   └─Table Scan | tt    |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [now(), min]
+                              1 - values: [min(nts)]
+                              2 - filter: nts > '2020-01-01T00:00:00.000000Z'::TIMESTAMP
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [now(),min]
@@ -7912,6 +10266,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Group By     |       |       1 |
+                            |* 2 |   └─Table Scan | tt    |       1 |
+                            -----------------------------------------
+
+                              0 - columns: ['nts' AS nts, min]
+                              1 - values: [min(nts)]
+                              2 - filter: nts > '2020-01-01T00:00:00.000000Z'::TIMESTAMP
+                            """)
                     .withPlan("""
                             VirtualRecord
                               functions: ['nts',min]
@@ -7958,6 +10325,31 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             select * from points;"""
             )
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------------------------
+                            | Id | Operation                   | Table         | Workers |
+                            --------------------------------------------------------------
+                            |  0 | Projection                  |               |       1 |
+                            |  1 | └─Sort                      |               |       1 |
+                            |  2 |   └─Projection              |               |       1 |
+                            |  3 |     └─Cross Join            |               |       1 |
+                            |  4 |       ├─Limit               |               |       1 |
+                            |* 5 |       │ └─Interval Scan     | trades        |       1 |
+                            |  6 |       └─Build               |               |       1 |
+                            |  7 |         └─Projection        |               |       1 |
+                            |  8 |           └─Projection      |               |       1 |
+                            |  9 |             └─Function Scan | long_sequence |       1 |
+                            --------------------------------------------------------------
+
+                              0 - columns: [symbol, side, price, amount, timestamp, msec_offs, offs, tsXYZ]
+                              1 - keys: [column]
+                              2 - columns: [orders.symbol, orders.side, orders.price, orders.amount, orders.timestamp, offsets.usec_offs * 0.001 AS msec_offs, offsets.offs, orders.timestamp + offsets.usec_offs AS tsXYZ, orders.timestamp + offsets.offs AS column]
+                              4 - limit: 10
+                              5 - intervals: timestamp in [2025-05-21, 2025-05-22)
+                              7 - columns: [offs * 100000 AS usec_offs, offs]
+                              8 - columns: [x - 51 AS offs]
+                              9 - count: 101
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Encode sort
@@ -8009,6 +10401,32 @@ public class SqlParserTest extends AbstractSqlParserTest {
             )
                     .noLeakCheck()
                     .timestamp("tsXYZ")
+                    .withBatchPlan("""
+                            ------------------------------------------------------------
+                            | Id | Operation                 | Table         | Workers |
+                            ------------------------------------------------------------
+                            |  0 | Sort                      |               |       1 |
+                            |  1 | └─Projection              |               |       1 |
+                            |  2 |   └─Cross Join            |               |       1 |
+                            |  3 |     ├─Limit               |               |       1 |
+                            |* 4 |     │ └─Interval Scan     | trades        |       1 |
+                            |  5 |     └─Build               |               |       1 |
+                            |  6 |       └─Projection        |               |       1 |
+                            |  7 |         └─Projection      |               |       1 |
+                            |  8 |           └─Function Scan | long_sequence |       1 |
+                            ------------------------------------------------------------
+
+                              0 - keys: [tsXYZ]
+                              1 - columns: [orders.symbol, orders.side, orders.price, orders.amount, orders.timestamp, offsets.usec_offs * 0.001 AS msec_offs, offsets.offs, orders.timestamp + offsets.usec_offs AS tsXYZ]
+                              3 - limit: 10
+                              4 - intervals: timestamp in [2025-05-21, 2025-05-22)
+                              6 - columns: [offs * 100000 AS usec_offs, offs]
+                              7 - columns: [x - 51 AS offs]
+                              8 - count: 101
+
+                            Note
+                              - output ordered by tsXYZ
+                            """)
                     .withPlan("""
                             Encode sort
                               keys: [tsXYZ]
@@ -8036,6 +10454,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tt (dts TIMESTAMP, nts TIMESTAMP) TIMESTAMP(dts)");
             assertQuery("select min(nts), 1 + day(nts) * 3 from tt where nts > '2020-01-01T00:00:00.000000Z'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Group By     |       |       1 |
+                            |* 2 |   └─Table Scan | tt    |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [min, column]
+                              1 - keys: [1 + day(nts) * 3 AS column]
+                                  values: [min(nts)]
+                              2 - filter: nts > '2020-01-01T00:00:00.000000Z'::TIMESTAMP
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Async JIT Group By workers: 1
@@ -8069,6 +10501,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlan("""
+                            ----------------------------------------------
+                            | Id | Operation         | Table   | Workers |
+                            ----------------------------------------------
+                            |  0 | Group By          |         |       1 |
+                            |  1 | └─Stream Group By |         |       1 |
+                            |  2 |   └─Table Scan    | erdem_x |       1 |
+                            ----------------------------------------------
+
+                              0 - values: [min(s), max(s), avg(s)]
+                              1 - keys: [ts]
+                                  values: [sum(value) AS s]
+                            """)
                     .withPlan("""
                             GroupBy vectorized: false
                               values: [min(s),max(s),avg(s)]
@@ -8092,6 +10537,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE 'transactions.csv' (fromAddress STRING, toAddress STRING)");
             assertQuery("select fromAddress, toAddress, count() from 'transactions.csv' limit 10000")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------------
+                            | Id | Operation      | Table            | Workers |
+                            ----------------------------------------------------
+                            |  0 | Limit          |                  |       1 |
+                            |  1 | └─Group By     |                  |       1 |
+                            |  2 |   └─Table Scan | transactions.csv |       1 |
+                            ----------------------------------------------------
+
+                              0 - limit: 10000
+                              1 - keys: [fromAddress, toAddress]
+                                  values: [count()]
+                            """)
                     .withPlan("""
                             Limit value: 10000 skip-rows-max: 0 take-rows-max: 10000
                                 Async Group By workers: 1
@@ -8112,6 +10570,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE 'transactions.csv' (fromAddress STRING, toAddress STRING)");
             assertQuery("select fromAddress, toAddress, count() from ('transactions.csv' limit 10000)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------------
+                            | Id | Operation      | Table            | Workers |
+                            ----------------------------------------------------
+                            |  0 | Group By       |                  |       1 |
+                            |  1 | └─Limit        |                  |       1 |
+                            |  2 |   └─Table Scan | transactions.csv |       1 |
+                            ----------------------------------------------------
+
+                              0 - keys: [fromAddress, toAddress]
+                                  values: [count()]
+                              1 - limit: 10000
+                            """)
                     .withPlan("""
                             GroupBy vectorized: false
                               keys: [fromAddress,toAddress]
@@ -8132,6 +10603,15 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE xyz (a SYMBOL, b INT, c INT)");
             assertQuery("select /*+ NO_INDEX(a) NEW_HINT(a b) NO_PARAM_HINT*/ a,b,c from xyz where a = 1")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Table Scan | xyz   |       1 |
+                            -------------------------------------
+
+                              0 - filter: a = 1
+                            """)
                     .withPlan("""
                             Async JIT Filter workers: 1
                               filter: a='1'
@@ -8143,6 +10623,15 @@ public class SqlParserTest extends AbstractSqlParserTest {
             // empty hints
             assertQuery("select /*+ */ a,b,c from xyz where a = 1")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Table Scan | xyz   |       1 |
+                            -------------------------------------
+
+                              0 - filter: a = 1
+                            """)
                     .withPlan("""
                             Async JIT Filter workers: 1
                               filter: a='1'
@@ -8154,6 +10643,15 @@ public class SqlParserTest extends AbstractSqlParserTest {
             // hint nested inside outer comment is ignored
             assertQuery("select /* /*+ NO_INDEX(a) */ */ a,b,c from xyz where a = 1")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Table Scan | xyz   |       1 |
+                            -------------------------------------
+
+                              0 - filter: a = 1
+                            """)
                     .withPlan("""
                             Async JIT Filter workers: 1
                               filter: a='1'
@@ -8165,6 +10663,15 @@ public class SqlParserTest extends AbstractSqlParserTest {
             // hint nested in a line comment is ignored
             assertQuery("select -- /*+ NO_INDEX(a) */ \n a,b,c from xyz where a = 1")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Table Scan | xyz   |       1 |
+                            -------------------------------------
+
+                              0 - filter: a = 1
+                            """)
                     .withPlan("""
                             Async JIT Filter workers: 1
                               filter: a='1'
@@ -8176,6 +10683,15 @@ public class SqlParserTest extends AbstractSqlParserTest {
             // hints nested inside another hint are ignored
             assertQuery("select /*+ NO_INDEX(a) /*+ IGNORED */ */ a,b,c from xyz where a = 1")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Table Scan | xyz   |       1 |
+                            -------------------------------------
+
+                              0 - filter: a = 1
+                            """)
                     .withPlan("""
                             Async JIT Filter workers: 1
                               filter: a='1'
@@ -8187,6 +10703,15 @@ public class SqlParserTest extends AbstractSqlParserTest {
             // comment nested inside hint is ignored
             assertQuery("select /*+ NO_INDEX(a) /* THIS IS JUST A REGULAR COMMENT */ AFTER */ a,b,c from xyz where a = 1")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Table Scan | xyz   |       1 |
+                            -------------------------------------
+
+                              0 - filter: a = 1
+                            """)
                     .withPlan("""
                             Async JIT Filter workers: 1
                               filter: a='1'
@@ -8198,6 +10723,15 @@ public class SqlParserTest extends AbstractSqlParserTest {
             // line comment inside hints are honoured
             assertQuery("select /*+ NO_INDEX(a) -- IGNORED \n */ a,b,c from xyz where a = 1")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Table Scan | xyz   |       1 |
+                            -------------------------------------
+
+                              0 - filter: a = 1
+                            """)
                     .withPlan("""
                             Async JIT Filter workers: 1
                               filter: a='1'
@@ -8209,6 +10743,15 @@ public class SqlParserTest extends AbstractSqlParserTest {
             // bad hint syntax - missing closing bracket
             assertQuery("select /*+ NO_INDEX(a) SKIPPED(  */ a,b,c from xyz where a = 1")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Table Scan | xyz   |       1 |
+                            -------------------------------------
+
+                              0 - filter: a = 1
+                            """)
                     .withPlan("""
                             Async JIT Filter workers: 1
                               filter: a='1'
@@ -8220,6 +10763,15 @@ public class SqlParserTest extends AbstractSqlParserTest {
             // bad hint syntax - missing opening brackets
             assertQuery("select /*+ NO_INDEX(a) SKIPPED)  */ a,b,c from xyz where a = 1")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Table Scan | xyz   |       1 |
+                            -------------------------------------
+
+                              0 - filter: a = 1
+                            """)
                     .withPlan("""
                             Async JIT Filter workers: 1
                               filter: a='1'
@@ -8231,6 +10783,15 @@ public class SqlParserTest extends AbstractSqlParserTest {
             // bad hint syntax - missing hint key
             assertQuery("select /*+ NO_INDEX(a) (param)  */ a,b,c from xyz where a = 1")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Table Scan | xyz   |       1 |
+                            -------------------------------------
+
+                              0 - filter: a = 1
+                            """)
                     .withPlan("""
                             Async JIT Filter workers: 1
                               filter: a='1'
@@ -8242,6 +10803,15 @@ public class SqlParserTest extends AbstractSqlParserTest {
             // nested params
             assertQuery("select /*+ NO_INDEX(a) SKIPPED(a (b))  */ a,b,c from xyz where a = 1")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Table Scan | xyz   |       1 |
+                            -------------------------------------
+
+                              0 - filter: a = 1
+                            """)
                     .withPlan("""
                             Async JIT Filter workers: 1
                               filter: a='1'
@@ -8253,6 +10823,15 @@ public class SqlParserTest extends AbstractSqlParserTest {
             // empty params
             assertQuery("select /*+ NO_INDEX()  */ a,b,c from xyz where a = 1")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Table Scan | xyz   |       1 |
+                            -------------------------------------
+
+                              0 - filter: a = 1
+                            """)
                     .withPlan("""
                             Async JIT Filter workers: 1
                               filter: a='1'
@@ -8264,6 +10843,15 @@ public class SqlParserTest extends AbstractSqlParserTest {
             // consecutive parameter-free hints
             assertQuery("select /*+ NO_INDEX MAKE_IT_FAST  */ a,b,c from xyz where a = 1")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Table Scan | xyz   |       1 |
+                            -------------------------------------
+
+                              0 - filter: a = 1
+                            """)
                     .withPlan("""
                             Async JIT Filter workers: 1
                               filter: a='1'
@@ -8275,6 +10863,15 @@ public class SqlParserTest extends AbstractSqlParserTest {
             // quoted hint name is NOT unquoted!
             assertQuery("select /*+ \"NO_INDEX\"  */ a,b,c from xyz where a = 1")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Table Scan | xyz   |       1 |
+                            -------------------------------------
+
+                              0 - filter: a = 1
+                            """)
                     .withPlan("""
                             Async JIT Filter workers: 1
                               filter: a='1'
@@ -8286,6 +10883,15 @@ public class SqlParserTest extends AbstractSqlParserTest {
             // quoted param - params are unquoted!
             assertQuery("select /*+ NO_INDEX(\"a\")  */ a,b,c from xyz where a = 1")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Table Scan | xyz   |       1 |
+                            -------------------------------------
+
+                              0 - filter: a = 1
+                            """)
                     .withPlan("""
                             Async JIT Filter workers: 1
                               filter: a='1'
@@ -8297,6 +10903,15 @@ public class SqlParserTest extends AbstractSqlParserTest {
             // dangling quotes in parameter less hint name - we still parse the hint which is right prior to the dangling quote
             assertQuery("select /*+ NO_INDEX(a) NOT_SKIPPED\" */ a,b,c from xyz where a = 1")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Table Scan | xyz   |       1 |
+                            -------------------------------------
+
+                              0 - filter: a = 1
+                            """)
                     .withPlan("""
                             Async JIT Filter workers: 1
                               filter: a='1'
@@ -8308,6 +10923,15 @@ public class SqlParserTest extends AbstractSqlParserTest {
             // dangling quote in parameter 1 - right after the opening parenthesis
             assertQuery("select /*+ NO_INDEX(a) SKIPPED(\"foo) */ a,b,c from xyz where a = 1")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Table Scan | xyz   |       1 |
+                            -------------------------------------
+
+                              0 - filter: a = 1
+                            """)
                     .withPlan("""
                             Async JIT Filter workers: 1
                               filter: a='1'
@@ -8319,6 +10943,15 @@ public class SqlParserTest extends AbstractSqlParserTest {
             // dangling quote in parameter
             assertQuery("select /*+ NO_INDEX(a) SKIPPED(foo\") */ a,b,c from xyz where a = 1")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Table Scan | xyz   |       1 |
+                            -------------------------------------
+
+                              0 - filter: a = 1
+                            """)
                     .withPlan("""
                             Async JIT Filter workers: 1
                               filter: a='1'
@@ -8334,6 +10967,22 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .noLeakCheck()
                     .timestamp("timestamp")
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ----------------------------------------------------
+                            | Id | Operation                | Table  | Workers |
+                            ----------------------------------------------------
+                            |  0 | Projection               |        |       1 |
+                            |  1 | └─Asof Join Frame Lookup |        |       1 |
+                            |* 2 |   ├─Table Scan           | trades |       1 |
+                            |  3 |   └─Table Scan           | quotes |       1 |
+                            ----------------------------------------------------
+
+                              0 - columns: [t.timestamp, t.tag, q.timestamp AS timestamp1]
+                              2 - filter: t.tag IS NULL
+
+                            Note
+                              - output ordered by timestamp
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 AsOf Join Fast
@@ -8352,6 +11001,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .timestamp("timestamp")
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation       | Table  | Workers |
+                            -------------------------------------------
+                            |  0 | Stream Group By |        |       1 |
+                            |  1 | └─Table Scan    | trades |       1 |
+                            -------------------------------------------
+
+                              0 - keys: [timestamp_floor_utc('1d', timestamp, null, '00:00', null) AS timestamp]
+                                  values: [count()]
+
+                            Note
+                              - output ordered by timestamp
+                            """)
                     .withPlan("""
                             Async Stream Group By workers: 1
                               keys: [timestamp]
@@ -8367,6 +11030,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("select /*+ HINT*/ tag, count(*) from trades sample by 1d")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation         | Table  | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection        |        |       1 |
+                            |  1 | └─Stream Group By |        |       1 |
+                            |  2 |   └─Table Scan    | trades |       1 |
+                            ---------------------------------------------
+
+                              0 - columns: [tag, count]
+                              1 - keys: [tag, timestamp_floor_utc('1d', timestamp, null, '00:00', null) AS timestamp]
+                                  values: [count()]
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Async Stream Group By workers: 1
@@ -8383,6 +11059,25 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("select /*+ HINT_A*/ a,b,c from xyz where a = 1 union select /*+ HINT_B*/ a,b,c from xyz where a = 2")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Group By         |       |       1 |
+                            |  1 | └─Union All      |       |       1 |
+                            |  2 |   ├─Projection   |       |       1 |
+                            |* 3 |   │ └─Table Scan | xyz   |       1 |
+                            |  4 |   └─Projection   |       |       1 |
+                            |* 5 |     └─Table Scan | xyz   |       1 |
+                            -------------------------------------------
+
+                              0 - keys: [a, b, c]
+                                  values: []
+                              2 - columns: [a::SYMBOL, b, c]
+                              3 - filter: a = 1
+                              4 - columns: [a::SYMBOL, b, c]
+                              5 - filter: a = 2
+                            """)
                     .withPlan("""
                             UnionSymbolCast
                               functions: [a::symbol,b,c]
@@ -8446,6 +11141,26 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlan("""
+                            ---------------------------------------------------
+                            | Id | Operation               | Table  | Workers |
+                            ---------------------------------------------------
+                            |  0 | Group By                |        |       1 |
+                            |* 1 | └─FusedHorizonAggregate |        |       1 |
+                            |  2 |   ├─Table Scan          | trades |       1 |
+                            |  3 |   └─Table Scan          | prices |       1 |
+                            ---------------------------------------------------
+
+                              0 - values: [avg(p.price)]
+                                  fused: FusedHorizonAggregate (mode=direct-single)
+                              1 - mode: direct-single
+                                  offsets: [0s, 1s, 2s]
+                                  condition: t.sym = p.sym
+
+                            Note
+                              - operation 0 merges the partial states of the morsels in scan order
+                              - operation 1 fuses Horizon Join into Group By
+                            """)
                     .withPlan("""
                             Async Horizon Join workers: 1 offsets: 3
                               values: [avg(p.price)]
@@ -8472,6 +11187,26 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlan("""
+                            ---------------------------------------------------
+                            | Id | Operation               | Table  | Workers |
+                            ---------------------------------------------------
+                            |  0 | Group By                |        |       1 |
+                            |* 1 | └─FusedHorizonAggregate |        |       1 |
+                            |  2 |   ├─Table Scan          | trades |       1 |
+                            |  3 |   └─Table Scan          | prices |       1 |
+                            ---------------------------------------------------
+
+                              0 - values: [avg(p.price)]
+                                  fused: FusedHorizonAggregate (mode=direct-single)
+                              1 - mode: direct-single
+                                  offsets: [-2s, -1s, 0s]
+                                  condition: t.sym = p.sym
+
+                            Note
+                              - operation 0 merges the partial states of the morsels in scan order
+                              - operation 1 fuses Horizon Join into Group By
+                            """)
                     .withPlan("""
                             Async Horizon Join workers: 1 offsets: 3
                               values: [avg(p.price)]
@@ -8498,6 +11233,26 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlan("""
+                            ---------------------------------------------------
+                            | Id | Operation               | Table  | Workers |
+                            ---------------------------------------------------
+                            |  0 | Group By                |        |       1 |
+                            |* 1 | └─FusedHorizonAggregate |        |       1 |
+                            |  2 |   ├─Table Scan          | trades |       1 |
+                            |  3 |   └─Table Scan          | prices |       1 |
+                            ---------------------------------------------------
+
+                              0 - values: [avg(p.price)]
+                                  fused: FusedHorizonAggregate (mode=direct-single)
+                              1 - mode: direct-single
+                                  offsets: [0s, 1s]
+                                  condition: t.sym = p.sym
+
+                            Note
+                              - operation 0 merges the partial states of the morsels in scan order
+                              - operation 1 fuses Horizon Join into Group By
+                            """)
                     .withPlan("""
                             Async Horizon Join workers: 1 offsets: 2
                               values: [avg(p.price)]
@@ -8524,6 +11279,26 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlan("""
+                            ---------------------------------------------------
+                            | Id | Operation               | Table  | Workers |
+                            ---------------------------------------------------
+                            |  0 | Group By                |        |       1 |
+                            |* 1 | └─FusedHorizonAggregate |        |       1 |
+                            |  2 |   ├─Table Scan          | trades |       1 |
+                            |  3 |   └─Table Scan          | prices |       1 |
+                            ---------------------------------------------------
+
+                              0 - values: [avg(p.price)]
+                                  fused: FusedHorizonAggregate (mode=direct-single)
+                              1 - mode: direct-single
+                                  offsets: [100T, 1s, 1m, 1h, 1d]
+                                  condition: t.sym = p.sym
+
+                            Note
+                              - operation 0 merges the partial states of the morsels in scan order
+                              - operation 1 fuses Horizon Join into Group By
+                            """)
                     .withPlan("""
                             Async Horizon Join workers: 1 offsets: 5
                               values: [avg(p.price)]
@@ -8550,6 +11325,26 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlan("""
+                            ---------------------------------------------------
+                            | Id | Operation               | Table  | Workers |
+                            ---------------------------------------------------
+                            |  0 | Group By                |        |       1 |
+                            |* 1 | └─FusedHorizonAggregate |        |       1 |
+                            |  2 |   ├─Table Scan          | trades |       1 |
+                            |  3 |   └─Table Scan          | prices |       1 |
+                            ---------------------------------------------------
+
+                              0 - values: [avg(p.price)]
+                                  fused: FusedHorizonAggregate (mode=direct-single)
+                              1 - mode: direct-single
+                                  offsets: [0s, 500n, 1U, 100U]
+                                  condition: t.sym = p.sym
+
+                            Note
+                              - operation 0 merges the partial states of the morsels in scan order
+                              - operation 1 fuses Horizon Join into Group By
+                            """)
                     .withPlan("""
                             Async Horizon Join workers: 1 offsets: 4
                               values: [avg(p.price)]
@@ -8613,6 +11408,30 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlan("""
+                            ---------------------------------------------------
+                            | Id | Operation               | Table  | Workers |
+                            ---------------------------------------------------
+                            |  0 | Group By                |        |       1 |
+                            |* 1 | └─FusedHorizonAggregate |        |       1 |
+                            |  2 |   ├─Table Scan          | trades |       1 |
+                            |  3 |   ├─Table Scan          | bids   |       1 |
+                            |  4 |   ├─Table Scan          | asks   |       1 |
+                            |  5 |   └─Table Scan          | mids   |       1 |
+                            ---------------------------------------------------
+
+                              0 - values: [avg(b.bid) AS avg_bid, avg(a.ask) AS avg_ask, avg(m.mid) AS avg_mid]
+                                  fused: FusedHorizonAggregate (mode=direct-single)
+                              1 - mode: direct-single
+                                  offsets: [0s]
+                                  condition: t.sym = b.sym
+                                  condition: t.sym = a.sym
+                                  condition: t.sym = m.sym
+
+                            Note
+                              - operation 0 merges the partial states of the morsels in scan order
+                              - operation 1 fuses Horizon Join into Group By
+                            """)
                     .withPlan("""
                             Async Multi Horizon Join workers: 1 offsets: 1 tables: 3
                               values: [avg(b.bid),avg(a.ask),avg(m.mid)]
@@ -8646,6 +11465,28 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlan("""
+                            ---------------------------------------------------
+                            | Id | Operation               | Table  | Workers |
+                            ---------------------------------------------------
+                            |  0 | Group By                |        |       1 |
+                            |* 1 | └─FusedHorizonAggregate |        |       1 |
+                            |  2 |   ├─Table Scan          | trades |       1 |
+                            |  3 |   ├─Table Scan          | bids   |       1 |
+                            |  4 |   └─Table Scan          | asks   |       1 |
+                            ---------------------------------------------------
+
+                              0 - values: [avg(b.bid) AS avg_bid, avg(a.ask) AS avg_ask]
+                                  fused: FusedHorizonAggregate (mode=direct-single)
+                              1 - mode: direct-single
+                                  offsets: [-1s, 0s, 1s]
+                                  condition: t.sym = b.sym
+                                  condition: t.sym = a.sym
+
+                            Note
+                              - operation 0 merges the partial states of the morsels in scan order
+                              - operation 1 fuses Horizon Join into Group By
+                            """)
                     .withPlan("""
                             Async Multi Horizon Join workers: 1 offsets: 3 tables: 2
                               values: [avg(b.bid),avg(a.ask)]
@@ -8676,6 +11517,26 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlan("""
+                            ---------------------------------------------------
+                            | Id | Operation               | Table  | Workers |
+                            ---------------------------------------------------
+                            |  0 | Group By                |        |       1 |
+                            |  1 | └─FusedHorizonAggregate |        |       1 |
+                            |  2 |   ├─Table Scan          | trades |       1 |
+                            |  3 |   ├─Table Scan          | bids   |       1 |
+                            |  4 |   └─Table Scan          | asks   |       1 |
+                            ---------------------------------------------------
+
+                              0 - values: [avg(b.bid) AS avg_bid, avg(a.ask) AS avg_ask]
+                                  fused: FusedHorizonAggregate (mode=direct-single)
+                              1 - mode: direct-single
+                                  offsets: [0s]
+
+                            Note
+                              - operation 0 merges the partial states of the morsels in scan order
+                              - operation 1 fuses Horizon Join into Group By
+                            """)
                     .withPlan("""
                             Async Multi Horizon Join workers: 1 offsets: 1 tables: 2
                               values: [avg(b.bid),avg(a.ask)]
@@ -8706,6 +11567,28 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlan("""
+                            ---------------------------------------------------
+                            | Id | Operation               | Table  | Workers |
+                            ---------------------------------------------------
+                            |  0 | Group By                |        |       1 |
+                            |* 1 | └─FusedHorizonAggregate |        |       1 |
+                            |  2 |   ├─Table Scan          | trades |       1 |
+                            |  3 |   ├─Table Scan          | bids   |       1 |
+                            |  4 |   └─Table Scan          | asks   |       1 |
+                            ---------------------------------------------------
+
+                              0 - values: [avg(b.bid) AS avg_bid, avg(a.ask) AS avg_ask]
+                                  fused: FusedHorizonAggregate (mode=direct-single)
+                              1 - mode: direct-single
+                                  offsets: [-1s, 0s, 1s]
+                                  condition: t.sym = b.sym
+                                  condition: t.sym = a.sym
+
+                            Note
+                              - operation 0 merges the partial states of the morsels in scan order
+                              - operation 1 fuses Horizon Join into Group By
+                            """)
                     .withPlan("""
                             Async Multi Horizon Join workers: 1 offsets: 3 tables: 2
                               values: [avg(b.bid),avg(a.ask)]
@@ -8735,6 +11618,26 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlan("""
+                            ---------------------------------------------------
+                            | Id | Operation               | Table  | Workers |
+                            ---------------------------------------------------
+                            |  0 | Group By                |        |       1 |
+                            |* 1 | └─FusedHorizonAggregate |        |       1 |
+                            |  2 |   ├─Table Scan          | trades |       1 |
+                            |  3 |   └─Table Scan          | prices |       1 |
+                            ---------------------------------------------------
+
+                              0 - values: [avg(p.price)]
+                                  fused: FusedHorizonAggregate (mode=direct-single)
+                              1 - mode: direct-single
+                                  offsets: [0s, 1s, 2s]
+                                  condition: t.sym = p.sym
+
+                            Note
+                              - operation 0 merges the partial states of the morsels in scan order
+                              - operation 1 fuses Horizon Join into Group By
+                            """)
                     .withPlan("""
                             Async Horizon Join workers: 1 offsets: 3
                               values: [avg(p.price)]
@@ -8761,6 +11664,26 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlan("""
+                            ---------------------------------------------------
+                            | Id | Operation               | Table  | Workers |
+                            ---------------------------------------------------
+                            |  0 | Group By                |        |       1 |
+                            |* 1 | └─FusedHorizonAggregate |        |       1 |
+                            |  2 |   ├─Table Scan          | trades |       1 |
+                            |  3 |   └─Table Scan          | prices |       1 |
+                            ---------------------------------------------------
+
+                              0 - values: [avg(p.price)]
+                                  fused: FusedHorizonAggregate (mode=direct-single)
+                              1 - mode: direct-single
+                                  offsets: [-1s, 0s, 1s]
+                                  condition: t.sym = p.sym
+
+                            Note
+                              - operation 0 merges the partial states of the morsels in scan order
+                              - operation 1 fuses Horizon Join into Group By
+                            """)
                     .withPlan("""
                             Async Horizon Join workers: 1 offsets: 3
                               values: [avg(p.price)]
@@ -8787,6 +11710,26 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlan("""
+                            ---------------------------------------------------
+                            | Id | Operation               | Table  | Workers |
+                            ---------------------------------------------------
+                            |  0 | Group By                |        |       1 |
+                            |* 1 | └─FusedHorizonAggregate |        |       1 |
+                            |  2 |   ├─Table Scan          | trades |       1 |
+                            |  3 |   └─Table Scan          | prices |       1 |
+                            ---------------------------------------------------
+
+                              0 - values: [avg(p.price)]
+                                  fused: FusedHorizonAggregate (mode=direct-single)
+                              1 - mode: direct-single
+                                  offsets: [0s, 1s, 2s]
+                                  condition: t.sym = p.sym
+
+                            Note
+                              - operation 0 merges the partial states of the morsels in scan order
+                              - operation 1 fuses Horizon Join into Group By
+                            """)
                     .withPlan("""
                             Async Horizon Join workers: 1 offsets: 3
                               values: [avg(p.price)]
@@ -8813,6 +11756,26 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlan("""
+                            ---------------------------------------------------
+                            | Id | Operation               | Table  | Workers |
+                            ---------------------------------------------------
+                            |  0 | Group By                |        |       1 |
+                            |* 1 | └─FusedHorizonAggregate |        |       1 |
+                            |  2 |   ├─Table Scan          | trades |       1 |
+                            |  3 |   └─Table Scan          | prices |       1 |
+                            ---------------------------------------------------
+
+                              0 - values: [avg(p.price)]
+                                  fused: FusedHorizonAggregate (mode=direct-single)
+                              1 - mode: direct-single
+                                  offsets: [0s, 1h, 2h, 3h, 4h, 5h, 6h, 7h, 8h, 9h, 10h, 11h, 12h, 13h, 14h, 15h, 16h, 17h, 18h, 19h, 20h, 21h, 22h, 23h, 1d, 25h, 26h, 27h, 28h, 29h, 30h, 31h, 32h, 33h, 34h, 35h, 36h, 37h, 38h, 39h, 40h, 41h, 42h, 43h, 44h, 45h, 46h, 47h, 2d, 49h, 50h, 51h, 52h, 53h, 54h, 55h, 56h, 57h, 58h, 59h, 60h, 61h, 62h, 63h, 64h, 65h, 66h, 67h, 68h, 69h, 70h, 71h, 3d]
+                                  condition: t.sym = p.sym
+
+                            Note
+                              - operation 0 merges the partial states of the morsels in scan order
+                              - operation 1 fuses Horizon Join into Group By
+                            """)
                     .withPlan("""
                             Async Horizon Join workers: 1 offsets: 73
                               values: [avg(p.price)]
@@ -8838,6 +11801,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("select a.x from a a inner join b on b.x = a.x")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |* 1 | └─Hash Join      |       |       1 |
+                            |  2 |   ├─Table Scan   | a     |       1 |
+                            |  3 |   └─Hash Build   |       |       1 |
+                            |  4 |     └─Table Scan | b     |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [a.x]
+                              1 - condition: a.x = b.x
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -8862,6 +11839,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("customers join orders on customers.customerId = orders.customerId where customerName ~ 'WTBHZVPVZZ'")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation        | Table     | Workers |
+                            -----------------------------------------------
+                            |  0 | Projection       |           |       1 |
+                            |* 1 | └─Hash Join      |           |       1 |
+                            |* 2 |   ├─Table Scan   | customers |       1 |
+                            |  3 |   └─Hash Build   |           |       1 |
+                            |  4 |     └─Table Scan | orders    |       1 |
+                            -----------------------------------------------
+
+                              0 - columns: [customers.customerId, customers.customerName, orders.customerId AS customerId1]
+                              1 - condition: customers.customerId = orders.customerId
+                              2 - filter: customers.customerName ~ 'WTBHZVPVZZ'
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -8892,6 +11884,25 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             " where kk = null limit 10"
             )
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------------
+                            | Id | Operation          | Table     | Workers |
+                            -------------------------------------------------
+                            |  0 | Limit              |           |       1 |
+                            |  1 | └─Group By         |           |       1 |
+                            |* 2 |   └─Hash Join      |           |       1 |
+                            |  3 |     ├─Table Scan   | customers |       1 |
+                            |  4 |     └─Hash Build   |           |       1 |
+                            |* 5 |       └─Table Scan | orders    |       1 |
+                            -------------------------------------------------
+
+                              0 - limit: 10
+                              1 - keys: [c.customerId, o.customerId AS kk]
+                                  values: [count()]
+                                  groups: by build row where join keys are unique
+                              2 - condition: c.customerId = o.customerId
+                              5 - filter: o.customerId IS NULL
+                            """)
                     .withPlan("""
                             Limit value: 10 skip-rows-max: 0 take-rows-max: 10
                                 Async Hash Join Group By workers: 1
@@ -8925,6 +11936,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("customers join orders on customers.customerId = orders.customerId where productName = 'WTBHZVPVZZ'")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation        | Table     | Workers |
+                            -----------------------------------------------
+                            |  0 | Projection       |           |       1 |
+                            |* 1 | └─Hash Join      |           |       1 |
+                            |  2 |   ├─Table Scan   | customers |       1 |
+                            |  3 |   └─Hash Build   |           |       1 |
+                            |* 4 |     └─Table Scan | orders    |       1 |
+                            -----------------------------------------------
+
+                              0 - columns: [customers.customerId, orders.customerId AS customerId1, orders.productName]
+                              1 - condition: customers.customerId = orders.customerId
+                              4 - filter: orders.productName = 'WTBHZVPVZZ'
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -8951,6 +11977,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("customers join orders on customers.customerId = orders.customerId where 'WTBHZVPVZZ' = productName")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation        | Table     | Workers |
+                            -----------------------------------------------
+                            |  0 | Projection       |           |       1 |
+                            |* 1 | └─Hash Join      |           |       1 |
+                            |  2 |   ├─Table Scan   | customers |       1 |
+                            |  3 |   └─Hash Build   |           |       1 |
+                            |* 4 |     └─Table Scan | orders    |       1 |
+                            -----------------------------------------------
+
+                              0 - columns: [customers.customerId, orders.customerId AS customerId1, orders.productName]
+                              1 - condition: customers.customerId = orders.customerId
+                              4 - filter: 'WTBHZVPVZZ' = orders.productName
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -8978,6 +12019,25 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("select z.c, x.a, b, d, d-b from x join y on y.m = x.c join z on (c) where y.b < 20")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection         |       |       1 |
+                            |* 1 | └─Hash Join        |       |       1 |
+                            |* 2 |   ├─Hash Join      |       |       1 |
+                            |  3 |   │ ├─Table Scan   | x     |       1 |
+                            |  4 |   │ └─Hash Build   |       |       1 |
+                            |* 5 |   │   └─Table Scan | y     |       1 |
+                            |  6 |   └─Hash Build     |       |       1 |
+                            |  7 |     └─Table Scan   | z     |       1 |
+                            ---------------------------------------------
+
+                              0 - columns: [z.c, x.a, y.b, z.d, z.d - y.b AS column]
+                              1 - condition: x.c = z.c
+                              2 - condition: x.c = y.m
+                              5 - filter: y.b < 20
+                            """)
                     .withPlan("""
                             VirtualRecord
                               functions: [z.c,x.a,y.b,z.d,z.d-y.b]
@@ -9018,6 +12078,27 @@ public class SqlParserTest extends AbstractSqlParserTest {
             )
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ---------------------------------------------------
+                            | Id | Operation            | Table     | Workers |
+                            ---------------------------------------------------
+                            |  0 | Projection           |           |       1 |
+                            |* 1 | └─Hash Join          |           |       1 |
+                            |  2 |   ├─Projection       |           |       1 |
+                            |* 3 |   │ └─Hash Join      |           |       1 |
+                            |  4 |   │   ├─Table Scan   | customers |       1 |
+                            |  5 |   │   └─Hash Build   |           |       1 |
+                            |* 6 |   │     └─Table Scan | orders    |       1 |
+                            |  7 |   └─Hash Build       |           |       1 |
+                            |  8 |     └─Table Scan     | products  |       1 |
+                            ---------------------------------------------------
+
+                              0 - columns: [x.customerName, x.productName, x.orderId]
+                              1 - condition: x.productId = p.productId
+                              2 - columns: [customers.customerName, orders.orderId, orders.productId, orders.productName]
+                              3 - condition: customers.customerId = orders.customerId
+                              6 - filter: orders.productName ~ 'WTBHZVPVZZ'
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -9048,6 +12129,25 @@ public class SqlParserTest extends AbstractSqlParserTest {
             )
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -------------------------------------------------
+                            | Id | Operation          | Table     | Workers |
+                            -------------------------------------------------
+                            |  0 | Projection         |           |       1 |
+                            |* 1 | └─Hash Join        |           |       1 |
+                            |* 2 |   ├─Hash Join      |           |       1 |
+                            |  3 |   │ ├─Table Scan   | customers |       1 |
+                            |  4 |   │ └─Hash Build   |           |       1 |
+                            |* 5 |   │   └─Table Scan | orders    |       1 |
+                            |  6 |   └─Hash Build     |           |       1 |
+                            |  7 |     └─Table Scan   | products  |       1 |
+                            -------------------------------------------------
+
+                              0 - columns: [customers.customerName, o.productName, o.orderId]
+                              1 - condition: o.productId = p.productId
+                              2 - condition: customers.customerId = o.customerId
+                              5 - filter: o.productName ~ 'WTBHZVPVZZ'
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -9621,6 +12721,43 @@ public class SqlParserTest extends AbstractSqlParserTest {
             )
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ------------------------------------------------------
+                            |  Id | Operation                  | Table | Workers |
+                            ------------------------------------------------------
+                            |   0 | Projection                 |       |       1 |
+                            |*  1 | └─Filter                   |       |       1 |
+                            |   2 |   └─Cross Join             |       |       1 |
+                            |*  3 |     ├─Hash Join            |       |       1 |
+                            |*  4 |     │ ├─Hash Join          |       |       1 |
+                            |   5 |     │ │ ├─Latest By        |       |       1 |
+                            |*  6 |     │ │ │ └─Table Scan     | tab   |       1 |
+                            |   7 |     │ │ └─Hash Build       |       |       1 |
+                            |   8 |     │ │   └─Table Scan     | tab2  |       1 |
+                            |   9 |     │ └─Hash Build         |       |       1 |
+                            |  10 |     │   └─Projection       |       |       1 |
+                            |* 11 |     │     └─Filter         |       |       1 |
+                            |  12 |     │       └─Latest By    |       |       1 |
+                            |* 13 |     │         └─Table Scan | tab4  |       1 |
+                            |  14 |     └─Build                |       |       1 |
+                            |  15 |       └─Table Scan         | tab3  |       1 |
+                            ------------------------------------------------------
+
+                               0 - columns: [t1.x, x4.y]
+                               1 - filter: xx2.x > tab3.b
+                               3 - condition: t1.x = x4.x
+                               4 - condition: t1.x = xx2.x
+                               5 - keys: [x]
+                                   timestamp: ts
+                               6 - filter: x > 100
+                                   order: ts desc
+                              10 - columns: [x, y]
+                              11 - filter: y > 0
+                              12 - keys: [z]
+                                   timestamp: ts
+                              13 - filter: a > b
+                                   order: ts desc
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Filter filter: tab3.b<xx2.x
@@ -9663,6 +12800,25 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("select x from (select tab2.x from tab join tab2 on tab.x=tab2.x join tab3 on greatest(tab3.x,tab2.x) = tab.x)")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation            | Table | Workers |
+                            -----------------------------------------------
+                            |  0 | Projection           |       |       1 |
+                            |* 1 | └─Filter             |       |       1 |
+                            |  2 |   └─Cross Join       |       |       1 |
+                            |* 3 |     ├─Hash Join      |       |       1 |
+                            |  4 |     │ ├─Table Scan   | tab   |       1 |
+                            |  5 |     │ └─Hash Build   |       |       1 |
+                            |  6 |     │   └─Table Scan | tab2  |       1 |
+                            |  7 |     └─Build          |       |       1 |
+                            |  8 |       └─Table Scan   | tab3  |       1 |
+                            -----------------------------------------------
+
+                              0 - columns: [tab2.x]
+                              1 - filter: greatest(tab3.x, tab2.x) = tab.x
+                              3 - condition: tab.x = tab2.x
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Filter filter: greatest[LONG]([tab3.x,tab2.x])::int=tab.x
@@ -9755,6 +12911,44 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     ORDER BY TABLE_TYPE,TABLE_SCHEM,TABLE_NAME""";
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "left"))
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------------------------------
+                            |  Id | Operation                     | Table          | Workers |
+                            ------------------------------------------------------------------
+                            |   0 | Sort                          |                |       1 |
+                            |   1 | └─Projection                  |                |       1 |
+                            |*  2 |   └─Hash Left Join            |                |       1 |
+                            |*  3 |     ├─Hash Left Join          |                |       1 |
+                            |*  4 |     │ ├─Hash Left Join        |                |       1 |
+                            |*  5 |     │ │ ├─Hash Join           |                |       1 |
+                            |*  6 |     │ │ │ ├─Filter            |                |       1 |
+                            |   7 |     │ │ │ │ └─Function Scan   | pg_namespace   |       1 |
+                            |   8 |     │ │ │ └─Hash Build        |                |       1 |
+                            |*  9 |     │ │ │   └─Filter          |                |       1 |
+                            |  10 |     │ │ │     └─Function Scan | pg_class       |       1 |
+                            |  11 |     │ │ └─Hash Build          |                |       1 |
+                            |* 12 |     │ │   └─Filter            |                |       1 |
+                            |  13 |     │ │     └─Function Scan   | pg_description |       1 |
+                            |  14 |     │ └─Hash Build            |                |       1 |
+                            |* 15 |     │   └─Filter              |                |       1 |
+                            |  16 |     │     └─Function Scan     | pg_class       |       1 |
+                            |  17 |     └─Hash Build              |                |       1 |
+                            |* 18 |       └─Filter                |                |       1 |
+                            |  19 |         └─Function Scan       | pg_namespace   |       1 |
+                            ------------------------------------------------------------------
+
+                               0 - keys: [TABLE_TYPE, TABLE_SCHEM, TABLE_NAME]
+                               1 - columns: [null AS TABLE_CAT, n.nspname AS TABLE_SCHEM, c.relname AS TABLE_NAME, switch(n.nspname ~ '^pg_' OR n.nspname = 'information_schema', true, case(n.nspname IN ('pg_catalog', 'information_schema'), switch(c.relkind, 'r', 'SYSTEM TABLE', 'v', 'SYSTEM VIEW', 'i', 'SYSTEM INDEX', null), n.nspname = 'pg_toast', switch(c.relkind, 'r', 'SYSTEM TOAST TABLE', 'i', 'SYSTEM TOAST INDEX', null), switch(c.relkind, 'r', 'TEMPORARY TABLE', 'p', 'TEMPORARY TABLE', 'i', 'TEMPORARY INDEX', 'S', 'TEMPORARY SEQUENCE', 'v', 'TEMPORARY VIEW', null)), false, switch(c.relkind, 'r', 'TABLE', 'p', 'PARTITIONED TABLE', 'i', 'INDEX', 'S', 'SEQUENCE', 'v', 'VIEW', 'c', 'TYPE', 'f', 'FOREIGN TABLE', 'm', 'MATERIALIZED VIEW', null), null) AS TABLE_TYPE, d.description AS REMARKS, '' AS TYPE_CAT, '' AS TYPE_SCHEM, '' AS TYPE_NAME, '' AS SELF_REFERENCING_COL_NAME, '' AS REF_GENERATION]
+                               2 - condition: dc.relnamespace = dn.oid
+                               3 - condition: d.classoid = dc.oid
+                               4 - condition: c.oid = d.objoid
+                               5 - condition: n.oid = c.relnamespace
+                               6 - filter: n.nspname !~ '^pg_' AND n.nspname != 'information_schema'
+                               9 - filter: c.relname LIKE 'quickstart-events2' AND c.relkind = 'r'
+                              12 - filter: d.objsubid = 0
+                              15 - filter: dc.relname = 'pg_class'
+                              18 - filter: dn.nspname = 'pg_catalog'
+                            """)
                     .withPlan("""
                             Encode sort
                               keys: [TABLE_TYPE, TABLE_SCHEM, TABLE_NAME]
@@ -9788,6 +12982,44 @@ public class SqlParserTest extends AbstractSqlParserTest {
             // on one, so pg_class filters its rows by both below the joins too.
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "right"))
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------------------------------
+                            |  Id | Operation                       | Table          | Workers |
+                            --------------------------------------------------------------------
+                            |   0 | Sort                            |                |       1 |
+                            |   1 | └─Projection                    |                |       1 |
+                            |*  2 |   └─Hash Join                   |                |       1 |
+                            |*  3 |     ├─Filter                    |                |       1 |
+                            |   4 |     │ └─Function Scan           | pg_namespace   |       1 |
+                            |   5 |     └─Hash Build                |                |       1 |
+                            |*  6 |       └─Hash Join               |                |       1 |
+                            |*  7 |         ├─Hash Join             |                |       1 |
+                            |*  8 |         │ ├─Hash Join           |                |       1 |
+                            |*  9 |         │ │ ├─Filter            |                |       1 |
+                            |  10 |         │ │ │ └─Function Scan   | pg_class       |       1 |
+                            |  11 |         │ │ └─Hash Build        |                |       1 |
+                            |* 12 |         │ │   └─Filter          |                |       1 |
+                            |  13 |         │ │     └─Function Scan | pg_description |       1 |
+                            |  14 |         │ └─Hash Build          |                |       1 |
+                            |* 15 |         │   └─Filter            |                |       1 |
+                            |  16 |         │     └─Function Scan   | pg_class       |       1 |
+                            |  17 |         └─Hash Build            |                |       1 |
+                            |* 18 |           └─Filter              |                |       1 |
+                            |  19 |             └─Function Scan     | pg_namespace   |       1 |
+                            --------------------------------------------------------------------
+
+                               0 - keys: [TABLE_TYPE, TABLE_SCHEM, TABLE_NAME]
+                               1 - columns: [null AS TABLE_CAT, n.nspname AS TABLE_SCHEM, c.relname AS TABLE_NAME, switch(n.nspname ~ '^pg_' OR n.nspname = 'information_schema', true, case(n.nspname IN ('pg_catalog', 'information_schema'), switch(c.relkind, 'r', 'SYSTEM TABLE', 'v', 'SYSTEM VIEW', 'i', 'SYSTEM INDEX', null), n.nspname = 'pg_toast', switch(c.relkind, 'r', 'SYSTEM TOAST TABLE', 'i', 'SYSTEM TOAST INDEX', null), switch(c.relkind, 'r', 'TEMPORARY TABLE', 'p', 'TEMPORARY TABLE', 'i', 'TEMPORARY INDEX', 'S', 'TEMPORARY SEQUENCE', 'v', 'TEMPORARY VIEW', null)), false, switch(c.relkind, 'r', 'TABLE', 'p', 'PARTITIONED TABLE', 'i', 'INDEX', 'S', 'SEQUENCE', 'v', 'VIEW', 'c', 'TYPE', 'f', 'FOREIGN TABLE', 'm', 'MATERIALIZED VIEW', null), null) AS TABLE_TYPE, d.description AS REMARKS, '' AS TYPE_CAT, '' AS TYPE_SCHEM, '' AS TYPE_NAME, '' AS SELF_REFERENCING_COL_NAME, '' AS REF_GENERATION]
+                               2 - condition: n.oid = relnamespace
+                               3 - filter: n.nspname !~ '^pg_' AND n.nspname != 'information_schema'
+                               6 - condition: dc.relnamespace = dn.oid
+                               7 - condition: d.classoid = dc.oid
+                               8 - condition: c.oid = d.objoid
+                               9 - filter: c.relname LIKE 'quickstart-events2' AND c.relkind = 'r'
+                              12 - filter: d.objsubid = 0
+                              15 - filter: dc.relname = 'pg_class'
+                              18 - filter: dn.nspname = 'pg_catalog'
+                            """)
                     .withPlan("""
                             Encode sort
                               keys: [TABLE_TYPE, TABLE_SCHEM, TABLE_NAME]
@@ -9819,6 +13051,44 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .returns("TABLE_CAT\tTABLE_SCHEM\tTABLE_NAME\tTABLE_TYPE\tREMARKS\tTYPE_CAT\tTYPE_SCHEM\tTYPE_NAME\tSELF_REFERENCING_COL_NAME\tREF_GENERATION\n");
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "full"))
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------------------------------
+                            |  Id | Operation                       | Table          | Workers |
+                            --------------------------------------------------------------------
+                            |   0 | Sort                            |                |       1 |
+                            |   1 | └─Projection                    |                |       1 |
+                            |*  2 |   └─Hash Join                   |                |       1 |
+                            |*  3 |     ├─Filter                    |                |       1 |
+                            |   4 |     │ └─Function Scan           | pg_namespace   |       1 |
+                            |   5 |     └─Hash Build                |                |       1 |
+                            |*  6 |       └─Hash Left Join          |                |       1 |
+                            |*  7 |         ├─Hash Left Join        |                |       1 |
+                            |*  8 |         │ ├─Hash Left Join      |                |       1 |
+                            |*  9 |         │ │ ├─Filter            |                |       1 |
+                            |  10 |         │ │ │ └─Function Scan   | pg_class       |       1 |
+                            |  11 |         │ │ └─Hash Build        |                |       1 |
+                            |* 12 |         │ │   └─Filter          |                |       1 |
+                            |  13 |         │ │     └─Function Scan | pg_description |       1 |
+                            |  14 |         │ └─Hash Build          |                |       1 |
+                            |* 15 |         │   └─Filter            |                |       1 |
+                            |  16 |         │     └─Function Scan   | pg_class       |       1 |
+                            |  17 |         └─Hash Build            |                |       1 |
+                            |* 18 |           └─Filter              |                |       1 |
+                            |  19 |             └─Function Scan     | pg_namespace   |       1 |
+                            --------------------------------------------------------------------
+
+                               0 - keys: [TABLE_TYPE, TABLE_SCHEM, TABLE_NAME]
+                               1 - columns: [null AS TABLE_CAT, n.nspname AS TABLE_SCHEM, c.relname AS TABLE_NAME, switch(n.nspname ~ '^pg_' OR n.nspname = 'information_schema', true, case(n.nspname IN ('pg_catalog', 'information_schema'), switch(c.relkind, 'r', 'SYSTEM TABLE', 'v', 'SYSTEM VIEW', 'i', 'SYSTEM INDEX', null), n.nspname = 'pg_toast', switch(c.relkind, 'r', 'SYSTEM TOAST TABLE', 'i', 'SYSTEM TOAST INDEX', null), switch(c.relkind, 'r', 'TEMPORARY TABLE', 'p', 'TEMPORARY TABLE', 'i', 'TEMPORARY INDEX', 'S', 'TEMPORARY SEQUENCE', 'v', 'TEMPORARY VIEW', null)), false, switch(c.relkind, 'r', 'TABLE', 'p', 'PARTITIONED TABLE', 'i', 'INDEX', 'S', 'SEQUENCE', 'v', 'VIEW', 'c', 'TYPE', 'f', 'FOREIGN TABLE', 'm', 'MATERIALIZED VIEW', null), null) AS TABLE_TYPE, d.description AS REMARKS, '' AS TYPE_CAT, '' AS TYPE_SCHEM, '' AS TYPE_NAME, '' AS SELF_REFERENCING_COL_NAME, '' AS REF_GENERATION]
+                               2 - condition: n.oid = relnamespace
+                               3 - filter: n.nspname !~ '^pg_' AND n.nspname != 'information_schema'
+                               6 - condition: dc.relnamespace = dn.oid
+                               7 - condition: d.classoid = dc.oid
+                               8 - condition: c.oid = d.objoid
+                               9 - filter: c.relname LIKE 'quickstart-events2' AND c.relkind = 'r'
+                              12 - filter: d.objsubid = 0
+                              15 - filter: dc.relname = 'pg_class'
+                              18 - filter: dn.nspname = 'pg_catalog'
+                            """)
                     .withPlan("""
                             Encode sort
                               keys: [TABLE_TYPE, TABLE_SCHEM, TABLE_NAME]
@@ -9866,6 +13136,23 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             ON readings.sensorId = sensId"""
             )
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------------
+                            | Id | Operation          | Table    | Workers |
+                            ------------------------------------------------
+                            |  0 | Group By           |          |       1 |
+                            |* 1 | └─Hash Join        |          |       1 |
+                            |  2 |   ├─Table Scan     | readings |       1 |
+                            |  3 |   └─Hash Build     |          |       1 |
+                            |  4 |     └─Projection   |          |       1 |
+                            |  5 |       └─Table Scan | sensors  |       1 |
+                            ------------------------------------------------
+
+                              0 - keys: [_xQdbA1.city]
+                                  values: [max(readings.temp)]
+                              1 - condition: readings.sensorId = _xQdbA1.sensId
+                              4 - columns: [ID AS sensId, city]
+                            """)
                     .withPlan("""
                             GroupBy vectorized: false
                               keys: [city]
@@ -9894,6 +13181,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Group By       |       |       1 |
+                            |  1 | └─Cross Join   |       |       1 |
+                            |  2 |   ├─Table Scan | y     |       1 |
+                            |  3 |   └─Table Scan | x     |       1 |
+                            -----------------------------------------
+
+                              0 - values: [sum(_xQdbA1.timestamp)]
+
+                            Note
+                              - operation 1 builds the input that reports fewer rows when it executes and probes the other
+                            """)
                     .withPlan("""
                             GroupBy vectorized: false
                               values: [sum(_xQdbA1.timestamp)]
@@ -9921,6 +13223,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Group By         |       |       1 |
+                            |* 1 | └─Hash Join      |       |       1 |
+                            |  2 |   ├─Table Scan   | y     |       1 |
+                            |  3 |   └─Hash Build   |       |       1 |
+                            |  4 |     └─Table Scan | x     |       1 |
+                            -------------------------------------------
+
+                              0 - values: [sum(_xQdbA1.timestamp)]
+                              1 - condition: _xQdbA1.sym = _xQdbA2.sym AND _xQdbA1.ccy = _xQdbA2.ccy
+                            """)
                     .withPlan("""
                             GroupBy vectorized: false
                               values: [sum(_xQdbA1.timestamp)]
@@ -9951,6 +13267,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Group By       |       |       1 |
+                            |  1 | └─Cross Join   |       |       1 |
+                            |  2 |   ├─Table Scan | y     |       1 |
+                            |  3 |   └─Table Scan | x     |       1 |
+                            -----------------------------------------
+
+                              0 - values: [sum(_xQdbA1.timestamp)]
+
+                            Note
+                              - operation 1 builds the input that reports fewer rows when it executes and probes the other
+                            """)
                     .withPlan("""
                             GroupBy vectorized: false
                               values: [sum(_xQdbA1.timestamp)]
@@ -9987,6 +13318,33 @@ public class SqlParserTest extends AbstractSqlParserTest {
             )
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ---------------------------------------------------------
+                            |  Id | Operation              | Table        | Workers |
+                            ---------------------------------------------------------
+                            |   0 | Projection             |              |       1 |
+                            |*  1 | └─Hash Join            |              |       1 |
+                            |*  2 |   ├─Hash Join          |              |       1 |
+                            |*  3 |   │ ├─Hash Join        |              |       1 |
+                            |*  4 |   │ │ ├─Hash Join      |              |       1 |
+                            |   5 |   │ │ │ ├─Table Scan   | orders       |       1 |
+                            |   6 |   │ │ │ └─Hash Build   |              |       1 |
+                            |   7 |   │ │ │   └─Table Scan | customers    |       1 |
+                            |   8 |   │ │ └─Hash Build     |              |       1 |
+                            |*  9 |   │ │   └─Table Scan   | orderDetails |       1 |
+                            |  10 |   │ └─Hash Build       |              |       1 |
+                            |  11 |   │   └─Table Scan     | suppliers    |       1 |
+                            |  12 |   └─Hash Build         |              |       1 |
+                            |  13 |     └─Table Scan       | products     |       1 |
+                            ---------------------------------------------------------
+
+                               0 - columns: [orders.customerId, orders.orderId, customers.customerId AS customerId1, d.orderId AS orderId1, d.productId, suppliers.supplier, products.productId AS productId1, products.supplier AS supplier1]
+                               1 - condition: suppliers.supplier = products.supplier AND orders.orderId = products.productId
+                               2 - condition: orders.orderId = suppliers.supplier
+                               3 - condition: orders.orderId = d.productId
+                               4 - condition: orders.customerId = customers.customerId
+                               9 - filter: d.orderId = d.productId
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -10041,6 +13399,32 @@ public class SqlParserTest extends AbstractSqlParserTest {
             )
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ---------------------------------------------------------
+                            |  Id | Operation              | Table        | Workers |
+                            ---------------------------------------------------------
+                            |   0 | Projection             |              |       1 |
+                            |*  1 | └─Hash Join            |              |       1 |
+                            |*  2 |   ├─Hash Join          |              |       1 |
+                            |*  3 |   │ ├─Hash Join        |              |       1 |
+                            |*  4 |   │ │ ├─Hash Join      |              |       1 |
+                            |   5 |   │ │ │ ├─Table Scan   | orders       |       1 |
+                            |   6 |   │ │ │ └─Hash Build   |              |       1 |
+                            |   7 |   │ │ │   └─Table Scan | customers    |       1 |
+                            |   8 |   │ │ └─Hash Build     |              |       1 |
+                            |   9 |   │ │   └─Table Scan   | orderDetails |       1 |
+                            |  10 |   │ └─Hash Build       |              |       1 |
+                            |  11 |   │   └─Table Scan     | suppliers    |       1 |
+                            |  12 |   └─Hash Build         |              |       1 |
+                            |  13 |     └─Table Scan       | products     |       1 |
+                            ---------------------------------------------------------
+
+                               0 - columns: [orders.customerId, orders.orderId, customers.customerId AS customerId1, d.orderId AS orderId1, d.productId, suppliers.supplier, suppliers.x, products.productId AS productId1, products.supplier AS supplier1]
+                               1 - condition: suppliers.supplier = products.supplier AND orders.orderId = products.productId
+                               2 - condition: orders.orderId = suppliers.supplier AND d.orderId = suppliers.x
+                               3 - condition: orders.orderId = d.productId
+                               4 - condition: orders.customerId = customers.customerId
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -10094,6 +13478,28 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("select * from tab join t on abs(x)=abs(y) join t1 on 1=1 where z=abs(x)")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation            | Table | Workers |
+                            -----------------------------------------------
+                            |  0 | Projection           |       |       1 |
+                            |* 1 | └─Hash Join          |       |       1 |
+                            |* 2 |   ├─Hash Join        |       |       1 |
+                            |  3 |   │ ├─Projection     |       |       1 |
+                            |  4 |   │ │ └─Table Scan   | tab   |       1 |
+                            |  5 |   │ └─Hash Build     |       |       1 |
+                            |  6 |   │   └─Projection   |       |       1 |
+                            |  7 |   │     └─Table Scan | t     |       1 |
+                            |  8 |   └─Hash Build       |       |       1 |
+                            |  9 |     └─Table Scan     | t1    |       1 |
+                            -----------------------------------------------
+
+                              0 - columns: [tab.x, t.y, t1.z]
+                              1 - condition: abs(tab.x) = t1.z
+                              2 - condition: abs(tab.x) = abs(t.y)
+                              3 - columns: [tab.x, abs(tab.x) AS key]
+                              6 - columns: [t.y, abs(t.y) AS key]
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Filter filter: t1.z=abs(tab.x)
@@ -10127,6 +13533,26 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             " where country ~ '^Z'"
             )
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------------
+                            | Id | Operation          | Table        | Workers |
+                            ----------------------------------------------------
+                            |  0 | Group By           |              |       1 |
+                            |* 1 | └─Hash Join        |              |       1 |
+                            |* 2 |   ├─Hash Join      |              |       1 |
+                            |  3 |   │ ├─Table Scan   | orders       |       1 |
+                            |  4 |   │ └─Hash Build   |              |       1 |
+                            |* 5 |   │   └─Table Scan | customers    |       1 |
+                            |  6 |   └─Hash Build     |              |       1 |
+                            |  7 |     └─Table Scan   | orderDetails |       1 |
+                            ----------------------------------------------------
+
+                              0 - keys: [c.country]
+                                  values: [sum(d.quantity)]
+                              1 - condition: o.orderId = d.orderId
+                              2 - condition: o.customerId = c.customerId
+                              5 - filter: c.country ~ '^Z'
+                            """)
                     .withPlan("""
                             GroupBy vectorized: false
                               keys: [country]
@@ -10167,6 +13593,28 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             "where country ~ '^Z') where sum > 2"
             )
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------------------
+                            | Id | Operation            | Table        | Workers |
+                            ------------------------------------------------------
+                            |* 0 | Filter               |              |       1 |
+                            |  1 | └─Group By           |              |       1 |
+                            |* 2 |   └─Hash Join        |              |       1 |
+                            |* 3 |     ├─Hash Join      |              |       1 |
+                            |  4 |     │ ├─Table Scan   | orders       |       1 |
+                            |  5 |     │ └─Hash Build   |              |       1 |
+                            |* 6 |     │   └─Table Scan | customers    |       1 |
+                            |  7 |     └─Hash Build     |              |       1 |
+                            |  8 |       └─Table Scan   | orderDetails |       1 |
+                            ------------------------------------------------------
+
+                              0 - filter: sum > 2
+                              1 - keys: [c.country]
+                                  values: [sum(o.quantity)]
+                              2 - condition: o.orderId = d.orderId
+                              3 - condition: o.customerId = c.customerId
+                              6 - filter: c.country ~ '^Z'
+                            """)
                     .withPlan("""
                             Filter filter: 2<sum
                                 GroupBy vectorized: false
@@ -10211,6 +13659,29 @@ public class SqlParserTest extends AbstractSqlParserTest {
             )
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ---------------------------------------------------------
+                            |  Id | Operation              | Table        | Workers |
+                            ---------------------------------------------------------
+                            |   0 | Projection             |              |       1 |
+                            |   1 | └─Cross Join           |              |       1 |
+                            |   2 |   ├─Cross Join         |              |       1 |
+                            |   3 |   │ ├─Cross Join       |              |       1 |
+                            |*  4 |   │ │ ├─Hash Join      |              |       1 |
+                            |   5 |   │ │ │ ├─Table Scan   | products     |       1 |
+                            |   6 |   │ │ │ └─Hash Build   |              |       1 |
+                            |   7 |   │ │ │   └─Table Scan | suppliers    |       1 |
+                            |   8 |   │ │ └─Build          |              |       1 |
+                            |   9 |   │ │   └─Table Scan   | orders       |       1 |
+                            |  10 |   │ └─Build            |              |       1 |
+                            |  11 |   │   └─Table Scan     | customers    |       1 |
+                            |  12 |   └─Build              |              |       1 |
+                            |  13 |     └─Table Scan       | orderDetails |       1 |
+                            ---------------------------------------------------------
+
+                               0 - columns: [orders.customerId, orders.orderId, customers.customerId AS customerId1, d.orderId AS orderId1, d.productId, products.productId AS productId1, products.supplier, suppliers.supplier AS supplier1]
+                               4 - condition: products.supplier = suppliers.supplier
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Cross Join
@@ -10258,6 +13729,33 @@ public class SqlParserTest extends AbstractSqlParserTest {
             )
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ---------------------------------------------------------
+                            |  Id | Operation              | Table        | Workers |
+                            ---------------------------------------------------------
+                            |   0 | Projection             |              |       1 |
+                            |*  1 | └─Hash Join            |              |       1 |
+                            |*  2 |   ├─Hash Join          |              |       1 |
+                            |*  3 |   │ ├─Hash Join        |              |       1 |
+                            |*  4 |   │ │ ├─Hash Join      |              |       1 |
+                            |   5 |   │ │ │ ├─Table Scan   | orders       |       1 |
+                            |   6 |   │ │ │ └─Hash Build   |              |       1 |
+                            |   7 |   │ │ │   └─Table Scan | customers    |       1 |
+                            |   8 |   │ │ └─Hash Build     |              |       1 |
+                            |*  9 |   │ │   └─Table Scan   | orderDetails |       1 |
+                            |  10 |   │ └─Hash Build       |              |       1 |
+                            |  11 |   │   └─Table Scan     | products     |       1 |
+                            |  12 |   └─Hash Build         |              |       1 |
+                            |  13 |     └─Table Scan       | suppliers    |       1 |
+                            ---------------------------------------------------------
+
+                               0 - columns: [orders.customerId, orders.orderId, customers.customerId AS customerId1, d.orderId AS orderId1, d.productId, products.productId AS productId1, products.supplier, suppliers.supplier AS supplier1]
+                               1 - condition: products.supplier = suppliers.supplier
+                               2 - condition: d.productId = products.productId
+                               3 - condition: orders.orderId = d.orderId AND customers.customerId = d.productId
+                               4 - condition: orders.customerId = customers.customerId
+                               9 - filter: d.productId = d.orderId
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -10304,6 +13802,26 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("select * from (select * from tab join tab1 on (x)) tt join tab2 on(z)")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation            | Table | Workers |
+                            -----------------------------------------------
+                            |  0 | Projection           |       |       1 |
+                            |* 1 | └─Hash Join          |       |       1 |
+                            |  2 |   ├─Projection       |       |       1 |
+                            |* 3 |   │ └─Hash Join      |       |       1 |
+                            |  4 |   │   ├─Table Scan   | tab   |       1 |
+                            |  5 |   │   └─Hash Build   |       |       1 |
+                            |  6 |   │     └─Table Scan | tab1  |       1 |
+                            |  7 |   └─Hash Build       |       |       1 |
+                            |  8 |     └─Table Scan     | tab2  |       1 |
+                            -----------------------------------------------
+
+                              0 - columns: [tt.x, tt.y, tt.x1, tt.z, tab2.z AS z1, tab2.k]
+                              1 - condition: tt.z = tab2.z
+                              2 - columns: [tab.x, tab.y, tab1.x AS x1, tab1.z]
+                              3 - condition: tab.x = tab1.x
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -10357,6 +13875,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("select a.x, b.y from tab1 a join tab2 b on (z)")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |* 1 | └─Hash Join      |       |       1 |
+                            |  2 |   ├─Table Scan   | tab1  |       1 |
+                            |  3 |   └─Hash Build   |       |       1 |
+                            |  4 |     └─Table Scan | tab2  |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [a.x, b.y]
+                              1 - condition: a.z = b.z
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -10382,6 +13914,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "left"))
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |* 1 | └─Hash Join      |       |       1 |
+                            |  2 |   ├─Table Scan   | a     |       1 |
+                            |  3 |   └─Hash Build   |       |       1 |
+                            |* 4 |     └─Table Scan | b     |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [a.id, b.id AS id1, b.c, b.m]
+                              1 - condition: a.id = b.id
+                              4 - filter: b.c = 2 AND b.m > 20
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -10400,6 +13947,22 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "right"))
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Projection        |       |       1 |
+                            |* 1 | └─Hash Right Join |       |       1 |
+                            |  2 |   ├─Table Scan    | a     |       1 |
+                            |  3 |   └─Hash Build    |       |       1 |
+                            |* 4 |     └─Table Scan  | b     |       1 |
+                            --------------------------------------------
+
+                              0 - columns: [a.id, b.id AS id1, b.c, b.m]
+                              1 - condition: a.id = b.id
+                                  filter: b.c = 2
+                              4 - filter: b.m > 20
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Right Outer Join Light
@@ -10419,6 +13982,22 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "full"))
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Projection        |       |       1 |
+                            |* 1 | └─Hash Right Join |       |       1 |
+                            |  2 |   ├─Table Scan    | a     |       1 |
+                            |  3 |   └─Hash Build    |       |       1 |
+                            |* 4 |     └─Table Scan  | b     |       1 |
+                            --------------------------------------------
+
+                              0 - columns: [a.id, b.id AS id1, b.c, b.m]
+                              1 - condition: a.id = b.id
+                                  filter: b.c = 2
+                              4 - filter: b.m > 20
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Right Outer Join Light
@@ -10469,6 +14048,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "left"))
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |* 1 | └─Hash Join      |       |       1 |
+                            |  2 |   ├─Table Scan   | a     |       1 |
+                            |  3 |   └─Hash Build   |       |       1 |
+                            |* 4 |     └─Table Scan | b     |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [a.id, b.id AS id1, b.c, b.m]
+                              1 - condition: a.id = b.id
+                              4 - filter: b.c IN (2, 10) AND b.m > 20
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -10487,6 +14081,22 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "right"))
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Projection        |       |       1 |
+                            |* 1 | └─Hash Right Join |       |       1 |
+                            |  2 |   ├─Table Scan    | a     |       1 |
+                            |  3 |   └─Hash Build    |       |       1 |
+                            |* 4 |     └─Table Scan  | b     |       1 |
+                            --------------------------------------------
+
+                              0 - columns: [a.id, b.id AS id1, b.c, b.m]
+                              1 - condition: a.id = b.id
+                                  filter: b.c IN (2, 10)
+                              4 - filter: b.m > 20
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Right Outer Join Light
@@ -10506,6 +14116,22 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "full"))
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Projection        |       |       1 |
+                            |* 1 | └─Hash Right Join |       |       1 |
+                            |  2 |   ├─Table Scan    | a     |       1 |
+                            |  3 |   └─Hash Build    |       |       1 |
+                            |* 4 |     └─Table Scan  | b     |       1 |
+                            --------------------------------------------
+
+                              0 - columns: [a.id, b.id AS id1, b.c, b.m]
+                              1 - condition: a.id = b.id
+                                  filter: b.c IN (2, 10)
+                              4 - filter: b.m > 20
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Right Outer Join Light
@@ -10534,6 +14160,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "left"))
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |* 1 | └─Hash Join      |       |       1 |
+                            |  2 |   ├─Table Scan   | a     |       1 |
+                            |  3 |   └─Hash Build   |       |       1 |
+                            |* 4 |     └─Table Scan | b     |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [a.id, b.id AS id1, b.c, b.m]
+                              1 - condition: a.id = b.id
+                              4 - filter: b.c > 0 AND b.m > 20
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -10552,6 +14193,22 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "right"))
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Projection        |       |       1 |
+                            |* 1 | └─Hash Right Join |       |       1 |
+                            |  2 |   ├─Table Scan    | a     |       1 |
+                            |  3 |   └─Hash Build    |       |       1 |
+                            |* 4 |     └─Table Scan  | b     |       1 |
+                            --------------------------------------------
+
+                              0 - columns: [a.id, b.id AS id1, b.c, b.m]
+                              1 - condition: a.id = b.id
+                                  filter: b.c > 0
+                              4 - filter: b.m > 20
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Right Outer Join Light
@@ -10571,6 +14228,22 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "full"))
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Projection        |       |       1 |
+                            |* 1 | └─Hash Right Join |       |       1 |
+                            |  2 |   ├─Table Scan    | a     |       1 |
+                            |  3 |   └─Hash Build    |       |       1 |
+                            |* 4 |     └─Table Scan  | b     |       1 |
+                            --------------------------------------------
+
+                              0 - columns: [a.id, b.id AS id1, b.c, b.m]
+                              1 - condition: a.id = b.id
+                                  filter: b.c > 0
+                              4 - filter: b.m > 20
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Right Outer Join Light
@@ -10608,6 +14281,34 @@ public class SqlParserTest extends AbstractSqlParserTest {
             )
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ---------------------------------------------------------
+                            |  Id | Operation              | Table        | Workers |
+                            ---------------------------------------------------------
+                            |   0 | Projection             |              |       1 |
+                            |*  1 | └─Hash Join            |              |       1 |
+                            |*  2 |   ├─Hash Join          |              |       1 |
+                            |*  3 |   │ ├─Hash Join        |              |       1 |
+                            |*  4 |   │ │ ├─Hash Join      |              |       1 |
+                            |*  5 |   │ │ │ ├─Table Scan   | orders       |       1 |
+                            |   6 |   │ │ │ └─Hash Build   |              |       1 |
+                            |   7 |   │ │ │   └─Table Scan | customers    |       1 |
+                            |   8 |   │ │ └─Hash Build     |              |       1 |
+                            |*  9 |   │ │   └─Table Scan   | orderDetails |       1 |
+                            |  10 |   │ └─Hash Build       |              |       1 |
+                            |  11 |   │   └─Table Scan     | products     |       1 |
+                            |  12 |   └─Hash Build         |              |       1 |
+                            |  13 |     └─Table Scan       | suppliers    |       1 |
+                            ---------------------------------------------------------
+
+                               0 - columns: [orders.orderId, orders.customerId, customers.customerId AS customerId1, d.orderId AS orderId1, d.productId, products.productId AS productId1, products.supplier, suppliers.supplier AS supplier1]
+                               1 - condition: products.supplier = suppliers.supplier
+                               2 - condition: d.productId = products.productId
+                               3 - condition: orders.orderId = d.orderId
+                               4 - condition: orders.orderId = customers.customerId
+                               5 - filter: orders.customerId = orders.orderId
+                               9 - filter: d.productId = d.orderId
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -10664,6 +14365,34 @@ public class SqlParserTest extends AbstractSqlParserTest {
             )
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ---------------------------------------------------------
+                            |  Id | Operation              | Table        | Workers |
+                            ---------------------------------------------------------
+                            |   0 | Projection             |              |       1 |
+                            |*  1 | └─Hash Join            |              |       1 |
+                            |*  2 |   ├─Hash Join          |              |       1 |
+                            |*  3 |   │ ├─Hash Join        |              |       1 |
+                            |*  4 |   │ │ ├─Hash Join      |              |       1 |
+                            |*  5 |   │ │ │ ├─Table Scan   | orders       |       1 |
+                            |   6 |   │ │ │ └─Hash Build   |              |       1 |
+                            |*  7 |   │ │ │   └─Table Scan | orderDetails |       1 |
+                            |   8 |   │ │ └─Hash Build     |              |       1 |
+                            |   9 |   │ │   └─Table Scan   | customers    |       1 |
+                            |  10 |   │ └─Hash Build       |              |       1 |
+                            |  11 |   │   └─Table Scan     | products     |       1 |
+                            |  12 |   └─Hash Build         |              |       1 |
+                            |  13 |     └─Table Scan       | suppliers    |       1 |
+                            ---------------------------------------------------------
+
+                               0 - columns: [orders.orderId, orders.customerId, d.orderId AS orderId1, d.productId, customers.customerId AS customerId1, products.productId AS productId1, products.supplier, suppliers.supplier AS supplier1]
+                               1 - condition: products.supplier = suppliers.supplier
+                               2 - condition: d.productId = products.productId
+                               3 - condition: orders.customerId = customers.customerId
+                               4 - condition: orders.customerId = d.orderId
+                               5 - filter: orders.orderId = orders.customerId
+                               7 - filter: d.productId = d.orderId
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -10718,6 +14447,31 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .noLeakCheck()
                     .timestamp("ts")
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ----------------------------------------------------------
+                            |  Id | Operation                      | Table | Workers |
+                            ----------------------------------------------------------
+                            |   0 | Projection                     |       |       1 |
+                            |   1 | └─Cross Join                   |       |       1 |
+                            |*  2 |   ├─Hash Join                  |       |       1 |
+                            |   3 |   │ ├─Cross Join               |       |       1 |
+                            |   4 |   │ │ ├─Asof Join Frame Lookup |       |       1 |
+                            |   5 |   │ │ │ ├─Table Scan           | a     |       1 |
+                            |   6 |   │ │ │ └─Table Scan           | d     |       1 |
+                            |   7 |   │ │ └─Build                  |       |       1 |
+                            |   8 |   │ │   └─Table Scan           | b     |       1 |
+                            |   9 |   │ └─Hash Build               |       |       1 |
+                            |  10 |   │   └─Table Scan             | e     |       1 |
+                            |  11 |   └─Build                      |       |       1 |
+                            |  12 |     └─Table Scan               | c     |       1 |
+                            ----------------------------------------------------------
+
+                               0 - columns: [a.o, a.ts, b.id, c.x, d.y, d.ts AS ts1, e.id AS id1]
+                               2 - condition: b.id = e.id
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Cross Join
@@ -10764,6 +14518,33 @@ public class SqlParserTest extends AbstractSqlParserTest {
             )
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ---------------------------------------------------------
+                            |  Id | Operation              | Table        | Workers |
+                            ---------------------------------------------------------
+                            |   0 | Projection             |              |       1 |
+                            |*  1 | └─Hash Join            |              |       1 |
+                            |*  2 |   ├─Hash Join          |              |       1 |
+                            |*  3 |   │ ├─Hash Join        |              |       1 |
+                            |*  4 |   │ │ ├─Hash Join      |              |       1 |
+                            |   5 |   │ │ │ ├─Table Scan   | orders       |       1 |
+                            |   6 |   │ │ │ └─Hash Build   |              |       1 |
+                            |*  7 |   │ │ │   └─Table Scan | orderDetails |       1 |
+                            |   8 |   │ │ └─Hash Build     |              |       1 |
+                            |   9 |   │ │   └─Table Scan   | customers    |       1 |
+                            |  10 |   │ └─Hash Build       |              |       1 |
+                            |  11 |   │   └─Table Scan     | products     |       1 |
+                            |  12 |   └─Hash Build         |              |       1 |
+                            |  13 |     └─Table Scan       | suppliers    |       1 |
+                            ---------------------------------------------------------
+
+                               0 - columns: [orders.orderId, customers.customerId, d.orderId AS orderId1, d.productId, products.productId AS productId1, products.supplier, suppliers.supplier AS supplier1]
+                               1 - condition: products.supplier = suppliers.supplier
+                               2 - condition: d.productId = products.productId
+                               3 - condition: d.productId = customers.customerId
+                               4 - condition: orders.orderId = d.orderId
+                               7 - filter: d.productId = d.orderId
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -10819,6 +14600,37 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "left"))
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -----------------------------------------------------------
+                            |  Id | Operation                | Table        | Workers |
+                            -----------------------------------------------------------
+                            |   0 | Projection               |              |       1 |
+                            |*  1 | └─Nested Loop Left Join  |              |       1 |
+                            |*  2 |   ├─Hash Join            |              |       1 |
+                            |*  3 |   │ ├─Hash Join          |              |       1 |
+                            |*  4 |   │ │ ├─Hash Join        |              |       1 |
+                            |*  5 |   │ │ │ ├─Hash Join      |              |       1 |
+                            |   6 |   │ │ │ │ ├─Table Scan   | orders       |       1 |
+                            |   7 |   │ │ │ │ └─Hash Build   |              |       1 |
+                            |   8 |   │ │ │ │   └─Table Scan | shippers     |       1 |
+                            |   9 |   │ │ │ └─Hash Build     |              |       1 |
+                            |* 10 |   │ │ │   └─Table Scan   | orderDetails |       1 |
+                            |  11 |   │ │ └─Hash Build       |              |       1 |
+                            |  12 |   │ │   └─Table Scan     | products     |       1 |
+                            |  13 |   │ └─Hash Build         |              |       1 |
+                            |  14 |   │   └─Table Scan       | suppliers    |       1 |
+                            |  15 |   └─Build                |              |       1 |
+                            |  16 |     └─Table Scan         | customers    |       1 |
+                            -----------------------------------------------------------
+
+                               0 - columns: [orders.orderId, customers.customerId, shippers.shipper, d.orderId AS orderId1, d.productId, suppliers.supplier, products.productId AS productId1, products.supplier AS supplier1]
+                               1 - filter: true
+                               2 - condition: products.supplier = suppliers.supplier
+                               3 - condition: d.productId = products.productId
+                               4 - condition: orders.orderId = d.orderId AND shippers.shipper = d.productId
+                               5 - condition: orders.orderId = shippers.shipper
+                              10 - filter: d.productId = d.orderId
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Nested Loop Left Join
@@ -10860,6 +14672,37 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "right"))
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ------------------------------------------------------------------
+                            |  Id | Operation                       | Table        | Workers |
+                            ------------------------------------------------------------------
+                            |   0 | Projection                      |              |       1 |
+                            |*  1 | └─Hash Join                     |              |       1 |
+                            |*  2 |   ├─Hash Join                   |              |       1 |
+                            |*  3 |   │ ├─Hash Join                 |              |       1 |
+                            |*  4 |   │ │ ├─Hash Join               |              |       1 |
+                            |*  5 |   │ │ │ ├─Nested Loop Left Join |              |       1 |
+                            |   6 |   │ │ │ │ ├─Table Scan          | customers    |       1 |
+                            |   7 |   │ │ │ │ └─Build               |              |       1 |
+                            |   8 |   │ │ │ │   └─Table Scan        | orders       |       1 |
+                            |   9 |   │ │ │ └─Hash Build            |              |       1 |
+                            |  10 |   │ │ │   └─Table Scan          | shippers     |       1 |
+                            |  11 |   │ │ └─Hash Build              |              |       1 |
+                            |* 12 |   │ │   └─Table Scan            | orderDetails |       1 |
+                            |  13 |   │ └─Hash Build                |              |       1 |
+                            |  14 |   │   └─Table Scan              | products     |       1 |
+                            |  15 |   └─Hash Build                  |              |       1 |
+                            |  16 |     └─Table Scan                | suppliers    |       1 |
+                            ------------------------------------------------------------------
+
+                               0 - columns: [orders.orderId, customers.customerId, shippers.shipper, d.orderId AS orderId1, d.productId, suppliers.supplier, products.productId AS productId1, products.supplier AS supplier1]
+                               1 - condition: products.supplier = suppliers.supplier
+                               2 - condition: d.productId = products.productId
+                               3 - condition: orders.orderId = d.orderId AND shippers.shipper = d.productId
+                               4 - condition: orders.orderId = shippers.shipper
+                               5 - filter: true
+                              12 - filter: d.productId = d.orderId
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -10901,6 +14744,37 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "full"))
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ------------------------------------------------------------------
+                            |  Id | Operation                       | Table        | Workers |
+                            ------------------------------------------------------------------
+                            |   0 | Projection                      |              |       1 |
+                            |*  1 | └─Hash Join                     |              |       1 |
+                            |*  2 |   ├─Hash Join                   |              |       1 |
+                            |*  3 |   │ ├─Hash Join                 |              |       1 |
+                            |*  4 |   │ │ ├─Hash Join               |              |       1 |
+                            |*  5 |   │ │ │ ├─Nested Loop Full Join |              |       1 |
+                            |   6 |   │ │ │ │ ├─Table Scan          | orders       |       1 |
+                            |   7 |   │ │ │ │ └─Build               |              |       1 |
+                            |   8 |   │ │ │ │   └─Table Scan        | customers    |       1 |
+                            |   9 |   │ │ │ └─Hash Build            |              |       1 |
+                            |  10 |   │ │ │   └─Table Scan          | shippers     |       1 |
+                            |  11 |   │ │ └─Hash Build              |              |       1 |
+                            |* 12 |   │ │   └─Table Scan            | orderDetails |       1 |
+                            |  13 |   │ └─Hash Build                |              |       1 |
+                            |  14 |   │   └─Table Scan              | products     |       1 |
+                            |  15 |   └─Hash Build                  |              |       1 |
+                            |  16 |     └─Table Scan                | suppliers    |       1 |
+                            ------------------------------------------------------------------
+
+                               0 - columns: [orders.orderId, customers.customerId, shippers.shipper, d.orderId AS orderId1, d.productId, suppliers.supplier, products.productId AS productId1, products.supplier AS supplier1]
+                               1 - condition: products.supplier = suppliers.supplier
+                               2 - condition: d.productId = products.productId
+                               3 - condition: orders.orderId = d.orderId AND shippers.shipper = d.productId
+                               4 - condition: orders.orderId = shippers.shipper
+                               5 - filter: true
+                              12 - filter: d.productId = d.orderId
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -10960,6 +14834,33 @@ public class SqlParserTest extends AbstractSqlParserTest {
             )
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ---------------------------------------------------------
+                            |  Id | Operation              | Table        | Workers |
+                            ---------------------------------------------------------
+                            |   0 | Projection             |              |       1 |
+                            |*  1 | └─Hash Join            |              |       1 |
+                            |*  2 |   ├─Hash Join          |              |       1 |
+                            |*  3 |   │ ├─Hash Join        |              |       1 |
+                            |*  4 |   │ │ ├─Hash Join      |              |       1 |
+                            |   5 |   │ │ │ ├─Table Scan   | customers    |       1 |
+                            |   6 |   │ │ │ └─Hash Build   |              |       1 |
+                            |*  7 |   │ │ │   └─Table Scan | orderDetails |       1 |
+                            |   8 |   │ │ └─Hash Build     |              |       1 |
+                            |   9 |   │ │   └─Table Scan   | orders       |       1 |
+                            |  10 |   │ └─Hash Build       |              |       1 |
+                            |  11 |   │   └─Table Scan     | products     |       1 |
+                            |  12 |   └─Hash Build         |              |       1 |
+                            |  13 |     └─Table Scan       | suppliers    |       1 |
+                            ---------------------------------------------------------
+
+                               0 - columns: [customers.customerId, orders.orderId, d.orderId AS orderId1, d.productId, products.productId AS productId1, products.supplier, suppliers.supplier AS supplier1]
+                               1 - condition: products.supplier = suppliers.supplier
+                               2 - condition: d.productId = products.productId
+                               3 - condition: d.orderId = orders.orderId
+                               4 - condition: customers.customerId = d.productId
+                               7 - filter: d.productId = d.orderId
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -11015,6 +14916,37 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "left"))
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -----------------------------------------------------------
+                            |  Id | Operation                | Table        | Workers |
+                            -----------------------------------------------------------
+                            |   0 | Projection               |              |       1 |
+                            |*  1 | └─Nested Loop Left Join  |              |       1 |
+                            |*  2 |   ├─Hash Join            |              |       1 |
+                            |*  3 |   │ ├─Hash Join          |              |       1 |
+                            |*  4 |   │ │ ├─Hash Join        |              |       1 |
+                            |*  5 |   │ │ │ ├─Hash Join      |              |       1 |
+                            |   6 |   │ │ │ │ ├─Table Scan   | orders       |       1 |
+                            |   7 |   │ │ │ │ └─Hash Build   |              |       1 |
+                            |   8 |   │ │ │ │   └─Table Scan | shippers     |       1 |
+                            |   9 |   │ │ │ └─Hash Build     |              |       1 |
+                            |* 10 |   │ │ │   └─Table Scan   | orderDetails |       1 |
+                            |  11 |   │ │ └─Hash Build       |              |       1 |
+                            |  12 |   │ │   └─Table Scan     | products     |       1 |
+                            |  13 |   │ └─Hash Build         |              |       1 |
+                            |  14 |   │   └─Table Scan       | suppliers    |       1 |
+                            |  15 |   └─Build                |              |       1 |
+                            |  16 |     └─Table Scan         | customers    |       1 |
+                            -----------------------------------------------------------
+
+                               0 - columns: [orders.orderId, customers.customerId, shippers.shipper, d.orderId AS orderId1, d.productId, products.productId AS productId1, products.supplier, suppliers.supplier AS supplier1]
+                               1 - filter: true
+                               2 - condition: products.supplier = suppliers.supplier
+                               3 - condition: d.productId = products.productId
+                               4 - condition: orders.orderId = d.orderId AND shippers.shipper = d.productId
+                               5 - condition: orders.orderId = shippers.shipper
+                              10 - filter: d.productId = d.orderId
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Nested Loop Left Join
@@ -11056,6 +14988,37 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "right"))
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ------------------------------------------------------------------
+                            |  Id | Operation                       | Table        | Workers |
+                            ------------------------------------------------------------------
+                            |   0 | Projection                      |              |       1 |
+                            |*  1 | └─Hash Join                     |              |       1 |
+                            |*  2 |   ├─Hash Join                   |              |       1 |
+                            |*  3 |   │ ├─Hash Join                 |              |       1 |
+                            |*  4 |   │ │ ├─Hash Join               |              |       1 |
+                            |*  5 |   │ │ │ ├─Nested Loop Left Join |              |       1 |
+                            |   6 |   │ │ │ │ ├─Table Scan          | customers    |       1 |
+                            |   7 |   │ │ │ │ └─Build               |              |       1 |
+                            |   8 |   │ │ │ │   └─Table Scan        | orders       |       1 |
+                            |   9 |   │ │ │ └─Hash Build            |              |       1 |
+                            |  10 |   │ │ │   └─Table Scan          | shippers     |       1 |
+                            |  11 |   │ │ └─Hash Build              |              |       1 |
+                            |* 12 |   │ │   └─Table Scan            | orderDetails |       1 |
+                            |  13 |   │ └─Hash Build                |              |       1 |
+                            |  14 |   │   └─Table Scan              | products     |       1 |
+                            |  15 |   └─Hash Build                  |              |       1 |
+                            |  16 |     └─Table Scan                | suppliers    |       1 |
+                            ------------------------------------------------------------------
+
+                               0 - columns: [orders.orderId, customers.customerId, shippers.shipper, d.orderId AS orderId1, d.productId, products.productId AS productId1, products.supplier, suppliers.supplier AS supplier1]
+                               1 - condition: products.supplier = suppliers.supplier
+                               2 - condition: d.productId = products.productId
+                               3 - condition: orders.orderId = d.orderId AND shippers.shipper = d.productId
+                               4 - condition: orders.orderId = shippers.shipper
+                               5 - filter: true
+                              12 - filter: d.productId = d.orderId
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -11097,6 +15060,37 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "full"))
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ------------------------------------------------------------------
+                            |  Id | Operation                       | Table        | Workers |
+                            ------------------------------------------------------------------
+                            |   0 | Projection                      |              |       1 |
+                            |*  1 | └─Hash Join                     |              |       1 |
+                            |*  2 |   ├─Hash Join                   |              |       1 |
+                            |*  3 |   │ ├─Hash Join                 |              |       1 |
+                            |*  4 |   │ │ ├─Hash Join               |              |       1 |
+                            |*  5 |   │ │ │ ├─Nested Loop Full Join |              |       1 |
+                            |   6 |   │ │ │ │ ├─Table Scan          | orders       |       1 |
+                            |   7 |   │ │ │ │ └─Build               |              |       1 |
+                            |   8 |   │ │ │ │   └─Table Scan        | customers    |       1 |
+                            |   9 |   │ │ │ └─Hash Build            |              |       1 |
+                            |  10 |   │ │ │   └─Table Scan          | shippers     |       1 |
+                            |  11 |   │ │ └─Hash Build              |              |       1 |
+                            |* 12 |   │ │   └─Table Scan            | orderDetails |       1 |
+                            |  13 |   │ └─Hash Build                |              |       1 |
+                            |  14 |   │   └─Table Scan              | products     |       1 |
+                            |  15 |   └─Hash Build                  |              |       1 |
+                            |  16 |     └─Table Scan                | suppliers    |       1 |
+                            ------------------------------------------------------------------
+
+                               0 - columns: [orders.orderId, customers.customerId, shippers.shipper, d.orderId AS orderId1, d.productId, products.productId AS productId1, products.supplier, suppliers.supplier AS supplier1]
+                               1 - condition: products.supplier = suppliers.supplier
+                               2 - condition: d.productId = products.productId
+                               3 - condition: orders.orderId = d.orderId AND shippers.shipper = d.productId
+                               4 - condition: orders.orderId = shippers.shipper
+                               5 - filter: true
+                              12 - filter: d.productId = d.orderId
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -11146,6 +15140,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("(t1 join t2 on x)")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |* 1 | └─Hash Join      |       |       1 |
+                            |  2 |   ├─Table Scan   | t1    |       1 |
+                            |  3 |   └─Hash Build   |       |       1 |
+                            |  4 |     └─Table Scan | t2    |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [t1.ts, t1.x, t2.ts AS ts1, t2.x AS x1]
+                              1 - condition: t1.x = t2.x
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -11174,6 +15182,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
             )
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation        | Table     | Workers |
+                            -----------------------------------------------
+                            |  0 | Projection       |           |       1 |
+                            |* 1 | └─Hash Join      |           |       1 |
+                            |  2 |   ├─Table Scan   | orders    |       1 |
+                            |  3 |   └─Hash Build   |           |       1 |
+                            |* 4 |     └─Table Scan | customers |       1 |
+                            -----------------------------------------------
+
+                              0 - columns: [orders.orderId, _xQdbA1.customerId, _xQdbA1.customerName]
+                              1 - condition: orders.orderId = _xQdbA1.customerName
+                              4 - filter: customerName ~ 'X'
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -11203,6 +15226,16 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "left"))
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            -------------------------------
+                            | Id | Operation    | Workers |
+                            -------------------------------
+                            |  0 | Projection   |       1 |
+                            |  1 | └─Empty Scan |       1 |
+                            -------------------------------
+
+                              0 - columns: [o.customerId]
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Empty table
@@ -11211,6 +15244,16 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "right"))
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            -------------------------------
+                            | Id | Operation    | Workers |
+                            -------------------------------
+                            |  0 | Projection   |       1 |
+                            |  1 | └─Empty Scan |       1 |
+                            -------------------------------
+
+                              0 - columns: [o.customerId]
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Empty table
@@ -11219,6 +15262,16 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "full"))
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            -------------------------------
+                            | Id | Operation    | Workers |
+                            -------------------------------
+                            |  0 | Projection   |       1 |
+                            |  1 | └─Empty Scan |       1 |
+                            -------------------------------
+
+                              0 - columns: [o.customerId]
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Empty table
@@ -11238,6 +15291,24 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "left"))
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation        | Table     | Workers |
+                            -----------------------------------------------
+                            |  0 | Projection       |           |       1 |
+                            |* 1 | └─Hash Left Join |           |       1 |
+                            |  2 |   ├─Projection   |           |       1 |
+                            |* 3 |   │ └─Table Scan | customers |       1 |
+                            |  4 |   └─Hash Build   |           |       1 |
+                            |* 5 |     └─Table Scan | orders    |       1 |
+                            -----------------------------------------------
+
+                              0 - columns: [o.customerId]
+                              1 - condition: c.cid = o.customerId
+                              2 - columns: [customerId AS cid]
+                              3 - filter: 100 = customerId
+                              5 - filter: o.customerId = 100
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Left Outer Join Light
@@ -11259,6 +15330,24 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "right"))
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation        | Table     | Workers |
+                            -----------------------------------------------
+                            |  0 | Projection       |           |       1 |
+                            |* 1 | └─Hash Join      |           |       1 |
+                            |  2 |   ├─Projection   |           |       1 |
+                            |* 3 |   │ └─Table Scan | customers |       1 |
+                            |  4 |   └─Hash Build   |           |       1 |
+                            |* 5 |     └─Table Scan | orders    |       1 |
+                            -----------------------------------------------
+
+                              0 - columns: [o.customerId]
+                              1 - condition: c.cid = o.customerId
+                              2 - columns: [customerId AS cid]
+                              3 - filter: 100 = customerId
+                              5 - filter: o.customerId = 100
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -11280,6 +15369,24 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "full"))
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation        | Table     | Workers |
+                            -----------------------------------------------
+                            |  0 | Projection       |           |       1 |
+                            |* 1 | └─Hash Left Join |           |       1 |
+                            |  2 |   ├─Projection   |           |       1 |
+                            |* 3 |   │ └─Table Scan | customers |       1 |
+                            |  4 |   └─Hash Build   |           |       1 |
+                            |* 5 |     └─Table Scan | orders    |       1 |
+                            -----------------------------------------------
+
+                              0 - columns: [o.customerId]
+                              1 - condition: c.cid = o.customerId
+                              2 - columns: [customerId AS cid]
+                              3 - filter: 100 = customerId
+                              5 - filter: o.customerId = 100
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Left Outer Join Light
@@ -11337,6 +15444,34 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .noLeakCheck()
                     .timestamp("ts_stop")
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ---------------------------------------------------------
+                            | Id | Operation            | Table           | Workers |
+                            ---------------------------------------------------------
+                            |  0 | Projection           |                 |       1 |
+                            |* 1 | └─Filter             |                 |       1 |
+                            |* 2 |   └─Lt Join Sweep    |                 |       1 |
+                            |  3 |     ├─Sort           |                 |       1 |
+                            |  4 |     │ └─Projection   |                 |       1 |
+                            |* 5 |     │   └─Table Scan | telemetry_users |       1 |
+                            |  6 |     └─Sort           |                 |       1 |
+                            |  7 |       └─Projection   |                 |       1 |
+                            |* 8 |         └─Table Scan | telemetry_users |       1 |
+                            ---------------------------------------------------------
+
+                              0 - columns: [a.created AS ts_stop, a.id, b.created AS ts_start, b.id AS id1]
+                              1 - filter: a.created - b.created > 10000000000
+                              2 - condition: a.id = b.id
+                              3 - keys: [created]
+                              4 - columns: [id, created]
+                              5 - filter: event = 101 AND id != '0x05ab1e873d165b00000005743f2c17'
+                              6 - keys: [created]
+                              7 - columns: [id, created]
+                              8 - filter: event = 100
+
+                            Note
+                              - output ordered by ts_stop
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Filter filter: 10000000000L<a.created-b.created
@@ -11381,6 +15516,32 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             """
             )
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------------------
+                            | Id | Operation            | Table           | Workers |
+                            ---------------------------------------------------------
+                            |  0 | Group By             |                 |       1 |
+                            |* 1 | └─Filter             |                 |       1 |
+                            |* 2 |   └─Lt Join Sweep    |                 |       1 |
+                            |  3 |     ├─Sort           |                 |       1 |
+                            |  4 |     │ └─Projection   |                 |       1 |
+                            |* 5 |     │   └─Table Scan | telemetry_users |       1 |
+                            |  6 |     └─Sort           |                 |       1 |
+                            |  7 |       └─Projection   |                 |       1 |
+                            |* 8 |         └─Table Scan | telemetry_users |       1 |
+                            ---------------------------------------------------------
+
+                              0 - keys: [a.id]
+                                  values: []
+                              1 - filter: a.created - b.created > 10000000000
+                              2 - condition: a.id = b.id
+                              3 - keys: [created]
+                              4 - columns: [id, created]
+                              5 - filter: event = 101 AND id != '0x05ab1e873d165b00000005743f2c17'
+                              6 - keys: [created]
+                              7 - columns: [id, created]
+                              8 - filter: event = 100
+                            """)
                     .withPlan("""
                             GroupBy vectorized: false
                               keys: [id]
@@ -11422,6 +15583,24 @@ public class SqlParserTest extends AbstractSqlParserTest {
             )
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ----------------------------------------------------
+                            | Id | Operation          | Table        | Workers |
+                            ----------------------------------------------------
+                            |  0 | Projection         |              |       1 |
+                            |* 1 | └─Hash Join        |              |       1 |
+                            |* 2 |   ├─Hash Join      |              |       1 |
+                            |  3 |   │ ├─Table Scan   | orders       |       1 |
+                            |  4 |   │ └─Hash Build   |              |       1 |
+                            |  5 |   │   └─Table Scan | customers    |       1 |
+                            |  6 |   └─Hash Build     |              |       1 |
+                            |  7 |     └─Table Scan   | orderDetails |       1 |
+                            ----------------------------------------------------
+
+                              0 - columns: [o.a, o.b, o.c, c.c AS c1, c.d, c.e, d.b AS b1, d.d AS d1, d.quantity]
+                              1 - condition: o.b = d.b AND c.d = d.d
+                              2 - condition: o.c = c.c
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -11452,6 +15631,22 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection         |       |       1 |
+                            |  1 | └─Cross Join       |       |       1 |
+                            |  2 |   ├─Cross Join     |       |       1 |
+                            |  3 |   │ ├─Table Scan   | tab   |       1 |
+                            |  4 |   │ └─Build        |       |       1 |
+                            |  5 |   │   └─Table Scan | tab   |       1 |
+                            |  6 |   └─Build          |       |       1 |
+                            |  7 |     └─Table Scan   | tab   |       1 |
+                            ---------------------------------------------
+
+                              0 - columns: [x.y, x1.y AS y1, x2.y AS y2]
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Cross Join
@@ -11484,6 +15679,26 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "left"))
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ---------------------------------------------------
+                            | Id | Operation            | Table     | Workers |
+                            ---------------------------------------------------
+                            |  0 | Limit                |           |       1 |
+                            |  1 | └─Projection         |           |       1 |
+                            |* 2 |   └─Hash Join        |           |       1 |
+                            |* 3 |     ├─Table Scan     | customers |       1 |
+                            |  4 |     └─Hash Build     |           |       1 |
+                            |  5 |       └─Projection   |           |       1 |
+                            |* 6 |         └─Table Scan | orders    |       1 |
+                            ---------------------------------------------------
+
+                              0 - limit: 10
+                              1 - columns: [cust.customerId, cust.name, ord.customerId AS customerId1]
+                              2 - condition: cust.customerId = ord.customerId
+                              3 - filter: name ~ 'X'
+                              5 - columns: [customerId]
+                              6 - filter: amount > 100 AND customerId IS NOT NULL
+                            """)
                     .withPlan("""
                             Limit value: 10 skip-rows-max: 0 take-rows-max: 10
                                 SelectedRecord
@@ -11506,6 +15721,26 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "right"))
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ---------------------------------------------------
+                            | Id | Operation            | Table     | Workers |
+                            ---------------------------------------------------
+                            |  0 | Limit                |           |       1 |
+                            |  1 | └─Projection         |           |       1 |
+                            |* 2 |   └─Hash Right Join  |           |       1 |
+                            |* 3 |     ├─Table Scan     | customers |       1 |
+                            |  4 |     └─Hash Build     |           |       1 |
+                            |  5 |       └─Projection   |           |       1 |
+                            |* 6 |         └─Table Scan | orders    |       1 |
+                            ---------------------------------------------------
+
+                              0 - limit: 10
+                              1 - columns: [cust.customerId, cust.name, ord.customerId AS customerId1]
+                              2 - condition: cust.customerId = ord.customerId
+                              3 - filter: name ~ 'X'
+                              5 - columns: [customerId]
+                              6 - filter: amount > 100 AND customerId IS NOT NULL
+                            """)
                     .withPlan("""
                             Limit value: 10 skip-rows-max: 0 take-rows-max: 10
                                 SelectedRecord
@@ -11528,6 +15763,26 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "full"))
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ---------------------------------------------------
+                            | Id | Operation            | Table     | Workers |
+                            ---------------------------------------------------
+                            |  0 | Limit                |           |       1 |
+                            |  1 | └─Projection         |           |       1 |
+                            |* 2 |   └─Hash Right Join  |           |       1 |
+                            |* 3 |     ├─Table Scan     | customers |       1 |
+                            |  4 |     └─Hash Build     |           |       1 |
+                            |  5 |       └─Projection   |           |       1 |
+                            |* 6 |         └─Table Scan | orders    |       1 |
+                            ---------------------------------------------------
+
+                              0 - limit: 10
+                              1 - columns: [cust.customerId, cust.name, ord.customerId AS customerId1]
+                              2 - condition: cust.customerId = ord.customerId
+                              3 - filter: name ~ 'X'
+                              5 - columns: [customerId]
+                              6 - filter: amount > 100 AND customerId IS NOT NULL
+                            """)
                     .withPlan("""
                             Limit value: 10 skip-rows-max: 0 take-rows-max: 10
                                 SelectedRecord
@@ -11564,6 +15819,26 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "left"))
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ---------------------------------------------------
+                            | Id | Operation            | Table     | Workers |
+                            ---------------------------------------------------
+                            |  0 | Limit                |           |       1 |
+                            |  1 | └─Projection         |           |       1 |
+                            |* 2 |   └─Hash Join        |           |       1 |
+                            |* 3 |     ├─Table Scan     | customers |       1 |
+                            |  4 |     └─Hash Build     |           |       1 |
+                            |  5 |       └─Projection   |           |       1 |
+                            |* 6 |         └─Table Scan | orders    |       1 |
+                            ---------------------------------------------------
+
+                              0 - limit: 10
+                              1 - columns: [c.customerId, c.name, o.customerId AS customerId1]
+                              2 - condition: c.customerId = o.customerId
+                              3 - filter: name ~ 'X'
+                              5 - columns: [customerId]
+                              6 - filter: amount > 100 AND customerId IS NOT NULL
+                            """)
                     .withPlan("""
                             Limit value: 10 skip-rows-max: 0 take-rows-max: 10
                                 SelectedRecord
@@ -11586,6 +15861,26 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "right"))
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ---------------------------------------------------
+                            | Id | Operation            | Table     | Workers |
+                            ---------------------------------------------------
+                            |  0 | Limit                |           |       1 |
+                            |  1 | └─Projection         |           |       1 |
+                            |* 2 |   └─Hash Right Join  |           |       1 |
+                            |* 3 |     ├─Table Scan     | customers |       1 |
+                            |  4 |     └─Hash Build     |           |       1 |
+                            |  5 |       └─Projection   |           |       1 |
+                            |* 6 |         └─Table Scan | orders    |       1 |
+                            ---------------------------------------------------
+
+                              0 - limit: 10
+                              1 - columns: [c.customerId, c.name, o.customerId AS customerId1]
+                              2 - condition: c.customerId = o.customerId
+                              3 - filter: name ~ 'X'
+                              5 - columns: [customerId]
+                              6 - filter: amount > 100 AND customerId IS NOT NULL
+                            """)
                     .withPlan("""
                             Limit value: 10 skip-rows-max: 0 take-rows-max: 10
                                 SelectedRecord
@@ -11608,6 +15903,26 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "full"))
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ---------------------------------------------------
+                            | Id | Operation            | Table     | Workers |
+                            ---------------------------------------------------
+                            |  0 | Limit                |           |       1 |
+                            |  1 | └─Projection         |           |       1 |
+                            |* 2 |   └─Hash Right Join  |           |       1 |
+                            |* 3 |     ├─Table Scan     | customers |       1 |
+                            |  4 |     └─Hash Build     |           |       1 |
+                            |  5 |       └─Projection   |           |       1 |
+                            |* 6 |         └─Table Scan | orders    |       1 |
+                            ---------------------------------------------------
+
+                              0 - limit: 10
+                              1 - columns: [c.customerId, c.name, o.customerId AS customerId1]
+                              2 - condition: c.customerId = o.customerId
+                              3 - filter: name ~ 'X'
+                              5 - columns: [customerId]
+                              6 - filter: amount > 100 AND customerId IS NOT NULL
+                            """)
                     .withPlan("""
                             Limit value: 10 skip-rows-max: 0 take-rows-max: 10
                                 SelectedRecord
@@ -11649,6 +15964,37 @@ public class SqlParserTest extends AbstractSqlParserTest {
             )
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -------------------------------------------------------------
+                            |  Id | Operation                  | Table        | Workers |
+                            -------------------------------------------------------------
+                            |   0 | Projection                 |              |       1 |
+                            |*  1 | └─Hash Join                |              |       1 |
+                            |*  2 |   ├─Filter                 |              |       1 |
+                            |*  3 |   │ └─Hash Join            |              |       1 |
+                            |*  4 |   │   ├─Filter             |              |       1 |
+                            |*  5 |   │   │ └─Hash Join        |              |       1 |
+                            |*  6 |   │   │   ├─Hash Join      |              |       1 |
+                            |   7 |   │   │   │ ├─Table Scan   | customers    |       1 |
+                            |   8 |   │   │   │ └─Hash Build   |              |       1 |
+                            |*  9 |   │   │   │   └─Table Scan | orderDetails |       1 |
+                            |  10 |   │   │   └─Hash Build     |              |       1 |
+                            |  11 |   │   │     └─Table Scan   | orders       |       1 |
+                            |  12 |   │   └─Hash Build         |              |       1 |
+                            |  13 |   │     └─Table Scan       | products     |       1 |
+                            |  14 |   └─Hash Build             |              |       1 |
+                            |  15 |     └─Table Scan           | suppliers    |       1 |
+                            -------------------------------------------------------------
+
+                               0 - columns: [customers.customerId, orders.orderId, d.orderId AS orderId1, d.productId, d.quantity, products.productId AS productId1, products.supplier, products.price, suppliers.supplier AS supplier1]
+                               1 - condition: products.supplier = suppliers.supplier
+                               2 - filter: products.price > d.quantity OR d.orderId = orders.orderId
+                               3 - condition: d.productId = products.productId
+                               4 - filter: d.quantity < orders.orderId
+                               5 - condition: d.orderId = orders.orderId
+                               6 - condition: customers.customerId = d.productId
+                               9 - filter: d.productId = d.orderId
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -11693,6 +16039,26 @@ public class SqlParserTest extends AbstractSqlParserTest {
                 "with x as (select rnd_int() a, rnd_symbol(4,4,4,2) s from long_sequence(10)) " +
                         "select * from x x1 join x x2 on (s)"
         )
+                .withBatchPlan("""
+                        --------------------------------------------------------
+                        | Id | Operation             | Table         | Workers |
+                        --------------------------------------------------------
+                        |  0 | Projection            |               |       1 |
+                        |* 1 | └─Hash Join           |               |       1 |
+                        |  2 |   ├─Projection        |               |       1 |
+                        |  3 |   │ └─Function Scan   | long_sequence |       1 |
+                        |  4 |   └─Hash Build        |               |       1 |
+                        |  5 |     └─Projection      |               |       1 |
+                        |  6 |       └─Function Scan | long_sequence |       1 |
+                        --------------------------------------------------------
+
+                          0 - columns: [x1.a, x1.s, x2.a AS a1, x2.s AS s1]
+                          1 - condition: x1.s = x2.s
+                          2 - columns: [rnd_int() AS a, rnd_symbol(4, 4, 4, 2) AS s]
+                          3 - count: 10
+                          5 - columns: [rnd_int() AS a, rnd_symbol(4, 4, 4, 2) AS s]
+                          6 - count: 10
+                        """)
                 .assertsPlan("""
                         SelectedRecord
                             Hash Join
@@ -11724,6 +16090,22 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("select t1.x, t.y from tab1 t1 cross join lateral (select y from tab2 where x = t1.x) t")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection         |       |       1 |
+                            |* 1 | └─Hash Join        |       |       1 |
+                            |  2 |   ├─Table Scan     | tab1  |       1 |
+                            |  3 |   └─Hash Build     |       |       1 |
+                            |  4 |     └─Projection   |       |       1 |
+                            |  5 |       └─Table Scan | tab2  |       1 |
+                            ---------------------------------------------
+
+                              0 - columns: [t1.x, t.y]
+                              1 - condition: t1.x = t.__qdb_outer_ref__0_x
+                              4 - columns: [y, x AS __qdb_outer_ref__0_x]
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -11749,6 +16131,23 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("select t1.x, t.y from tab1 t1 join lateral (select y from tab2 where x = t1.x) t on t.y = t1.x")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection         |       |       1 |
+                            |* 1 | └─Hash Join        |       |       1 |
+                            |  2 |   ├─Table Scan     | tab1  |       1 |
+                            |  3 |   └─Hash Build     |       |       1 |
+                            |  4 |     └─Projection   |       |       1 |
+                            |* 5 |       └─Table Scan | tab2  |       1 |
+                            ---------------------------------------------
+
+                              0 - columns: [t1.x, t.y]
+                              1 - condition: t1.x = t.y
+                              4 - columns: [y]
+                              5 - filter: x = y
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -11776,6 +16175,23 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("select t1.x, t.y from tab1 t1 left join lateral (select y from tab2 where x = t1.x) t on t.y = t1.x")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection         |       |       1 |
+                            |* 1 | └─Hash Left Join   |       |       1 |
+                            |  2 |   ├─Table Scan     | tab1  |       1 |
+                            |  3 |   └─Hash Build     |       |       1 |
+                            |  4 |     └─Projection   |       |       1 |
+                            |* 5 |       └─Table Scan | tab2  |       1 |
+                            ---------------------------------------------
+
+                              0 - columns: [t1.x, t.y]
+                              1 - condition: t1.x = t.y
+                              4 - columns: [y]
+                              5 - filter: x = y
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Left Outer Join Light
@@ -11814,6 +16230,22 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("select t1.x, t.y from tab1 t1, lateral (select y from tab2 where x = t1.x) t")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection         |       |       1 |
+                            |* 1 | └─Hash Join        |       |       1 |
+                            |  2 |   ├─Table Scan     | tab1  |       1 |
+                            |  3 |   └─Hash Build     |       |       1 |
+                            |  4 |     └─Projection   |       |       1 |
+                            |  5 |       └─Table Scan | tab2  |       1 |
+                            ---------------------------------------------
+
+                              0 - columns: [t1.x, t.y]
+                              1 - condition: t1.x = t.__qdb_outer_ref__0_x
+                              4 - columns: [y, x AS __qdb_outer_ref__0_x]
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -11848,6 +16280,18 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE x (a INT, b STRING)");
             assertQuery("select * from x latest by b where b = 'PEHN' and a < 22 and test_match()")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Latest By    |       |       1 |
+                            |* 1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+
+                              0 - keys: [b]
+                              1 - filter: b = 'PEHN' AND a < 22 AND test_match()
+                                  order: backward
+                            """)
                     .withPlan("""
                             LatestByAllFiltered
                                 Row backward scan
@@ -11866,6 +16310,26 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .noLeakCheck()
                     .timestamp("ts")
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            --------------------------------------------------
+                            | Id | Operation      | Table          | Workers |
+                            --------------------------------------------------
+                            |  0 | Sample By      |                |       1 |
+                            |  1 | └─Latest By    |                |       1 |
+                            |  2 |   └─Table Scan | market_updates |       1 |
+                            --------------------------------------------------
+
+                              0 - stride: 1s
+                                  keys: [ts, market_type]
+                                  values: [avg(bid_price)]
+                                  align: first observation
+                              1 - keys: [ts, market_type]
+                                  timestamp: ts
+                              2 - order: ts desc
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .withPlan("""
                             Sample By
                               keys: [ts,market_type]
@@ -11884,6 +16348,22 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab (x INT, y INT, z STRING)");
             assertQuery("select x, y from (select x, y from tab t2 latest by z where x > 100) t1 where y > 0")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |* 1 | └─Filter         |       |       1 |
+                            |  2 |   └─Latest By    |       |       1 |
+                            |* 3 |     └─Table Scan | tab   |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [x, y]
+                              1 - filter: y > 0
+                              2 - keys: [z]
+                              3 - filter: x > 100
+                                  order: backward
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Filter filter: 0<y
@@ -11931,6 +16411,23 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("(positions latest by uuid where time < '2021-05-11T14:00') where uuid = '006cb7c6-e0d5-3fea-87f2-83cf4a75bc28'")
                     .noLeakCheck()
                     .timestamp("time")
+                    .withBatchPlan("""
+                            ----------------------------------------------
+                            | Id | Operation       | Table     | Workers |
+                            ----------------------------------------------
+                            |* 0 | Latest By       |           |       1 |
+                            |* 1 | └─Interval Scan | positions |       1 |
+                            ----------------------------------------------
+
+                              0 - keys: [uuid]
+                                  timestamp: time
+                                  filter: uuid IN ('006cb7c6-e0d5-3fea-87f2-83cf4a75bc28')
+                              1 - intervals: time in [-inf, 2021-05-11T14:00:00Z)
+                                  order: time desc
+
+                            Note
+                              - output ordered by time
+                            """)
                     .withPlan("""
                             Filter filter: uuid='006cb7c6-e0d5-3fea-87f2-83cf4a75bc28'
                                 LatestByDeferredListValuesFiltered
@@ -11949,6 +16446,26 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .noLeakCheck()
                     .timestamp("ts")
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            --------------------------------------------------
+                            | Id | Operation      | Table          | Workers |
+                            --------------------------------------------------
+                            |  0 | Sample By      |                |       1 |
+                            |  1 | └─Latest By    |                |       1 |
+                            |  2 |   └─Table Scan | market_updates |       1 |
+                            --------------------------------------------------
+
+                              0 - stride: 1s
+                                  keys: [ts, market_type]
+                                  values: [avg(bid_price)]
+                                  align: first observation
+                              1 - keys: [market_type, country]
+                                  timestamp: ts
+                              2 - order: ts desc
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .withPlan("""
                             Sample By
                               keys: [ts,market_type]
@@ -11970,6 +16487,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("select * from x latest on ts partition by a")
                     .noLeakCheck()
                     .timestamp("ts")
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Latest By    |       |       1 |
+                            |  1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+
+                              0 - keys: [a]
+                                  timestamp: ts
+                              1 - order: ts desc
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .withPlan("""
                             LatestByAllFiltered
                                 Row backward scan
@@ -11985,6 +16517,23 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab (ts TIMESTAMP, x INT, y INT, z STRING) TIMESTAMP(ts)");
             assertQuery("select x, y from (select x, y from tab t2 where x > 100 latest on ts partition by z) t1 where y > 0")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |* 1 | └─Filter         |       |       1 |
+                            |  2 |   └─Latest By    |       |       1 |
+                            |* 3 |     └─Table Scan | tab   |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [x, y]
+                              1 - filter: y > 0
+                              2 - keys: [z]
+                                  timestamp: ts
+                              3 - filter: x > 100
+                                  order: ts desc
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Filter filter: 0<y
@@ -12004,6 +16553,17 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab (ts TIMESTAMP, x INT, y INT, z STRING) TIMESTAMP(ts)");
             assertQuery("select * from (tab order by ts) latest on ts partition by z")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Latest By    |       |       1 |
+                            |  1 | └─Table Scan | tab   |       1 |
+                            ---------------------------------------
+
+                              0 - keys: [z]
+                                  timestamp: ts
+                            """)
                     .withPlan("""
                             LatestBy light order_by_timestamp: true
                                 PageFrame
@@ -12020,6 +16580,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab (ts TIMESTAMP, another_ts TIMESTAMP, x INT, y INT, z STRING) TIMESTAMP(ts)");
             assertQuery("(tab order by another_ts) latest on another_ts partition by z")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Latest By      |       |       1 |
+                            |  1 | └─Sort         |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+
+                              0 - keys: [z]
+                                  timestamp: another_ts
+                              1 - keys: [another_ts]
+                            """)
                     .withPlan("""
                             LatestBy light order_by_timestamp: true
                                 Encode sort light
@@ -12038,6 +16611,17 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE t1 (ts TIMESTAMP, x INT)");
             assertQuery("(t1 latest by x)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Latest By    |       |       1 |
+                            |  1 | └─Table Scan | t1    |       1 |
+                            ---------------------------------------
+
+                              0 - keys: [x]
+                              1 - order: backward
+                            """)
                     .withPlan("""
                             LatestByAllFiltered
                                 Row backward scan
@@ -12135,6 +16719,22 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("select * from x where b = 'PEHN' and a < 22 and test_match() latest on ts partition by b")
                     .noLeakCheck()
                     .timestamp("ts")
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Latest By    |       |       1 |
+                            |* 1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+
+                              0 - keys: [b]
+                                  timestamp: ts
+                              1 - filter: b = 'PEHN' AND a < 22 AND test_match()
+                                  order: ts desc
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .withPlan("""
                             LatestByAllFiltered
                                 Row backward scan
@@ -12151,6 +16751,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab (ts TIMESTAMP, x INT, y INT, z STRING) TIMESTAMP(ts)");
             assertQuery("select x, ts from (tab order by ts) where x > 0 latest on ts partition by z")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Latest By    |       |       1 |
+                            |* 2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [x, ts]
+                              1 - keys: [z]
+                                  timestamp: ts
+                              2 - filter: x > 0
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 LatestBy light order_by_timestamp: true
@@ -12171,6 +16785,23 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("(positions where time < '2021-05-11T14:00' latest on time partition by uuid) where uuid = '006cb7c6-e0d5-3fea-87f2-83cf4a75bc28'")
                     .noLeakCheck()
                     .timestamp("time")
+                    .withBatchPlan("""
+                            ----------------------------------------------
+                            | Id | Operation       | Table     | Workers |
+                            ----------------------------------------------
+                            |* 0 | Latest By       |           |       1 |
+                            |* 1 | └─Interval Scan | positions |       1 |
+                            ----------------------------------------------
+
+                              0 - keys: [uuid]
+                                  timestamp: time
+                                  filter: uuid IN ('006cb7c6-e0d5-3fea-87f2-83cf4a75bc28')
+                              1 - intervals: time in [-inf, 2021-05-11T14:00:00Z)
+                                  order: time desc
+
+                            Note
+                              - output ordered by time
+                            """)
                     .withPlan("""
                             Filter filter: uuid='006cb7c6-e0d5-3fea-87f2-83cf4a75bc28'
                                 LatestByDeferredListValuesFiltered
@@ -12190,6 +16821,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "left"))
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |* 1 | └─Hash Left Join |       |       1 |
+                            |  2 |   ├─Table Scan   | a     |       1 |
+                            |  3 |   └─Hash Build   |       |       1 |
+                            |  4 |     └─Table Scan | b     |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [a.x]
+                              1 - condition: a.x = b.x
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Left Outer Join Light
@@ -12206,6 +16851,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "right"))
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Projection        |       |       1 |
+                            |* 1 | └─Hash Right Join |       |       1 |
+                            |  2 |   ├─Table Scan    | a     |       1 |
+                            |  3 |   └─Hash Build    |       |       1 |
+                            |  4 |     └─Table Scan  | b     |       1 |
+                            --------------------------------------------
+
+                              0 - columns: [a.x]
+                              1 - condition: a.x = b.x
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Right Outer Join Light
@@ -12222,6 +16881,22 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "full"))
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |* 1 | └─Hash Full Join |       |       1 |
+                            |  2 |   ├─Table Scan   | a     |       1 |
+                            |  3 |   └─Table Scan   | b     |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [a.x]
+                              1 - condition: a.x = b.x
+
+                            Note
+                              - operation 1 builds the input that reports fewer rows when it executes and probes the other
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Full Outer Join Light
@@ -12292,6 +16967,16 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("(t1 limit 5)")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Limit        |       |       1 |
+                            |  1 | └─Table Scan | t1    |       1 |
+                            ---------------------------------------
+
+                              0 - limit: 5
+                            """)
                     .withPlan("""
                             Limit value: 5 skip-rows: 0 take-rows: 0
                                 PageFrame
@@ -12308,6 +16993,15 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE x (x INT, a INT)");
             assertQuery("(x where a > 1) 'b a' where x > 1\n--this is comment")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Table Scan | x     |       1 |
+                            -------------------------------------
+
+                              0 - filter: a > 1 AND x > 1
+                            """)
                     .withPlan("""
                             Async JIT Filter workers: 1
                               filter: (1<a and 1<x)
@@ -12330,6 +17024,15 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             'b a' where x > 1"""
             )
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Table Scan | x     |       1 |
+                            -------------------------------------
+
+                              0 - filter: a > 1 AND x > 1
+                            """)
                     .withPlan("""
                             Async JIT Filter workers: 1
                               filter: (1<a and 1<x)
@@ -12347,6 +17050,15 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE x (x INT, a INT)");
             assertQuery("-- hello, this is a comment\n (x where a > 1) 'b a' where x > 1")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Table Scan | x     |       1 |
+                            -------------------------------------
+
+                              0 - filter: a > 1 AND x > 1
+                            """)
                     .withPlan("""
                             Async JIT Filter workers: 1
                               filter: (1<a and 1<x)
@@ -12366,6 +17078,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("tab1 join tab2 on tab1.x = tab2.y where tab1.x is not null")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |* 1 | └─Hash Join      |       |       1 |
+                            |* 2 |   ├─Table Scan   | tab1  |       1 |
+                            |  3 |   └─Hash Build   |       |       1 |
+                            |  4 |     └─Table Scan | tab2  |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [tab1.ts, tab1.x, tab2.y]
+                              1 - condition: tab1.x = tab2.y
+                              2 - filter: tab1.x IS NOT NULL
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -12392,6 +17119,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("tab1 join tab2 on tab1.x = tab2.y where tab1.x is null")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |* 1 | └─Hash Join      |       |       1 |
+                            |* 2 |   ├─Table Scan   | tab1  |       1 |
+                            |  3 |   └─Hash Build   |       |       1 |
+                            |  4 |     └─Table Scan | tab2  |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [tab1.ts, tab1.x, tab2.y]
+                              1 - condition: tab1.x = tab2.y
+                              2 - filter: tab1.x IS NULL
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -12552,6 +17294,23 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab (ts TIMESTAMP, x INT, z INT) TIMESTAMP(ts)");
             assertQuery("select x, y from (select x,z + x y from tab t2 where x > 100 latest on ts partition by x) t1 where y > 0")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |* 1 | └─Filter         |       |       1 |
+                            |  2 |   └─Latest By    |       |       1 |
+                            |* 3 |     └─Table Scan | tab   |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [x, z + x AS y]
+                              1 - filter: z + x > 0
+                              2 - keys: [x]
+                                  timestamp: ts
+                              3 - filter: x > 100
+                                  order: ts desc
+                            """)
                     .withPlan("""
                             Filter filter: 0<y
                                 VirtualRecord
@@ -12572,6 +17331,24 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE zyzy (ts TIMESTAMP, a INT, b INT, c INT, x INT, y INT, z INT) TIMESTAMP(ts)");
             assertQuery("select a+b*c x, sum(z)+25 ohoh from zyzy where a in (x,y) and b = 10 latest on ts partition by x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |  1 | └─Group By       |       |       1 |
+                            |  2 |   └─Latest By    |       |       1 |
+                            |* 3 |     └─Table Scan | zyzy  |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [x, sum + 25 AS ohoh]
+                              1 - keys: [a + b * c AS x]
+                                  values: [sum(z)]
+                              2 - keys: [x]
+                                  timestamp: ts
+                              3 - filter: a IN (x, y) AND b = 10
+                                  order: ts desc
+                            """)
                     .withPlan("""
                             VirtualRecord
                               functions: [x,sum+25]
@@ -12598,6 +17375,23 @@ public class SqlParserTest extends AbstractSqlParserTest {
                         order by pg_catalog.age(L.transactionid) desc
                         limit 1"""
         )
+                .withBatchPlan("""
+                        ---------------------------------------------------
+                        | Id | Operation             | Table    | Workers |
+                        ---------------------------------------------------
+                        |  0 | Projection            |          |       1 |
+                        |  1 | └─Top K               |          |       1 |
+                        |  2 |   └─Projection        |          |       1 |
+                        |* 3 |     └─Filter          |          |       1 |
+                        |  4 |       └─Function Scan | pg_locks |       1 |
+                        ---------------------------------------------------
+
+                          0 - columns: [transaction_id]
+                          1 - keys: [age desc]
+                              limit: 1
+                          2 - columns: [transactionid::VARCHAR::LONG AS transaction_id, 0 AS age]
+                          3 - filter: transactionid IS NOT NULL
+                        """)
                 .withPlan("""
                         SelectedRecord
                             Encode sort light lo: 1
@@ -12622,6 +17416,25 @@ public class SqlParserTest extends AbstractSqlParserTest {
                         order by pg_catalog.age(transactionid) desc
                         limit 1"""
         )
+                .withBatchPlan("""
+                        -----------------------------------------------------
+                        | Id | Operation               | Table    | Workers |
+                        -----------------------------------------------------
+                        |  0 | Projection              |          |       1 |
+                        |  1 | └─Top K                 |          |       1 |
+                        |  2 |   └─Projection          |          |       1 |
+                        |  3 |     └─Union All         |          |       1 |
+                        |  4 |       ├─Function Scan   | pg_locks |       1 |
+                        |* 5 |       └─Filter          |          |       1 |
+                        |  6 |         └─Function Scan | pg_locks |       1 |
+                        -----------------------------------------------------
+
+                          0 - columns: [locktype, database, relation, page, tuple, virtualxid, transactionid, classid, objid, objsubid, virtualtransaction, pid, mode, granted, fastpath, waitstart]
+                          1 - keys: [age desc]
+                              limit: 1
+                          2 - columns: [locktype, database, relation, page, tuple, virtualxid, transactionid, classid, objid, objsubid, virtualtransaction, pid, mode, granted, fastpath, waitstart, 0 AS age]
+                          5 - filter: transactionid IS NOT NULL
+                        """)
                 .withPlan("""
                         SelectedRecord
                             Encode sort lo: 1
@@ -12646,6 +17459,23 @@ public class SqlParserTest extends AbstractSqlParserTest {
                         order by pg_catalog.age(L.transactionid) desc
                         limit 1"""
         )
+                .withBatchPlan("""
+                        ---------------------------------------------------
+                        | Id | Operation             | Table    | Workers |
+                        ---------------------------------------------------
+                        |  0 | Projection            |          |       1 |
+                        |  1 | └─Top K               |          |       1 |
+                        |  2 |   └─Projection        |          |       1 |
+                        |* 3 |     └─Filter          |          |       1 |
+                        |  4 |       └─Function Scan | pg_locks |       1 |
+                        ---------------------------------------------------
+
+                          0 - columns: [locktype, database, relation, page, tuple, virtualxid, transactionid, classid, objid, objsubid, virtualtransaction, pid, mode, granted, fastpath, waitstart]
+                          1 - keys: [age desc]
+                              limit: 1
+                          2 - columns: [locktype, database, relation, page, tuple, virtualxid, transactionid, classid, objid, objsubid, virtualtransaction, pid, mode, granted, fastpath, waitstart, 0 AS age]
+                          3 - filter: transactionid IS NOT NULL
+                        """)
                 .withPlan("""
                         SelectedRecord
                             Encode sort light lo: 1
@@ -12668,6 +17498,23 @@ public class SqlParserTest extends AbstractSqlParserTest {
                         order by pg_catalog.age(L.transactionid) desc
                         limit 1)"""
         )
+                .withBatchPlan("""
+                        ---------------------------------------------------
+                        | Id | Operation             | Table    | Workers |
+                        ---------------------------------------------------
+                        |  0 | Projection            |          |       1 |
+                        |  1 | └─Top K               |          |       1 |
+                        |  2 |   └─Projection        |          |       1 |
+                        |* 3 |     └─Filter          |          |       1 |
+                        |  4 |       └─Function Scan | pg_locks |       1 |
+                        ---------------------------------------------------
+
+                          0 - columns: [transaction_id + 1 AS column]
+                          1 - keys: [age desc]
+                              limit: 1
+                          2 - columns: [transactionid::VARCHAR::LONG AS transaction_id, 0 AS age]
+                          3 - filter: transactionid IS NOT NULL
+                        """)
                 .withPlan("""
                         VirtualRecord
                           functions: [transaction_id+1]
@@ -12688,6 +17535,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE zyzy (a INT, b INT, c INT, x INT, y INT, z INT)");
             assertQuery("select a+b*c x, sum(z)+25 ohoh from zyzy")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Group By     |       |       1 |
+                            |  2 |   └─Table Scan | zyzy  |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [x, sum + 25 AS ohoh]
+                              1 - keys: [a + b * c AS x]
+                                  values: [sum(z)]
+                            """)
                     .withPlan("""
                             VirtualRecord
                               functions: [x,sum+25]
@@ -12710,6 +17570,17 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE ts (ts TIMESTAMP)");
             assertQuery("select cast(cast((1 + x) / 2 as int) as timestamp) ts from long_sequence(1000)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------------
+                            | Id | Operation       | Table         | Workers |
+                            --------------------------------------------------
+                            |  0 | Projection      |               |       1 |
+                            |  1 | └─Function Scan | long_sequence |       1 |
+                            --------------------------------------------------
+
+                              0 - columns: [((1 + x) / 2)::INT::TIMESTAMP AS ts]
+                              1 - count: 1000
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [1+x/2::int::timestamp]
@@ -12746,6 +17617,58 @@ public class SqlParserTest extends AbstractSqlParserTest {
             )
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ---------------------------------------------------------------
+                            |  Id | Operation                    | Table        | Workers |
+                            ---------------------------------------------------------------
+                            |   0 | Projection                   |              |       1 |
+                            |   1 | └─Cross Join                 |              |       1 |
+                            |   2 |   ├─Projection               |              |       1 |
+                            |*  3 |   │ └─Hash Join              |              |       1 |
+                            |*  4 |   │   ├─Hash Join            |              |       1 |
+                            |*  5 |   │   │ ├─Hash Join          |              |       1 |
+                            |*  6 |   │   │ │ ├─Hash Join        |              |       1 |
+                            |*  7 |   │   │ │ │ ├─Table Scan     | orders       |       1 |
+                            |   8 |   │   │ │ │ └─Hash Build     |              |       1 |
+                            |*  9 |   │   │ │ │   └─Table Scan   | orderDetails |       1 |
+                            |  10 |   │   │ │ └─Hash Build       |              |       1 |
+                            |  11 |   │   │ │   └─Table Scan     | customers    |       1 |
+                            |  12 |   │   │ └─Hash Build         |              |       1 |
+                            |  13 |   │   │   └─Table Scan       | products     |       1 |
+                            |  14 |   │   └─Hash Build           |              |       1 |
+                            |  15 |   │     └─Table Scan         | suppliers    |       1 |
+                            |  16 |   └─Build                    |              |       1 |
+                            |  17 |     └─Projection             |              |       1 |
+                            |* 18 |       └─Hash Join            |              |       1 |
+                            |* 19 |         ├─Hash Join          |              |       1 |
+                            |* 20 |         │ ├─Hash Join        |              |       1 |
+                            |* 21 |         │ │ ├─Hash Join      |              |       1 |
+                            |  22 |         │ │ │ ├─Table Scan   | orders       |       1 |
+                            |  23 |         │ │ │ └─Hash Build   |              |       1 |
+                            |  24 |         │ │ │   └─Table Scan | customers    |       1 |
+                            |  25 |         │ │ └─Hash Build     |              |       1 |
+                            |* 26 |         │ │   └─Table Scan   | orderDetails |       1 |
+                            |  27 |         │ └─Hash Build       |              |       1 |
+                            |  28 |         │   └─Table Scan     | suppliers    |       1 |
+                            |  29 |         └─Hash Build         |              |       1 |
+                            |  30 |           └─Table Scan       | products     |       1 |
+                            ---------------------------------------------------------------
+
+                               0 - columns: [x.orderId, x.productId, y.orderId AS orderId1, y.customerId, y.customerId1, y.orderId1 AS orderId11, y.productId AS productId1, y.supplier, y.productId1 AS productId11, y.supplier1]
+                               2 - columns: [orders.orderId, products.productId]
+                               3 - condition: products.supplier = suppliers.supplier
+                               4 - condition: d.productId = products.productId
+                               5 - condition: orders.customerId = customers.customerId
+                               6 - condition: orders.customerId = d.orderId
+                               7 - filter: orders.orderId = orders.customerId
+                               9 - filter: d.productId = d.orderId
+                              17 - columns: [orders.orderId, orders.customerId, customers.customerId AS customerId1, d.orderId AS orderId1, d.productId, suppliers.supplier, products.productId AS productId1, products.supplier AS supplier1]
+                              18 - condition: suppliers.supplier = products.supplier AND orders.orderId = products.productId
+                              19 - condition: orders.orderId = suppliers.supplier
+                              20 - condition: orders.orderId = d.productId
+                              21 - condition: orders.customerId = customers.customerId
+                              26 - filter: d.orderId = d.productId
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Cross Join
@@ -12858,6 +17781,22 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("select day(ts), isin, last(start_price) from xetra where isin='DE000A0KRJS4' sample by 1d align to first observation")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Sample By    |       |       1 |
+                            |* 2 |   └─Table Scan | xetra |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [day(ts), isin, last]
+                              1 - stride: 1d
+                                  keys: [ts, isin]
+                                  values: [last(start_price)]
+                                  align: first observation
+                              2 - filter: isin = 'DE000A0KRJS4'
+                            """)
                     .withPlan("""
                             VirtualRecord
                               functions: [day(ts),isin,last]
@@ -12874,6 +17813,22 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("select day(ts), isin, last(start_price) from xetra where isin='DE000A0KRJS4' sample by 1d")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ----------------------------------------------
+                            | Id | Operation           | Table | Workers |
+                            ----------------------------------------------
+                            |  0 | Projection          |       |       1 |
+                            |  1 | └─Projection        |       |       1 |
+                            |  2 |   └─Stream Group By |       |       1 |
+                            |* 3 |     └─Table Scan    | xetra |       1 |
+                            ----------------------------------------------
+
+                              0 - columns: [day, isin, last]
+                              1 - columns: [day(ts), isin, last, ts]
+                              2 - keys: [timestamp_floor_utc('1d', ts, null, '00:00', null) AS ts, isin]
+                                  values: [last(start_price)]
+                              3 - filter: isin = 'DE000A0KRJS4'
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 VirtualRecord
@@ -12892,6 +17847,22 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("select day(ts), isin, last(start_price) from xetra where isin='DE000A0KRJS4' sample by 1d align to calendar")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ----------------------------------------------
+                            | Id | Operation           | Table | Workers |
+                            ----------------------------------------------
+                            |  0 | Projection          |       |       1 |
+                            |  1 | └─Projection        |       |       1 |
+                            |  2 |   └─Stream Group By |       |       1 |
+                            |* 3 |     └─Table Scan    | xetra |       1 |
+                            ----------------------------------------------
+
+                              0 - columns: [day, isin, last]
+                              1 - columns: [day(ts), isin, last, ts]
+                              2 - keys: [timestamp_floor_utc('1d', ts, null, '00:00', null) AS ts, isin]
+                                  values: [last(start_price)]
+                              3 - filter: isin = 'DE000A0KRJS4'
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 VirtualRecord
@@ -12928,6 +17899,18 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE x (sym SYMBOL, bid INT, ask INT, ts TIMESTAMP) TIMESTAMP(ts)");
             assertQuery("select sym, avg(bid) avgBid from x where sym in ('AA', 'BB' ) group by sym")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |* 1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+
+                              0 - keys: [sym]
+                                  values: [avg(bid) AS avgBid]
+                              1 - filter: sym IN ('AA', 'BB')
+                            """)
                     .withPlan("""
                             Async JIT Group By workers: 1
                               keys: [sym]
@@ -12947,6 +17930,17 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE x (sym SYMBOL, bid INT, ask INT, ts TIMESTAMP) TIMESTAMP(ts)");
             assertQuery("select sym, avg(bid) avgBid from x group by sym")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |  1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+
+                              0 - keys: [sym]
+                                  values: [avg(bid) AS avgBid]
+                            """)
                     .withPlan("""
                             GroupBy vectorized: true workers: 1
                               keys: [sym]
@@ -12982,6 +17976,15 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE trades (timestamp TIMESTAMP)");
             assertQuery("SELECT * FROM trades WHERE timestamp NOT IN '2015-01-02'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------
+                            | Id | Operation  | Table  | Workers |
+                            --------------------------------------
+                            |* 0 | Table Scan | trades |       1 |
+                            --------------------------------------
+
+                              0 - filter: timestamp NOT IN ('2015-01-02')
+                            """)
                     .withPlan("""
                             Async JIT Filter workers: 1
                               filter: not (timestamp in [1420156800000000,1420243199999999])
@@ -12992,6 +17995,15 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .returns("timestamp\n");
             assertQuery("select * from trades where timestamp not in '2015-01-02'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------
+                            | Id | Operation  | Table  | Workers |
+                            --------------------------------------
+                            |* 0 | Table Scan | trades |       1 |
+                            --------------------------------------
+
+                              0 - filter: timestamp NOT IN ('2015-01-02')
+                            """)
                     .withPlan("""
                             Async JIT Filter workers: 1
                               filter: not (timestamp in [1420156800000000,1420243199999999])
@@ -13009,6 +18021,18 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab (a INT)");
             assertQuery("(select distinct a from tab) where a = 10")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |* 1 | └─Table Scan | tab   |       1 |
+                            ---------------------------------------
+
+                              0 - keys: [a]
+                                  values: []
+                              1 - filter: a = 10
+                            """)
                     .withPlan("""
                             Async JIT Group By workers: 1
                               keys: [a]
@@ -13047,6 +18071,18 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("select y z  from tab order by z desc, x")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Sort         |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [y AS z]
+                              1 - keys: [y desc, x]
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Encode sort light
@@ -13067,6 +18103,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | xyz   |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [a, b, sum]
+                              1 - functions: [sum(c)]
+                                  partition by: [b]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .withPlan("""
                             Window
                               functions: [sum(c) over (partition by [b] rows between unbounded preceding and current row)]
@@ -13086,6 +18137,23 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Limit            |       |       1 |
+                            |  1 | └─Projection     |       |       1 |
+                            |  2 |   └─Window       |       |       1 |
+                            |  3 |     └─Table Scan | xyz   |       1 |
+                            -------------------------------------------
+
+                              0 - limit: 200
+                              1 - columns: [a, b, sum]
+                              2 - functions: [sum(c)]
+                                  partition by: [b]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .withPlan("""
                             Limit value: 200 skip-rows: 0 take-rows: 0
                                 Window
@@ -13107,6 +18175,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | xyz   |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [a, b, row_number]
+                              1 - functions: [row_number()]
+                                  partition by: [b]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .withPlan("""
                             Window
                               functions: [row_number() over (partition by [b])]
@@ -13124,6 +18207,15 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab (a INT, b INT)");
             assertQuery("select a, b from tab where not (a = b and b = a)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Table Scan | tab   |       1 |
+                            -------------------------------------
+
+                              0 - filter: a != b OR b != a
+                            """)
                     .withPlan("""
                             Async JIT Filter workers: 1
                               filter: (a!=b or b!=a)
@@ -13141,6 +18233,15 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab (a INT, b INT)");
             assertQuery("select a, b from tab where not (a = b)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Table Scan | tab   |       1 |
+                            -------------------------------------
+
+                              0 - filter: a != b
+                            """)
                     .withPlan("""
                             Async JIT Filter workers: 1
                               filter: a!=b
@@ -13158,6 +18259,15 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab (a INT, b INT)");
             assertQuery("select a, b from tab where not (a > b)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Table Scan | tab   |       1 |
+                            -------------------------------------
+
+                              0 - filter: NOT a > b
+                            """)
                     .withPlan("""
                             Async JIT Filter workers: 1
                               filter: not (b<a)
@@ -13175,6 +18285,15 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab (a INT, b INT)");
             assertQuery("select a, b from tab where not (a >= b)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Table Scan | tab   |       1 |
+                            -------------------------------------
+
+                              0 - filter: NOT a >= b
+                            """)
                     .withPlan("""
                             Async JIT Filter workers: 1
                               filter: not (a>=b)
@@ -13200,6 +18319,18 @@ public class SqlParserTest extends AbstractSqlParserTest {
             )
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Union All    |       |       1 |
+                            |* 1 | ├─Table Scan | t1    |       1 |
+                            |* 2 | └─Table Scan | t2    |       1 |
+                            ---------------------------------------
+
+                              1 - filter: a != b
+                              2 - filter: a != b
+                            """)
                     .withPlan("""
                             Union All
                                 Async JIT Filter workers: 1
@@ -13223,6 +18354,15 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab (a INT, b INT)");
             assertQuery("select a, b from tab where not (a < b)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Table Scan | tab   |       1 |
+                            -------------------------------------
+
+                              0 - filter: NOT a < b
+                            """)
                     .withPlan("""
                             Async JIT Filter workers: 1
                               filter: not (a<b)
@@ -13240,6 +18380,15 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab (a INT, b INT)");
             assertQuery("select a, b from tab where not (a <= b)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Table Scan | tab   |       1 |
+                            -------------------------------------
+
+                              0 - filter: NOT a <= b
+                            """)
                     .withPlan("""
                             Async JIT Filter workers: 1
                               filter: not (b>=a)
@@ -13257,6 +18406,15 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab (a BOOLEAN, b BOOLEAN)");
             assertQuery("select a, b from tab where not (a)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Table Scan | tab   |       1 |
+                            -------------------------------------
+
+                              0 - filter: NOT a
+                            """)
                     .withPlan("""
                             Async JIT Filter workers: 1
                               filter: not (a)
@@ -13274,6 +18432,15 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab (a BOOLEAN, b BOOLEAN)");
             assertQuery("select a, b from tab where not (a or b = a)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Table Scan | tab   |       1 |
+                            -------------------------------------
+
+                              0 - filter: NOT a AND b != a
+                            """)
                     .withPlan("""
                             Async JIT Filter workers: 1
                               filter: (not (a) and b!=a)
@@ -13291,6 +18458,15 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab (a INT, b INT)");
             assertQuery("select a, b from tab where not (a != b)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Table Scan | tab   |       1 |
+                            -------------------------------------
+
+                              0 - filter: a = b
+                            """)
                     .withPlan("""
                             Async JIT Filter workers: 1
                               filter: a=b
@@ -13308,6 +18484,15 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab (a INT, b INT)");
             assertQuery("select a, b from tab where not(not (a != b))")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Table Scan | tab   |       1 |
+                            -------------------------------------
+
+                              0 - filter: a != b
+                            """)
                     .withPlan("""
                             Async JIT Filter workers: 1
                               filter: a!=b
@@ -13325,6 +18510,15 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab (a INT, b INT)");
             assertQuery("select a, b from tab where not (a = b or b = a)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Table Scan | tab   |       1 |
+                            -------------------------------------
+
+                              0 - filter: a != b AND b != a
+                            """)
                     .withPlan("""
                             Async JIT Filter workers: 1
                               filter: (a!=b and b!=a)
@@ -13342,6 +18536,15 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab (a BOOLEAN, b BOOLEAN)");
             assertQuery("select a, b from tab where not (a or b)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Table Scan | tab   |       1 |
+                            -------------------------------------
+
+                              0 - filter: NOT a AND NOT b
+                            """)
                     .withPlan("""
                             Async JIT Filter workers: 1
                               filter: (not (a) and not (b))
@@ -13360,6 +18563,22 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("tab t2 where x > 100 latest on ts partition by x")
                     .noLeakCheck()
                     .timestamp("ts")
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Latest By    |       |       1 |
+                            |* 1 | └─Table Scan | tab   |       1 |
+                            ---------------------------------------
+
+                              0 - keys: [x]
+                                  timestamp: ts
+                              1 - filter: x > 100
+                                  order: ts desc
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .withPlan("""
                             LatestByAllFiltered
                               jit: true
@@ -13378,6 +18597,18 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("select x,y from tab order by x,y,z")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Sort         |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [x, y]
+                              1 - keys: [x, y, z]
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Encode sort light
@@ -13407,6 +18638,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab (a INT, b INT)");
             assertQuery("select a, sum(b) b from tab order by b")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Group By     |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+
+                              0 - keys: [b]
+                              1 - keys: [a]
+                                  values: [sum(b) AS b]
+                            """)
                     .withPlan("""
                             Encode sort light
                               keys: [b]
@@ -13427,6 +18671,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab (a INT, b INT)");
             assertQuery("select a, sum(b) b from tab order by a")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Group By     |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+
+                              0 - keys: [a]
+                              1 - keys: [a]
+                                  values: [sum(b) AS b]
+                            """)
                     .withPlan("""
                             Encode sort light
                               keys: [a]
@@ -13447,6 +18704,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab (a INT, b INT)");
             assertQuery("select a, sum(b) b from tab order by tab.a")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Group By     |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+
+                              0 - keys: [a]
+                              1 - keys: [a]
+                                  values: [sum(b) AS b]
+                            """)
                     .withPlan("""
                             Encode sort light
                               keys: [a]
@@ -13467,6 +18737,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab (a INT, b INT)");
             assertQuery("select a, max(b) x from tab order by x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Group By     |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+
+                              0 - keys: [x]
+                              1 - keys: [a]
+                                  values: [max(b) AS x]
+                            """)
                     .withPlan("""
                             Encode sort light
                               keys: [x]
@@ -13498,6 +18781,16 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("select y from tab order by tab.y")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Sort         |       |       1 |
+                            |  1 | └─Table Scan | tab   |       1 |
+                            ---------------------------------------
+
+                              0 - keys: [y]
+                            """)
                     .withPlan("""
                             Encode sort light
                               keys: [y]
@@ -13516,6 +18809,18 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("select y+x z from tab order by z")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+
+                              0 - keys: [z]
+                              1 - columns: [y + x AS z]
+                            """)
                     .withPlan("""
                             Encode sort light
                               keys: [z]
@@ -13536,6 +18841,23 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab2 (x INT, y INT, z INT, s STRING)");
             assertQuery("select a.x, b.y, b.s from (select x,z from tab1 where x = 'Z' order by x) a join (tab2 where s ~ 'K') b on a.z=b.z order by b.s")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Sort               |       |       1 |
+                            |  1 | └─Projection       |       |       1 |
+                            |* 2 |   └─Hash Join      |       |       1 |
+                            |  3 |     ├─Empty Scan   | tab1  |       1 |
+                            |  4 |     └─Hash Build   |       |       1 |
+                            |* 5 |       └─Table Scan | tab2  |       1 |
+                            ---------------------------------------------
+
+                              0 - keys: [s]
+                              1 - columns: [a.x, b.y, b.s]
+                              2 - condition: a.z = b.z
+                              5 - filter: s ~ 'K'
+                            """)
                     .withPlan("""
                             Encode sort
                               keys: [s]
@@ -13562,6 +18884,27 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("select a.x, b.y from (select x,z from tab1 where x = 'Z' order by p) a join (tab2 where s ~ 'K') b on a.z=b.z")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection         |       |       1 |
+                            |* 1 | └─Hash Join        |       |       1 |
+                            |  2 |   ├─Projection     |       |       1 |
+                            |  3 |   │ └─Sort         |       |       1 |
+                            |  4 |   │   └─Empty Scan | tab1  |       1 |
+                            |  5 |   └─Hash Build     |       |       1 |
+                            |  6 |     └─Projection   |       |       1 |
+                            |* 7 |       └─Table Scan | tab2  |       1 |
+                            ---------------------------------------------
+
+                              0 - columns: [a.x, b.y]
+                              1 - condition: a.z = b.z
+                              2 - columns: [x, z]
+                              3 - keys: [p]
+                              6 - columns: [y, z]
+                              7 - filter: s ~ 'K'
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -13604,6 +18947,22 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab2 (x INT, y INT, z INT, s INT)");
             assertQuery("select a.x, b.y, b.s from tab1 a join tab2 b on a.z = b.z order by b.s")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Sort               |       |       1 |
+                            |  1 | └─Projection       |       |       1 |
+                            |* 2 |   └─Hash Join      |       |       1 |
+                            |  3 |     ├─Table Scan   | tab1  |       1 |
+                            |  4 |     └─Hash Build   |       |       1 |
+                            |  5 |       └─Table Scan | tab2  |       1 |
+                            ---------------------------------------------
+
+                              0 - keys: [s]
+                              1 - columns: [a.x, b.y, b.s]
+                              2 - condition: a.z = b.z
+                            """)
                     .withPlan("""
                             Encode sort
                               keys: [s]
@@ -13631,6 +18990,18 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("select y z, x from tab order by z desc nulls last, x nulls first")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Sort         |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [y AS z, x]
+                              1 - keys: [y desc, x]
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Encode sort light
@@ -13649,6 +19020,18 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("select y z, x from tab order by z desc nulls first, x nulls last")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Sort         |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [y AS z, x]
+                              1 - keys: [y desc nulls first, x nulls last]
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Encode sort light
@@ -13674,6 +19057,18 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("select y z, x from tab order by z desc, x")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Sort         |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [y AS z, x]
+                              1 - keys: [y desc, x]
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Encode sort light
@@ -13693,6 +19088,18 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("select y from tab order by x")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Sort         |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [y]
+                              1 - keys: [x]
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Encode sort light
@@ -13712,6 +19119,18 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("select 2*y+x, 3/x xx from tab order by xx")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+
+                              0 - keys: [xx]
+                              1 - columns: [2 * y + x AS column, 3 / x AS xx]
+                            """)
                     .withPlan("""
                             Encode sort light
                               keys: [xx]
@@ -13731,6 +19150,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab (x DOUBLE, y INT)");
             assertQuery("select x, sum(2*y+x) + sum(3/x) z from tab order by z asc")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Sort             |       |       1 |
+                            |  1 | └─Projection     |       |       1 |
+                            |  2 |   └─Group By     |       |       1 |
+                            |  3 |     └─Table Scan | tab   |       1 |
+                            -------------------------------------------
+
+                              0 - keys: [z]
+                              1 - columns: [x, sum1 + sum AS z]
+                              2 - keys: [x]
+                                  values: [sum(3 / x), sum(2 * y + x) AS sum1]
+                            """)
                     .withPlan("""
                             Encode sort light
                               keys: [z]
@@ -13755,6 +19189,18 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("select y z from tab order by z")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Sort         |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [y AS z]
+                              1 - keys: [y]
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Encode sort light
@@ -13774,6 +19220,16 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("select x,y from tab order by 2,1")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Sort         |       |       1 |
+                            |  1 | └─Table Scan | tab   |       1 |
+                            ---------------------------------------
+
+                              0 - keys: [y, x]
+                            """)
                     .withPlan("""
                             Encode sort light
                               keys: [y, x]
@@ -13792,6 +19248,18 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("select x c1, y c2 from tab order by 2,1")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Sort         |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [x AS c1, y AS c2]
+                              1 - keys: [y, x]
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Encode sort light
@@ -13824,6 +19292,16 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("tab order by 3 desc,1")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Sort         |       |       1 |
+                            |  1 | └─Table Scan | tab   |       1 |
+                            ---------------------------------------
+
+                              0 - keys: [z desc, x]
+                            """)
                     .withPlan("""
                             Encode sort light
                               keys: [z desc, x]
@@ -13869,6 +19347,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab (x INT, y INT)");
             assertQuery("select x, y, count() from tab order by 3,2,1")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Group By     |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+
+                              0 - keys: [count, y, x]
+                              1 - keys: [x, y]
+                                  values: [count()]
+                            """)
                     .withPlan("""
                             Encode sort light
                               keys: [count, y, x]
@@ -13890,6 +19381,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab (x INT, y INT)");
             assertQuery("select x c1, y c2, count() c3 from tab order by 3,2,1")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Group By     |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+
+                              0 - keys: [c3, c2, c1]
+                              1 - keys: [x AS c1, y AS c2]
+                                  values: [count() AS c3]
+                            """)
                     .withPlan("""
                             Encode sort light
                               keys: [c3, c2, c1]
@@ -13912,6 +19416,18 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("select x c1, y c2, x+y c3 from tab order by 3,2,1")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+
+                              0 - keys: [c3, c2, c1]
+                              1 - columns: [x AS c1, y AS c2, x + y AS c3]
+                            """)
                     .withPlan("""
                             Encode sort light
                               keys: [c3, c2, c1]
@@ -13932,6 +19448,18 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("select x, y, x+y from tab order by 3,2,1")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+
+                              0 - keys: [column, y, x]
+                              1 - columns: [x, y, x + y AS column]
+                            """)
                     .withPlan("""
                             Encode sort light
                               keys: [column, y, x]
@@ -13980,6 +19508,56 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             """
             )
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------------------------------
+                            |  Id | Operation                      | Table          | Workers |
+                            -------------------------------------------------------------------
+                            |   0 | Projection                     |                |       1 |
+                            |   1 | └─Sort                         |                |       1 |
+                            |   2 |   └─Projection                 |                |       1 |
+                            |*  3 |     └─Hash Join                |                |       1 |
+                            |*  4 |       ├─Hash Anti Join         |                |       1 |
+                            |   5 |       │ ├─Group By             |                |       1 |
+                            |   6 |       │ │ └─Projection         |                |       1 |
+                            |*  7 |       │ │   └─Filter           |                |       1 |
+                            |   8 |       │ │     └─Latest By      |                |       1 |
+                            |   9 |       │ │       └─Table Scan   | contact_events |       1 |
+                            |  10 |       │ └─Hash Build           |                |       1 |
+                            |  11 |       │   └─Projection         |                |       1 |
+                            |  12 |       │     └─Projection       |                |       1 |
+                            |* 13 |       │       └─Filter         |                |       1 |
+                            |  14 |       │         └─Latest By    |                |       1 |
+                            |  15 |       │           └─Table Scan | contacts       |       1 |
+                            |  16 |       └─Hash Build             |                |       1 |
+                            |  17 |         └─Latest By            |                |       1 |
+                            |  18 |           └─Table Scan         | contacts       |       1 |
+                            -------------------------------------------------------------------
+
+                               0 - columns: [id, customName, name, email, country_name, country_code, city, region, emoji_flag, latitude, longitude, isNotReal, notRealType]
+                               1 - keys: [timestamp desc]
+                               2 - columns: [C.contactId AS id, contactlist.customName, contactlist.name, contactlist.email, contactlist.country_name, contactlist.country_code, contactlist.city, contactlist.region, contactlist.emoji_flag, contactlist.latitude, contactlist.longitude, contactlist.isNotReal, contactlist.notRealType, contactlist.timestamp]
+                               3 - condition: C.contactId = contactlist._id
+                               4 - condition: contactId = right.contactId
+                               5 - keys: [contactId]
+                                   values: []
+                               6 - columns: [contactId, timestamp]
+                               7 - filter: groupId = 'qIqlX6qESMtTQXikQA46'
+                               8 - keys: [contactId]
+                                   timestamp: timestamp
+                               9 - order: timestamp desc
+                              11 - columns: [_id AS contactId]
+                              12 - columns: [_id, timestamp]
+                              13 - filter: notRealType = 'bot'
+                              14 - keys: [_id]
+                                   timestamp: timestamp
+                              15 - order: timestamp desc
+                              17 - keys: [_id]
+                                   timestamp: timestamp
+                              18 - order: timestamp desc
+
+                            Note
+                              - operation 10 keeps the keys of its rows
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Encode sort
@@ -14013,6 +19591,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab (x INT, y INT)");
             assertQuery("select x c1, y c2, count() c3 from tab order by c3,c2,c1")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Group By     |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+
+                              0 - keys: [c3, c2, c1]
+                              1 - keys: [x AS c1, y AS c2]
+                                  values: [count() AS c3]
+                            """)
                     .withPlan("""
                             Encode sort light
                               keys: [c3, c2, c1]
@@ -14035,6 +19626,18 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("select x c1, y c2, x+y c3 from tab order by c3,c2,c1")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+
+                              0 - keys: [c3, c2, c1]
+                              1 - columns: [x AS c1, y AS c2, x + y AS c3]
+                            """)
                     .withPlan("""
                             Encode sort light
                               keys: [c3, c2, c1]
@@ -14061,6 +19664,22 @@ public class SqlParserTest extends AbstractSqlParserTest {
             )
                     .noLeakCheck()
                     .timestamp("pickup_datetime")
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Latest By       |       |       1 |
+                            |* 1 | └─Interval Scan | trips |       1 |
+                            ------------------------------------------
+
+                              0 - keys: [vendor_id]
+                                  timestamp: pickup_datetime
+                              1 - intervals: pickup_datetime in [-inf, 2009-01-01T00:02:19Z)
+                                  order: pickup_datetime desc
+
+                            Note
+                              - output ordered by pickup_datetime
+                            """)
                     .withPlan("""
                             LatestByDeferredListValuesFiltered
                                 Interval backward scan on: trips
@@ -14083,6 +19702,22 @@ public class SqlParserTest extends AbstractSqlParserTest {
             )
                     .noLeakCheck()
                     .timestamp("pickup_datetime")
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Latest By       |       |       1 |
+                            |* 1 | └─Interval Scan | trips |       1 |
+                            ------------------------------------------
+
+                              0 - keys: [vendor_id]
+                                  timestamp: pickup_datetime
+                              1 - intervals: pickup_datetime in [-inf, 2009-01-01T00:02:19Z)
+                                  order: pickup_datetime desc
+
+                            Note
+                              - output ordered by pickup_datetime
+                            """)
                     .withPlan("""
                             LatestByDeferredListValuesFiltered
                                 Interval backward scan on: trips
@@ -14098,6 +19733,23 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab (a INT, b INT, t TIMESTAMP)");
             assertQuery("select a, sum(b) from (tab order by t) timestamp(t) sample by 2m align to first observation order by a")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Sort             |       |       1 |
+                            |  1 | └─Sample By      |       |       1 |
+                            |  2 |   └─Sort         |       |       1 |
+                            |  3 |     └─Table Scan | tab   |       1 |
+                            -------------------------------------------
+
+                              0 - keys: [a]
+                              1 - stride: 2m
+                                  keys: [a]
+                                  values: [sum(b)]
+                                  align: first observation
+                              2 - keys: [t]
+                            """)
                     .withPlan("""
                             Encode sort
                               keys: [a]
@@ -14113,6 +19765,23 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .returns("a\tsum\n");
             assertQuery("select a, sum(b) from (tab order by t) timestamp(t) sample by 2m order by a")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------
+                            | Id | Operation           | Table | Workers |
+                            ----------------------------------------------
+                            |  0 | Sort                |       |       1 |
+                            |  1 | └─Projection        |       |       1 |
+                            |  2 |   └─Stream Group By |       |       1 |
+                            |  3 |     └─Sort          |       |       1 |
+                            |  4 |       └─Table Scan  | tab   |       1 |
+                            ----------------------------------------------
+
+                              0 - keys: [a]
+                              1 - columns: [a, sum]
+                              2 - keys: [a, timestamp_floor_utc('2m', t, null, '00:00', null) AS t]
+                                  values: [sum(b)]
+                              3 - keys: [t]
+                            """)
                     .withPlan("""
                             Encode sort
                               keys: [a]
@@ -14131,6 +19800,23 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .returns("a\tsum\n");
             assertQuery("select a, sum(b) from (tab order by t) timestamp(t) sample by 2m align to calendar order by a")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------
+                            | Id | Operation           | Table | Workers |
+                            ----------------------------------------------
+                            |  0 | Sort                |       |       1 |
+                            |  1 | └─Projection        |       |       1 |
+                            |  2 |   └─Stream Group By |       |       1 |
+                            |  3 |     └─Sort          |       |       1 |
+                            |  4 |       └─Table Scan  | tab   |       1 |
+                            ----------------------------------------------
+
+                              0 - keys: [a]
+                              1 - columns: [a, sum]
+                              2 - keys: [a, timestamp_floor_utc('2m', t, null, '00:00', null) AS t]
+                                  values: [sum(b)]
+                              3 - keys: [t]
+                            """)
                     .withPlan("""
                             Encode sort
                               keys: [a]
@@ -14149,6 +19835,23 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .returns("a\tsum\n");
             assertQuery("select a, sum(b) from (tab order by t) timestamp(t) sample by 2m align to calendar time zone 'Europe/Paris' order by a")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------
+                            | Id | Operation           | Table | Workers |
+                            ----------------------------------------------
+                            |  0 | Sort                |       |       1 |
+                            |  1 | └─Projection        |       |       1 |
+                            |  2 |   └─Stream Group By |       |       1 |
+                            |  3 |     └─Sort          |       |       1 |
+                            |  4 |       └─Table Scan  | tab   |       1 |
+                            ----------------------------------------------
+
+                              0 - keys: [a]
+                              1 - columns: [a, sum]
+                              2 - keys: [a, timestamp_floor_utc('2m', t, null, '00:00', 'Europe/Paris') AS t]
+                                  values: [sum(b)]
+                              3 - keys: [t]
+                            """)
                     .withPlan("""
                             Encode sort
                               keys: [a]
@@ -14167,6 +19870,23 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .returns("a\tsum\n");
             assertQuery("select a, sum(b) from (tab order by t) timestamp(t) sample by 2m align to calendar time zone 'Europe/Paris' order by 1 desc")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------
+                            | Id | Operation           | Table | Workers |
+                            ----------------------------------------------
+                            |  0 | Sort                |       |       1 |
+                            |  1 | └─Projection        |       |       1 |
+                            |  2 |   └─Stream Group By |       |       1 |
+                            |  3 |     └─Sort          |       |       1 |
+                            |  4 |       └─Table Scan  | tab   |       1 |
+                            ----------------------------------------------
+
+                              0 - keys: [a desc]
+                              1 - columns: [a, sum]
+                              2 - keys: [a, timestamp_floor_utc('2m', t, null, '00:00', 'Europe/Paris') AS t]
+                                  values: [sum(b)]
+                              3 - keys: [t]
+                            """)
                     .withPlan("""
                             Encode sort
                               keys: [a desc]
@@ -14185,6 +19905,23 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .returns("a\tsum\n");
             assertQuery("select 10*a as a10, sum(b) from (tab order by t) timestamp(t) sample by 2m align to calendar time zone 'Europe/Paris' order by a10")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------
+                            | Id | Operation           | Table | Workers |
+                            ----------------------------------------------
+                            |  0 | Sort                |       |       1 |
+                            |  1 | └─Projection        |       |       1 |
+                            |  2 |   └─Stream Group By |       |       1 |
+                            |  3 |     └─Sort          |       |       1 |
+                            |  4 |       └─Table Scan  | tab   |       1 |
+                            ----------------------------------------------
+
+                              0 - keys: [a10]
+                              1 - columns: [a10, sum]
+                              2 - keys: [10 * a AS a10, timestamp_floor_utc('2m', t, null, '00:00', 'Europe/Paris') AS t]
+                                  values: [sum(b)]
+                              3 - keys: [t]
+                            """)
                     .withPlan("""
                             Encode sort
                               keys: [a10]
@@ -14203,6 +19940,23 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .returns("a10\tsum\n");
             assertQuery("select a as a0, sum(b) from (tab order by t) timestamp(t) sample by 2m align to calendar time zone 'Europe/Paris' order by 10*a desc, 1 asc")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------
+                            | Id | Operation           | Table | Workers |
+                            ----------------------------------------------
+                            |  0 | Projection          |       |       1 |
+                            |  1 | └─Sort              |       |       1 |
+                            |  2 |   └─Stream Group By |       |       1 |
+                            |  3 |     └─Sort          |       |       1 |
+                            |  4 |       └─Table Scan  | tab   |       1 |
+                            ----------------------------------------------
+
+                              0 - columns: [a0, sum]
+                              1 - keys: [column desc, a0]
+                              2 - keys: [a AS a0, timestamp_floor_utc('2m', t, null, '00:00', 'Europe/Paris') AS t, 10 * a AS column]
+                                  values: [sum(b)]
+                              3 - keys: [t]
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Encode sort
@@ -14228,6 +19982,26 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab (a INT, b INT, t TIMESTAMP)");
             assertQuery("select a, sum(b) from (select a,sum(b) b from (tab order by t) timestamp(t) sample by 10m align to first observation order by b) order by a")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Sort               |       |       1 |
+                            |  1 | └─Group By         |       |       1 |
+                            |  2 |   └─Sample By      |       |       1 |
+                            |  3 |     └─Sort         |       |       1 |
+                            |  4 |       └─Table Scan | tab   |       1 |
+                            ---------------------------------------------
+
+                              0 - keys: [a]
+                              1 - keys: [a]
+                                  values: [sum(b)]
+                              2 - stride: 10m
+                                  keys: [a]
+                                  values: [sum(b) AS b]
+                                  align: first observation
+                              3 - keys: [t]
+                            """)
                     .withPlan("""
                             Encode sort light
                               keys: [a]
@@ -14246,6 +20020,24 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .returns("a\tsum\n");
             assertQuery("select a, sum(b) from (select a,sum(b) b from (tab order by t) timestamp(t) sample by 10m order by b) order by a")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------
+                            | Id | Operation           | Table | Workers |
+                            ----------------------------------------------
+                            |  0 | Sort                |       |       1 |
+                            |  1 | └─Group By          |       |       1 |
+                            |  2 |   └─Stream Group By |       |       1 |
+                            |  3 |     └─Sort          |       |       1 |
+                            |  4 |       └─Table Scan  | tab   |       1 |
+                            ----------------------------------------------
+
+                              0 - keys: [a]
+                              1 - keys: [a]
+                                  values: [sum(b)]
+                              2 - keys: [a, timestamp_floor_utc('10m', t, null, '00:00', null) AS t]
+                                  values: [sum(b) AS b]
+                              3 - keys: [t]
+                            """)
                     .withPlan("""
                             Encode sort light
                               keys: [a]
@@ -14266,6 +20058,24 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .returns("a\tsum\n");
             assertQuery("select a, sum(b) from (select a,sum(b) b from (tab order by t) timestamp(t) sample by 10m align to calendar order by b) order by a")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------
+                            | Id | Operation           | Table | Workers |
+                            ----------------------------------------------
+                            |  0 | Sort                |       |       1 |
+                            |  1 | └─Group By          |       |       1 |
+                            |  2 |   └─Stream Group By |       |       1 |
+                            |  3 |     └─Sort          |       |       1 |
+                            |  4 |       └─Table Scan  | tab   |       1 |
+                            ----------------------------------------------
+
+                              0 - keys: [a]
+                              1 - keys: [a]
+                                  values: [sum(b)]
+                              2 - keys: [a, timestamp_floor_utc('10m', t, null, '00:00', null) AS t]
+                                  values: [sum(b) AS b]
+                              3 - keys: [t]
+                            """)
                     .withPlan("""
                             Encode sort light
                               keys: [a]
@@ -14293,6 +20103,24 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab (a INT, b INT, t TIMESTAMP) TIMESTAMP(t)");
             assertQuery("select a, sum(b) from (select a,sum(b) b from (tab order by t) sample by 10m align to first observation order by b) order by a")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Sort             |       |       1 |
+                            |  1 | └─Group By       |       |       1 |
+                            |  2 |   └─Sample By    |       |       1 |
+                            |  3 |     └─Table Scan | tab   |       1 |
+                            -------------------------------------------
+
+                              0 - keys: [a]
+                              1 - keys: [a]
+                                  values: [sum(b)]
+                              2 - stride: 10m
+                                  keys: [a]
+                                  values: [sum(b) AS b]
+                                  align: first observation
+                            """)
                     .withPlan("""
                             Encode sort light
                               keys: [a]
@@ -14309,6 +20137,25 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .returns("a\tsum\n");
             assertQuery("select a, sum(b) from (select a,sum(b) b from (tab order by t) sample by 10m order by b) order by a")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Sort             |       |       1 |
+                            |  1 | └─Group By       |       |       1 |
+                            |  2 |   └─Sample By    |       |       1 |
+                            |  3 |     └─Table Scan | tab   |       1 |
+                            -------------------------------------------
+
+                              0 - keys: [a]
+                              1 - keys: [a]
+                                  values: [sum(b)]
+                              2 - stride: 10m
+                                  keys: [a]
+                                  values: [sum(b) AS b]
+                                  align: calendar
+                                  offset: '00:00'
+                            """)
                     .withPlan("""
                             Encode sort light
                               keys: [a]
@@ -14325,6 +20172,25 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .returns("a\tsum\n");
             assertQuery("select a, sum(b) from (select a,sum(b) b from (tab order by t) sample by 10m align to calendar order by b) order by a")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Sort             |       |       1 |
+                            |  1 | └─Group By       |       |       1 |
+                            |  2 |   └─Sample By    |       |       1 |
+                            |  3 |     └─Table Scan | tab   |       1 |
+                            -------------------------------------------
+
+                              0 - keys: [a]
+                              1 - keys: [a]
+                                  values: [sum(b)]
+                              2 - stride: 10m
+                                  keys: [a]
+                                  values: [sum(b) AS b]
+                                  align: calendar
+                                  offset: '00:00'
+                            """)
                     .withPlan("""
                             Encode sort light
                               keys: [a]
@@ -14349,6 +20215,18 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("select *, x+y c3 from tab order by 3,2,1")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+
+                              0 - keys: [c3, y, x]
+                              1 - columns: [x, y, x + y AS c3]
+                            """)
                     .withPlan("""
                             Encode sort light
                               keys: [c3, y, x]
@@ -14371,6 +20249,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "left"))
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |* 1 | └─Hash Left Join |       |       1 |
+                            |  2 |   ├─Table Scan   | a     |       1 |
+                            |  3 |   └─Hash Build   |       |       1 |
+                            |  4 |     └─Table Scan | b     |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [a.x]
+                              1 - condition: a.x = b.x
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Left Outer Join Light
@@ -14387,6 +20279,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "right"))
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Projection        |       |       1 |
+                            |* 1 | └─Hash Right Join |       |       1 |
+                            |  2 |   ├─Table Scan    | a     |       1 |
+                            |  3 |   └─Hash Build    |       |       1 |
+                            |  4 |     └─Table Scan  | b     |       1 |
+                            --------------------------------------------
+
+                              0 - columns: [a.x]
+                              1 - condition: a.x = b.x
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Right Outer Join Light
@@ -14403,6 +20309,22 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "full"))
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |* 1 | └─Hash Full Join |       |       1 |
+                            |  2 |   ├─Table Scan   | a     |       1 |
+                            |  3 |   └─Table Scan   | b     |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [a.x]
+                              1 - condition: a.x = b.x
+
+                            Note
+                              - operation 1 builds the input that reports fewer rows when it executes and probes the other
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Full Outer Join Light
@@ -14429,6 +20351,25 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     " where kk = NaN limit 10";
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "left"))
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------------
+                            | Id | Operation            | Table     | Workers |
+                            ---------------------------------------------------
+                            |  0 | Limit                |           |       1 |
+                            |  1 | └─Group By           |           |       1 |
+                            |* 2 |   └─Filter           |           |       1 |
+                            |* 3 |     └─Hash Left Join |           |       1 |
+                            |  4 |       ├─Table Scan   | customers |       1 |
+                            |  5 |       └─Hash Build   |           |       1 |
+                            |  6 |         └─Table Scan | orders    |       1 |
+                            ---------------------------------------------------
+
+                              0 - limit: 10
+                              1 - keys: [c.customerId, o.customerId AS kk]
+                                  values: [count()]
+                              2 - filter: o.customerId IS NULL
+                              3 - condition: c.customerId = o.customerId
+                            """)
                     .withPlan("""
                             Limit value: 10 skip-rows-max: 0 take-rows-max: 10
                                 Async Hash Join Group By workers: 1
@@ -14453,6 +20394,24 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .returns("customerId\tkk\tcount\n");
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "right"))
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------------
+                            | Id | Operation           | Table     | Workers |
+                            --------------------------------------------------
+                            |  0 | Limit               |           |       1 |
+                            |  1 | └─Group By          |           |       1 |
+                            |* 2 |   └─Hash Right Join |           |       1 |
+                            |  3 |     ├─Table Scan    | customers |       1 |
+                            |  4 |     └─Hash Build    |           |       1 |
+                            |* 5 |       └─Table Scan  | orders    |       1 |
+                            --------------------------------------------------
+
+                              0 - limit: 10
+                              1 - keys: [c.customerId, o.customerId AS kk]
+                                  values: [count()]
+                              2 - condition: c.customerId = o.customerId
+                              5 - filter: o.customerId IS NULL
+                            """)
                     .withPlan("""
                             Limit value: 10 skip-rows-max: 0 take-rows-max: 10
                                 GroupBy vectorized: false
@@ -14473,6 +20432,27 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .returns("customerId\tkk\tcount\n");
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "full"))
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------------
+                            | Id | Operation            | Table     | Workers |
+                            ---------------------------------------------------
+                            |  0 | Limit                |           |       1 |
+                            |  1 | └─Group By           |           |       1 |
+                            |* 2 |   └─Filter           |           |       1 |
+                            |* 3 |     └─Hash Full Join |           |       1 |
+                            |  4 |       ├─Table Scan   | customers |       1 |
+                            |  5 |       └─Table Scan   | orders    |       1 |
+                            ---------------------------------------------------
+
+                              0 - limit: 10
+                              1 - keys: [c.customerId, o.customerId AS kk]
+                                  values: [count()]
+                              2 - filter: o.customerId IS NULL
+                              3 - condition: c.customerId = o.customerId
+
+                            Note
+                              - operation 3 builds the input that reports fewer rows when it executes and probes the other
+                            """)
                     .withPlan("""
                             Limit value: 10 skip-rows-max: 0 take-rows-max: 10
                                 GroupBy vectorized: false
@@ -14505,6 +20485,26 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     "limit 10";
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "left"))
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------------
+                            | Id | Operation          | Table     | Workers |
+                            -------------------------------------------------
+                            |  0 | Limit              |           |       1 |
+                            |  1 | └─Group By         |           |       1 |
+                            |* 2 |   └─Hash Join      |           |       1 |
+                            |* 3 |     ├─Table Scan   | customers |       1 |
+                            |  4 |     └─Hash Build   |           |       1 |
+                            |* 5 |       └─Table Scan | orders    |       1 |
+                            -------------------------------------------------
+
+                              0 - limit: 10
+                              1 - keys: [c.customerId, o.customerId AS kk]
+                                  values: [count()]
+                                  groups: by build row where join keys are unique
+                              2 - condition: c.customerId = o.customerId
+                              3 - filter: c.customerId = 10
+                              5 - filter: o.customerId = 10
+                            """)
                     .withPlan("""
                             Limit value: 10 skip-rows-max: 0 take-rows-max: 10
                                 Async JIT Hash Join Group By workers: 1
@@ -14530,6 +20530,24 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .returns("customerId\tkk\tcount\n");
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "right"))
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------------
+                            | Id | Operation           | Table     | Workers |
+                            --------------------------------------------------
+                            |  0 | Limit               |           |       1 |
+                            |  1 | └─Group By          |           |       1 |
+                            |* 2 |   └─Hash Right Join |           |       1 |
+                            |  3 |     ├─Table Scan    | customers |       1 |
+                            |  4 |     └─Hash Build    |           |       1 |
+                            |* 5 |       └─Table Scan  | orders    |       1 |
+                            --------------------------------------------------
+
+                              0 - limit: 10
+                              1 - keys: [c.customerId, o.customerId AS kk]
+                                  values: [count()]
+                              2 - condition: c.customerId = o.customerId
+                              5 - filter: o.customerId = 10
+                            """)
                     .withPlan("""
                             Limit value: 10 skip-rows-max: 0 take-rows-max: 10
                                 GroupBy vectorized: false
@@ -14550,6 +20568,24 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .returns("customerId\tkk\tcount\n");
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "full"))
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------------
+                            | Id | Operation           | Table     | Workers |
+                            --------------------------------------------------
+                            |  0 | Limit               |           |       1 |
+                            |  1 | └─Group By          |           |       1 |
+                            |* 2 |   └─Hash Right Join |           |       1 |
+                            |  3 |     ├─Table Scan    | customers |       1 |
+                            |  4 |     └─Hash Build    |           |       1 |
+                            |* 5 |       └─Table Scan  | orders    |       1 |
+                            --------------------------------------------------
+
+                              0 - limit: 10
+                              1 - keys: [c.customerId, o.customerId AS kk]
+                                  values: [count()]
+                              2 - condition: c.customerId = o.customerId
+                              5 - filter: o.customerId = 10
+                            """)
                     .withPlan("""
                             Limit value: 10 skip-rows-max: 0 take-rows-max: 10
                                 GroupBy vectorized: false
@@ -14581,6 +20617,25 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     " where kk = null limit 10";
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "left"))
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------------
+                            | Id | Operation            | Table     | Workers |
+                            ---------------------------------------------------
+                            |  0 | Limit                |           |       1 |
+                            |  1 | └─Group By           |           |       1 |
+                            |* 2 |   └─Filter           |           |       1 |
+                            |* 3 |     └─Hash Left Join |           |       1 |
+                            |  4 |       ├─Table Scan   | customers |       1 |
+                            |  5 |       └─Hash Build   |           |       1 |
+                            |  6 |         └─Table Scan | orders    |       1 |
+                            ---------------------------------------------------
+
+                              0 - limit: 10
+                              1 - keys: [c.customerId, o.customerId AS kk]
+                                  values: [count()]
+                              2 - filter: o.customerId IS NULL
+                              3 - condition: c.customerId = o.customerId
+                            """)
                     .withPlan("""
                             Limit value: 10 skip-rows-max: 0 take-rows-max: 10
                                 Async Hash Join Group By workers: 1
@@ -14605,6 +20660,24 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .returns("customerId\tkk\tcount\n");
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "right"))
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------------
+                            | Id | Operation           | Table     | Workers |
+                            --------------------------------------------------
+                            |  0 | Limit               |           |       1 |
+                            |  1 | └─Group By          |           |       1 |
+                            |* 2 |   └─Hash Right Join |           |       1 |
+                            |  3 |     ├─Table Scan    | customers |       1 |
+                            |  4 |     └─Hash Build    |           |       1 |
+                            |* 5 |       └─Table Scan  | orders    |       1 |
+                            --------------------------------------------------
+
+                              0 - limit: 10
+                              1 - keys: [c.customerId, o.customerId AS kk]
+                                  values: [count()]
+                              2 - condition: c.customerId = o.customerId
+                              5 - filter: o.customerId IS NULL
+                            """)
                     .withPlan("""
                             Limit value: 10 skip-rows-max: 0 take-rows-max: 10
                                 GroupBy vectorized: false
@@ -14625,6 +20698,27 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .returns("customerId\tkk\tcount\n");
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "full"))
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------------
+                            | Id | Operation            | Table     | Workers |
+                            ---------------------------------------------------
+                            |  0 | Limit                |           |       1 |
+                            |  1 | └─Group By           |           |       1 |
+                            |* 2 |   └─Filter           |           |       1 |
+                            |* 3 |     └─Hash Full Join |           |       1 |
+                            |  4 |       ├─Table Scan   | customers |       1 |
+                            |  5 |       └─Table Scan   | orders    |       1 |
+                            ---------------------------------------------------
+
+                              0 - limit: 10
+                              1 - keys: [c.customerId, o.customerId AS kk]
+                                  values: [count()]
+                              2 - filter: o.customerId IS NULL
+                              3 - condition: c.customerId = o.customerId
+
+                            Note
+                              - operation 3 builds the input that reports fewer rows when it executes and probes the other
+                            """)
                     .withPlan("""
                             Limit value: 10 skip-rows-max: 0 take-rows-max: 10
                                 GroupBy vectorized: false
@@ -14657,6 +20751,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "left"))
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |* 1 | └─Hash Join      |       |       1 |
+                            |  2 |   ├─Table Scan   | l     |       1 |
+                            |  3 |   └─Hash Build   |       |       1 |
+                            |* 4 |     └─Table Scan | r     |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [l.x, r.y]
+                              1 - condition: l.x = r.y
+                              4 - filter: r.y > 0
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -14675,6 +20784,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "right"))
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Projection        |       |       1 |
+                            |* 1 | └─Hash Right Join |       |       1 |
+                            |  2 |   ├─Table Scan    | l     |       1 |
+                            |  3 |   └─Hash Build    |       |       1 |
+                            |* 4 |     └─Table Scan  | r     |       1 |
+                            --------------------------------------------
+
+                              0 - columns: [l.x, r.y]
+                              1 - condition: l.x = r.y
+                              4 - filter: r.y > 0
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Right Outer Join Light
@@ -14693,6 +20817,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "full"))
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Projection        |       |       1 |
+                            |* 1 | └─Hash Right Join |       |       1 |
+                            |  2 |   ├─Table Scan    | l     |       1 |
+                            |  3 |   └─Hash Build    |       |       1 |
+                            |* 4 |     └─Table Scan  | r     |       1 |
+                            --------------------------------------------
+
+                              0 - columns: [l.x, r.y]
+                              1 - condition: l.x = r.y
+                              4 - filter: r.y > 0
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Right Outer Join Light
@@ -14723,6 +20862,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "left"))
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |* 1 | └─Hash Join      |       |       1 |
+                            |  2 |   ├─Table Scan   | l     |       1 |
+                            |  3 |   └─Hash Build   |       |       1 |
+                            |* 4 |     └─Table Scan | r     |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [l.x, r.y]
+                              1 - condition: l.x = r.y
+                              4 - filter: r.y > 0 OR r.y > 10
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -14741,6 +20895,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "right"))
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Projection        |       |       1 |
+                            |* 1 | └─Hash Right Join |       |       1 |
+                            |  2 |   ├─Table Scan    | l     |       1 |
+                            |  3 |   └─Hash Build    |       |       1 |
+                            |* 4 |     └─Table Scan  | r     |       1 |
+                            --------------------------------------------
+
+                              0 - columns: [l.x, r.y]
+                              1 - condition: l.x = r.y
+                              4 - filter: r.y > 0 OR r.y > 10
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Right Outer Join Light
@@ -14759,6 +20928,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "full"))
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Projection        |       |       1 |
+                            |* 1 | └─Hash Right Join |       |       1 |
+                            |  2 |   ├─Table Scan    | l     |       1 |
+                            |  3 |   └─Hash Build    |       |       1 |
+                            |* 4 |     └─Table Scan  | r     |       1 |
+                            --------------------------------------------
+
+                              0 - columns: [l.x, r.y]
+                              1 - condition: l.x = r.y
+                              4 - filter: r.y > 0 OR r.y > 10
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Right Outer Join Light
@@ -14847,6 +21031,26 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     ORDER BY 1, 2""";
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "left"))
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------------------
+                            | Id | Operation               | Table        | Workers |
+                            ---------------------------------------------------------
+                            |  0 | Sort                    |              |       1 |
+                            |  1 | └─Projection            |              |       1 |
+                            |* 2 |   └─Filter              |              |       1 |
+                            |* 3 |     └─Hash Left Join    |              |       1 |
+                            |* 4 |       ├─Filter          |              |       1 |
+                            |  5 |       │ └─Function Scan | pg_class     |       1 |
+                            |  6 |       └─Hash Build      |              |       1 |
+                            |  7 |         └─Function Scan | pg_namespace |       1 |
+                            ---------------------------------------------------------
+
+                              0 - keys: [Schema, Name]
+                              1 - columns: [n.nspname AS Schema, c.relname AS Name, switch(c.relkind, 'r', 'table', 'v', 'view', 'm', 'materialized view', 'i', 'index', 'S', 'sequence', 's', 'special', 'f', 'foreign table', 'p', 'table', 'I', 'index') AS Type, 'public' AS Owner]
+                              2 - filter: n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname !~ '^pg_toast'
+                              3 - condition: c.relnamespace = n.oid
+                              4 - filter: c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f', '')
+                            """)
                     .withPlan("""
                             Encode sort
                               keys: [Schema, Name]
@@ -14863,6 +21067,26 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .returns("Schema\tName\tType\tOwner\n");
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "right"))
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------------------------
+                            | Id | Operation                 | Table        | Workers |
+                            -----------------------------------------------------------
+                            |  0 | Sort                      |              |       1 |
+                            |  1 | └─Projection              |              |       1 |
+                            |* 2 |   └─Filter                |              |       1 |
+                            |* 3 |     └─Hash Right Join     |              |       1 |
+                            |  4 |       ├─Function Scan     | pg_class     |       1 |
+                            |  5 |       └─Hash Build        |              |       1 |
+                            |* 6 |         └─Filter          |              |       1 |
+                            |  7 |           └─Function Scan | pg_namespace |       1 |
+                            -----------------------------------------------------------
+
+                              0 - keys: [Schema, Name]
+                              1 - columns: [n.nspname AS Schema, c.relname AS Name, switch(c.relkind, 'r', 'table', 'v', 'view', 'm', 'materialized view', 'i', 'index', 'S', 'sequence', 's', 'special', 'f', 'foreign table', 'p', 'table', 'I', 'index') AS Type, 'public' AS Owner]
+                              2 - filter: c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f', '')
+                              3 - condition: c.relnamespace = n.oid
+                              6 - filter: n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname !~ '^pg_toast'
+                            """)
                     .withPlan("""
                             Encode sort
                               keys: [Schema, Name]
@@ -14882,6 +21106,24 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "full"))
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------------------
+                            | Id | Operation               | Table        | Workers |
+                            ---------------------------------------------------------
+                            |  0 | Sort                    |              |       1 |
+                            |  1 | └─Projection            |              |       1 |
+                            |* 2 |   └─Filter              |              |       1 |
+                            |* 3 |     └─Hash Full Join    |              |       1 |
+                            |  4 |       ├─Function Scan   | pg_class     |       1 |
+                            |  5 |       └─Hash Build      |              |       1 |
+                            |  6 |         └─Function Scan | pg_namespace |       1 |
+                            ---------------------------------------------------------
+
+                              0 - keys: [Schema, Name]
+                              1 - columns: [n.nspname AS Schema, c.relname AS Name, switch(c.relkind, 'r', 'table', 'v', 'view', 'm', 'materialized view', 'i', 'index', 'S', 'sequence', 's', 'special', 'f', 'foreign table', 'p', 'table', 'I', 'index') AS Type, 'public' AS Owner]
+                              2 - filter: c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f', '') AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname !~ '^pg_toast'
+                              3 - condition: c.relnamespace = n.oid
+                            """)
                     .withPlan("""
                             Encode sort
                               keys: [Schema, Name]
@@ -14919,6 +21161,28 @@ public class SqlParserTest extends AbstractSqlParserTest {
             )
                     .noLeakCheck()
                     .timestamp("ts")
+                    .withBatchPlan("""
+                            ------------------------------------------------
+                            | Id | Operation           | Table   | Workers |
+                            ------------------------------------------------
+                            |  0 | Sort                |         |       1 |
+                            |  1 | └─Projection        |         |       1 |
+                            |* 2 |   └─Filter          |         |       1 |
+                            |  3 |     └─Cached Window |         |       1 |
+                            |  4 |       └─Table Scan  | weather |       1 |
+                            ------------------------------------------------
+
+                              0 - keys: [ts]
+                              1 - columns: [ts, temperature]
+                              2 - filter: rid = 0
+                              3 - functions: [row_number() AS rid]
+                                  partition by: [timestamp_floor('y', ts)]
+                                  order by: [temperature]
+                                  frame: range between unbounded preceding and current row
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .withPlan("""
                             Encode sort light
                               keys: [ts]
@@ -14952,6 +21216,28 @@ public class SqlParserTest extends AbstractSqlParserTest {
             )
                     .noLeakCheck()
                     .timestamp("ts")
+                    .withBatchPlan("""
+                            ------------------------------------------------
+                            | Id | Operation           | Table   | Workers |
+                            ------------------------------------------------
+                            |  0 | Sort                |         |       1 |
+                            |  1 | └─Projection        |         |       1 |
+                            |* 2 |   └─Filter          |         |       1 |
+                            |  3 |     └─Cached Window |         |       1 |
+                            |  4 |       └─Table Scan  | weather |       1 |
+                            ------------------------------------------------
+
+                              0 - keys: [ts]
+                              1 - columns: [ts, temperature]
+                              2 - filter: rid = 0
+                              3 - functions: [row_number() AS rid]
+                                  partition by: [timestamp_floor('y', ts)]
+                                  order by: [temperature]
+                                  frame: range between unbounded preceding and current row
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .withPlan("""
                             Encode sort light
                               keys: [ts]
@@ -14985,6 +21271,28 @@ public class SqlParserTest extends AbstractSqlParserTest {
             )
                     .noLeakCheck()
                     .timestamp("ts")
+                    .withBatchPlan("""
+                            ------------------------------------------------
+                            | Id | Operation           | Table   | Workers |
+                            ------------------------------------------------
+                            |  0 | Sort                |         |       1 |
+                            |  1 | └─Projection        |         |       1 |
+                            |* 2 |   └─Filter          |         |       1 |
+                            |  3 |     └─Cached Window |         |       1 |
+                            |  4 |       └─Table Scan  | weather |       1 |
+                            ------------------------------------------------
+
+                              0 - keys: [ts]
+                              1 - columns: [ts, temperature]
+                              2 - filter: rid = 0
+                              3 - functions: [row_number() AS rid]
+                                  partition by: [timestamp_floor('y', ts)]
+                                  order by: [temperature desc]
+                                  frame: range between unbounded preceding and current row
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .withPlan("""
                             Encode sort light
                               keys: [ts]
@@ -15007,6 +21315,16 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("select t::varchar from x")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [t::VARCHAR]
+                            """)
                     .withPlan("""
                             VirtualRecord
                               functions: [t::varchar]
@@ -15075,6 +21393,24 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("select 1, x from tab join bap on tab.x || '1' = '2' || substring(bap.y, 0, 5)")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection         |       |       1 |
+                            |* 1 | └─Hash Join        |       |       1 |
+                            |  2 |   ├─Projection     |       |       1 |
+                            |  3 |   │ └─Table Scan   | tab   |       1 |
+                            |  4 |   └─Hash Build     |       |       1 |
+                            |  5 |     └─Projection   |       |       1 |
+                            |  6 |       └─Table Scan | bap   |       1 |
+                            ---------------------------------------------
+
+                              0 - columns: [1 AS 1, tab.x]
+                              1 - condition: concat(tab.x, '1') = concat('2', substring(bap.y, 0, 5))
+                              2 - columns: [tab.x, concat(tab.x, '1') AS key]
+                              5 - columns: [concat('2', substring(bap.y, 0, 5)) AS key]
+                            """)
                     .withPlan("""
                             VirtualRecord
                               functions: [1,tab.x]
@@ -15097,6 +21433,17 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab (x STRING, y STRING, z STRING)");
             assertQuery("select 1, x from tab where x || '-' || y = z")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |* 1 | └─Table Scan | tab   |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [1 AS 1, x]
+                              1 - filter: concat(x, '-', y) = z
+                            """)
                     .withPlan("""
                             VirtualRecord
                               functions: [1,x]
@@ -15117,6 +21464,16 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("select 1, x, '2' || x || '3' from tab")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | tab   |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [1 AS 1, x, concat('2', x, '3')]
+                            """)
                     .withPlan("""
                             VirtualRecord
                               functions: [1,x,concat(['2',x,'3'])]
@@ -15135,6 +21492,16 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("select 1, x, '2' || x || '3' || y from tab")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | tab   |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [1 AS 1, x, concat('2', x, '3', y)]
+                            """)
                     .withPlan("""
                             VirtualRecord
                               functions: [1,x,concat(['2',x,'3',y])]
@@ -15153,6 +21520,16 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("select 1, x, concat('2', cast(x + 1 as string)) || '3' from tab")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | tab   |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [1 AS 1, x, concat('2', (x + 1)::STRING, '3')]
+                            """)
                     .withPlan("""
                             VirtualRecord
                               functions: [1,x,concat(['2',x+1::string,'3'])]
@@ -15171,6 +21548,16 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("select 1, x, '2' || concat(cast(x + 1 as string), '3') from tab")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | tab   |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [1 AS 1, x, concat('2', (x + 1)::STRING, '3')]
+                            """)
                     .withPlan("""
                             VirtualRecord
                               functions: [1,x,concat(['2',x+1::string,'3'])]
@@ -15189,6 +21576,16 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("select 1, x, '2' || cast(x + 1 as string) || '3' from tab")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | tab   |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [1 AS 1, x, concat('2', (x + 1)::STRING, '3')]
+                            """)
                     .withPlan("""
                             VirtualRecord
                               functions: [1,x,concat(['2',x+1::string,'3'])]
@@ -15207,6 +21604,16 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("select 1, x, concat(cast(x + 1 as string)) || '3' from tab")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | tab   |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [1 AS 1, x, concat((x + 1)::STRING, '3')]
+                            """)
                     .withPlan("""
                             VirtualRecord
                               functions: [1,x,concat([x+1::string,'3'])]
@@ -15225,6 +21632,16 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("select 1, x, '2' || concat(cast(x + 1 as string)) from tab")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | tab   |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [1 AS 1, x, concat('2', (x + 1)::STRING)]
+                            """)
                     .withPlan("""
                             VirtualRecord
                               functions: [1,x,concat(['2',x+1::string])]
@@ -15243,6 +21660,16 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("select 1, x, '2' || concat(cast(x + 1 as string)) || '3' from tab")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | tab   |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [1 AS 1, x, concat('2', (x + 1)::STRING, '3')]
+                            """)
                     .withPlan("""
                             VirtualRecord
                               functions: [1,x,concat(['2',x+1::string,'3'])]
@@ -15276,6 +21703,22 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation        | Table  | Workers |
+                            --------------------------------------------
+                            |  0 | Projection       |        |       1 |
+                            |  1 | └─Group By       |        |       1 |
+                            |  2 |   └─Group By     |        |       1 |
+                            |* 3 |     └─Table Scan | cities |       1 |
+                            --------------------------------------------
+
+                              0 - columns: [2001 AS column]
+                              1 - values: []
+                              2 - keys: [year]
+                                  values: []
+                              3 - filter: year IN (2000, 2010)
+                            """)
                     .withPlan("""
                             VirtualRecord
                               functions: [2001]
@@ -15364,6 +21807,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation      | Table  | Workers |
+                            ------------------------------------------
+                            |  0 | Group By       |        |       1 |
+                            |  1 | └─Group By     |        |       1 |
+                            |* 2 |   └─Table Scan | cities |       1 |
+                            ------------------------------------------
+
+                              0 - values: [first_not_null(switch(year, 2000, sum(population), null)) AS 2000, first_not_null(switch(year, 2010, sum(population), null)) AS 2010]
+                              1 - keys: [year]
+                                  values: [sum(population) AS sum(population)]
+                              2 - filter: year IN (2000, 2010)
+                            """)
                     .withPlan("""
                             GroupBy vectorized: false
                               values: [first_not_null(case([sum(population),nullL,year])),first_not_null(case([sum(population),nullL,year]))]
@@ -15507,6 +21964,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE cities (country VARCHAR, name VARCHAR, year INT, population INT)");
             assertQuery("cities PIVOT (sum(population) as sum, avg(population) as avg FOR year IN (2000, 2010))")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation      | Table  | Workers |
+                            ------------------------------------------
+                            |  0 | Group By       |        |       1 |
+                            |  1 | └─Group By     |        |       1 |
+                            |* 2 |   └─Table Scan | cities |       1 |
+                            ------------------------------------------
+
+                              0 - values: [first_not_null(switch(year, 2000, sum, null)) AS 2000_sum, first_not_null(switch(year, 2000, avg, NaN)) AS 2000_avg, first_not_null(switch(year, 2010, sum, null)) AS 2010_sum, first_not_null(switch(year, 2010, avg, NaN)) AS 2010_avg]
+                              1 - keys: [year]
+                                  values: [sum(population), avg(population)]
+                              2 - filter: year IN (2000, 2010)
+                            """)
                     .assertsPlan("""
                             GroupBy vectorized: false
                               values: [first_not_null(case([sum,nullL,year])),first_not_null(case([avg,NaN,year])),first_not_null(case([sum,nullL,year])),first_not_null(case([avg,NaN,year]))]
@@ -15527,6 +21998,22 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE cities (country VARCHAR, name VARCHAR, year INT, population INT)");
             assertQuery("cities PIVOT (sum(population) FOR year IN (2000, 2010) country IN ('NL', 'US'))")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation        | Table  | Workers |
+                            --------------------------------------------
+                            |  0 | Group By         |        |       1 |
+                            |  1 | └─Projection     |        |       1 |
+                            |  2 |   └─Group By     |        |       1 |
+                            |* 3 |     └─Table Scan | cities |       1 |
+                            --------------------------------------------
+
+                              0 - values: [first_not_null(case(cse AND country = 'NL', sum(population), null)) AS 2000_NL, first_not_null(case(cse AND country = 'US', sum(population), null)) AS 2000_US, first_not_null(case(cse1 AND country = 'NL', sum(population), null)) AS 2010_NL, first_not_null(case(cse1 AND country = 'US', sum(population), null)) AS 2010_US]
+                              1 - columns: [country, sum(population), year = 2000 AS cse, year = 2010 AS cse1]
+                              2 - keys: [year, country]
+                                  values: [sum(population) AS sum(population)]
+                              3 - filter: year IN (2000, 2010) AND country IN ('NL', 'US')
+                            """)
                     .assertsPlan("""
                             GroupBy vectorized: false
                               values: [first_not_null(case([(year=2000 and country='NL'),sum(population),nullL])),first_not_null(case([(year=2000 and country='US'),sum(population),nullL])),first_not_null(case([(year=2010 and country='NL'),sum(population),nullL])),first_not_null(case([(year=2010 and country='US'),sum(population),nullL]))]
@@ -15589,6 +22076,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE cities (country VARCHAR, name VARCHAR, year INT, population INT)");
             assertQuery("cities PIVOT (sum(population) FOR year IN (2000 y2000, 2010 y2010))")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation      | Table  | Workers |
+                            ------------------------------------------
+                            |  0 | Group By       |        |       1 |
+                            |  1 | └─Group By     |        |       1 |
+                            |* 2 |   └─Table Scan | cities |       1 |
+                            ------------------------------------------
+
+                              0 - values: [first_not_null(switch(year, 2000, sum(population), null)) AS y2000, first_not_null(switch(year, 2010, sum(population), null)) AS y2010]
+                              1 - keys: [year]
+                                  values: [sum(population) AS sum(population)]
+                              2 - filter: year IN (2000, 2010)
+                            """)
                     .assertsPlan("""
                             GroupBy vectorized: false
                               values: [first_not_null(case([sum(population),nullL,year])),first_not_null(case([sum(population),nullL,year]))]
@@ -15609,6 +22110,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE cities (country VARCHAR, name VARCHAR, year INT, population INT)");
             assertQuery("cities PIVOT (sum(population) FOR year IN (2000 AS y2000, 2010 AS y2010))")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation      | Table  | Workers |
+                            ------------------------------------------
+                            |  0 | Group By       |        |       1 |
+                            |  1 | └─Group By     |        |       1 |
+                            |* 2 |   └─Table Scan | cities |       1 |
+                            ------------------------------------------
+
+                              0 - values: [first_not_null(switch(year, 2000, sum(population), null)) AS y2000, first_not_null(switch(year, 2010, sum(population), null)) AS y2010]
+                              1 - keys: [year]
+                                  values: [sum(population) AS sum(population)]
+                              2 - filter: year IN (2000, 2010)
+                            """)
                     .assertsPlan("""
                             GroupBy vectorized: false
                               values: [first_not_null(case([sum(population),nullL,year])),first_not_null(case([sum(population),nullL,year]))]
@@ -15629,6 +22144,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE cities (country VARCHAR, name VARCHAR, year INT, population INT)");
             assertQuery("cities PIVOT (sum(population) FOR year IN (2000, 2010)) p")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation      | Table  | Workers |
+                            ------------------------------------------
+                            |  0 | Group By       |        |       1 |
+                            |  1 | └─Group By     |        |       1 |
+                            |* 2 |   └─Table Scan | cities |       1 |
+                            ------------------------------------------
+
+                              0 - values: [first_not_null(switch(year, 2000, sum(population), null)) AS 2000, first_not_null(switch(year, 2010, sum(population), null)) AS 2010]
+                              1 - keys: [year]
+                                  values: [sum(population) AS sum(population)]
+                              2 - filter: year IN (2000, 2010)
+                            """)
                     .assertsPlan("""
                             GroupBy vectorized: false
                               values: [first_not_null(case([sum(population),nullL,year])),first_not_null(case([sum(population),nullL,year]))]
@@ -15649,6 +22178,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE cities (country VARCHAR, name VARCHAR, year INT, population INT)");
             assertQuery("cities PIVOT (sum(population) FOR year IN (2000, 2010) GROUP BY country)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation      | Table  | Workers |
+                            ------------------------------------------
+                            |  0 | Group By       |        |       1 |
+                            |  1 | └─Group By     |        |       1 |
+                            |* 2 |   └─Table Scan | cities |       1 |
+                            ------------------------------------------
+
+                              0 - keys: [country]
+                                  values: [first_not_null(switch(year, 2000, sum(population), null)) AS 2000, first_not_null(switch(year, 2010, sum(population), null)) AS 2010]
+                              1 - keys: [country, year]
+                                  values: [sum(population) AS sum(population)]
+                              2 - filter: year IN (2000, 2010)
+                            """)
                     .assertsPlan("""
                             GroupBy vectorized: false
                               keys: [country]
@@ -15670,6 +22214,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE cities (country VARCHAR, name VARCHAR, year INT, population INT)");
             assertQuery("cities PIVOT (sum(population) FOR year IN (2000, 2010) GROUP BY concat(country, name))")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation      | Table  | Workers |
+                            ------------------------------------------
+                            |  0 | Group By       |        |       1 |
+                            |  1 | └─Group By     |        |       1 |
+                            |* 2 |   └─Table Scan | cities |       1 |
+                            ------------------------------------------
+
+                              0 - keys: [concat(country, name)]
+                                  values: [first_not_null(switch(year, 2000, sum(population), null)) AS 2000, first_not_null(switch(year, 2010, sum(population), null)) AS 2010]
+                              1 - keys: [concat(country, name) AS concat(country, name), year]
+                                  values: [sum(population) AS sum(population)]
+                              2 - filter: year IN (2000, 2010)
+                            """)
                     .assertsPlan("""
                             GroupBy vectorized: false
                               keys: [concat(country, name)]
@@ -15692,6 +22251,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE cities (country VARCHAR, name VARCHAR, year INT, population INT)");
             assertQuery("cities PIVOT (sum(population) FOR year IN (2000, 2010) GROUP BY country, name)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation      | Table  | Workers |
+                            ------------------------------------------
+                            |  0 | Group By       |        |       1 |
+                            |  1 | └─Group By     |        |       1 |
+                            |* 2 |   └─Table Scan | cities |       1 |
+                            ------------------------------------------
+
+                              0 - keys: [country, name]
+                                  values: [first_not_null(switch(year, 2000, sum(population), null)) AS 2000, first_not_null(switch(year, 2010, sum(population), null)) AS 2010]
+                              1 - keys: [country, name, year]
+                                  values: [sum(population) AS sum(population)]
+                              2 - filter: year IN (2000, 2010)
+                            """)
                     .assertsPlan("""
                             GroupBy vectorized: false
                               keys: [country,name]
@@ -15727,6 +22301,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE cities (country VARCHAR, name VARCHAR, year INT, population INT)");
             assertQuery("cities PIVOT (sum(population) FOR year IN (select 2000 union select 2010))")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation      | Table  | Workers |
+                            ------------------------------------------
+                            |  0 | Group By       |        |       1 |
+                            |  1 | └─Group By     |        |       1 |
+                            |* 2 |   └─Table Scan | cities |       1 |
+                            ------------------------------------------
+
+                              0 - values: [first_not_null(switch(year, 2000, sum(population), null)) AS 2000, first_not_null(switch(year, 2010, sum(population), null)) AS 2010]
+                              1 - keys: [year]
+                                  values: [sum(population) AS sum(population)]
+                              2 - filter: year IN (2000, 2010)
+                            """)
                     .assertsPlan("""
                             GroupBy vectorized: false
                               values: [first_not_null(case([sum(population),nullL,year])),first_not_null(case([sum(population),nullL,year]))]
@@ -15751,6 +22339,17 @@ public class SqlParserTest extends AbstractSqlParserTest {
     @Test
     public void testProjectionCanReferenceOwnFunctions2() throws Exception {
         assertQuery("select rnd_double_array(2, 0, 0, 2, 10) a from long_sequence(100);")
+                .withBatchPlan("""
+                        --------------------------------------------------
+                        | Id | Operation       | Table         | Workers |
+                        --------------------------------------------------
+                        |  0 | Projection      |               |       1 |
+                        |  1 | └─Function Scan | long_sequence |       1 |
+                        --------------------------------------------------
+
+                          0 - columns: [rnd_double_array(2, 0, 0, 2, 10) AS a]
+                          1 - count: 100
+                        """)
                 .assertsPlan("""
                         VirtualRecord
                           functions: [rnd_double_array(2,0,ignored,2,10)]
@@ -15784,6 +22383,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("select k a, a + 1 c, sum(v) from tab order by a")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Group By     |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+
+                              0 - keys: [a]
+                              1 - keys: [k AS a, k + 1 AS c]
+                                  values: [sum(v)]
+                            """)
                     .withPlan("""
                             Encode sort light
                               keys: [a]
@@ -15806,6 +22418,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("select x % 2 a, sum(x) from long_sequence(4) group by a order by a")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            ----------------------------------------------------
+                            | Id | Operation         | Table         | Workers |
+                            ----------------------------------------------------
+                            |  0 | Sort              |               |       1 |
+                            |  1 | └─Group By        |               |       1 |
+                            |  2 |   └─Function Scan | long_sequence |       1 |
+                            ----------------------------------------------------
+
+                              0 - keys: [a]
+                              1 - keys: [x % 2 AS a]
+                                  values: [sum(x)]
+                              2 - count: 4
+                            """)
                     .withPlan("""
                             Encode sort light
                               keys: [a]
@@ -15845,6 +22471,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
             // Memoized array projection ordered by a comparable derived alias succeeds.
             assertQuery("select rnd_double_array(2, 0, 0, 2, 10) a, a[1][1] c from long_sequence(100) order by c;")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------------
+                            | Id | Operation         | Table         | Workers |
+                            ----------------------------------------------------
+                            |  0 | Sort              |               |       1 |
+                            |  1 | └─Projection      |               |       1 |
+                            |  2 |   └─Function Scan | long_sequence |       1 |
+                            ----------------------------------------------------
+
+                              0 - keys: [c]
+                              1 - columns: [rnd_double_array(2, 0, 0, 2, 10) AS a, []([](a, 1), 1) AS c]
+                              2 - count: 100
+                            """)
                     .assertsPlan("""
                             Encode sort
                               keys: [c]
@@ -15857,6 +22496,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("select x * 2 a, a + 3 c from long_sequence(3) order by c desc, a;")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            ----------------------------------------------------
+                            | Id | Operation         | Table         | Workers |
+                            ----------------------------------------------------
+                            |  0 | Sort              |               |       1 |
+                            |  1 | └─Projection      |               |       1 |
+                            |  2 |   └─Function Scan | long_sequence |       1 |
+                            ----------------------------------------------------
+
+                              0 - keys: [c desc, a]
+                              1 - columns: [x * 2 AS a, a + 3 AS c]
+                              2 - count: 3
+                            """)
                     .withPlan("""
                             Encode sort light
                               keys: [c desc, a]
@@ -15892,6 +22544,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
             // ORDER BY can reference a computed SAMPLE BY key alias.
             assertQuery("select a[1][1] c, sum(b), ts from tab sample by 1h order by c desc")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------
+                            | Id | Operation           | Table | Workers |
+                            ----------------------------------------------
+                            |  0 | Sort                |       |       1 |
+                            |  1 | └─Projection        |       |       1 |
+                            |  2 |   └─Stream Group By |       |       1 |
+                            |  3 |     └─Table Scan    | tab   |       1 |
+                            ----------------------------------------------
+
+                              0 - keys: [c desc]
+                              1 - columns: [c, sum, ts]
+                              2 - keys: [[]([](a, 1), 1) AS c, timestamp_floor_utc('1h', ts, null, '00:00', null) AS ts]
+                                  values: [sum(b)]
+                            """)
                     .withPlan("""
                             Encode sort
                               keys: [c desc]
@@ -15915,6 +22582,24 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("select c, c + 1 d, sum(b) from (select a[1][1] c, b, ts from tab) sample by 1h")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Sample By        |       |       1 |
+                            |  1 | └─Projection     |       |       1 |
+                            |  2 |   └─Projection   |       |       1 |
+                            |  3 |     └─Table Scan | tab   |       1 |
+                            -------------------------------------------
+
+                              0 - stride: 1h
+                                  keys: [c, d]
+                                  values: [sum(b)]
+                                  align: calendar
+                                  offset: '00:00'
+                              1 - columns: [c, c + 1 AS d, b, ts]
+                              2 - columns: [[]([](a, 1), 1) AS c, b, ts]
+                            """)
                     .withPlan("""
                             Sample By
                               keys: [c,d]
@@ -15938,6 +22623,17 @@ public class SqlParserTest extends AbstractSqlParserTest {
     @Test
     public void testProjectionCanReferenceOwnFunctionsVanilla() throws Exception {
         assertQuery("select rnd_double_array(2, 0, 0, 2, 10) a, a[0][0] c from long_sequence(100);")
+                .withBatchPlan("""
+                        --------------------------------------------------
+                        | Id | Operation       | Table         | Workers |
+                        --------------------------------------------------
+                        |  0 | Projection      |               |       1 |
+                        |  1 | └─Function Scan | long_sequence |       1 |
+                        --------------------------------------------------
+
+                          0 - columns: [rnd_double_array(2, 0, 0, 2, 10) AS a, []([](a, 0), 0) AS c]
+                          1 - count: 100
+                        """)
                 .assertsPlan("""
                         VirtualRecord
                           functions: [memoize(rnd_double_array(2,0,ignored,2,10)),a[0,0]]
@@ -15951,6 +22647,23 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab (a DOUBLE[][], b DOUBLE, ts TIMESTAMP) TIMESTAMP(ts)");
             assertQuery("select a[1][1] c, lag(c) over() from tab order by c")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Sort               |       |       1 |
+                            |  1 | └─Projection       |       |       1 |
+                            |  2 |   └─Window         |       |       1 |
+                            |  3 |     └─Projection   |       |       1 |
+                            |  4 |       └─Table Scan | tab   |       1 |
+                            ---------------------------------------------
+
+                              0 - keys: [c]
+                              1 - columns: [c, lag]
+                              2 - functions: [lag(c)]
+                                  frame: range between unbounded preceding and current row
+                              3 - columns: [[]([](a, 1), 1) AS c]
+                            """)
                     .assertsPlan("""
                             Encode sort
                               keys: [c]
@@ -15974,6 +22687,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE trades (price DOUBLE, timestamp TIMESTAMP) TIMESTAMP(timestamp)");
             assertQuery("SELECT dateadd('h', -1, timestamp) as ts, timestamp, price FROM trades")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------
+                            | Id | Operation    | Table  | Workers |
+                            ----------------------------------------
+                            |  0 | Projection   |        |       1 |
+                            |  1 | └─Table Scan | trades |       1 |
+                            ----------------------------------------
+
+                              0 - columns: [dateadd('h', -1, timestamp) AS ts, timestamp, price]
+
+                            Note
+                              - output ordered by timestamp
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [dateadd('h',-1,timestamp),timestamp,price]
@@ -15991,6 +22717,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE trades (price DOUBLE, timestamp TIMESTAMP) TIMESTAMP(timestamp)");
             assertQuery("SELECT timestamp, dateadd('h', -1, timestamp) as ts, price FROM trades")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------
+                            | Id | Operation    | Table  | Workers |
+                            ----------------------------------------
+                            |  0 | Projection   |        |       1 |
+                            |  1 | └─Table Scan | trades |       1 |
+                            ----------------------------------------
+
+                              0 - columns: [timestamp, dateadd('h', -1, timestamp) AS ts, price]
+
+                            Note
+                              - output ordered by timestamp
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [timestamp,dateadd('h',-1,timestamp),price]
@@ -16009,6 +22748,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE trades (price DOUBLE, timestamp TIMESTAMP) TIMESTAMP(timestamp)");
             assertQuery("SELECT dateadd('h', -1, timestamp) as ts, price FROM trades")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------
+                            | Id | Operation    | Table  | Workers |
+                            ----------------------------------------
+                            |  0 | Projection   |        |       1 |
+                            |  1 | └─Table Scan | trades |       1 |
+                            ----------------------------------------
+
+                              0 - columns: [dateadd('h', -1, timestamp) AS ts, price]
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [dateadd('h',-1,timestamp),price]
@@ -16166,6 +22918,13 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE public (x INT)");
             assertQuery("select x from public.tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |  0 | Table Scan | tab   |       1 |
+                            -------------------------------------
+                            """)
                     .assertsPlan("""
                             PageFrame
                                 Row forward scan
@@ -16173,6 +22932,13 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             """);
             assertQuery("select x from \"public\".tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |  0 | Table Scan | tab   |       1 |
+                            -------------------------------------
+                            """)
                     .assertsPlan("""
                             PageFrame
                                 Row forward scan
@@ -16180,6 +22946,13 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             """);
             assertQuery("select x from \"public\".\"tab\"")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |  0 | Table Scan | tab   |       1 |
+                            -------------------------------------
+                            """)
                     .assertsPlan("""
                             PageFrame
                                 Row forward scan
@@ -16187,6 +22960,13 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             """);
             assertQuery("select x from public.\"tab\"")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |  0 | Table Scan | tab   |       1 |
+                            -------------------------------------
+                            """)
                     .assertsPlan("""
                             PageFrame
                                 Row forward scan
@@ -16194,6 +22974,13 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             """);
             assertQuery("select x from public")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------
+                            | Id | Operation  | Table  | Workers |
+                            --------------------------------------
+                            |  0 | Table Scan | public |       1 |
+                            --------------------------------------
+                            """)
                     .assertsPlan("""
                             PageFrame
                                 Row forward scan
@@ -16201,6 +22988,13 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             """);
             assertQuery("select x from \"public\"")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------
+                            | Id | Operation  | Table  | Workers |
+                            --------------------------------------
+                            |  0 | Table Scan | public |       1 |
+                            --------------------------------------
+                            """)
                     .assertsPlan("""
                             PageFrame
                                 Row forward scan
@@ -16250,6 +23044,29 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE t2 (ts2 TIMESTAMP) TIMESTAMP(ts2)");
             assertQuery("select ts from (select ts1 ts from t1 except select ts2 ts from t2) where ts in '2025-12-01T01;2h'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------------
+                            | Id | Operation             | Table | Workers |
+                            ------------------------------------------------
+                            |  0 | Distinct              |       |       1 |
+                            |* 1 | └─Hash Anti Join      |       |       1 |
+                            |  2 |   ├─Projection        |       |       1 |
+                            |* 3 |   │ └─Interval Scan   | t1    |       1 |
+                            |  4 |   └─Hash Build        |       |       1 |
+                            |  5 |     └─Projection      |       |       1 |
+                            |* 6 |       └─Interval Scan | t2    |       1 |
+                            ------------------------------------------------
+
+                              1 - condition: ts = right.ts
+                              2 - columns: [ts1 AS ts]
+                              3 - intervals: ts1 in [2025-12-01T01:00:00Z, 2025-12-01T03:00:00Z)
+                              5 - columns: [ts2 AS ts]
+                              6 - intervals: ts2 in [2025-12-01T01:00:00Z, 2025-12-01T03:00:00Z)
+
+                            Note
+                              - operation 4 keeps the keys of its rows
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Except
                                 SelectedRecord
@@ -16274,6 +23091,29 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE t2 (ts2 TIMESTAMP) TIMESTAMP(ts2)");
             assertQuery("select ts from (select ts1 ts from t1 intersect select ts2 ts from t2) where ts in '2025-12-01T01;2h'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------------
+                            | Id | Operation             | Table | Workers |
+                            ------------------------------------------------
+                            |  0 | Distinct              |       |       1 |
+                            |* 1 | └─Hash Semi Join      |       |       1 |
+                            |  2 |   ├─Projection        |       |       1 |
+                            |* 3 |   │ └─Interval Scan   | t1    |       1 |
+                            |  4 |   └─Hash Build        |       |       1 |
+                            |  5 |     └─Projection      |       |       1 |
+                            |* 6 |       └─Interval Scan | t2    |       1 |
+                            ------------------------------------------------
+
+                              1 - condition: ts = right.ts
+                              2 - columns: [ts1 AS ts]
+                              3 - intervals: ts1 in [2025-12-01T01:00:00Z, 2025-12-01T03:00:00Z)
+                              5 - columns: [ts2 AS ts]
+                              6 - intervals: ts2 in [2025-12-01T01:00:00Z, 2025-12-01T03:00:00Z)
+
+                            Note
+                              - operation 4 keeps the keys of its rows
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Intersect
                                 SelectedRecord
@@ -16298,6 +23138,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE t2 (x INT)");
             assertQuery("select * from ( select sum(x) as sm from (select * from t1 union all select * from t2 ) ) where sm = 1")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |* 0 | Filter           |       |       1 |
+                            |  1 | └─Group By       |       |       1 |
+                            |  2 |   └─Union All    |       |       1 |
+                            |  3 |     ├─Table Scan | t1    |       1 |
+                            |  4 |     └─Table Scan | t2    |       1 |
+                            -------------------------------------------
+
+                              0 - filter: sm = 1
+                              1 - values: [sum(x) AS sm]
+                            """)
                     .assertsPlan("""
                             Filter filter: sm=1
                                 GroupBy vectorized: false
@@ -16320,6 +23174,24 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE y (a INT, b INT, c INT, x INT, y INT, z INT)");
             assertQuery("select * from x except select* from y")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Group By         |       |       1 |
+                            |* 1 | └─Hash Anti Join |       |       1 |
+                            |  2 |   ├─Table Scan   | x     |       1 |
+                            |  3 |   └─Hash Build   |       |       1 |
+                            |  4 |     └─Table Scan | y     |       1 |
+                            -------------------------------------------
+
+                              0 - keys: [a, b, c, x, y, z]
+                                  values: []
+                              1 - condition: a = right.a AND b = right.b AND c = right.c AND x = right.x AND y = right.y AND z = right.z
+
+                            Note
+                              - operation 3 keeps the keys of its rows
+                            """)
                     .assertsPlan("""
                             Except
                                 PageFrame
@@ -16340,6 +23212,24 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE y (a INT, b INT, c INT, x INT, y INT, z INT)");
             assertQuery("select * from x intersect select* from y")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Group By         |       |       1 |
+                            |* 1 | └─Hash Semi Join |       |       1 |
+                            |  2 |   ├─Table Scan   | x     |       1 |
+                            |  3 |   └─Hash Build   |       |       1 |
+                            |  4 |     └─Table Scan | y     |       1 |
+                            -------------------------------------------
+
+                              0 - keys: [a, b, c, x, y, z]
+                                  values: []
+                              1 - condition: a = right.a AND b = right.b AND c = right.c AND x = right.x AND y = right.y AND z = right.z
+
+                            Note
+                              - operation 3 keeps the keys of its rows
+                            """)
                     .assertsPlan("""
                             Intersect
                                 PageFrame
@@ -16571,6 +23461,22 @@ public class SqlParserTest extends AbstractSqlParserTest {
     @Test
     public void testRegexOnFunction() throws Exception {
         assertQuery("(select rnd_str() a from long_sequence(100)) where a ~ '^W'")
+                .withBatchPlan("""
+                        ----------------------------------------------------
+                        | Id | Operation         | Table         | Workers |
+                        ----------------------------------------------------
+                        |* 0 | Filter            |               |       1 |
+                        |  1 | └─Projection      |               |       1 |
+                        |  2 |   └─Function Scan | long_sequence |       1 |
+                        ----------------------------------------------------
+
+                          0 - filter: a ~ '^W'
+                          1 - columns: [rnd_str() AS a]
+                          2 - count: 100
+
+                        Note
+                          - operation 1 computes each value when an operation above it first reads it
+                        """)
                 .assertsPlan("""
                         Filter filter: a ~ ^W
                             VirtualRecord
@@ -16590,6 +23496,17 @@ public class SqlParserTest extends AbstractSqlParserTest {
     @Test
     public void testRewritePgNumericNotCast() throws Exception {
         assertQuery("select (123.456 + 1)::decimal(16, 5)")
+                .withBatchPlan("""
+                        --------------------------------------------------
+                        | Id | Operation       | Table         | Workers |
+                        --------------------------------------------------
+                        |  0 | Projection      |               |       1 |
+                        |  1 | └─Function Scan | long_sequence |       1 |
+                        --------------------------------------------------
+
+                          0 - columns: [DECIMAL(16,5) constant AS cast]
+                          1 - count: 1
+                        """)
                 .assertsPlan("""
                         VirtualRecord
                           functions: [124.45600]
@@ -16619,6 +23536,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab (x INT, y INT, timestamp TIMESTAMP) TIMESTAMP(timestamp)");
             assertQuery("select x,sum(y) from tab sample by 2m align to first observation")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Sample By    |       |       1 |
+                            |  1 | └─Table Scan | tab   |       1 |
+                            ---------------------------------------
+
+                              0 - stride: 2m
+                                  keys: [x]
+                                  values: [sum(y)]
+                                  align: first observation
+                            """)
                     .assertsPlan("""
                             Sample By
                               keys: [x]
@@ -16629,6 +23559,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             """);
             assertQuery("select x,sum(y) from tab sample by 2m")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Projection        |       |       1 |
+                            |  1 | └─Stream Group By |       |       1 |
+                            |  2 |   └─Table Scan    | tab   |       1 |
+                            --------------------------------------------
+
+                              0 - columns: [x, sum]
+                              1 - keys: [x, timestamp_floor_utc('2m', timestamp, null, '00:00', null) AS timestamp]
+                                  values: [sum(y)]
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Async Stream Group By workers: 1
@@ -16642,6 +23585,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             """);
             assertQuery("select x,sum(y) from tab sample by 2m align to calendar")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Projection        |       |       1 |
+                            |  1 | └─Stream Group By |       |       1 |
+                            |  2 |   └─Table Scan    | tab   |       1 |
+                            --------------------------------------------
+
+                              0 - columns: [x, sum]
+                              1 - keys: [x, timestamp_floor_utc('2m', timestamp, null, '00:00', null) AS timestamp]
+                                  values: [sum(y)]
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Async Stream Group By workers: 1
@@ -16662,6 +23618,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab (x INT, y INT, timestamp TIMESTAMP) TIMESTAMP(timestamp)");
             assertQuery("select x,sum(y) from tab sample by 2U align to first observation")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Sample By    |       |       1 |
+                            |  1 | └─Table Scan | tab   |       1 |
+                            ---------------------------------------
+
+                              0 - stride: 2U
+                                  keys: [x]
+                                  values: [sum(y)]
+                                  align: first observation
+                            """)
                     .assertsPlan("""
                             Sample By
                               keys: [x]
@@ -16672,6 +23641,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             """);
             assertQuery("select x,sum(y) from tab sample by 2U")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Projection        |       |       1 |
+                            |  1 | └─Stream Group By |       |       1 |
+                            |  2 |   └─Table Scan    | tab   |       1 |
+                            --------------------------------------------
+
+                              0 - columns: [x, sum]
+                              1 - keys: [x, timestamp_floor_utc('2U', timestamp, null, '00:00', null) AS timestamp]
+                                  values: [sum(y)]
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Async Stream Group By workers: 1
@@ -16685,6 +23667,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             """);
             assertQuery("select x,sum(y) from tab sample by 2U align to calendar")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Projection        |       |       1 |
+                            |  1 | └─Stream Group By |       |       1 |
+                            |  2 |   └─Table Scan    | tab   |       1 |
+                            --------------------------------------------
+
+                              0 - columns: [x, sum]
+                              1 - keys: [x, timestamp_floor_utc('2U', timestamp, null, '00:00', null) AS timestamp]
+                                  values: [sum(y)]
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Async Stream Group By workers: 1
@@ -16705,6 +23700,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE x (a DOUBLE, b SYMBOL, k TIMESTAMP, timestamp TIMESTAMP) TIMESTAMP(timestamp)");
             assertQuery("select b, sum(a), k, k from x y sample by 3h align to first observation")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Sample By    |       |       1 |
+                            |  2 |   └─Table Scan | x     |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [b, sum, k, k AS k1]
+                              1 - stride: 3h
+                                  keys: [b, k]
+                                  values: [sum(a)]
+                                  align: first observation
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Sample By
@@ -16716,6 +23726,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             """);
             assertQuery("select b, sum(a), k, k from x y sample by 3h")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------
+                            | Id | Operation           | Table | Workers |
+                            ----------------------------------------------
+                            |  0 | Projection          |       |       1 |
+                            |  1 | └─Projection        |       |       1 |
+                            |  2 |   └─Stream Group By |       |       1 |
+                            |  3 |     └─Table Scan    | x     |       1 |
+                            ----------------------------------------------
+
+                              0 - columns: [b, sum, k, k1]
+                              1 - columns: [b, sum, k, k AS k1, timestamp]
+                              2 - keys: [b, k, timestamp_floor_utc('3h', timestamp, null, '00:00', null) AS timestamp]
+                                  values: [sum(a)]
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 SelectedRecord
@@ -16730,6 +23755,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             """);
             assertQuery("select b, sum(a), k, k from x y sample by 3h align to calendar")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------
+                            | Id | Operation           | Table | Workers |
+                            ----------------------------------------------
+                            |  0 | Projection          |       |       1 |
+                            |  1 | └─Projection        |       |       1 |
+                            |  2 |   └─Stream Group By |       |       1 |
+                            |  3 |     └─Table Scan    | x     |       1 |
+                            ----------------------------------------------
+
+                              0 - columns: [b, sum, k, k1]
+                              1 - columns: [b, sum, k, k AS k1, timestamp]
+                              2 - keys: [b, k, timestamp_floor_utc('3h', timestamp, null, '00:00', null) AS timestamp]
+                                  values: [sum(a)]
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 SelectedRecord
@@ -16751,6 +23791,24 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab (x TIMESTAMP, y INT)");
             assertQuery("select x,sum(y) from tab timestamp(x) sample by 2m align to first observation")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sample By      |       |       1 |
+                            |  1 | └─Sort         |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+
+                              0 - stride: 2m
+                                  keys: [x]
+                                  values: [sum(y)]
+                                  align: first observation
+                              1 - keys: [x]
+
+                            Note
+                              - output ordered by x
+                            """)
                     .assertsPlan("""
                             Sample By
                               fill: none
@@ -16761,6 +23819,22 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             """);
             assertQuery("select x,sum(y) from tab timestamp(x) sample by 2m")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Group By     |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+
+                              0 - keys: [x]
+                              1 - keys: [timestamp_floor_utc('2m', x, null, '00:00', null) AS x]
+                                  values: [sum(y)]
+
+                            Note
+                              - output ordered by x
+                            """)
                     .assertsPlan("""
                             Encode sort light
                               keys: [x]
@@ -16775,6 +23849,22 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             """);
             assertQuery("select x,sum(y) from tab timestamp(x) sample by 2m align to calendar")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Group By     |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+
+                              0 - keys: [x]
+                              1 - keys: [timestamp_floor_utc('2m', x, null, '00:00', null) AS x]
+                                  values: [sum(y)]
+
+                            Note
+                              - output ordered by x
+                            """)
                     .assertsPlan("""
                             Encode sort light
                               keys: [x]
@@ -16796,6 +23886,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab (x INT, y INT, t TIMESTAMP)");
             assertQuery("select x,sum(y) from tab timestamp(t) sample by 2m align to first observation")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sample By      |       |       1 |
+                            |  1 | └─Sort         |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+
+                              0 - stride: 2m
+                                  keys: [x]
+                                  values: [sum(y)]
+                                  align: first observation
+                              1 - keys: [t]
+                            """)
                     .assertsPlan("""
                             Sample By
                               keys: [x]
@@ -16806,6 +23911,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             """);
             assertQuery("select x,sum(y) from tab timestamp(t) sample by 2m")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |  1 | └─Sort           |       |       1 |
+                            |  2 |   └─Group By     |       |       1 |
+                            |  3 |     └─Table Scan | tab   |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [x, sum]
+                              1 - keys: [t]
+                              2 - keys: [x, timestamp_floor_utc('2m', t, null, '00:00', null) AS t]
+                                  values: [sum(y)]
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Encode sort light
@@ -16821,6 +23941,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             """);
             assertQuery("select x,sum(y) from tab timestamp(t) sample by 2m align to calendar")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |  1 | └─Sort           |       |       1 |
+                            |  2 |   └─Group By     |       |       1 |
+                            |  3 |     └─Table Scan | tab   |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [x, sum]
+                              1 - keys: [t]
+                              2 - keys: [x, timestamp_floor_utc('2m', t, null, '00:00', null) AS t]
+                                  values: [sum(y)]
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Encode sort light
@@ -16843,6 +23978,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE t1 (ts TIMESTAMP, x INT) TIMESTAMP(ts)");
             assertQuery("SELECT first(ts) FROM t1 SAMPLE BY 15m ALIGN TO FIRST OBSERVATION;")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Sample By    |       |       1 |
+                            |  1 | └─Table Scan | t1    |       1 |
+                            ---------------------------------------
+
+                              0 - stride: 15m
+                                  keys: []
+                                  values: [first(ts)]
+                                  align: first observation
+                            """)
                     .assertsPlan("""
                             Sample By
                               fill: none
@@ -16853,6 +24001,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             """);
             assertQuery("SELECT first(ts) FROM t1 SAMPLE BY 15m")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Projection        |       |       1 |
+                            |  1 | └─Stream Group By |       |       1 |
+                            |  2 |   └─Table Scan    | t1    |       1 |
+                            --------------------------------------------
+
+                              0 - columns: [first]
+                              1 - keys: [timestamp_floor_utc('15m', ts, null, '00:00', null) AS ts]
+                                  values: [first(ts)]
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Async Stream Group By workers: 1
@@ -16865,6 +24026,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             """);
             assertQuery("SELECT first(ts) FROM t1 SAMPLE BY 15m ALIGN TO CALENDAR;")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Projection        |       |       1 |
+                            |  1 | └─Stream Group By |       |       1 |
+                            |  2 |   └─Table Scan    | t1    |       1 |
+                            --------------------------------------------
+
+                              0 - columns: [first]
+                              1 - keys: [timestamp_floor_utc('15m', ts, null, '00:00', null) AS ts]
+                                  values: [first(ts)]
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Async Stream Group By workers: 1
@@ -16884,6 +24058,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE t1 (ts TIMESTAMP, x INT) TIMESTAMP(ts)");
             assertQuery("SELECT first(ts) FROM t1 SAMPLE BY 15m ALIGN TO FIRST OBSERVATION")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Sample By    |       |       1 |
+                            |  1 | └─Table Scan | t1    |       1 |
+                            ---------------------------------------
+
+                              0 - stride: 15m
+                                  keys: []
+                                  values: [first(ts)]
+                                  align: first observation
+                            """)
                     .assertsPlan("""
                             Sample By
                               fill: none
@@ -16894,6 +24081,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             """);
             assertQuery("SELECT first(ts) FROM t1 SAMPLE BY 15m")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Projection        |       |       1 |
+                            |  1 | └─Stream Group By |       |       1 |
+                            |  2 |   └─Table Scan    | t1    |       1 |
+                            --------------------------------------------
+
+                              0 - columns: [first]
+                              1 - keys: [timestamp_floor_utc('15m', ts, null, '00:00', null) AS ts]
+                                  values: [first(ts)]
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Async Stream Group By workers: 1
@@ -16906,6 +24106,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             """);
             assertQuery("SELECT first(ts) FROM t1 SAMPLE BY 15m ALIGN TO CALENDAR")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Projection        |       |       1 |
+                            |  1 | └─Stream Group By |       |       1 |
+                            |  2 |   └─Table Scan    | t1    |       1 |
+                            --------------------------------------------
+
+                              0 - columns: [first]
+                              1 - keys: [timestamp_floor_utc('15m', ts, null, '00:00', null) AS ts]
+                                  values: [first(ts)]
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Async Stream Group By workers: 1
@@ -16925,6 +24138,26 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab (a INT, b DOUBLE, t TIMESTAMP)");
             assertQuery("select a,sum(b) b from tab timestamp(t) sample by 10m fill(21.1,22,null,98) align to first observation")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection         |       |       1 |
+                            |  1 | └─Fill             |       |       1 |
+                            |  2 |   └─Sample By      |       |       1 |
+                            |  3 |     └─Sort         |       |       1 |
+                            |  4 |       └─Table Scan | tab   |       1 |
+                            ---------------------------------------------
+
+                              0 - columns: [a, b]
+                              1 - stride: 10m
+                                  fill: [21.1]
+                              2 - stride: 10m
+                                  keys: [a, t]
+                                  values: [sum(b) AS b]
+                                  align: first observation
+                              3 - keys: [t]
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Sample By Fill
@@ -16939,6 +24172,22 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             """);
             assertQuery("select a,sum(b) b from tab timestamp(t) sample by 10m fill(21.1,22,null,98)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |  1 | └─Fill           |       |       1 |
+                            |  2 |   └─Group By     |       |       1 |
+                            |  3 |     └─Table Scan | tab   |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [a, b]
+                              1 - stride: 10m
+                                  fill: [21.1]
+                              2 - keys: [a, timestamp_floor_utc('10m', t, null, '00:00', null) AS t]
+                                  values: [sum(b) AS b]
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Sample By Fill
@@ -16957,6 +24206,22 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             """);
             assertQuery("select a,sum(b) b from tab timestamp(t) sample by 10m fill(21.1,22,null,98) align to calendar")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |  1 | └─Fill           |       |       1 |
+                            |  2 |   └─Group By     |       |       1 |
+                            |  3 |     └─Table Scan | tab   |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [a, b]
+                              1 - stride: 10m
+                                  fill: [21.1]
+                              2 - keys: [a, timestamp_floor_utc('10m', t, null, '00:00', null) AS t]
+                                  values: [sum(b) AS b]
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Sample By Fill
@@ -16982,6 +24247,23 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab (a INT, b DOUBLE, t TIMESTAMP)");
             assertQuery("select a,sum(b) b from tab timestamp(t) sample by 10m fill(linear) align to first observation")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Fill             |       |       1 |
+                            |  1 | └─Sample By      |       |       1 |
+                            |  2 |   └─Sort         |       |       1 |
+                            |  3 |     └─Table Scan | tab   |       1 |
+                            -------------------------------------------
+
+                              0 - fill: [LINEAR]
+                              1 - stride: 10m
+                                  keys: [a]
+                                  values: [sum(b) AS b]
+                                  align: first observation
+                              2 - keys: [t]
+                            """)
                     .assertsPlan("""
                             Sample By
                               fill: linear
@@ -16993,6 +24275,24 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             """);
             assertQuery("select a,sum(b) b from tab timestamp(t) sample by 10m fill(linear)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Fill             |       |       1 |
+                            |  1 | └─Sample By      |       |       1 |
+                            |  2 |   └─Sort         |       |       1 |
+                            |  3 |     └─Table Scan | tab   |       1 |
+                            -------------------------------------------
+
+                              0 - fill: [LINEAR]
+                              1 - stride: 10m
+                                  keys: [a]
+                                  values: [sum(b) AS b]
+                                  align: calendar
+                                  offset: '00:00'
+                              2 - keys: [t]
+                            """)
                     .assertsPlan("""
                             Sample By
                               fill: linear
@@ -17004,6 +24304,24 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             """);
             assertQuery("select a,sum(b) b from tab timestamp(t) sample by 10m fill(linear) align to calendar")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Fill             |       |       1 |
+                            |  1 | └─Sample By      |       |       1 |
+                            |  2 |   └─Sort         |       |       1 |
+                            |  3 |     └─Table Scan | tab   |       1 |
+                            -------------------------------------------
+
+                              0 - fill: [LINEAR]
+                              1 - stride: 10m
+                                  keys: [a]
+                                  values: [sum(b) AS b]
+                                  align: calendar
+                                  offset: '00:00'
+                              2 - keys: [t]
+                            """)
                     .assertsPlan("""
                             Sample By
                               fill: linear
@@ -17022,6 +24340,23 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab (a INT, b DOUBLE, t TIMESTAMP)");
             assertQuery("select * from (select a,sum(b) b from tab timestamp(t) sample by 10m fill(linear) align to first observation)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Fill             |       |       1 |
+                            |  1 | └─Sample By      |       |       1 |
+                            |  2 |   └─Sort         |       |       1 |
+                            |  3 |     └─Table Scan | tab   |       1 |
+                            -------------------------------------------
+
+                              0 - fill: [LINEAR]
+                              1 - stride: 10m
+                                  keys: [a]
+                                  values: [sum(b) AS b]
+                                  align: first observation
+                              2 - keys: [t]
+                            """)
                     .assertsPlan("""
                             Sample By
                               fill: linear
@@ -17033,6 +24368,24 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             """);
             assertQuery("select * from (select a,sum(b) b from tab timestamp(t) sample by 10m fill(linear))")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Fill             |       |       1 |
+                            |  1 | └─Sample By      |       |       1 |
+                            |  2 |   └─Sort         |       |       1 |
+                            |  3 |     └─Table Scan | tab   |       1 |
+                            -------------------------------------------
+
+                              0 - fill: [LINEAR]
+                              1 - stride: 10m
+                                  keys: [a]
+                                  values: [sum(b) AS b]
+                                  align: calendar
+                                  offset: '00:00'
+                              2 - keys: [t]
+                            """)
                     .assertsPlan("""
                             Sample By
                               fill: linear
@@ -17044,6 +24397,24 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             """);
             assertQuery("select * from (select a,sum(b) b from tab timestamp(t) sample by 10m fill(linear) align to calendar)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Fill             |       |       1 |
+                            |  1 | └─Sample By      |       |       1 |
+                            |  2 |   └─Sort         |       |       1 |
+                            |  3 |     └─Table Scan | tab   |       1 |
+                            -------------------------------------------
+
+                              0 - fill: [LINEAR]
+                              1 - stride: 10m
+                                  keys: [a]
+                                  values: [sum(b) AS b]
+                                  align: calendar
+                                  offset: '00:00'
+                              2 - keys: [t]
+                            """)
                     .assertsPlan("""
                             Sample By
                               fill: linear
@@ -17144,6 +24515,26 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab (a INT, b DOUBLE, t TIMESTAMP)");
             assertQuery("select a,sum(b) b from tab timestamp(t) sample by 10m fill(21231.2344) align to first observation")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection         |       |       1 |
+                            |  1 | └─Fill             |       |       1 |
+                            |  2 |   └─Sample By      |       |       1 |
+                            |  3 |     └─Sort         |       |       1 |
+                            |  4 |       └─Table Scan | tab   |       1 |
+                            ---------------------------------------------
+
+                              0 - columns: [a, b]
+                              1 - stride: 10m
+                                  fill: [21231.2344]
+                              2 - stride: 10m
+                                  keys: [a, t]
+                                  values: [sum(b) AS b]
+                                  align: first observation
+                              3 - keys: [t]
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Sample By Fill
@@ -17158,6 +24549,22 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             """);
             assertQuery("select a,sum(b) b from tab timestamp(t) sample by 10m fill(21231.2344)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |  1 | └─Fill           |       |       1 |
+                            |  2 |   └─Group By     |       |       1 |
+                            |  3 |     └─Table Scan | tab   |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [a, b]
+                              1 - stride: 10m
+                                  fill: [21231.2344]
+                              2 - keys: [a, timestamp_floor_utc('10m', t, null, '00:00', null) AS t]
+                                  values: [sum(b) AS b]
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Sample By Fill
@@ -17176,6 +24583,22 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             """);
             assertQuery("select a,sum(b) b from tab timestamp(t) sample by 10m fill(21231.2344) align to calendar")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |  1 | └─Fill           |       |       1 |
+                            |  2 |   └─Group By     |       |       1 |
+                            |  3 |     └─Table Scan | tab   |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [a, b]
+                              1 - stride: 10m
+                                  fill: [21231.2344]
+                              2 - keys: [a, timestamp_floor_utc('10m', t, null, '00:00', null) AS t]
+                                  values: [sum(b) AS b]
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Sample By Fill
@@ -17201,6 +24624,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tbl (ts TIMESTAMP, price DOUBLE) TIMESTAMP(ts)");
             assertQuery("select ts, avg(price) from tbl sample by 5m from '2018-01-01' to '2019-01-01' align to calendar with offset '10:00'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Stream Group By |       |       1 |
+                            |* 1 | └─Interval Scan | tbl   |       1 |
+                            ------------------------------------------
+
+                              0 - keys: [timestamp_floor_utc('5m', ts, '2018-01-01'::TIMESTAMP, '10:00', null) AS ts]
+                                  values: [avg(price)]
+                              1 - intervals: ts in [2018-01-01, 2019-01-01)
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Async Stream Group By workers: 1
                               keys: [ts]
@@ -17220,6 +24658,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tbl (ts TIMESTAMP, price DOUBLE) TIMESTAMP(ts)");
             assertQuery("select ts, avg(price) from tbl sample by 5m from '2018-01-01' to '2019-01-01'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Stream Group By |       |       1 |
+                            |* 1 | └─Interval Scan | tbl   |       1 |
+                            ------------------------------------------
+
+                              0 - keys: [timestamp_floor_utc('5m', ts, '2018-01-01'::TIMESTAMP, '00:00', null) AS ts]
+                                  values: [avg(price)]
+                              1 - intervals: ts in [2018-01-01, 2019-01-01)
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Async Stream Group By workers: 1
                               keys: [ts]
@@ -17239,6 +24692,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tbl (ts TIMESTAMP, price DOUBLE) TIMESTAMP(ts)");
             assertQuery("select ts, avg(price) from tbl sample by 5m from '2018-01-01' align to calendar with offset '10:00'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Stream Group By |       |       1 |
+                            |* 1 | └─Interval Scan | tbl   |       1 |
+                            ------------------------------------------
+
+                              0 - keys: [timestamp_floor_utc('5m', ts, '2018-01-01'::TIMESTAMP, '10:00', null) AS ts]
+                                  values: [avg(price)]
+                              1 - intervals: ts in [2018-01-01, +inf)
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Async Stream Group By workers: 1
                               keys: [ts]
@@ -17258,6 +24726,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tbl (ts TIMESTAMP, price DOUBLE) TIMESTAMP(ts)");
             assertQuery("select ts, avg(price) from tbl sample by 5m from '2018'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Stream Group By |       |       1 |
+                            |* 1 | └─Interval Scan | tbl   |       1 |
+                            ------------------------------------------
+
+                              0 - keys: [timestamp_floor_utc('5m', ts, '2018'::TIMESTAMP, '00:00', null) AS ts]
+                                  values: [avg(price)]
+                              1 - intervals: ts in [2018-01-01, +inf)
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Async Stream Group By workers: 1
                               keys: [ts]
@@ -17378,6 +24861,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tbl (ts TIMESTAMP, price DOUBLE) TIMESTAMP(ts)");
             assertQuery("SELECT avg(price) FROM tbl SAMPLE BY 5m ALIGN TO CALENDAR WITH OFFSET $1")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |  1 | └─Sort           |       |       1 |
+                            |  2 |   └─Group By     |       |       1 |
+                            |  3 |     └─Table Scan | tbl   |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [avg]
+                              1 - keys: [ts]
+                              2 - keys: [timestamp_floor_utc('5m', ts, null, coalesce($1, '00:00'), null) AS ts]
+                                  values: [avg(price)]
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Encode sort light
@@ -17400,6 +24898,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tbl (ts TIMESTAMP, price DOUBLE) TIMESTAMP(ts)");
             assertQuery("SELECT avg(price) FROM tbl SAMPLE BY 5m ALIGN TO CALENDAR WITH OFFSET '01:15'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Projection        |       |       1 |
+                            |  1 | └─Stream Group By |       |       1 |
+                            |  2 |   └─Table Scan    | tbl   |       1 |
+                            --------------------------------------------
+
+                              0 - columns: [avg]
+                              1 - keys: [timestamp_floor_utc('5m', ts, null, '01:15', null) AS ts]
+                                  values: [avg(price)]
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Async Stream Group By workers: 1
@@ -17419,6 +24930,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tbl (ts TIMESTAMP, price DOUBLE) TIMESTAMP(ts)");
             assertQuery("SELECT avg(price) FROM tbl SAMPLE BY 5m ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin' WITH OFFSET '01:15'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |  1 | └─Sort           |       |       1 |
+                            |  2 |   └─Group By     |       |       1 |
+                            |  3 |     └─Table Scan | tbl   |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [avg]
+                              1 - keys: [ts]
+                              2 - keys: [timestamp_floor_utc('5m', ts, null, '01:15', 'Europe/Berlin') AS ts]
+                                  values: [avg(price)]
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Encode sort light
@@ -17441,6 +24967,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tbl (ts TIMESTAMP, price DOUBLE) TIMESTAMP(ts)");
             assertQuery("SELECT avg(price) FROM tbl SAMPLE BY 5m ALIGN TO CALENDAR TIME ZONE $1")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |  1 | └─Sort           |       |       1 |
+                            |  2 |   └─Group By     |       |       1 |
+                            |  3 |     └─Table Scan | tbl   |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [avg]
+                              1 - keys: [ts]
+                              2 - keys: [timestamp_floor_utc('5m', ts, null, '00:00', $1) AS ts]
+                                  values: [avg(price)]
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Encode sort light
@@ -17463,6 +25004,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tbl (ts TIMESTAMP, price DOUBLE) TIMESTAMP(ts)");
             assertQuery("SELECT avg(price) FROM tbl SAMPLE BY 5m ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Projection        |       |       1 |
+                            |  1 | └─Stream Group By |       |       1 |
+                            |  2 |   └─Table Scan    | tbl   |       1 |
+                            --------------------------------------------
+
+                              0 - columns: [avg]
+                              1 - keys: [timestamp_floor_utc('5m', ts, null, '00:00', 'Europe/Berlin') AS ts]
+                                  values: [avg(price)]
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Async Stream Group By workers: 1
@@ -17482,6 +25036,33 @@ public class SqlParserTest extends AbstractSqlParserTest {
                 select sum(x), t from\s
                 (select *, timestamp_sequence(0, 2_000_000) t from long_sequence(10)) timestamp(t)
                 sample by 1s fill(null)""")
+                .withBatchPlan("""
+                        ------------------------------------------------------------
+                        | Id | Operation                 | Table         | Workers |
+                        ------------------------------------------------------------
+                        |  0 | Projection                |               |       1 |
+                        |  1 | └─Fill                    |               |       1 |
+                        |  2 |   └─Sort                  |               |       1 |
+                        |  3 |     └─Group By            |               |       1 |
+                        |  4 |       └─Projection        |               |       1 |
+                        |  5 |         └─Projection      |               |       1 |
+                        |  6 |           └─Function Scan | long_sequence |       1 |
+                        ------------------------------------------------------------
+
+                          0 - columns: [sum, t]
+                          1 - stride: 1s
+                              fill: [NULL]
+                          2 - keys: [t]
+                          3 - keys: [timestamp_floor_utc('1s', t, null, '00:00', null) AS t]
+                              values: [sum(x)]
+                          4 - columns: [x, t]
+                          5 - columns: [x, timestamp_sequence(0, 2000000) AS t]
+                          6 - count: 10
+
+                        Note
+                          - operation 5 computes each value when an operation above it first reads it
+                          - output ordered by t
+                        """)
                 .assertsPlan("""
                         SelectedRecord
                             Sample By Fill
@@ -17558,6 +25139,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
 
         assertQuery("select avg(usage_user) * 10 from cpu sample by 1d")
                 .noRandomAccess()
+                .withBatchPlan("""
+                        ----------------------------------------------
+                        | Id | Operation           | Table | Workers |
+                        ----------------------------------------------
+                        |  0 | Projection          |       |       1 |
+                        |  1 | └─Projection        |       |       1 |
+                        |  2 |   └─Stream Group By |       |       1 |
+                        |  3 |     └─Table Scan    | cpu   |       1 |
+                        ----------------------------------------------
+
+                          0 - columns: [column]
+                          1 - columns: [avg * 10 AS column, timestamp]
+                          2 - keys: [timestamp_floor_utc('1d', timestamp, null, '00:00', null) AS timestamp]
+                              values: [avg(usage_user)]
+                        """)
                 .withPlan("""
                         SelectedRecord
                             VirtualRecord
@@ -17579,6 +25175,22 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tbl (ts TIMESTAMP, price DOUBLE) TIMESTAMP(ts)");
             assertQuery("SELECT ts, avg(price) FROM tbl SAMPLE BY 5m ALIGN TO CALENDAR TIME ZONE $1")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Group By     |       |       1 |
+                            |  2 |   └─Table Scan | tbl   |       1 |
+                            -----------------------------------------
+
+                              0 - keys: [ts]
+                              1 - keys: [timestamp_floor_utc('5m', ts, null, '00:00', $1) AS ts]
+                                  values: [avg(price)]
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Encode sort light
                               keys: [ts]
@@ -17600,6 +25212,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tbl (ts TIMESTAMP, price DOUBLE) TIMESTAMP(ts)");
             assertQuery("SELECT ts, avg(price) FROM tbl SAMPLE BY 5m ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Stream Group By |       |       1 |
+                            |  1 | └─Table Scan    | tbl   |       1 |
+                            ------------------------------------------
+
+                              0 - keys: [timestamp_floor_utc('5m', ts, null, '00:00', 'Europe/Berlin') AS ts]
+                                  values: [avg(price)]
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Async Stream Group By workers: 1
                               keys: [ts]
@@ -17618,6 +25244,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab (x INT, y INT, ts TIMESTAMP) TIMESTAMP(ts)");
             assertQuery("select x,sum(y) from (tab order by ts asc) sample by 2m align to first observation")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Sample By    |       |       1 |
+                            |  1 | └─Table Scan | tab   |       1 |
+                            ---------------------------------------
+
+                              0 - stride: 2m
+                                  keys: [x]
+                                  values: [sum(y)]
+                                  align: first observation
+                            """)
                     .assertsPlan("""
                             Sample By
                               keys: [x]
@@ -17628,6 +25267,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             """);
             assertQuery("select x,sum(y) from (tab order by ts asc) sample by 2m")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Sample By    |       |       1 |
+                            |  1 | └─Table Scan | tab   |       1 |
+                            ---------------------------------------
+
+                              0 - stride: 2m
+                                  keys: [x]
+                                  values: [sum(y)]
+                                  align: calendar
+                                  offset: '00:00'
+                            """)
                     .assertsPlan("""
                             Sample By
                               keys: [x]
@@ -17638,6 +25291,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             """);
             assertQuery("select x,sum(y) from (tab order by ts asc) sample by 2m align to calendar")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Sample By    |       |       1 |
+                            |  1 | └─Table Scan | tab   |       1 |
+                            ---------------------------------------
+
+                              0 - stride: 2m
+                                  keys: [x]
+                                  values: [sum(y)]
+                                  align: calendar
+                                  offset: '00:00'
+                            """)
                     .assertsPlan("""
                             Sample By
                               keys: [x]
@@ -17656,6 +25323,25 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab2 (x INT, z DOUBLE)");
             assertQuery("select tab.x,sum(y) from (tab order by ts asc) tab join tab2 on (x) sample by 2m align to first observation")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Sample By          |       |       1 |
+                            |  1 | └─Projection       |       |       1 |
+                            |* 2 |   └─Hash Join      |       |       1 |
+                            |  3 |     ├─Table Scan   | tab   |       1 |
+                            |  4 |     └─Hash Build   |       |       1 |
+                            |  5 |       └─Table Scan | tab2  |       1 |
+                            ---------------------------------------------
+
+                              0 - stride: 2m
+                                  keys: [tab.x]
+                                  values: [sum(tab.y)]
+                                  align: first observation
+                              1 - columns: [tab.x, tab.y, tab.ts]
+                              2 - condition: tab.x = tab2.x
+                            """)
                     .assertsPlan("""
                             Sample By
                               keys: [x]
@@ -17673,6 +25359,26 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             """);
             assertQuery("select tab.x,sum(y) from (tab order by ts asc) tab join tab2 on (x) sample by 2m align to calendar")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Sample By          |       |       1 |
+                            |  1 | └─Projection       |       |       1 |
+                            |* 2 |   └─Hash Join      |       |       1 |
+                            |  3 |     ├─Table Scan   | tab   |       1 |
+                            |  4 |     └─Hash Build   |       |       1 |
+                            |  5 |       └─Table Scan | tab2  |       1 |
+                            ---------------------------------------------
+
+                              0 - stride: 2m
+                                  keys: [tab.x]
+                                  values: [sum(tab.y)]
+                                  align: calendar
+                                  offset: '00:00'
+                              1 - columns: [tab.x, tab.y, tab.ts]
+                              2 - condition: tab.x = tab2.x
+                            """)
                     .assertsPlan("""
                             Sample By
                               keys: [x]
@@ -17805,6 +25511,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tbl (ts TIMESTAMP, price DOUBLE) TIMESTAMP(ts)");
             assertQuery("select ts, avg(price) from tbl sample by 5m to '2019-01-01' align to calendar with offset '10:00'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Stream Group By |       |       1 |
+                            |* 1 | └─Interval Scan | tbl   |       1 |
+                            ------------------------------------------
+
+                              0 - keys: [timestamp_floor_utc('5m', ts, null, '10:00', null) AS ts]
+                                  values: [avg(price)]
+                              1 - intervals: ts in [-inf, 2019-01-01)
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Async Stream Group By workers: 1
                               keys: [ts]
@@ -17824,6 +25545,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tbl (ts TIMESTAMP, price DOUBLE) TIMESTAMP(ts)");
             assertQuery("select ts, avg(price) from tbl sample by 5m to '2019-01-01'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Stream Group By |       |       1 |
+                            |* 1 | └─Interval Scan | tbl   |       1 |
+                            ------------------------------------------
+
+                              0 - keys: [timestamp_floor_utc('5m', ts, null, '00:00', null) AS ts]
+                                  values: [avg(price)]
+                              1 - intervals: ts in [-inf, 2019-01-01)
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Async Stream Group By workers: 1
                               keys: [ts]
@@ -17944,6 +25680,34 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     " union all " +
                     "select b, sum(a), k k1, k from x y sample by 3h align to calendar")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------------
+                            |  Id | Operation               | Table | Workers |
+                            ---------------------------------------------------
+                            |   0 | Union All               |       |       1 |
+                            |   1 | ├─Projection            |       |       1 |
+                            |   2 | │ └─Projection          |       |       1 |
+                            |   3 | │   └─Projection        |       |       1 |
+                            |   4 | │     └─Stream Group By |       |       1 |
+                            |   5 | │       └─Table Scan    | x     |       1 |
+                            |   6 | └─Projection            |       |       1 |
+                            |   7 |   └─Projection          |       |       1 |
+                            |   8 |     └─Projection        |       |       1 |
+                            |   9 |       └─Stream Group By |       |       1 |
+                            |  10 |         └─Table Scan    | x     |       1 |
+                            ---------------------------------------------------
+
+                               1 - columns: [b::SYMBOL, sum, k1, k]
+                               2 - columns: [b, sum, k1, k]
+                               3 - columns: [b, sum, k1, k1 AS k, timestamp]
+                               4 - keys: [b, k AS k1, timestamp_floor_utc('3h', timestamp, null, '00:00', null) AS timestamp]
+                                   values: [sum(a)]
+                               6 - columns: [b::SYMBOL, sum, k1, k]
+                               7 - columns: [b, sum, k1, k]
+                               8 - columns: [b, sum, k1, k1 AS k, timestamp]
+                               9 - keys: [b, k AS k1, timestamp_floor_utc('3h', timestamp, null, '00:00', null) AS timestamp]
+                                   values: [sum(a)]
+                            """)
                     .assertsPlan("""
                             UnionSymbolCast
                               functions: [b::symbol,sum,k1,k]
@@ -17973,6 +25737,34 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     " union all " +
                     "select b, sum(a), k k1, k from x y sample by 3h")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------------
+                            |  Id | Operation               | Table | Workers |
+                            ---------------------------------------------------
+                            |   0 | Union All               |       |       1 |
+                            |   1 | ├─Projection            |       |       1 |
+                            |   2 | │ └─Projection          |       |       1 |
+                            |   3 | │   └─Projection        |       |       1 |
+                            |   4 | │     └─Stream Group By |       |       1 |
+                            |   5 | │       └─Table Scan    | x     |       1 |
+                            |   6 | └─Projection            |       |       1 |
+                            |   7 |   └─Projection          |       |       1 |
+                            |   8 |     └─Projection        |       |       1 |
+                            |   9 |       └─Stream Group By |       |       1 |
+                            |  10 |         └─Table Scan    | x     |       1 |
+                            ---------------------------------------------------
+
+                               1 - columns: [b::SYMBOL, sum, k1, k]
+                               2 - columns: [b, sum, k1, k]
+                               3 - columns: [b, sum, k1, k1 AS k, timestamp]
+                               4 - keys: [b, k AS k1, timestamp_floor_utc('3h', timestamp, null, '00:00', null) AS timestamp]
+                                   values: [sum(a)]
+                               6 - columns: [b::SYMBOL, sum, k1, k]
+                               7 - columns: [b, sum, k1, k]
+                               8 - columns: [b, sum, k1, k1 AS k, timestamp]
+                               9 - keys: [b, k AS k1, timestamp_floor_utc('3h', timestamp, null, '00:00', null) AS timestamp]
+                                   values: [sum(a)]
+                            """)
                     .assertsPlan("""
                             UnionSymbolCast
                               functions: [b::symbol,sum,k1,k]
@@ -18002,6 +25794,34 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     " union all " +
                     "select b, sum(a), k k1, k from x y sample by 3h align to first observation")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Union All          |       |       1 |
+                            |  1 | ├─Projection       |       |       1 |
+                            |  2 | │ └─Projection     |       |       1 |
+                            |  3 | │   └─Sample By    |       |       1 |
+                            |  4 | │     └─Table Scan | x     |       1 |
+                            |  5 | └─Projection       |       |       1 |
+                            |  6 |   └─Projection     |       |       1 |
+                            |  7 |     └─Sample By    |       |       1 |
+                            |  8 |       └─Table Scan | x     |       1 |
+                            ---------------------------------------------
+
+                              1 - columns: [b::SYMBOL, sum, k1, k]
+                              2 - columns: [b, sum, k1, k1 AS k]
+                              3 - stride: 3h
+                                  keys: [b, k AS k1]
+                                  values: [sum(a)]
+                                  align: first observation
+                              5 - columns: [b::SYMBOL, sum, k1, k]
+                              6 - columns: [b, sum, k1, k1 AS k]
+                              7 - stride: 3h
+                                  keys: [b, k AS k1]
+                                  values: [sum(a)]
+                                  align: first observation
+                            """)
                     .assertsPlan("""
                             UnionSymbolCast
                               functions: [b::symbol,sum,k1,k]
@@ -18031,6 +25851,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tbl (ts TIMESTAMP, price DOUBLE) TIMESTAMP(ts)");
             assertQuery("SELECT ts, avg(price) FROM tbl SAMPLE BY 5m ALIGN TO CALENDAR TIME ZONE 'UTC' WITH OFFSET '00:00'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Stream Group By |       |       1 |
+                            |  1 | └─Table Scan    | tbl   |       1 |
+                            ------------------------------------------
+
+                              0 - keys: [timestamp_floor_utc('5m', ts, null, '00:00', null) AS ts]
+                                  values: [avg(price)]
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Async Stream Group By workers: 1
                               keys: [ts]
@@ -18072,6 +25906,29 @@ public class SqlParserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "left"))
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------------------------
+                            | Id | Operation                 | Table        | Workers |
+                            -----------------------------------------------------------
+                            |  0 | Group By                  |              |       1 |
+                            |  1 | └─Sort                    |              |       1 |
+                            |  2 |   └─Projection            |              |       1 |
+                            |* 3 |     └─Filter              |              |       1 |
+                            |* 4 |       └─Hash Left Join    |              |       1 |
+                            |* 5 |         ├─Filter          |              |       1 |
+                            |  6 |         │ └─Function Scan | pg_class     |       1 |
+                            |  7 |         └─Hash Build      |              |       1 |
+                            |  8 |           └─Function Scan | pg_namespace |       1 |
+                            -----------------------------------------------------------
+
+                              0 - keys: [Schema]
+                                  values: []
+                              1 - keys: [Schema, Name]
+                              2 - columns: [n.nspname AS Schema, c.relname AS Name]
+                              3 - filter: n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname !~ '^pg_toast'
+                              4 - condition: c.relnamespace = n.oid
+                              5 - filter: c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f', '')
+                            """)
                     .assertsPlan("""
                             GroupBy vectorized: false
                               keys: [Schema]
@@ -18088,6 +25945,29 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "right"))
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------------------------
+                            | Id | Operation                   | Table        | Workers |
+                            -------------------------------------------------------------
+                            |  0 | Group By                    |              |       1 |
+                            |  1 | └─Sort                      |              |       1 |
+                            |  2 |   └─Projection              |              |       1 |
+                            |* 3 |     └─Filter                |              |       1 |
+                            |* 4 |       └─Hash Right Join     |              |       1 |
+                            |  5 |         ├─Function Scan     | pg_class     |       1 |
+                            |  6 |         └─Hash Build        |              |       1 |
+                            |* 7 |           └─Filter          |              |       1 |
+                            |  8 |             └─Function Scan | pg_namespace |       1 |
+                            -------------------------------------------------------------
+
+                              0 - keys: [Schema]
+                                  values: []
+                              1 - keys: [Schema, Name]
+                              2 - columns: [n.nspname AS Schema, c.relname AS Name]
+                              3 - filter: c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f', '')
+                              4 - condition: c.relnamespace = n.oid
+                              7 - filter: n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname !~ '^pg_toast'
+                            """)
                     .assertsPlan("""
                             GroupBy vectorized: false
                               keys: [Schema]
@@ -18104,6 +25984,27 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "full"))
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------------------------
+                            | Id | Operation                 | Table        | Workers |
+                            -----------------------------------------------------------
+                            |  0 | Group By                  |              |       1 |
+                            |  1 | └─Sort                    |              |       1 |
+                            |  2 |   └─Projection            |              |       1 |
+                            |* 3 |     └─Filter              |              |       1 |
+                            |* 4 |       └─Hash Full Join    |              |       1 |
+                            |  5 |         ├─Function Scan   | pg_class     |       1 |
+                            |  6 |         └─Hash Build      |              |       1 |
+                            |  7 |           └─Function Scan | pg_namespace |       1 |
+                            -----------------------------------------------------------
+
+                              0 - keys: [Schema]
+                                  values: []
+                              1 - keys: [Schema, Name]
+                              2 - columns: [n.nspname AS Schema, c.relname AS Name]
+                              3 - filter: c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f', '') AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname !~ '^pg_toast'
+                              4 - condition: c.relnamespace = n.oid
+                            """)
                     .assertsPlan("""
                             GroupBy vectorized: false
                               keys: [Schema]
@@ -18153,6 +26054,17 @@ public class SqlParserTest extends AbstractSqlParserTest {
     @Test
     public void testSelectAliasIgnoreColumn() throws Exception {
         assertQuery("select 3 x from long_sequence(2)")
+                .withBatchPlan("""
+                        --------------------------------------------------
+                        | Id | Operation       | Table         | Workers |
+                        --------------------------------------------------
+                        |  0 | Projection      |               |       1 |
+                        |  1 | └─Function Scan | long_sequence |       1 |
+                        --------------------------------------------------
+
+                          0 - columns: [3 AS x]
+                          1 - count: 2
+                        """)
                 .assertsPlan("""
                         VirtualRecord
                           functions: [3]
@@ -18174,6 +26086,16 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab (a INT)");
             assertQuery("select a as \"y y\" from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | tab   |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [a AS y y]
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 PageFrame
@@ -18186,6 +26108,17 @@ public class SqlParserTest extends AbstractSqlParserTest {
     @Test
     public void testSelectColumnWithAlias() throws Exception {
         assertQuery("select x a, rnd_int() c from long_sequence(5)")
+                .withBatchPlan("""
+                        --------------------------------------------------
+                        | Id | Operation       | Table         | Workers |
+                        --------------------------------------------------
+                        |  0 | Projection      |               |       1 |
+                        |  1 | └─Function Scan | long_sequence |       1 |
+                        --------------------------------------------------
+
+                          0 - columns: [x AS a, rnd_int() AS c]
+                          1 - count: 5
+                        """)
                 .assertsPlan("""
                         VirtualRecord
                           functions: [x,rnd_int()]
@@ -18203,6 +26136,26 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     (select toAddress, count(), sum(value) sum_in from 'transactions.csv') b on a.addr = b.toAddress
                     )""")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------------------
+                            | Id | Operation          | Table            | Workers |
+                            --------------------------------------------------------
+                            |  0 | Projection         |                  |       1 |
+                            |* 1 | └─Hash Join        |                  |       1 |
+                            |  2 |   ├─Group By       |                  |       1 |
+                            |  3 |   │ └─Table Scan   | transactions.csv |       1 |
+                            |  4 |   └─Hash Build     |                  |       1 |
+                            |  5 |     └─Group By     |                  |       1 |
+                            |  6 |       └─Table Scan | transactions.csv |       1 |
+                            --------------------------------------------------------
+
+                              0 - columns: [a.addr, a.sum_out - b.sum_in AS total]
+                              1 - condition: a.addr = b.toAddress
+                              2 - keys: [fromAddress AS addr]
+                                  values: [sum(value) AS sum_out]
+                              5 - keys: [toAddress]
+                                  values: [sum(value) AS sum_in]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [addr,sum_out-sum_in]
@@ -18238,6 +26191,26 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     (select toAddress, count(), sum(value) sum_in from 'transactions.csv') b on a.addr = b.toAddress
                     )""")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------------------
+                            | Id | Operation          | Table            | Workers |
+                            --------------------------------------------------------
+                            |  0 | Projection         |                  |       1 |
+                            |* 1 | └─Hash Join        |                  |       1 |
+                            |  2 |   ├─Group By       |                  |       1 |
+                            |  3 |   │ └─Table Scan   | transactions.csv |       1 |
+                            |  4 |   └─Hash Build     |                  |       1 |
+                            |  5 |     └─Group By     |                  |       1 |
+                            |  6 |       └─Table Scan | transactions.csv |       1 |
+                            --------------------------------------------------------
+
+                              0 - columns: [a.addr, a.count, a.sum_out, b.toAddress, b.count AS count1, b.sum_in]
+                              1 - condition: a.addr = b.toAddress
+                              2 - keys: [fromAddress AS addr]
+                                  values: [count(), sum(value) AS sum_out]
+                              5 - keys: [toAddress]
+                                  values: [count(), sum(value) AS sum_in]
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -18270,6 +26243,26 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     (select toAddress, count(), sum(value) sum_in from 'transactions.csv') b on a.addr = b.toAddress
                     """)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------------------
+                            | Id | Operation          | Table            | Workers |
+                            --------------------------------------------------------
+                            |  0 | Projection         |                  |       1 |
+                            |* 1 | └─Hash Join        |                  |       1 |
+                            |  2 |   ├─Group By       |                  |       1 |
+                            |  3 |   │ └─Table Scan   | transactions.csv |       1 |
+                            |  4 |   └─Hash Build     |                  |       1 |
+                            |  5 |     └─Group By     |                  |       1 |
+                            |  6 |       └─Table Scan | transactions.csv |       1 |
+                            --------------------------------------------------------
+
+                              0 - columns: [a.addr, a.count, a.sum_out, b.toAddress, b.count AS count1, b.sum_in]
+                              1 - condition: a.addr = b.toAddress
+                              2 - keys: [fromAddress AS addr]
+                                  values: [count(), sum(value) AS sum_out]
+                              5 - keys: [toAddress]
+                                  values: [count(), sum(value) AS sum_in]
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -18370,6 +26363,17 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab (a STRING, b LONG)");
             assertQuery("select distinct a, b from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |  1 | └─Table Scan | tab   |       1 |
+                            ---------------------------------------
+
+                              0 - keys: [a, b]
+                                  values: []
+                            """)
                     .assertsPlan("""
                             Async Group By workers: 1
                               keys: [a,b]
@@ -18387,6 +26391,17 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab (a STRING, b LONG)");
             assertQuery("select distinct a + b from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |  1 | └─Table Scan | tab   |       1 |
+                            ---------------------------------------
+
+                              0 - keys: [a + b AS column]
+                                  values: []
+                            """)
                     .assertsPlan("""
                             Async Group By workers: 1
                               keys: [column]
@@ -18405,6 +26420,17 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab (a STRING, b LONG)");
             assertQuery("select distinct a, sum(b) bb from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |  1 | └─Table Scan | tab   |       1 |
+                            ---------------------------------------
+
+                              0 - keys: [a]
+                                  values: [sum(b) AS bb]
+                            """)
                     .assertsPlan("""
                             Distinct
                               keys: a,bb
@@ -18425,6 +26451,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab (a STRING, b LONG, c LONG)");
             assertQuery("select distinct a, sum(b)+sum(c) bb from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Group By     |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [a, sum1 + sum AS bb]
+                              1 - keys: [a]
+                                  values: [sum(c), sum(b) AS sum1]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [a,sum1+sum]
@@ -18445,6 +26484,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab (a STRING, b LONG, c LONG)");
             assertQuery("select distinct a, sum(b)+sum(c) bb from tab limit 10")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Limit            |       |       1 |
+                            |  1 | └─Projection     |       |       1 |
+                            |  2 |   └─Group By     |       |       1 |
+                            |  3 |     └─Table Scan | tab   |       1 |
+                            -------------------------------------------
+
+                              0 - limit: 10
+                              1 - columns: [a, sum1 + sum AS bb]
+                              2 - keys: [a]
+                                  values: [sum(c), sum(b) AS sum1]
+                            """)
                     .assertsPlan("""
                             Limit value: 10 skip-rows-max: 0 take-rows-max: 10
                                 VirtualRecord
@@ -18466,6 +26520,25 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab (a STRING, b LONG, c LONG)");
             assertQuery("select distinct a, sum(b)+sum(c) bb from tab order by a limit 10")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |  1 | └─Top K          |       |       1 |
+                            |  2 |   └─Group By     |       |       1 |
+                            |  3 |     └─Table Scan | tab   |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [a, sum1 + sum AS bb]
+                              1 - keys: [a]
+                                  limit: 10
+                              2 - keys: [a]
+                                  values: [sum(c), sum(b) AS sum1]
+
+                            Note
+                              - operation 0 computes the rows the sort below it emits
+                            """)
                     .assertsPlan("""
                             Encode sort light lo: 10
                               keys: [a]
@@ -18488,6 +26561,26 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE trips (a INT, b INT, c INT, d INT, tip_amount DOUBLE, e INT)");
             assertQuery("select c from (select distinct a c, b from trips union all select distinct c, d b from trips)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Union All        |       |       1 |
+                            |  1 | ├─Projection     |       |       1 |
+                            |  2 | │ └─Group By     |       |       1 |
+                            |  3 | │   └─Table Scan | trips |       1 |
+                            |  4 | └─Projection     |       |       1 |
+                            |  5 |   └─Group By     |       |       1 |
+                            |  6 |     └─Table Scan | trips |       1 |
+                            -------------------------------------------
+
+                              1 - columns: [c]
+                              2 - keys: [a AS c, b]
+                                  values: []
+                              4 - columns: [c]
+                              5 - keys: [c, d AS b]
+                                  values: []
+                            """)
                     .assertsPlan("""
                             Union All
                                 SelectedRecord
@@ -18532,6 +26625,13 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE x (x INT)");
             assertQuery("select * from x;")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |  0 | Table Scan | x     |       1 |
+                            -------------------------------------
+                            """)
                     .assertsPlan("""
                             PageFrame
                                 Row forward scan
@@ -18577,6 +26677,22 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab2 (x INT, z INT)");
             assertQuery("select \"column\" + x from (select *, tab1.x + y from tab1 join tab2 on (x))")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection         |       |       1 |
+                            |  1 | └─Projection       |       |       1 |
+                            |* 2 |   └─Hash Join      |       |       1 |
+                            |  3 |     ├─Table Scan   | tab1  |       1 |
+                            |  4 |     └─Hash Build   |       |       1 |
+                            |  5 |       └─Table Scan | tab2  |       1 |
+                            ---------------------------------------------
+
+                              0 - columns: [column + x AS column]
+                              1 - columns: [tab1.x, tab1.x + tab1.y AS column]
+                              2 - condition: tab1.x = tab2.x
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [column+x]
@@ -18601,6 +26717,17 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab (x INT, y INT)");
             assertQuery("select a.x from (tab where y > 10) a")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |* 1 | └─Table Scan | tab   |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [x]
+                              1 - filter: y > 10
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Async JIT Filter workers: 1
@@ -18628,6 +26755,18 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab (x INT, y INT)");
             assertQuery("select sum(x)+10, sum(y) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Group By     |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [sum + 10 AS column, sum1 AS sum]
+                              1 - values: [sum(x), sum(y) AS sum1]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [sum+10,sum1]
@@ -18648,6 +26787,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab (x INT, y INT)");
             assertQuery("select sum(x)+10, sum(y) from tab limit 200")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Limit            |       |       1 |
+                            |  1 | └─Projection     |       |       1 |
+                            |  2 |   └─Group By     |       |       1 |
+                            |  3 |     └─Table Scan | tab   |       1 |
+                            -------------------------------------------
+
+                              0 - limit: 200
+                              1 - columns: [sum + 10 AS column, sum1 AS sum]
+                              2 - values: [sum(x), sum(y) AS sum1]
+                            """)
                     .assertsPlan("""
                             Limit value: 200 skip-rows: 0 take-rows: 1
                                 VirtualRecord
@@ -18669,6 +26822,28 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE trips (a INT, b INT, c INT, d INT, tip_amount DOUBLE, e INT)");
             assertQuery("select b from (select a, sum(b) b from trips union all select c, avg(d) b from trips)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Union All          |       |       1 |
+                            |  1 | ├─Projection       |       |       1 |
+                            |  2 | │ └─Projection     |       |       1 |
+                            |  3 | │   └─Group By     |       |       1 |
+                            |  4 | │     └─Table Scan | trips |       1 |
+                            |  5 | └─Projection       |       |       1 |
+                            |  6 |   └─Group By       |       |       1 |
+                            |  7 |     └─Table Scan   | trips |       1 |
+                            ---------------------------------------------
+
+                              1 - columns: [b::DOUBLE]
+                              2 - columns: [b]
+                              3 - keys: [a]
+                                  values: [sum(b) AS b]
+                              5 - columns: [b]
+                              6 - keys: [c]
+                                  values: [avg(d) AS b]
+                            """)
                     .assertsPlan("""
                             Union All
                                 SelectedRecord
@@ -18695,6 +26870,26 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE trips (a INT, b INT, c INT, d INT, tip_amount DOUBLE, e INT)");
             assertQuery("select b from (select a, b b from trips latest by c union all select c, d b from trips latest by a)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Union All        |       |       1 |
+                            |  1 | ├─Projection     |       |       1 |
+                            |  2 | │ └─Latest By    |       |       1 |
+                            |  3 | │   └─Table Scan | trips |       1 |
+                            |  4 | └─Projection     |       |       1 |
+                            |  5 |   └─Latest By    |       |       1 |
+                            |  6 |     └─Table Scan | trips |       1 |
+                            -------------------------------------------
+
+                              1 - columns: [b]
+                              2 - keys: [c]
+                              3 - order: backward
+                              4 - columns: [d AS b]
+                              5 - keys: [a]
+                              6 - order: backward
+                            """)
                     .assertsPlan("""
                             Union All
                                 SelectedRecord
@@ -18715,6 +26910,28 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE trips (ts TIMESTAMP, a INT, b INT, c INT, d INT, tip_amount DOUBLE, e INT) TIMESTAMP(ts)");
             assertQuery("select b from (select a, b b from trips latest on ts partition by c union all select c, d b from trips latest on ts partition by a)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Union All        |       |       1 |
+                            |  1 | ├─Projection     |       |       1 |
+                            |  2 | │ └─Latest By    |       |       1 |
+                            |  3 | │   └─Table Scan | trips |       1 |
+                            |  4 | └─Projection     |       |       1 |
+                            |  5 |   └─Latest By    |       |       1 |
+                            |  6 |     └─Table Scan | trips |       1 |
+                            -------------------------------------------
+
+                              1 - columns: [b]
+                              2 - keys: [c]
+                                  timestamp: ts
+                              3 - order: ts desc
+                              4 - columns: [d AS b]
+                              5 - keys: [a]
+                                  timestamp: ts
+                              6 - order: ts desc
+                            """)
                     .assertsPlan("""
                             Union All
                                 SelectedRecord
@@ -18746,6 +26963,25 @@ public class SqlParserTest extends AbstractSqlParserTest {
     @Test
     public void testSelectNoFromUnion() throws Exception {
         assertQuery("select a, sum(b) from (select 1 a, 1 b union all select 333, 1) x")
+                .withBatchPlan("""
+                        ------------------------------------------------------
+                        | Id | Operation           | Table         | Workers |
+                        ------------------------------------------------------
+                        |  0 | Group By            |               |       1 |
+                        |  1 | └─Union All         |               |       1 |
+                        |  2 |   ├─Projection      |               |       1 |
+                        |  3 |   │ └─Function Scan | long_sequence |       1 |
+                        |  4 |   └─Projection      |               |       1 |
+                        |  5 |     └─Function Scan | long_sequence |       1 |
+                        ------------------------------------------------------
+
+                          0 - keys: [a]
+                              values: [sum(b)]
+                          2 - columns: [1 AS a, 1 AS b]
+                          3 - count: 1
+                          4 - columns: [333 AS 333, 1 AS 1]
+                          5 - count: 1
+                        """)
                 .assertsPlan("""
                         GroupBy vectorized: false
                           keys: [a]
@@ -18779,6 +27015,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab (a SYMBOL)");
             assertQuery("(select a, count() c from tab order by 1) where c > 0")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Sort             |       |       1 |
+                            |* 1 | └─Filter         |       |       1 |
+                            |  2 |   └─Group By     |       |       1 |
+                            |  3 |     └─Table Scan | tab   |       1 |
+                            -------------------------------------------
+
+                              0 - keys: [a]
+                              1 - filter: c > 0
+                              2 - keys: [a]
+                                  values: [count() AS c]
+                            """)
                     .assertsPlan("""
                             Encode sort light
                               keys: [a]
@@ -18799,6 +27050,13 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE t (a INT, b INT, c INT)");
             assertQuery("select a,b,c from t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |  0 | Table Scan | t     |       1 |
+                            -------------------------------------
+                            """)
                     .assertsPlan("""
                             PageFrame
                                 Row forward scan
@@ -18831,6 +27089,16 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE t (a INT, b INT, c INT)");
             assertQuery("select a+b*c x from t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | t     |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [a + b * c AS x]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [a+b*c]
@@ -18847,6 +27115,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE x (t TIMESTAMP, tt TIMESTAMP, t3 TIMESTAMP) TIMESTAMP(t3)");
             assertQuery("select t3 from x limit -1")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Limit        |       |       1 |
+                            |  1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+
+                              0 - limit: -1
+
+                            Note
+                              - output ordered by t3
+                            """)
                     .assertsPlan("""
                             Limit value: -1 skip-rows: 0 take-rows: 0
                                 PageFrame
@@ -18862,6 +27143,18 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE trips (a INT, b INT, c INT, d INT, tip_amount DOUBLE, e INT)");
             assertQuery("select sum(tip_amount) from (trips limit 100000000)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Group By       |       |       1 |
+                            |  1 | └─Limit        |       |       1 |
+                            |  2 |   └─Table Scan | trips |       1 |
+                            -----------------------------------------
+
+                              0 - values: [sum(tip_amount)]
+                              1 - limit: 100000000
+                            """)
                     .assertsPlan("""
                             GroupBy vectorized: false
                               values: [sum(tip_amount)]
@@ -18895,6 +27188,13 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     "d," +
                     "from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |  0 | Table Scan | tab   |       1 |
+                            -------------------------------------
+                            """)
                     .assertsPlan("""
                             PageFrame
                                 Row forward scan
@@ -18906,6 +27206,17 @@ public class SqlParserTest extends AbstractSqlParserTest {
     @Test
     public void testSelectVirtualAliasClash() throws Exception {
         assertQuery("select x+x x, x from long_sequence(1) z")
+                .withBatchPlan("""
+                        --------------------------------------------------
+                        | Id | Operation       | Table         | Workers |
+                        --------------------------------------------------
+                        |  0 | Projection      |               |       1 |
+                        |  1 | └─Function Scan | long_sequence |       1 |
+                        --------------------------------------------------
+
+                          0 - columns: [x + x AS x, x AS x1]
+                          1 - count: 1
+                        """)
                 .assertsPlan("""
                         VirtualRecord
                           functions: [x+x,x]
@@ -18919,6 +27230,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab (a SYMBOL)");
             assertQuery("(select a, count() c from tab) where c > 0")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |* 0 | Filter         |       |       1 |
+                            |  1 | └─Group By     |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+
+                              0 - filter: c > 0
+                              1 - keys: [a]
+                                  values: [count() AS c]
+                            """)
                     .assertsPlan("""
                             Filter filter: 0<c
                                 GroupBy vectorized: true workers: 1
@@ -18938,6 +27262,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab2 (x INT, z INT)");
             assertQuery("select * from tab1 join tab2 on (x)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |* 1 | └─Hash Join      |       |       1 |
+                            |  2 |   ├─Table Scan   | tab1  |       1 |
+                            |  3 |   └─Hash Build   |       |       1 |
+                            |  4 |     └─Table Scan | tab2  |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [tab1.x, tab1.y, tab2.x AS x1, tab2.z]
+                              1 - condition: tab1.x = tab2.x
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -18971,6 +27309,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab2 (x INT, z INT)");
             assertQuery("select *, tab1.x + y from tab1 join tab2 on (x)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |* 1 | └─Hash Join      |       |       1 |
+                            |  2 |   ├─Table Scan   | tab1  |       1 |
+                            |  3 |   └─Hash Build   |       |       1 |
+                            |  4 |     └─Table Scan | tab2  |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [tab1.x, tab1.y, tab2.x AS x1, tab2.z, tab1.x + tab1.y AS column]
+                              1 - condition: tab1.x = tab2.x
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [tab1.x,tab1.y,tab2.x,tab2.z,tab1.x+tab1.y]
@@ -19003,6 +27355,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab1 (x INT, y TIMESTAMP)");
             assertQuery("select * from (select x, y from tab1) timestamp(y)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | tab1  |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [x, y]
+
+                            Note
+                              - output ordered by y
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 PageFrame
@@ -19019,6 +27384,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab2 (x INT, z INT)");
             assertQuery("select tab2.*, a.  * from tab1 a join tab2 on (x)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |* 1 | └─Hash Join      |       |       1 |
+                            |  2 |   ├─Table Scan   | tab1  |       1 |
+                            |  3 |   └─Hash Build   |       |       1 |
+                            |  4 |     └─Table Scan | tab2  |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [tab2.x, tab2.z, a.x AS x1, a.y]
+                              1 - condition: a.x = tab2.x
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -19041,6 +27420,16 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab1 (x INT, y INT)");
             assertQuery("select 2*1 x, b.* from tab1 b")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | tab1  |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [2 AS x, x AS x1, y]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [2,x,y]
@@ -19087,6 +27476,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab2 (x INT, z INT)");
             assertQuery("select tab2.*, tab1.* from tab1 join tab2 on (x)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |* 1 | └─Hash Join      |       |       1 |
+                            |  2 |   ├─Table Scan   | tab1  |       1 |
+                            |  3 |   └─Hash Build   |       |       1 |
+                            |  4 |     └─Table Scan | tab2  |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [tab2.x, tab2.z, tab1.x AS x1, tab1.y]
+                              1 - condition: tab1.x = tab2.x
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -19109,6 +27512,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab2 (x INT, z INT)");
             assertQuery("select tab2.*, a.* from tab1 a join tab2 on (x)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |* 1 | └─Hash Join      |       |       1 |
+                            |  2 |   ├─Table Scan   | tab1  |       1 |
+                            |  3 |   └─Hash Build   |       |       1 |
+                            |  4 |     └─Table Scan | tab2  |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [tab2.x, tab2.z, a.x AS x1, a.y]
+                              1 - condition: a.x = tab2.x
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -19159,6 +27576,16 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab (a INT, b INT)");
             assertQuery("select case a when 1 then 'A' when 2 then 'B' else 'C' end + 1, b from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | tab   |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [switch(a, 1, 'A', 2, 'B', 'C') + 1 AS column, b]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [case(['A','B','C',a])+1,b]
@@ -19175,6 +27602,16 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab (a INT, b INT)");
             assertQuery("select case 1 when 1 then 10 when 2 then 20 else 30 end + 1, b from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | tab   |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [11 AS column, b]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [11,b]
@@ -19191,6 +27628,15 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE x (y INT)");
             assertQuery("(x) where y > 1")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Table Scan | x     |       1 |
+                            -------------------------------------
+
+                              0 - filter: y > 1
+                            """)
                     .assertsPlan("""
                             Async JIT Filter workers: 1
                               filter: 1<y
@@ -19207,6 +27653,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab (x INT, y INT, z INT)");
             assertQuery("select x x, y y from tab where x > z limit 100")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Limit          |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |* 2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+
+                              0 - limit: 100
+                              1 - columns: [x, y]
+                              2 - filter: x > z
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Async JIT Filter workers: 1
@@ -19225,6 +27684,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab (x INT, y INT, z INT)");
             assertQuery("select x x, y y from tab where x > z limit 100,200")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Limit          |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |* 2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+
+                              0 - limit: 100, 200
+                              1 - columns: [x, y]
+                              2 - filter: x > z
+                            """)
                     .assertsPlan("""
                             Limit left: 100 right: 200 skip-rows-max: 100 take-rows-max: 100
                                 SelectedRecord
@@ -19248,6 +27720,16 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab (x INT, y INT)");
             assertQuery("select x x, y y from tab limit 100")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Limit        |       |       1 |
+                            |  1 | └─Table Scan | tab   |       1 |
+                            ---------------------------------------
+
+                              0 - limit: 100
+                            """)
                     .assertsPlan("""
                             Limit value: 100 skip-rows: 0 take-rows: 0
                                 PageFrame
@@ -19264,6 +27746,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE quotes (timestamp TIMESTAMP) TIMESTAMP(timestamp)");
             assertQuery("trades t splice join quotes q where tag = null")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation        | Table  | Workers |
+                            --------------------------------------------
+                            |  0 | Projection       |        |       1 |
+                            |* 1 | └─Filter         |        |       1 |
+                            |  2 |   └─Splice Join  |        |       1 |
+                            |  3 |     ├─Table Scan | trades |       1 |
+                            |  4 |     └─Table Scan | quotes |       1 |
+                            --------------------------------------------
+
+                              0 - columns: [t.timestamp, t.tag, q.timestamp AS timestamp1]
+                              1 - filter: t.tag IS NULL
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Filter filter: t.tag is null
@@ -19287,6 +27783,24 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     " splice join orders o on c.customerId = o.customerId) " +
                     " where kk = null limit 10")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------------
+                            | Id | Operation          | Table     | Workers |
+                            -------------------------------------------------
+                            |  0 | Limit              |           |       1 |
+                            |  1 | └─Group By         |           |       1 |
+                            |* 2 |   └─Filter         |           |       1 |
+                            |* 3 |     └─Splice Join  |           |       1 |
+                            |  4 |       ├─Table Scan | customers |       1 |
+                            |  5 |       └─Table Scan | orders    |       1 |
+                            -------------------------------------------------
+
+                              0 - limit: 10
+                              1 - keys: [c.customerId, o.customerId AS kk]
+                                  values: [count()]
+                              2 - filter: o.customerId IS NULL
+                              3 - condition: c.customerId = o.customerId
+                            """)
                     .assertsPlan("""
                             Limit value: 10 skip-rows-max: 0 take-rows-max: 10
                                 GroupBy vectorized: false
@@ -19312,6 +27826,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE quotes (x SYMBOL, timestamp TIMESTAMP) TIMESTAMP(timestamp)");
             assertQuery("trades t splice join quotes q where x = null")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation        | Table  | Workers |
+                            --------------------------------------------
+                            |  0 | Projection       |        |       1 |
+                            |* 1 | └─Filter         |        |       1 |
+                            |  2 |   └─Splice Join  |        |       1 |
+                            |  3 |     ├─Table Scan | trades |       1 |
+                            |  4 |     └─Table Scan | quotes |       1 |
+                            --------------------------------------------
+
+                              0 - columns: [t.timestamp, t.tag, q.x, q.timestamp AS timestamp1]
+                              1 - filter: q.x IS NULL
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Filter filter: q.x is null
@@ -19336,6 +27864,23 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     " splice join employees e on c.customerId = e.employeeId" +
                     " join orders o on c.customerId = o.customerId")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation        | Table     | Workers |
+                            -----------------------------------------------
+                            |  0 | Projection       |           |       1 |
+                            |* 1 | └─Hash Join      |           |       1 |
+                            |* 2 |   ├─Splice Join  |           |       1 |
+                            |  3 |   │ ├─Table Scan | customers |       1 |
+                            |  4 |   │ └─Table Scan | employees |       1 |
+                            |  5 |   └─Hash Build   |           |       1 |
+                            |  6 |     └─Table Scan | orders    |       1 |
+                            -----------------------------------------------
+
+                              0 - columns: [c.customerId, c.ts, e.employeeId, e.ts AS ts1, o.customerId AS customerId1, o.ts AS ts2]
+                              1 - condition: c.customerId = o.customerId
+                              2 - condition: c.customerId = e.employeeId
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -19381,6 +27926,27 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     " splice join (select '1' blah, lastName, employeeId, timestamp from employees order by timestamp) e on c.customerId = e.employeeId" +
                     " join orders o on c.customerId = o.customerId where e.lastName = 'x' and e.blah = 'y'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------------
+                            | Id | Operation            | Table     | Workers |
+                            ---------------------------------------------------
+                            |  0 | Projection           |           |       1 |
+                            |* 1 | └─Hash Join          |           |       1 |
+                            |* 2 |   ├─Filter           |           |       1 |
+                            |* 3 |   │ └─Splice Join    |           |       1 |
+                            |  4 |   │   ├─Table Scan   | customers |       1 |
+                            |  5 |   │   └─Projection   |           |       1 |
+                            |  6 |   │     └─Table Scan | employees |       1 |
+                            |  7 |   └─Hash Build       |           |       1 |
+                            |  8 |     └─Table Scan     | orders    |       1 |
+                            ---------------------------------------------------
+
+                              0 - columns: [c.customerId, c.ts, e.blah, e.lastName, e.employeeId, e.timestamp, o.customerId AS customerId1, o.ts AS ts1]
+                              1 - condition: c.customerId = o.customerId
+                              2 - filter: e.lastName = 'x' AND e.blah = 'y'
+                              3 - condition: c.customerId = e.employeeId
+                              5 - columns: ['1' AS blah, lastName, employeeId, timestamp]
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -19413,6 +27979,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("customers c" +
                     " splice join (select '1' blah, lastName, employeeId customerId, timestamp from employees order by timestamp) a on (customerId)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation        | Table     | Workers |
+                            -----------------------------------------------
+                            |  0 | Projection       |           |       1 |
+                            |* 1 | └─Splice Join    |           |       1 |
+                            |  2 |   ├─Table Scan   | customers |       1 |
+                            |  3 |   └─Projection   |           |       1 |
+                            |  4 |     └─Table Scan | employees |       1 |
+                            -----------------------------------------------
+
+                              0 - columns: [c.customerId, c.ts, a.blah, a.lastName, a.customerId AS customerId1, a.timestamp]
+                              1 - condition: c.customerId = a.customerId
+                              3 - columns: ['1' AS blah, lastName, employeeId AS customerId, timestamp]
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Splice Join
@@ -19437,6 +28018,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("customers c" +
                     " splice join (select '1' blah, lastName, employeeId customerId, timestamp from employees order by timestamp) on (customerId)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation        | Table     | Workers |
+                            -----------------------------------------------
+                            |  0 | Projection       |           |       1 |
+                            |* 1 | └─Splice Join    |           |       1 |
+                            |  2 |   ├─Table Scan   | customers |       1 |
+                            |  3 |   └─Projection   |           |       1 |
+                            |  4 |     └─Table Scan | employees |       1 |
+                            -----------------------------------------------
+
+                              0 - columns: [c.customerId, c.ts, _xQdbA0.blah, _xQdbA0.lastName, _xQdbA0.customerId AS customerId1, _xQdbA0.timestamp]
+                              1 - condition: c.customerId = _xQdbA0.customerId
+                              3 - columns: ['1' AS blah, lastName, employeeId AS customerId, timestamp]
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Splice Join
@@ -19471,6 +28067,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab (ts TIMESTAMP, x INT, y INT) TIMESTAMP(ts)");
             assertQuery("select x, y from (select x, y from tab t2 where x > 100 latest on ts partition by x) t1 where y > 0")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |* 0 | Filter         |       |       1 |
+                            |  1 | └─Latest By    |       |       1 |
+                            |* 2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+
+                              0 - filter: y > 0
+                              1 - keys: [x]
+                                  timestamp: ts
+                              2 - filter: x > 100
+                                  order: ts desc
+                            """)
                     .assertsPlan("""
                             Filter filter: 0<y
                                 LatestByAllFiltered
@@ -19488,6 +28099,15 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE x (x INT, a INT)");
             assertQuery("(x where a > 1) 'b a' where x > 1")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Table Scan | x     |       1 |
+                            -------------------------------------
+
+                              0 - filter: a > 1 AND x > 1
+                            """)
                     .assertsPlan("""
                             Async JIT Filter workers: 1
                               filter: (1<a and 1<x)
@@ -19505,6 +28125,17 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE customers (customerId INT)");
             assertQuery("select * from customers where (select * from orders) > 1")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation      | Table     | Workers |
+                            ---------------------------------------------
+                            |* 0 | Table Scan     | customers |       1 |
+                            |  1 | └─Subquery #1  |           |       1 |
+                            |  2 |   └─Table Scan | orders    |       1 |
+                            ---------------------------------------------
+
+                              0 - filter: (subquery #1) > 1
+                            """)
                     .assertsPlan("""
                             Async Filter workers: 1
                               filter: 1 [thread-safe] < cursor\s
@@ -19580,6 +28211,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE lookup (s SYMBOL)");
             assertQuery("SELECT ts, s IN (SELECT s FROM lookup) matched FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation      | Table  | Workers |
+                            ------------------------------------------
+                            |  0 | Projection     |        |       1 |
+                            |  1 | ├─Table Scan   | t      |       1 |
+                            |  2 | └─Subquery #1  |        |       1 |
+                            |  3 |   └─Table Scan | lookup |       1 |
+                            ------------------------------------------
+
+                              0 - columns: [ts, s IN (subquery #1) AS matched]
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [ts,s in cursor\s
@@ -19614,6 +28260,16 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE c (z INT)");
             assertQuery("select x from (select * from a order by x)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Sort         |       |       1 |
+                            |  1 | └─Table Scan | a     |       1 |
+                            ---------------------------------------
+
+                              0 - keys: [x]
+                            """)
                     .assertsPlan("""
                             Encode sort light
                               keys: [x]
@@ -19630,6 +28286,23 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab (x INT, y INT, z INT)");
             assertQuery("(select x x, y y from tab where x > z limit 100,200) where x = y limit 150")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Limit              |       |       1 |
+                            |* 1 | └─Filter           |       |       1 |
+                            |  2 |   └─Limit          |       |       1 |
+                            |  3 |     └─Projection   |       |       1 |
+                            |* 4 |       └─Table Scan | tab   |       1 |
+                            ---------------------------------------------
+
+                              0 - limit: 150
+                              1 - filter: x = y
+                              2 - limit: 100, 200
+                              3 - columns: [x, y]
+                              4 - filter: x > z
+                            """)
                     .assertsPlan("""
                             Limit value: 150 skip-rows-max: 0 take-rows-max: 150
                                 Filter filter: x=y
@@ -19760,6 +28433,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE c (x INT)");
             assertQuery("select a.x from a a, c where a.x = c.x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |* 1 | └─Hash Join      |       |       1 |
+                            |  2 |   ├─Table Scan   | a     |       1 |
+                            |  3 |   └─Hash Build   |       |       1 |
+                            |  4 |     └─Table Scan | c     |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [a.x]
+                              1 - condition: a.x = c.x
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -19903,6 +28590,13 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tab (x INT)");
             assertQuery("select * from '*!*tab'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |  0 | Table Scan | tab   |       1 |
+                            -------------------------------------
+                            """)
                     .assertsPlan("""
                             PageFrame
                                 Row forward scan
@@ -19919,6 +28613,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE trades (price DOUBLE, amount DOUBLE, timestamp TIMESTAMP) TIMESTAMP(timestamp)");
             assertQuery("SELECT * FROM (SELECT dateadd('h', -1, timestamp) as ts, price, amount FROM trades)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------
+                            | Id | Operation    | Table  | Workers |
+                            ----------------------------------------
+                            |  0 | Projection   |        |       1 |
+                            |  1 | └─Table Scan | trades |       1 |
+                            ----------------------------------------
+
+                              0 - columns: [dateadd('h', -1, timestamp) AS ts, price, amount]
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [dateadd('h',-1,timestamp),price,amount]
@@ -19935,6 +28642,22 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE a (x TIMESTAMP, y TIMESTAMP)");
             assertQuery("select x from (a b) timestamp(x) where x > y")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |* 2 |   └─Table Scan | a     |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [x]
+                              1 - columns: [x]
+                              2 - filter: x > y
+
+                            Note
+                              - output ordered by x
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 SelectedRecord
@@ -19953,6 +28676,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE a (x TIMESTAMP, y TIMESTAMP)");
             assertQuery("select x from a b timestamp(x) where x > y")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |* 1 | └─Table Scan | a     |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [x]
+                              1 - filter: x > y
+
+                            Note
+                              - output ordered by x
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Async JIT Filter workers: 1
@@ -19972,6 +28709,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE trades (price DOUBLE, timestamp TIMESTAMP) TIMESTAMP(timestamp)");
             assertQuery("SELECT * FROM ((SELECT dateadd('h', -1, timestamp) as ts, price FROM trades) timestamp (ts)) WHERE ts BETWEEN '2022-01-01' AND '2022-12-31'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation       | Table  | Workers |
+                            -------------------------------------------
+                            |  0 | Projection      |        |       1 |
+                            |* 1 | └─Interval Scan | trades |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [dateadd('h', -1, timestamp) AS ts, price]
+                              1 - intervals: timestamp in [2022-01-01T01:00:00Z, 2022-12-31T01:00:00.000001Z)
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [dateadd('h',-1,timestamp),price]
@@ -19997,6 +28748,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE trades (price DOUBLE, timestamp TIMESTAMP) TIMESTAMP(timestamp)");
             assertQuery("SELECT * FROM ((SELECT dateadd('h', -1, timestamp) as ts, price FROM trades WHERE timestamp > '2022-01-01') timestamp (ts)) WHERE ts < '2022-12-31'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation       | Table  | Workers |
+                            -------------------------------------------
+                            |  0 | Projection      |        |       1 |
+                            |* 1 | └─Interval Scan | trades |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [dateadd('h', -1, timestamp) AS ts, price]
+                              1 - intervals: timestamp in [2022-01-01T00:00:00.000001Z, 2022-12-31T01:00:00Z)
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [dateadd('h',-1,timestamp),price]
@@ -20017,6 +28782,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE trades (price DOUBLE, timestamp TIMESTAMP) TIMESTAMP(timestamp)");
             assertQuery("SELECT * FROM ((SELECT dateadd('h', -1, timestamp) as ts, price FROM trades) timestamp (ts)) WHERE ts in '2022' AND price > 100")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation       | Table  | Workers |
+                            -------------------------------------------
+                            |  0 | Projection      |        |       1 |
+                            |* 1 | └─Interval Scan | trades |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [dateadd('h', -1, timestamp) AS ts, price]
+                              1 - intervals: timestamp in [2022-01-01T01:00:00Z, 2023-01-01T01:00:00Z)
+                                  filter: price > 100
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [dateadd('h',-1,timestamp),price]
@@ -20038,6 +28818,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE trades (price DOUBLE, timestamp TIMESTAMP) TIMESTAMP(timestamp)");
             assertQuery("SELECT * FROM ((SELECT dateadd('h', -1, timestamp) as ts1, dateadd('d', -1, timestamp) as ts2, price FROM trades) timestamp (ts1)) WHERE ts1 in '2022'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation       | Table  | Workers |
+                            -------------------------------------------
+                            |  0 | Projection      |        |       1 |
+                            |* 1 | └─Interval Scan | trades |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [dateadd('h', -1, timestamp) AS ts1, dateadd('d', -1, timestamp) AS ts2, price]
+                              1 - intervals: timestamp in [2022-01-01T01:00:00Z, 2023-01-01T01:00:00Z)
+
+                            Note
+                              - output ordered by ts1
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [dateadd('h',-1,timestamp),dateadd('d',-1,timestamp),price]
@@ -20057,6 +28851,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE trades (price DOUBLE, timestamp TIMESTAMP) TIMESTAMP(timestamp)");
             assertQuery("SELECT * FROM ((SELECT dateadd('h', -1, timestamp) as ts, price FROM trades) timestamp (ts)) WHERE ts > '2022-01-01' AND ts < '2022-12-31'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation       | Table  | Workers |
+                            -------------------------------------------
+                            |  0 | Projection      |        |       1 |
+                            |* 1 | └─Interval Scan | trades |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [dateadd('h', -1, timestamp) AS ts, price]
+                              1 - intervals: timestamp in [2022-01-01T01:00:00.000001Z, 2022-12-31T01:00:00Z)
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [dateadd('h',-1,timestamp),price]
@@ -20076,6 +28884,22 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE trades (price DOUBLE, timestamp TIMESTAMP) TIMESTAMP(timestamp)");
             assertQuery("SELECT * FROM ((SELECT dateadd('h', -1, dateadd('d', -1, timestamp)) as ts, price FROM trades) timestamp (ts)) WHERE ts in '2022'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation         | Table  | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection        |        |       1 |
+                            |  1 | └─Projection      |        |       1 |
+                            |* 2 |   └─Interval Scan | trades |       1 |
+                            ---------------------------------------------
+
+                              0 - columns: [ts, price]
+                              1 - columns: [dateadd('h', -1, dateadd('d', -1, timestamp)) AS ts, price]
+                              2 - intervals: timestamp in [2022-01-02T01:00:00Z, 2023-01-02T01:00:00Z)
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Filter filter: ts in [1640995200000000,1672531199999999]
@@ -20098,6 +28922,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE trades (price DOUBLE, timestamp TIMESTAMP) TIMESTAMP(timestamp)");
             assertQuery("SELECT * FROM ((SELECT dateadd('d', -1, ts1) as ts2, price FROM ((SELECT dateadd('h', -1, timestamp) as ts1, price FROM trades) timestamp (ts1))) timestamp (ts2))")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation      | Table  | Workers |
+                            ------------------------------------------
+                            |  0 | Projection     |        |       1 |
+                            |  1 | └─Projection   |        |       1 |
+                            |  2 |   └─Table Scan | trades |       1 |
+                            ------------------------------------------
+
+                              0 - columns: [dateadd('d', -1, ts1) AS ts2, price]
+                              1 - columns: [dateadd('h', -1, timestamp) AS ts1, price]
+
+                            Note
+                              - output ordered by ts2
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [dateadd('d',-1,ts1),price]
@@ -20119,6 +28958,22 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE trades (price DOUBLE, timestamp TIMESTAMP) TIMESTAMP(timestamp)");
             assertQuery("SELECT * FROM ((SELECT dateadd('d', -1, ts1) as ts2, price FROM ((SELECT dateadd('h', -1, timestamp) as ts1, price FROM trades) timestamp (ts1))) timestamp (ts2)) WHERE ts2 in '2022'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation         | Table  | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection        |        |       1 |
+                            |  1 | └─Projection      |        |       1 |
+                            |* 2 |   └─Interval Scan | trades |       1 |
+                            ---------------------------------------------
+
+                              0 - columns: [dateadd('d', -1, ts1) AS ts2, price]
+                              1 - columns: [dateadd('h', -1, timestamp) AS ts1, price]
+                              2 - intervals: timestamp in [2022-01-02T01:00:00Z, 2023-01-02T01:00:00Z)
+
+                            Note
+                              - output ordered by ts2
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [dateadd('d',-1,ts1),price]
@@ -20140,6 +28995,22 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE trades (price DOUBLE, offset_val INT, timestamp TIMESTAMP) TIMESTAMP(timestamp)");
             assertQuery("SELECT * FROM ((SELECT dateadd('h', offset_val, timestamp) as ts, price FROM trades) timestamp (ts)) WHERE ts in '2022'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation      | Table  | Workers |
+                            ------------------------------------------
+                            |  0 | Projection     |        |       1 |
+                            |  1 | └─Projection   |        |       1 |
+                            |* 2 |   └─Table Scan | trades |       1 |
+                            ------------------------------------------
+
+                              0 - columns: [ts, price]
+                              1 - columns: [dateadd('h', offset_val, timestamp) AS ts, price]
+                              2 - filter: dateadd('h', offset_val, timestamp) IN ('2022')
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Filter filter: ts in [1640995200000000,1672531199999999]
@@ -20160,6 +29031,22 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE trades (price DOUBLE, other_ts TIMESTAMP, timestamp TIMESTAMP) TIMESTAMP(timestamp)");
             assertQuery("SELECT * FROM ((SELECT dateadd('h', -1, other_ts) as ts, price FROM trades) timestamp (ts)) WHERE ts in '2022'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation      | Table  | Workers |
+                            ------------------------------------------
+                            |  0 | Projection     |        |       1 |
+                            |  1 | └─Projection   |        |       1 |
+                            |* 2 |   └─Table Scan | trades |       1 |
+                            ------------------------------------------
+
+                              0 - columns: [ts, price]
+                              1 - columns: [dateadd('h', -1, other_ts) AS ts, price]
+                              2 - filter: dateadd('h', -1, other_ts) IN ('2022')
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 VirtualRecord
@@ -20181,6 +29068,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE trades (price DOUBLE, timestamp TIMESTAMP) TIMESTAMP(timestamp)");
             assertQuery("SELECT * FROM ((SELECT timestamp as ts, price FROM trades) timestamp (ts)) WHERE ts in '2022'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation       | Table  | Workers |
+                            -------------------------------------------
+                            |  0 | Projection      |        |       1 |
+                            |* 1 | └─Interval Scan | trades |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [timestamp AS ts, price]
+                              1 - intervals: timestamp in [2022-01-01, 2023-01-01)
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 PageFrame
@@ -20198,6 +29099,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE trades (price DOUBLE, amount DOUBLE, timestamp TIMESTAMP) TIMESTAMP(timestamp)");
             assertQuery("SELECT * FROM ((SELECT dateadd('h', -1, timestamp) as ts, price, amount FROM trades) timestamp (ts)) WHERE ts in '2022'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation       | Table  | Workers |
+                            -------------------------------------------
+                            |  0 | Projection      |        |       1 |
+                            |* 1 | └─Interval Scan | trades |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [dateadd('h', -1, timestamp) AS ts, price, amount]
+                              1 - intervals: timestamp in [2022-01-01T01:00:00Z, 2023-01-01T01:00:00Z)
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [dateadd('h',-1,timestamp),price,amount]
@@ -20216,6 +29131,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE trades (price DOUBLE, timestamp TIMESTAMP) TIMESTAMP(timestamp)");
             assertQuery("SELECT * FROM ((SELECT dateadd('d', -3, timestamp) as ts, price FROM trades) timestamp (ts)) WHERE ts >= '2022-01-01'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation       | Table  | Workers |
+                            -------------------------------------------
+                            |  0 | Projection      |        |       1 |
+                            |* 1 | └─Interval Scan | trades |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [dateadd('d', -3, timestamp) AS ts, price]
+                              1 - intervals: timestamp in [2022-01-04, +inf)
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [dateadd('d',-3,timestamp),price]
@@ -20234,6 +29163,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE trades (price DOUBLE, timestamp TIMESTAMP) TIMESTAMP(timestamp)");
             assertQuery("SELECT * FROM ((SELECT dateadd('h', 1, timestamp) as ts, price FROM trades) timestamp (ts)) WHERE ts >= '2022-01-01'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation       | Table  | Workers |
+                            -------------------------------------------
+                            |  0 | Projection      |        |       1 |
+                            |* 1 | └─Interval Scan | trades |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [dateadd('h', 1, timestamp) AS ts, price]
+                              1 - intervals: timestamp in [2021-12-31T23:00:00Z, +inf)
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [dateadd('h',1,timestamp),price]
@@ -20253,6 +29196,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE trades (price DOUBLE, timestamp TIMESTAMP) TIMESTAMP(timestamp)");
             assertQuery("SELECT * FROM ((SELECT dateadd('s', -30, timestamp) as ts, price FROM trades) timestamp (ts)) WHERE ts in '2022'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation       | Table  | Workers |
+                            -------------------------------------------
+                            |  0 | Projection      |        |       1 |
+                            |* 1 | └─Interval Scan | trades |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [dateadd('s', -30, timestamp) AS ts, price]
+                              1 - intervals: timestamp in [2022-01-01T00:00:30Z, 2023-01-01T00:00:30Z)
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [dateadd('s',-30,timestamp),price]
@@ -20271,6 +29228,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE trades (price DOUBLE, timestamp TIMESTAMP) TIMESTAMP(timestamp)");
             assertQuery("SELECT * FROM ((SELECT dateadd('d', -365, timestamp) as ts, price FROM trades) timestamp (ts)) WHERE ts in '2022'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation       | Table  | Workers |
+                            -------------------------------------------
+                            |  0 | Projection      |        |       1 |
+                            |* 1 | └─Interval Scan | trades |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [dateadd('d', -365, timestamp) AS ts, price]
+                              1 - intervals: timestamp in [2023-01-01, 2024-01-01)
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [dateadd('d',-365,timestamp),price]
@@ -20289,6 +29260,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE trades (price DOUBLE, timestamp TIMESTAMP) TIMESTAMP(timestamp)");
             assertQuery("SELECT * FROM ((SELECT dateadd('m', -15, timestamp) as ts, price FROM trades) timestamp (ts)) WHERE ts in '2022'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation       | Table  | Workers |
+                            -------------------------------------------
+                            |  0 | Projection      |        |       1 |
+                            |* 1 | └─Interval Scan | trades |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [dateadd('m', -15, timestamp) AS ts, price]
+                              1 - intervals: timestamp in [2022-01-01T00:15:00Z, 2023-01-01T00:15:00Z)
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [dateadd('m',-15,timestamp),price]
@@ -20307,6 +29292,23 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE trades (price DOUBLE, timestamp TIMESTAMP) TIMESTAMP(timestamp)");
             assertQuery("SELECT * FROM ((SELECT dateadd('M', -1, timestamp) as ts, price FROM trades) timestamp (ts)) WHERE ts in '2022'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation         | Table  | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection        |        |       1 |
+                            |  1 | └─Projection      |        |       1 |
+                            |* 2 |   └─Interval Scan | trades |       1 |
+                            ---------------------------------------------
+
+                              0 - columns: [ts, price]
+                              1 - columns: [dateadd('M', -1, timestamp) AS ts, price]
+                              2 - intervals: timestamp in [2022-02-01, 2023-02-04)
+                                  filter: dateadd('M', -1, timestamp) IN ('2022')
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 VirtualRecord
@@ -20329,6 +29331,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE trades (price DOUBLE, timestamp TIMESTAMP) TIMESTAMP(timestamp)");
             assertQuery("SELECT * FROM ((SELECT dateadd('h', 0, timestamp) as ts, price FROM trades) timestamp (ts)) WHERE ts in '2022'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation       | Table  | Workers |
+                            -------------------------------------------
+                            |  0 | Projection      |        |       1 |
+                            |* 1 | └─Interval Scan | trades |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [dateadd('h', 0, timestamp) AS ts, price]
+                              1 - intervals: timestamp in [2022-01-01, 2023-01-01)
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [dateadd('h',0,timestamp),price]
@@ -20346,6 +29362,16 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE x (t TIMESTAMP, tt TIMESTAMP)");
             assertQuery("select cast(t as timestamp with time zone) from x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [t AS cast]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [t]
@@ -20362,6 +29388,16 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE x (t TIMESTAMP, tt TIMESTAMP)");
             assertQuery("select cast('2005-04-02 12:00:00-07' as timestamp with time zone) col from x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [1112468400000000::TIMESTAMP AS col]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [2005-04-02T19:00:00.000000Z]
@@ -20378,6 +29414,15 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE x (t TIMESTAMP, tt TIMESTAMP)");
             assertQuery("select * from x where t > timestamp with time zone '2005-04-02 12:00:00-07'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Table Scan | x     |       1 |
+                            -------------------------------------
+
+                              0 - filter: t > 1112468400000000::TIMESTAMP
+                            """)
                     .assertsPlan("""
                             Async Filter workers: 1
                               filter: 2005-04-02T19:00:00.000000Z<t
@@ -20400,6 +29445,16 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE x (t TIMESTAMP, tt TIMESTAMP)");
             assertQuery("select timestamp with time zone '2005-04-02 12:00:00-07' \"alias\" from x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [1112468400000000::TIMESTAMP AS alias]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [2005-04-02T19:00:00.000000Z]
@@ -20416,6 +29471,15 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE x (t TIMESTAMP, tt TIMESTAMP)");
             assertQuery("select * from x where t > CAST(timestamp with time zone '2005-04-02 12:00:00-07' as DATE)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Table Scan | x     |       1 |
+                            -------------------------------------
+
+                              0 - filter: t > 1112468400000000::TIMESTAMP
+                            """)
                     .assertsPlan("""
                             Async JIT Filter workers: 1
                               filter: 2005-04-02T19:00:00.000000Z<t
@@ -20459,6 +29523,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute(ddl);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlanContaining("|  0 | Sort", keys)
                     .assertsPlanContaining("Encode sort light", keys);
         });
     }
@@ -20489,6 +29554,23 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE xyz (c INT, b INT, a INT, ts TIMESTAMP) TIMESTAMP(ts)");
             assertQuery("select a,b, lag(c) over (partition by b order by ts) my, max(c) over() from xyz")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | xyz   |       1 |
+                            ------------------------------------------
+
+                              0 - columns: [a, b, my, max]
+                              1 - functions: [lag(c) AS my]
+                                  partition by: [b]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                                  functions: [max(c)]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan("""
                             CachedWindowLight
                               unorderedFunctions: [lag(c, 1, NULL) over (partition by [b]),max(c) over ()]
@@ -20552,6 +29634,17 @@ public class SqlParserTest extends AbstractSqlParserTest {
     @Test
     public void testUndefinedBindVariables() throws Exception {
         assertQuery("select $1+1, $2, $3 from long_sequence(10)")
+                .withBatchPlan("""
+                        --------------------------------------------------
+                        | Id | Operation       | Table         | Workers |
+                        --------------------------------------------------
+                        |  0 | Projection      |               |       1 |
+                        |  1 | └─Function Scan | long_sequence |       1 |
+                        --------------------------------------------------
+
+                          0 - columns: [$1 + 1 AS column, $2 AS $2, $3 AS $3]
+                          1 - count: 10
+                        """)
                 .assertsPlan("""
                         VirtualRecord
                           functions: [$0::int+1,$1::string,$2::string]
@@ -20608,6 +29701,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE c (z INT)");
             assertQuery("select * from a union select * from b union select * from c")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Group By         |       |       1 |
+                            |  1 | └─Union All      |       |       1 |
+                            |  2 |   ├─Union All    |       |       1 |
+                            |  3 |   │ ├─Table Scan | a     |       1 |
+                            |  4 |   │ └─Table Scan | b     |       1 |
+                            |  5 |   └─Table Scan   | c     |       1 |
+                            -------------------------------------------
+
+                              0 - keys: [x]
+                                  values: []
+                            """)
                     .assertsPlan("""
                             Union
                                 Union
@@ -20632,6 +29740,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE c (z INT)");
             assertQuery("select x from (select * from a union select * from b union all select * from c)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Union All        |       |       1 |
+                            |  1 | ├─Group By       |       |       1 |
+                            |  2 | │ └─Union All    |       |       1 |
+                            |  3 | │   ├─Table Scan | a     |       1 |
+                            |  4 | │   └─Table Scan | b     |       1 |
+                            |  5 | └─Table Scan     | c     |       1 |
+                            -------------------------------------------
+
+                              1 - keys: [x]
+                                  values: []
+                            """)
                     .assertsPlan("""
                             Union All
                                 Union
@@ -20669,6 +29792,32 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     WHERE market_type = 'spot'\s
                     SAMPLE BY 1m ALIGN TO FIRST OBSERVATION""")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------------
+                            | Id | Operation        | Table          | Workers |
+                            ----------------------------------------------------
+                            |  0 | Union All        |                |       1 |
+                            |  1 | ├─Projection     |                |       1 |
+                            |  2 | │ └─Sample By    |                |       1 |
+                            |* 3 | │   └─Table Scan | market_updates |       1 |
+                            |  4 | └─Projection     |                |       1 |
+                            |  5 |   └─Sample By    |                |       1 |
+                            |* 6 |     └─Table Scan | market_updates |       1 |
+                            ----------------------------------------------------
+
+                              1 - columns: [ts, futures_price, 0.0 AS spot_price]
+                              2 - stride: 1m
+                                  keys: [ts]
+                                  values: [avg(bid_price) AS futures_price]
+                                  align: first observation
+                              3 - filter: market_type = 'futures'
+                              4 - columns: [ts, 0.0 AS futures_price, spot_price]
+                              5 - stride: 1m
+                                  keys: [ts]
+                                  values: [avg(bid_price) AS spot_price]
+                                  align: first observation
+                              6 - filter: market_type = 'spot'
+                            """)
                     .assertsPlan("""
                             Union All
                                 VirtualRecord
@@ -20715,6 +29864,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE c (z INT)");
             assertQuery("select * from a union distinct select * from b union select * from c")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Group By         |       |       1 |
+                            |  1 | └─Union All      |       |       1 |
+                            |  2 |   ├─Union All    |       |       1 |
+                            |  3 |   │ ├─Table Scan | a     |       1 |
+                            |  4 |   │ └─Table Scan | b     |       1 |
+                            |  5 |   └─Table Scan   | c     |       1 |
+                            -------------------------------------------
+
+                              0 - keys: [x]
+                                  values: []
+                            """)
                     .assertsPlan("""
                             Union
                                 Union
@@ -20742,6 +29906,45 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE shippers (shipper INT)");
             assertQuery("select 1, 2, 3, 4, 5, 6, 7, 8 from long_sequence(1) union orders left join customers on 1=1 join shippers on shippers.shipper = orders.orderId join orderDetails d on d.orderId = orders.orderId and d.productId = shippers.shipper join suppliers on products.supplier = suppliers.supplier join products on d.productId = products.productId where d.productId = d.orderId")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------------------------
+                            |  Id | Operation                    | Table         | Workers |
+                            ----------------------------------------------------------------
+                            |   0 | Group By                     |               |       1 |
+                            |   1 | └─Union All                  |               |       1 |
+                            |   2 |   ├─Projection               |               |       1 |
+                            |   3 |   │ └─Function Scan          | long_sequence |       1 |
+                            |   4 |   └─Projection               |               |       1 |
+                            |*  5 |     └─Nested Loop Left Join  |               |       1 |
+                            |*  6 |       ├─Hash Join            |               |       1 |
+                            |*  7 |       │ ├─Hash Join          |               |       1 |
+                            |*  8 |       │ │ ├─Hash Join        |               |       1 |
+                            |*  9 |       │ │ │ ├─Hash Join      |               |       1 |
+                            |  10 |       │ │ │ │ ├─Table Scan   | orders        |       1 |
+                            |  11 |       │ │ │ │ └─Hash Build   |               |       1 |
+                            |  12 |       │ │ │ │   └─Table Scan | shippers      |       1 |
+                            |  13 |       │ │ │ └─Hash Build     |               |       1 |
+                            |* 14 |       │ │ │   └─Table Scan   | orderDetails  |       1 |
+                            |  15 |       │ │ └─Hash Build       |               |       1 |
+                            |  16 |       │ │   └─Table Scan     | products      |       1 |
+                            |  17 |       │ └─Hash Build         |               |       1 |
+                            |  18 |       │   └─Table Scan       | suppliers     |       1 |
+                            |  19 |       └─Build                |               |       1 |
+                            |  20 |         └─Table Scan         | customers     |       1 |
+                            ----------------------------------------------------------------
+
+                               0 - keys: [1, 2, 3, 4, 5, 6, 7, 8]
+                                   values: []
+                               2 - columns: [1 AS 1, 2 AS 2, 3 AS 3, 4 AS 4, 5 AS 5, 6 AS 6, 7 AS 7, 8 AS 8]
+                               3 - count: 1
+                               4 - columns: [orders.orderId, customers.customerId, shippers.shipper, d.orderId AS orderId1, d.productId, suppliers.supplier, products.productId AS productId1, products.supplier AS supplier1]
+                               5 - filter: true
+                               6 - condition: products.supplier = suppliers.supplier
+                               7 - condition: d.productId = products.productId
+                               8 - condition: orders.orderId = d.orderId AND shippers.shipper = d.productId
+                               9 - condition: orders.orderId = shippers.shipper
+                              14 - filter: d.productId = d.orderId
+                            """)
                     .assertsPlan("""
                             Union
                                 VirtualRecord
@@ -20785,6 +29988,47 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             """);
             assertQuery("select 1, 2, 3, 4, 5, 6, 7, 8 from long_sequence(1) union orders right join customers on 1=1 join shippers on shippers.shipper = orders.orderId join orderDetails d on d.orderId = orders.orderId and d.productId = shippers.shipper join suppliers on products.supplier = suppliers.supplier join products on d.productId = products.productId where d.productId = d.orderId")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------------------------------------
+                            |  Id | Operation                            | Table         | Workers |
+                            ------------------------------------------------------------------------
+                            |   0 | Group By                             |               |       1 |
+                            |   1 | └─Union All                          |               |       1 |
+                            |   2 |   ├─Projection                       |               |       1 |
+                            |   3 |   │ └─Function Scan                  | long_sequence |       1 |
+                            |   4 |   └─Projection                       |               |       1 |
+                            |*  5 |     └─Hash Join                      |               |       1 |
+                            |*  6 |       ├─Hash Join                    |               |       1 |
+                            |*  7 |       │ ├─Hash Join                  |               |       1 |
+                            |*  8 |       │ │ ├─Hash Join                |               |       1 |
+                            |*  9 |       │ │ │ ├─Nested Loop Right Join |               |       1 |
+                            |  10 |       │ │ │ │ ├─Table Scan           | orders        |       1 |
+                            |  11 |       │ │ │ │ └─Table Scan           | customers     |       1 |
+                            |  12 |       │ │ │ └─Hash Build             |               |       1 |
+                            |  13 |       │ │ │   └─Table Scan           | shippers      |       1 |
+                            |  14 |       │ │ └─Hash Build               |               |       1 |
+                            |* 15 |       │ │   └─Table Scan             | orderDetails  |       1 |
+                            |  16 |       │ └─Hash Build                 |               |       1 |
+                            |  17 |       │   └─Table Scan               | products      |       1 |
+                            |  18 |       └─Hash Build                   |               |       1 |
+                            |  19 |         └─Table Scan                 | suppliers     |       1 |
+                            ------------------------------------------------------------------------
+
+                               0 - keys: [1, 2, 3, 4, 5, 6, 7, 8]
+                                   values: []
+                               2 - columns: [1 AS 1, 2 AS 2, 3 AS 3, 4 AS 4, 5 AS 5, 6 AS 6, 7 AS 7, 8 AS 8]
+                               3 - count: 1
+                               4 - columns: [orders.orderId, customers.customerId, shippers.shipper, d.orderId AS orderId1, d.productId, suppliers.supplier, products.productId AS productId1, products.supplier AS supplier1]
+                               5 - condition: products.supplier = suppliers.supplier
+                               6 - condition: d.productId = products.productId
+                               7 - condition: orders.orderId = d.orderId AND shippers.shipper = d.productId
+                               8 - condition: orders.orderId = shippers.shipper
+                               9 - filter: true
+                              15 - filter: d.productId = d.orderId
+
+                            Note
+                              - operation 9 builds the input that reports fewer rows when it executes and probes the other
+                            """)
                     .assertsPlan("""
                             Union
                                 VirtualRecord
@@ -20828,6 +30072,47 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             """);
             assertQuery("select 1, 2, 3, 4, 5, 6, 7, 8 from long_sequence(1) union orders full join customers on 1=1 join shippers on shippers.shipper = orders.orderId join orderDetails d on d.orderId = orders.orderId and d.productId = shippers.shipper join suppliers on products.supplier = suppliers.supplier join products on d.productId = products.productId where d.productId = d.orderId")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------------------------------------
+                            |  Id | Operation                           | Table         | Workers |
+                            -----------------------------------------------------------------------
+                            |   0 | Group By                            |               |       1 |
+                            |   1 | └─Union All                         |               |       1 |
+                            |   2 |   ├─Projection                      |               |       1 |
+                            |   3 |   │ └─Function Scan                 | long_sequence |       1 |
+                            |   4 |   └─Projection                      |               |       1 |
+                            |*  5 |     └─Hash Join                     |               |       1 |
+                            |*  6 |       ├─Hash Join                   |               |       1 |
+                            |*  7 |       │ ├─Hash Join                 |               |       1 |
+                            |*  8 |       │ │ ├─Hash Join               |               |       1 |
+                            |*  9 |       │ │ │ ├─Nested Loop Full Join |               |       1 |
+                            |  10 |       │ │ │ │ ├─Table Scan          | orders        |       1 |
+                            |  11 |       │ │ │ │ └─Table Scan          | customers     |       1 |
+                            |  12 |       │ │ │ └─Hash Build            |               |       1 |
+                            |  13 |       │ │ │   └─Table Scan          | shippers      |       1 |
+                            |  14 |       │ │ └─Hash Build              |               |       1 |
+                            |* 15 |       │ │   └─Table Scan            | orderDetails  |       1 |
+                            |  16 |       │ └─Hash Build                |               |       1 |
+                            |  17 |       │   └─Table Scan              | products      |       1 |
+                            |  18 |       └─Hash Build                  |               |       1 |
+                            |  19 |         └─Table Scan                | suppliers     |       1 |
+                            -----------------------------------------------------------------------
+
+                               0 - keys: [1, 2, 3, 4, 5, 6, 7, 8]
+                                   values: []
+                               2 - columns: [1 AS 1, 2 AS 2, 3 AS 3, 4 AS 4, 5 AS 5, 6 AS 6, 7 AS 7, 8 AS 8]
+                               3 - count: 1
+                               4 - columns: [orders.orderId, customers.customerId, shippers.shipper, d.orderId AS orderId1, d.productId, suppliers.supplier, products.productId AS productId1, products.supplier AS supplier1]
+                               5 - condition: products.supplier = suppliers.supplier
+                               6 - condition: d.productId = products.productId
+                               7 - condition: orders.orderId = d.orderId AND shippers.shipper = d.productId
+                               8 - condition: orders.orderId = shippers.shipper
+                               9 - filter: true
+                              15 - filter: d.productId = d.orderId
+
+                            Note
+                              - operation 9 builds the input that reports fewer rows when it executes and probes the other
+                            """)
                     .assertsPlan("""
                             Union
                                 VirtualRecord
@@ -20880,6 +30165,25 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE c (x INT, z INT)");
             assertQuery("select x from (select * from a union select * from b union all select * from c order by z)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation            | Table | Workers |
+                            -----------------------------------------------
+                            |  0 | Projection           |       |       1 |
+                            |  1 | └─Sort               |       |       1 |
+                            |  2 |   └─Union All        |       |       1 |
+                            |  3 |     ├─Group By       |       |       1 |
+                            |  4 |     │ └─Union All    |       |       1 |
+                            |  5 |     │   ├─Table Scan | a     |       1 |
+                            |  6 |     │   └─Table Scan | b     |       1 |
+                            |  7 |     └─Table Scan     | c     |       1 |
+                            -----------------------------------------------
+
+                              0 - columns: [x]
+                              1 - keys: [z]
+                              3 - keys: [x, z]
+                                  values: []
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Encode sort
@@ -20907,6 +30211,23 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE c (z INT)");
             assertQuery("select x from (select * from a union select * from b union all select * from c order by 1)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Sort               |       |       1 |
+                            |  1 | └─Union All        |       |       1 |
+                            |  2 |   ├─Group By       |       |       1 |
+                            |  3 |   │ └─Union All    |       |       1 |
+                            |  4 |   │   ├─Table Scan | a     |       1 |
+                            |  5 |   │   └─Table Scan | b     |       1 |
+                            |  6 |   └─Table Scan     | c     |       1 |
+                            ---------------------------------------------
+
+                              0 - keys: [x]
+                              2 - keys: [x]
+                                  values: []
+                            """)
                     .assertsPlan("""
                             Encode sort
                               keys: [x]
@@ -20939,6 +30260,36 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     "select 'a' k, max(t) from (c order by t) timestamp(t) sample by 6h align to first observation" +
                     ") order by x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------------
+                            |  Id | Operation              | Table | Workers |
+                            --------------------------------------------------
+                            |   0 | Sort                   |       |       1 |
+                            |   1 | └─Union All            |       |       1 |
+                            |   2 |   ├─Projection         |       |       1 |
+                            |   3 |   │ └─Group By         |       |       1 |
+                            |   4 |   │   └─Union All      |       |       1 |
+                            |   5 |   │     ├─Table Scan   | a     |       1 |
+                            |   6 |   │     └─Table Scan   | b     |       1 |
+                            |   7 |   └─Projection         |       |       1 |
+                            |   8 |     └─Projection       |       |       1 |
+                            |   9 |       └─Sample By      |       |       1 |
+                            |  10 |         └─Sort         |       |       1 |
+                            |  11 |           └─Table Scan | c     |       1 |
+                            --------------------------------------------------
+
+                               0 - keys: [x]
+                               2 - columns: [x]
+                               3 - keys: [x, t]
+                                   values: []
+                               7 - columns: [k::INT]
+                               8 - columns: ['a' AS k]
+                               9 - stride: 6h
+                                   keys: []
+                                   values: []
+                                   align: first observation
+                              10 - keys: [t]
+                            """)
                     .assertsPlan("""
                             Encode sort
                               keys: [x]
@@ -20970,6 +30321,34 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     "select 'a' k, max(t) from (c order by t) timestamp(t) sample by 6h align to calendar" +
                     ") order by x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------------
+                            |  Id | Operation               | Table | Workers |
+                            ---------------------------------------------------
+                            |   0 | Sort                    |       |       1 |
+                            |   1 | └─Union All             |       |       1 |
+                            |   2 |   ├─Projection          |       |       1 |
+                            |   3 |   │ └─Group By          |       |       1 |
+                            |   4 |   │   └─Union All       |       |       1 |
+                            |   5 |   │     ├─Table Scan    | a     |       1 |
+                            |   6 |   │     └─Table Scan    | b     |       1 |
+                            |   7 |   └─Projection          |       |       1 |
+                            |   8 |     └─Projection        |       |       1 |
+                            |   9 |       └─Stream Group By |       |       1 |
+                            |  10 |         └─Sort          |       |       1 |
+                            |  11 |           └─Table Scan  | c     |       1 |
+                            ---------------------------------------------------
+
+                               0 - keys: [x]
+                               2 - columns: [x]
+                               3 - keys: [x, t]
+                                   values: []
+                               7 - columns: [k::INT]
+                               8 - columns: ['a' AS k]
+                               9 - keys: [timestamp_floor_utc('6h', t, null, '00:00', null) AS t]
+                                   values: []
+                              10 - keys: [t]
+                            """)
                     .assertsPlan("""
                             Encode sort
                               keys: [x]
@@ -21004,6 +30383,30 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE orders (customerId INT, x INT)");
             assertQuery("select 1, 2, 3 from long_sequence(1) union customers c left join (orders o where o.x = 10) o on c.customerId = o.customerId where c.customerId = 100")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------------------
+                            | Id | Operation            | Table         | Workers |
+                            -------------------------------------------------------
+                            |  0 | Group By             |               |       1 |
+                            |  1 | └─Union All          |               |       1 |
+                            |  2 |   ├─Projection       |               |       1 |
+                            |  3 |   │ └─Function Scan  | long_sequence |       1 |
+                            |  4 |   └─Projection       |               |       1 |
+                            |* 5 |     └─Hash Left Join |               |       1 |
+                            |* 6 |       ├─Table Scan   | customers     |       1 |
+                            |  7 |       └─Hash Build   |               |       1 |
+                            |* 8 |         └─Table Scan | orders        |       1 |
+                            -------------------------------------------------------
+
+                              0 - keys: [1, 2, 3]
+                                  values: []
+                              2 - columns: [1 AS 1, 2 AS 2, 3 AS 3]
+                              3 - count: 1
+                              4 - columns: [c.customerId, o.customerId AS customerId1, o.x]
+                              5 - condition: c.customerId = o.customerId
+                              6 - filter: c.customerId = 100
+                              8 - filter: x = 10 AND customerId = 100
+                            """)
                     .assertsPlan("""
                             Union
                                 VirtualRecord
@@ -21026,6 +30429,30 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             """);
             assertQuery("select 1, 2, 3 from long_sequence(1) union customers c right join (orders o where o.x = 10) o on c.customerId = o.customerId where c.customerId = 100")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------------------
+                            | Id | Operation            | Table         | Workers |
+                            -------------------------------------------------------
+                            |  0 | Group By             |               |       1 |
+                            |  1 | └─Union All          |               |       1 |
+                            |  2 |   ├─Projection       |               |       1 |
+                            |  3 |   │ └─Function Scan  | long_sequence |       1 |
+                            |  4 |   └─Projection       |               |       1 |
+                            |* 5 |     └─Hash Join      |               |       1 |
+                            |* 6 |       ├─Table Scan   | customers     |       1 |
+                            |  7 |       └─Hash Build   |               |       1 |
+                            |* 8 |         └─Table Scan | orders        |       1 |
+                            -------------------------------------------------------
+
+                              0 - keys: [1, 2, 3]
+                                  values: []
+                              2 - columns: [1 AS 1, 2 AS 2, 3 AS 3]
+                              3 - count: 1
+                              4 - columns: [c.customerId, o.customerId AS customerId1, o.x]
+                              5 - condition: c.customerId = o.customerId
+                              6 - filter: c.customerId = 100
+                              8 - filter: x = 10 AND customerId = 100
+                            """)
                     .assertsPlan("""
                             Union
                                 VirtualRecord
@@ -21048,6 +30475,30 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             """);
             assertQuery("select 1, 2, 3 from long_sequence(1) union customers c full join (orders o where o.x = 10) o on c.customerId = o.customerId where c.customerId = 100")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------------------
+                            | Id | Operation            | Table         | Workers |
+                            -------------------------------------------------------
+                            |  0 | Group By             |               |       1 |
+                            |  1 | └─Union All          |               |       1 |
+                            |  2 |   ├─Projection       |               |       1 |
+                            |  3 |   │ └─Function Scan  | long_sequence |       1 |
+                            |  4 |   └─Projection       |               |       1 |
+                            |* 5 |     └─Hash Left Join |               |       1 |
+                            |* 6 |       ├─Table Scan   | customers     |       1 |
+                            |  7 |       └─Hash Build   |               |       1 |
+                            |* 8 |         └─Table Scan | orders        |       1 |
+                            -------------------------------------------------------
+
+                              0 - keys: [1, 2, 3]
+                                  values: []
+                              2 - columns: [1 AS 1, 2 AS 2, 3 AS 3]
+                              3 - count: 1
+                              4 - columns: [c.customerId, o.customerId AS customerId1, o.x]
+                              5 - condition: c.customerId = o.customerId
+                              6 - filter: c.customerId = 100
+                              8 - filter: x = 10 AND customerId = 100
+                            """)
                     .assertsPlan("""
                             Union
                                 VirtualRecord
@@ -21079,6 +30530,25 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE c (x INT, z INT)");
             assertQuery("select x from (select * from a union select * from b union all select * from c order by z) order by x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation            | Table | Workers |
+                            -----------------------------------------------
+                            |  0 | Sort                 |       |       1 |
+                            |  1 | └─Projection         |       |       1 |
+                            |  2 |   └─Union All        |       |       1 |
+                            |  3 |     ├─Group By       |       |       1 |
+                            |  4 |     │ └─Union All    |       |       1 |
+                            |  5 |     │   ├─Table Scan | a     |       1 |
+                            |  6 |     │   └─Table Scan | b     |       1 |
+                            |  7 |     └─Table Scan     | c     |       1 |
+                            -----------------------------------------------
+
+                              0 - keys: [x]
+                              1 - columns: [x]
+                              3 - keys: [x, z]
+                                  values: []
+                            """)
                     .assertsPlan("""
                             Encode sort
                               keys: [x]
@@ -21106,6 +30576,34 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE c (z INT, t TIMESTAMP)");
             assertQuery("select x from (select * from a union select * from b union all select 1, max(t) from (c order by t, t) timestamp(t) sample by 6h align to first observation) order by x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------------
+                            |  Id | Operation            | Table | Workers |
+                            ------------------------------------------------
+                            |   0 | Sort                 |       |       1 |
+                            |   1 | └─Union All          |       |       1 |
+                            |   2 |   ├─Projection       |       |       1 |
+                            |   3 |   │ └─Group By       |       |       1 |
+                            |   4 |   │   └─Union All    |       |       1 |
+                            |   5 |   │     ├─Table Scan | a     |       1 |
+                            |   6 |   │     └─Table Scan | b     |       1 |
+                            |   7 |   └─Projection       |       |       1 |
+                            |   8 |     └─Sample By      |       |       1 |
+                            |   9 |       └─Sort         |       |       1 |
+                            |  10 |         └─Table Scan | c     |       1 |
+                            ------------------------------------------------
+
+                               0 - keys: [x]
+                               2 - columns: [x]
+                               3 - keys: [x, t]
+                                   values: []
+                               7 - columns: [1 AS 1]
+                               8 - stride: 6h
+                                   keys: []
+                                   values: []
+                                   align: first observation
+                               9 - keys: [t]
+                            """)
                     .assertsPlan("""
                             Encode sort
                               keys: [x]
@@ -21139,6 +30637,15 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE t2 (ts TIMESTAMP, x INT)");
             assertQuery("(t1 union all t2)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Union All    |       |       1 |
+                            |  1 | ├─Table Scan | t1    |       1 |
+                            |  2 | └─Table Scan | t2    |       1 |
+                            ---------------------------------------
+                            """)
                     .assertsPlan("""
                             Union All
                                 PageFrame
@@ -21157,6 +30664,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE t (arr DOUBLE[])");
             assertQuery("SELECT u.val FROM t, UNNEST(t.arr) AS u(val)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Unnest       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [u.val]
+                              1 - expressions: [t.arr]
+                                  columns: [val]
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Unnest
@@ -21244,6 +30764,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE t (payload VARCHAR)");
             assertQuery("SELECT u.price, u.name FROM t, UNNEST(t.payload COLUMNS(price DOUBLE, name VARCHAR)) u")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Unnest       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [u.price, u.name]
+                              1 - expressions: [t.payload]
+                                  columns: [price, name]
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Unnest
@@ -21261,6 +30794,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE t (payload VARCHAR)");
             assertQuery("SELECT val FROM t, UNNEST(t.payload COLUMNS(val DOUBLE))")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Unnest       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [_xQdbA1.val]
+                              1 - expressions: [t.payload]
+                                  columns: [val]
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Unnest
@@ -21278,6 +30824,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE t (payload VARCHAR)");
             assertQuery("SELECT u.val FROM t, UNNEST(t.payload COLUMNS(val DOUBLE)) u")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Unnest       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [u.val]
+                              1 - expressions: [t.payload]
+                                  columns: [val]
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Unnest
@@ -21295,6 +30854,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE t (tags VARCHAR, scores DOUBLE[])");
             assertQuery("SELECT u.tag, u.score FROM t, UNNEST(t.tags COLUMNS(tag VARCHAR), t.scores) u(tag, score)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Unnest       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [u.tag, u.score]
+                              1 - expressions: [t.tags, t.scores]
+                                  columns: [tag, score]
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Unnest
@@ -21312,6 +30884,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE t (arr DOUBLE[])");
             assertQuery("SELECT val FROM t, UNNEST(t.arr)(val)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Unnest       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [_xQdbA1.val]
+                              1 - expressions: [t.arr]
+                                  columns: [val]
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Unnest
@@ -21329,6 +30914,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE t (arr DOUBLE[])");
             assertQuery("SELECT val FROM t, UNNEST(t.arr)(val) WHERE val > 1.0")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |* 1 | └─Filter         |       |       1 |
+                            |  2 |   └─Unnest       |       |       1 |
+                            |  3 |     └─Table Scan | t     |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [_xQdbA1.val]
+                              1 - filter: _xQdbA1.val > 1.0
+                              2 - expressions: [t.arr]
+                                  columns: [val]
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Filter filter: 1.0<_xQdbA1.val
@@ -21347,6 +30947,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE t (arr DOUBLE[])");
             assertQuery("SELECT value FROM t, UNNEST(t.arr) ORDER BY value")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Sort             |       |       1 |
+                            |  1 | └─Projection     |       |       1 |
+                            |  2 |   └─Unnest       |       |       1 |
+                            |  3 |     └─Table Scan | t     |       1 |
+                            -------------------------------------------
+
+                              0 - keys: [value]
+                              1 - columns: [_xQdbA1.value]
+                              2 - expressions: [t.arr]
+                                  columns: [value]
+                            """)
                     .assertsPlan("""
                             Encode sort
                               keys: [value]
@@ -21366,6 +30981,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE t (arr DOUBLE[])");
             assertQuery("SELECT u.val FROM t, UNNEST(t.arr) u(val)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Unnest       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [u.val]
+                              1 - expressions: [t.arr]
+                                  columns: [val]
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Unnest
@@ -21383,6 +31011,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE t (arr DOUBLE[])");
             assertQuery("SELECT u.val, u.ord FROM t, UNNEST(t.arr) WITH ORDINALITY u(val, ord)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Unnest       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [u.val, u.ord]
+                              1 - expressions: [t.arr]
+                                  columns: [val, ord]
+                                  ordinality: true
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Unnest
@@ -21401,6 +31043,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE t (arr DOUBLE[])");
             assertQuery("SELECT u.val, u.ord FROM t, UNNEST(t.arr) WITH Ordinality u(val, ord)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Unnest       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [u.val, u.ord]
+                              1 - expressions: [t.arr]
+                                  columns: [val, ord]
+                                  ordinality: true
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Unnest
@@ -21419,6 +31075,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE t (arr DOUBLE[])");
             assertQuery("SELECT u.val, u.ord FROM t, UNNEST(t.arr) WITH ordinality u(val, ord)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Unnest       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [u.val, u.ord]
+                              1 - expressions: [t.arr]
+                                  columns: [val, ord]
+                                  ordinality: true
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Unnest
@@ -21447,6 +31117,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE t (arr DOUBLE[])");
             assertQuery("SELECT u.val, u.ord FROM t, UNNEST(t.arr) WITH OrDiNaLiTy u(val, ord)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Unnest       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [u.val, u.ord]
+                              1 - expressions: [t.arr]
+                                  columns: [val, ord]
+                                  ordinality: true
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Unnest
@@ -21492,6 +31176,17 @@ public class SqlParserTest extends AbstractSqlParserTest {
     @Test
     public void testUtfStringConstants() throws Exception {
         assertQuery("SELECT rnd_str('Raphaël', 'Léo') FROM long_sequence(200);")
+                .withBatchPlan("""
+                        --------------------------------------------------
+                        | Id | Operation       | Table         | Workers |
+                        --------------------------------------------------
+                        |  0 | Projection      |               |       1 |
+                        |  1 | └─Function Scan | long_sequence |       1 |
+                        --------------------------------------------------
+
+                          0 - columns: [rnd_str('Raphaël', 'Léo')]
+                          1 - count: 200
+                        """)
                 .assertsPlan("""
                         VirtualRecord
                           functions: [rnd_str([Raphaël,Léo])]
@@ -21519,6 +31214,25 @@ public class SqlParserTest extends AbstractSqlParserTest {
                         WHERE timestamp > dateadd('d', -1, '2024-01-02'::TIMESTAMP)
                     """)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation         | Table  | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection        |        |       1 |
+                            |  1 | └─Window          |        |       1 |
+                            |* 2 |   └─Interval Scan | trades |       1 |
+                            ---------------------------------------------
+
+                              0 - columns: [timestamp, symbol, sum / sum1 AS vwap_daily]
+                              1 - functions: [sum(price * volume), sum(volume) AS sum1]
+                                  partition by: [symbol, timestamp]
+                                  order by: [timestamp]
+                                  frame: range between unbounded preceding and current row
+                              2 - intervals: timestamp in [2024-01-01T00:00:00.000001Z, +inf)
+
+                            Note
+                              - output ordered by timestamp
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [timestamp,symbol,sum/sum1]
@@ -21538,6 +31252,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE zyzy (a INT, b INT, c INT, x INT, y INT, z INT)");
             assertQuery("select a+b*c x, sum(z)+25 ohoh from zyzy where a in (0,10) AND b = 10")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Group By     |       |       1 |
+                            |* 2 |   └─Table Scan | zyzy  |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [x, sum + 25 AS ohoh]
+                              1 - keys: [a + b * c AS x]
+                                  values: [sum(z)]
+                              2 - filter: a IN (0, 10) AND b = 10
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [x,sum+25]
@@ -21560,6 +31288,24 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE symbols (sym SYMBOL, isNewSymbol BOOLEAN)");
             assertQuery("select * from trades where ts='2010-01-04' and sym in (select sym from symbols where NOT isNewSymbol);")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation        | Table   | Workers |
+                            ---------------------------------------------
+                            |* 0 | Interval Scan    | trades  |       1 |
+                            |  1 | └─Subquery #1    |         |       1 |
+                            |  2 |   └─Projection   |         |       1 |
+                            |* 3 |     └─Table Scan | symbols |       1 |
+                            ---------------------------------------------
+
+                              0 - intervals: ts in 2010-01-04T00:00:00Z
+                                  filter: sym IN (subquery #1)
+                              2 - columns: [sym]
+                              3 - filter: NOT isNewSymbol
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Async Filter workers: 1
                               filter: sym in cursor\s
@@ -21583,6 +31329,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE x (sym SYMBOL, bid INT, ask INT, ts TIMESTAMP) TIMESTAMP(ts)");
             assertQuery("select * from x where sym in ('AA', 'BB' ) order by ts desc")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Table Scan | x     |       1 |
+                            -------------------------------------
+
+                              0 - filter: sym IN ('AA', 'BB')
+                                  order: ts desc
+
+                            Note
+                              - output ordered by ts desc
+                            """)
                     .assertsPlan("""
                             Async JIT Filter workers: 1
                               filter: sym in [AA,BB]
@@ -21600,6 +31359,22 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE orders (customerId INT, x INT)");
             assertQuery("customers c left join (orders o where o.x = 10) o on c.customerId = o.customerId where c.weight = 100")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation        | Table     | Workers |
+                            -----------------------------------------------
+                            |  0 | Projection       |           |       1 |
+                            |* 1 | └─Hash Left Join |           |       1 |
+                            |* 2 |   ├─Table Scan   | customers |       1 |
+                            |  3 |   └─Hash Build   |           |       1 |
+                            |* 4 |     └─Table Scan | orders    |       1 |
+                            -----------------------------------------------
+
+                              0 - columns: [c.customerId, c.weight, o.customerId AS customerId1, o.x]
+                              1 - condition: c.customerId = o.customerId
+                              2 - filter: c.weight = 100
+                              4 - filter: x = 10
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Hash Left Outer Join Light
@@ -21618,6 +31393,22 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             """);
             assertQuery("customers c right join (orders o where o.x = 10) o on c.customerId = o.customerId where c.weight = 100")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation        | Table     | Workers |
+                            -----------------------------------------------
+                            |  0 | Projection       |           |       1 |
+                            |* 1 | └─Hash Join      |           |       1 |
+                            |* 2 |   ├─Table Scan   | customers |       1 |
+                            |  3 |   └─Hash Build   |           |       1 |
+                            |* 4 |     └─Table Scan | orders    |       1 |
+                            -----------------------------------------------
+
+                              0 - columns: [c.customerId, c.weight, o.customerId AS customerId1, o.x]
+                              1 - condition: c.customerId = o.customerId
+                              2 - filter: c.weight = 100
+                              4 - filter: x = 10
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -21636,6 +31427,22 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             """);
             assertQuery("customers c full join (orders o where o.x = 10) o on c.customerId = o.customerId where c.weight = 100")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation        | Table     | Workers |
+                            -----------------------------------------------
+                            |  0 | Projection       |           |       1 |
+                            |* 1 | └─Hash Left Join |           |       1 |
+                            |* 2 |   ├─Table Scan   | customers |       1 |
+                            |  3 |   └─Hash Build   |           |       1 |
+                            |* 4 |     └─Table Scan | orders    |       1 |
+                            -----------------------------------------------
+
+                              0 - columns: [c.customerId, c.weight, o.customerId AS customerId1, o.x]
+                              1 - condition: c.customerId = o.customerId
+                              2 - filter: c.weight = 100
+                              4 - filter: x = 10
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Hash Left Outer Join Light
@@ -21663,6 +31470,25 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE trades (symbol SYMBOL, amount DOUBLE, ts TIMESTAMP) TIMESTAMP(ts)");
             assertQuery("select *, abs(ksum(amount) over() - sum(amount) over()) from trades where symbol = 'sym1' limit 100000")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation         | Table  | Workers |
+                            ---------------------------------------------
+                            |  0 | Limit             |        |       1 |
+                            |  1 | └─Projection      |        |       1 |
+                            |  2 |   └─Cached Window |        |       1 |
+                            |* 3 |     └─Table Scan  | trades |       1 |
+                            ---------------------------------------------
+
+                              0 - limit: 100000
+                              1 - columns: [symbol, amount, ts, abs(ksum - sum)]
+                              2 - functions: [ksum(amount), sum(amount)]
+                                  frame: range between unbounded preceding and current row
+                              3 - filter: symbol = 'sym1'
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Limit value: 100000 skip-rows-max: 0 take-rows-max: 100000
                                 VirtualRecord
@@ -21686,6 +31512,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE x (id LONG, ts TIMESTAMP) TIMESTAMP(ts)");
             assertQuery("SELECT sum(id) OVER (ORDER BY ts) - lag(id) OVER (ORDER BY ts) AS id_diff FROM x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | x     |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [sum - lag AS id_diff]
+                              1 - functions: [sum(id), lag(id)]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [sum-lag]
@@ -21709,6 +31549,22 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE x (ts TIMESTAMP) TIMESTAMP(ts)");
             assertQuery("SELECT sum(row_number() OVER ()) OVER () FROM x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |  1 | └─Cached Window  |       |       1 |
+                            |  2 |   └─Window       |       |       1 |
+                            |  3 |     └─Table Scan | x     |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [sum]
+                              1 - functions: [sum(row_number)]
+                                  frame: range between unbounded preceding and current row
+                              2 - functions: [row_number()]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan("""
                             CachedWindow
                               unorderedFunctions: [sum(row_number) over ()]
@@ -21729,6 +31585,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE x (ts TIMESTAMP) TIMESTAMP(ts)");
             assertQuery("SELECT row_number() OVER (ORDER BY ts)::string FROM x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | x     |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [row_number::STRING]
+                              1 - functions: [row_number()]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [row_number::string]
@@ -21748,6 +31618,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE x (ts TIMESTAMP) TIMESTAMP(ts)");
             assertQuery("SELECT (row_number() OVER (ORDER BY ts))::string FROM x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | x     |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [row_number::STRING]
+                              1 - functions: [row_number()]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [row_number::string]
@@ -21768,6 +31652,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE x (ts TIMESTAMP) TIMESTAMP(ts)");
             assertQuery("SELECT ROW_NUMBER() OVER (), row_number() OVER () FROM x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | x     |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [ROW_NUMBER, ROW_NUMBER AS row_number1]
+                              1 - functions: [row_number() AS ROW_NUMBER]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Window
@@ -21787,6 +31684,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE t (x INT, y INT, ts TIMESTAMP) TIMESTAMP(ts)");
             assertQuery("SELECT SUM(X) OVER (PARTITION BY Y ORDER BY TS), sum(x) OVER (partition by y order by ts) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [SUM, SUM AS sum1]
+                              1 - functions: [sum(x) AS SUM]
+                                  partition by: [y]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Window
@@ -21805,6 +31717,23 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE x (id INT, ts TIMESTAMP) TIMESTAMP(ts)");
             assertQuery("SELECT row_number() OVER (ORDER BY ts) + row_number() OVER (ORDER BY id) FROM x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | x     |       1 |
+                            ------------------------------------------
+
+                              0 - columns: [row_number + row_number1 AS column]
+                              1 - functions: [row_number()]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                                  functions: [row_number() AS row_number1]
+                                  order by: [id]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [row_number+row_number1]
@@ -21827,6 +31756,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("SELECT row_number() OVER (PARTITION BY symbol ORDER BY ts), " +
                     "row_number() OVER (PARTITION BY symbol ORDER BY ts) FROM trades")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation      | Table  | Workers |
+                            ------------------------------------------
+                            |  0 | Projection     |        |       1 |
+                            |  1 | └─Window       |        |       1 |
+                            |  2 |   └─Table Scan | trades |       1 |
+                            ------------------------------------------
+
+                              0 - columns: [row_number, row_number AS row_number1]
+                              1 - functions: [row_number()]
+                                  partition by: [symbol]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Window
@@ -21846,6 +31790,22 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE x (ts TIMESTAMP) TIMESTAMP(ts)");
             assertQuery("SELECT sum(row_number() OVER () + row_number() OVER ()) OVER () FROM x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |  1 | └─Cached Window  |       |       1 |
+                            |  2 |   └─Window       |       |       1 |
+                            |  3 |     └─Table Scan | x     |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [sum]
+                              1 - functions: [sum(row_number + row_number)]
+                                  frame: range between unbounded preceding and current row
+                              2 - functions: [row_number()]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan("""
                             CachedWindow
                               unorderedFunctions: [sum(row_number+row_number) over ()]
@@ -21871,6 +31831,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     "END AS category " +
                     "FROM x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | x     |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [case(row_number = 1, 'first', row_number = 3, 'last', 'middle') AS category]
+                              1 - functions: [row_number()]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [case([row_number=1,'first',row_number=3,'last','middle'])]
@@ -21913,6 +31887,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE t (x INT, ts TIMESTAMP) TIMESTAMP(ts)");
             assertQuery("SELECT * FROM (SELECT x, row_number() OVER () as rn FROM t) ORDER BY rn")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Sort             |       |       1 |
+                            |  1 | └─Projection     |       |       1 |
+                            |  2 |   └─Window       |       |       1 |
+                            |  3 |     └─Table Scan | t     |       1 |
+                            -------------------------------------------
+
+                              0 - keys: [rn]
+                              1 - columns: [x, rn]
+                              2 - functions: [row_number() AS rn]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan("""
                             Encode sort
                               keys: [rn]
@@ -21944,6 +31933,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE t (x INT, ts TIMESTAMP) TIMESTAMP(ts)");
             assertQuery("SELECT * FROM (SELECT x, row_number() OVER () as rn FROM t) WHERE rn = 1")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |* 0 | Filter         |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+
+                              0 - filter: rn = 1
+                              1 - functions: [row_number() AS rn]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan("""
                             Filter filter: rn=1
                                 Window
@@ -21985,6 +31987,24 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE x (ts TIMESTAMP) TIMESTAMP(ts)");
             assertQuery("SELECT sum(row_number() OVER () + rank() OVER ()) OVER () FROM x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection         |       |       1 |
+                            |  1 | └─Cached Window    |       |       1 |
+                            |  2 |   └─Projection     |       |       1 |
+                            |  3 |     └─Window       |       |       1 |
+                            |  4 |       └─Table Scan | x     |       1 |
+                            ---------------------------------------------
+
+                              0 - columns: [sum]
+                              1 - functions: [sum(row_number + rank)]
+                                  frame: range between unbounded preceding and current row
+                              2 - columns: [row_number, 1 AS rank]
+                              3 - functions: [row_number()]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan("""
                             CachedWindow
                               unorderedFunctions: [sum(row_number+rank) over ()]
@@ -22010,6 +32030,25 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE x (x INT, a INT, ts TIMESTAMP) TIMESTAMP(ts)");
             assertQuery("SELECT x as a, sum( sum(x) OVER () ) OVER () + sum( sum(a) OVER () ) OVER () FROM x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------
+                            | Id | Operation           | Table | Workers |
+                            ----------------------------------------------
+                            |  0 | Projection          |       |       1 |
+                            |  1 | └─Cached Window     |       |       1 |
+                            |  2 |   └─Cached Window   |       |       1 |
+                            |  3 |     └─Cached Window |       |       1 |
+                            |  4 |       └─Table Scan  | x     |       1 |
+                            ----------------------------------------------
+
+                              0 - columns: [x AS a, sum1 + sum3 AS column]
+                              1 - functions: [sum(sum) AS sum1, sum(sum2) AS sum3]
+                                  frame: range between unbounded preceding and current row
+                              2 - functions: [sum(a) AS sum2]
+                                  frame: range between unbounded preceding and current row
+                              3 - functions: [sum(x)]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [x,sum1+sum3]
@@ -22037,6 +32076,22 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE x (x INT, a INT, ts TIMESTAMP) TIMESTAMP(ts)");
             assertQuery("SELECT x as a, x as b, sum(sum(a) OVER ()) OVER () FROM x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Projection        |       |       1 |
+                            |  1 | └─Cached Window   |       |       1 |
+                            |  2 |   └─Cached Window |       |       1 |
+                            |  3 |     └─Table Scan  | x     |       1 |
+                            --------------------------------------------
+
+                              0 - columns: [x AS a, x AS b, sum1 AS sum]
+                              1 - functions: [sum(sum) AS sum1]
+                                  frame: range between unbounded preceding and current row
+                              2 - functions: [sum(a)]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan("""
                             CachedWindowLight
                               unorderedFunctions: [sum(sum) over ()]
@@ -22059,6 +32114,22 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE x (x INT, a INT, ts TIMESTAMP) TIMESTAMP(ts)");
             assertQuery("SELECT x as a, x as b, sum(sum(a) OVER ()) OVER (), row_number() OVER () FROM x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Projection        |       |       1 |
+                            |  1 | └─Cached Window   |       |       1 |
+                            |  2 |   └─Cached Window |       |       1 |
+                            |  3 |     └─Table Scan  | x     |       1 |
+                            --------------------------------------------
+
+                              0 - columns: [x AS a, x AS b, sum1 AS sum, row_number]
+                              1 - functions: [sum(sum) AS sum1, row_number()]
+                                  frame: range between unbounded preceding and current row
+                              2 - functions: [sum(a)]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan("""
                             CachedWindowLight
                               unorderedFunctions: [sum(sum) over (),row_number()]
@@ -22082,6 +32153,22 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE x (x INT, a INT, ts TIMESTAMP) TIMESTAMP(ts)");
             assertQuery("SELECT x as a, a as b, sum(sum(a) OVER ()) OVER () FROM x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Projection        |       |       1 |
+                            |  1 | └─Cached Window   |       |       1 |
+                            |  2 |   └─Cached Window |       |       1 |
+                            |  3 |     └─Table Scan  | x     |       1 |
+                            --------------------------------------------
+
+                              0 - columns: [x AS a, a AS b, sum1 AS sum]
+                              1 - functions: [sum(sum) AS sum1]
+                                  frame: range between unbounded preceding and current row
+                              2 - functions: [sum(a)]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan("""
                             CachedWindowLight
                               unorderedFunctions: [sum(sum) over ()]
@@ -22104,6 +32191,25 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE x (x INT, a INT, ts TIMESTAMP) TIMESTAMP(ts)");
             assertQuery("SELECT x as a, x as b, x as c, sum(sum(sum(a) OVER ()) OVER ()) OVER () FROM x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------
+                            | Id | Operation           | Table | Workers |
+                            ----------------------------------------------
+                            |  0 | Projection          |       |       1 |
+                            |  1 | └─Cached Window     |       |       1 |
+                            |  2 |   └─Cached Window   |       |       1 |
+                            |  3 |     └─Cached Window |       |       1 |
+                            |  4 |       └─Table Scan  | x     |       1 |
+                            ----------------------------------------------
+
+                              0 - columns: [x AS a, x AS b, x AS c, sum2 AS sum]
+                              1 - functions: [sum(sum1) AS sum2]
+                                  frame: range between unbounded preceding and current row
+                              2 - functions: [sum(sum) AS sum1]
+                                  frame: range between unbounded preceding and current row
+                              3 - functions: [sum(a)]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan("""
                             CachedWindowLight
                               unorderedFunctions: [sum(sum1) over ()]
@@ -22130,6 +32236,22 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE x (x INT, a INT, b INT, ts TIMESTAMP) TIMESTAMP(ts)");
             assertQuery("SELECT x as a, x as b, sum(sum(a) OVER () + sum(b) OVER ()) OVER () FROM x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Projection        |       |       1 |
+                            |  1 | └─Cached Window   |       |       1 |
+                            |  2 |   └─Cached Window |       |       1 |
+                            |  3 |     └─Table Scan  | x     |       1 |
+                            --------------------------------------------
+
+                              0 - columns: [x AS a, x AS b, sum2 AS sum]
+                              1 - functions: [sum(sum + sum1) AS sum2]
+                                  frame: range between unbounded preceding and current row
+                              2 - functions: [sum(a), sum(b) AS sum1]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan("""
                             CachedWindowLight
                               unorderedFunctions: [sum(sum+sum1) over ()]
@@ -22215,6 +32337,23 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE trades (price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts)");
             assertQuery("SELECT ts, price, row_number() OVER (ORDER BY ts) FROM trades")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation      | Table  | Workers |
+                            ------------------------------------------
+                            |  0 | Projection     |        |       1 |
+                            |  1 | └─Window       |        |       1 |
+                            |  2 |   └─Table Scan | trades |       1 |
+                            ------------------------------------------
+
+                              0 - columns: [ts, price, row_number]
+                              1 - functions: [row_number()]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [row_number()]
@@ -22231,6 +32370,23 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE xyz (c INT, b INT, a INT, ts TIMESTAMP) TIMESTAMP(ts)");
             assertQuery("select a, concat(k.b, 'abc') b1, lag(c) over (partition by k.b order by k.ts) from xyz k")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |  1 | └─Window         |       |       1 |
+                            |  2 |   └─Projection   |       |       1 |
+                            |  3 |     └─Table Scan | xyz   |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [a, b1, lag]
+                              1 - functions: [lag(c)]
+                                  partition by: [b]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                              2 - columns: [a, concat(b, 'abc') AS b1, c, b, ts]
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [lag(c, 1, NULL) over (partition by [b])]
@@ -22251,6 +32407,22 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE x (ts TIMESTAMP) TIMESTAMP(ts)");
             assertQuery("SELECT sum(row_number() OVER ()) OVER (), avg(row_number() OVER ()) OVER () FROM x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |  1 | └─Cached Window  |       |       1 |
+                            |  2 |   └─Window       |       |       1 |
+                            |  3 |     └─Table Scan | x     |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [sum, avg]
+                              1 - functions: [sum(row_number), avg(row_number)]
+                                  frame: range between unbounded preceding and current row
+                              2 - functions: [row_number()]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan("""
                             CachedWindow
                               unorderedFunctions: [sum(row_number) over (),avg(row_number) over ()]
@@ -22270,6 +32442,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE x (ts TIMESTAMP) TIMESTAMP(ts)");
             assertQuery("SELECT row_number() OVER (ORDER BY ts) FROM x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | x     |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [row_number]
+                              1 - functions: [row_number()]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [row_number()]
@@ -22292,6 +32478,25 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE x (ts TIMESTAMP) TIMESTAMP(ts)");
             assertQuery("SELECT sum(sum(row_number() OVER ()) OVER ()) OVER () FROM x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection         |       |       1 |
+                            |  1 | └─Cached Window    |       |       1 |
+                            |  2 |   └─Cached Window  |       |       1 |
+                            |  3 |     └─Window       |       |       1 |
+                            |  4 |       └─Table Scan | x     |       1 |
+                            ---------------------------------------------
+
+                              0 - columns: [sum1 AS sum]
+                              1 - functions: [sum(sum) AS sum1]
+                                  frame: range between unbounded preceding and current row
+                              2 - functions: [sum(row_number)]
+                                  frame: range between unbounded preceding and current row
+                              3 - functions: [row_number()]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan("""
                             CachedWindowLight
                               unorderedFunctions: [sum(sum) over ()]
@@ -22314,6 +32519,25 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE trades (price DOUBLE, timestamp TIMESTAMP) TIMESTAMP(timestamp)");
             assertQuery("SELECT ts, price, row_number() OVER (ORDER BY ts) FROM (SELECT dateadd('h', -1, timestamp) as ts, price FROM trades)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation        | Table  | Workers |
+                            --------------------------------------------
+                            |  0 | Projection       |        |       1 |
+                            |  1 | └─Window         |        |       1 |
+                            |  2 |   └─Projection   |        |       1 |
+                            |  3 |     └─Table Scan | trades |       1 |
+                            --------------------------------------------
+
+                              0 - columns: [ts, price, row_number]
+                              1 - functions: [row_number()]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                              2 - columns: [dateadd('h', -1, timestamp) AS ts, price]
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [row_number()]
@@ -22335,6 +32559,25 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE trades (price DOUBLE, timestamp TIMESTAMP) TIMESTAMP(timestamp)");
             assertQuery("SELECT * FROM (SELECT ts, price, row_number() OVER (ORDER BY ts) FROM (SELECT dateadd('h', -1, timestamp) as ts, price FROM trades)) WHERE ts IN '2022'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation        | Table  | Workers |
+                            --------------------------------------------
+                            |* 0 | Filter           |        |       1 |
+                            |  1 | └─Window         |        |       1 |
+                            |  2 |   └─Projection   |        |       1 |
+                            |  3 |     └─Table Scan | trades |       1 |
+                            --------------------------------------------
+
+                              0 - filter: ts IN ('2022')
+                              1 - functions: [row_number()]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                              2 - columns: [dateadd('h', -1, timestamp) AS ts, price]
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Filter filter: ts in [1640995200000000,1672531199999999]
                                 Window
@@ -22356,6 +32599,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE x (x INT, ts TIMESTAMP) TIMESTAMP(ts)");
             assertQuery("SELECT sum(row_number() OVER (order by x)) FROM x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Group By        |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | x     |       1 |
+                            ------------------------------------------
+
+                              0 - values: [sum(row_number)]
+                              1 - functions: [row_number()]
+                                  order by: [x]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan("""
                             GroupBy vectorized: false
                               values: [sum(row_number)]
@@ -22376,21 +32633,55 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE fx_trades (timestamp TIMESTAMP, order_id UUID, symbol SYMBOL, side SYMBOL, price DOUBLE, quantity DOUBLE) TIMESTAMP(timestamp)");
             assertQuery("select sum(t.price + q.price) from trades t WINDOW JOIN quotes q on tag range between 2 preceding and current row")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation      | Table  | Workers |
+                            ------------------------------------------
+                            |  0 | Projection     |        |       1 |
+                            |* 1 | └─Window Join  |        |       1 |
+                            |  2 |   ├─Table Scan | trades |       1 |
+                            |  3 |   └─Table Scan | quotes |       1 |
+                            ------------------------------------------
+
+                              0 - columns: [price * count::DOUBLE + sum AS sum]
+                              1 - range: between 2 preceding and current row
+                                  prevailing: include
+                                  condition: tag = tag
+                                  values: [sum(price), count(price)]
+                            """)
                     .assertsPlan("""
-                            Async Window Fast Join workers: 1
-                              vectorized: false
-                              symbol: tag=tag
-                              window lo: 2 preceding (include prevailing)
-                              window hi: current row
-                                PageFrame
-                                    Row forward scan
-                                    Frame forward scan on: trades
-                                PageFrame
-                                    Row forward scan
-                                    Frame forward scan on: quotes
+                            VirtualRecord
+                              functions: [price*count::double+sum]
+                                Async Window Fast Join workers: 1
+                                  vectorized: true
+                                  symbol: tag=tag
+                                  window lo: 2 preceding (include prevailing)
+                                  window hi: current row
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: trades
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: quotes
                             """);
             assertQuery("select t.price + 1, sum(q.price) from trades t WINDOW JOIN quotes q on tag range between 2 seconds preceding and current row")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation      | Table  | Workers |
+                            ------------------------------------------
+                            |  0 | Projection     |        |       1 |
+                            |* 1 | └─Window Join  |        |       1 |
+                            |  2 |   ├─Table Scan | trades |       1 |
+                            |  3 |   └─Table Scan | quotes |       1 |
+                            ------------------------------------------
+
+                              0 - columns: [price + 1 AS column, sum]
+                              1 - range: between 2s preceding and current row
+                                  prevailing: include
+                                  condition: tag = tag
+                                  values: [sum(price)]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [price+1,sum]
@@ -22408,6 +32699,22 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             """);
             assertQuery("select t.price + 1, sum(q.price) + 10 from trades t WINDOW JOIN quotes q on tag range between 1 second preceding and current row exclude prevailing")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation      | Table  | Workers |
+                            ------------------------------------------
+                            |  0 | Projection     |        |       1 |
+                            |* 1 | └─Window Join  |        |       1 |
+                            |  2 |   ├─Table Scan | trades |       1 |
+                            |  3 |   └─Table Scan | quotes |       1 |
+                            ------------------------------------------
+
+                              0 - columns: [price + 1 AS column, sum + 10 AS column1]
+                              1 - range: between 1s preceding and current row
+                                  prevailing: exclude
+                                  condition: tag = tag
+                                  values: [sum(price)]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [price+1,sum+10]
@@ -22425,6 +32732,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             """);
             assertQuery("select t.price + 1, sum(q.price) + 10 from trades t WINDOW JOIN quotes q range between 1 second preceding and 2 minute following")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation      | Table  | Workers |
+                            ------------------------------------------
+                            |  0 | Projection     |        |       1 |
+                            |  1 | └─Window Join  |        |       1 |
+                            |  2 |   ├─Table Scan | trades |       1 |
+                            |  3 |   └─Table Scan | quotes |       1 |
+                            ------------------------------------------
+
+                              0 - columns: [price + 1 AS column, sum + 10 AS column1]
+                              1 - range: between 1s preceding and 2m following
+                                  prevailing: include
+                                  values: [sum(price)]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [price+1,sum+10]
@@ -22441,6 +32763,23 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             """);
             assertQuery("select t.price + 1, sum(q.price) + 10 from trades t WINDOW JOIN quotes q range between 1 second preceding and 2 minutes following order by t.timestamp")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation        | Table  | Workers |
+                            --------------------------------------------
+                            |  0 | Projection       |        |       1 |
+                            |  1 | └─Projection     |        |       1 |
+                            |  2 |   └─Window Join  |        |       1 |
+                            |  3 |     ├─Table Scan | trades |       1 |
+                            |  4 |     └─Table Scan | quotes |       1 |
+                            --------------------------------------------
+
+                              0 - columns: [column, column1]
+                              1 - columns: [price + 1 AS column, sum + 10 AS column1, timestamp]
+                              2 - range: between 1s preceding and 2m following
+                                  prevailing: include
+                                  values: [sum(price)]
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 VirtualRecord
@@ -22458,6 +32797,24 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             """);
             assertQuery("select t.* from trades t WINDOW JOIN quotes range between 2 second preceding and 1 second preceding order by t.timestamp")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation      | Table  | Workers |
+                            ------------------------------------------
+                            |  0 | Projection     |        |       1 |
+                            |  1 | └─Window Join  |        |       1 |
+                            |  2 |   ├─Table Scan | trades |       1 |
+                            |  3 |   └─Table Scan | quotes |       1 |
+                            ------------------------------------------
+
+                              0 - columns: [timestamp, tag, price]
+                              1 - range: between 2s preceding and 1s preceding
+                                  prevailing: include
+                                  values: []
+
+                            Note
+                              - output ordered by timestamp
+                            """)
                     .assertsPlan("""
                             Async Window Join workers: 1
                               vectorized: false
@@ -22472,6 +32829,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             """);
             assertQuery("select sum(quotes.price) + 1, max(quotes.timestamp), avg(quotes.price + 2), min(quotes.timestamp) from trades t WINDOW JOIN quotes range between 2 second preceding and 1 second preceding")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation      | Table  | Workers |
+                            ------------------------------------------
+                            |  0 | Projection     |        |       1 |
+                            |  1 | └─Window Join  |        |       1 |
+                            |  2 |   ├─Table Scan | trades |       1 |
+                            |  3 |   └─Table Scan | quotes |       1 |
+                            ------------------------------------------
+
+                              0 - columns: [sum + 1 AS column, max, avg, min]
+                              1 - range: between 2s preceding and 1s preceding
+                                  prevailing: include
+                                  values: [sum(price), max(timestamp), avg(price + 2), min(timestamp)]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [sum+1,max,avg,min]
@@ -22488,6 +32860,23 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             """);
             assertQuery("select sum(sum), avg(avg) from(select sum(quotes.price) + 1 as sum, avg(quotes.price + 2) as avg from trades t WINDOW JOIN quotes range between 2 second preceding and 1 second preceding)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation        | Table  | Workers |
+                            --------------------------------------------
+                            |  0 | Group By         |        |       1 |
+                            |  1 | └─Projection     |        |       1 |
+                            |  2 |   └─Window Join  |        |       1 |
+                            |  3 |     ├─Table Scan | trades |       1 |
+                            |  4 |     └─Table Scan | quotes |       1 |
+                            --------------------------------------------
+
+                              0 - values: [sum(sum), avg(avg)]
+                              1 - columns: [sum + 1 AS sum, avg]
+                              2 - range: between 2s preceding and 1s preceding
+                                  prevailing: include
+                                  values: [sum(price), avg(price + 2)]
+                            """)
                     .assertsPlan("""
                             GroupBy vectorized: false
                               values: [sum(sum),avg(avg)]
@@ -22509,18 +32898,36 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE quotes (timestamp TIMESTAMP, tag SYMBOL, price1 DOUBLE) TIMESTAMP(timestamp)");
             assertQuery("select sum(price + price1) from trades WINDOW JOIN quotes on tag range between 2 preceding and current row")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation      | Table  | Workers |
+                            ------------------------------------------
+                            |  0 | Projection     |        |       1 |
+                            |* 1 | └─Window Join  |        |       1 |
+                            |  2 |   ├─Table Scan | trades |       1 |
+                            |  3 |   └─Table Scan | quotes |       1 |
+                            ------------------------------------------
+
+                              0 - columns: [price * count::DOUBLE + sum AS sum]
+                              1 - range: between 2 preceding and current row
+                                  prevailing: include
+                                  condition: tag = tag
+                                  values: [sum(price1), count(price1)]
+                            """)
                     .assertsPlan("""
-                            Async Window Fast Join workers: 1
-                              vectorized: false
-                              symbol: tag=tag
-                              window lo: 2 preceding (include prevailing)
-                              window hi: current row
-                                PageFrame
-                                    Row forward scan
-                                    Frame forward scan on: trades
-                                PageFrame
-                                    Row forward scan
-                                    Frame forward scan on: quotes
+                            VirtualRecord
+                              functions: [price*count::double+sum]
+                                Async Window Fast Join workers: 1
+                                  vectorized: true
+                                  symbol: tag=tag
+                                  window lo: 2 preceding (include prevailing)
+                                  window hi: current row
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: trades
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: quotes
                             """);
             assertQuery("select t.price + 1, sum(q.price) from trades t WINDOW JOIN quotes q on tag")
                     .noLeakCheck()
@@ -22545,6 +32952,28 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     "ORDER BY t.timestamp " +
                     "LIMIT 100")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation        | Table     | Workers |
+                            -----------------------------------------------
+                            |  0 | Limit            |           |       1 |
+                            |  1 | └─Projection     |           |       1 |
+                            |* 2 |   └─Window Join  |           |       1 |
+                            |* 3 |     ├─Table Scan | fx_trades |       1 |
+                            |  4 |     └─Table Scan | fx_trades |       1 |
+                            -----------------------------------------------
+
+                              0 - limit: 100
+                              1 - columns: [timestamp, order_id, symbol, side, price AS fill_price, sum1 / sum AS vwap_5m, (price - sum1 / sum) / (sum1 / sum) * 10000 AS slippage_bps]
+                              2 - range: between 5m preceding and 1u preceding
+                                  prevailing: exclude
+                                  condition: symbol = symbol
+                                  values: [sum(quantity), sum(price * quantity) AS sum1]
+                              3 - filter: symbol = 'EURUSD'
+
+                            Note
+                              - output ordered by timestamp
+                            """)
                     .assertsPlan("""
                             Limit value: 100 skip-rows-max: 0 take-rows-max: 100
                                 VirtualRecord
@@ -22571,6 +33000,23 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE xyz (c INT, b INT, a INT, ts TIMESTAMP) TIMESTAMP(ts)");
             assertQuery("select a, concat(k.b, 'abc') b1, lag(c) over (partition by k.b order by k.ts), b from xyz k")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |  1 | └─Window         |       |       1 |
+                            |  2 |   └─Projection   |       |       1 |
+                            |  3 |     └─Table Scan | xyz   |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [a, b1, lag, b]
+                              1 - functions: [lag(c)]
+                                  partition by: [b]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                              2 - columns: [a, concat(b, 'abc') AS b1, c, b, ts]
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [lag(c, 1, NULL) over (partition by [b])]
@@ -22644,6 +33090,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE xyz (a INT, b INT, c INT, x INT, y INT, z INT, ts TIMESTAMP) TIMESTAMP(ts)");
             assertQuery("select a,b, lag(c) over (partition by b order by ts desc, x asc, y) my from xyz")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | xyz   |       1 |
+                            ------------------------------------------
+
+                              0 - columns: [a, b, my]
+                              1 - functions: [lag(c) AS my]
+                                  partition by: [b]
+                                  order by: [ts desc, x, y]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan("""
                             CachedWindowLight
                               orderedFunctions: [[ts desc, x, y] => [lag(c, 1, NULL) over (partition by [b])]]
@@ -22660,6 +33121,23 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE xyz (c INT, b INT, a INT, ts TIMESTAMP) TIMESTAMP(ts)");
             assertQuery("select a,b, lag(c) over (partition by b, a order by ts) my, max(c) over() from xyz")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | xyz   |       1 |
+                            ------------------------------------------
+
+                              0 - columns: [a, b, my, max]
+                              1 - functions: [lag(c) AS my]
+                                  partition by: [b, a]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+                                  functions: [max(c)]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan("""
                             CachedWindowLight
                               unorderedFunctions: [lag(c, 1, NULL) over (partition by [b,a]),max(c) over ()]
@@ -22695,6 +33173,13 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     " y as (select * from x)" +
                     " select * from y")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |  0 | Table Scan | tab   |       1 |
+                            -------------------------------------
+                            """)
                     .assertsPlan("""
                             PageFrame
                                 Row forward scan
@@ -22711,6 +33196,13 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     " select a from tab" +
                     ") select a from x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |  0 | Table Scan | tab   |       1 |
+                            -------------------------------------
+                            """)
                     .assertsPlan("""
                             PageFrame
                                 Row forward scan
@@ -22727,6 +33219,13 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     " select a from tab" +
                     ") select * from x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |  0 | Table Scan | tab   |       1 |
+                            -------------------------------------
+                            """)
                     .assertsPlan("""
                             PageFrame
                                 Row forward scan
@@ -22743,6 +33242,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     " y as (select * from x)" +
                     " select * from (select 1 from x cross join y)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |  1 | └─Cross Join     |       |       1 |
+                            |  2 |   ├─Table Scan   | tab   |       1 |
+                            |  3 |   └─Build        |       |       1 |
+                            |  4 |     └─Table Scan | tab   |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [1 AS 1]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [1]
@@ -22777,6 +33289,24 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     " y as (select * from tab)" +
                     " select * from x except select * from y")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Group By         |       |       1 |
+                            |* 1 | └─Hash Anti Join |       |       1 |
+                            |  2 |   ├─Table Scan   | tab   |       1 |
+                            |  3 |   └─Hash Build   |       |       1 |
+                            |  4 |     └─Table Scan | tab   |       1 |
+                            -------------------------------------------
+
+                              0 - keys: [a]
+                                  values: []
+                              1 - condition: a = right.a
+
+                            Note
+                              - operation 3 keeps the keys of its rows
+                            """)
                     .assertsPlan("""
                             Except
                                 PageFrame
@@ -22798,6 +33328,24 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     " y as (select * from tab)" +
                     " select * from x intersect select * from y")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Group By         |       |       1 |
+                            |* 1 | └─Hash Semi Join |       |       1 |
+                            |  2 |   ├─Table Scan   | tab   |       1 |
+                            |  3 |   └─Hash Build   |       |       1 |
+                            |  4 |     └─Table Scan | tab   |       1 |
+                            -------------------------------------------
+
+                              0 - keys: [a]
+                                  values: []
+                              1 - condition: a = right.a
+
+                            Note
+                              - operation 3 keeps the keys of its rows
+                            """)
                     .assertsPlan("""
                             Intersect
                                 PageFrame
@@ -22819,6 +33367,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     " y as (select * from tab)" +
                     " select * from x union select * from y")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Group By       |       |       1 |
+                            |  1 | └─Union All    |       |       1 |
+                            |  2 |   ├─Table Scan | tab   |       1 |
+                            |  3 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+
+                              0 - keys: [a]
+                                  values: []
+                            """)
                     .assertsPlan("""
                             Union
                                 PageFrame
@@ -22838,6 +33399,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("with x as (select * from tab) select * from x union with " +
                     " y as (select * from tab) select * from y")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Group By       |       |       1 |
+                            |  1 | └─Union All    |       |       1 |
+                            |  2 |   ├─Table Scan | tab   |       1 |
+                            |  3 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+
+                              0 - keys: [a]
+                                  values: []
+                            """)
                     .assertsPlan("""
                             Union
                                 PageFrame
@@ -22862,6 +33436,27 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     where symbol = 'EURUSD'
                     order by rank1""")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------
+                            | Id | Operation          | Table  | Workers |
+                            ----------------------------------------------
+                            |  0 | Sort               |        |       1 |
+                            |  1 | └─Projection       |        |       1 |
+                            |  2 |   └─Cached Window  |        |       1 |
+                            |  3 |     └─Group By     |        |       1 |
+                            |* 4 |       └─Table Scan | trades |       1 |
+                            ----------------------------------------------
+
+                              0 - keys: [rank1]
+                              1 - columns: [symbol, price, count, 100 * rank AS rank1]
+                              2 - functions: [rank()]
+                                  partition by: [symbol]
+                                  order by: [price]
+                                  frame: range between unbounded preceding and current row
+                              3 - keys: [symbol, price]
+                                  values: [count()]
+                              4 - filter: symbol = 'EURUSD'
+                            """)
                     .assertsPlan("""
                             Encode sort light
                               keys: [rank1]
@@ -22893,6 +33488,27 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     where symbol = 'EURUSD'
                     order by 4""")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------
+                            | Id | Operation          | Table  | Workers |
+                            ----------------------------------------------
+                            |  0 | Sort               |        |       1 |
+                            |  1 | └─Projection       |        |       1 |
+                            |  2 |   └─Cached Window  |        |       1 |
+                            |  3 |     └─Group By     |        |       1 |
+                            |* 4 |       └─Table Scan | trades |       1 |
+                            ----------------------------------------------
+
+                              0 - keys: [rank1]
+                              1 - columns: [symbol, price, count, 100 * rank AS rank1]
+                              2 - functions: [rank()]
+                                  partition by: [symbol]
+                                  order by: [price]
+                                  frame: range between unbounded preceding and current row
+                              3 - keys: [symbol, price]
+                                  values: [count()]
+                              4 - filter: symbol = 'EURUSD'
+                            """)
                     .assertsPlan("""
                             Encode sort light
                               keys: [rank1]

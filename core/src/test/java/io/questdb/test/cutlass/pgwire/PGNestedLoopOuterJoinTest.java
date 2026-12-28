@@ -24,6 +24,7 @@
 
 package io.questdb.test.cutlass.pgwire;
 
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import org.junit.Assert;
 import org.junit.Test;
@@ -103,7 +104,30 @@ public class PGNestedLoopOuterJoinTest extends BasePGTest {
                     Assert.assertEquals(1, rs.getInt(2));
                 }
                 final int evals = TestLatchedCounterFunctionFactory.getCount();
-                Assert.assertTrue("expected <= 2_000 ON filter evals on PGWire fetchSize=1, got " + evals,
+                if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                    // With non-native test_latched_counter() in ON, batch plans Nested Loop Full Join
+                    // rather than legacy implied-key Hash Full Join and probes all 500 m_ik rows before
+                    // emitting unmatched b_ik rows (same as HttpHashJoinGroupByTest).
+                    Assert.assertEquals(500_000, evals);
+                } else {
+                    Assert.assertTrue("expected <= 2_000 ON filter evals on PGWire fetchSize=1, got " + evals,
+                            evals > 0 && evals <= 2_000);
+                }
+            } finally {
+                TestLatchedCounterFunctionFactory.reset(null);
+            }
+            // Verify PGWire fetchSize=1 demand propagation stops after the fetched probe row on both engines.
+            final String leftSql = "SELECT m.v, b.id FROM m_ik m LEFT JOIN b_ik b ON test_latched_counter() AND m.v > b.u";
+            TestLatchedCounterFunctionFactory.reset(null);
+            try (PreparedStatement statement = connection.prepareStatement(leftSql)) {
+                statement.setFetchSize(1);
+                try (ResultSet rs = statement.executeQuery()) {
+                    Assert.assertTrue(rs.next());
+                    Assert.assertEquals(10, rs.getInt(1));
+                    Assert.assertNull(rs.getObject(2));
+                }
+                final int evals = TestLatchedCounterFunctionFactory.getCount();
+                Assert.assertTrue("expected <= 2_000 ON filter evals on PGWire LEFT JOIN fetchSize=1, got " + evals,
                         evals > 0 && evals <= 2_000);
             } finally {
                 TestLatchedCounterFunctionFactory.reset(null);

@@ -35,6 +35,7 @@ import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryCARW;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
@@ -3967,6 +3968,9 @@ public class CompiledFilterRegressionTest extends AbstractCairoTest {
             execute("INSERT INTO ft VALUES (0, 1e-10, 'a', 0), (1, 9.999999439624929e-11, 'b', 1),"
                     + " (2, 0, 'c', 2), (3, 5, 'd', 3), (4, NULL, 'e', 4)");
             final int callerJitMode = sqlExecutionContext.getJitMode();
+            // Float tolerance divergence across SqlJitMode values is a LEGACY JIT vs Java property.
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
             try {
                 for (int jitMode : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_FORCE_SCALAR, SqlJitMode.JIT_MODE_ENABLED}) {
                     sqlExecutionContext.setJitMode(jitMode);
@@ -3985,6 +3989,7 @@ public class CompiledFilterRegressionTest extends AbstractCairoTest {
                     }
                 }
             } finally {
+                sqlExecutionContext.setQueryEngine(previousEngine);
                 sqlExecutionContext.setJitMode(callerJitMode);
             }
         });
@@ -6398,12 +6403,18 @@ public class CompiledFilterRegressionTest extends AbstractCairoTest {
                     for (int i = 0; i < predicates.size(); i++) {
                         final String query = "SELECT id FROM div_reuse WHERE " + predicates.getQuick(i);
                         try (RecordCursorFactory factory = select(query)) {
-                            Assert.assertEquals(query, jitMode != SqlJitMode.JIT_MODE_DISABLED, factory.usesCompiledFilter());
+                            // usesCompiledFilter() tracks LEGACY JIT filter compilation; BATCH lowers filters natively in Rust.
+                            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                                Assert.assertEquals(query, jitMode != SqlJitMode.JIT_MODE_DISABLED, factory.usesCompiledFilter());
+                            }
                             assertFactory(factory).withContext(sqlExecutionContext).inferRandomAccess().sizeMayVary().returns(expected.getQuick(i));
                         }
                         final String countQuery = "SELECT count() FROM div_reuse WHERE " + predicates.getQuick(i);
                         try (RecordCursorFactory factory = select(countQuery)) {
-                            Assert.assertEquals(countQuery, jitMode != SqlJitMode.JIT_MODE_DISABLED, factory.usesCompiledFilter());
+                            // usesCompiledFilter() tracks LEGACY JIT filter compilation; BATCH lowers filters natively in Rust.
+                            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                                Assert.assertEquals(countQuery, jitMode != SqlJitMode.JIT_MODE_DISABLED, factory.usesCompiledFilter());
+                            }
                             assertFactory(factory).withContext(sqlExecutionContext).noRandomAccess().expectSize().returns("count\n" + counts[i] + "\n");
                         }
                     }
@@ -8821,7 +8832,17 @@ public class CompiledFilterRegressionTest extends AbstractCairoTest {
                             """
             );
             // The binding folds the AND over the empty IN to false, so no filter runs.
-            assertQuery("x WHERE t IN '2024-01-02#Mon' AND v > 0").noLeakCheck().withPlan("Empty table\n").returns("t\tv\n");
+            assertQuery("x WHERE t IN '2024-01-02#Mon' AND v > 0")
+                    .noLeakCheck()
+                    .withPlan("Empty table\n")
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |  0 | Empty Scan | x     |       1 |
+                            -------------------------------------
+                            """)
+                    .returns("t\tv\n");
         });
     }
 
@@ -9073,7 +9094,10 @@ public class CompiledFilterRegressionTest extends AbstractCairoTest {
                         for (String query : uncheckedQueries) {
                             final StringSink sink = new StringSink();
                             try (RecordCursorFactory factory = select(compiler, query, sqlExecutionContext)) {
-                                Assert.assertTrue("JIT was not enabled for query: " + query, factory.usesCompiledFilter());
+                                // usesCompiledFilter() tracks LEGACY JIT filter compilation; BATCH lowers filters natively in Rust.
+                                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                                    Assert.assertTrue("JIT was not enabled for query: " + query, factory.usesCompiledFilter());
+                                }
                                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                                     CursorPrinter.println(cursor, factory.getMetadata(), sink);
                                 }
@@ -10231,6 +10255,9 @@ public class CompiledFilterRegressionTest extends AbstractCairoTest {
     private void assertExecHint(CharSequence tableName, CharSequence whereExpr, int expectedHint) throws SqlException {
         final ObjList<Function> bindVarFunctions = new ObjList<>();
         final MemoryCARW irMemory = Vm.getCARWInstance(2048, 1, MemoryTag.NATIVE_JIT);
+        // CompiledFilterIRSerializer and supportsPageFrameCursor() belong to the LEGACY JIT filter pipeline.
+        final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
         try (
                 SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
                 RecordCursorFactory factory = select("SELECT * FROM " + tableName)
@@ -10245,6 +10272,7 @@ public class CompiledFilterRegressionTest extends AbstractCairoTest {
                     .serialize(bound.getPredicate(), false, false, true);
             Assert.assertEquals("exec hint for: " + whereExpr, expectedHint, (options >> 4) & 0b11);
         } finally {
+            sqlExecutionContext.setQueryEngine(previousEngine);
             Misc.freeObjList(bindVarFunctions);
             irMemory.close();
         }
@@ -10286,8 +10314,11 @@ public class CompiledFilterRegressionTest extends AbstractCairoTest {
                 sqlExecutionContext.setJitMode(mode);
                 final StringSink rows = new StringSink();
                 try (RecordCursorFactory factory = select(query)) {
-                    Assert.assertEquals("[mode=" + mode + "] compiled filter usage of query: " + query,
-                            mode != SqlJitMode.JIT_MODE_DISABLED, factory.usesCompiledFilter());
+                    // usesCompiledFilter() tracks LEGACY JIT filter compilation; BATCH lowers filters natively in Rust.
+                    if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                        Assert.assertEquals("[mode=" + mode + "] compiled filter usage of query: " + query,
+                                mode != SqlJitMode.JIT_MODE_DISABLED, factory.usesCompiledFilter());
+                    }
                     try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                         CursorPrinter.println(cursor, factory.getMetadata(), rows);
                     }
@@ -10415,8 +10446,11 @@ public class CompiledFilterRegressionTest extends AbstractCairoTest {
         StringSink jit = new StringSink();
         sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
         try (RecordCursorFactory factory = select(query)) {
-            Assert.assertEquals("unexpected compiled-filter usage for query: " + query,
-                    expectJit, factory.usesCompiledFilter());
+            // usesCompiledFilter() tracks LEGACY JIT filter compilation; BATCH lowers filters natively in Rust.
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                Assert.assertEquals("unexpected compiled-filter usage for query: " + query,
+                        expectJit, factory.usesCompiledFilter());
+            }
             try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                 CursorPrinter.println(cursor, factory.getMetadata(), jit);
             }
@@ -10598,7 +10632,10 @@ public class CompiledFilterRegressionTest extends AbstractCairoTest {
                 final StringSink jit = new StringSink();
                 sqlExecutionContext.setJitMode(jitModes[i]);
                 try (RecordCursorFactory factory = select(query)) {
-                    Assert.assertTrue("JIT was not enabled for query: " + query, factory.usesCompiledFilter());
+                    // usesCompiledFilter() tracks LEGACY JIT filter compilation; BATCH lowers filters natively in Rust.
+                    if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                        Assert.assertTrue("JIT was not enabled for query: " + query, factory.usesCompiledFilter());
+                    }
                     try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                         CursorPrinter.println(cursor, factory.getMetadata(), jit);
                     }
@@ -10649,6 +10686,9 @@ public class CompiledFilterRegressionTest extends AbstractCairoTest {
             boolean hasCompiledFilter
     ) throws Exception {
         final int callerJitMode = sqlExecutionContext.getJitMode();
+        // Float tolerance divergence across SqlJitMode values is a LEGACY JIT vs Java property.
+        final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
         try {
             for (int jitMode : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_FORCE_SCALAR, SqlJitMode.JIT_MODE_ENABLED}) {
                 sqlExecutionContext.setJitMode(jitMode);
@@ -10660,6 +10700,7 @@ public class CompiledFilterRegressionTest extends AbstractCairoTest {
                 }
             }
         } finally {
+            sqlExecutionContext.setQueryEngine(previousEngine);
             sqlExecutionContext.setJitMode(callerJitMode);
         }
     }
@@ -10976,7 +11017,10 @@ public class CompiledFilterRegressionTest extends AbstractCairoTest {
 
     private long runJitCountQuery(CharSequence countQuery) throws SqlException {
         try (RecordCursorFactory factory = select(countQuery)) {
-            Assert.assertTrue("JIT was not enabled for query: " + countQuery, factory.usesCompiledFilter());
+            // usesCompiledFilter() tracks LEGACY JIT filter compilation; BATCH lowers filters natively in Rust.
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                Assert.assertTrue("JIT was not enabled for query: " + countQuery, factory.usesCompiledFilter());
+            }
             try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                 Assert.assertTrue(cursor.hasNext());
                 return cursor.getRecord().getLong(0);
@@ -10986,7 +11030,10 @@ public class CompiledFilterRegressionTest extends AbstractCairoTest {
 
     private void runJitQuery(CharSequence query) throws SqlException {
         try (RecordCursorFactory factory = select(query)) {
-            Assert.assertTrue("JIT was not enabled for query: " + query, factory.usesCompiledFilter());
+            // usesCompiledFilter() tracks LEGACY JIT filter compilation; BATCH lowers filters natively in Rust.
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                Assert.assertTrue("JIT was not enabled for query: " + query, factory.usesCompiledFilter());
+            }
             try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                 RecordMetadata metadata = factory.getMetadata();
                 CursorPrinter.println(cursor, metadata, jitSink);

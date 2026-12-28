@@ -74,7 +74,7 @@ fn resolve(
         (false, false) => pad::<Utf16, false>,
         (false, true) => pad::<Utf8, false>,
     };
-    let kernel = Kernel::new(if is_left { "LPAD" } else { "RPAD" }, run, true);
+    let kernel = Kernel::new(run, true);
     // Java reads the fill of a constant VARCHAR before the length
     let is_reversed = is_utf8 && has_fill && is_constant(raw, cx, 0)? && !is_constant(raw, cx, 2)?;
     Ok(Some(if is_reversed {

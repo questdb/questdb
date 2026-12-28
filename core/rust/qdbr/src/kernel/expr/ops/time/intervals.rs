@@ -41,7 +41,7 @@
 
 use std::ops::Range;
 use std::simd::cmp::{SimdOrd, SimdPartialEq, SimdPartialOrd};
-use std::simd::num::SimdUint;
+use std::simd::num::{SimdInt, SimdUint};
 use std::simd::{Mask, Select};
 
 use crate::allocator::{AcVec, QdbAllocator};
@@ -52,6 +52,7 @@ use crate::kernel::expr::ops::kernels::{
     boolean, gather, is_true, lanes, map1, map2, scatter, splat, try_map1, Operand, ALL_LANES,
     LANES, V,
 };
+use crate::kernel::expr::ops::ranges::{self, Integers};
 use crate::kernel::expr::ops::text::text_arg;
 use crate::kernel::expr::ops::time::calendar::{Micros, Nanos, LONG_NULL};
 use crate::kernel::expr::ops::time::locale::{locale, ENGLISH};
@@ -239,22 +240,105 @@ fn is_instant(ty: SqlType) -> bool {
     matches!(ty.tag(), tag::DATE | tag::TIMESTAMP)
 }
 
-/// [`Mode::CompareOnce`].
+/// An INTERVAL of microseconds in nanoseconds, and [`Mode::CompareOnce`].
 fn conversion(source: SqlType, conversion: Conversion) -> Option<Op> {
     let Conversion { target, mode } = conversion;
+    if source.tag() == tag::INTERVAL && mode == Mode::Cast {
+        let bounds = (bound_type(source)?, bound_type(target)?);
+        let is_widening = bounds == (SqlType::TIMESTAMP_MICRO, SqlType::TIMESTAMP_NANO);
+        return is_widening.then_some(Op::Kernel(Kernel::new(widen, true)));
+    }
     if mode != Mode::CompareOnce || !is_instant(source) || !is_instant(target) {
         return None;
     }
-    Some(Op::Prepared(Preparer {
-        name: "COMPARED_INSTANT",
-        prepare: |cx, args| {
+    Some(Op::Prepared(Preparer::new(
+        |cx, args| {
             let instant = args.get(0)?.first::<i64>()?;
             let compared = rescale(instant, source_type(cx.imms)?, cx.ty)?;
             Ok(Prepared::new(Shared(compared), cx.allocator)?)
         },
-        setup: SetupArgs::at(0),
-        can_fail: false,
-    }))
+        SetupArgs::at(0),
+    )))
+}
+
+/// An INTERVAL of microseconds in nanoseconds, each bound as the instant it is.
+fn widen(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
+    let widened = |[first, last]: [u64; 2]| -> Result<[u64; 2], RowError> {
+        let bound = |instant: u64| {
+            rescale(
+                instant as i64,
+                SqlType::TIMESTAMP_MICRO,
+                SqlType::TIMESTAMP_NANO,
+            )
+        };
+        Ok([bound(first)? as u64, bound(last)? as u64])
+    };
+    let ranges = args.get(0)?.per_row::<[u64; 2]>(cx.rows)?;
+    let (sel, failures) = (cx.sel, &mut *cx.failures);
+    if let PerRow::Shared(range) = ranges {
+        return match widened(range) {
+            Ok(range) => out.set_scalar(range),
+            Err(error) => {
+                out.set_scalar(NULL_INTERVAL)?;
+                sel.try_for_each(|row| failures.fail(row, error))
+            }
+        };
+    }
+    let values = out.dense::<[u64; 2]>(cx.rows)?;
+    if let (Sel::All(_), PerRow::Each(ranges)) = (sel, &ranges) {
+        let task = Widen {
+            from: ranges.as_flattened(),
+            to: values.as_flattened_mut(),
+        };
+        if dispatch(cx.tier, task) {
+            return Ok(());
+        }
+    }
+    sel.try_for_each(|row| match widened(ranges.at(row)) {
+        Ok(range) => {
+            values[row] = range;
+            Ok(())
+        }
+        Err(error) => failures.fail(row, error),
+    })
+}
+
+/// Converts instants from microseconds to nanoseconds, NULL to NULL, and
+/// returns whether each fits.
+struct Widen<'a> {
+    from: &'a [u64],
+    to: &'a mut [u64],
+}
+
+impl SimdTask for Widen<'_> {
+    type Output = bool;
+
+    #[inline(always)]
+    fn run<S: Isa>(self, _: S) -> bool {
+        let nanos = |instants: V<i64>| {
+            let is_null = instants.simd_eq(splat(LONG_NULL));
+            let fits = instants.simd_ge(splat(i64::MIN / MICRO))
+                & instants.simd_le(splat(i64::MAX / MICRO));
+            (
+                is_null.select(instants, instants * splat(MICRO)),
+                is_null | fits,
+            )
+        };
+        let mut all_fit = Mask::splat(true);
+        let (from, from_rest) = self.from.as_chunks::<LANES>();
+        let (to, to_rest) = self.to.as_chunks_mut::<LANES>();
+        for (from, to) in from.iter().zip(to) {
+            let (value, fits) = nanos(V::from_array(*from).cast());
+            *to = value.cast().to_array();
+            all_fit &= fits;
+        }
+        // the lanes past the end are zeros, which fit
+        let mut last = [0; LANES];
+        last[..from_rest.len()].copy_from_slice(from_rest);
+        let (value, fits) = nanos(V::from_array(last).cast());
+        to_rest.copy_from_slice(&value.cast().to_array()[..from_rest.len()]);
+        (all_fit & fits).all()
+    }
 }
 
 /// EQ_INTERVAL of two intervals of one type.
@@ -316,6 +400,17 @@ fn between<const WIDENS: bool>(cx: &mut Cx, args: &Args, out: &mut Vector) -> Ke
         // any row has them
         let (rows, enable) = lanes(&[0]);
         let (first, second) = (a.gather(rows, enable), b.gather(rows, enable));
+        if (first.1 & second.1).test(0) {
+            let (low, high) = bounds(first.0, second.0);
+            let ([low, ..], [high, ..]) = (low.to_array(), high.to_array());
+            return ranges::is_between(
+                cx,
+                instants,
+                Integers::Long,
+                [low, high].map(i128::from),
+                out,
+            );
+        }
         return try_map1(
             cx,
             instants,
@@ -339,6 +434,19 @@ fn between<const WIDENS: bool>(cx: &mut Cx, args: &Args, out: &mut Vector) -> Ke
             )
         },
         |rows, enable| Ok(error(rows, enable)),
+    )
+}
+
+/// The first and the last instant between the endpoints. No instant is as late as
+/// the first one and as early as the last one where an endpoint is NULL, and NULL
+/// is before all of the first ones.
+#[inline(always)]
+fn bounds(a: (V<i64>, V<i64>), b: (V<i64>, V<i64>)) -> (V<i64>, V<i64>) {
+    let null = splat(LONG_NULL);
+    let has_none = a.0.simd_eq(null) | b.0.simd_eq(null);
+    (
+        has_none.select(splat(i64::MAX), a.0.simd_min(b.0)),
+        has_none.select(null, a.1.simd_max(b.1)),
     )
 }
 
@@ -909,8 +1017,7 @@ fn resolve(
     let negated = raw.flags & flags::NEGATED != 0;
     let ty = |index| cx.arg_type(raw, index);
     let is_interval = |ty: SqlType| ty.tag() == tag::INTERVAL;
-    let kernel = |name, run: KernelFn, can_fail| Kernel::new(name, run, can_fail);
-    let op = |name, run: KernelFn, can_fail| Ok(Some(Op::Kernel(kernel(name, run, can_fail))));
+    let op = |run: KernelFn, can_fail| Ok(Some(Op::Kernel(Kernel::new(run, can_fail))));
     match (raw.name, raw.args.len()) {
         ("EQ_TEMPORAL", 2) if raw.imms.len() > 2 => {
             let target = SqlType::of(imm(raw.imms, 2)? as i32);
@@ -920,7 +1027,6 @@ fn resolve(
                 }
             }
             op(
-                "EQ_TEMPORAL",
                 if negated {
                     equal::<true>
                 } else {
@@ -930,43 +1036,49 @@ fn resolve(
             )
         }
         ("EQ_INTERVAL", 2) => {
-            let (a, b) = (ty(0)?, ty(1)?);
+            // an untyped NULL is the NULL interval of the other argument's type
+            let (a, b) = match (ty(0)?, ty(1)?) {
+                (a, SqlType::NULL) => (a, a),
+                (SqlType::NULL, b) => (b, b),
+                types => types,
+            };
             if a != b {
                 // no two intervals of different types are equal
                 let mut value = [0; 32];
                 value[0] = negated as u8;
-                return Ok(Some(Op::Fixed { value }));
+                return Ok(Some(cx.fixed(value)?));
             }
             if !is_interval(a) {
                 return Ok(None);
+            }
+            for index in 0..2 {
+                convert_arg(raw, cx, index, a, Mode::Implicit, conversions)?;
             }
             let run = if negated {
                 equal_intervals::<true>
             } else {
                 equal_intervals::<false>
             };
-            op("EQ_INTERVAL", run, false)
+            op(run, false)
         }
-        ("INTERVAL_START", 1) if is_interval(ty(0)?) => op("INTERVAL_START", bound::<false>, false),
-        ("INTERVAL_END", 1) if is_interval(ty(0)?) => op("INTERVAL_END", bound::<true>, false),
+        ("INTERVAL_START", 1) if is_interval(ty(0)?) => op(bound::<false>, false),
+        ("INTERVAL_END", 1) if is_interval(ty(0)?) => op(bound::<true>, false),
         ("INT_INTERVAL", 1 | 2) => {
             for index in 0..raw.args.len() {
                 convert_arg(raw, cx, index, SqlType::INT, Mode::Implicit, conversions)?;
             }
-            op("INT_INTERVAL", int_interval, false)
+            op(int_interval, false)
         }
         ("INTERVAL", 2) => {
             timestamp_arg(raw, cx, 0, conversions)?;
             timestamp_arg(raw, cx, 1, conversions)?;
             if cx.arg(raw, 0)?.scope.max(cx.arg(raw, 1)?.scope) == Scope::Row {
-                return op("INTERVAL", interval, true);
+                return op(interval, true);
             }
-            Ok(Some(Op::Prepared(Preparer {
-                name: "INTERVAL",
-                prepare: prepare_interval,
-                setup: SetupArgs::from(0),
-                can_fail: false,
-            })))
+            Ok(Some(Op::Prepared(Preparer::new(
+                prepare_interval,
+                SetupArgs::from(0),
+            ))))
         }
         ("DAY_INTERVAL", count @ (1 | 2)) if raw.imms.len() > count => {
             let Some(precision) = bound_type(raw.ty) else {
@@ -982,7 +1094,7 @@ fn resolve(
             } else {
                 day_interval::<Micros>
             };
-            op("DAY_INTERVAL", run, false)
+            op(run, false)
         }
         ("BETWEEN", 3) => {
             let key = timestamp_arg(raw, cx, 0, conversions)?;
@@ -990,6 +1102,11 @@ fn resolve(
             for index in 1..3 {
                 let endpoint = ty(index)?;
                 if is_interval(endpoint) {
+                    continue;
+                }
+                if endpoint == SqlType::DATE && key.is_timestamp_nano() {
+                    // a DATE the nanoseconds cannot hold fails as a DATE, not as its microseconds
+                    convert_arg(raw, cx, index, key, Mode::Compare, conversions)?;
                     continue;
                 }
                 let is_timed = endpoint.timestamp_type() != SqlType::UNDEFINED;
@@ -1006,19 +1123,17 @@ fn resolve(
             } else {
                 between::<false>
             };
-            let kernel = kernel("BETWEEN", run, widens_any);
+            let kernel = Kernel::new(run, widens_any);
             Ok(Some(Op::Staged {
                 kernel,
-                staging: Staging { operand: one_by_one, keep: keep_bounded },
+                staging: &Staging { operand: one_by_one, keep: keep_bounded },
             }))
         }
-        ("IN_TIMESTAMP" | "IN_TIMESTAMP_INTERVAL", 1) => {
-            Ok(Some(Op::Fixed { value: Default::default() }))
-        }
+        ("IN_TIMESTAMP" | "IN_TIMESTAMP_INTERVAL", 1) => Ok(Some(cx.fixed(Default::default())?)),
         ("IN_INTERVAL", 2) if is_interval(ty(1)?) => {
             timestamp_arg(raw, cx, 0, conversions)?;
             Ok(Some(Op::Guarded {
-                kernel: kernel("IN_INTERVAL", in_interval, true),
+                kernel: Kernel::new(in_interval, true),
                 first: 0,
                 guard: keep_present::<{ tag::TIMESTAMP as i32 }>,
             }))
@@ -1031,12 +1146,10 @@ fn resolve(
                     return Ok(None);
                 }
             }
-            Ok(Some(Op::Prepared(Preparer {
-                name: "IN_RANGES",
-                prepare: prepare_ranges,
-                setup: SetupArgs::from(1),
-                can_fail: false,
-            })))
+            Ok(Some(Op::Prepared(Preparer::new(
+                prepare_ranges,
+                SetupArgs::from(1),
+            ))))
         }
         ("IN_ELEMENTS", 2..) => {
             let key = timestamp_arg(raw, cx, 0, conversions)?;
@@ -1055,10 +1168,10 @@ fn resolve(
                     }
                 }
             }
-            let kernel = kernel("IN_ELEMENTS", in_elements, false);
+            let kernel = Kernel::new(in_elements, false);
             Ok(Some(Op::Staged {
                 kernel,
-                staging: Staging { operand: one_by_one, keep: keep_unfound },
+                staging: &Staging { operand: one_by_one, keep: keep_unfound },
             }))
         }
         _ => Ok(None),

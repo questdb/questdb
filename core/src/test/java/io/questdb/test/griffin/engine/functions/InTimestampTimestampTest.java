@@ -950,6 +950,7 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
                                         + " IN '2024-03-11' ORDER BY id";
                                 assertQuery(union).noLeakCheck().sizeMayVary()
                                         .withPlanContaining("Frame forward scan on: x")
+                                        .withBatchPlanContaining("Table Scan", "filter:")
                                         .returns(ids(listIds[i] + ",4", parameterId, false));
                                 assertSqlCursors(union.replace("$1", literal), union);
                             }

@@ -1,5 +1,6 @@
 use std::convert::TryInto;
 use std::io::Cursor;
+use std::ops::Range;
 
 use crate::compression::Compression;
 use crate::error::{Error, Result};
@@ -8,6 +9,7 @@ use crate::page::{DataPageHeader, PageType, ParquetPageHeader};
 use crate::parquet_bridge::DataPageHeaderExt;
 use crate::parquet_bridge::Encoding;
 use parquet_format_safe::thrift::protocol::TCompactInputProtocol;
+use parquet_format_safe::thrift::{Error as ThriftError, TransportErrorKind};
 
 use super::reader::get_page_header;
 
@@ -104,13 +106,72 @@ impl<'a> SlicePageReader<'a> {
         })
     }
 
+    /// The offset in the data past the last page that was read.
+    pub fn offset(&self) -> usize {
+        self.offset
+    }
+
+    /// Parses one page header from `ready` (the initialized prefix starting at the current chunk
+    /// offset) while verifying the full page fits within `remaining` bytes of the chunk.
+    ///
+    /// Returns `Ok(None)` only when `ready` ends mid-Thrift-header before `remaining` (caller
+    /// must read more bytes). Any structural header error returns `Err(_)` immediately. When the
+    /// page body lies wholly inside `ready`, the returned page buffer slices `ready`; otherwise
+    /// the buffer is `&[]` so unread/uninitialized bytes are never materialized as `&[u8]`. The
+    /// range tells where the body lies, from the start of the header on.
+    pub fn read_header_within(
+        ready: &'a [u8],
+        remaining: usize,
+        compression: Compression,
+        descriptor: &Descriptor,
+        max_page_size: usize,
+    ) -> Result<Option<(SlicedPage<'a>, Range<usize>)>> {
+        if ready.is_empty() && remaining > 0 {
+            return Ok(None);
+        }
+        let mut cursor = Cursor::new(ready);
+        let page_header = {
+            let mut prot = TCompactInputProtocol::new(&mut cursor, max_page_size);
+            match ParquetPageHeader::read_from_in_protocol(&mut prot) {
+                Ok(header) => header,
+                Err(ThriftError::Transport(ref transport))
+                    if transport.kind == TransportErrorKind::EndOfFile
+                        && ready.len() < remaining =>
+                {
+                    return Ok(None);
+                }
+                Err(err) => return Err(err.into()),
+            }
+        };
+        let header_size = cursor.position() as usize;
+        let _ = get_page_header(&page_header)?;
+        let read_size: usize = page_header.compressed_page_size.try_into()?;
+        if read_size > max_page_size {
+            return Err(Error::WouldOverAllocate);
+        }
+        let total_size = header_size.checked_add(read_size).ok_or_else(|| {
+            Error::oos("The page header reported the wrong page size".to_string())
+        })?;
+        if total_size > remaining {
+            return Err(Error::oos(
+                "The page header reported the wrong page size".to_string(),
+            ));
+        }
+        let page_data = if total_size <= ready.len() {
+            &ready[header_size..total_size]
+        } else {
+            &[]
+        };
+        let page = Self::build_page(page_header, page_data, compression, descriptor)?;
+        Ok(Some((page, header_size..total_size)))
+    }
+
     fn read_next(&mut self) -> Result<Option<SlicedPage<'a>>> {
         if self.seen_num_values >= self.total_num_values {
             return Ok(None);
         }
 
-        let remaining = &self.data[self.offset..self.end];
-        let mut cursor = Cursor::new(remaining);
+        let mut cursor = Cursor::new(&self.data[self.offset..self.end]);
         let page_header = {
             let mut prot = TCompactInputProtocol::new(&mut cursor, self.max_page_size);
             ParquetPageHeader::read_from_in_protocol(&mut prot)?
@@ -127,15 +188,32 @@ impl<'a> SlicePageReader<'a> {
             return Err(Error::WouldOverAllocate);
         }
 
-        if self.offset + read_size > self.end {
+        let page_end = self.offset.checked_add(read_size).ok_or_else(|| {
+            Error::oos("The page header reported the wrong page size".to_string())
+        })?;
+        if page_end > self.end {
             return Err(Error::oos(
                 "The page header reported the wrong page size".to_string(),
             ));
         }
 
-        let page_data = &self.data[self.offset..self.offset + read_size];
-        self.offset += read_size;
+        let page_data = &self.data[self.offset..page_end];
+        self.offset = page_end;
 
+        Ok(Some(Self::build_page(
+            page_header,
+            page_data,
+            self.compression,
+            &self.descriptor,
+        )?))
+    }
+
+    fn build_page(
+        page_header: ParquetPageHeader,
+        page_data: &'a [u8],
+        compression: Compression,
+        descriptor: &Descriptor,
+    ) -> Result<SlicedPage<'a>> {
         let type_: PageType = page_header.type_.try_into()?;
         let uncompressed_page_size: usize = page_header.uncompressed_page_size.try_into()?;
 
@@ -149,13 +227,13 @@ impl<'a> SlicePageReader<'a> {
                     })?;
                 let is_sorted = dict_header.is_sorted.unwrap_or(false);
 
-                Ok(Some(SlicedPage::Dict(SlicedDictPage {
+                Ok(SlicedPage::Dict(SlicedDictPage {
                     buffer: page_data,
-                    compression: self.compression,
+                    compression,
                     uncompressed_size: uncompressed_page_size,
                     num_values: dict_header.num_values.try_into()?,
                     is_sorted,
-                })))
+                }))
             }
             PageType::DataPage => {
                 let header = page_header.data_page_header.ok_or_else(|| {
@@ -167,13 +245,13 @@ impl<'a> SlicePageReader<'a> {
                 let _: Encoding = header.repetition_level_encoding.try_into()?;
                 let _: Encoding = header.definition_level_encoding.try_into()?;
 
-                Ok(Some(SlicedPage::Data(SlicedDataPage {
+                Ok(SlicedPage::Data(SlicedDataPage {
                     header: DataPageHeader::V1(header),
                     buffer: page_data,
-                    compression: self.compression,
+                    compression,
                     uncompressed_size: uncompressed_page_size,
-                    descriptor: self.descriptor.clone(),
-                })))
+                    descriptor: descriptor.clone(),
+                }))
             }
             PageType::DataPageV2 => {
                 let header = page_header.data_page_header_v2.ok_or_else(|| {
@@ -183,13 +261,13 @@ impl<'a> SlicePageReader<'a> {
                 })?;
                 let _: Encoding = header.encoding.try_into()?;
 
-                Ok(Some(SlicedPage::Data(SlicedDataPage {
+                Ok(SlicedPage::Data(SlicedDataPage {
                     header: DataPageHeader::V2(header),
                     buffer: page_data,
-                    compression: self.compression,
+                    compression,
                     uncompressed_size: uncompressed_page_size,
-                    descriptor: self.descriptor.clone(),
-                })))
+                    descriptor: descriptor.clone(),
+                }))
             }
         }
     }

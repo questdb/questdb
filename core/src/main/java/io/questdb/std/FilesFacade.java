@@ -224,6 +224,22 @@ public interface FilesFacade {
 
     long getPageSize();
 
+    /**
+     * Returns the {@code POSIX_MADV_DONTNEED} advice constant for this facade, or {@code -1}
+     * when unsupported on the current platform.
+     */
+    default int getPosixMadvDontneed() {
+        return Files.POSIX_MADV_DONTNEED;
+    }
+
+    /**
+     * Returns the {@code POSIX_MADV_SEQUENTIAL} advice constant for this facade, or {@code -1}
+     * when unsupported on the current platform.
+     */
+    default int getPosixMadvSequential() {
+        return Files.POSIX_MADV_SEQUENTIAL;
+    }
+
     int hardLink(LPSZ src, LPSZ hardLink);
 
     int hardLinkDirRecursive(Path src, Path dst, int dirMode);
@@ -235,6 +251,14 @@ public interface FilesFacade {
     boolean isDirOrSoftLinkDirNoDots(Path path, int rootLen, long pUtf8NameZ, int type);
 
     boolean isDirOrSoftLinkDirNoDots(Path path, int rootLen, long pUtf8NameZ, int type, MutableUtf8Sink nameSink);
+
+    /**
+     * Returns whether {@link #madviseHugePage(long, long)} is supported on this facade.
+     * Defaults to {@code Files.MADV_HUGEPAGE > 0} (true on Linux, false on other platforms).
+     */
+    default boolean isMadviseHugePageSupported() {
+        return Files.MADV_HUGEPAGE > 0;
+    }
 
     boolean isRestrictedFileSystem();
 
@@ -249,6 +273,15 @@ public interface FilesFacade {
     int lock(long fd);
 
     void madvise(long address, long len, int advise);
+
+    /**
+     * Hints to the OS that {@code [address, address + len)} is a good candidate for Transparent
+     * Huge Pages ({@code MADV_HUGEPAGE}), see {@link Files#madviseHugePage(long, long)}. Safe on
+     * shared {@link MmapCache} mappings.
+     */
+    default void madviseHugePage(long address, long len) {
+        Files.madviseHugePage(address, len);
+    }
 
     int mkdir(LPSZ path, int mode);
 

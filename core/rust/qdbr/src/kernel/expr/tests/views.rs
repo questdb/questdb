@@ -266,12 +266,9 @@ fn constants_and_slots_tell_empty_from_null() {
         w.root(null);
         let bind = w.bind(0, ty);
         w.root(bind);
-        let mut state = state(&w, &tas);
+        let mut state = slotted(&w, &tas);
         for value in [None, Some(&b""[..]), Some(&long), Some(&b"ab"[..]), None] {
-            // the state keeps a copy: the value goes before the evaluation
-            state
-                .set_bind(0, value.map(<[u8]>::to_vec).as_deref())
-                .unwrap();
+            state.bind_value(0, value);
             assert_eq!(
                 run(&mut state, &[], 2),
                 [
@@ -286,35 +283,33 @@ fn constants_and_slots_tell_empty_from_null() {
 }
 
 #[test]
-fn slots_reject_what_the_program_does_not_declare() {
+fn slots_hold_what_the_program_reads() {
     let tas = TestAllocatorState::new();
     let mut w = Writer::default();
     let bind = w.bind(1, SqlType::INT);
     w.root(bind);
-    let mut s = state(&w, &tas);
+    let mut s = slotted(&w, &tas);
     assert_eq!(run_error(&mut s, &[], 1), "slot 1 has received no value");
-    let mut set = |slot, value: &[u8]| s.set_bind(slot, Some(value)).unwrap_err().to_string();
-    assert_eq!(set(0, &[0; 4]), "the program reads no slot 0");
-    assert_eq!(set(2, &[0; 4]), "the program reads no slot 2");
-    assert_eq!(set(1, &[0; 8]), "slot 1 holds a INT of 4 bytes, not 8");
-    let ints = [1i32];
-    // SAFETY: the column outlives the call.
-    let error = unsafe { s.set_bind_list(1, &fixed(SqlType::INT, &ints), 1) }.unwrap_err();
-    assert_eq!(error.message(), "slot 1 holds one INT, not a list");
-    s.set_bind(1, None).unwrap();
+    // a slot past it does not give it one
+    s.bind(2, SlotDesc::default());
+    assert_eq!(run_error(&mut s, &[], 1), "slot 1 has received no value");
+    let longs = [1i64];
+    let values = ColumnDesc { identity_step: 0, ..fixed(SqlType::LONG, &longs) };
+    s.bind(1, SlotDesc { values, count: 1, ..SlotDesc::default() });
+    assert_eq!(
+        run_error(&mut s, &[], 1),
+        "column 1 is a LONG, the program reads a INT"
+    );
+    let values = ColumnDesc { error_count: 1, ..values };
+    s.bind(1, SlotDesc { values, count: 1, ..SlotDesc::default() });
+    assert_eq!(run_error(&mut s, &[], 1), "slot 1 holds 1 errors");
+    s.bind_value(1, None);
     assert_eq!(evaluate::<i32>(&mut s, &[], 1), [[INT_NULL]]);
-
-    // two instructions that read one slot declare the same
-    let mut w = Writer::default();
-    for ty in [SqlType::INT, SqlType::LONG] {
-        let bind = w.bind(0, ty);
-        w.root(bind);
-    }
-    assert_eq!(parse_error(&w, &tas), "slot 0 holds both a INT and a LONG");
-    let mut w = Writer::default();
-    let bind = w.bind(u32::MAX, SqlType::INT);
-    w.root(bind);
-    assert!(parse_error(&w, &tas).contains("exceeds the 65535 slots"));
+    s.bind_value(1, Some(&7i32.to_le_bytes()));
+    assert_eq!(evaluate::<i32>(&mut s, &[], 3), [[7; 3]]);
+    // the next execution has no slots before it receives some
+    s.renew(&mut Excess::new(0));
+    assert_eq!(run_error(&mut s, &[], 1), "slot 1 has received no value");
 }
 
 #[test]

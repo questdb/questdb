@@ -24,6 +24,7 @@
 
 package io.questdb.test.griffin.fuzz;
 
+import io.questdb.std.Hash;
 import io.questdb.std.Rnd;
 import io.questdb.test.griffin.HashJoinBuildMode;
 import io.questdb.test.griffin.HashJoinPayloadLayout;
@@ -105,6 +106,7 @@ public final class FuzzConfig {
     private final boolean isOuterJoinEnabled;
     private final boolean isParallelFaultEnabled;
     private final boolean isSetOperationEnabled;
+    private final boolean isSmallDataShared;
     private final boolean isVerifyCursorEnabled;
     private final boolean isWindowEnabled;
     private final boolean isWindowJoinEnabled;
@@ -227,6 +229,10 @@ public final class FuzzConfig {
         // range (see QueryGenerator). On by default; pass -Dquestdb.fuzz.setop=false to drop them
         // and give the band back to SAMPLE BY.
         this.isSetOperationEnabled = Boolean.parseBoolean(System.getProperty(SET_OPERATION_PROP, "true"));
+        // The tables hold fewer rows than one batch, which the batch engine reads on the thread of the query alone, so
+        // three runs in four share them between its drivers all the same. The seed picks without drawing from it, as it
+        // picks the hash join build mode.
+        this.isSmallDataShared = new Rnd(Hash.hashLong64(rnd.getSeed1()), Hash.hashLong64(rnd.getSeed0())).nextInt(4) != 0;
     }
 
     public static FuzzConfig forConcurrency(Rnd rnd) {
@@ -365,6 +371,14 @@ public final class FuzzConfig {
 
     public boolean isSetOperationEnabled() {
         return isSetOperationEnabled;
+    }
+
+    /**
+     * Whether the drivers of the batch engine share the rows of the run's tables however few they are, see
+     * {@link io.questdb.griffin.batch.BatchTestHooks#setSmallDataShared}.
+     */
+    public boolean isSmallDataShared() {
+        return isSmallDataShared;
     }
 
     public boolean isVerifyCursorEnabled() {

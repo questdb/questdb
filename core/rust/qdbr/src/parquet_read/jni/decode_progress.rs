@@ -34,6 +34,17 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetDecod
 }
 
 #[no_mangle]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetDecodeProgress_keepNoPages(
+    _env: JNIEnv,
+    _class: JClass,
+    progress: *mut DecodeProgress,
+) {
+    if let Some(progress) = unsafe { progress.as_mut() } {
+        progress.keep_no_pages();
+    }
+}
+
+#[no_mangle]
 pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetDecodeProgress_begin(
     _env: JNIEnv,
     _class: JClass,
@@ -61,9 +72,13 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetDecod
     _class: JClass,
     ctx: *mut DecodeContext,
     progress: *mut DecodeProgress,
+    is_last: jni::sys::jboolean,
 ) {
     if let Some(ctx) = unsafe { ctx.as_mut() } {
         ctx.progress = progress;
+    }
+    if let Some(progress) = unsafe { progress.as_mut() } {
+        progress.set_last(is_last != 0);
     }
 }
 
@@ -78,5 +93,45 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetParti
 ) {
     if let Some(ctx) = unsafe { ctx.as_mut() } {
         ctx.copies_varchar_slices = copies != 0;
+    }
+}
+
+/// Sets whether uncompressed fixed-width PLAIN decodes through `ctx` may borrow zero-copy
+/// pointers directly from the backing mmap or explicit-read extents, see
+/// `DecodeContext::allow_borrowed_data`.
+#[no_mangle]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetPartitionDecoder_setAllowBorrowedData(
+    _env: JNIEnv,
+    _class: JClass,
+    ctx: *mut DecodeContext,
+    allow: jni::sys::jboolean,
+) {
+    if let Some(ctx) = unsafe { ctx.as_mut() } {
+        ctx.allow_borrowed_data = allow != 0;
+    }
+}
+
+/// Sets the per-slot bitset of columns requesting `LAYOUT_DICT` dictionary-code output
+/// for the next decode call through `ctx`, or clears it when `words_ptr` is null or
+/// `word_count <= 0`, see `DecodeContext::dict_columns_ptr`.
+#[no_mangle]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetPartitionDecoder_setDictColumns(
+    _env: JNIEnv,
+    _class: JClass,
+    ctx: *mut DecodeContext,
+    words_ptr: *const u64,
+    word_count: i32,
+) {
+    if let Some(ctx) = unsafe { ctx.as_mut() } {
+        if words_ptr.is_null()
+            || word_count <= 0
+            || !(words_ptr as usize).is_multiple_of(std::mem::align_of::<u64>())
+        {
+            ctx.dict_columns_ptr = std::ptr::null();
+            ctx.dict_columns_words = 0;
+        } else {
+            ctx.dict_columns_ptr = words_ptr;
+            ctx.dict_columns_words = word_count as usize;
+        }
     }
 }

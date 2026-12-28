@@ -597,6 +597,31 @@ impl Steps {
         }
     }
 
+    /// If every instant in `min..=max` lies inside the table and within a single
+    /// piece, returns `(keep, add)` such that `f(x) == (x & keep).wrapping_add(add)`
+    /// holds across the whole range with no DST transition or break inside it.
+    #[inline]
+    pub fn uniform_piece(&self, min: i64, max: i64) -> Option<(i64, i64)> {
+        if min < self.from || max >= self.to || min > max {
+            return None;
+        }
+        let piece = if min < self.base {
+            0
+        } else {
+            let bucket = (min.wrapping_sub(self.base) as u64 >> self.shift) as usize;
+            let mut p = self.first[bucket.min(self.first.len() - 1)] as usize;
+            while min >= self.starts[p + 1] {
+                p += 1;
+            }
+            p
+        };
+        if max < self.starts[piece + 1] {
+            Some((self.keep[piece], self.add[piece]))
+        } else {
+            None
+        }
+    }
+
     /// The values of the instants of `x`, and the lanes the table covers; the
     /// others hold any value.
     #[inline(always)]

@@ -28,6 +28,7 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.mp.WorkerPool;
+import io.questdb.mp.WorkerPoolMode;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.TestUtils;
@@ -45,7 +46,7 @@ public class WeightedStdDevParallelGroupByTest extends AbstractCairoTest {
 
     @Test
     public void testNegativeWeightKeyed() throws Exception {
-        runWithPool((db, ctx) -> {
+        runWithPool((db, ctx, workerPoolMode) -> {
             createTable(db, ctx);
             for (int threshold : new int[]{Integer.MAX_VALUE, 1}) {
                 // Threshold 1 shards the keyed maps, so partial results also merge per shard.
@@ -53,6 +54,7 @@ public class WeightedStdDevParallelGroupByTest extends AbstractCairoTest {
                 assertSerialAndParallel(
                         db,
                         ctx,
+                        workerPoolMode,
                         "SELECT k, " + FUNCTIONS + " FROM t ORDER BY k",
                         true,
                         """
@@ -68,11 +70,12 @@ public class WeightedStdDevParallelGroupByTest extends AbstractCairoTest {
 
     @Test
     public void testNegativeWeightNotKeyed() throws Exception {
-        runWithPool((db, ctx) -> {
+        runWithPool((db, ctx, workerPoolMode) -> {
             createTable(db, ctx);
             assertSerialAndParallel(
                     db,
                     ctx,
+                    workerPoolMode,
                     "SELECT " + FUNCTIONS + " FROM t",
                     false,
                     """
@@ -84,6 +87,7 @@ public class WeightedStdDevParallelGroupByTest extends AbstractCairoTest {
             assertSerialAndParallel(
                     db,
                     ctx,
+                    workerPoolMode,
                     "SELECT " + FUNCTIONS + " FROM t WHERE k = 0",
                     false,
                     """
@@ -123,10 +127,14 @@ public class WeightedStdDevParallelGroupByTest extends AbstractCairoTest {
     private void assertSerialAndParallel(
             CairoEngine db,
             SqlExecutionContext ctx,
+            WorkerPoolMode workerPoolMode,
             String query,
             boolean hasRandomAccess,
             String expected
     ) throws Exception {
+        final String batchGroupOp = hasRandomAccess && workerPoolMode == WorkerPoolMode.FIBER_HOST
+                ? "Partial Group By"
+                : "Group By";
         try {
             ctx.setParallelGroupByEnabled(false);
             assertQuery(query)
@@ -134,6 +142,7 @@ public class WeightedStdDevParallelGroupByTest extends AbstractCairoTest {
                     .withEngine(db)
                     .withContext(ctx)
                     .withPlanContaining("GroupBy")
+                    .withBatchPlanContaining(batchGroupOp, "weighted_stddev_rel(v, w)")
                     .supportsRandomAccess(hasRandomAccess)
                     .expectSize()
                     .returns(expected);
@@ -143,6 +152,7 @@ public class WeightedStdDevParallelGroupByTest extends AbstractCairoTest {
                     .withEngine(db)
                     .withContext(ctx)
                     .withPlanContaining("Group By workers: 4")
+                    .withBatchPlanContaining(batchGroupOp, "weighted_stddev_rel(v, w)")
                     .supportsRandomAccess(hasRandomAccess)
                     .expectSize()
                     .returns(expected);
@@ -153,15 +163,16 @@ public class WeightedStdDevParallelGroupByTest extends AbstractCairoTest {
 
     private void runWithPool(PoolRunnable body) throws Exception {
         assertMemoryLeak(() -> {
-            try (WorkerPool pool = new TestWorkerPool(4, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)))) {
+            final WorkerPoolMode workerPoolMode = TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG));
+            try (WorkerPool pool = new TestWorkerPool(4, workerPoolMode)) {
                 TestUtils.execute(pool, (db, _, sqlExecutionContext) ->
-                        body.run(db, sqlExecutionContext), configuration, LOG);
+                        body.run(db, sqlExecutionContext, workerPoolMode), configuration, LOG);
             }
         });
     }
 
     @FunctionalInterface
     private interface PoolRunnable {
-        void run(CairoEngine db, SqlExecutionContext ctx) throws Exception;
+        void run(CairoEngine db, SqlExecutionContext ctx, WorkerPoolMode workerPoolMode) throws Exception;
     }
 }

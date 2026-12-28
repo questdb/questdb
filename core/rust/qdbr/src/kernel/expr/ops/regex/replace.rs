@@ -37,13 +37,15 @@ use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::arena::Arena;
 use crate::kernel::expr::errors::{ErrorKind, Fault, RowError};
 use crate::kernel::expr::ops::regex::automaton::{Form, Goal};
-use crate::kernel::expr::ops::regex::matcher::{Group, Matcher, Matches, Regex, Source, Subject};
+use crate::kernel::expr::ops::regex::matcher::{
+    Group, Matcher, Matches, Regex, Source, Subject, Taker,
+};
 use crate::kernel::expr::ops::regex::syntax::Tree;
 use crate::kernel::expr::ops::regex::{
     compile, out_of_steps, own_encoding, setup_text, SubjectEncoding, Unit16,
 };
 use crate::kernel::expr::ops::text::convert::to_utf16;
-use crate::kernel::expr::ops::text::kernels::compute;
+use crate::kernel::expr::ops::text::kernels::{compute, compute_on, RowView};
 use crate::kernel::expr::ops::text::utf;
 use crate::kernel::expr::ops::text::{is_constant, is_null_constant, text_arg};
 use crate::kernel::expr::ops::Family;
@@ -53,8 +55,9 @@ use crate::kernel::expr::prepared::{
 use crate::kernel::expr::program::{Context, RawInstr};
 use crate::kernel::expr::registry::{declared_type, Args, Conversion, Cx, Op, Scope};
 use crate::kernel::expr::types::{null_bytes, tag, SqlType};
-use crate::kernel::expr::vector::Vector;
+use crate::kernel::expr::vector::{PerRow, Vector};
 use crate::kernel::expr::view::{copy_bytes, Encoding, Utf16, Utf8, View};
+use crate::kernel::simd::Simd as Isa;
 use std::marker::PhantomData;
 
 pub(in crate::kernel::expr::ops) const FAMILY: Family = Family::new(resolve);
@@ -84,7 +87,7 @@ fn resolve(
         && is_constant(raw, cx, 2)?;
     let (ty, prepare): (_, PrepareFn) = if is_fixed {
         if is_null_constant(raw, cx, 1)? || is_null_constant(raw, cx, 2)? {
-            return Ok(null_bytes(raw.ty).map(|value| Op::Fixed { value }));
+            return null_bytes(raw.ty).map(|value| cx.fixed(value)).transpose();
         }
         match raw.ty.tag() {
             tag::VARCHAR => (SqlType::VARCHAR, prepare_bytes),
@@ -107,12 +110,8 @@ fn resolve(
     {
         return Ok(None);
     }
-    Ok(Some(Op::Prepared(Preparer {
-        name: "REGEXP_REPLACE",
-        prepare,
-        setup: SetupArgs::at(1).and(SetupArgs::at(2)),
-        can_fail: true,
-    })))
+    let preparer = Preparer::failing(prepare, SetupArgs::at(1).and(SetupArgs::at(2)));
+    Ok(Some(Op::Prepared(preparer.cutting())))
 }
 
 /// `RegexpReplaceVarcharFunctionFactory.replacementGroup`: the group that
@@ -736,6 +735,12 @@ impl PreparedKernel for TakeBytes {
         matcher: &mut Matcher,
         out: &mut Vector,
     ) -> KernelResult<()> {
+        if let Some(taker) = matcher.taker(&self.regex, self.group)? {
+            let values = args.get(0)?;
+            let views = values.per_row::<View>(cx.rows)?;
+            let result = compute_on(cx, values.is_scalar(), out, TakeDirect { views, taker });
+            return end_piece(cx, matcher, result);
+        }
         map_views(cx, args, &self.regex, matcher, out, |view, matcher, _| {
             // SAFETY: the row is selected, and the program converted the value to
             // the encoding.
@@ -751,6 +756,29 @@ impl PreparedKernel for TakeBytes {
     }
 }
 
+/// The rows of [`TakeBytes`] with a pattern that needs no stack.
+struct TakeDirect<'a> {
+    views: PerRow<'a, View>,
+    taker: Taker<'a>,
+}
+
+impl RowView for TakeDirect<'_> {
+    #[inline(always)]
+    fn view<S: Isa>(&mut self, simd: S, row: usize, _: &mut Arena) -> Result<View, Fault> {
+        self.taker.begin_row(row)?;
+        let view = self.views.at(row);
+        if view.is_null() {
+            return Ok(View::NULL);
+        }
+        // SAFETY: the row is selected, and the program converted the value to the encoding.
+        let text = unsafe { view.units::<Utf8>() };
+        Ok(match self.taker.take(simd, text) {
+            Some((start, end)) => View::text::<Utf8>(&text[start..end], view.is_ascii())?,
+            None => view,
+        })
+    }
+}
+
 /// Computes a view for each selected row from that of the value, which is not
 /// NULL.
 fn map_views(
@@ -761,30 +789,47 @@ fn map_views(
     out: &mut Vector,
     mut f: impl FnMut(View, &mut Matcher, &mut Arena) -> Result<View, Fault>,
 ) -> KernelResult<()> {
-    matcher.begin(regex);
-    let values = args.get(0)?;
-    let views = values.per_row::<View>(cx.rows)?;
-    compute(
-        cx,
-        values.is_scalar(),
-        out,
-        #[inline(always)]
-        |row, arena| {
-            let view = views.at(row);
-            if view.is_null() {
-                return Ok(View::NULL);
-            }
-            match f(view, matcher, arena) {
-                Err(Fault::Value(RowError { kind: ErrorKind::RegexSteps, .. }))
-                    if matcher.run_automaton(regex) =>
-                {
-                    f(view, matcher, arena)
+    matcher.begin(regex, cx.tier);
+    let result = (|| -> KernelResult<()> {
+        let values = args.get(0)?;
+        let views = values.per_row::<View>(cx.rows)?;
+        compute(
+            cx,
+            values.is_scalar(),
+            out,
+            #[inline(always)]
+            |row, arena| {
+                matcher.begin_row(row)?;
+                let view = views.at(row);
+                if view.is_null() {
+                    return Ok(View::NULL);
                 }
-                result => result,
+                match f(view, matcher, arena) {
+                    Err(Fault::Value(RowError { kind: ErrorKind::RegexSteps, .. }))
+                        if matcher.run_automaton(regex) =>
+                    {
+                        f(view, matcher, arena)
+                    }
+                    result => result,
+                }
+            },
+        )
+    })();
+    end_piece(cx, matcher, result)
+}
+
+/// Ends a piece whose rows had `result`.
+fn end_piece(cx: &Cx, matcher: &mut Matcher, result: KernelResult<()>) -> KernelResult<()> {
+    let end = matcher.end(&cx.services);
+    match result {
+        Ok(()) => end,
+        Err(err) => {
+            if err.cuts(cx.rows).is_some() {
+                end?;
             }
-        },
-    )?;
-    matcher.end()
+            Err(err)
+        }
+    }
 }
 
 #[cfg(test)]

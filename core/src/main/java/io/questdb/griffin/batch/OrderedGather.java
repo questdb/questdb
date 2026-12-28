@@ -29,7 +29,6 @@ import io.questdb.cairo.sql.async.AsyncQueryErrorState;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTracker;
-import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.datetime.NanosecondClock;
 import org.jetbrains.annotations.Nullable;
@@ -44,11 +43,13 @@ import java.util.function.IntConsumer;
  * head from progressing. Under its lock the gather only moves leases and counts: leases that leave it are released,
  * and producers that wait for the capacity a release frees are woken, after unlocking.
  */
-final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter {
+final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter, QueryBudget.PageEvictor {
     static final long DEFAULT_SLOT_BYTE_LIMIT = 16 * 1024 * 1024;
-    // the gather times its monitor only for the evidence that tests read, which run with assertions on, so a hold costs
-    // no clock reads otherwise, see ExchangeEvidence#getLockHoldNanos
-    private static final boolean IS_LOCK_TIMED = OrderedGather.class.desiredAssertionStatus();
+    // Diagnostic-only monitor hold timing for ExchangeEvidence#getLockHoldNanos (active only under -ea so production
+    // builds pay zero clock reads). Has no behavioral effect: no control flow, scheduling, or query output depends on it.
+    static final boolean IS_LOCK_TIMED = OrderedGather.class.desiredAssertionStatus();
+    private static final long ADMIT_RESULT_HOLDS_PAGES = -2;
+    private static final long ADMIT_RESULT_PARKED = -1;
     private static final int MAX_SLOT_LEASES = 64;
     private static final int MIN_MORSEL_ROWS = 10_000;
     private static final int TAKE_END = 2;
@@ -64,14 +65,14 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
     private final int driverCount;
     private final ExchangeEvidence evidence = new ExchangeEvidence();
     // the gather's account of the capacity ahead of its head in the budget of its query under a memory limit
-    private final QueryBudget.Handle aheadAccount = new QueryBudget.Handle(QueryBudget.Kind.GATHER);
+    private final QueryBudget.Handle aheadAccount = new QueryBudget.Handle(QueryBudget.Kind.GATHER, this);
     private final ObjList<BatchDriver> headWaiters = new ObjList<>();
+    private final LeaseDrainer leaseDrainer;
     private final long ownedRowBytes;
     // the distinct owners of the storage the queued and borrowed leases read, each tagged with the ordinal of the slot
     // charged for its capacity
     private final OwnerTally owners = new OwnerTally();
-    // leases that left the gather under its lock, returned to their drivers after unlocking
-    private final ObjList<BatchLease> released = new ObjList<>();
+    private final ParkedPageEvictor pageEvictor;
     private final MorselScheduler scheduler;
     private final ObjList<Slot> slots;
     // the driver tasks a release of capacity of the query wakes, collected under the lock so a concurrent rewind
@@ -86,15 +87,24 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
     private final int window;
     // the capacity charged to the slots ahead of the head, their reservations included
     private long aheadBytes;
+    // the pages of the file that the batches of the completed morsels ahead of the head keep, beside aheadBytes. Those of a
+    // morsel in progress do not count, as its driver holds them: to wait would free none, and leave a driver idle
+    private volatile long aheadPageBytes;
     // the test hook of the execution's engine told of each driver that parks in the gather, see BatchTestHooks
     private @Nullable IntConsumer gatherWaitObserver;
+    // whether any waiter currently parked in this gather waits for decode pages
+    private volatile boolean hasDecodeWaiters;
     // whether the last take found every morsel delivered
     private boolean isEnded;
+    // whether the pages of one more morsel have no room ahead of the head beside what is there, see canClaimAhead
+    private volatile boolean isFull;
     private boolean isStopped;
+    // the pages of the last completed morsel that kept any
+    private volatile long lastPageBytes;
     private long lockAcquired;
     // the most storage a completed morsel held, which a morsel ahead of the head reserves and the head keeps free
     private long maxMorselBytes;
-    private int nextOrdinal;
+    private volatile int nextOrdinal;
     // the budget whose waiting exchanges the gather wakes when it unlocks, after it released capacity ahead of its head
     private @Nullable QueryBudget releasedAheadBudget;
     private BatchLease taken;
@@ -117,15 +127,21 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
         for (int i = 0; i < window; i++) {
             slots.add(new Slot());
         }
+        this.leaseDrainer = new LeaseDrainer(this, clock, evidence);
+        this.pageEvictor = new ParkedPageEvictor(this, driverCount, clock, evidence);
     }
 
     /**
      * Admits the morsel within the capacity for running ahead: the storage its operators write for its rows.
      */
     @Override
-    public boolean admitMorsel(int ordinal, BatchDriver driver, int rows) {
+    public int admitMorsel(int ordinal, BatchDriver driver, int rows) {
         final long bytes = rows * ownedRowBytes;
-        return admit(ordinal, driver, bytes, bytes, null) >= 0;
+        final long granted = admit(ordinal, driver, bytes, bytes, null);
+        if (granted >= 0) {
+            return ADMIT_OK;
+        }
+        return granted == ADMIT_RESULT_HOLDS_PAGES ? ADMIT_HOLDS_PAGES : ADMIT_PARKED;
     }
 
     /**
@@ -137,9 +153,8 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
      */
     @Override
     public boolean admitPages(int ordinal, BatchDriver driver, long wanted, boolean isMeasured, boolean isWaiting) {
-        final long requested = lockRequested();
         synchronized (this) {
-            enter(requested);
+            enter();
             try {
                 // a driver reserves pages only under the limit that registered the gather with its budget
                 final QueryBudget budget = aheadAccount.getBudget();
@@ -164,15 +179,48 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
      * and its operators write for its rows. A window ahead of the head that gets less than all of it is shortened.
      */
     @Override
-    public boolean admitWindow(int ordinal, BatchDriver driver, DriverSource source, int windowRows) {
+    public int admitWindow(int ordinal, BatchDriver driver, DriverSource source, int windowRows) {
         final long rowBytes = source.windowRowBytes() + ownedRowBytes;
         final int leastRows = Math.min(windowRows, source.getBatchRows());
         final long granted = admit(ordinal, driver, leastRows * rowBytes, windowRows * rowBytes, source);
         if (granted < 0) {
-            return false;
+            return granted == ADMIT_RESULT_HOLDS_PAGES ? ADMIT_HOLDS_PAGES : ADMIT_PARKED;
         }
         source.limitWindow((int) Math.min(windowRows, granted / rowBytes));
-        return true;
+        return ADMIT_OK;
+    }
+
+    /**
+     * The driver of the head always may keep its frames, and a driver ahead of it within the share of the pages.
+     */
+    @Override
+    public boolean canKeepPages(int ordinal, BatchDriver driver) {
+        synchronized (this) {
+            enter();
+            try {
+                final QueryBudget budget = aheadAccount.getBudget();
+                assert budget != null;
+                return !isStopped && budget.canKeepDecodePages(driver.getPageAccount(), driverCount == 1 || ordinal == nextOrdinal, false);
+            } finally {
+                exit();
+            }
+        }
+    }
+
+    /**
+     * A driver takes the memory for the pages of a morsel as it claims it, so this is where the gather bounds them.
+     */
+    @Override
+    public boolean canClaimAhead() {
+        if (isFull) {
+            return false;
+        }
+        final long pages = lastPageBytes;
+        if (pages <= 0 || aheadPageBytes <= 0) {
+            return true;
+        }
+        final QueryBudget budget = aheadAccount.getBudget();
+        return budget == null || budget.availableGatherAheadBytes() >= pages;
     }
 
     @Override
@@ -181,21 +229,45 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
     }
 
     /**
-     * Completes morsel {@code ordinal} after its producer has ended it, and returns whether it is the head.
+     * Completes morsel {@code ordinal} after its producer has ended it, retires contiguous empty completed head slots
+     * when no lease is borrowed so selective filters do not stall on the claim window, adds any woken drivers to
+     * {@code wakeups}, and returns whether it reached the head or exposed a ready head slot for {@link #take}.
      */
     @Override
-    public boolean complete(int ordinal) {
+    public int complete(int ordinal, ObjList<BatchDriver> wakeups) {
         final Slot slot = slot(ordinal);
-        final long requested = lockRequested();
         QueryBudget released = null;
         try {
             synchronized (this) {
-                enter(requested);
+                enter();
                 try {
+                    if (isStopped) {
+                        return COMPLETE_NONE;
+                    }
                     returnReservation(ordinal);
                     maxMorselBytes = Math.max(maxMorselBytes, slot.bytes);
-                    slot.isComplete = true;
-                    return ordinal == nextOrdinal;
+                    completeSlot(slot, ordinal);
+                    if (ordinal != nextOrdinal) {
+                        return COMPLETE_NONE;
+                    }
+                    boolean isAdvanced = false;
+                    while (taken == null && nextOrdinal < scheduler.end()) {
+                        final Slot head = slot(nextOrdinal);
+                        if (!head.isComplete || head.size() > 0 || head.error.hasError()) {
+                            break;
+                        }
+                        advance();
+                        isAdvanced = true;
+                    }
+                    if (isAdvanced) {
+                        drainHeadWaiters(wakeups);
+                        drainHeadWaiterList(wakeups);
+                    }
+                    final int end = scheduler.end();
+                    if (taken == null && (nextOrdinal >= end || slot(nextOrdinal).size() > 0 || slot(nextOrdinal).error.hasError())) {
+                        return COMPLETE_HEAD_READY;
+                    }
+                    return COMPLETE_HEAD;
                 } finally {
                     released = exitReleasing();
                 }
@@ -216,22 +288,21 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
      */
     @Override
     public long decodeWindowBytes() {
-        return slotByteLimit() / 2;
+        return Math.max(2L, slotByteLimit() / 2);
     }
 
     @Override
     public void fail(int ordinal, Throwable error) {
-        final long requested = lockRequested();
         QueryBudget released = null;
         try {
             synchronized (this) {
-                enter(requested);
+                enter();
                 try {
                     if (!isStopped) {
                         returnReservation(ordinal);
                         final Slot slot = slot(ordinal);
                         slot.error.setError(error);
-                        slot.isComplete = true;
+                        completeSlot(slot, ordinal);
                     }
                 } finally {
                     released = exitReleasing();
@@ -260,34 +331,46 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
         return isEnded;
     }
 
-    /**
-     * Lets {@code driver}, the driver of morsel {@code ordinal}, read the frames it kept, the decompressed pages it holds
-     * with {@code decoded} bytes of frames, see {@link QueryBudget#keepDecodePages}: the driver of the head always may,
-     * a driver ahead of it within the share of the pages.
-     */
     @Override
-    public boolean keepPages(int ordinal, BatchDriver driver, long decoded) {
-        final long requested = lockRequested();
-        synchronized (this) {
-            enter(requested);
-            try {
-                final QueryBudget budget = aheadAccount.getBudget();
-                assert budget != null;
-                return budget.keepDecodePages(driver.getPageAccount(), decoded, isStopped || ordinal == nextOrdinal, false);
-            } finally {
-                exit();
-            }
+    public int morselRowLimit() {
+        if (ownedRowBytes == 0) {
+            return Integer.MAX_VALUE;
+        }
+        final long rows = slotByteLimit() / ownedRowBytes;
+        final int batchRows = BatchRuntime.BATCH_ROW_COUNT;
+        return (int) Math.clamp(rows / batchRows * batchRows, MIN_MORSEL_ROWS, Integer.MAX_VALUE);
+    }
+
+    @Override
+    public void evictParkedPages() {
+        pageEvictor.evictParkedPages(aheadAccount);
+    }
+
+    @Override
+    public synchronized boolean onWakeKeepingPages(BatchDriver driver) {
+        enter();
+        try {
+            final int index = driver.getDriverIndex();
+            final boolean isHead = pageEvictor.isHeadParked(index);
+            return pageEvictor.consumeWakeEviction(index) || mustReleasePages(driver, isHead);
+        } finally {
+            exit();
         }
     }
 
     @Override
-    public int morselRowLimit() {
-        if (ownedRowBytes == 0) {
-            return TableScan.MORSEL_ROW_LIMIT;
+    public synchronized boolean reparkAfterPageEviction(BatchDriver driver) {
+        enter();
+        try {
+            return pageEvictor.reparkAfterPageEviction(driver, isStopped);
+        } finally {
+            exit();
         }
-        final long rows = slotByteLimit() / ownedRowBytes;
-        final int batchRows = BatchRuntime.BATCH_ROW_COUNT;
-        return (int) Math.min(TableScan.MORSEL_ROW_LIMIT, Math.max(MIN_MORSEL_ROWS, rows / batchRows * batchRows));
+    }
+
+    @Override
+    public boolean isWaitingForDecodePages() {
+        return hasDecodeWaiters;
     }
 
     /**
@@ -297,9 +380,8 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
     @Override
     public boolean onCapacityReleased() {
         boolean isWaitingForCapacity = false;
-        final long requested = lockRequested();
         synchronized (this) {
-            enter(requested);
+            enter();
             try {
                 final QueryBudget budget = aheadAccount.getBudget();
                 if (budget == null) {
@@ -357,6 +439,7 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
                     }
                     if (isWoken) {
                         final BatchDriver driver = waiters.getQuick(i);
+                        pageEvictor.markUnparked(driver.getDriverIndex());
                         driver.markCapacityWake();
                         capacityWakeups.add(driver.captureTask());
                         evidence.addAheadWake();
@@ -366,6 +449,7 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
                     }
                 }
                 truncateWaiters(kept);
+                updateFull();
             } finally {
                 exit();
             }
@@ -385,11 +469,10 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
 
     @Override
     public int publish(BatchLease lease) {
-        final long requested = lockRequested();
         QueryBudget released = null;
         try {
             synchronized (this) {
-                enter(requested);
+                enter();
                 try {
                     if (isStopped) {
                         return PUBLISH_STOPPED;
@@ -397,18 +480,40 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
                     final int ordinal = lease.getOrdinal();
                     final Slot slot = slot(ordinal);
                     final boolean isHead = ordinal == nextOrdinal;
-                    final long bytes = unheldBytes(lease);
+                    final ObjList<BufferOwner> leaseOwners = lease.getStorageOwners();
+                    final DriverSource source = lease.getOwner().getSource();
+                    // the capacity of the owners that no queued or borrowed lease reads yet, which the gather counts until it
+                    // defers the lease
+                    long bytes = 0;
+                    // of it, that of a window which the lease publishes first ahead of the head, and the share kept for it
+                    long windowBytes = 0;
+                    long shares = 0;
+                    for (int i = 0, n = leaseOwners.size(); i < n; i++) {
+                        final BufferOwner owner = leaseOwners.getQuick(i);
+                        final long share = isHead || owners.isCounted(owner) ? 0 : source.windowByteLimit(owner);
+                        final long added = owners.add(owner, ordinal);
+                        bytes += added;
+                        if (share > 0) {
+                            windowBytes += added;
+                            shares += share;
+                        }
+                    }
                     // a lease that adds no storage to a slot that is not empty only counts against the slot's lease
                     // limit
-                    final boolean isWoken = lease.getOwner().takeCapacityWake();
+                    final BatchDriver driver = lease.getOwner();
                     if (slot.size() > 0 && (bytes > 0 && slot.bytes + bytes > slotByteLimit() || slot.size() == MAX_SLOT_LEASES)) {
+                        owners.remove(leaseOwners);
+                        if (mustReleasePages(driver, isHead)) {
+                            return PUBLISH_HOLDS_PAGES;
+                        }
+                        driver.takeCapacityWake();
                         // a slot ahead of the head drains once it is the head
                         if (isHead) {
-                            lease.getOwner().park();
-                            headWaiters.add(lease.getOwner());
+                            pageEvictor.park(driver, false, true, true);
+                            headWaiters.add(driver);
                             observeWait();
                         } else {
-                            addWaiter(lease.getOwner(), ordinal, WAIT_HEAD, 0, false);
+                            addWaiter(driver, ordinal, WAIT_HEAD, 0, false);
                         }
                         return PUBLISH_DEFERRED;
                     }
@@ -421,18 +526,6 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
                         // a window the lease publishes first pays with the share of the reservation the admissions kept
                         // for it, see admit: what it takes past that share is charged, and what it leaves of it goes back.
                         // The rest of the storage takes what is left of the reservation
-                        final DriverSource source = lease.getOwner().getSource();
-                        final ObjList<BufferOwner> leaseOwners = lease.getStorageOwners();
-                        long windowBytes = 0;
-                        long shares = 0;
-                        for (int i = 0, n = leaseOwners.size(); i < n; i++) {
-                            final BufferOwner owner = leaseOwners.getQuick(i);
-                            final long share = owners.isCounted(owner) ? 0 : source.windowByteLimit(owner);
-                            if (share > 0) {
-                                windowBytes += owner.getCapacity();
-                                shares += share;
-                            }
-                        }
                         shares = Math.min(shares, slot.reserved);
                         final long otherReserved = Math.min(bytes - windowBytes, slot.reserved - shares);
                         reserved = shares + otherReserved;
@@ -440,15 +533,31 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
                         returned = Math.max(0, shares - windowBytes);
                     }
                     if (!isHead && grown > 0 && tryChargeAhead(grown, grown) < 0) {
-                        addWaiter(lease.getOwner(), ordinal, WAIT_AHEAD, grown, isWoken);
+                        owners.remove(leaseOwners);
+                        if (mustReleasePages(driver, false)) {
+                            return PUBLISH_HOLDS_PAGES;
+                        }
+                        addWaiter(driver, ordinal, WAIT_AHEAD, grown, driver.takeCapacityWake());
                         return PUBLISH_DEFERRED;
                     }
+                    final boolean willPark = isHead && slot.rows + lease.getView().getRowCount() >= driver.getEnoughRows();
+                    if (willPark && driver.hasPages()) {
+                        owners.remove(leaseOwners);
+                        return PUBLISH_HOLDS_PAGES;
+                    }
+                    driver.takeCapacityWake();
                     slot.reserved -= reserved;
                     if (returned > 0) {
                         changeAhead(-returned);
                     }
                     slot.add(lease);
-                    account(lease, ordinal);
+                    slot.bytes += bytes;
+                    evidence.observeRetained(owners.getTotalCapacity());
+                    if (willPark) {
+                        pageEvictor.park(driver, true, false, false);
+                        headWaiters.add(driver);
+                        return PUBLISH_PARKED;
+                    }
                     return isHead ? PUBLISH_ACCEPTED_HEAD : PUBLISH_ACCEPTED;
                 } finally {
                     // the share a window left of its reservation goes back, see admit
@@ -462,10 +571,10 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
 
     @Override
     public void readEvidence(ExchangeEvidence sink) {
-        final long requested = lockRequested();
         synchronized (this) {
-            enter(requested);
+            enter();
             try {
+                evidence.observeRetained(owners.getTotalCapacity());
                 sink.add(evidence);
             } finally {
                 exit();
@@ -478,11 +587,10 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
      */
     @Override
     public @Nullable Throwable release(@Nullable Throwable failure) {
-        final long requested = lockRequested();
         QueryBudget released = null;
         try {
             synchronized (this) {
-                enter(requested);
+                enter();
                 try {
                     if (taken != null) {
                         remove(taken);
@@ -492,7 +600,9 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
                         assert slots.getQuick(i).size() == 0;
                         returnReservation(nextOrdinal + i);
                     }
-                    assert aheadBytes == 0 && owners.capacity() == 0 : "gather released with storage [ahead=" + aheadBytes + ", retained=" + owners.capacity() + ']';
+                    assert aheadBytes == 0 && aheadPageBytes == 0 && owners.getTotalCapacity() == 0 : "gather released with storage [ahead=" + aheadBytes +
+                            ", pages=" + aheadPageBytes + ", retained=" + owners.getTotalCapacity() + ']';
+                    pageEvictor.clear();
                     final QueryBudget budget = aheadAccount.getBudget();
                     if (budget != null) {
                         budget.cancelCapacityWait(this);
@@ -505,7 +615,7 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
         } finally {
             wakeCapacityWaiters(released);
         }
-        return returnReleased(failure);
+        return leaseDrainer.returnReleased(failure, true);
     }
 
     /**
@@ -513,11 +623,10 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
      */
     @Override
     public void stop() {
-        final long requested = lockRequested();
         QueryBudget released = null;
         try {
             synchronized (this) {
-                enter(requested);
+                enter();
                 try {
                     isStopped = true;
                     for (int i = 0; i < window; i++) {
@@ -531,6 +640,7 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
                     }
                     truncateWaiters(0);
                     headWaiters.clear();
+                    pageEvictor.clear();
                 } finally {
                     released = exitReleasing();
                 }
@@ -538,7 +648,7 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
         } finally {
             wakeCapacityWaiters(released);
         }
-        CairoException.rethrowCleanupFailure(returnReleased(null));
+        CairoException.rethrowCleanupFailure(leaseDrainer.returnReleased(null, false));
     }
 
     /**
@@ -558,11 +668,10 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
     private @Nullable BatchLease take(ObjList<BatchDriver> wakeups, int onlyOrdinal) {
         final int result;
         try {
-            final long requested = lockRequested();
             QueryBudget released = null;
             try {
                 synchronized (this) {
-                    enter(requested);
+                    enter();
                     try {
                         if (onlyOrdinal >= 0 && (nextOrdinal != onlyOrdinal || slot(onlyOrdinal).size() == 0)) {
                             return null;
@@ -576,7 +685,7 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
                 wakeCapacityWaiters(released);
             }
         } finally {
-            CairoException.rethrowCleanupFailure(returnReleased(null));
+            CairoException.rethrowCleanupFailure(leaseDrainer.returnReleased(null, false));
         }
         isEnded = result == TAKE_END;
         return result == TAKE_READY ? taken : null;
@@ -587,21 +696,25 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
     }
 
     synchronized void reset(@Nullable MemoryTracker tracker, @Nullable IntConsumer gatherWaitObserver) {
-        assert aheadAccount.getBudget() == null && taken == null && owners.capacity() == 0 && aheadBytes == 0;
+        assert aheadAccount.getBudget() == null && taken == null && owners.getTotalCapacity() == 0 && aheadBytes == 0 && aheadPageBytes == 0;
         this.gatherWaitObserver = gatherWaitObserver;
         isEnded = false;
         isStopped = false;
+        leaseDrainer.reset();
         for (int i = 0; i < window; i++) {
             slots.getQuick(i).clear();
         }
         owners.clear();
         evidence.clear();
         maxMorselBytes = 0;
+        lastPageBytes = 0;
+        isFull = false;
         unitBytes = 0;
         nextOrdinal = 0;
         waitedOrdinal = -1;
         truncateWaiters(0);
         headWaiters.clear();
+        pageEvictor.clear();
         if (tracker != null && tracker.hasLimit()) {
             tracker.getBudget().register(aheadAccount);
         }
@@ -615,9 +728,13 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
         return slot.bytes + slot.reserved;
     }
 
-    private static void drainWaiters(ObjList<BatchDriver> list, ObjList<BatchDriver> wakeups) {
-        wakeups.addAll(list);
-        list.clear();
+    private void drainHeadWaiterList(ObjList<BatchDriver> wakeups) {
+        for (int i = 0, n = headWaiters.size(); i < n; i++) {
+            final BatchDriver driver = headWaiters.getQuick(i);
+            pageEvictor.markUnparked(driver.getDriverIndex());
+            wakeups.add(driver);
+        }
+        headWaiters.clear();
     }
 
     private static void wakeCapacityWaiters(@Nullable QueryBudget budget) {
@@ -635,7 +752,11 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
         if (isWoken) {
             evidence.addFutileWake();
         }
-        driver.park();
+        final boolean isKeepingPagesAllowed = kind == WAIT_AHEAD || kind == WAIT_HEAD;
+        pageEvictor.park(driver, false, isKeepingPagesAllowed, false);
+        if (!isKeepingPagesAllowed) {
+            hasDecodeWaiters = true;
+        }
         waiters.add(driver);
         waitOrdinals.add(ordinal);
         waitKinds.add(kind);
@@ -651,7 +772,9 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
         int kept = 0;
         for (int i = 0, n = waiters.size(); i < n; i++) {
             if (waitOrdinals.getQuick(i) <= nextOrdinal || aheadAccount.getBudget() == null && waitKinds.getQuick(i) == WAIT_AHEAD) {
-                wakeups.add(waiters.getQuick(i));
+                final BatchDriver driver = waiters.getQuick(i);
+                pageEvictor.markUnparked(driver.getDriverIndex());
+                wakeups.add(driver);
             } else {
                 moveWaiter(i, kept++);
             }
@@ -673,21 +796,15 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
         waitOrdinals.setPos(size);
         waitKinds.setPos(size);
         waitBytes.setPos(size);
-    }
-
-    /**
-     * Charges the owners of {@code lease} that no other queued or borrowed lease reads to the slot of {@code ordinal}.
-     * The caller has admitted what that adds ahead of the head.
-     */
-    private void account(BatchLease lease, int ordinal) {
-        final ObjList<BufferOwner> leaseOwners = lease.getStorageOwners();
-        for (int i = 0, n = leaseOwners.size(); i < n; i++) {
-            final int entry = owners.add(leaseOwners.getQuick(i), ordinal);
-            if (entry >= 0) {
-                slot(ordinal).bytes += owners.capacityOf(entry);
-                evidence.observeRetained(owners.capacity());
+        boolean decode = false;
+        for (int i = 0; i < size; i++) {
+            final int kind = waitKinds.getQuick(i);
+            if (kind == WAIT_PAGES || kind == WAIT_UNMEASURED_PAGES) {
+                decode = true;
+                break;
             }
         }
+        hasDecodeWaiters = decode;
     }
 
     /**
@@ -701,15 +818,14 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
      * beside the unit, see {@link DriverSource#aheadWindowBytes}: no lease brought its storage to the slot yet.
      */
     private long admit(int ordinal, BatchDriver driver, long least, long most, @Nullable DriverSource source) {
-        final long requested = lockRequested();
         QueryBudget released = null;
         try {
             synchronized (this) {
-                enter(requested);
+                enter();
                 try {
                     unitBytes = Math.max(unitBytes, most);
-                    final boolean isWoken = driver.takeCapacityWake();
                     if (isStopped || ordinal == nextOrdinal) {
+                        driver.takeCapacityWake();
                         return most;
                     }
                     final Slot slot = slot(ordinal);
@@ -718,6 +834,7 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
                     final long wanted = held + (isBounded ? most : maxMorselBytes);
                     final long reserved = slot.reserved;
                     if (wanted <= reserved) {
+                        driver.takeCapacityWake();
                         changeAhead(wanted - reserved);
                         slot.reserved = wanted;
                         return most;
@@ -725,9 +842,13 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
                     final long leastExtra = Math.max(0, (isBounded ? held + least : wanted) - reserved);
                     final long extra = tryChargeAhead(leastExtra, wanted - reserved);
                     if (extra < 0) {
-                        addWaiter(driver, ordinal, WAIT_AHEAD, leastExtra, isWoken);
-                        return -1;
+                        if (mustReleasePages(driver, false)) {
+                            return ADMIT_RESULT_HOLDS_PAGES;
+                        }
+                        addWaiter(driver, ordinal, WAIT_AHEAD, leastExtra, driver.takeCapacityWake());
+                        return ADMIT_RESULT_PARKED;
                     }
+                    driver.takeCapacityWake();
                     slot.reserved = reserved + extra;
                     return isBounded ? slot.reserved - held : most;
                 } finally {
@@ -740,6 +861,33 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
     }
 
     /**
+     * Whether {@code driver} must release its held decode pages before parking in this gather. Lookup frames always
+     * release before parking; in a multi-segment query every driver (including head) releases all decode pages before
+     * parking so another segment cannot deadlock waiting on {@code decodePageBytes}; in a single-segment query the head
+     * keeps its scan {@code DecodeProgress} while its own head slot pins those shared pages, and non-head drivers
+     * release when their pages no longer fit the decode share.
+     */
+    private boolean mustReleasePages(BatchDriver driver, boolean isHead) {
+        if (driver.hasFramePages()) {
+            return true;
+        }
+        if (!driver.hasPages()) {
+            return false;
+        }
+        final QueryBudget budget = aheadAccount.getBudget();
+        if (budget == null) {
+            return false;
+        }
+        if (budget.hasOtherDecodeDrivers(driver.getSegment())) {
+            return true;
+        }
+        if (isHead) {
+            return false;
+        }
+        return budget.hasDecodePageWaiters() || !budget.canKeepDecodePages(driver.getPageAccount(), false, false);
+    }
+
+    /**
      * Moves the head past a drained morsel. The new head leaves the capacity for running ahead, also when it lies at or
      * past the end, as a morsel claimed before a stop moved the end does.
      */
@@ -749,45 +897,74 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
         nextOrdinal++;
         final Slot head = slot(nextOrdinal);
         changeAhead(-contribution(head));
+        changeAheadPages(-head.pageBytes);
         // storage that later batches of other morsels still read moves to the new head
-        for (int entry = 0, n = owners.entryCount(); entry < n; entry++) {
-            if (owners.isCounted(entry) && owners.tagOf(entry) == retiredOrdinal) {
-                owners.setTag(entry, nextOrdinal);
-                head.bytes += owners.capacityOf(entry);
-                retired.bytes -= owners.capacityOf(entry);
-            }
+        final long moved = owners.moveTag(retiredOrdinal, nextOrdinal);
+        head.bytes += moved;
+        retired.bytes -= moved;
+        final long movedPages = owners.moveTag(~retiredOrdinal, ~nextOrdinal);
+        if (head.isComplete) {
+            head.pageBytes += movedPages;
         }
+        retired.pageBytes -= movedPages;
         retired.clear();
     }
 
     private void changeAhead(long delta) {
         aheadBytes += delta;
+        updateFull();
+        changeBudget(delta);
+    }
+
+    private void changeAheadPages(long delta) {
+        aheadPageBytes += delta;
+        updateFull();
+        changeBudget(delta);
+    }
+
+    private void changeBudget(long delta) {
         final QueryBudget budget = aheadAccount.getBudget();
         if (budget != null && delta != 0 && budget.changeGatherAhead(aheadAccount, delta)) {
             releasedAheadBudget = budget;
         }
     }
 
-    private void changeSlotBytes(int ordinal, long delta) {
+    /**
+     * Changes the storage of morsel {@code ordinal} by {@code delta} bytes, and the pages of the file that it alone keeps by
+     * {@code pageDelta}.
+     */
+    private void changeSlotBytes(int ordinal, long delta, long pageDelta) {
         final Slot slot = slot(ordinal);
-        if (ordinal == nextOrdinal) {
-            slot.bytes += delta;
-        } else {
-            final long before = contribution(slot);
-            slot.bytes += delta;
+        final long before = contribution(slot);
+        slot.bytes += delta;
+        slot.pageBytes += pageDelta;
+        if (ordinal != nextOrdinal) {
             changeAhead(contribution(slot) - before);
+            changeAheadPages(pageDelta);
         }
     }
 
     /**
-     * Counts the wait for the gather's monitor, which began at {@code requested}, once the caller holds it. The gather
-     * guards its state with its monitor, whose contended waits allocate nothing, where a contended
-     * {@link java.util.concurrent.locks.ReentrantLock} queues a new node at every publish and take that meet.
+     * Completes {@code slot}, that of morsel {@code ordinal}, whose driver let go of the pages of the file: the batches of
+     * the morsel alone keep them from now on.
      */
-    private void enter(long requested) {
+    private void completeSlot(Slot slot, int ordinal) {
+        slot.isComplete = true;
+        final long pageBytes = owners.getHeldBytes(ordinal);
+        if (pageBytes > 0) {
+            lastPageBytes = pageBytes;
+            changeSlotBytes(ordinal, 0, pageBytes);
+        }
+    }
+
+    /**
+     * Starts the hold of the gather's monitor, whose end {@link #exit()} counts. The gather guards its state with its
+     * monitor, whose contended waits allocate nothing, where a contended {@link java.util.concurrent.locks.ReentrantLock}
+     * queues a new node at every publish and take that meet.
+     */
+    private void enter() {
         if (IS_LOCK_TIMED) {
             lockAcquired = clock.getTicks();
-            evidence.addLockWait(lockAcquired - requested);
         }
     }
 
@@ -813,14 +990,6 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
             evidence.addLockHold(clock.getTicks() - lockAcquired);
         }
         return released;
-    }
-
-    /**
-     * The time a caller asks for the gather's monitor, which {@link #enter(long)} counts the wait from where the gather
-     * times its monitor, see {@link #IS_LOCK_TIMED}; 0 where it does not.
-     */
-    private long lockRequested() {
-        return IS_LOCK_TIMED ? clock.getTicks() : 0;
     }
 
     /**
@@ -852,36 +1021,7 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
 
     private void remove(BatchLease lease) {
         unaccount(lease);
-        released.add(lease);
-    }
-
-    /**
-     * Returns to their drivers the leases that left the gather, one at a time, as both the consumer and the producers
-     * return them. A lease lets go of its storage here, outside the lock.
-     */
-    private @Nullable Throwable returnReleased(@Nullable Throwable failure) {
-        while (true) {
-            final BatchLease lease;
-            final long requested = lockRequested();
-            synchronized (this) {
-                enter(requested);
-                try {
-                    final int n = released.size();
-                    if (n == 0) {
-                        return failure;
-                    }
-                    lease = released.getQuick(n - 1);
-                    released.setPos(n - 1);
-                } finally {
-                    exit();
-                }
-            }
-            try {
-                lease.getOwner().addFreeLease(lease);
-            } catch (Throwable th) {
-                failure = Misc.foldCleanupFailure(failure, th);
-            }
-        }
+        leaseDrainer.add(lease);
     }
 
     private void returnReservation(int ordinal) {
@@ -941,7 +1081,7 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
                 drainHeadWaiters(wakeups);
             }
             if (isAdvanced || isReleased) {
-                drainWaiters(headWaiters, wakeups);
+                drainHeadWaiterList(wakeups);
             }
         }
     }
@@ -960,48 +1100,41 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
                 return -1;
             }
         } else {
-            charged = Math.min(most, slotByteLimit() * driverCount - aheadBytes);
+            charged = Math.min(most, slotByteLimit() * driverCount - aheadBytes - aheadPageBytes);
             if (charged < least) {
                 return -1;
             }
         }
         aheadBytes += charged;
+        updateFull();
         return charged;
     }
 
     /**
-     * The capacity of the owners of {@code lease} that no queued or borrowed lease reads yet.
-     */
-    private long unheldBytes(BatchLease lease) {
-        final ObjList<BufferOwner> leaseOwners = lease.getStorageOwners();
-        long bytes = 0;
-        for (int i = 0, n = leaseOwners.size(); i < n; i++) {
-            final BufferOwner owner = leaseOwners.getQuick(i);
-            if (!owners.isCounted(owner)) {
-                bytes += owner.getCapacity();
-            }
-        }
-        return bytes;
-    }
-
-    /**
      * Counts one lease fewer that reads each owner of {@code lease}; the last one takes an owner's capacity off the
-     * slot charged for it.
+     * slot charged for it, which is charged for the pages of the file once it is complete.
      */
     private void unaccount(BatchLease lease) {
-        final ObjList<BufferOwner> leaseOwners = lease.getStorageOwners();
-        for (int i = 0, n = leaseOwners.size(); i < n; i++) {
-            final int entry = owners.remove(leaseOwners.getQuick(i));
-            if (entry >= 0) {
-                changeSlotBytes(owners.tagOf(entry), -owners.capacityOf(entry));
+        final LongList freed = owners.remove(lease.getStorageOwners());
+        for (int i = 0, n = freed.size(); i < n; i += 2) {
+            final int tag = (int) freed.getQuick(i);
+            final long bytes = freed.getQuick(i + 1);
+            if (tag >= 0) {
+                changeSlotBytes(tag, -bytes, 0);
+            } else if (slot(~tag).isComplete) {
+                changeSlotBytes(~tag, 0, -bytes);
             }
         }
+    }
+
+    private void updateFull() {
+        isFull = aheadPageBytes > 0 && aheadBytes + aheadPageBytes + lastPageBytes > slotByteLimit() * driverCount;
     }
 
     /**
      * The leases of a morsel that the consumer has not taken, at most {@link #MAX_SLOT_LEASES}, see
      * {@link OrderedGather#publish}, in a ring that a morsel's batches pass through however many it publishes, and the
-     * capacity charged to the morsel.
+     * capacity charged to the morsel: that of its storage and, once it is complete, that of the pages of the file.
      */
     private static final class Slot {
         private final AsyncQueryErrorState error = new AsyncQueryErrorState("unexpected filter error");
@@ -1009,7 +1142,10 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
         private long bytes;
         private int head;
         private boolean isComplete;
+        // the pages of the file that the batches of a complete morsel keep
+        private long pageBytes;
         private long reserved;
+        private long rows;
         private int size;
 
         Slot() {
@@ -1019,12 +1155,16 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
         void add(BatchLease lease) {
             assert size < MAX_SLOT_LEASES;
             leases.setQuick((head + size++) % MAX_SLOT_LEASES, lease);
+            rows += lease.getView().getRowCount();
         }
 
         void clear() {
-            assert size == 0 && bytes == 0 && reserved == 0 : "slot retired with storage [bytes=" + bytes + ", reserved=" + reserved + ']';
+            assert size == 0 && bytes == 0 && pageBytes == 0 && reserved == 0 && rows == 0 : "slot retired with storage [bytes=" + bytes + ", pages=" + pageBytes +
+                    ", reserved=" + reserved + ", rows=" + rows + ']';
             head = 0;
-            error.clear();
+            if (error.hasError()) {
+                error.clear();
+            }
             isComplete = false;
         }
 
@@ -1033,6 +1173,7 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
             leases.setQuick(head, null);
             head = (head + 1) % MAX_SLOT_LEASES;
             size--;
+            rows -= lease.getView().getRowCount();
             return lease;
         }
 

@@ -28,6 +28,7 @@ import io.questdb.ParanoiaState;
 import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.std.Misc;
@@ -95,7 +96,8 @@ public class LatestByPlanningTest extends AbstractCairoTest {
                                     2
                                     3
                                     4
-                                    """
+                                    """,
+                            "Sort", "Limit", "Table Scan", "limit: 4"
                     );
                 }
                 assertLatest(
@@ -107,14 +109,16 @@ public class LatestByPlanningTest extends AbstractCairoTest {
                                 1
                                 2
                                 3
-                                """
+                                """,
+                        "Filter", "Limit", "Table Scan", "filter:", "limit: 4"
                 );
                 assertRows("SELECT id FROM (SELECT id,s,ts FROM lp_latest LIMIT 4) WHERE id<4 LATEST ON ts PARTITION BY s ORDER BY id", "id\n1\n2\n3\n");
                 assertLatest(
                         "SELECT id FROM (SELECT id,s,ts FROM lp_latest LIMIT 0) LATEST ON ts PARTITION BY s",
                         "LatestBy light",
                         "SelectedRecord > LatestBy light order_by_timestamp: true > Limit value: 0 > PageFrame > Row forward scan > Frame forward scan on: lp_latest",
-                        "id\n"
+                        "id\n",
+                        "Limit", "Table Scan", "limit: 0"
                 );
                 execute("DROP TABLE lp_latest");
             });
@@ -138,6 +142,7 @@ public class LatestByPlanningTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .withPlanContaining("Encode sort", "LatestBy light")
+                    .withBatchPlanContaining("Sort", "Latest By", "filter: v > 0", "output ordered by ts")
                     .inferTimestamp()
                     .inferRandomAccess()
                     .sizeMayVary()
@@ -183,7 +188,7 @@ public class LatestByPlanningTest extends AbstractCairoTest {
             };
             for (int i = 0; i < orders.length; i++) {
                 final String sql = "SELECT id FROM (SELECT id,s,ts FROM lp_latest ORDER BY " + orders[i] + " LIMIT 6) LATEST ON ts PARTITION BY s ORDER BY id";
-                assertLatest(sql, "LatestBy light", orderShapes[i], i == 0 ? "id\n3\n5\n6\n" : "id\n3\n4\n6\n");
+                assertLatest(sql, "LatestBy light", orderShapes[i], i == 0 ? "id\n3\n5\n6\n" : "id\n3\n4\n6\n", "Sort", "Table Scan", "limit: 6");
             }
             assertLatest(
                     "SELECT value FROM (SELECT id value,s key,ts stamp FROM lp_latest) LATEST ON stamp PARTITION BY key ORDER BY value",
@@ -194,7 +199,8 @@ public class LatestByPlanningTest extends AbstractCairoTest {
                             3
                             5
                             6
-                            """
+                            """,
+                    "Sort", "Table Scan"
             );
             assertLatest(
                     "SELECT * FROM (SELECT ts,id i1,id i2 FROM lp_latest) WHERE i1>0 AND i2<5 LATEST ON ts PARTITION BY i1",
@@ -206,7 +212,8 @@ public class LatestByPlanningTest extends AbstractCairoTest {
                             2020-01-01T23:59:59.000000Z	2	2
                             2020-01-02T00:00:00.000000Z	3	3
                             2020-01-02T00:00:00.000001Z	4	4
-                            """
+                            """,
+                    "Table Scan", "filter:"
             );
             assertLatest(
                     "SELECT ts FROM (SELECT id,s,ts FROM lp_latest) LATEST ON ts PARTITION BY s ORDER BY ts",
@@ -217,7 +224,8 @@ public class LatestByPlanningTest extends AbstractCairoTest {
                             2020-01-02T00:00:00.000000Z
                             2020-01-02T00:00:00.000001Z
                             2020-01-02T00:00:01.000000Z
-                            """
+                            """,
+                    "Sort", "Table Scan", "output ordered by ts"
             );
         });
     }
@@ -237,7 +245,8 @@ public class LatestByPlanningTest extends AbstractCairoTest {
                             2020-01-02T00:00:00.000000Z		3
                             2020-01-02T00:00:00.000000Z	A	5
                             2020-01-02T00:00:01.000000Z	B	6
-                            """
+                            """,
+                    "Table Scan", "output ordered by ts"
             );
             assertLatest(
                     "SELECT id,ts FROM (" + latest + ")",
@@ -248,7 +257,8 @@ public class LatestByPlanningTest extends AbstractCairoTest {
                             3	2020-01-02T00:00:00.000000Z
                             5	2020-01-02T00:00:00.000000Z
                             6	2020-01-02T00:00:01.000000Z
-                            """
+                            """,
+                    "Table Scan", "output ordered by ts"
             );
             assertLatest(
                     "WITH q AS (" + source + ") SELECT id FROM q LATEST ON ts PARTITION BY s ORDER BY id",
@@ -259,7 +269,8 @@ public class LatestByPlanningTest extends AbstractCairoTest {
                             3
                             5
                             6
-                            """
+                            """,
+                    "Sort", "Table Scan"
             );
             assertRows("SELECT id FROM (" + latest + ") ORDER BY id", "id\n3\n5\n6\n");
             assertLatest(
@@ -271,7 +282,8 @@ public class LatestByPlanningTest extends AbstractCairoTest {
                             3	3
                             5	3
                             6	6
-                            """
+                            """,
+                    "Table Scan"
             );
             assertLatest(
                     "SELECT ts,max(id) id FROM (" + latest + ") SAMPLE BY 1s ALIGN TO FIRST OBSERVATION",
@@ -281,7 +293,8 @@ public class LatestByPlanningTest extends AbstractCairoTest {
                             ts	id
                             2020-01-02T00:00:00.000000Z	5
                             2020-01-02T00:00:01.000000Z	6
-                            """
+                            """,
+                    "Table Scan", "output ordered by ts"
             );
         });
     }
@@ -300,7 +313,8 @@ public class LatestByPlanningTest extends AbstractCairoTest {
                             5	A	2020-01-02T00:00:00.000001Z
                             6	B	2020-01-02T00:00:01.000000Z
                             3		2020-01-02T00:00:00.000000Z
-                            """
+                            """,
+                    "Table Scan"
             );
             assertLatest(
                     "SELECT id,ts FROM (" + latest + ")",
@@ -311,11 +325,16 @@ public class LatestByPlanningTest extends AbstractCairoTest {
                             5	2020-01-02T00:00:00.000001Z
                             6	2020-01-02T00:00:01.000000Z
                             3	2020-01-02T00:00:00.000000Z
-                            """
+                            """,
+                    "Table Scan"
             );
             try (RecordCursorFactory factory = select("SELECT * FROM (" + latest + ") TIMESTAMP(ts)")) {
                 Assert.assertEquals(2, factory.getMetadata().getTimestampIndex());
-                TestUtils.assertContains(planText(factory), "LatestBy light");
+                // BATCH prints "Latest By" where LEGACY prints "LatestBy light".
+                final String expectedLatestOp = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH
+                        ? "Latest By"
+                        : "LatestBy light";
+                TestUtils.assertContains(planText(factory), expectedLatestOp);
                 final StringSink sink = new StringSink();
                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                     CursorPrinter.println(cursor, factory.getMetadata(), sink, true, false);
@@ -336,9 +355,15 @@ public class LatestByPlanningTest extends AbstractCairoTest {
                             3
                             5
                             6
-                            """
+                            """,
+                    "Sort", "Table Scan"
             );
-            assertQuery("SELECT a.id,b.id FROM (" + latest + ") a ASOF JOIN lp_latest b").noLeakCheck().fails(23, "TIMESTAMP column is required but not provided");
+            assertBatchSortsJoinSide(
+                    "SELECT a.id,b.id FROM (" + latest + ") a ASOF JOIN lp_latest b",
+                    23,
+                    "TIMESTAMP column is required but not provided",
+                    "SELECT a.id,b.id FROM (" + latest + " ORDER BY ts) a ASOF JOIN lp_latest b"
+            );
             assertQuery("SELECT ts,max(id) FROM (" + latest + ") SAMPLE BY 1s ALIGN TO FIRST OBSERVATION").noLeakCheck().fails(24, "TIMESTAMP column is required but not provided");
         });
     }
@@ -358,7 +383,8 @@ public class LatestByPlanningTest extends AbstractCairoTest {
                             2
                             3
                             4
-                            """
+                            """,
+                    "Sort", "Limit", "Table Scan", "limit:"
             );
             RecordCursorFactory retained = null;
             try {
@@ -395,7 +421,8 @@ public class LatestByPlanningTest extends AbstractCairoTest {
                             4
                             2
                             3
-                            """
+                            """,
+                    "Limit", "Table Scan", "limit: 4"
             );
         });
     }
@@ -422,7 +449,8 @@ public class LatestByPlanningTest extends AbstractCairoTest {
                                 2
                                 3
                                 4
-                                """
+                                """,
+                        "Table Scan", "filter:", "order: ts desc"
                 );
                 try (RecordCursorFactory unopened = select(sql)) {
                     Assert.assertNotNull(unopened);
@@ -444,7 +472,8 @@ public class LatestByPlanningTest extends AbstractCairoTest {
                             id
                             2
                             3
-                            """
+                            """,
+                    "Table Scan", "order: backward"
             );
             assertLatest(
                     "SELECT id FROM lp_latest LATEST BY k WHERE id<3",
@@ -454,7 +483,8 @@ public class LatestByPlanningTest extends AbstractCairoTest {
                             id
                             1
                             2
-                            """
+                            """,
+                    "Table Scan", "filter:", "order: backward"
             );
             assertQuery("SELECT * FROM lp_latest LATEST ON ts PARTITION BY k").noLeakCheck().fails(34, "latest by over a table requires designated TIMESTAMP");
         });
@@ -473,7 +503,8 @@ public class LatestByPlanningTest extends AbstractCairoTest {
                             3		2020-01-02T00:00:00.000000Z
                             5	A	2020-01-02T00:00:00.000001Z
                             6	B	2020-01-02T00:00:01.000000Z
-                            """
+                            """,
+                    "Index Scan", "order: ts desc", "output ordered by ts"
             );
             assertLatest(
                     "SELECT id,u,ts FROM lp_latest LATEST ON ts PARTITION BY u",
@@ -484,7 +515,8 @@ public class LatestByPlanningTest extends AbstractCairoTest {
                             3		2020-01-02T00:00:00.000000Z
                             5	X	2020-01-02T00:00:00.000001Z
                             6	Y	2020-01-02T00:00:01.000000Z
-                            """
+                            """,
+                    "Table Scan", "order: ts desc", "output ordered by ts"
             );
             assertLatest(
                     "SELECT id,s,u,ts FROM lp_latest LATEST ON ts PARTITION BY s,u",
@@ -495,7 +527,8 @@ public class LatestByPlanningTest extends AbstractCairoTest {
                             3			2020-01-02T00:00:00.000000Z
                             5	A	X	2020-01-02T00:00:00.000001Z
                             6	B	Y	2020-01-02T00:00:01.000000Z
-                            """
+                            """,
+                    "Table Scan", "order: ts desc", "output ordered by ts"
             );
             assertLatest(
                     "SELECT id,k,ts FROM lp_latest LATEST ON ts PARTITION BY k",
@@ -506,7 +539,8 @@ public class LatestByPlanningTest extends AbstractCairoTest {
                             3	null	2020-01-02T00:00:00.000000Z
                             5	1	2020-01-02T00:00:00.000001Z
                             6	2	2020-01-02T00:00:01.000000Z
-                            """
+                            """,
+                    "Table Scan", "order: ts desc", "output ordered by ts"
             );
             assertLatest(
                     "SELECT id,k,v,ts FROM lp_latest LATEST ON ts PARTITION BY k,v",
@@ -517,7 +551,8 @@ public class LatestByPlanningTest extends AbstractCairoTest {
                             3	null		2020-01-02T00:00:00.000000Z
                             5	1	alpha	2020-01-02T00:00:00.000001Z
                             6	2	beta	2020-01-02T00:00:01.000000Z
-                            """
+                            """,
+                    "Table Scan", "order: ts desc", "output ordered by ts"
             );
             assertLatest(
                     "SELECT id FROM lp_latest LATEST ON ts PARTITION BY s",
@@ -528,7 +563,8 @@ public class LatestByPlanningTest extends AbstractCairoTest {
                             3
                             5
                             6
-                            """
+                            """,
+                    "Index Scan", "order: ts desc"
             );
         });
     }
@@ -560,7 +596,8 @@ public class LatestByPlanningTest extends AbstractCairoTest {
                                     1	2020-01-01T23:59:58.000000Z
                                     2	2020-01-01T23:59:59.000000Z
                                     3	2020-01-02T00:00:00.000000Z
-                                    """
+                                    """,
+                            "Interval Scan", "intervals:", "order: ts desc", "output ordered by ts"
                     );
                 }
                 final String first = isNanos ? "'2020-01-01T23:59:59.000000000Z'" : "'2020-01-01T23:59:59.000000Z'";
@@ -573,14 +610,16 @@ public class LatestByPlanningTest extends AbstractCairoTest {
                                 id
                                 2
                                 5
-                                """
+                                """,
+                        "Interval Scan", "intervals:", "order: ts desc"
                 );
                 assertLatest(
                         "SELECT id FROM lp_latest WHERE ts>" + bound
                                 + " AND ts<" + first + " LATEST ON ts PARTITION BY s",
                         "Interval backward scan",
                         "SelectedRecord > LatestByDeferredListValuesFiltered > Interval backward scan on: lp_latest",
-                        "id\n"
+                        "id\n",
+                        "Interval Scan", "intervals:", "order: ts desc"
                 );
                 execute("DROP TABLE lp_latest");
             });
@@ -601,7 +640,8 @@ public class LatestByPlanningTest extends AbstractCairoTest {
                             id
                             6
                             5
-                            """
+                            """,
+                    "Top K", "Index Scan", "order: ts desc", "limit: 2"
             );
             assertLatest(
                     "SELECT id FROM lp_latest LATEST ON ts PARTITION BY k ORDER BY id DESC LIMIT 2",
@@ -611,7 +651,8 @@ public class LatestByPlanningTest extends AbstractCairoTest {
                             id
                             6
                             5
-                            """
+                            """,
+                    "Top K", "Table Scan", "order: ts desc", "limit: 2"
             );
             assertLatest(
                     "SELECT id,ts FROM lp_latest LATEST ON ts PARTITION BY s ORDER BY ts DESC",
@@ -622,7 +663,8 @@ public class LatestByPlanningTest extends AbstractCairoTest {
                             6	2020-01-02T00:00:01.000000Z
                             5	2020-01-02T00:00:00.000001Z
                             3	2020-01-02T00:00:00.000000Z
-                            """
+                            """,
+                    "Sort", "Index Scan", "order: ts desc", "output ordered by ts desc"
             );
             assertLatest(
                     "SELECT count() FROM lp_latest LATEST ON ts PARTITION BY s",
@@ -631,7 +673,8 @@ public class LatestByPlanningTest extends AbstractCairoTest {
                     """
                             count
                             3
-                            """
+                            """,
+                    "Group By", "Index Scan", "order: ts desc"
             );
             assertLatest(
                     "SELECT sum(id) FROM lp_latest LATEST ON ts PARTITION BY k",
@@ -640,7 +683,8 @@ public class LatestByPlanningTest extends AbstractCairoTest {
                     """
                             sum
                             14
-                            """
+                            """,
+                    "Group By", "Table Scan", "order: ts desc"
             );
         });
     }
@@ -689,7 +733,8 @@ public class LatestByPlanningTest extends AbstractCairoTest {
                     "SELECT id FROM lp_latest LATEST ON ts PARTITION BY k",
                     "LatestByAllFiltered",
                     "SelectedRecord > LatestByAllFiltered > Row backward scan > Frame backward scan on: lp_latest",
-                    "id\n"
+                    "id\n",
+                    "Table Scan", "order: ts desc"
             );
         });
     }
@@ -719,7 +764,8 @@ public class LatestByPlanningTest extends AbstractCairoTest {
                                 2
                                 3
                                 4
-                                """
+                                """,
+                        "Table Scan", "filter:", "order: ts desc"
                 );
                 assertLatest(
                         "SELECT id FROM lp_latest WHERE true LATEST ON ts PARTITION BY " + key,
@@ -730,13 +776,15 @@ public class LatestByPlanningTest extends AbstractCairoTest {
                                 3
                                 5
                                 6
-                                """
+                                """,
+                        i == 0 ? "Index Scan" : "Table Scan", "order: ts desc"
                 );
                 assertLatest(
                         "SELECT id FROM lp_latest WHERE false LATEST ON ts PARTITION BY " + key,
                         "Empty table",
                         "SelectedRecord > Empty table",
-                        "id\n"
+                        "id\n",
+                        "Empty Scan"
                 );
             }
             assertLatest(
@@ -748,7 +796,8 @@ public class LatestByPlanningTest extends AbstractCairoTest {
                             id
                             3
                             4
-                            """
+                            """,
+                    "Interval Scan", "intervals:", "filter:", "order: ts desc"
             );
             assertRows("SELECT id FROM (SELECT id FROM lp_latest WHERE id<5 LATEST ON ts PARTITION BY s,u)"
                     + " WHERE id<4", "id\n2\n3\n");
@@ -760,7 +809,8 @@ public class LatestByPlanningTest extends AbstractCairoTest {
                             id
                             2
                             4
-                            """
+                            """,
+                    "Table Scan", "filter:", "order: ts desc"
             );
         });
     }
@@ -790,7 +840,8 @@ public class LatestByPlanningTest extends AbstractCairoTest {
                             3
                             5
                             6
-                            """
+                            """,
+                    "Table Scan", "filter:", "order: ts desc"
             );
             try (RecordCursorFactory factory = select(runtime)) {
                 bindVariableService.setBoolean(0, false);
@@ -811,7 +862,8 @@ public class LatestByPlanningTest extends AbstractCairoTest {
                     "SELECT id FROM lp_latest WHERE id<id LATEST ON ts PARTITION BY s",
                     "Empty table",
                     "SelectedRecord > Empty table",
-                    "id\n"
+                    "id\n",
+                    "Empty Scan"
             );
             assertLatest(
                     "SELECT id FROM lp_latest WHERE id=id LATEST ON ts PARTITION BY s",
@@ -822,13 +874,15 @@ public class LatestByPlanningTest extends AbstractCairoTest {
                             3
                             5
                             6
-                            """
+                            """,
+                    "Table Scan", "order: ts desc"
             );
             assertLatest(
                     "SELECT id FROM lp_latest WHERE k<>k LATEST ON ts PARTITION BY s",
                     "Empty table",
                     "SelectedRecord > Empty table",
-                    "id\n"
+                    "id\n",
+                    "Empty Scan"
             );
             assertLatest(
                     "SELECT id FROM lp_latest WHERE id<=id OR k=1 LATEST ON ts PARTITION BY s",
@@ -839,7 +893,8 @@ public class LatestByPlanningTest extends AbstractCairoTest {
                             3
                             5
                             6
-                            """
+                            """,
+                    "Table Scan", "filter:", "order: ts desc"
             );
         });
     }
@@ -860,19 +915,23 @@ public class LatestByPlanningTest extends AbstractCairoTest {
             bindVariableService.setStr(0, "A");
             final String[] shapes5 = {"SelectedRecord > LatestByDeferredListValuesFiltered > Frame backward scan on: lp_latest", "SelectedRecord > LatestByDeferredListValuesFiltered > Frame backward scan on: lp_latest", "SelectedRecord > LatestByDeferredListValuesFiltered > Frame backward scan on: lp_latest", "SelectedRecord > LatestByDeferredListValuesFiltered > Frame backward scan on: lp_latest", "SelectedRecord > LatestByDeferredListValuesFiltered > Frame backward scan on: lp_latest", "SelectedRecord > LatestByValueDeferredFiltered > Frame backward scan on: lp_latest", "SelectedRecord > Empty table", "SelectedRecord > LatestByDeferredListValuesFiltered > Frame backward scan on: lp_latest", "SelectedRecord > LatestByDeferredListValuesFiltered > Frame backward scan on: lp_latest", "SelectedRecord > LatestByValueDeferredFiltered > Frame backward scan on: lp_latest"};
             final String[] shapes4 = {"SelectedRecord > Index backward scan on: s > Frame backward scan on: lp_latest", "SelectedRecord > Index backward scan on: s > Frame backward scan on: lp_latest", "SelectedRecord > Index backward scan on: s > Frame backward scan on: lp_latest", "SelectedRecord > LatestByDeferredListValuesFiltered > Frame backward scan on: lp_latest", "SelectedRecord > LatestByDeferredListValuesFiltered > Frame backward scan on: lp_latest", "SelectedRecord > PageFrame > Index backward scan on: s deferred: true > Frame backward scan on: lp_latest", "SelectedRecord > Empty table", "SelectedRecord > Index backward scan on: s > Frame backward scan on: lp_latest", "SelectedRecord > LatestByDeferredListValuesFiltered > Frame backward scan on: lp_latest", "SelectedRecord > Index backward scan on: s > Frame backward scan on: lp_latest"};
+            final String[] batchScans4 = {"Index Scan", "Index Scan", "Index Scan", "Table Scan", "Table Scan", "Index Scan", "Empty Scan", "Index Scan", "Table Scan", "Index Scan"};
+            final String[] batchScans5 = {"Table Scan", "Table Scan", "Table Scan", "Table Scan", "Table Scan", "Table Scan", "Empty Scan", "Table Scan", "Table Scan", "Table Scan"};
             for (int i = 0, n = predicates.size(); i < n; i++) {
                 assertLatest(
                         "SELECT id FROM lp_latest WHERE " + predicates.getQuick(i) + " LATEST ON ts PARTITION BY s",
                         "",
                         shapes4[i],
-                        symbolRows.getQuick(i)
+                        symbolRows.getQuick(i),
+                        batchScans4[i]
                 );
                 assertLatest(
                         "SELECT id FROM lp_latest WHERE " + predicates.getQuick(i).replace("s", "u")
                                 .replace("'A'", "'X'").replace("'B'", "'Y'") + " LATEST ON ts PARTITION BY u",
                         "",
                         shapes5[i],
-                        plainRows.getQuick(i)
+                        plainRows.getQuick(i),
+                        batchScans5[i]
                 );
             }
         });
@@ -895,6 +954,7 @@ public class LatestByPlanningTest extends AbstractCairoTest {
                 final String value = i == 0 ? "'A'" : "'X'";
                 final String specialization = i == 0 ? "Index backward scan" : "LatestByValueDeferredFiltered";
                 final String suffix = " LATEST ON ts PARTITION BY " + key;
+                final String batchScan = i == 0 ? "Index Scan" : "Table Scan";
                 assertLatest(
                         "SELECT id FROM lp_latest WHERE " + key + "=" + value + suffix,
                         specialization,
@@ -902,7 +962,8 @@ public class LatestByPlanningTest extends AbstractCairoTest {
                         """
                                 id
                                 5
-                                """
+                                """,
+                        batchScan, "order: ts desc"
                 );
                 assertLatest(
                         "SELECT id FROM lp_latest WHERE " + value + "=" + key + suffix,
@@ -911,7 +972,8 @@ public class LatestByPlanningTest extends AbstractCairoTest {
                         """
                                 id
                                 5
-                                """
+                                """,
+                        batchScan, "order: ts desc"
                 );
                 assertRows("SELECT id FROM lp_latest WHERE " + key + "=" + value + suffix, "id\n5\n");
                 assertLatest(
@@ -921,7 +983,8 @@ public class LatestByPlanningTest extends AbstractCairoTest {
                         """
                                 id
                                 3
-                                """
+                                """,
+                        batchScan, "order: ts desc"
                 );
                 assertLatest(
                         "SELECT id FROM lp_latest WHERE " + key + "=null::CHAR" + suffix,
@@ -930,13 +993,15 @@ public class LatestByPlanningTest extends AbstractCairoTest {
                         """
                                 id
                                 3
-                                """
+                                """,
+                        batchScan, "order: ts desc"
                 );
                 assertLatest(
                         "SELECT id FROM lp_latest WHERE " + key + "='missing'" + suffix,
                         i == 0 ? "deferred: true" : "LatestByValueDeferredFiltered",
                         shapes10[i],
-                        "id\n"
+                        "id\n",
+                        batchScan, "order: ts desc"
                 );
             }
             execute("INSERT INTO lp_latest VALUES(7,'''','''',7,'quote','2020-01-03')");
@@ -947,7 +1012,8 @@ public class LatestByPlanningTest extends AbstractCairoTest {
                     """
                             id
                             7
-                            """
+                            """,
+                    "Index Scan", "order: ts desc"
             );
         });
     }
@@ -970,7 +1036,8 @@ public class LatestByPlanningTest extends AbstractCairoTest {
                         """
                                 id
                                 4
-                                """
+                                """,
+                        "Index Scan", "filter:", "order: ts desc"
                 );
             }
             assertLatest(
@@ -980,7 +1047,8 @@ public class LatestByPlanningTest extends AbstractCairoTest {
                     """
                             id
                             4
-                            """
+                            """,
+                    "Table Scan", "filter:", "order: ts desc"
             );
             final String ordered = "SELECT id FROM lp_latest WHERE ts>='2020-01-02T00:00:00.000000Z'"
                     + " AND s='A' AND id<5 LATEST ON ts PARTITION BY s ORDER BY ts DESC";
@@ -991,7 +1059,8 @@ public class LatestByPlanningTest extends AbstractCairoTest {
                     """
                             id
                             4
-                            """
+                            """,
+                    "Sort", "Index Scan", "intervals:", "filter:", "order: ts desc"
             );
             assertRows("SELECT id FROM (SELECT id FROM lp_latest WHERE s='A' LATEST ON ts PARTITION BY s) WHERE id<5", "id\n");
             assertLatest(
@@ -1001,7 +1070,8 @@ public class LatestByPlanningTest extends AbstractCairoTest {
                     """
                             count
                             1
-                            """
+                            """,
+                    "Group By", "Index Scan", "order: ts desc"
             );
         });
     }
@@ -1022,7 +1092,8 @@ public class LatestByPlanningTest extends AbstractCairoTest {
                     """
                             id
                             4
-                            """
+                            """,
+                    "Index Scan", "filter:", "order: ts desc"
             );
             assertLatest(
                     plainSql,
@@ -1031,7 +1102,8 @@ public class LatestByPlanningTest extends AbstractCairoTest {
                     """
                             id
                             4
-                            """
+                            """,
+                    "Table Scan", "filter:", "order: ts desc"
             );
             try (RecordCursorFactory indexed = select(indexedSql); RecordCursorFactory plain = select(plainSql)) {
                 assertFactory(indexed).withContext(sqlExecutionContext).inferTimestamp().inferRandomAccess().sizeMayVary().returns("id\n4\n");
@@ -1069,7 +1141,8 @@ public class LatestByPlanningTest extends AbstractCairoTest {
                     """
                             id
                             4
-                            """
+                            """,
+                    "Index Scan", "covering index: s", "order: ts desc"
             );
             final String nullSql = "SELECT id FROM lp_latest WHERE s=null AND id<2 LATEST ON ts PARTITION BY s";
             assertCoveringBackup(
@@ -1122,13 +1195,15 @@ public class LatestByPlanningTest extends AbstractCairoTest {
                                 id
                                 1
                                 2
-                                """
+                                """,
+                        "Table Scan", "filter:", "order: ts desc"
                 );
                 assertLatest(
                         "SELECT id FROM lp_latest WHERE false LATEST ON ts PARTITION BY k",
                         "Empty table",
                         "SelectedRecord > Empty table",
-                        "id\n"
+                        "id\n",
+                        "Empty Scan"
                 );
                 sqlExecutionContext.setParquetRowGroupPruningEnabled(false);
                 assertLatest(
@@ -1139,7 +1214,8 @@ public class LatestByPlanningTest extends AbstractCairoTest {
                                 id
                                 1
                                 2
-                                """
+                                """,
+                        "Table Scan", "filter:", "order: ts desc"
                 );
             } finally {
                 sqlExecutionContext.setParquetRowGroupPruningEnabled(wasPruningEnabled);
@@ -1152,6 +1228,7 @@ public class LatestByPlanningTest extends AbstractCairoTest {
         assertQuery(sql)
                 .noLeakCheck()
                 .withPlanContaining("backup: true")
+                .withBatchPlanContaining("Latest By", "Index Scan", "covering index: s")
                 .inferTimestamp()
                 .noRandomAccess()
                 .skipRandomAccessProbe()
@@ -1159,11 +1236,13 @@ public class LatestByPlanningTest extends AbstractCairoTest {
                 .returns(expected);
     }
 
-    private void assertLatest(String sql, String specialization, String shape, String expected) throws Exception {
+    private void assertLatest(String sql, String specialization, String shape, String expected, String... batchPlanFragments) throws Exception {
         assertPlanShape(sql, shape);
         assertQuery(sql)
                 .noLeakCheck()
                 .withPlanContaining(specialization)
+                .withBatchPlanContaining("Latest By")
+                .withBatchPlanContaining(batchPlanFragments)
                 .inferTimestamp()
                 .inferRandomAccess()
                 .sizeMayVary()
@@ -1171,6 +1250,10 @@ public class LatestByPlanningTest extends AbstractCairoTest {
     }
 
     private void assertPlanShape(String sql, String shape) throws Exception {
+        if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+            // PlanShape matches LEGACY TextPlanSink node names; BATCH plans are asserted via withBatchPlanContaining.
+            return;
+        }
         try (RecordCursorFactory factory = select(sql)) {
             TestUtils.assertEquals(shape, PlanShape.of(factory, sqlExecutionContext));
         }

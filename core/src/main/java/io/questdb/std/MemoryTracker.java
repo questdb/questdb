@@ -37,9 +37,13 @@ import java.util.concurrent.atomic.AtomicReferenceArray;
 /**
  * Tracks native memory charged to one bounded workload. The first 16 bytes of
  * the native block are the stable OSS {@code {used, limit}} ABI. Enterprise
- * may initialize the versioned Resource Group tail in the same cache line.
+ * may initialize the versioned Resource Group tail in the same cache line. The
+ * next line names the workload to native code, whose error of a passed limit
+ * reads as that of {@link #throwLimitExceeded}.
  *
- * <p>Plain OSS trackers publish every allocation synchronously. A Resource
+ * <p>Plain OSS trackers publish every allocation synchronously, but those of
+ * a batch engine kernel at the end of its call at the latest, see
+ * {@code CountedCall} in {@code allocator.rs}. A Resource
  * Group tracker batches a signed delta in OS-thread-local state owned by
  * libquestdbr, shared by Java and native allocations, and publishes it when
  * the adaptive threshold or an execution boundary is reached.</p>
@@ -61,7 +65,7 @@ public abstract class MemoryTracker implements Closeable {
     private static final int SCOPE_PROCESS = 2;
     private static final int SCOPE_QUERY = 1;
 
-    // how the batch consumers of the query share its limit, which gives back reclaimable memory to a charge past it
+    // how the batch consumers of the query share its limit
     private final QueryBudget budget = new QueryBudget(this);
     // Covered-index buffers are released by a reusable reduce-task pool after
     // the owning query has ended. Their outstanding charge is reconciled at
@@ -222,8 +226,7 @@ public abstract class MemoryTracker implements Closeable {
      * boundary.
      */
     public final long getUsed() {
-        final long base = nativeAddress;
-        return base == 0 ? 0 : Math.max(Unsafe.getLongVolatile(base + Unsafe.MEMORY_TRACKER_USED_OFFSET), 0);
+        return Math.max(getBalance(), 0);
     }
 
     public abstract MemoryTrackerWorkload getWorkload();
@@ -257,6 +260,15 @@ public abstract class MemoryTracker implements Closeable {
                 return;
             }
         }
+    }
+
+    /**
+     * The published charges less the releases. It is negative while a thread still counts a charge for itself whose memory
+     * another one released, and once an execution freed memory of the one before it, see {@link KeptMemory}.
+     */
+    protected final long getBalance() {
+        final long base = nativeAddress;
+        return base == 0 ? 0 : Unsafe.getLongVolatile(base + Unsafe.MEMORY_TRACKER_USED_OFFSET);
     }
 
     protected final void clearResourceMemory() {
@@ -352,23 +364,25 @@ public abstract class MemoryTracker implements Closeable {
             addr = Unsafe.constructTrackerNativeAllocator(this, memoryTag);
             nativeAllocators[idx] = addr;
         }
+        nameWorkload();
         return addr;
     }
 
-    final void release(long bytes) {
+    /**
+     * Has native code name the workload in its errors: a pooled tracker, and what keeps its address, serve one after the
+     * other.
+     */
+    final void nameWorkload() {
         final long base = nativeAddress;
-        if (bytes <= 0 || base == 0) {
-            return;
+        if (base != 0) {
+            Unsafe.putLongVolatile(base + Unsafe.MEMORY_TRACKER_QUERY_ID_OFFSET, getQueryId());
+            Unsafe.putLongVolatile(base + Unsafe.MEMORY_TRACKER_WORKLOAD_OFFSET, getWorkload().ordinal());
         }
-        if (Unsafe.getLongVolatile(base + RESOURCE_MEMORY_MAGIC_OFFSET) == RESOURCE_MEMORY_MAGIC) {
-            CarrierIdentity.creditMemoryTracker(base, bytes);
-            return;
-        }
-        final long usedAddress = base + Unsafe.MEMORY_TRACKER_USED_OFFSET;
-        final long previous = Unsafe.getUnsafe().getAndAddLong(null, usedAddress, -bytes);
-        if (previous < bytes) {
-            assert false : "memory tracker underflow [used=" + (previous - bytes) + ", size=" + bytes + ']';
-            Unsafe.getUnsafe().getAndAddLong(null, usedAddress, bytes - previous);
+    }
+
+    final void release(long bytes) {
+        if (bytes > 0) {
+            settle(-bytes);
         }
     }
 
@@ -379,19 +393,32 @@ public abstract class MemoryTracker implements Closeable {
         }
         int scope = tryReserve(base, bytes);
         if (scope != 0) {
-            // Free cheap unpinned spares, kept frames, and idle key caches first across query/group/process limits.
-            budget.reclaim(bytes);
+            // Tries again whatever the reclaimers free here: another thread may have freed memory since, a reclaimer's
+            // for one, which then no longer counts among the reclaimers. A failed charge charges nothing, so the second
+            // try costs only the time.
+            reclaim();
             scope = tryReserve(base, bytes);
-            if (scope != 0) {
-                // Tries again whatever the reclaimers free here: another thread may have freed memory since, a
-                // reclaimer's for one, which then no longer counts among the reclaimers.
-                reclaim();
-                scope = tryReserve(base, bytes);
-            }
         }
         if (scope != 0) {
             throwLimitExceeded(scope, bytes, memoryTag);
         }
+    }
+
+    /**
+     * Charges {@code bytes} that are taken already, whatever the limits, or takes a charge back when they are negative.
+     */
+    final void settle(long bytes) {
+        final long base = nativeAddress;
+        if (bytes == 0 || base == 0) {
+            return;
+        }
+        if (Unsafe.getLongVolatile(base + RESOURCE_MEMORY_MAGIC_OFFSET) == RESOURCE_MEMORY_MAGIC) {
+            CarrierIdentity.settleMemoryTracker(base, bytes);
+            return;
+        }
+        // The counter is signed: a thread may free what another one took in a kernel call that still counts it for itself.
+        // The counter is back at 0 when the workload is over, which PerQueryMemoryTracker checks.
+        Unsafe.getUnsafe().getAndAddLong(null, base + Unsafe.MEMORY_TRACKER_USED_OFFSET, bytes);
     }
 
     private static long calculateUnpublishedThreshold(long base, long groupAddress, long processAddress) {

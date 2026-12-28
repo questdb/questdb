@@ -25,10 +25,8 @@
 package io.questdb.cairo.read;
 
 import io.questdb.std.LongList;
-import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.ObjList;
-import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
 import org.jetbrains.annotations.Nullable;
 
@@ -38,9 +36,8 @@ import org.jetbrains.annotations.Nullable;
  * it up to an aligned end, but for the block at the near end of a window of every row that continues another, which it
  * copies from the buffer of that window. Its tracker charges its memory.
  * <p>
- * A buffer keeps its memory for reads that take half of it or more, as the windows of a morsel take about the same
- * bytes but for the first and the last, and gives it back for a read that takes less: the retainers of a window's rows
- * weigh what they hold by the capacity of its buffers, see {@code BatchPageRows}.
+ * A buffer keeps its memory for reads that take about as much, see {@link ReadMemory}, as the windows of a morsel take
+ * about the same bytes but for the first and the last.
  */
 final class WindowBuffer {
     private static final int EXTENT_LONGS = 6;
@@ -50,35 +47,29 @@ final class WindowBuffer {
     private static final int REGION_OFFSET = 3;
     private static final int REQUESTED_HI = 1;
     private static final int REQUESTED_LO = 0;
-    // a buffer gives its memory back once it holds more than this many times what a read takes
-    private static final int SHRINK_RATIO = 2;
-    private static final long SIZE_GRANULARITY = 4096;
     // per extent: the bytes of the file it holds, the aligned offset of the file at the start of its region, the
     // offset of the region in the buffer, and the aligned bytes its read asks for, none when the length is 0
     private final LongList extents = new LongList();
     private final ObjList<FileRead> fileReads = new ObjList<>();
-    private long address;
+    private final ReadMemory memory;
     // the bytes of the file the buffer copied from the window before, an empty range when none
     private long carriedHi;
     private long carriedLo;
     // the bytes of the file a buffer of every row holds once its read has completed, which a window after it may copy
     private long heldHi;
     private long heldLo;
-    private long raw;
-    private long rawSize;
-    private @Nullable MemoryTracker tracker;
     // the bytes of the buffer its regions take
     private long used;
 
     WindowBuffer(@Nullable MemoryTracker tracker) {
-        this.tracker = tracker;
+        memory = new ReadMemory(tracker);
     }
 
     /**
      * The address of byte {@code offset} of the file in the region of {@code extent}.
      */
     long addressOf(int extent, long offset) {
-        return address + get(extent, REGION_OFFSET) + offset - get(extent, REGION_LO);
+        return memory.getAddress() + get(extent, REGION_OFFSET) + offset - get(extent, REGION_LO);
     }
 
     /**
@@ -120,22 +111,18 @@ final class WindowBuffer {
     }
 
     void free() {
-        if (raw != 0) {
-            raw = Unsafe.free(raw, rawSize, MemoryTag.NATIVE_TABLE_READER, tracker);
-            rawSize = 0;
-            address = 0;
-        }
+        memory.free();
     }
 
     long getAddress() {
-        return address;
+        return memory.getAddress();
     }
 
     /**
      * The bytes of memory the buffer holds, which its tracker charges.
      */
     long getCapacity() {
-        return rawSize;
+        return memory.getCapacity();
     }
 
     int getExtentCount() {
@@ -179,6 +166,31 @@ final class WindowBuffer {
             // the bytes it copied adjoin those it read
             heldLo = carriedLo < carriedHi ? Math.min(carriedLo, readOffset) : readOffset;
             heldHi = Math.max(readOffset + fileReads.getQuick(0).getResult(), carriedHi);
+        }
+    }
+
+    /**
+     * Takes a copy of what a window that continues the one of {@code before}, a buffer of every row, may copy from it, in
+     * the place of which it then reserves its own buffer, see {@link #reserve(long, long, long, boolean, WindowBuffer, boolean)}.
+     */
+    void keepRest(WindowBuffer before, boolean isBackward) {
+        reset();
+        if (before.heldLo == before.heldHi) {
+            free();
+            return;
+        }
+        final long requestedLo = before.getRequestedLo(0);
+        final long requestedHi = before.getRequestedHi(0);
+        final long lo = isBackward ? before.heldLo : Math.max(before.heldLo, requestedHi);
+        final long hi = isBackward ? Math.min(before.heldHi, requestedLo) : before.heldHi;
+        if (lo < hi) {
+            allocate(hi - lo, Long.BYTES);
+            addExtent(requestedLo, requestedHi, lo, 0, lo, 0);
+            Vect.memcpy(getAddress(), before.addressOf(0, lo), hi - lo);
+            heldLo = lo;
+            heldHi = hi;
+        } else {
+            free();
         }
     }
 
@@ -265,8 +277,7 @@ final class WindowBuffer {
      * Binds the buffer, which holds no memory, to the tracker that charges the memory it takes from now on.
      */
     void setMemoryTracker(@Nullable MemoryTracker tracker) {
-        assert raw == 0 : "buffer holds memory of another tracker";
-        this.tracker = tracker;
+        memory.setMemoryTracker(tracker);
     }
 
     /**
@@ -289,8 +300,7 @@ final class WindowBuffer {
      * Credits the tracker that charges the memory of the buffer with its bytes, and frees them later without one.
      */
     void untrack() {
-        Unsafe.releaseHeldMemory(rawSize, tracker);
-        tracker = null;
+        memory.untrack();
     }
 
     private void addExtent(long requestedLo, long requestedHi, long regionLo, long regionOffset, long readOffset, long readLength) {
@@ -298,23 +308,13 @@ final class WindowBuffer {
         extents.add(readOffset, readLength);
     }
 
-    /**
-     * Takes memory for {@code bytes} of regions, from an address aligned to {@code alignment}: the same memory as
-     * before for a read that takes half of it or more, new memory otherwise.
-     */
     private void allocate(long bytes, long alignment) {
         used = bytes;
-        final long size = (bytes + alignment + SIZE_GRANULARITY - 1) & -SIZE_GRANULARITY;
-        if (rawSize < size || rawSize > SHRINK_RATIO * size) {
-            free();
-            raw = Unsafe.malloc(size, MemoryTag.NATIVE_TABLE_READER, tracker);
-            rawSize = size;
-            address = (raw + alignment - 1) & -alignment;
-        }
+        memory.allocate(bytes, alignment);
     }
 
     private void carry(WindowBuffer before, long regionLo, long lo, long hi) {
-        Vect.memcpy(address + lo - regionLo, before.addressOf(0, lo), hi - lo);
+        Vect.memcpy(memory.getAddress() + lo - regionLo, before.addressOf(0, lo), hi - lo);
         carriedLo = lo;
         carriedHi = hi;
     }

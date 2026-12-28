@@ -158,8 +158,14 @@ public class SampleByBindValidationTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createTable();
             final String generationError = "SELECT ts FROM t WHERE x = " + GENERATION_ERROR_SUBQUERY;
-            assertQuery(generationError).noLeakCheck()
-                    .fails(generationError.indexOf("ASOF"), "left side of time series join doesn't have ASC timestamp order");
+            if (!isBatchEngine()) {
+                assertQuery(generationError).noLeakCheck()
+                        .fails(generationError.indexOf("ASOF"), "left side of time series join doesn't have ASC timestamp order");
+            } else {
+                // the batch engine sorts that side, so the sub-query runs, and returns a row for each row of t
+                assertQuery(generationError).noLeakCheck()
+                        .fails(generationError.indexOf(GENERATION_ERROR_SUBQUERY) + 1, "scalar sub-query returned more than one row");
+            }
             for (String[] c : CASES) {
                 final String sql = "SELECT ts FROM t WHERE x = " + GENERATION_ERROR_SUBQUERY + " UNION ALL SELECT ts FROM (" + c[0] + ")";
                 assertQuery(sql).noLeakCheck().fails(position(sql, c), c[2]);

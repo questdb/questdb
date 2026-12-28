@@ -33,6 +33,7 @@ import io.questdb.griffin.plan.logical.ExpressionVisitor;
 import io.questdb.griffin.plan.logical.FillPlan;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
+import io.questdb.griffin.plan.logical.HorizonJoinPlan;
 import io.questdb.griffin.plan.logical.JoinPlan;
 import io.questdb.griffin.plan.logical.LeafPlan;
 import io.questdb.griffin.plan.logical.LimitPlan;
@@ -48,6 +49,7 @@ import io.questdb.griffin.plan.logical.UnaryPlan;
 import io.questdb.griffin.plan.logical.WindowPlan;
 import io.questdb.std.Chars;
 import io.questdb.std.IntHashSet;
+import io.questdb.std.IntIntHashMap;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
@@ -60,27 +62,33 @@ import org.jetbrains.annotations.Nullable;
  * the projections of the derived tables in a LATERAL body.
  */
 final class ProjectionMerge implements OptimiserPass {
+    // the columns that a projection merging with the one beneath it selects of that one, under the ids it gives them
+    private final IntIntHashMap aliasIds = new IntIntHashMap();
     private final OptimiserContext context;
     private final IntHashSet tmpIds;
     private final PlanRewriter columnProjectCollapses = this::collapseColumnProject;
     private ProjectPlan checkedProject;
-    private final ExpressionVisitor passedColumnCheck = expression -> {
-        if (expression instanceof ColumnExpression column) {
-            final int index = checkedProject.getOutput().getColumnIndexById(column.getColumnId());
-            return index >= 0 && checkedProject.getExpressions().getQuick(index) instanceof ColumnExpression passed
-                    && passed.getDataType() == column.getDataType() ? TreeWalk.CONTINUE : TreeWalk.STOP;
-        }
-        return expression instanceof CursorExpression ? TreeWalk.STOP : TreeWalk.CONTINUE;
-    };
+    private OutputSchema preservedInput;
+    private final ExpressionVisitor preservedCalls = this::checkPreservedCall;
+    private final ExpressionVisitor aliasReadCheck = expression -> !(expression instanceof ColumnExpression column)
+            || checkedProject.getChild().getOutput().getColumnIndexById(column.getColumnId()) >= 0
+            || aliasIds.get(column.getColumnId()) >= 0 ? TreeWalk.CONTINUE : TreeWalk.STOP;
+    private final ExpressionVisitor passedColumnCheck = this::checkPassedColumn;
 
     ProjectionMerge(OptimiserContext context, IntHashSet tmpIds) {
         this.context = context;
         this.tmpIds = tmpIds;
     }
 
+    private TreeWalk checkPreservedCall(BoundExpression expression) {
+        return !(expression instanceof FunctionExpression call) || context.isBoundCallPreserved(call, preservedInput)
+                ? TreeWalk.CONTINUE : TreeWalk.STOP;
+    }
+
     @Override
     public void clear() {
         checkedProject = null;
+        preservedInput = null;
     }
 
     @Override
@@ -91,27 +99,6 @@ final class ProjectionMerge implements OptimiserPass {
     @Override
     public String getName() {
         return "projection merge";
-    }
-
-    /**
-     * A column projection that only selects columns, keeping their names and values.
-     */
-    private static ProjectPlan absorbableProject(LogicalPlan input) {
-        if (!(input instanceof ProjectPlan inner) || !LogicalPlans.isColumnProjection(inner) || inner.hasTimestampDeclaration()) {
-            return null;
-        }
-        final OutputSchema innerInput = inner.getChild().getOutput();
-        if (innerInput.hasColumnQualifiers()) {
-            return null;
-        }
-        for (int i = 0, n = inner.getExpressions().size(); i < n; i++) {
-            final ColumnExpression column = (ColumnExpression) inner.getExpressions().getQuick(i);
-            final int index = innerInput.getColumnIndexById(column.getColumnId());
-            if (column.isCast() || index < 0 || !Chars.equals(inner.getOutput().getColumnName(i), innerInput.getColumnName(index))) {
-                return null;
-            }
-        }
-        return inner;
     }
 
     /**
@@ -219,6 +206,27 @@ final class ProjectionMerge implements OptimiserPass {
     }
 
     /**
+     * The columns of its projection that the value reads by alias are among {@link #aliasIds}.
+     */
+    private boolean readsAliases(BoundExpression value, ProjectPlan project) {
+        checkedProject = project;
+        try {
+            return value.walk(aliasReadCheck);
+        } finally {
+            checkedProject = null;
+        }
+    }
+
+    /**
+     * Every column that the expression reads is one of the output, and the page frame engine keeps an expression with a
+     * sub-query over the projection it reads.
+     */
+    private boolean readsOnly(BoundExpression expression, OutputSchema output) {
+        final int reads = LogicalPlans.columnReads(expression, output);
+        return (reads & LogicalPlans.READS_OTHER_COLUMN) == 0 && ((reads & LogicalPlans.READS_SUB_QUERY) == 0 || context.isBatch());
+    }
+
+    /**
      * The expression reads only columns the projection passes through unchanged.
      */
     private boolean readsPassedColumns(BoundExpression expression, ProjectPlan project) {
@@ -228,6 +236,18 @@ final class ProjectionMerge implements OptimiserPass {
         } finally {
             checkedProject = null;
         }
+    }
+
+    private static boolean readsOnlyInput(ProjectPlan project) {
+        final OutputSchema input = project.getChild().getOutput();
+        final ObjList<BoundExpression> expressions = project.getExpressions();
+        for (int i = 0, n = expressions.size(); i < n; i++) {
+            if (expressions.getQuick(i) instanceof ColumnExpression column
+                    && input.getColumnIndexById(column.getColumnId()) < 0) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static LogicalPlan skipSorts(LogicalPlan plan) {
@@ -249,25 +269,60 @@ final class ProjectionMerge implements OptimiserPass {
     }
 
     /**
-     * A computing projection reads the input of a column projection beneath it directly.
+     * A column projection that only selects columns, keeping their values and, for the page frame engine, which names the
+     * columns of its rows, their names.
+     */
+    private ProjectPlan absorbableProject(LogicalPlan input) {
+        if (!(input instanceof ProjectPlan inner) || !LogicalPlans.isColumnProjection(inner) || inner.hasTimestampDeclaration()) {
+            return null;
+        }
+        final OutputSchema innerInput = inner.getChild().getOutput();
+        final boolean isNamed = !context.isBatch();
+        if (isNamed && innerInput.hasColumnQualifiers()) {
+            return null;
+        }
+        for (int i = 0, n = inner.getExpressions().size(); i < n; i++) {
+            final ColumnExpression column = (ColumnExpression) inner.getExpressions().getQuick(i);
+            final int index = innerInput.getColumnIndexById(column.getColumnId());
+            if (column.isCast() || index < 0 || isNamed && !Chars.equals(inner.getOutput().getColumnName(i), innerInput.getColumnName(index))) {
+                return null;
+            }
+        }
+        return inner;
+    }
+
+    /**
+     * A computing projection reads the input of a column projection beneath it directly, in the batch engine also
+     * through LIMITs, which observe rows and order, not a column mapping.
      */
     private void absorbColumnProject(ProjectPlan project) {
         if (project.hasUpdateConversions()) {
             return;
         }
-        final ProjectPlan inner = absorbableProject(project.getChild());
+        LogicalPlan input = project.getChild();
+        LimitPlan boundary = null;
+        while (context.isBatch() && input instanceof LimitPlan limit) {
+            boundary = limit;
+            input = limit.getChild();
+        }
+        final ProjectPlan inner = absorbableProject(input);
         if (inner == null) {
             return;
         }
         for (int i = 0, n = project.getExpressions().size(); i < n; i++) {
-            if (!LogicalPlans.readsOnly(project.getExpressions().getQuick(i), inner.getOutput())) {
+            if (!readsOnly(project.getExpressions().getQuick(i), inner.getOutput())) {
                 return;
             }
         }
         for (int i = 0, n = project.getExpressions().size(); i < n; i++) {
             project.getExpressions().setQuick(i, context.getRewriter().remapColumns(project.getExpressions().getQuick(i), inner));
         }
-        project.replaceInput(0, inner.getChild());
+        if (boundary == null) {
+            project.replaceInput(0, inner.getChild());
+        } else {
+            boundary.replaceInput(0, inner.getChild());
+            LogicalPlans.deriveLimits(project.getChild());
+        }
     }
 
     /**
@@ -282,12 +337,12 @@ final class ProjectionMerge implements OptimiserPass {
         final ObjList<BoundExpression> keys = aggregate.getGroupingExpressions();
         final ObjList<FunctionExpression> calls = aggregate.getAggregates();
         for (int i = 0, n = keys.size(); i < n; i++) {
-            if (!LogicalPlans.readsOnly(keys.getQuick(i), inner.getOutput())) {
+            if (!readsOnly(keys.getQuick(i), inner.getOutput())) {
                 return;
             }
         }
         for (int i = 0, n = calls.size(); i < n; i++) {
-            if (!LogicalPlans.readsOnly(calls.getQuick(i), inner.getOutput())) {
+            if (!readsOnly(calls.getQuick(i), inner.getOutput())) {
                 return;
             }
         }
@@ -315,6 +370,17 @@ final class ProjectionMerge implements OptimiserPass {
         return filterOver(input, filter, context.getRewriter().remapColumns(filter.getPredicate(), inner));
     }
 
+    private TreeWalk checkPassedColumn(BoundExpression expression) {
+        if (expression instanceof ColumnExpression column) {
+            final int index = checkedProject.getOutput().getColumnIndexById(column.getColumnId());
+            return index >= 0 && checkedProject.getExpressions().getQuick(index) instanceof ColumnExpression passed
+                    && passed.getDataType() == column.getDataType()
+                    && checkedProject.getChild().getOutput().getColumnIndexById(passed.getColumnId()) >= 0
+                    ? TreeWalk.CONTINUE : TreeWalk.STOP;
+        }
+        return expression instanceof CursorExpression && !context.isBatch() ? TreeWalk.STOP : TreeWalk.CONTINUE;
+    }
+
     private LogicalPlan collapseColumnProject(LogicalPlan plan) throws SqlException {
         if (plan instanceof AggregatePlan aggregate) {
             absorbColumnProject(aggregate);
@@ -322,6 +388,9 @@ final class ProjectionMerge implements OptimiserPass {
         }
         if (!(plan instanceof ProjectPlan project)) {
             return plan;
+        }
+        if (context.isBatch() && project.getChild() instanceof ProjectPlan inner && !LogicalPlans.isColumnProjection(inner)) {
+            mergeComputingProject(project, inner);
         }
         if (!LogicalPlans.isColumnProjection(project)) {
             absorbColumnProject(project);
@@ -358,7 +427,7 @@ final class ProjectionMerge implements OptimiserPass {
                 boundary = limit;
                 input = limit.getChild();
             }
-            if (!(input instanceof ProjectPlan inner) || !LogicalPlans.isColumnProjection(inner)) {
+            if (!(input instanceof ProjectPlan inner) || !LogicalPlans.isColumnProjection(inner) || !readsOnlyInput(inner)) {
                 return project;
             }
             // Generation elides an identity declaration over an undesignated input, which
@@ -422,8 +491,10 @@ final class ProjectionMerge implements OptimiserPass {
 
     /**
      * The computing projection {@code inner} merges into the one over it, which selects each value {@code inner} computes
-     * at most once, unchanged, and computes its own values only from columns {@code inner} passes through. A value it
-     * does not select is one no other value of {@code inner} reads.
+     * at most once, unchanged, and computes its own values only from columns {@code inner} passes through. A column of
+     * {@code inner} that one of these values reads by alias is one the projection selects before that value, see
+     * {@link #aliasIds}; the page frame engine merges values that read others only where the projection selects all of
+     * them.
      */
     private boolean isComputingProjectMergeable(ProjectPlan project, ProjectPlan inner) {
         if (project.hasUpdateConversions() || project.hasTimestampDeclaration()
@@ -433,34 +504,44 @@ final class ProjectionMerge implements OptimiserPass {
         final ObjList<BoundExpression> expressions = project.getExpressions();
         final ObjList<BoundExpression> innerExpressions = inner.getExpressions();
         final OutputSchema innerOutput = inner.getOutput();
+        final OutputSchema input = inner.getChild().getOutput();
+        aliasIds.clear();
         tmpIds.clear();
         for (int i = 0, n = expressions.size(); i < n; i++) {
             final BoundExpression expression = expressions.getQuick(i);
-            if (expression instanceof ColumnExpression column) {
-                final int index = innerOutput.getColumnIndexById(column.getColumnId());
-                if (index < 0 || !(innerExpressions.getQuick(index) instanceof ColumnExpression)
-                        && (column.isCast() || column.getDataType() != innerExpressions.getQuick(index).getDataType() || !tmpIds.add(column.getColumnId()))) {
+            if (!(expression instanceof ColumnExpression column)) {
+                if (!readsPassedColumns(expression, inner)) {
                     return false;
                 }
-            } else if (!readsPassedColumns(expression, inner)) {
+                continue;
+            }
+            final int columnId = column.getColumnId();
+            final int index = innerOutput.getColumnIndexById(columnId);
+            if (index < 0) {
                 return false;
             }
+            final BoundExpression value = innerExpressions.getQuick(index);
+            final boolean isUnchanged = !column.isCast() && column.getDataType() == value.getDataType();
+            final boolean isPassedColumn = value instanceof ColumnExpression passed
+                    && input.getColumnIndexById(passed.getColumnId()) >= 0;
+            if (!isPassedColumn && (!isUnchanged || !(value instanceof ColumnExpression) && !tmpIds.add(columnId) || !readsAliases(value, inner))) {
+                return false;
+            }
+            // the first of the columns that select it is the one all the values after it can read
+            if (isUnchanged && input.getColumnIndexById(columnId) < 0 && aliasIds.get(columnId) < 0) {
+                aliasIds.put(columnId, project.getOutput().getColumnId(i));
+            }
+        }
+        if (context.isBatch()) {
+            return true;
         }
         int computedCount = 0;
+        boolean isReadingInput = true;
         for (int i = 0, n = innerExpressions.size(); i < n; i++) {
-            if (!(innerExpressions.getQuick(i) instanceof ColumnExpression)) {
-                computedCount++;
-            }
+            computedCount += innerExpressions.getQuick(i) instanceof ColumnExpression ? 0 : 1;
+            isReadingInput &= LogicalPlans.readsOnly(innerExpressions.getQuick(i), input);
         }
-        if (tmpIds.size() < computedCount) {
-            final OutputSchema input = inner.getChild().getOutput();
-            for (int i = 0, n = innerExpressions.size(); i < n; i++) {
-                if (!LogicalPlans.readsOnly(innerExpressions.getQuick(i), input)) {
-                    return false;
-                }
-            }
-        }
-        return true;
+        return isReadingInput || computedCount == tmpIds.size();
     }
 
     /**
@@ -523,6 +604,9 @@ final class ProjectionMerge implements OptimiserPass {
         }
         if (boundary == null) {
             aggregate.replaceInput(0, project.getChild());
+            if (aggregate.getChild() instanceof HorizonJoinPlan horizon) {
+                horizon.setConsumer(HorizonJoinPlan.Consumer.AGGREGATE);
+            }
         } else {
             boundary.replaceInput(0, project.getChild());
             LogicalPlans.deriveLimits(aggregate.getChild());
@@ -566,11 +650,16 @@ final class ProjectionMerge implements OptimiserPass {
         final ObjList<BoundExpression> expressions = project.getExpressions();
         final ObjList<BoundExpression> innerExpressions = inner.getExpressions();
         final OutputSchema innerOutput = inner.getOutput();
+        final OutputSchema innerInput = inner.getChild().getOutput();
         for (int i = 0, n = expressions.size(); i < n; i++) {
             final BoundExpression expression = expressions.getQuick(i);
             final int index = expression instanceof ColumnExpression column ? innerOutput.getColumnIndexById(column.getColumnId()) : -1;
-            expressions.setQuick(i, index >= 0 && !(innerExpressions.getQuick(index) instanceof ColumnExpression)
-                    ? innerExpressions.getQuick(index) : context.getRewriter().remapColumns(expression, inner));
+            final BoundExpression innerValue = index >= 0 ? innerExpressions.getQuick(index) : null;
+            final boolean isPassedColumn = innerValue instanceof ColumnExpression passed
+                    && innerInput.getColumnIndexById(passed.getColumnId()) >= 0;
+            expressions.setQuick(i, innerValue != null && !isPassedColumn
+                    ? context.getRewriter().remapColumns(innerValue, aliasIds)
+                    : context.getRewriter().remapColumns(expression, inner));
         }
         project.replaceInput(0, inner.getChild());
     }
@@ -595,6 +684,12 @@ final class ProjectionMerge implements OptimiserPass {
             final BoundExpression substituted = context.getRewriter().trySubstituteProjection(filter.getPredicate(), inner);
             if (substituted == null || !LogicalPlans.isOrderIndependent(substituted)
                     || !LogicalPlans.readsOnly(substituted, inner.getChild().getOutput())) {
+                return;
+            }
+            preservedInput = inner.getChild().getOutput();
+            final boolean isPreserved = substituted.walk(preservedCalls);
+            preservedInput = null;
+            if (!isPreserved) {
                 return;
             }
             predicate = context.getRewriter().combineConjunction(substituted, predicate, substituted.getPosition());

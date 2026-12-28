@@ -33,7 +33,9 @@ use crate::kernel::error::KernelResult;
 use crate::kernel::expr::array::{walk, Array, Run};
 use crate::kernel::expr::ops::arith::v_double_equals;
 use crate::kernel::expr::ops::array::array_arg;
-use crate::kernel::expr::ops::array::kernels::{all_lanes, compute_values, is_shared, Arrays};
+use crate::kernel::expr::ops::array::kernels::{
+    all_lanes, all_lanes_elems, compute_values, is_shared, Arrays,
+};
 use crate::kernel::expr::ops::Family;
 use crate::kernel::expr::program::{flags, Context, RawInstr};
 use crate::kernel::expr::registry::{Args, Conversion, Cx, Kernel, KernelFn, Op};
@@ -61,7 +63,7 @@ fn resolve(
             conversions.clear();
             let mut value = [0; MAX_WIDTH];
             value[0] = is_negated as u8;
-            return Ok(Some(Op::Fixed { value }));
+            return Ok(Some(cx.fixed(value)?));
         }
     }
     let run: KernelFn = if is_negated {
@@ -69,7 +71,7 @@ fn resolve(
     } else {
         equals::<false>
     };
-    Ok(Some(Op::Kernel(Kernel::new("ARRAY_EQ", run, false))))
+    Ok(Some(Op::Kernel(Kernel::new(run, false))))
 }
 
 /// The dimensions of the values of an operand of type `ty`, when it tells.
@@ -79,6 +81,29 @@ fn known_dims(ty: SqlType) -> Option<usize> {
 
 fn equals<const IS_NEGATED: bool>(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
     let (left, right) = (Arrays::of(args, 0, cx.rows)?, Arrays::of(args, 1, cx.rows)?);
+    if left.is_1d_double() && right.is_1d_double() {
+        return compute_values(
+            cx,
+            is_shared(args)?,
+            out,
+            #[inline(always)]
+            |row, _| {
+                let is_equal = match (left.at_1d(row), right.at_1d(row)) {
+                    (Some(Some(xs)), Some(Some(ys))) => {
+                        xs.len() == ys.len() && all_lanes_elems(xs, ys, v_double_equals)
+                    }
+                    (Some(None), Some(None)) => true,
+                    (Some(None), Some(Some(_))) | (Some(Some(_)), Some(None)) => false,
+                    _ => match (left.at(row)?, right.at(row)?) {
+                        (Some(a), Some(b)) => is_same(&a, &b)?,
+                        (None, None) => true,
+                        _ => false,
+                    },
+                };
+                Ok((is_equal != IS_NEGATED) as u8)
+            },
+        );
+    }
     compute_values(
         cx,
         is_shared(args)?,

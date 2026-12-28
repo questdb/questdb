@@ -69,7 +69,7 @@ fn conversion(source: SqlType, conversion: Conversion) -> Option<Op> {
             tag::FLOAT => from_number::<f32>,
             tag::DOUBLE => from_number::<f64>,
             tag::CHAR => {
-                return Some(Op::Kernel(Kernel::new("CHAR_TO_LONG256", from_char, true)));
+                return Some(Op::Kernel(Kernel::new(from_char, true)));
             }
             tag::STRING => text_to_long256::<Utf16>,
             tag::VARCHAR => text_to_long256::<Utf8>,
@@ -112,7 +112,7 @@ fn conversion(source: SqlType, conversion: Conversion) -> Option<Op> {
         tag::VARCHAR if from == tag::UUID => uuid_to_text::<Utf8>,
         _ => return None,
     };
-    Some(Op::Kernel(Kernel::new("WIDE_CAST", run, false)))
+    Some(Op::Kernel(Kernel::new(run, false)))
 }
 
 /// A number that casts to a LONG256.

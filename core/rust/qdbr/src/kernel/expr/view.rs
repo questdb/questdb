@@ -77,8 +77,9 @@ use crate::kernel::expr::arena::Arena;
 use crate::kernel::expr::array;
 use crate::kernel::expr::types::{tag, SqlType};
 use crate::kernel::expr::vector::{Value, MAX_WIDTH};
-use std::mem::{offset_of, size_of};
-use std::simd::Simd;
+use std::hint::select_unpredictable;
+use std::mem::{offset_of, size_of, transmute};
+use std::simd::{simd_swizzle, Simd};
 use std::slice;
 
 const NULL_FLAG: u64 = 1 << 31;
@@ -131,6 +132,13 @@ pub trait Encoding: 'static {
 
     /// Whether every unit is ASCII.
     fn is_ascii(units: &[Self::Unit]) -> bool;
+}
+
+/// The units whose bytes are `bytes`.
+pub fn units_of<E: Encoding>(bytes: &[u8]) -> &[E::Unit] {
+    let len = bytes.len() / size_of::<E::Unit>();
+    // SAFETY: the bytes are those of as many units, which have no alignment.
+    unsafe { slice::from_raw_parts(bytes.as_ptr() as *const E::Unit, len) }
 }
 
 /// The encoding of VARCHAR.
@@ -190,7 +198,7 @@ impl Encoding for Utf16 {
 
 /// The first 4 bytes of `bytes`, zero-padded, as the prefix of a view.
 #[inline(always)]
-fn prefix_of(bytes: &[u8]) -> u32 {
+pub(crate) fn prefix_of(bytes: &[u8]) -> u32 {
     if let Some(prefix) = bytes.first_chunk::<4>() {
         return u32::from_le_bytes(*prefix);
     }
@@ -241,6 +249,17 @@ impl View {
         }
     }
 
+    /// The view of a text whose units are `bytes`.
+    pub(crate) fn of_encoded<E: Encoding>(bytes: &[u8], is_ascii: bool) -> KernelResult<Self> {
+        Self::text::<E>(units_of::<E>(bytes), is_ascii)
+    }
+
+    /// The view of the value at `address` whose view had `head` where it was before.
+    #[inline(always)]
+    pub(crate) fn of_head(head: u64, address: u64) -> Self {
+        Self { head, address }
+    }
+
     /// The words of `views`: the head and the address of each in turn.
     #[inline(always)]
     pub fn words<const N: usize>(views: &[Self; N]) -> &[[u64; 2]; N] {
@@ -252,12 +271,12 @@ impl View {
     /// [`NULL_HEAD`], and their `addresses`.
     #[inline(always)]
     pub fn of_words(heads: Simd<u64, 8>, addresses: Simd<u64, 8>) -> [Self; 8] {
-        let (heads, addresses) = (heads.to_array(), addresses.to_array());
-        let mut out = [Self::NULL; 8];
-        for (lane, out) in out.iter_mut().enumerate() {
-            *out = Self { head: heads[lane], address: addresses[lane] };
-        }
-        out
+        let low = simd_swizzle!(heads, addresses, [0, 8, 1, 9, 2, 10, 3, 11]);
+        let high = simd_swizzle!(heads, addresses, [4, 12, 5, 13, 6, 14, 7, 15]);
+        // SAFETY: `View` is `#[repr(C)] { head: u64, address: u64 }` (size 16,
+        // checked by const asserts above), so `[[u64; 8]; 2]` has identical layout
+        // to `[View; 8]`.
+        unsafe { transmute([low.to_array(), high.to_array()]) }
     }
 
     /// The first `len` units of this text, which has as many or more. It reads
@@ -282,15 +301,21 @@ impl View {
         }
     }
 
+    /// The head word of an ARRAY view whose entry has `size` bytes and type code `ty`.
+    #[inline(always)]
+    pub fn array_head(size: usize, ty: i32) -> KernelResult<u64> {
+        if size as u64 >= NULL_FLAG {
+            return Err(too_long(size));
+        }
+        Ok(size as u64 | (ty as u32 as u64) << 32)
+    }
+
     /// The view of an ARRAY value: its data entry, in the encoding of Java's
     /// `ArrayTypeDriver`, and its type code, or 0 for the type of its
     /// column.
     pub fn array(entry: &[u8], ty: i32) -> KernelResult<Self> {
-        if entry.len() as u64 >= NULL_FLAG {
-            return Err(too_long(entry.len()));
-        }
         Ok(Self {
-            head: entry.len() as u64 | (ty as u32 as u64) << 32,
+            head: Self::array_head(entry.len(), ty)?,
             address: entry.as_ptr() as u64,
         })
     }
@@ -303,9 +328,7 @@ impl View {
     }
 
     /// The view of a value of the variable-width type `ty` whose units, or
-    /// data entry, are `bytes`: how Java hands over a constant or a bind
-    /// variable. The data entry of an ARRAY whose type does not know its
-    /// dimensions follows a LONG, the value's type code.
+    /// data entry, are `bytes`: how Java hands over a constant.
     pub fn of_bytes(ty: SqlType, bytes: &[u8]) -> KernelResult<Self> {
         match ty.tag() {
             tag::VARCHAR => Self::text::<Utf8>(bytes, bytes.is_ascii()),
@@ -317,13 +340,6 @@ impl View {
                 ))),
             },
             tag::BINARY => Ok(Self::binary(bytes)),
-            tag::ARRAY if ty.has_weak_dims() => match bytes.split_first_chunk::<8>() {
-                Some((code, entry)) => Self::array(entry, i64::from_le_bytes(*code) as i32),
-                None => Err(KernelError::invalid(format!(
-                    "an ARRAY of {} bytes, without the type of its dimensions",
-                    bytes.len()
-                ))),
-            },
             tag::ARRAY => Self::array(bytes, 0),
             _ => Err(KernelError::invalid(format!("{ty} has no views"))),
         }
@@ -366,6 +382,13 @@ impl View {
     #[inline(always)]
     pub fn prefix(self) -> u32 {
         (self.head >> 32) as u32
+    }
+
+    /// Where those bytes lie in a view at `at`.
+    #[inline(always)]
+    pub fn prefix_at(at: *const Self) -> *const u8 {
+        const { assert!(offset_of!(Self, head) == 0 && cfg!(target_endian = "little")) };
+        at.cast::<u8>().wrapping_add(4)
     }
 
     /// The type code of an ARRAY value, or 0 for the type of its column.
@@ -440,13 +463,65 @@ impl View {
         }
     }
 
+    /// A copy of a text in place of `old`, or in `arena` if it is longer. An ARRAY always goes
+    /// there, for its alignment.
+    ///
+    /// # Safety
+    /// As for [`View::units`], `old` is the caller's to write, and unless
+    /// `self.address == old.address` with `self.size(ty) <= old.size(ty)`, the byte ranges
+    /// of `self` and `old` must not overlap.
+    pub unsafe fn copy_over(self, ty: SqlType, old: Self, arena: &mut Arena) -> KernelResult<Self> {
+        let size = self.size(ty);
+        if size == 0 || size > old.size(ty) || ty.tag() == tag::ARRAY {
+            // SAFETY: forwarded to the caller, here and below.
+            return unsafe { self.copy_to(ty, arena) };
+        }
+        if self.address == old.address {
+            return Ok(self);
+        }
+        let room = unsafe { slice::from_raw_parts_mut(old.address as *mut u8, size) };
+        copy_bytes(unsafe { self.bytes(ty) }, room);
+        Ok(Self { address: old.address, ..self })
+    }
+
+    /// The bytes of `old` that are unused once this, the copy that [`View::copy_over`] made,
+    /// replaced it.
+    #[inline]
+    pub fn garbage_over(self, ty: SqlType, old: Self) -> usize {
+        let in_place = select_unpredictable(self.address == old.address, self.size(ty), 0);
+        old.size(ty).saturating_sub(in_place)
+    }
+
     /// A copy of a value of type `ty` in `arena`, at an address the readers of
     /// the type accept: the elements of an ARRAY keep their alignment. The copy
     /// of an ARRAY that reads the elements of another one holds its own.
     ///
     /// # Safety
     /// As for [`View::units`].
+    #[inline]
     pub unsafe fn copy_to(self, ty: SqlType, arena: &mut Arena) -> KernelResult<Self> {
+        let size = match ty.tag() {
+            // SAFETY: forwarded to the caller, here and below.
+            tag::BINARY | tag::ARRAY => return unsafe { self.copy_long(ty, arena) },
+            tag::STRING => self.len() * 2,
+            _ => self.len(),
+        };
+        if size == 0 {
+            // as a NULL
+            return Ok(Self { address: 0, ..self });
+        }
+        match arena.store_short(unsafe { read(self.address, size) }, 1) {
+            Some(address) => Ok(Self { address: address as u64, ..self }),
+            None => unsafe { self.copy_long(ty, arena) },
+        }
+    }
+
+    /// As [`View::copy_to`], for the values that it does not copy itself.
+    ///
+    /// # Safety
+    /// As for [`View::units`].
+    #[inline(never)]
+    unsafe fn copy_long(self, ty: SqlType, arena: &mut Arena) -> KernelResult<Self> {
         if self.is_null() {
             return Ok(Self::NULL);
         }
@@ -459,6 +534,9 @@ impl View {
         }
         // SAFETY: forwarded to the caller.
         let bytes = unsafe { self.bytes(ty) };
+        if bytes.is_empty() {
+            return Ok(Self { address: 0, ..self });
+        }
         let (align, lead) = if ty.tag() == tag::ARRAY {
             (8, self.address as usize % 8)
         } else {
@@ -529,27 +607,63 @@ pub fn covering<const N: usize>(len: usize) -> [usize; 4] {
     [0, inner, len - N - inner, len - N]
 }
 
+/// The bytes up to which [`copy_bytes`] takes no call.
+pub const COPIED_INLINE: usize = 64;
+
 /// Copies `from` into `to`, which is as long, without a call for the short
 /// texts most columns hold.
 #[inline(always)]
 pub fn copy_bytes(from: &[u8], to: &mut [u8]) {
-    #[inline(always)]
-    fn copy<const N: usize>(from: &[u8], to: &mut [u8], starts: impl IntoIterator<Item = usize>) {
-        for at in starts {
-            let from = from.get(at..).and_then(|from| from.first_chunk::<N>());
-            let to = to.get_mut(at..).and_then(|to| to.first_chunk_mut::<N>());
-            if let (Some(from), Some(to)) = (from, to) {
-                *to = *from;
-            }
+    #[derive(Copy, Clone)]
+    struct Same;
+    impl MapBytes for Same {
+        #[inline(always)]
+        fn map<const N: usize>(self, bytes: [u8; N]) -> [u8; N] {
+            bytes
         }
     }
-    let len = from.len();
-    match len {
-        0 => {}
-        1..4 => copy::<1>(from, to, [0, len / 2, len - 1]),
-        4..=16 => copy::<4>(from, to, covering::<4>(len)),
-        17..=64 => copy::<16>(from, to, covering::<16>(len)),
-        _ => to.copy_from_slice(from),
+    if from.len() <= COPIED_INLINE {
+        map_bytes(from, to, Same);
+    } else {
+        to.copy_from_slice(from);
+    }
+}
+
+/// What [`map_bytes`] makes of the bytes of a block, each by itself.
+pub trait MapBytes: Copy {
+    fn map<const N: usize>(self, bytes: [u8; N]) -> [u8; N];
+}
+
+/// Writes `map` of each byte of `from` into `to`, which is as long, with few branches
+/// on the length: for texts of the same length [`map_units`] is faster.
+#[inline(always)]
+pub fn map_bytes(from: &[u8], to: &mut [u8], map: impl MapBytes) {
+    /// # Safety
+    /// Both have `N` bytes at each of `starts`.
+    #[inline(always)]
+    unsafe fn blocks<const N: usize>(
+        from: *const u8,
+        to: *mut u8,
+        map: impl MapBytes,
+        starts: impl IntoIterator<Item = usize>,
+    ) {
+        for at in starts {
+            // SAFETY: forwarded to the caller, and an array of bytes has no alignment.
+            unsafe { *to.add(at).cast() = map.map::<N>(*from.add(at).cast()) };
+        }
+    }
+    debug_assert!(from.len() <= to.len());
+    let len = from.len().min(to.len());
+    let (from, to) = (from.as_ptr(), to.as_mut_ptr());
+    // SAFETY: both have `len` bytes, and no block ends behind them.
+    unsafe {
+        match len {
+            0 => {}
+            1..4 => blocks::<1>(from, to, map, [0, len / 2, len - 1]),
+            4..=16 => blocks::<4>(from, to, map, covering::<4>(len)),
+            17..=64 => blocks::<16>(from, to, map, covering::<16>(len)),
+            _ => blocks::<16>(from, to, map, (0..len - 16).step_by(16).chain([len - 16])),
+        }
     }
 }
 
@@ -571,7 +685,7 @@ unsafe fn read<'a, T>(address: u64, len: usize) -> &'a [T] {
 #[cold]
 #[inline(never)]
 fn too_long(len: usize) -> KernelError {
-    KernelError::invalid(format!(
+    KernelError::query(format!(
         "a value is too long [length={len}, max={MAX_TEXT_LEN}]"
     ))
 }
@@ -582,11 +696,20 @@ mod tests {
 
     #[test]
     fn copies_and_prefixes_cover_every_length() {
+        #[derive(Copy, Clone)]
+        struct Not;
+        impl MapBytes for Not {
+            fn map<const N: usize>(self, bytes: [u8; N]) -> [u8; N] {
+                bytes.map(|byte| !byte)
+            }
+        }
         for len in 0..100 {
             let text: Vec<u8> = (1..=len as u8).collect();
             let mut copy = vec![0xFF; len];
             copy_bytes(&text, &mut copy);
             assert_eq!(copy, text);
+            map_bytes(&text, &mut copy, Not);
+            assert_eq!(copy, text.iter().map(|byte| !byte).collect::<Vec<_>>());
             let mut prefix = [0; 4];
             for (to, from) in prefix.iter_mut().zip(&text) {
                 *to = *from;
@@ -600,5 +723,34 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn copy_over_handles_self_aliasing() {
+        use crate::allocator::TestAllocatorState;
+        let tas = TestAllocatorState::new();
+        let mut arena = Arena::new(tas.allocator());
+        let stored = arena.store(b"hello world", 1).unwrap();
+        let old = View::text::<Utf8>(stored, true).unwrap();
+        let taken_before = arena.taken();
+
+        // Identical view: returns `old` in place without aliasing UB or extra allocation.
+        // SAFETY: `old` points to writable bytes owned by `arena`.
+        let same = unsafe { old.copy_over(SqlType::VARCHAR, old, &mut arena) }.unwrap();
+        assert_eq!(same, old);
+        assert_eq!(arena.taken(), taken_before);
+        assert_eq!(same.garbage_over(SqlType::VARCHAR, old), 0);
+        // SAFETY: `same` points into `arena` which is still live.
+        assert_eq!(unsafe { same.bytes(SqlType::VARCHAR) }, b"hello world");
+
+        // Shorter prefix sharing the same start address: stays in place without aliasing UB.
+        let prefix = old.first::<Utf8>(5);
+        // SAFETY: `prefix` and `old` share the same start address in `arena`.
+        let kept = unsafe { prefix.copy_over(SqlType::VARCHAR, old, &mut arena) }.unwrap();
+        assert_eq!(kept, prefix);
+        assert_eq!(arena.taken(), taken_before);
+        assert_eq!(kept.garbage_over(SqlType::VARCHAR, old), 6);
+        // SAFETY: `kept` points into `arena` which is still live.
+        assert_eq!(unsafe { kept.bytes(SqlType::VARCHAR) }, b"hello");
     }
 }

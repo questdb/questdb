@@ -1312,7 +1312,7 @@ final class WindowBinder implements Mutable {
                 if (i == orderViolationIndex) {
                     throw SqlException.invalidColumn(orderViolation.position, orderViolation.token);
                 }
-                if (innerProject != null && innerProject.getOutput().getTimestampIndex() < 0 && WindowPlan.readsDesignatedTimestamp(function)) {
+                if (innerProject != null && innerProject.getOutput().getTimestampIndex() < 0 && WindowPlan.readsDesignatedTimestamp(function, spec)) {
                     carryDesignatedTimestamp(innerProject, window);
                 }
                 final int id = ctx.planNodes.nextColumnId();

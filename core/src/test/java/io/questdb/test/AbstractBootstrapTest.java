@@ -275,6 +275,8 @@ public abstract class AbstractBootstrapTest extends AbstractTest {
             writer.println(PropertyKey.CAIRO_COMMIT_MODE.getPropertyPath() + "=" + Overrides.getTestCommitMode());
             // For the same reason, the suite's batch read mode, so -Dquestdb.test.batch.read.mode=io reaches these suites.
             writer.println(PropertyKey.CAIRO_SQL_BATCH_READ_MODE.getPropertyPath() + "=" + Overrides.TEST_BATCH_READ_MODE);
+            // And the suite's query engine, so -Dquestdb.test.query.engine=batch reaches end-to-end suites.
+            writer.println(PropertyKey.CAIRO_SQL_QUERY_ENGINE.getPropertyPath() + "=" + Overrides.getTestQueryEngine().getName());
             writer.println(TELEMETRY_ENABLED + "=" + telemetryEnable);
             writer.println(TELEMETRY_DISABLE_COMPLETELY + "=" + !telemetryEnable);
 

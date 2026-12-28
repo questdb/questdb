@@ -24,7 +24,6 @@
 
 package io.questdb.test.griffin.batch;
 
-import io.questdb.cairo.ArrayColumnTypes;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.map.MapValue;
@@ -33,40 +32,25 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SymbolTableSource;
-import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.engine.functions.bind.BindVariableServiceImpl;
 import io.questdb.griffin.engine.functions.groupby.CountGroupByFunctionFactory;
 import io.questdb.griffin.engine.functions.groupby.CountIntGroupByFunction;
 import io.questdb.griffin.engine.functions.groupby.CountIntGroupByFunctionFactory;
 import io.questdb.griffin.engine.functions.groupby.CountLongConstGroupByFunction;
 import io.questdb.griffin.engine.functions.groupby.FirstDoubleGroupByFunctionFactory;
-import io.questdb.griffin.engine.functions.groupby.MaxDoubleGroupByFunction;
-import io.questdb.griffin.engine.functions.groupby.MaxDoubleGroupByFunctionFactory;
-import io.questdb.griffin.engine.functions.groupby.MaxFloatGroupByFunction;
-import io.questdb.griffin.engine.functions.groupby.MaxFloatGroupByFunctionFactory;
 import io.questdb.griffin.engine.functions.groupby.MaxTimestampGroupByFunction;
-import io.questdb.griffin.engine.functions.groupby.MinDoubleGroupByFunction;
-import io.questdb.griffin.engine.functions.groupby.MinDoubleGroupByFunctionFactory;
-import io.questdb.griffin.engine.functions.groupby.MinFloatGroupByFunction;
-import io.questdb.griffin.engine.functions.groupby.MinFloatGroupByFunctionFactory;
+import io.questdb.griffin.engine.functions.groupby.MaxTimestampGroupByFunctionFactory;
 import io.questdb.griffin.engine.functions.groupby.MinTimestampGroupByFunction;
 import io.questdb.griffin.engine.functions.groupby.MinTimestampGroupByFunctionFactory;
-import io.questdb.griffin.engine.functions.groupby.SumIntGroupByFunction;
 import io.questdb.griffin.engine.functions.groupby.SumIntGroupByFunctionFactory;
-import io.questdb.griffin.engine.functions.groupby.SumLongGroupByFunction;
-import io.questdb.griffin.engine.functions.groupby.SumLongGroupByFunctionFactory;
 import io.questdb.griffin.engine.functions.math.MulLongFunctionFactory;
-import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.IntList;
-import io.questdb.std.MemoryTag;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
-import io.questdb.std.Unsafe;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
@@ -77,215 +61,42 @@ public class BatchAggregateOverrideTest extends AbstractCairoTest {
     private static final String GROUPED = "select sum(i+1) from t group by k";
 
     @Test
-    public void testAggregateArgumentReadsTheRecordSuppliedByItsFunction() throws Exception {
-        assertMemoryLeak(() -> {
-            execute("CREATE TABLE values_in AS (SELECT x::INT i, x::TIMESTAMP ts FROM long_sequence(4)) TIMESTAMP(ts)");
-            final FunctionFactory factory = new SumIntGroupByFunctionFactory() {
-                @Override
-                public int getGroupByFlags(ObjList<BoundExpression> args, BindCallContext bindContext) {
-                    return super.getGroupByFlags(args, bindContext) | BoundExpression.NO_PARALLELISM;
-                }
-
-                @Override
-                public PartialMerge getPartialMerge() {
-                    return PartialMerge.NONE;
-                }
-
-                @Override
-                public boolean isArgumentReadForEveryRow() {
-                    return true;
-                }
-
-                @Override
-                public boolean isArgumentSum() {
-                    return false;
-                }
-
-                @Override
-                public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext context) {
-                    return new SumIntGroupByFunction(args.getQuick(0)) {
-                        private Record input;
-                        private final Record offset = new Record() {
-                            @Override
-                            public int getInt(int columnIndex) {
-                                return input.getInt(columnIndex) + 1;
-                            }
-                        };
-
-                        @Override
-                        public void computeFirst(MapValue mapValue, Record record, long rowId) {
-                            input = record;
-                            super.computeFirst(mapValue, offset, rowId);
-                        }
-
-                        @Override
-                        public void computeNext(MapValue mapValue, Record record, long rowId) {
-                            input = record;
-                            super.computeNext(mapValue, offset, rowId);
-                        }
-
-                        @Override
-                        public boolean supportsParallelism() {
-                            return false;
-                        }
-                    };
-                }
-
-                @Override
-                public boolean supportsParallelism() {
-                    return false;
-                }
-            };
-            final String[] queries = {"SELECT sum(i + 1) FROM values_in",
-                    "SELECT ts, sum(i + 1) FROM values_in SAMPLE BY 2U ALIGN TO FIRST OBSERVATION",
-                    "SELECT m.ts, sum(s.i + m.i) FROM values_in m WINDOW JOIN values_in s RANGE BETWEEN 1 PRECEDING AND CURRENT ROW EXCLUDE PREVAILING"};
-            final long[][] expected = {{18}, {7, 11}, {4, 11, 15, 19}};
-            try (SqlExecutionContext context = TestUtils.createSqlExecutionCtx(engine, 1)) {
-                context.setParallelGroupByEnabled(false);
-                withReplacement("sum", factory, () -> {
-                    for (QueryEngine mode : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
-                        context.setQueryEngine(mode);
-                        for (int q = 0; q < queries.length; q++) {
-                            try (RecordCursorFactory cursorFactory = select(queries[q], context)) {
-                                for (int pass = 0; pass < 2; pass++) {
-                                    try (RecordCursor cursor = cursorFactory.getCursor(context)) {
-                                        final int column = cursorFactory.getMetadata().getColumnCount() - 1;
-                                        for (long value : expected[q]) {
-                                            Assert.assertTrue(queries[q], cursor.hasNext());
-                                            Assert.assertEquals(queries[q], value, cursor.getRecord().getLong(column));
-                                        }
-                                        Assert.assertFalse(queries[q], cursor.hasNext());
-                                    }
-                                }
-                            }
-                        }
-                    }
-                });
-            }
-        });
-    }
-
-    @Test
-    public void testAggregateChecksRestartabilityForEachCursorOwner() throws Exception {
-        assertMemoryLeak(() -> {
-            execute("CREATE TABLE items AS (SELECT x::INT i, x::TIMESTAMP ts FROM long_sequence(4)) TIMESTAMP(ts)");
-            execute("CREATE TABLE waiting (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
-            final String argument = "CASE WHEN i <= $1 OR wait_wal_table('waiting') THEN i END";
-            final String[] queries = {
-                    "SELECT sum(" + argument + ") FROM items",
-                    "SELECT ts, sum(" + argument + ") FROM items SAMPLE BY 2U ALIGN TO FIRST OBSERVATION",
-                    "SELECT m.ts, sum(CASE WHEN m.i <= $1 OR wait_wal_table('waiting') THEN s.i END) FROM items m WINDOW JOIN items s "
-                            + "RANGE BETWEEN 1 PRECEDING AND CURRENT ROW EXCLUDE PREVAILING"
-            };
-            try (SqlExecutionContext context = TestUtils.createSqlExecutionCtx(engine, new BindVariableServiceImpl(configuration), 1)) {
-                context.setQueryEngine(QueryEngine.BATCH);
-                withReplacement("sum", new CursorLocalSum(), () -> {
-                    final long[] expectedValues = {10, 3, 1};
-                    for (int i = 0; i < queries.length; i++) {
-                        final String sql = queries[i];
-                        context.getBindVariableService().setInt(0, 1);
-                        try (RecordCursorFactory factory = select(sql, context); RecordCursor first = factory.getCursor(context)) {
-                            context.getBindVariableService().setInt(0, -1);
-                            try (RecordCursor ignored = factory.getCursor(context)) {
-                                Assert.fail("opened a cursor with a non-restartable aggregate: " + sql);
-                            } catch (SqlException expected) {
-                                Assert.assertEquals(sql, sql.indexOf("sum("), expected.getPosition());
-                                TestUtils.assertContains(expected.getFlyweightMessage(), "aggregates that cannot repeat a call that waits");
-                            }
-                            context.getBindVariableService().setInt(0, 1);
-                            final int column = factory.getMetadata().getColumnCount() - 1;
-                            Assert.assertTrue(sql, first.hasNext());
-                            Assert.assertEquals(sql, expectedValues[i], first.getRecord().getLong(column));
-                            try (RecordCursor second = factory.getCursor(context)) {
-                                Assert.assertTrue(sql, second.hasNext());
-                                Assert.assertEquals(sql, expectedValues[i], second.getRecord().getLong(column));
-                            }
-                        }
-                    }
-                });
-            }
-        });
-    }
-
-    @Test
-    public void testWindowJoinUsesTheAggregateStateSizeOfEachCursorOwner() throws Exception {
-        assertMemoryLeak(() -> {
-            execute("CREATE TABLE items AS (SELECT x::INT i, x::TIMESTAMP ts FROM long_sequence(4)) TIMESTAMP(ts)");
-            final String sql = "SELECT m.ts, sum(s.i + $1) FROM items m WINDOW JOIN items s "
-                    + "RANGE BETWEEN 1 PRECEDING AND CURRENT ROW EXCLUDE PREVAILING";
-            try (SqlExecutionContext context = TestUtils.createSqlExecutionCtx(engine, new BindVariableServiceImpl(configuration), 1)) {
-                context.setQueryEngine(QueryEngine.BATCH);
-                withReplacement("sum", new CursorLocalSum(), () -> {
-                    final int columns = 16_384;
-                    context.getBindVariableService().setInt(0, columns);
-                    final long beforeWide = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_FAST_MAP);
-                    try (RecordCursorFactory factory = select(sql, context); RecordCursor wide = factory.getCursor(context)) {
-                        Assert.assertTrue(wide.hasNext());
-                        Assert.assertEquals(columns + 1L, wide.getRecord().getLong(1));
-                        final long beforeNarrow = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_FAST_MAP);
-                        final long wideBytes = beforeNarrow - beforeWide;
-                        context.getBindVariableService().setInt(0, 1);
-                        try (RecordCursor narrow = factory.getCursor(context)) {
-                            Assert.assertTrue(narrow.hasNext());
-                            Assert.assertEquals(2, narrow.getRecord().getLong(1));
-                            final long narrowBytes = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_FAST_MAP) - beforeNarrow;
-                            Assert.assertTrue("wide=" + wideBytes + ", narrow=" + narrowBytes, narrowBytes < wideBytes / 2);
-                        }
-                        context.getBindVariableService().setInt(0, columns);
-                        Assert.assertTrue(wide.hasNext());
-                        Assert.assertEquals(2L * columns + 3, wide.getRecord().getLong(1));
-                    }
-                });
-            }
-        });
-    }
-
-    @Test
-    public void testGroupingSetMasksWithAggregateReplacement() throws Exception {
+    public void testBatchRefusesAReplacedAggregate() throws Exception {
+        // the kernels compute the built-in aggregates alone: the batch engine refuses a function that takes the place of one,
+        // wherever a query calls it, rather than answer with the kernel or with a count of rows or the ends of a table that
+        // the built-in function allows; legacy calls the replacement
         assertMemoryLeak(() -> {
             createInput();
-            final String query = "SELECT grouping_id(k, i) a, grouping_id(i, k) b, sum(i) n FROM t %s "
-                    + "GROUP BY GROUPING SETS ((k), (i), (), ()) ORDER BY a, b, n";
-            try (SqlExecutionContext context = TestUtils.createSqlExecutionCtx(engine, 1)) {
-                context.setParallelGroupByEnabled(false);
-                withReplacement("sum", new CountInsteadOfSum(), () -> {
-                    final StringSink actual = new StringSink();
-                    for (QueryEngine mode : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
-                        context.setQueryEngine(mode);
-                        TestUtils.printSql(engine, context, String.format(query, ""), actual);
-                        TestUtils.assertEquals("a\tb\tn\n1\t2\t4\n2\t1\t1\n2\t1\t1\n2\t1\t1\n2\t1\t1\n3\t3\t4\n3\t3\t4\n", actual);
-                        TestUtils.printSql(engine, context, String.format(query, "WHERE i < 0"), actual);
-                        TestUtils.assertEquals("a\tb\tn\n3\t3\t0\n3\t3\t0\n", actual);
-                    }
-                });
-            }
-        });
-    }
-
-    @Test
-    public void testAggregateReplacementRetainsItsSemantics() throws Exception {
-        assertMemoryLeak(() -> {
-            createInput();
+            execute("CREATE TABLE ticks AS (SELECT x::INT i, x::TIMESTAMP ts FROM long_sequence(4)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE a (i INT, k INT)");
+            execute("INSERT INTO a VALUES (4, 1), (5, 1), (7, 2)");
+            execute("CREATE TABLE all_keys (k INT)");
+            execute("INSERT INTO all_keys VALUES (1), (2), (3), (3)");
             final QueryEngine saved = sqlExecutionContext.getQueryEngine();
             try {
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
-                final StringSink plan = new StringSink();
-                TestUtils.printSql(engine, sqlExecutionContext, "explain " + GROUPED, plan);
-                TestUtils.assertContains(plan, "GroupBy vectorized: true");
-                TestUtils.assertContains(plan, "sum+COUNT*1");
-                for (QueryEngine driver : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
-                    sqlExecutionContext.setQueryEngine(driver);
-                    assertValue(14, GROUPED);
-                }
-                withReplacement("sum", new CountInsteadOfSum(), () -> {
-                    for (QueryEngine driver : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
-                        sqlExecutionContext.setQueryEngine(driver);
-                        assertValue(4, "select sum(i) from t");
-                        assertValue(4, "select sum(i+1) from t");
-                        assertValue(4, "select sum(i) from t group by k");
-                        assertValue(4, GROUPED);
-                    }
-                });
+                final FunctionFactory sum = new CountInsteadOfSum();
+                assertReplaced("sum", sum, "SELECT sum(i) s FROM t", "s\n10\n", "s\n4\n");
+                assertReplaced("sum", sum, "SELECT sum(i + 1) s FROM t", "s\n14\n", "s\n4\n");
+                assertReplaced("sum", sum, "SELECT max(k) m, sum(i) s FROM t", "m\ts\n0\t10\n", "m\ts\n0\t4\n");
+                assertReplaced("sum", sum, "SELECT k, sum(i) s FROM t", "k\ts\n0\t10\n", "k\ts\n0\t4\n");
+                assertReplaced("sum", sum, "SELECT k, sum(i + 1) s FROM t GROUP BY k", "k\ts\n0\t14\n", "k\ts\n0\t4\n");
+                assertReplaced("sum", sum, "SELECT sum(i) FILTER (WHERE i > 1) s FROM t", "s\n9\n", "s\n3\n");
+                final String sets = "SELECT grouping_id(k, i) a, grouping_id(i, k) b, sum(i) n FROM t %s "
+                        + "GROUP BY GROUPING SETS ((k), (i), (), ()) ORDER BY a, b, n";
+                assertReplaced("sum", sum, sets.formatted(""),
+                        "a\tb\tn\n1\t2\t10\n2\t1\t1\n2\t1\t2\n2\t1\t3\n2\t1\t4\n3\t3\t10\n3\t3\t10\n",
+                        "a\tb\tn\n1\t2\t4\n2\t1\t1\n2\t1\t1\n2\t1\t1\n2\t1\t1\n3\t3\t4\n3\t3\t4\n");
+                assertReplaced("sum", sum, sets.formatted("WHERE i < 0"), "a\tb\tn\n3\t3\tnull\n3\t3\tnull\n", "a\tb\tn\n3\t3\t0\n3\t3\t0\n");
+                assertReplaced("sum", sum, "SELECT ts, sum(i) s FROM ticks SAMPLE BY 2U ALIGN TO FIRST OBSERVATION",
+                        "ts\ts\n1970-01-01T00:00:00.000001Z\t3\n1970-01-01T00:00:00.000003Z\t7\n",
+                        "ts\ts\n1970-01-01T00:00:00.000001Z\t2\n1970-01-01T00:00:00.000003Z\t2\n");
+                assertReplaced("sum", sum, "SELECT m.i, sum(s.i) s FROM ticks m WINDOW JOIN ticks s RANGE BETWEEN 1 PRECEDING AND CURRENT ROW EXCLUDE PREVAILING",
+                        "i\ts\n1\t1\n2\t3\n3\t5\n4\t7\n", "i\ts\n1\t1\n2\t2\n3\t2\n4\t2\n");
+                assertReplaced("sum", sum, "SELECT m.k, l.v FROM all_keys m JOIN LATERAL (SELECT sum(i) v FROM a WHERE a.k = m.k) l ON TRUE ORDER BY m.k",
+                        "k\tv\n1\t9\n2\t7\n3\tnull\n3\tnull\n", "k\tv\n1\t2\n2\t1\n3\t0\n3\t0\n");
+                assertReplaced("count", new BiasedRowCount(), "SELECT count() c FROM ticks", "c\n4\n", "c\n14\n");
+                assertReplaced("min", new MaximumInsteadOfMinimum(), "SELECT min(ts)::LONG m FROM ticks", "m\n1\n", "m\n4\n");
+                assertReplaced("max", new MinimumInsteadOfMaximum(), "SELECT max(ts)::LONG m FROM ticks", "m\n4\n", "m\n1\n");
             } finally {
                 sqlExecutionContext.setQueryEngine(saved);
             }
@@ -305,27 +116,26 @@ public class BatchAggregateOverrideTest extends AbstractCairoTest {
             final NullableCount custom = new NullableCount();
             try {
                 withReplacement("sum", custom, () -> {
-                    for (QueryEngine driver : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
-                        sqlExecutionContext.setQueryEngine(driver);
-                        for (String table : new String[]{"matched", "all_keys"}) {
-                            final boolean missing = "all_keys".equals(table);
-                            final String sql = "select l.v from " + table + " m join lateral "
-                                    + "(select sum(i) v from a where a.k=m.k) l on true order by m.k";
-                            try (RecordCursorFactory factory = select(sql)) {
-                                for (int pass = 0; pass < 2; pass++) {
-                                    custom.emptyValue = 71 + pass;
-                                    custom.emptyCalls = 0;
-                                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                                        assertNext(cursor, 2);
-                                        assertNext(cursor, Numbers.LONG_NULL);
-                                        if (missing) {
-                                            assertNext(cursor, custom.emptyValue);
-                                            assertNext(cursor, custom.emptyValue);
-                                        }
-                                        Assert.assertFalse(cursor.hasNext());
+                    // legacy alone calls a replacement, see testBatchRefusesAReplacedAggregate()
+                    sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                    for (String table : new String[]{"matched", "all_keys"}) {
+                        final boolean missing = "all_keys".equals(table);
+                        final String sql = "select l.v from " + table + " m join lateral "
+                                + "(select sum(i) v from a where a.k=m.k) l on true order by m.k";
+                        try (RecordCursorFactory factory = select(sql)) {
+                            for (int pass = 0; pass < 2; pass++) {
+                                custom.emptyValue = 71 + pass;
+                                custom.emptyCalls = 0;
+                                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                    assertNext(cursor, 2);
+                                    assertNext(cursor, Numbers.LONG_NULL);
+                                    if (missing) {
+                                        assertNext(cursor, custom.emptyValue);
+                                        assertNext(cursor, custom.emptyValue);
                                     }
-                                    Assert.assertEquals(missing ? 1 : 0, custom.emptyCalls);
+                                    Assert.assertFalse(cursor.hasNext());
                                 }
+                                Assert.assertEquals(missing ? 1 : 0, custom.emptyCalls);
                             }
                         }
                     }
@@ -337,293 +147,101 @@ public class BatchAggregateOverrideTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testRowCountAndTimestampEndpointUseTheSelectedAggregate() throws Exception {
+    public void testAggregatesOverDenseAndSparseBatches() throws Exception {
+        // whole batches of a column, a slice that starts inside of one, and a sparse part between dense ones, with NULL
+        // at both ends; NULL, NaN and the infinities are no extremes
         assertMemoryLeak(() -> {
-            execute("create table t (ts timestamp) timestamp(ts) partition by day");
-            execute("insert into t values (1),(2),(3),(4)");
-            final QueryEngine saved = sqlExecutionContext.getQueryEngine();
-            try {
-                for (QueryEngine driver : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
-                    sqlExecutionContext.setQueryEngine(driver);
-                    assertValue(4, "select count() from t");
-                    withReplacement("count", new BiasedRowCount(), () -> assertValue(14, "select count() from t"));
-                    assertValue(4, "select max(ts)::long from t");
-                    withReplacement("max", new MinimumInsteadOfMaximum(), () -> assertValue(1, "select max(ts)::long from t"));
-                }
-            } finally {
-                sqlExecutionContext.setQueryEngine(saved);
-            }
-        });
-    }
-
-    @Test
-    public void testSerialGlobalAggregateKeepsFloatingPointAccumulationOrder() throws Exception {
-        assertMemoryLeak(() -> {
-            execute("create table t as (select x v, case x % 4 when 1 then 1.0e16 when 2 then 1.0 "
-                    + "when 3 then -1.0e16 else 1.0 end d from long_sequence(5004))");
-            final ObservedSum sum = new ObservedSum();
-            try (SqlExecutionContext context = TestUtils.createSqlExecutionCtx(engine, 1)) {
-                context.setQueryEngine(QueryEngine.BATCH);
-                withReplacement("sum", sum, () -> {
-                    try (RecordCursorFactory factory = select("select sum(v), sum(d), avg(d) from t", context);
-                         RecordCursor cursor = factory.getCursor(context)) {
-                        Assert.assertTrue(cursor.hasNext());
-                        final Record row = cursor.getRecord();
-                        Assert.assertEquals(12_522_510, row.getLong(0));
-                        Assert.assertEquals(1.0, row.getDouble(1), 0.0);
-                        Assert.assertEquals(1.0 / 5004, row.getDouble(2), 0.0);
-                        Assert.assertEquals(0, sum.rows);
-                    }
-                });
-            }
-        });
-    }
-
-    @Test
-    public void testSerialGlobalAggregateUsesContiguousBatchesInOrder() throws Exception {
-        assertMemoryLeak(() -> {
-            execute("create table t as (select case when x in (1,5001) then null::long else x end v from long_sequence(5001))");
-            final ObservedSum sum = new ObservedSum();
-            try (SqlExecutionContext context = TestUtils.createSqlExecutionCtx(engine, 1)) {
-                context.setQueryEngine(QueryEngine.BATCH);
-                withReplacement("sum", sum, () -> {
-                    final String query = "select sum(v), count(v), min(v), max(v), first(v), last(v), "
-                            + "first_not_null(v), last_not_null(v) from t";
-                    try (RecordCursorFactory factory = select(query, context)) {
-                        for (int pass = 0; pass < 2; pass++) {
-                            sum.rows = 0;
-                            sum.batches = 0;
-                            try (RecordCursor cursor = factory.getCursor(context)) {
-                                Assert.assertTrue(cursor.hasNext());
-                                final Record row = cursor.getRecord();
-                                Assert.assertEquals(12_502_499, row.getLong(0));
-                                Assert.assertEquals(4_999, row.getLong(1));
-                                Assert.assertEquals(2, row.getLong(2));
-                                Assert.assertEquals(5_000, row.getLong(3));
-                                Assert.assertEquals(Numbers.LONG_NULL, row.getLong(4));
-                                Assert.assertEquals(Numbers.LONG_NULL, row.getLong(5));
-                                Assert.assertEquals(2, row.getLong(6));
-                                Assert.assertEquals(5_000, row.getLong(7));
-                                Assert.assertFalse(cursor.hasNext());
-                            }
-                            Assert.assertEquals(5_001, sum.rows);
-                            Assert.assertTrue(sum.batches > 1);
-                        }
-                    }
-                    // The slice starts inside the first physical batch.
-                    sum.rows = 0;
-                    try (RecordCursorFactory factory = select("select sum(v) from (select v from t limit 2, 100)", context);
-                         RecordCursor cursor = factory.getCursor(context)) {
-                        assertNext(cursor, 5_047);
-                        Assert.assertEquals(98, sum.rows);
-                    }
-                    // Alternate a dense prefix, sparse batches and a dense suffix containing NULL.
-                    final String mixed = "select sum(v),first(v),last(v),last_not_null(v) from ("
-                            + "(select v from t limit 2) union all (select v from t where v % 2 = 0) "
-                            + "union all (select v from t limit -1))";
-                    try (RecordCursorFactory factory = select(mixed, context);
-                         RecordCursor cursor = factory.getCursor(context)) {
-                        assertNext(cursor, 6_252_502);
-                        Assert.assertEquals(Numbers.LONG_NULL, cursor.getRecord().getLong(1));
-                        Assert.assertEquals(Numbers.LONG_NULL, cursor.getRecord().getLong(2));
-                        Assert.assertEquals(5_000, cursor.getRecord().getLong(3));
-                    }
-                });
-            }
-        });
-    }
-
-    @Test
-    public void testSerialTimestampExtremesUseContiguousBatches() throws Exception {
-        assertMemoryLeak(() -> {
-            execute("create table t as (select case when x in (1, 4_000, 5_001) then null else (x * 1_000)::timestamp end ts from long_sequence(5_001))");
-            final ObservedTimestampExtreme min = new ObservedTimestampExtreme(false);
-            final ObservedTimestampExtreme max = new ObservedTimestampExtreme(true);
-            try (SqlExecutionContext context = TestUtils.createSqlExecutionCtx(engine, 1)) {
-                context.setQueryEngine(QueryEngine.BATCH);
-                withReplacement("min", min, () -> withReplacement("max", max, () -> {
-                    try (RecordCursorFactory factory = select("select min(ts)::long, max(ts)::long from t", context)) {
-                        for (int pass = 0; pass < 2; pass++) {
-                            min.reset();
-                            max.reset();
-                            try (RecordCursor cursor = factory.getCursor(context)) {
-                                Assert.assertTrue(cursor.hasNext());
-                                Assert.assertEquals(2_000, cursor.getRecord().getLong(0));
-                                Assert.assertEquals(5_000_000, cursor.getRecord().getLong(1));
-                                Assert.assertFalse(cursor.hasNext());
-                            }
-                            Assert.assertEquals(5_001, min.batchRows);
-                            Assert.assertEquals(5_001, max.batchRows);
-                            Assert.assertEquals(0, min.rows + max.rows);
-                        }
-                    }
-                    // a sparse middle part goes row by row between dense parts, in order
-                    final String mixed = "select min(ts)::long, max(ts)::long from ((select ts from t limit 3) "
-                            + "union all (select ts from t where ts::long % 7_000 = 0) union all (select ts from t limit -2))";
-                    try (RecordCursorFactory factory = select(mixed, context); RecordCursor cursor = factory.getCursor(context)) {
-                        Assert.assertTrue(cursor.hasNext());
-                        Assert.assertEquals(2_000, cursor.getRecord().getLong(0));
-                        Assert.assertEquals(5_000_000, cursor.getRecord().getLong(1));
-                    }
-                    try (RecordCursorFactory factory = select("select min(ts), max(ts) from t where ts is null", context);
-                         RecordCursor cursor = factory.getCursor(context)) {
-                        Assert.assertTrue(cursor.hasNext());
-                        Assert.assertEquals(Numbers.LONG_NULL, cursor.getRecord().getTimestamp(0));
-                        Assert.assertEquals(Numbers.LONG_NULL, cursor.getRecord().getTimestamp(1));
-                    }
-                }));
-            }
-        });
-    }
-
-    @Test
-    public void testSerialFloatingExtremesUseContiguousBatches() throws Exception {
-        // the contiguous batches skip NULL, NaN and the infinities the way the rows do: x * 1.5 for x from 4 to 5_001
-        // without 4_000, so the extremes are 6.0 and 7_501.5
-        assertMemoryLeak(() -> {
+            execute("CREATE TABLE longs AS (SELECT CASE WHEN x IN (1, 5_001) THEN NULL::LONG ELSE x END v FROM long_sequence(5_001))");
+            execute("CREATE TABLE times AS (SELECT CASE WHEN x IN (1, 4_000, 5_001) THEN NULL ELSE (x * 1_000)::TIMESTAMP END ts FROM long_sequence(5_001))");
             execute("""
-                    create table t as (
-                        select d, d::real f from (
-                            select case when x in (1, 4_000) then null when x = 2 then x * 1e308 * 10 when x = 3 then -x * 1e308 * 10
-                                else x * 1.5 end d
-                            from long_sequence(5_001)
+                    CREATE TABLE doubles AS (
+                        SELECT d, d::REAL f FROM (
+                            SELECT CASE WHEN x IN (1, 4_000) THEN NULL WHEN x = 2 THEN x * 1e308 * 10 WHEN x = 3 THEN -x * 1e308 * 10
+                                ELSE x * 1.5 END d
+                            FROM long_sequence(5_001)
                         )
                     )
                     """);
-            final ObservedRows minDouble = new ObservedRows();
-            final ObservedRows maxDouble = new ObservedRows();
-            final ObservedRows minFloat = new ObservedRows();
-            final ObservedRows maxFloat = new ObservedRows();
-            try (SqlExecutionContext context = TestUtils.createSqlExecutionCtx(engine, 1)) {
-                context.setQueryEngine(QueryEngine.BATCH);
-                withReplacement("min", new MinDoubleGroupByFunctionFactory() {
-                    @Override
-                    public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext context) {
-                        return new MinDoubleGroupByFunction(args.getQuick(0)) {
-                            @Override
-                            public void computeBatch(MapValue value, long address, int rowCount, long startRowId) {
-                                minDouble.batchRows += rowCount;
-                                super.computeBatch(value, address, rowCount, startRowId);
-                            }
+            for (String[] query : new String[][]{
+                    {
+                            "SELECT sum(v) a, count(v) b, min(v) c, max(v) d, first(v) e, last(v) f, first_not_null(v) g, last_not_null(v) h FROM longs",
+                            "a\tb\tc\td\te\tf\tg\th\n12502499\t4999\t2\t5000\tnull\tnull\t2\t5000\n"
+                    },
+                    {"SELECT sum(v) a FROM (SELECT v FROM longs LIMIT 2, 100)", "a\n5047\n"},
+                    {
+                            "SELECT sum(v) a, first(v) b, last(v) c, last_not_null(v) d FROM ((SELECT v FROM longs LIMIT 2) "
+                                    + "UNION ALL (SELECT v FROM longs WHERE v % 2 = 0) UNION ALL (SELECT v FROM longs LIMIT -1))",
+                            "a\tb\tc\td\n6252502\tnull\tnull\t5000\n"
+                    },
+                    {"SELECT min(ts)::LONG a, max(ts)::LONG b FROM times", "a\tb\n2000\t5000000\n"},
+                    {
+                            "SELECT min(ts)::LONG a, max(ts)::LONG b FROM ((SELECT ts FROM times LIMIT 3) "
+                                    + "UNION ALL (SELECT ts FROM times WHERE ts::LONG % 7_000 = 0) UNION ALL (SELECT ts FROM times LIMIT -2))",
+                            "a\tb\n2000\t5000000\n"
+                    },
+                    {"SELECT min(ts) a, max(ts) b FROM times WHERE ts IS NULL", "a\tb\n\t\n"},
+                    {"SELECT min(d) a, max(d) b, min(f) c, max(f) d FROM doubles", "a\tb\tc\td\n6.0\t7501.5\t6.0\t7501.5\n"}
+            }) {
+                for (QueryEngine mode : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
+                    assertRows(mode, query[0], query[1]);
+                }
+            }
+        });
+    }
 
-                            @Override
-                            public void computeNext(MapValue value, Record record, long rowId) {
-                                minDouble.rows++;
-                                super.computeNext(value, record, rowId);
-                            }
-                        };
+    @Test
+    public void testCallsWithSeveralConditions() throws Exception {
+        // calls that read the same rows take them together, whatever stands between them; the conditions keep many
+        // rows, few, all and none, and the keys come in a random order, in runs, and nearly each once
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE t AS (
+                        SELECT rnd_int(0, 4, 0) few, x / 300 runs, x % 3_000 many, x % 11 = 0 rare, x % 3 > 0 often,
+                            CASE WHEN x % 13 = 0 THEN NULL ELSE x * 104_729 % 100_003 END v
+                        FROM long_sequence(10_000)
+                    )
+                    """);
+            final QueryEngine saved = sqlExecutionContext.getQueryEngine();
+            try {
+                for (QueryEngine engine : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
+                    sqlExecutionContext.setQueryEngine(engine);
+                    for (String key : new String[]{"few", "runs", "many"}) {
+                        assertSqlCursors("SELECT " + key + """
+                                , sum(CASE WHEN rare THEN v END) a, sum(CASE WHEN often THEN v END) b, sum(v) c,
+                                    max(CASE WHEN rare THEN v END) d, sum(v) e, NULL::LONG f, min(CASE WHEN often THEN v END) g,
+                                    sum(CASE WHEN rare THEN 1 ELSE 0 END) h
+                                FROM t ORDER BY 1
+                                """, "SELECT " + key + """
+                                , sum(v) FILTER (WHERE rare) a, sum(v) FILTER (WHERE often) b, sum(v) c,
+                                    max(v) FILTER (WHERE rare) d, sum(v) FILTER (WHERE few < 5) e, min(v) FILTER (WHERE few > 5) f,
+                                    min(v) FILTER (WHERE often) g, count(*) FILTER (WHERE rare) h
+                                FROM t ORDER BY 1
+                                """);
                     }
-                }, () -> withReplacement("max", new MaxDoubleGroupByFunctionFactory() {
-                    @Override
-                    public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext context) {
-                        return new MaxDoubleGroupByFunction(args.getQuick(0)) {
-                            @Override
-                            public void computeBatch(MapValue value, long address, int rowCount, long startRowId) {
-                                maxDouble.batchRows += rowCount;
-                                super.computeBatch(value, address, rowCount, startRowId);
-                            }
-
-                            @Override
-                            public void computeNext(MapValue value, Record record, long rowId) {
-                                maxDouble.rows++;
-                                super.computeNext(value, record, rowId);
-                            }
-                        };
-                    }
-                }, () -> withReplacement("min", new MinFloatGroupByFunctionFactory() {
-                    @Override
-                    public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext context) {
-                        return new MinFloatGroupByFunction(args.getQuick(0)) {
-                            @Override
-                            public void computeBatch(MapValue value, long address, int rowCount, long startRowId) {
-                                minFloat.batchRows += rowCount;
-                                super.computeBatch(value, address, rowCount, startRowId);
-                            }
-
-                            @Override
-                            public void computeNext(MapValue value, Record record, long rowId) {
-                                minFloat.rows++;
-                                super.computeNext(value, record, rowId);
-                            }
-                        };
-                    }
-                }, () -> withReplacement("max", new MaxFloatGroupByFunctionFactory() {
-                    @Override
-                    public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext context) {
-                        return new MaxFloatGroupByFunction(args.getQuick(0)) {
-                            @Override
-                            public void computeBatch(MapValue value, long address, int rowCount, long startRowId) {
-                                maxFloat.batchRows += rowCount;
-                                super.computeBatch(value, address, rowCount, startRowId);
-                            }
-
-                            @Override
-                            public void computeNext(MapValue value, Record record, long rowId) {
-                                maxFloat.rows++;
-                                super.computeNext(value, record, rowId);
-                            }
-                        };
-                    }
-                }, () -> {
-                    try (RecordCursorFactory factory = select("select min(d), max(d), min(f), max(f) from t", context)) {
-                        for (int pass = 0; pass < 2; pass++) {
-                            for (ObservedRows observed : new ObservedRows[]{minDouble, maxDouble, minFloat, maxFloat}) {
-                                observed.batchRows = 0;
-                                observed.rows = 0;
-                            }
-                            try (RecordCursor cursor = factory.getCursor(context)) {
-                                Assert.assertTrue(cursor.hasNext());
-                                Assert.assertEquals(6.0, cursor.getRecord().getDouble(0), 0);
-                                Assert.assertEquals(7_501.5, cursor.getRecord().getDouble(1), 0);
-                                Assert.assertEquals(6.0f, cursor.getRecord().getFloat(2), 0);
-                                Assert.assertEquals(7_501.5f, cursor.getRecord().getFloat(3), 0);
-                                Assert.assertFalse(cursor.hasNext());
-                            }
-                            for (ObservedRows observed : new ObservedRows[]{minDouble, maxDouble, minFloat, maxFloat}) {
-                                Assert.assertEquals(5_001, observed.batchRows);
-                                Assert.assertEquals(0, observed.rows);
-                            }
-                        }
-                    }
-                }))));
+                }
+            } finally {
+                sqlExecutionContext.setQueryEngine(saved);
             }
         });
     }
 
     @Test
     public void testCompensatedScalarKeepsInnerRowOrder() throws Exception {
-        // first() declares no value over no rows here, so decorrelation gives the outer keys without inner rows an
-        // empty group, which it joins to the inner rows; each group must still read its rows in table order. b holds
-        // v = x and k = x % 3 for x from 1 to 5_000: the first rows of keys 1, 2 and 0 hold 1, 2 and 3, their last rows
-        // 4_999, 5_000 and 4_998, and key 3 has no row
+        // the groups of a decorrelated aggregate read their rows in table order: b holds v = x and k = x % 3 for x from 1
+        // to 5_000, so the first rows of keys 1, 2 and 0 hold 1, 2 and 3, their last rows 4_999, 5_000 and 4_998, and key
+        // 3 has no row. The replaced first() declares no value over no rows, so decorrelation gives the outer keys without
+        // inner rows an empty group, which it joins to the inner rows; only legacy calls such a function
         assertMemoryLeak(() -> {
             execute("create table a as (select (x - 1)::int k from long_sequence(4))");
             execute("create table b as (select (x % 3)::int k, x::double v, x::timestamp ts from long_sequence(5_000)) timestamp(ts)");
-            withReplacement("first", new FirstDoubleGroupByFunctionFactory() {
+            final String sql = "SELECT a.k, l.f, l.g FROM a CROSS JOIN LATERAL (SELECT first(v) f, last(v) g FROM b WHERE b.k = a.k) l ORDER BY a.k";
+            final String rows = "k\tf\tg\n0\t3.0\t4998.0\n1\t1.0\t4999.0\n2\t2.0\t5000.0\n3\tnull\tnull\n";
+            assertReplaced("first", new FirstDoubleGroupByFunctionFactory() {
                 @Override
                 public EmptyInputResult getEmptyInputResult() {
                     return EmptyInputResult.UNKNOWN;
                 }
-            }, () -> {
-                final QueryEngine saved = sqlExecutionContext.getQueryEngine();
-                try {
-                    for (QueryEngine queryEngine : QueryEngine.values()) {
-                        sqlExecutionContext.setQueryEngine(queryEngine);
-                        assertQuery("SELECT a.k, l.f, l.g FROM a CROSS JOIN LATERAL (SELECT first(v) f, last(v) g FROM b WHERE b.k = a.k) l ORDER BY a.k")
-                                .inferRandomAccess()
-                                .sizeMayVary()
-                                .returns("""
-                                        k\tf\tg
-                                        0\t3.0\t4998.0
-                                        1\t1.0\t4999.0
-                                        2\t2.0\t5000.0
-                                        3\tnull\tnull
-                                        """);
-                    }
-                } finally {
-                    sqlExecutionContext.setQueryEngine(saved);
-                }
-            });
+            }, sql, rows, rows);
         });
     }
 
@@ -647,6 +265,34 @@ public class BatchAggregateOverrideTest extends AbstractCairoTest {
     private static void assertNext(RecordCursor cursor, long expected) {
         Assert.assertTrue(cursor.hasNext());
         Assert.assertEquals(expected, cursor.getRecord().getLong(0));
+    }
+
+    /**
+     * Asserts that both engines return {@code builtin} for {@code sql}, and with {@code factory} in place of its aggregate
+     * {@code name} legacy returns {@code replaced} and the batch engine refuses the call.
+     */
+    private static void assertReplaced(String name, FunctionFactory factory, String sql, String builtin, String replaced) throws Exception {
+        assertRows(QueryEngine.LEGACY, sql, builtin);
+        assertRows(QueryEngine.BATCH, sql, builtin);
+        withReplacement(name, factory, () -> {
+            assertRows(QueryEngine.LEGACY, sql, replaced);
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            final SqlException refusal = Assert.assertThrows(sql, SqlException.class, () -> select(sql).close());
+            Assert.assertEquals(sql, sql.indexOf(name + '('), refusal.getPosition());
+            TestUtils.assertEquals(sql, "the batch engine has no kernel for the aggregate function " + factory.getSignature(), refusal.getFlyweightMessage());
+        });
+    }
+
+    private static void assertRows(QueryEngine mode, String sql, String expected) throws Exception {
+        final QueryEngine saved = sqlExecutionContext.getQueryEngine();
+        sqlExecutionContext.setQueryEngine(mode);
+        try {
+            final StringSink rows = new StringSink();
+            printSql(sql, rows);
+            TestUtils.assertEquals(sql, expected, rows);
+        } finally {
+            sqlExecutionContext.setQueryEngine(saved);
+        }
     }
 
     private static void assertValue(long expected, String sql) throws Exception {
@@ -745,28 +391,16 @@ public class BatchAggregateOverrideTest extends AbstractCairoTest {
         }
     }
 
-    private static class CursorLocalSum extends SumIntGroupByFunctionFactory {
+    private static class MaximumInsteadOfMinimum extends MaxTimestampGroupByFunctionFactory {
         @Override
-        public boolean isArgumentReadForEveryRow() {
-            return true;
+        public String getSignature() {
+            return "min(N)";
         }
 
         @Override
-        public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext context) {
-            final int columns = context.getBindVariableService().getFunction(0).getInt(null);
-            return new SumIntGroupByFunction(args.getQuick(0)) {
-                @Override
-                public void initValueTypes(ArrayColumnTypes types) {
-                    super.initValueTypes(types);
-                    for (int i = 0; i < columns; i++) {
-                        types.add(ColumnType.INT);
-                    }
-                }
-
-                @Override
-                public boolean isRestartable() {
-                    return columns >= 0;
-                }
+        public Function newInstance(int position, ObjList<Function> args, IntList argPositions,
+                                    CairoConfiguration configuration, SqlExecutionContext context) {
+            return new MaxTimestampGroupByFunction(args.getQuick(0), ColumnType.getTimestampType(args.getQuick(0).getType())) {
             };
         }
     }
@@ -831,93 +465,6 @@ public class BatchAggregateOverrideTest extends AbstractCairoTest {
                     super.setEmpty(value);
                 }
             };
-        }
-    }
-
-    private static class ObservedSum extends SumLongGroupByFunctionFactory {
-        private int batches;
-        private int rows;
-
-        @Override
-        public Function newInstance(int position, ObjList<Function> args, IntList argPositions,
-                                    CairoConfiguration configuration, SqlExecutionContext context) {
-            return new SumLongGroupByFunction(args.getQuick(0)) {
-                @Override
-                public void computeBatch(MapValue value, long address, int rowCount, long startRowId) {
-                    rows += rowCount;
-                    batches++;
-                    super.computeBatch(value, address, rowCount, startRowId);
-                }
-            };
-        }
-    }
-
-    private static class ObservedRows {
-        private int batchRows;
-        private int rows;
-    }
-
-    private static class ObservedTimestampExtreme extends MinTimestampGroupByFunctionFactory {
-        private final boolean isMax;
-        private int batchRows;
-        private int rows;
-
-        private ObservedTimestampExtreme(boolean isMax) {
-            this.isMax = isMax;
-        }
-
-        @Override
-        public EndpointRow getEndpointRow() {
-            return isMax ? EndpointRow.LAST : EndpointRow.FIRST;
-        }
-
-        @Override
-        public PartialMerge getPartialMerge() {
-            return isMax ? PartialMerge.MAX : PartialMerge.MIN;
-        }
-
-        @Override
-        public String getSignature() {
-            return isMax ? "max(N)" : "min(N)";
-        }
-
-        @Override
-        public Function newInstance(int position, ObjList<Function> args, IntList argPositions,
-                                    CairoConfiguration configuration, SqlExecutionContext context) {
-            final Function arg = args.getQuick(0);
-            if (isMax) {
-                return new MaxTimestampGroupByFunction(arg, arg.getType()) {
-                    @Override
-                    public void computeBatch(MapValue value, long address, int rowCount, long startRowId) {
-                        batchRows += rowCount;
-                        super.computeBatch(value, address, rowCount, startRowId);
-                    }
-
-                    @Override
-                    public void computeNext(MapValue value, Record record, long rowId) {
-                        rows++;
-                        super.computeNext(value, record, rowId);
-                    }
-                };
-            }
-            return new MinTimestampGroupByFunction(arg, arg.getType()) {
-                @Override
-                public void computeBatch(MapValue value, long address, int rowCount, long startRowId) {
-                    batchRows += rowCount;
-                    super.computeBatch(value, address, rowCount, startRowId);
-                }
-
-                @Override
-                public void computeNext(MapValue value, Record record, long rowId) {
-                    rows++;
-                    super.computeNext(value, record, rowId);
-                }
-            };
-        }
-
-        private void reset() {
-            batchRows = 0;
-            rows = 0;
         }
     }
 

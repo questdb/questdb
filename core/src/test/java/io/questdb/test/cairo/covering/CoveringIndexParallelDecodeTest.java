@@ -50,7 +50,9 @@ import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.StatefulAtom;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.async.UnorderedPageFrameSequence;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
+import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.QueryProgress;
@@ -100,7 +102,7 @@ public class CoveringIndexParallelDecodeTest extends AbstractCairoTest {
                     """);
             engine.releaseAllWriters();
 
-            try (RecordCursorFactory factory = select("SELECT sym, payload FROM t_pf_plain");
+            try (RecordCursorFactory factory = selectLegacy("SELECT sym, payload FROM t_pf_plain");
                  PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
                  PageFrameAddressCache addressCache = new PageFrameAddressCache()) {
                 // Drive the cache the same way the async pipeline does
@@ -160,7 +162,7 @@ public class CoveringIndexParallelDecodeTest extends AbstractCairoTest {
             // 'A' is the first (and only) symbol inserted -> key 0.
             final int expectedKey = 0;
 
-            try (RecordCursorFactory factory = select("SELECT sym, payload FROM t_pf_cache WHERE sym = 'A'");
+            try (RecordCursorFactory factory = selectLegacy("SELECT sym, payload FROM t_pf_cache WHERE sym = 'A'");
                  PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
                  PageFrameAddressCache addressCache = new PageFrameAddressCache()) {
                 // Drive the cache exactly like PageFrameSequence.buildAddressCache:
@@ -349,18 +351,21 @@ public class CoveringIndexParallelDecodeTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("Count", "CoveringIndex on: sym")
+                    .withBatchPlanContaining("Group By", "Index Scan", "keys: sym = 'A'", "covering index: sym")
                     .returns("count\n100\n");
             assertQuery("SELECT count() FROM cov WHERE sym = 'B'")
                     .noRandomAccess()
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("Count", "CoveringIndex on: sym")
+                    .withBatchPlanContaining("Group By", "Index Scan", "keys: sym = 'B'", "covering index: sym")
                     .returns("count\n150\n");
             assertQuery("SELECT count() FROM cov WHERE sym = 'NOPE'")
                     .noRandomAccess()
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("Count", "CoveringIndex on: sym")
+                    .withBatchPlanContaining("Group By", "Index Scan", "keys: sym = 'NOPE'", "covering index: sym")
                     .returns("count\n0\n");
             // Partial-frame interval: 2024-01-03 06:00..12:00 is hours 6..11 of day 3 = x 55..60,
             // all 'A' -> 6 rows, from the clamped metadata count over a sub-partition range.
@@ -370,6 +375,7 @@ public class CoveringIndexParallelDecodeTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("Count", "CoveringIndex on: sym")
+                    .withBatchPlanContaining("Group By", "Index Scan", "keys: sym = 'A'", "covering index: sym", "intervals:")
                     .returns("count\n6\n");
         });
     }
@@ -461,7 +467,7 @@ public class CoveringIndexParallelDecodeTest extends AbstractCairoTest {
                     """);
             engine.releaseAllWriters();
 
-            try (RecordCursorFactory factory = select("SELECT sym, payload FROM t_pf_bytes WHERE sym = 'A'");
+            try (RecordCursorFactory factory = selectLegacy("SELECT sym, payload FROM t_pf_bytes WHERE sym = 'A'");
                  PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
                  PageFrameAddressCache addressCache = new PageFrameAddressCache();
                  PageFrameMemoryPool pool = new PageFrameMemoryPool(configuration, 0L);
@@ -798,6 +804,7 @@ public class CoveringIndexParallelDecodeTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("CoveringIndex on: sym", "filter: sym='K1'")
+                    .withBatchPlanContaining("Group By", "Index Scan", "keys: sym = 'K1'", "covering index: sym")
                     .returns("count\n20\n");
             // IN-list -> multi-key (eager multi-key merge at production): the plan renders
             // "filter: sym IN ['K1','K2']".
@@ -806,6 +813,7 @@ public class CoveringIndexParallelDecodeTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("CoveringIndex on: sym", "filter: sym IN ['K1','K2']")
+                    .withBatchPlanContaining("Group By", "Index Scan", "keys: sym IN ('K1', 'K2')", "covering index: sym")
                     .returns("count\n40\n");
         });
     }
@@ -836,7 +844,7 @@ public class CoveringIndexParallelDecodeTest extends AbstractCairoTest {
                     "('K'||(x%3)), x::double FROM long_sequence(240)");
             engine.releaseAllWriters();
 
-            try (RecordCursorFactory factory = select("SELECT sym, px FROM cov WHERE sym = 'K1'");
+            try (RecordCursorFactory factory = selectLegacy("SELECT sym, px FROM cov WHERE sym = 'K1'");
                  PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
                  PageFrameAddressCache addressCache = new PageFrameAddressCache()) {
                 addressCache.of(factory.getMetadata(), cursor);
@@ -1066,7 +1074,16 @@ public class CoveringIndexParallelDecodeTest extends AbstractCairoTest {
             final int[] cursorCloseCount = {0};
             final int[] cursorObservedCacheCloseCount = {0};
 
-            try (RecordCursorFactory factory = select("SELECT sym, px FROM unordered_cleanup WHERE sym = 'K1'")) {
+            // UnorderedPageFrameSequence.of(...) drives LEGACY PageFrameCursor directly.
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+            final RecordCursorFactory legacyFactory;
+            try {
+                legacyFactory = select("SELECT sym, px FROM unordered_cleanup WHERE sym = 'K1'");
+            } finally {
+                sqlExecutionContext.setQueryEngine(previousEngine);
+            }
+            try (RecordCursorFactory factory = legacyFactory) {
                 final UnorderedPageFrameSequence<CleanupFailingAtom> sequence = new UnorderedPageFrameSequence<>(
                         engine,
                         configuration,
@@ -1187,7 +1204,7 @@ public class CoveringIndexParallelDecodeTest extends AbstractCairoTest {
                     """);
             engine.releaseAllWriters();
 
-            try (var factory = select("SELECT sym, payload FROM t_pf_surface WHERE sym = 'A'");
+            try (var factory = selectLegacy("SELECT sym, payload FROM t_pf_surface WHERE sym = 'A'");
                  PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC)) {
                 int frames = 0;
                 PageFrame f;
@@ -1537,8 +1554,14 @@ public class CoveringIndexParallelDecodeTest extends AbstractCairoTest {
                 final StringSink plan = new StringSink();
                 TestUtils.printSql(compiler, ctx, "EXPLAIN SELECT sum(px), count() FROM cov WHERE sym = 'HOT'", plan);
                 final String p = plan.toString();
-                assertTrue("covered agg must route async over the covering index; plan:\n" + p,
-                        (p.contains("Async Group By") || p.contains("Async JIT Group By")) && p.contains("CoveringIndex on: sym"));
+                // BATCH renders parallel covered aggregation as "Group By" over "covering index: sym" rather than LEGACY "Async Group By" + "CoveringIndex".
+                if (ctx.getQueryEngine() == QueryEngine.BATCH) {
+                    assertTrue("covered agg must route over the covering index; plan:\n" + p,
+                            p.contains("Group By") && p.contains("covering index: sym"));
+                } else {
+                    assertTrue("covered agg must route async over the covering index; plan:\n" + p,
+                            (p.contains("Async Group By") || p.contains("Async JIT Group By")) && p.contains("CoveringIndex on: sym"));
+                }
 
                 // Covered VALUE decode of the HOT key on the frozen workers, across the sparse gens.
                 // The aggregate routes to the async group-by over the covering index; the projection
@@ -1721,7 +1744,7 @@ public class CoveringIndexParallelDecodeTest extends AbstractCairoTest {
                     """);
             engine.releaseAllWriters();
 
-            try (RecordCursorFactory factory = select("SELECT sym, payload FROM t_pf_rec WHERE sym = 'A'");
+            try (RecordCursorFactory factory = selectLegacy("SELECT sym, payload FROM t_pf_rec WHERE sym = 'A'");
                  PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
                  PageFrameAddressCache addressCache = new PageFrameAddressCache();
                  PageFrameMemoryPool pool = new PageFrameMemoryPool(configuration, 0L);
@@ -1839,8 +1862,14 @@ public class CoveringIndexParallelDecodeTest extends AbstractCairoTest {
                                 sink
                         );
                         final String plan = sink.toString();
-                        assertTrue("residual projection must run Async Filter over CoveringIndex; plan=\n" + plan,
-                                plan.contains("Async Filter") && plan.contains("CoveringIndex on: sym"));
+                        // BATCH folds residual filters into "Index Scan" with "covering index: sym" instead of LEGACY "Async Filter" + "CoveringIndex".
+                        if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                            assertTrue("residual projection must run Index Scan over covering index; plan=\n" + plan,
+                                    plan.contains("Index Scan") && plan.contains("covering index: sym") && plan.contains("filter: price > 500"));
+                        } else {
+                            assertTrue("residual projection must run Async Filter over CoveringIndex; plan=\n" + plan,
+                                    plan.contains("Async Filter") && plan.contains("CoveringIndex on: sym"));
+                        }
 
                         for (String sym : new String[]{"S0", "S3", "S7"}) {
                             final String proj = "SELECT price FROM %s WHERE sym = '" + sym + "' AND price > 500 ORDER BY price";
@@ -2115,6 +2144,8 @@ public class CoveringIndexParallelDecodeTest extends AbstractCairoTest {
             };
             final String[] sqls = {fullSql, fullSql, multiIntervalSql};
             final SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(engine, 1);
+            // This white-box test drives LEGACY CoveringIndexRecordCursorFactory PageFrameCursor directly.
+            ctx.setQueryEngine(QueryEngine.LEGACY);
             long commitSec = 0;
 
             for (int c = 0; c < sqls.length; c++) {
@@ -2208,7 +2239,7 @@ public class CoveringIndexParallelDecodeTest extends AbstractCairoTest {
 
             // (1) SINGLE-KEY: metadata-only production.
             CoveringIndexRecordCursorFactory.resetCoveredRowsWrittenForTesting();
-            try (RecordCursorFactory factory = select("SELECT sym, payload FROM t_meta_only WHERE sym = 'S0'");
+            try (RecordCursorFactory factory = selectLegacy("SELECT sym, payload FROM t_meta_only WHERE sym = 'S0'");
                  PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC)) {
                 int frames = 0;
                 long rows = 0;
@@ -2237,7 +2268,7 @@ public class CoveringIndexParallelDecodeTest extends AbstractCairoTest {
 
             // (2) MULTI-KEY: eager merge retained.
             CoveringIndexRecordCursorFactory.resetCoveredRowsWrittenForTesting();
-            try (RecordCursorFactory factory = select("SELECT sym, payload FROM t_meta_only WHERE sym IN ('S0', 'S1')");
+            try (RecordCursorFactory factory = selectLegacy("SELECT sym, payload FROM t_meta_only WHERE sym IN ('S0', 'S1')");
                  PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC)) {
                 int frames = 0;
                 boolean anyRealCoveredAddr = false;
@@ -2315,6 +2346,8 @@ public class CoveringIndexParallelDecodeTest extends AbstractCairoTest {
                         final TableToken token = engine.getTableTokenIfExists("cov");
                         assertNotNull(token);
                         long inFlightRows = 0;
+                        final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+                        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
                         try (RecordCursorFactory factory = compiler.compile("SELECT ts, sym, px FROM cov WHERE sym = 'S0'", sqlExecutionContext).getRecordCursorFactory();
                              PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC)) {
                             // Read the first frame so the snapshot (and its posting
@@ -2343,6 +2376,8 @@ public class CoveringIndexParallelDecodeTest extends AbstractCairoTest {
                             while ((f = cursor.next(0)) != null) {
                                 inFlightRows += f.getPartitionHi() - f.getPartitionLo();
                             }
+                        } finally {
+                            sqlExecutionContext.setQueryEngine(previousEngine);
                         }
                         assertEquals("in-flight covered query must see only the snapshot rows, not the rows committed mid-query",
                                 snapshotRows, inFlightRows);
@@ -2416,7 +2451,7 @@ public class CoveringIndexParallelDecodeTest extends AbstractCairoTest {
             // factory allocates nothing native and registers nothing, and the
             // covering page-frame CURSOR it opens is closed once via the wrapper
             // cursor below -- so every resource is released exactly once.
-            try (RecordCursorFactory outer = select("SELECT sym, payload FROM t_enc WHERE sym = 'A'")) {
+            try (RecordCursorFactory outer = selectLegacy("SELECT sym, payload FROM t_enc WHERE sym = 'A'")) {
                 final RecordCursorFactory base = outer instanceof QueryProgress ? outer.getBaseFactory() : outer;
                 final RecordMetadata baseMetadata = base.getMetadata();
                 final int columnSplit = baseMetadata.getColumnCount(); // 2
@@ -2704,7 +2739,10 @@ public class CoveringIndexParallelDecodeTest extends AbstractCairoTest {
         // covered_agg / residual are NOT-keyed sum() -> AsyncGroupByNotKeyed
         // ("Async Group By" / "Async JIT Group By"), and the scan source must be
         // the covering index ("CoveringIndex on: sym").
-        final boolean async = (p.contains("Async Group By") || p.contains("Async JIT Group By")) && p.contains("CoveringIndex on: sym");
+        // BATCH renders parallel covered aggregation as "Group By" over "covering index: sym" rather than LEGACY "Async Group By" + "CoveringIndex on: sym".
+        final boolean async = node.ctx.getQueryEngine() == QueryEngine.BATCH
+                ? p.contains("Group By") && p.contains("covering index: sym")
+                : (p.contains("Async Group By") || p.contains("Async JIT Group By")) && p.contains("CoveringIndex on: sym");
         if (!async) {
             final String msg = "\n!!! ROUTING FINDING: covered query '" + name + "' did NOT route through the async covered " +
                     "group-by over the covering index -- the parallel covered decode is NOT being measured for this shape.\n" +
@@ -2885,6 +2923,17 @@ public class CoveringIndexParallelDecodeTest extends AbstractCairoTest {
             Misc.free(compiler);
             engine.releaseInactive();
             engine.close();
+        }
+    }
+
+    // Direct CoveringIndexRecordCursorFactory PageFrameCursor tests target LEGACY parallel page-frame decode.
+    private static RecordCursorFactory selectLegacy(String sql) throws SqlException {
+        final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+        try {
+            return select(sql);
+        } finally {
+            sqlExecutionContext.setQueryEngine(previousEngine);
         }
     }
 }

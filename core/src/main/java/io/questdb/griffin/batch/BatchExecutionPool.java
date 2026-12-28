@@ -34,16 +34,14 @@ import org.jetbrains.annotations.Nullable;
 /**
  * The executions of a cached plan, not the plan: idle executions belong to the plan, and a checked-out execution belongs
  * to the consumer of its cursor until that consumer closes the cursor, and survives eviction until then. An execution
- * that failed after it opened, or whose cleanup failed, never returns to the pool: it is discarded, and a failed first
- * execution, the one the plan's compilation built, is retired until the pool closes. An open that fails releases what
- * it opened, so its execution returns. An open takes an idle execution that fits its context, see {@link #isFit}, and
- * a new one when none does.
+ * that failed after it opened, or whose cleanup failed, never returns to the pool, which discards it, also the first one,
+ * which the plan's compilation built. An open that fails releases what it opened, so its execution returns. An open takes
+ * an idle execution that fits its context, see {@link #isFit}, and a new one when none does.
  */
 public abstract class BatchExecutionPool<T> implements QuietCloseable {
     private final T primary;
     private boolean isClosed;
     private boolean isPrimaryIdle = true;
-    private boolean isPrimaryRetired;
     private T spare;
 
     protected BatchExecutionPool(T first) {
@@ -77,7 +75,7 @@ public abstract class BatchExecutionPool<T> implements QuietCloseable {
                 return;
             }
             isClosed = true;
-            first = isPrimaryIdle || isPrimaryRetired ? primary : null;
+            first = isPrimaryIdle ? primary : null;
             second = spare;
             spare = null;
         }
@@ -96,16 +94,12 @@ public abstract class BatchExecutionPool<T> implements QuietCloseable {
     public @Nullable Throwable release(T execution, boolean isFailed, @Nullable Throwable cleanupFailure) {
         final boolean isReusable = !isFailed && cleanupFailure == null;
         synchronized (this) {
-            if (!isClosed) {
+            if (!isClosed && isReusable) {
                 if (execution == primary) {
-                    if (isReusable) {
-                        isPrimaryIdle = true;
-                    } else {
-                        isPrimaryRetired = true;
-                    }
+                    isPrimaryIdle = true;
                     return cleanupFailure;
                 }
-                if (isReusable && spare == null) {
+                if (spare == null) {
                     spare = execution;
                     return cleanupFailure;
                 }

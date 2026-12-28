@@ -36,7 +36,7 @@ public interface FileReadListener {
      * workers or is closed. The pool no longer touches {@code read} by the time this runs, so the listener may hand it
      * back to its owner for reuse. On a worker the listener holds up every queued read, so it should only wake the
      * driver that waits for {@code read}, or, for the last read of a window its owner released, hand the window's
-     * memory back to its owner and close the files the read kept open, see {@link ColumnWindow#release}.
+     * memory back to its owner and close the files the read kept open, see {@link FileWindow#release}.
      */
     void onReadComplete(FileRead read);
 }

@@ -10,10 +10,10 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.std.BinarySequence;
-import io.questdb.std.Chars;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Unsafe;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cairo.Overrides;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
@@ -262,7 +262,7 @@ public class SampleByFillPrevTest extends AbstractCairoTest {
                             2024-01-01T03:00:00.000000Z\tnull
                             2024-01-01T04:00:00.000000Z\t[4.0,5.0]
                             """);
-            Assert.assertTrue(Chars.contains(getPlanSink(query).getSink(), "Sample By Fill"));
+            assertSampleByFillPlan(query);
         });
     }
 
@@ -888,7 +888,7 @@ public class SampleByFillPrevTest extends AbstractCairoTest {
                             2024-01-01T03:00:00.000000Z\t
                             2024-01-01T04:00:00.000000Z\t56.78
                             """);
-            Assert.assertTrue(Chars.contains(getPlanSink(query).getSink(), "Sample By Fill"));
+            assertSampleByFillPlan(query);
         });
     }
 
@@ -1001,7 +1001,7 @@ public class SampleByFillPrevTest extends AbstractCairoTest {
                             2024-01-01T03:00:00.000000Z\t
                             2024-01-01T04:00:00.000000Z\t200.50
                             """);
-            Assert.assertTrue(Chars.contains(getPlanSink(query).getSink(), "Sample By Fill"));
+            assertSampleByFillPlan(query);
         });
     }
 
@@ -1786,6 +1786,7 @@ public class SampleByFillPrevTest extends AbstractCairoTest {
 
     @Test
     public void testFillPrevLinearResetsArgumentsEveryBucket() throws Exception {
+        Overrides.assumeLegacyEngine("batch computes each aggregate argument once per row ahead of buckets");
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (v DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("""
@@ -1804,6 +1805,7 @@ public class SampleByFillPrevTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .noRandomAccess()
                     .withPlanContaining("fill: value\n")
+                    .withBatchPlanContaining("Fill", "Sample By", "fill: [PREV, PREV, LINEAR]")
                     .returns("ts\tf\tsa\ta\n"
                             + "2024-01-01T00:00:00.000000Z\t1970-01-01T00:00:00.000000Z\t" + sa + "\t1.5\n"
                             + "2024-01-01T01:00:00.000000Z\t1970-01-01T00:00:00.000000Z\t" + sa + "\t3.5\n"
@@ -1939,7 +1941,7 @@ public class SampleByFillPrevTest extends AbstractCairoTest {
                             2024-01-01T03:00:00.000000Z\t0x10
                             2024-01-01T04:00:00.000000Z\t0xabcdef
                             """);
-            Assert.assertTrue(Chars.contains(getPlanSink(query).getSink(), "Sample By Fill"));
+            assertSampleByFillPlan(query);
         });
     }
 
@@ -1957,6 +1959,23 @@ public class SampleByFillPrevTest extends AbstractCairoTest {
             // Verify the plan shows fast path (Sample By Fill, not Sample By)
             assertQuery("SELECT ts, sum(val), first(sym) FROM x SAMPLE BY 1h FILL(PREV, NULL) ALIGN TO CALENDAR")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Fill              |       |       1 |
+                            |  1 | └─Stream Group By |       |       1 |
+                            |  2 |   └─Table Scan    | x     |       1 |
+                            --------------------------------------------
+
+                              0 - stride: 1h
+                                  fill: [PREV, NULL]
+                              1 - keys: [timestamp_floor_utc('1h', ts, null, '00:00', null) AS ts]
+                                  values: [sum(val), first(sym)]
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Sample By Fill
                               stride: '1h'
@@ -2105,12 +2124,15 @@ public class SampleByFillPrevTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .noRandomAccess()
                     .withPlanNotContaining("Sample By\n")
+                    .withBatchPlanContaining("Fill", "Stream Group By")
+                    .withBatchPlanNotContaining("Sample By")
                     .returns(expected);
             assertQuery(cursor)
                     .noLeakCheck()
                     .timestamp("ts")
                     .noRandomAccess()
                     .withPlanContaining("Sample By\n")
+                    .withBatchPlanContaining("Fill", "Sample By")
                     .returns(expected);
             assertSqlCursors(groupBy, cursor);
             assertQuery(select + " t SAMPLE BY 1h FILL(PREV, PREV, PREV, PREV, 0) ALIGN TO FIRST OBSERVATION")
@@ -2118,6 +2140,7 @@ public class SampleByFillPrevTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .noRandomAccess()
                     .withPlanContaining("Sample By\n")
+                    .withBatchPlanContaining("Fill", "Sample By", "align: first observation")
                     .returns("""
                             ts\tsa\tva\tsd\tvd\tc
                             2024-01-01T02:00:00.000000Z\ta1,c3\ta1,c3\ta1,c3\ta1,c3\t2
@@ -2155,6 +2178,7 @@ public class SampleByFillPrevTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .noRandomAccess()
                     .withPlanContaining("fill: value\n")
+                    .withBatchPlanContaining("Fill", "Sample By", "fill: [PREV, PREV, PREV, PREV, PREV, PREV, PREV, PREV, LINEAR]")
                     .returns("""
                             ts\tsa\tva\tsd\tvd\tyd\tcs\tcv\tfv\tsm
                             2024-01-01T02:00:00.000000Z\ta1,c3\ta1,c3\ta1,c3\ta1,c3\ta,c\t2\t2\ta1\t30.0
@@ -2179,6 +2203,7 @@ public class SampleByFillPrevTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .noRandomAccess()
                     .withPlanContaining("fill: value\n")
+                    .withBatchPlanContaining("Fill", "Sample By", "Interval Scan", "range: ['2024-01-01T01:00:00.000000Z', '2024-01-01T14:00:00.000000Z')")
                     .returns("""
                             ts\tsa\tva\tsd\tvd\tyd\tcs\tcv\tfv\tsm
                             2024-01-01T01:00:00.000000Z\t\t\t\t\t\tnull\tnull\t\tnull
@@ -2220,6 +2245,25 @@ public class SampleByFillPrevTest extends AbstractCairoTest {
             // Verify fast path plan (Sample By Fill, not Sample By)
             assertQuery("SELECT sum(val), ts FROM x SAMPLE BY 1h FILL(PREV) ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------
+                            | Id | Operation           | Table | Workers |
+                            ----------------------------------------------
+                            |  0 | Projection          |       |       1 |
+                            |  1 | └─Fill              |       |       1 |
+                            |  2 |   └─Stream Group By |       |       1 |
+                            |  3 |     └─Table Scan    | x     |       1 |
+                            ----------------------------------------------
+
+                              0 - columns: [sum, ts]
+                              1 - stride: 1h
+                                  fill: [PREV]
+                              2 - keys: [timestamp_floor_utc('1h', ts, null, '00:00', 'Europe/Berlin') AS ts]
+                                  values: [sum(val)]
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Sample By Fill
@@ -2731,7 +2775,7 @@ public class SampleByFillPrevTest extends AbstractCairoTest {
                             2024-01-01T02:00:00.000000Z\tK1\tgamma
                             2024-01-01T02:00:00.000000Z\tK2\tbeta
                             """);
-            Assert.assertTrue(Chars.contains(getPlanSink(query).getSink(), "Sample By Fill"));
+            assertSampleByFillPlan(query);
         });
     }
 
@@ -2759,7 +2803,7 @@ public class SampleByFillPrevTest extends AbstractCairoTest {
                             2024-01-01T05:00:00.000000Z\t
                             2024-01-01T06:00:00.000000Z\tlonger string that requires reallocation
                             """);
-            Assert.assertTrue(Chars.contains(getPlanSink(query).getSink(), "Sample By Fill"));
+            assertSampleByFillPlan(query);
         });
     }
 
@@ -2784,7 +2828,7 @@ public class SampleByFillPrevTest extends AbstractCairoTest {
                             2024-01-01T02:00:00.000000Z\tK1\tC
                             2024-01-01T02:00:00.000000Z\tK2\tB
                             """);
-            Assert.assertTrue(Chars.contains(getPlanSink(query).getSink(), "Sample By Fill"));
+            assertSampleByFillPlan(query);
         });
     }
 
@@ -2811,7 +2855,7 @@ public class SampleByFillPrevTest extends AbstractCairoTest {
                             2024-01-01T05:00:00.000000Z\tB
                             2024-01-01T06:00:00.000000Z\tC
                             """);
-            Assert.assertTrue(Chars.contains(getPlanSink(query).getSink(), "Sample By Fill"));
+            assertSampleByFillPlan(query);
         });
     }
 
@@ -2838,7 +2882,7 @@ public class SampleByFillPrevTest extends AbstractCairoTest {
                             2024-01-01T03:00:00.000000Z\tA
                             2024-01-01T04:00:00.000000Z\t
                             """);
-            Assert.assertTrue(Chars.contains(getPlanSink(query).getSink(), "Sample By Fill"));
+            assertSampleByFillPlan(query);
         });
     }
 
@@ -2886,7 +2930,7 @@ public class SampleByFillPrevTest extends AbstractCairoTest {
                             2024-01-01T02:00:00.000000Z\tK1\t33333333-3333-3333-3333-333333333333
                             2024-01-01T02:00:00.000000Z\tK2\t22222222-2222-2222-2222-222222222222
                             """);
-            Assert.assertTrue(Chars.contains(getPlanSink(query).getSink(), "Sample By Fill"));
+            assertSampleByFillPlan(query);
         });
     }
 
@@ -2911,7 +2955,7 @@ public class SampleByFillPrevTest extends AbstractCairoTest {
                             2024-01-01T03:00:00.000000Z\t
                             2024-01-01T04:00:00.000000Z\tbbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb
                             """);
-            Assert.assertTrue(Chars.contains(getPlanSink(query).getSink(), "Sample By Fill"));
+            assertSampleByFillPlan(query);
         });
     }
 
@@ -2937,7 +2981,7 @@ public class SampleByFillPrevTest extends AbstractCairoTest {
                             2024-01-01T02:00:00.000000Z\tK1\tgamma
                             2024-01-01T02:00:00.000000Z\tK2\tbeta
                             """);
-            Assert.assertTrue(Chars.contains(getPlanSink(query).getSink(), "Sample By Fill"));
+            assertSampleByFillPlan(query);
         });
     }
 
@@ -2964,7 +3008,7 @@ public class SampleByFillPrevTest extends AbstractCairoTest {
                             2024-01-01T05:00:00.000000Z\t
                             2024-01-01T06:00:00.000000Z\tunicode: € ñ
                             """);
-            Assert.assertTrue(Chars.contains(getPlanSink(query).getSink(), "Sample By Fill"));
+            assertSampleByFillPlan(query);
         });
     }
 
@@ -2989,6 +3033,13 @@ public class SampleByFillPrevTest extends AbstractCairoTest {
                             2024-01-03T10:00:00.000000Z\t3.0
                             """);
         });
+    }
+
+    private void assertSampleByFillPlan(String query) throws Exception {
+        assertQuery(query)
+                .noLeakCheck()
+                .withBatchPlanContaining("Fill")
+                .assertsPlanContaining("Sample By Fill");
     }
 
     private static long sinkMemUsed() {

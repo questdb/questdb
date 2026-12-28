@@ -8711,6 +8711,7 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                         .timestamp("created_at")
                         .noRandomAccess()
                         .withPlanContaining(isParallel ? "Async Window Fast Join" : "Window Fast Join")
+                        .withBatchPlanContaining("Window Join", "in memory: true", "filter: cumulative_sum > 0")
                         .returns("created_at\taccount_id\tbase_sum\n" + expectedRows);
             }
         } finally {

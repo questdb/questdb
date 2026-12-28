@@ -40,12 +40,14 @@ import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
 import io.questdb.std.Decimals;
 import io.questdb.std.DirectLongList;
+import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
 import io.questdb.std.Uuid;
 import io.questdb.std.str.Utf8Sequence;
+import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
 import java.util.concurrent.atomic.AtomicInteger;
@@ -111,6 +113,73 @@ public final class ParquetRowGroupFilter {
         }
     }
 
+    /**
+     * Checks if a row group can be skipped and attributes dynamic pushdown evaluations to {@code listener} without
+     * double-counting static skips or the test-only {@code rowGroupsSkipped} counter.
+     */
+    public static boolean canSkipRowGroupWithDynamic(
+            int rowGroupIndex,
+            ParquetRowGroupSkipper skipper,
+            DirectLongList filterList,
+            long filterBufEnd,
+            int staticEntryCount,
+            @Nullable IntList conditionIndexes,
+            int staticConditionCount,
+            @Nullable DirectLongList singleEntryScratch,
+            @Nullable TablePageFrameCursor.DynamicRowGroupListener listener
+    ) {
+        final boolean skipped = canSkipRowGroup(rowGroupIndex, skipper, filterList, filterBufEnd);
+        if (listener == null || conditionIndexes == null) {
+            return skipped;
+        }
+        final int totalEntries = (int) (filterList.size() / LONGS_PER_FILTER);
+        final int dynamicEntries = totalEntries - staticEntryCount;
+        if (dynamicEntries <= 0) {
+            return skipped;
+        }
+        if (!skipped) {
+            listener.onDynamicRowGroup(-1);
+            return false;
+        }
+        if (staticEntryCount == 0 && dynamicEntries == 1) {
+            listener.onDynamicRowGroup(conditionIndexes.getQuick(0) - staticConditionCount);
+            return true;
+        }
+        if (staticEntryCount > 0) {
+            final long savedPos = filterList.size();
+            filterList.setPos((long) staticEntryCount * LONGS_PER_FILTER);
+            boolean staticSkipped;
+            try {
+                staticSkipped = skipper.canSkipRowGroup(rowGroupIndex, filterList, filterBufEnd);
+            } catch (Exception ignored) {
+                staticSkipped = false;
+            } finally {
+                filterList.setPos(savedPos);
+            }
+            if (staticSkipped) {
+                return true;
+            }
+        }
+        if (singleEntryScratch != null) {
+            for (int e = staticEntryCount; e < totalEntries; e++) {
+                final long base = (long) e * LONGS_PER_FILTER;
+                singleEntryScratch.clear();
+                singleEntryScratch.add(filterList.get(base));
+                singleEntryScratch.add(filterList.get(base + 1));
+                singleEntryScratch.add(filterList.get(base + 2));
+                try {
+                    if (skipper.canSkipRowGroup(rowGroupIndex, singleEntryScratch, filterBufEnd)) {
+                        listener.onDynamicRowGroup(conditionIndexes.getQuick(e) - staticConditionCount);
+                        return true;
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        listener.onDynamicRowGroup(conditionIndexes.getQuick(staticEntryCount) - staticConditionCount);
+        return true;
+    }
+
     @TestOnly
     public static int getRowGroupsSkipped() {
         return rowGroupsSkipped.get();
@@ -140,7 +209,22 @@ public final class ParquetRowGroupFilter {
             MemoryCARWImpl filterValues,
             boolean resolveByColumnId
     ) {
-        return prepareFilterListImpl(metadata, null, pushdownFilterConditions, filterList, filterValues, resolveByColumnId);
+        return prepareFilterListImpl(metadata, null, pushdownFilterConditions, filterList, filterValues, resolveByColumnId, null);
+    }
+
+    /**
+     * Overload for ParquetFileDecoder.Metadata that also records the source condition index for every prepared entry in
+     * {@code filterList}, enabling attribution between static and dynamic runtime-filter pushdown conditions.
+     */
+    public static boolean prepareFilterList(
+            ParquetFileDecoder.Metadata metadata,
+            ObjList<PushdownFilterCondition> pushdownFilterConditions,
+            DirectLongList filterList,
+            MemoryCARWImpl filterValues,
+            boolean resolveByColumnId,
+            @Nullable IntList outConditionIndexes
+    ) {
+        return prepareFilterListImpl(metadata, null, pushdownFilterConditions, filterList, filterValues, resolveByColumnId, outConditionIndexes);
     }
 
     /**
@@ -153,7 +237,22 @@ public final class ParquetRowGroupFilter {
             MemoryCARWImpl filterValues,
             boolean resolveByColumnId
     ) {
-        return prepareFilterListImpl(null, parquetMetaReader, pushdownFilterConditions, filterList, filterValues, resolveByColumnId);
+        return prepareFilterListImpl(null, parquetMetaReader, pushdownFilterConditions, filterList, filterValues, resolveByColumnId, null);
+    }
+
+    /**
+     * Overload for ParquetMetaFileReader that also records the source condition index for every prepared entry in
+     * {@code filterList}, enabling attribution between static and dynamic runtime-filter pushdown conditions.
+     */
+    public static boolean prepareFilterList(
+            ParquetMetaFileReader parquetMetaReader,
+            ObjList<PushdownFilterCondition> pushdownFilterConditions,
+            DirectLongList filterList,
+            MemoryCARWImpl filterValues,
+            boolean resolveByColumnId,
+            @Nullable IntList outConditionIndexes
+    ) {
+        return prepareFilterListImpl(null, parquetMetaReader, pushdownFilterConditions, filterList, filterValues, resolveByColumnId, outConditionIndexes);
     }
 
     private static boolean prepareFilterListImpl(
@@ -162,9 +261,13 @@ public final class ParquetRowGroupFilter {
             ObjList<PushdownFilterCondition> pushdownFilterConditions,
             DirectLongList filterList,
             MemoryCARWImpl filterValues,
-            boolean resolveByColumnId
+            boolean resolveByColumnId,
+            @Nullable IntList outConditionIndexes
     ) {
         try {
+            if (outConditionIndexes != null) {
+                outConditionIndexes.clear();
+            }
             if (pushdownFilterConditions == null || pushdownFilterConditions.size() == 0) {
                 return false;
             }
@@ -211,6 +314,9 @@ public final class ParquetRowGroupFilter {
                     filterList.add(encodeColumnCountAndOp(columnIndex, 0, opType));
                     filterList.add(0);
                     filterList.add(columnType);
+                    if (outConditionIndexes != null) {
+                        outConditionIndexes.add(i);
+                    }
                     continue;
                 }
 
@@ -622,6 +728,9 @@ public final class ParquetRowGroupFilter {
                 ));
                 filterList.add(valuesOffset);
                 filterList.add(columnType);
+                if (outConditionIndexes != null) {
+                    outConditionIndexes.add(i);
+                }
             }
             final int filterCount = (int) (filterList.size() / LONGS_PER_FILTER);
             if (filterCount == 0) {

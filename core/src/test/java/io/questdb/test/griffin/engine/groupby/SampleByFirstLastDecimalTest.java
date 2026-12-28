@@ -24,6 +24,7 @@
 
 package io.questdb.test.griffin.engine.groupby;
 
+import io.questdb.griffin.QueryEngine;
 import io.questdb.test.AbstractCairoTest;
 import org.junit.Test;
 
@@ -78,6 +79,7 @@ public class SampleByFirstLastDecimalTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .noRandomAccess()
                     .withPlanContaining("SampleByFirstLast")
+                    .withBatchPlanContaining("Sample By", "Frame Scan", "align: first observation", "filter: sym = 'A'")
                     .returns("""
                             ts\tsym\tf8\tl8\tf16\tl16\tf32\tl32\tf64\tl64\tlv
                             2023-01-01T00:00:00.000000Z\tA\t1.1\t3.3\t11.1\t33.3\t111.11\t333.33\t1111.11\t3333.33\t3
@@ -114,6 +116,7 @@ public class SampleByFirstLastDecimalTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .noRandomAccess()
                     .withPlanContaining("SampleByFirstLast")
+                    .withBatchPlanContaining("Sample By", "Frame Scan", "align: first observation", "filter: sym = 'A'")
                     .returns("""
                             ts\tsym\tf8\tl8\tf16\tl16\tf32\tl32\tf64\tl64\tlv
                             2023-01-01T00:00:00.000000Z\tA\t\t\t\t\t\t\t\t\t1
@@ -146,6 +149,21 @@ public class SampleByFirstLastDecimalTest extends AbstractCairoTest {
                                   filter: sym='A'
                                 Frame forward scan on: trades
                         """)
+                .withBatchPlan("""
+                        ----------------------------------------
+                        | Id | Operation    | Table  | Workers |
+                        ----------------------------------------
+                        |  0 | Sample By    |        |       1 |
+                        |* 1 | └─Frame Scan | trades |       1 |
+                        ----------------------------------------
+
+                          0 - stride: 1h
+                              keys: [sym]
+                              values: [first(d8) AS f8, last(d8) AS l8, first(d32) AS f32]
+                              align: first observation
+                          1 - filter: sym = 'A'
+                              selectivity: at least 8 of 9 sampled rows, threshold 1/4
+                        """)
                 .returns("""
                         sym\tf8\tl8\tf32
                         A\t1.1\t3.3\t111.11
@@ -162,16 +180,38 @@ public class SampleByFirstLastDecimalTest extends AbstractCairoTest {
                     " d256 DECIMAL(60, 2)) TIMESTAMP(ts) PARTITION BY DAY");
             execute("INSERT INTO trades VALUES ('2023-01-01T00:00:00.000000Z', 'A', 1.11m, 2.22m)");
 
-            assertExceptionNoLeakCheck(
-                    "SELECT ts, sym, first(d128) FROM trades WHERE sym = 'A' SAMPLE BY 1h ALIGN TO FIRST OBSERVATION",
-                    16,
-                    "first(), last() is not supported on data type DECIMAL(38,2)"
-            );
-            assertExceptionNoLeakCheck(
-                    "SELECT ts, sym, last(d256) FROM trades WHERE sym = 'A' SAMPLE BY 1h ALIGN TO FIRST OBSERVATION",
-                    16,
-                    "first(), last() is not supported on data type DECIMAL(60,2)"
-            );
+            final String firstD128 = "SELECT ts, sym, first(d128) FROM trades WHERE sym = 'A' SAMPLE BY 1h ALIGN TO FIRST OBSERVATION";
+            final String lastD256 = "SELECT ts, sym, last(d256) FROM trades WHERE sym = 'A' SAMPLE BY 1h ALIGN TO FIRST OBSERVATION";
+            if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                // The batch SAMPLE BY operator handles wide DECIMAL128 and DECIMAL256 columns directly.
+                assertQuery(firstD128)
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .noRandomAccess()
+                        .returns("""
+                                ts\tsym\tfirst
+                                2023-01-01T00:00:00.000000Z\tA\t1.11
+                                """);
+                assertQuery(lastD256)
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .noRandomAccess()
+                        .returns("""
+                                ts\tsym\tlast
+                                2023-01-01T00:00:00.000000Z\tA\t2.22
+                                """);
+            } else {
+                assertExceptionNoLeakCheck(
+                        firstD128,
+                        16,
+                        "first(), last() is not supported on data type DECIMAL(38,2)"
+                );
+                assertExceptionNoLeakCheck(
+                        lastD256,
+                        16,
+                        "first(), last() is not supported on data type DECIMAL(60,2)"
+                );
+            }
         });
     }
 }

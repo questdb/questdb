@@ -48,7 +48,7 @@ use crate::kernel::expr::ops::text::text_arg;
 use crate::kernel::expr::ops::{convert_arg, Family};
 use crate::kernel::expr::program::{Context, RawInstr};
 use crate::kernel::expr::registry::{
-    declared_type, Args, Conversion, Cx, Kernel, KernelFn, Mode, Op,
+    declared_type, text_arena, Args, Conversion, Cx, Kernel, KernelFn, Mode, Op,
 };
 use crate::kernel::expr::types::{tag, SqlType};
 use crate::kernel::expr::vector::{Sel, Vector};
@@ -82,17 +82,13 @@ fn resolve(
     }
     if declared_type(raw, 0)?.tag() == tag::BINARY {
         convert_arg(raw, cx, 0, SqlType::BINARY, Mode::Implicit, conversions)?;
-        return Ok(Some(Op::Kernel(Kernel::new(
-            "DIGEST_BINARY",
-            binary,
-            false,
-        ))));
+        return Ok(Some(Op::Kernel(Kernel::new(binary, false))));
     }
     // a STRING digests as its UTF-8
     if !text_arg(raw, cx, 0, SqlType::VARCHAR, conversions)? {
         return Ok(None);
     }
-    Ok(Some(Op::Kernel(Kernel::new("DIGEST", text, false))))
+    Ok(Some(Op::Kernel(Kernel::new(text, false))))
 }
 
 #[inline(always)]
@@ -213,7 +209,9 @@ fn md5<const BINARY: bool>(cx: &mut Cx, args: &Args, out: &mut Vector) -> Kernel
     };
     // SAFETY: the task reads the selected rows alone.
     let bytes = |row: usize| unsafe { bytes::<BINARY>(*views.get(row)?) };
-    dispatch(cx.tier, Md5 { bytes, rows, sel, out })?;
+    let tier = cx.tier;
+    let arena = text_arena(&mut cx.texts)?;
+    dispatch(tier, Md5 { bytes, rows, sel, arena, out })?;
     if values.is_scalar() {
         out.share_first()?;
     }
@@ -224,6 +222,7 @@ struct Md5<'a, B> {
     bytes: B,
     rows: usize,
     sel: Sel<'a>,
+    arena: &'a mut Arena,
     out: &'a mut Vector,
 }
 
@@ -277,8 +276,8 @@ impl<'v, B: Fn(usize) -> Option<&'v [u8]>> SimdTask for Md5<'_, B> {
 
     #[inline(always)]
     fn run<S: Isa>(self, _: S) -> KernelResult<()> {
-        let Self { bytes, rows, sel, out } = self;
-        let (views, arena) = out.views(rows)?;
+        let Self { bytes, rows, sel, arena, out } = self;
+        let views = out.dense::<View>(rows)?;
         let mut selected = (0..sel.len()).map(|index| sel.row(index));
         let mut lanes: [Option<Lane>; LANES] = [None; LANES];
         let mut state = START.map(splat);

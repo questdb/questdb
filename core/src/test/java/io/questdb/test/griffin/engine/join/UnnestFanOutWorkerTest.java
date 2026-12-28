@@ -53,6 +53,7 @@ import io.questdb.std.json.SimdJsonParser;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cairo.Overrides;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
@@ -110,6 +111,7 @@ public class UnnestFanOutWorkerTest extends AbstractCairoTest {
         };
         super.setUp();
         TestFaultFunctionFactory.disarm();
+        Overrides.assumeLegacyEngine("Tests legacy AsyncFilterFanOut worker-thread negative-LIMIT UNNEST fan-out via WorkStealingStrategy");
     }
 
     @Test

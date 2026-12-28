@@ -28,6 +28,7 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.PlanSink;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.griffin.engine.functions.GroupByFunction;
@@ -94,6 +95,18 @@ public class FunctionComplexityTest extends AbstractCairoTest {
             execute("CREATE TABLE t (a INT, ts TIMESTAMP) TIMESTAMP(ts)");
             assertQuery("SELECT a::DOUBLE AS x FROM t ORDER BY x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+
+                              0 - keys: [x]
+                              1 - columns: [a::DOUBLE AS x]
+                            """)
                     .assertsPlan("""
                             Encode sort light
                               keys: [x]
@@ -562,6 +575,9 @@ public class FunctionComplexityTest extends AbstractCairoTest {
     }
 
     private int columnComplexity(String sql) throws Exception {
+        // White-box helper reading LEGACY VirtualRecordCursorFactory.getColumnComplexity().
+        final QueryEngine previous = sqlExecutionContext.getQueryEngine();
+        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
         try (RecordCursorFactory factory = select(sql)) {
             RecordCursorFactory current = factory;
             while (current != null && !(current instanceof VirtualRecordCursorFactory)) {
@@ -569,6 +585,8 @@ public class FunctionComplexityTest extends AbstractCairoTest {
             }
             Assert.assertNotNull(current);
             return ((VirtualRecordCursorFactory) current).getColumnComplexity(0);
+        } finally {
+            sqlExecutionContext.setQueryEngine(previous);
         }
     }
 

@@ -26,6 +26,7 @@ package io.questdb.test.cutlass.pgwire;
 
 import io.questdb.Metrics;
 import io.questdb.PropertyKey;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.mp.WorkerPoolMode;
 import io.questdb.mp.WorkerPoolUtils;
 import io.questdb.std.str.StringSink;
@@ -208,7 +209,13 @@ public class PGFunctionsTest extends BasePGTest {
                     try (ResultSet rs = explain.executeQuery()) {
                         sink.clear();
                         printToSink(sink, rs, null);
-                        TestUtils.assertContains(sink, "Group By workers:");
+                        if (engine.getConfiguration().getSqlQueryEngine() == QueryEngine.BATCH) {
+                            // The test query pool uses WorkerPoolMode.LEGACY, so batch executes single-threaded.
+                            TestUtils.assertContains(sink, "Group By");
+                            TestUtils.assertContains(sink, "mode(v) AS v, mode(s) AS s, mode(sym) AS sym, mode(l) AS l");
+                        } else {
+                            TestUtils.assertContains(sink, "Group By workers:");
+                        }
                     }
                 }
                 try (PreparedStatement ps = connection.prepareStatement(sql)) {

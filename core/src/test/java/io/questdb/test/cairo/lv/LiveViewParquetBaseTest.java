@@ -609,6 +609,12 @@ public class LiveViewParquetBaseTest extends AbstractLiveViewTest {
             final ConcurrentHashMap<Thread, AtomicInteger> rowsAfterStop = new ConcurrentHashMap<>();
             TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
                 @Override
+                public boolean canReadAhead() {
+                    // Arm the cancellation barrier in every driver, including those running ahead.
+                    return true;
+                }
+
+                @Override
                 public boolean onGet(Record rec, int count) {
                     if (armed.get()) {
                         // Let the owner run the gather startup until another driver has received work.
@@ -721,6 +727,12 @@ public class LiveViewParquetBaseTest extends AbstractLiveViewTest {
             final Thread owner = Thread.currentThread();
             final Set<Thread> threads = ConcurrentHashMap.newKeySet();
             TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
+                @Override
+                public boolean canReadAhead() {
+                    // This probe records the set of drivers, independent of evaluation order or count.
+                    return true;
+                }
+
                 @Override
                 public boolean onGet(Record rec, int count) {
                     threads.add(Thread.currentThread());

@@ -1,0 +1,1354 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+//! Hash GROUP BY: what a driver does with the rows of its batches, and how the groups of
+//! all drivers become one result.
+//!
+//! # Output order
+//!
+//! The order of groups across partitions and drivers is unspecified and may vary between parallel
+//! executions depending on which driver merges a partition or finishes first (matching QuestDB's
+//! legacy parallel `AsyncGroupByRecordCursor` shard order). Queries that paginate over an
+//! `ORDER BY` on aggregate results must include a deterministic tie-breaker (such as the group
+//! key) when stable tie ordering is required.
+//!
+//! # The texts of the keys
+//!
+//! No text moves with its group. Keys point at texts of two kinds:
+//!
+//! - Those of a [lasting](GroupInput::lasting) column stay where the input has them. Its owner keeps
+//!   them until it dropped the groups, long after the last batch.
+//! - The table of the driver has a copy of any other one, from its first group on, for the groups
+//!   that go to partitions as well. It drops them once the driver merged all of these, as the merged
+//!   groups then have copies of their own, and otherwise with the result.
+
+use crate::allocator::{AcVec, QdbAllocator};
+use crate::kernel::agg::heap::Heap;
+use crate::kernel::agg::union::Waiting;
+use crate::kernel::error::{KernelError, KernelResult};
+use crate::kernel::expr::arena::Arena;
+use crate::kernel::expr::errors::{CellError, CellErrors};
+use crate::kernel::group::apart::Apart;
+use crate::kernel::group::inputs::{GroupInput, Inputs, Target};
+use crate::kernel::group::spec::GroupSpec;
+use crate::kernel::group::table::{
+    add_empty, merge_states, GroupRun, Groups, Merging, StoredGroups,
+};
+use crate::kernel::key_columns::KeyReader;
+use crate::kernel::key_spec::KeySpec;
+use crate::kernel::lists::{pop, Excess, Renew};
+use crate::kernel::partition::{Partitioning, Spread};
+use crate::kernel::progress::Progress;
+use crate::kernel::rounds::{Next, Round, Rounds};
+use crate::kernel::row_store::{RowArray, RowBuffer, RowRun};
+use crate::kernel::simd::{Tier, CHUNK};
+use crate::kernel::BATCH_ROWS;
+use std::sync::Arc;
+
+/// When the drivers of a GROUP BY change how they treat their rows.
+#[derive(Copy, Clone, Debug)]
+pub(super) struct Limits {
+    /// The groups from which on a driver looks for keys that do not come again: a lone one for runs
+    /// of several rows with such a key, one of several for any row.
+    pub run_groups: usize,
+    /// The groups from which on a driver watches whether its table still saves rows.
+    pub watched_groups: usize,
+    /// The L2-bounded cap on a driver's own table before spilling to partitions.
+    pub max_groups: usize,
+    /// The rows that tell.
+    pub watched_rows: usize,
+    /// The rows that go to their partitions without a search, before the next try.
+    pub skipped_rows: usize,
+    /// The rows by partition from which on the driver merges those of one key.
+    pub compacted_rows: usize,
+}
+
+impl Limits {
+    /// Several drivers keep their own tables near L2 cache so high cardinality or hot-key skew
+    /// does not multiply table memory by the thread count or spill into L3/RAM misses. A lone
+    /// driver has the shared cache to itself and nothing to merge, so it keeps a larger cap.
+    #[cfg(test)]
+    pub fn of(drivers: usize) -> Self {
+        Self::for_row_size(drivers, 0)
+    }
+
+    pub fn for_row_size(drivers: usize, row_size: usize) -> Self {
+        if drivers <= 1 {
+            // A lone driver has no cross-driver merge to save, so avoid an artificial L2 cap.
+            return Self {
+                run_groups: 1 << 12,
+                watched_groups: 1 << 18,
+                max_groups: usize::MAX,
+                watched_rows: 1 << 14,
+                skipped_rows: 1 << 20,
+                compacted_rows: 1 << 20,
+            };
+        }
+        let (base_watched, base_max, l2_bytes) = if drivers == 2 {
+            (1 << 17, 1 << 18, 16 << 20)
+        } else {
+            (1 << 16, 1 << 16, 4 << 20)
+        };
+        let by_bytes = (l2_bytes / 16usize.saturating_add(row_size)).max(1 << 14);
+        let max_groups = base_max.min(by_bytes);
+        Self {
+            run_groups: 1 << 12,
+            watched_groups: base_watched.min(max_groups),
+            max_groups,
+            watched_rows: 1 << 14,
+            skipped_rows: 1 << 20,
+            compacted_rows: 1 << 20,
+        }
+    }
+}
+
+/// How many times more groups than at the first look a table gets before the next one, after the
+/// driver took the keys for ones that do not come again: they may do so after more others.
+const LATER: usize = 8;
+
+/// The rows of the first partition that tell how many groups its others have.
+const SAMPLED_ROWS: usize = 2_048;
+
+/// The groups in the tables of all drivers from which on several threads merge them, a
+/// partition each. Of fewer, the thread that plans has merged all before others woke up.
+const PARALLEL_GROUPS: usize = 1 << 14;
+/// And how many bytes the states of fewer groups have in the heaps, from which on many threads
+/// merge those as well.
+const PARALLEL_BYTES: usize = 1 << 22;
+
+/// The rows of a part of a result that is not partitioned.
+const PART_GROUPS: usize = 1 << 16;
+
+/// The number of runs of one group among the rows with `numbers`, and of those of one of the first
+/// `known` groups.
+fn count_runs(numbers: &[u32], known: u32) -> (usize, usize) {
+    let (mut runs, mut old) = (0u32, 0u32);
+    let mut count = |number: u32, is_start: bool| {
+        runs += is_start as u32;
+        old += (is_start & (number < known)) as u32;
+    };
+    if let Some(&first) = numbers.first() {
+        count(first, true);
+    }
+    for pair in numbers.windows(2) {
+        if let &[before, number] = pair {
+            count(number, before != number);
+        }
+    }
+    (runs as usize, old as usize)
+}
+
+/// What a driver does with the next batch.
+#[derive(Copy, Clone, Debug)]
+enum Pass {
+    /// Finds the group of each row. From `limit` groups on, and not before
+    /// [`Limits::run_groups`], it watches whether that pays.
+    Group { limit: usize },
+    /// As before, and counts how many of the `runs` of one key that `rows` rows have belong to one
+    /// of the first `known` groups.
+    Watch {
+        known: usize,
+        rows: usize,
+        runs: usize,
+        old: usize,
+    },
+    /// Makes a group of each run in the next `rows` rows, for its partition: see [`Apart`].
+    Skip { rows: usize },
+}
+
+/// The groups of a driver that left its table, and the memory of its states.
+struct Collected {
+    /// Rows of a key and its states by partition, of which a key may have several. None
+    /// before the driver gave up a table.
+    rows: Option<Spread>,
+    /// The groups of the rows that the driver merged, by partition. Empty before it did, and
+    /// without those that a merge of all drivers took.
+    merged: AcVec<Option<Groups>>,
+    /// The memory of the states that grow, one for each aggregate.
+    heaps: AcVec<Heap>,
+}
+
+/// The states of each morsel of a GROUP BY without a key, see [`GroupDriver::begin`]. All rows
+/// of a driver are one morsel when it begins none.
+struct Morsels {
+    /// Which morsels they are.
+    numbers: AcVec<usize>,
+    states: RowArray,
+    /// The number of morsels, from the first one on, whose states the first ones hold when
+    /// they are those of morsel 0.
+    leading: usize,
+}
+
+impl Renew for Morsels {
+    fn renew(&mut self, excess: &mut Excess) {
+        self.numbers.renew(excess);
+        self.states.renew(excess);
+        self.leading = 1;
+    }
+}
+
+impl Morsels {
+    fn new(spec: &GroupSpec, allocator: &QdbAllocator) -> KernelResult<Self> {
+        Ok(Self {
+            numbers: AcVec::new_in(allocator.clone()),
+            states: RowArray::new(spec.state_size, allocator)?,
+            leading: 1,
+        })
+    }
+
+    /// Begins the morsel `number`, whose states are the last.
+    fn begin(&mut self, spec: &GroupSpec, number: usize, heaps: &mut [Heap]) -> KernelResult<()> {
+        self.fold(spec, heaps)?;
+        add_empty(&mut self.states, spec, 1)?;
+        self.numbers.push(number)?;
+        Ok(())
+    }
+
+    /// Merges the states of a morsel into the first ones when it is the next one. So a driver
+    /// that reads the morsels one after the other from the first one on, as a single driver
+    /// does, never keeps the states of more than two.
+    fn fold(&mut self, spec: &GroupSpec, heaps: &mut [Heap]) -> KernelResult<()> {
+        if let &[0, last] = self.numbers.as_slice() {
+            if last == self.leading {
+                let [into, from] = [0, 1].map(|row| [self.states.row(row)]);
+                // SAFETY: both are states of the driver, and no one reads the second ones again.
+                unsafe { merge_states(spec, &into, &from, heaps) }?;
+                self.leading += 1;
+                self.states.truncate(1);
+                self.numbers.truncate(1);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// What a driver finds.
+struct Source {
+    /// The groups in its table, until a merge takes them. None without a key.
+    groups: Option<Groups>,
+    collected: Collected,
+    morsels: Morsels,
+}
+
+/// It goes from its driver to the merge, and from there to a driver of the next execution.
+type Found = Box<Source, QdbAllocator>;
+
+impl Renew for Source {
+    fn renew(&mut self, excess: &mut Excess) {
+        if let Some(groups) = &mut self.groups {
+            groups.renew(excess);
+        }
+        self.collected.renew(excess);
+        self.morsels.renew(excess);
+    }
+}
+
+impl Source {
+    fn boxed(spec: &GroupSpec, tier: Tier, allocator: &QdbAllocator) -> KernelResult<Found> {
+        let new_groups = |_| Groups::new(spec, tier, allocator);
+        let source = Self {
+            groups: spec.keys.as_ref().map(new_groups).transpose()?,
+            collected: Collected {
+                rows: None,
+                merged: AcVec::new_in(allocator.clone()),
+                heaps: new_heaps(spec.aggregations.len(), allocator)?,
+            },
+            morsels: Morsels::new(spec, allocator)?,
+        };
+        Ok(Box::try_new_in(source, allocator.clone())?)
+    }
+
+    /// The fixed memory of a renewed source, which dropping it frees.
+    fn base_bytes(&self) -> usize {
+        size_of::<Self>() + self.collected.heaps.capacity() * size_of::<Heap>()
+    }
+
+    /// The number of groups in the table.
+    fn table_groups(&self) -> usize {
+        self.groups.as_ref().map_or(0, Groups::len)
+    }
+
+    /// The bytes of the states that grow with their groups.
+    fn state_bytes(&self) -> usize {
+        self.collected.heaps.iter().map(Heap::allocated).sum()
+    }
+
+    /// The number of groups, in which a key counts as often as the driver gave up its table.
+    fn groups(&self) -> usize {
+        self.table_groups()
+            + self.collected.rows()
+            + self.collected.merged()
+            + self.morsels.numbers.len().min(1)
+    }
+}
+
+/// The state of one driver of a hash GROUP BY.
+pub struct GroupDriver {
+    spec: Arc<GroupSpec, QdbAllocator>,
+    tier: Tier,
+    keys: Option<KeyReader>,
+    inputs: Inputs,
+    pass: Pass,
+    /// None before the first row, and once the grouping has it.
+    source: Option<Found>,
+    apart: Apart,
+    /// The rows in `collected` from which the driver merges those of one key, and not before
+    /// [`Limits::compacted_rows`].
+    compact_at: usize,
+    merger: Option<Box<Merger, QdbAllocator>>,
+    /// What the tasks of large merges work in, see [`Waiting::run`].
+    counted: AcVec<u64>,
+    /// Whether the input ended, or a push failed half way, which leaves rows out.
+    is_ended: bool,
+    failure: CellErrors,
+}
+
+/// What a thread needs to merge groups by a key.
+struct Merger {
+    /// Takes the groups of a partition of which no driver merged any. The next one finds the
+    /// memory of its index.
+    groups: Groups,
+    input: MergeInput,
+}
+
+/// The rows of a partition, and what their merge works in.
+struct MergeInput {
+    buffers: AcVec<RowBuffer>,
+    runs: AcVec<RowRun>,
+    work: Merging,
+    /// The rows of the last partition whose groups got a new table, and the number of these.
+    last: Option<(usize, usize)>,
+    /// The rows of all merges.
+    #[cfg(test)]
+    merged_rows: usize,
+}
+
+impl Merger {
+    fn new(spec: &GroupSpec, tier: Tier, allocator: &QdbAllocator) -> KernelResult<Self> {
+        Ok(Self {
+            groups: Groups::of_partition(spec, tier, allocator)?,
+            input: MergeInput {
+                buffers: AcVec::new_in(allocator.clone()),
+                runs: AcVec::new_in(allocator.clone()),
+                work: Merging::new(spec, allocator),
+                last: None,
+                #[cfg(test)]
+                merged_rows: 0,
+            },
+        })
+    }
+
+    /// The merger in `place`, which gets one when it has none.
+    fn of<'a>(
+        place: &'a mut Option<Box<Self, QdbAllocator>>,
+        spec: &GroupSpec,
+        tier: Tier,
+        allocator: &QdbAllocator,
+    ) -> KernelResult<&'a mut Self> {
+        Ok(match place {
+            Some(merger) => merger,
+            none => none.insert(Box::try_new_in(
+                Self::new(spec, tier, allocator)?,
+                allocator.clone(),
+            )?),
+        })
+    }
+}
+
+impl MergeInput {
+    /// Adds the rows to `groups`, see [`Groups::merge`], and frees them.
+    fn merge_into(
+        &mut self,
+        groups: &mut Groups,
+        spec: &GroupSpec,
+        keeps_texts: bool,
+        heaps: &mut [Heap],
+    ) -> KernelResult<()> {
+        self.runs.clear();
+        for buffer in self.buffers.iter_mut() {
+            buffer.runs(spec.row_size(), &mut self.runs)?;
+        }
+        let rows: usize = self.runs.iter().map(|run| run.rows).sum();
+        #[cfg(test)]
+        {
+            self.merged_rows += rows;
+        }
+        // the last partition tells the size of a new table, or else the first rows
+        let is_new = groups.len() == 0;
+        let mut merged = SAMPLED_ROWS;
+        if is_new {
+            let room = self.last.map(|last| room_like(last, rows));
+            if room.is_none() {
+                merged = 0;
+            }
+            groups.reserve(room.unwrap_or(rows.min(SAMPLED_ROWS)))?;
+        }
+        for run in self.runs.iter() {
+            let run = GroupRun::of_rows(spec, run.start as u64, run.rows);
+            // SAFETY: the buffers hold groups that `spread` or a skipping driver wrote, and
+            // this is their only merge. The table of the driver has their texts, or they last.
+            unsafe { groups.merge(spec, &run, keeps_texts, &mut self.work, heaps) }?;
+            let is_sampled = merged >= SAMPLED_ROWS;
+            merged += run.rows;
+            if !is_sampled && merged >= SAMPLED_ROWS && merged < rows {
+                groups.reserve(expected_groups(merged, groups.len()).min(rows))?;
+            }
+        }
+        if is_new && rows > 0 {
+            self.last = Some((rows, groups.len()));
+        }
+        self.buffers.clear();
+        Ok(())
+    }
+}
+
+/// The room for the groups of `rows` rows of a partition, when so many rows of another one have so
+/// many groups. Partitions are samples of the keys, whose sizes differ by the root of their mean.
+pub(super) fn room_like((other_rows, others): (usize, usize), rows: usize) -> usize {
+    if other_rows == 0 {
+        return 0;
+    }
+    let groups =
+        (rows as u128 * others as u128 / other_rows as u128).min(usize::MAX as u128) as usize;
+    groups
+        .saturating_add(4usize.saturating_mul(groups.isqrt()))
+        .min(rows)
+}
+
+/// The number of groups from which `rows` random rows find `found`, when most of them find
+/// one of their own: of `n` rows, `n * n / 2` pairs share one of so many groups.
+fn expected_groups(rows: usize, found: usize) -> usize {
+    rows * rows / (2 * (rows - found).max(1))
+}
+
+pub(super) fn new_heaps(count: usize, allocator: &QdbAllocator) -> KernelResult<AcVec<Heap>> {
+    let mut heaps = AcVec::with_capacity_in(count, allocator.clone())?;
+    heaps.resize_with(count, || Heap::new(allocator.clone()))?;
+    Ok(heaps)
+}
+
+impl Renew for Collected {
+    fn renew(&mut self, excess: &mut Excess) {
+        self.rows = None;
+        self.merged = AcVec::new_in(self.heaps.allocator().clone());
+        self.heaps.iter_mut().for_each(|own| own.renew(excess));
+    }
+}
+
+impl Collected {
+    /// The number of rows by partition that the driver did not merge.
+    fn rows(&self) -> usize {
+        self.rows.as_ref().map_or(0, Spread::rows)
+    }
+
+    /// The number of groups that it merged.
+    fn merged(&self) -> usize {
+        self.merged.iter().flatten().map(Groups::len).sum()
+    }
+
+    /// Adds the groups of a table and empties it, for at most about `most` others.
+    fn add(
+        &mut self,
+        spec: &GroupSpec,
+        partitioning: Partitioning,
+        most: usize,
+        groups: &mut Groups,
+    ) -> KernelResult<()> {
+        let rows = match &mut self.rows {
+            Some(rows) => rows,
+            none => none.insert(Spread::of_partitions(partitioning, self.heaps.allocator())?),
+        };
+        groups.spread(spec, partitioning, most, rows)
+    }
+}
+
+impl GroupDriver {
+    pub fn new(spec: Arc<GroupSpec, QdbAllocator>, allocator: &QdbAllocator) -> KernelResult<Self> {
+        let tier = Tier::detect();
+        let new_keys = |key: &KeySpec| KeyReader::new(&key.shape, allocator);
+        Ok(Self {
+            tier,
+            keys: spec.keys.as_ref().map(new_keys).transpose()?,
+            inputs: Inputs::new(&spec, tier, allocator)?,
+            pass: Pass::Group { limit: 0 },
+            source: None,
+            apart: Apart::new(tier, allocator),
+            compact_at: 0,
+            merger: None,
+            counted: AcVec::new_in(allocator.clone()),
+            is_ended: false,
+            failure: CellErrors::new(allocator.clone()),
+            spec,
+        })
+    }
+
+    /// Makes the driver as it was when it was new, for the next execution of `grouping`, which
+    /// was [renewed](Grouping::renew) before.
+    pub fn renew(&mut self, grouping: &mut Grouping, excess: &mut Excess) {
+        match &mut self.source {
+            Some(source) => {
+                source.renew(excess);
+                if excess.takes(source.base_bytes()) {
+                    self.source = None;
+                }
+            }
+            none => *none = pop(&mut grouping.spare),
+        }
+        if let Some(keys) = &mut self.keys {
+            keys.renew(excess);
+        }
+        self.inputs.renew(excess);
+        self.pass = Pass::Group { limit: 0 };
+        self.apart.renew(excess);
+        self.compact_at = 0;
+        self.merger = None;
+        self.counted.renew(excess);
+        self.is_ended = false;
+        self.failure.renew(excess);
+    }
+
+    /// Makes what the driver finds its groups in, before the first ones.
+    fn open(&mut self) -> KernelResult<(&GroupSpec, &mut Source)> {
+        if self.is_ended {
+            return Err(ended());
+        }
+        let source = match &mut self.source {
+            Some(source) => source,
+            none => none.insert(Source::boxed(
+                &self.spec,
+                self.tier,
+                self.counted.allocator(),
+            )?),
+        };
+        Ok((&self.spec, source))
+    }
+
+    fn allocator(&self) -> &QdbAllocator {
+        self.counted.allocator()
+    }
+
+    /// The error of the cell for which a call returned [`Progress::Failed`].
+    pub fn failure(&self) -> Option<&CellError> {
+        self.failure.records().first()
+    }
+
+    /// Whether the next batch goes to the partitions without a search for its groups.
+    pub(super) fn is_skipping(&self) -> bool {
+        matches!(self.pass, Pass::Skip { .. })
+    }
+
+    /// The rows that the driver merged itself, each as often as it did.
+    #[cfg(test)]
+    pub(super) fn merged_rows(&self) -> usize {
+        let merger = self.merger.as_ref();
+        merger.map_or(0, |merger| merger.input.merged_rows)
+    }
+
+    /// Begins the morsel `morsel` of a GROUP BY without a key, to which the next batches
+    /// belong. Each morsel has states of its own, which merge in the order of the morsels: so a
+    /// sum of floating-point numbers has the same digits whatever drivers there are, as long as
+    /// the morsels are the same. Several drivers need this for an aggregate that
+    /// [merges in order](GroupSpec::merges_in_order), and none for others that are exact.
+    pub fn begin(&mut self, morsel: usize) -> KernelResult<()> {
+        let (spec, Source { collected, morsels, .. }) = self.open()?;
+        if spec.keys.is_some() {
+            return Err(KernelError::invalid("a GROUP BY with a key by morsels"));
+        }
+        morsels.begin(spec, morsel, &mut collected.heaps)
+    }
+
+    /// Adds any number of rows to the groups of the driver, which is one of `grouping`.
+    ///
+    /// # Safety
+    /// The columns and the tokens of `input` describe readable memory, see
+    /// [`input::load`](crate::kernel::expr::input::load), for the call.
+    pub unsafe fn push(
+        &mut self,
+        grouping: &Grouping,
+        input: &GroupInput,
+    ) -> KernelResult<Progress> {
+        let is_batch = input.rows <= BATCH_ROWS || !self.spec.reads_columns();
+        if is_batch || self.inputs.takes_long(&self.spec, input) {
+            // SAFETY: forwarded to the caller, as below.
+            return unsafe { self.push_batch(grouping, input) };
+        }
+        let mut progress = Progress::NeedsInput;
+        input.cut(BATCH_ROWS, &self.allocator().clone(), |batch| {
+            progress = unsafe { self.push_batch(grouping, batch) }?;
+            Ok(progress == Progress::NeedsInput)
+        })?;
+        Ok(progress)
+    }
+
+    /// # Safety
+    /// As for [`GroupDriver::push`].
+    unsafe fn push_batch(
+        &mut self,
+        grouping: &Grouping,
+        input: &GroupInput,
+    ) -> KernelResult<Progress> {
+        if input.rows == 0 && !self.is_ended {
+            return Ok(Progress::NeedsInput);
+        }
+        // drivers share the spec: one that counted its references would keep others waiting
+        let spec = &*grouping.spec;
+        if !std::ptr::eq(spec, &*self.spec) {
+            return Err(KernelError::invalid("a driver of another GROUP BY"));
+        }
+        let has_morsel = !self.open()?.1.morsels.numbers.is_empty();
+        if spec.merges_in_order && grouping.drivers > 1 && !has_morsel {
+            return Err(KernelError::invalid(
+                "an aggregate that needs the order of its rows, by several drivers",
+            ));
+        }
+        self.is_ended = true;
+        // SAFETY: forwarded to the caller.
+        let failure = unsafe { self.add(spec, grouping, input) }?;
+        if let Some(error) = failure {
+            self.failure.clear();
+            // SAFETY: the data of the error lies in the batch.
+            unsafe { self.failure.push(error) }?;
+            return Ok(Progress::Failed);
+        }
+        self.adapt(spec, grouping, input.rows)?;
+        self.is_ended = false;
+        Ok(Progress::NeedsInput)
+    }
+
+    /// # Safety
+    /// As for [`GroupDriver::push`].
+    unsafe fn add(
+        &mut self,
+        spec: &GroupSpec,
+        grouping: &Grouping,
+        input: &GroupInput,
+    ) -> KernelResult<Option<CellError>> {
+        // SAFETY: forwarded to the caller, in the whole function.
+        let failure = unsafe { self.inputs.read(spec, input) }?;
+        if failure.is_some() {
+            return Ok(failure);
+        }
+        let is_skipping = self.is_skipping();
+        let source = &mut **self.source.as_mut().ok_or_else(ended)?;
+        let Source { groups, collected, morsels } = source;
+        let heaps = &mut collected.heaps;
+        let (Some(keys), Some(groups), Some(key)) = (&mut self.keys, groups, &spec.keys) else {
+            if morsels.numbers.is_empty() {
+                morsels.begin(spec, 0, heaps)?;
+            }
+            let states = &morsels.states;
+            let last = states.row(states.len() - 1);
+            let target = if states.len() == 1 {
+                Target::One(last)
+            } else {
+                Target::Morsel { driver: states.row(0), morsel: last }
+            };
+            return unsafe { self.inputs.add(spec, input, target, heaps) };
+        };
+        let (columns, rows) = (input.columns, input.rows);
+        keys.leave_texts(&key.columns, input.lasting)?;
+        if !is_skipping && unsafe { groups.find_known(spec, keys, columns, rows) }? {
+            let (numbers, states) = (groups.numbers(rows), groups.states());
+            let target = Target::Numbered { numbers, states };
+            return unsafe { self.inputs.add(spec, input, target, heaps) };
+        }
+        let failure =
+            unsafe { keys.read_columns(&key.shape, columns, &key.columns, rows, self.tier) }?;
+        if failure.is_some() {
+            return Ok(failure);
+        }
+        let partitions = match &mut collected.rows {
+            Some(partitions) if is_skipping => partitions,
+            _ => {
+                let (numbers, states) = unsafe { groups.find(spec, keys, rows) }?;
+                let target = Target::Numbered { numbers, states };
+                return unsafe { self.inputs.add(spec, input, target, heaps) };
+            }
+        };
+        let partitioning = grouping.partitioning;
+        let texts = groups.texts();
+        let target = unsafe {
+            self.apart
+                .add(spec, partitioning, keys, rows, partitions, texts)
+        }?;
+        unsafe { self.inputs.add(spec, input, target, heaps) }
+    }
+
+    /// Decides what to do with the next batch after one of `rows` rows.
+    fn adapt(&mut self, spec: &GroupSpec, grouping: &Grouping, rows: usize) -> KernelResult<()> {
+        let Source { groups, collected, .. } = &mut **self.source.as_mut().ok_or_else(ended)?;
+        let Some(groups) = groups else {
+            return Ok(());
+        };
+        let limits = grouping.limits;
+        let cap = limits.max_groups.max(limits.watched_groups);
+        let is_shared = grouping.drivers > 1;
+        self.pass = match self.pass {
+            Pass::Group { limit } if groups.len() < limit.max(limits.run_groups) => {
+                return Ok(());
+            }
+            Pass::Group { .. } => Pass::Watch { known: groups.len(), rows: 0, runs: 0, old: 0 },
+            Pass::Watch { known, rows: seen, runs, old } => {
+                let (new_runs, old_runs) = count_runs(groups.numbers(rows), known as u32);
+                let (rows, runs, old) = (seen + rows, runs + new_runs, old + old_runs);
+                let added = groups.len() - known;
+                let are_new = added * 10 >= runs * 9;
+                let grace_cap = cap.saturating_mul(2);
+                if rows < limits.watched_rows {
+                    Pass::Watch { known, rows, runs, old }
+                } else if groups.len() < limits.watched_groups
+                    && !(are_new && (is_shared || 2 * runs <= rows))
+                {
+                    // the table of a lone driver is the result, and only a run of several rows
+                    // costs less without it
+                    Pass::Group { limit: limits.watched_groups }
+                } else if groups.len() < cap && old * 10 >= runs {
+                    // the table fits its cache budget and still finds what it has
+                    Pass::Group { limit: (2 * groups.len()).min(cap) }
+                } else if added * 100 < runs && groups.len() < grace_cap {
+                    // nearly all keys are already in the table (<1% new); keep it without spilling
+                    Pass::Group {
+                        limit: groups
+                            .len()
+                            .saturating_add(limits.watched_groups)
+                            .min(grace_cap),
+                    }
+                } else {
+                    collected.add(spec, grouping.partitioning, cap, groups)?;
+                    if are_new {
+                        if is_shared {
+                            self.apart.sample.begin(cap)?;
+                        }
+                        Pass::Skip { rows: limits.skipped_rows }
+                    } else {
+                        // hot keys keep hit rate high while cold keys exceed the L2 cap:
+                        // restart from an empty L2-sized table so hot keys keep collapsing in L1/L2
+                        Pass::Group { limit: 0 }
+                    }
+                }
+            }
+            Pass::Skip { .. } if self.apart.sample.finds_repeats() => {
+                self.apart.sample.end();
+                Pass::Group { limit: cap }
+            }
+            Pass::Skip { rows: left } if left > rows => Pass::Skip { rows: left - rows },
+            Pass::Skip { .. } => {
+                self.apart.sample.end();
+                Pass::Group { limit: LATER * limits.run_groups }
+            }
+        };
+        if collected.rows() >= self.compact_at.max(limits.compacted_rows) {
+            self.compact(spec, grouping.partitioning)?;
+        }
+        Ok(())
+    }
+
+    /// Merges the rows by partition into the groups that the driver merged before, so that they
+    /// take memory for the keys and not for the rows. These groups stay where they are: each row
+    /// moves once, however many of them there are. A partition is a sample of the keys: when
+    /// more than one row in four of the first one has a new key, the others keep their rows.
+    fn compact(&mut self, spec: &GroupSpec, partitioning: Partitioning) -> KernelResult<()> {
+        let allocator = &self.allocator().clone();
+        let input = &mut Merger::of(&mut self.merger, spec, self.tier, allocator)?.input;
+        input.last = None;
+        let Source { groups, collected: own, .. } =
+            &mut **self.source.as_mut().ok_or_else(ended)?;
+        let (Some(table), Some(rows)) = (groups, &mut own.rows) else {
+            return Ok(());
+        };
+        own.merged.resize_with(partitioning.count(), || None)?;
+        for (partition, groups) in own.merged.iter_mut().enumerate() {
+            let groups = match groups {
+                Some(groups) => groups,
+                none => none.insert(Groups::of_partition(spec, self.tier, allocator)?),
+            };
+            let known = groups.len();
+            let count = rows.take(partitioning, partition, spec.row_size(), &mut input.buffers)?;
+            input.merge_into(groups, spec, table.has_texts(), &mut own.heaps)?;
+            groups.rest();
+            if partition == 0 && (groups.len() - known) * 4 > count {
+                self.compact_at = 2 * rows.rows();
+                return Ok(());
+            }
+        }
+        // no row is left that points at them
+        table.clear_texts();
+        // as many rows as groups bring those of a partition to the caches together
+        self.compact_at = own.merged();
+        Ok(())
+    }
+
+    /// Ends the input of the driver, and hands over what it found, if it found any.
+    fn finish(&mut self) -> KernelResult<Option<Found>> {
+        if self.is_ended {
+            return Err(ended());
+        }
+        self.is_ended = true;
+        if let Some(merger) = &mut self.merger {
+            merger.input.last = None;
+        }
+        let Some(mut source) = self.source.take_if(|source| source.groups() > 0) else {
+            return Ok(None);
+        };
+        let Source { collected, morsels, .. } = &mut *source;
+        morsels.fold(&self.spec, &mut collected.heaps)?;
+        Ok(Some(source))
+    }
+}
+
+/// The groups of a partition.
+struct Merged {
+    groups: StoredGroups,
+    /// The memory of the states that grow.
+    heaps: AcVec<Heap>,
+    /// The texts of the keys that a driver merged. Those of others stay with the sources.
+    _texts: Option<Arena>,
+}
+
+/// The result.
+struct Grouped {
+    /// All groups, which lie in a source, unless they are partitioned.
+    whole: GroupRun,
+    partitions: AcVec<Merged>,
+    partitioning: Partitioning,
+    /// What the groups point at.
+    sources: AcVec<Found>,
+}
+
+/// What the tasks of the rounds do.
+#[allow(clippy::large_enum_variant)] // as below
+enum Task {
+    /// Moves the groups in the table of the driver `source` to their partitions, `rows` if it
+    /// has some.
+    Spread {
+        source: usize,
+        groups: Groups,
+        rows: Option<Spread>,
+    },
+    /// Merges the groups that all drivers have in a partition: `tables` of those that merged
+    /// theirs, and rows.
+    Merge {
+        tables: AcVec<Groups>,
+        buffers: AcVec<RowBuffer>,
+    },
+    /// The task `task` of a merge of two states that is too large for one thread.
+    MergeStates { merge: Waiting, task: usize },
+}
+
+/// What a task returns.
+#[allow(clippy::large_enum_variant)] // nearly all of them merge
+enum Done {
+    /// The table has no groups, and the texts of those in `rows`.
+    Spread {
+        source: usize,
+        groups: Groups,
+        rows: Spread,
+    },
+    Merged(Merged),
+    MergedStates,
+}
+
+/// What the next round does.
+#[derive(Copy, Clone)]
+enum Step {
+    Spread,
+    Merge,
+    /// The merges that wait in the heaps, for as many rounds as they need.
+    MergeStates,
+    /// Nothing is left.
+    End,
+}
+
+/// The merge between its first round and the last one.
+struct Merge {
+    step: Step,
+    round: Round<Task, Done>,
+    /// Where the groups in the tables of the drivers go: to the partitions of the result, or with
+    /// more bits to those that the drivers have.
+    spread: Partitioning,
+    result: Grouped,
+}
+
+/// A hash GROUP BY in one execution. Its drivers group the rows they get, see
+/// [`GroupDriver`]; then threads run the tasks of each round; then they read the parts.
+pub struct Grouping {
+    pub(super) spec: Arc<GroupSpec, QdbAllocator>,
+    partitioning: Partitioning,
+    drivers: usize,
+    pub(super) limits: Limits,
+    rounds: Rounds<Found, Merge, Grouped>,
+    /// What the drivers of the last execution found, emptied for those of the next.
+    spare: AcVec<Found>,
+}
+
+// SAFETY: raw pointers of the parts lead into memory they own, and the methods say which
+// calls may overlap.
+unsafe impl Send for Grouping {}
+// SAFETY: as above.
+unsafe impl Sync for Grouping {}
+
+/// A part of the result: `groups` of the groups in `run`, from `first` on.
+#[derive(Copy, Clone)]
+pub(super) struct Part {
+    pub run: GroupRun,
+    pub first: usize,
+    pub groups: usize,
+}
+
+impl Grouping {
+    /// A GROUP BY by at most `drivers` drivers, into about `expected_groups` groups, or 0 when
+    /// nothing tells. `prior_bits` is the number of top hash bits that all keys share, for an
+    /// input that was partitioned by them and has one driver.
+    pub fn new(
+        spec: Arc<GroupSpec, QdbAllocator>,
+        drivers: usize,
+        expected_groups: u64,
+        prior_bits: u32,
+        allocator: &QdbAllocator,
+    ) -> KernelResult<Self> {
+        let partitioning = Partitioning::new(expected_groups, spec.row_size(), prior_bits)?;
+        let limits = Limits::for_row_size(drivers, spec.row_size());
+        Ok(Self {
+            spec,
+            partitioning,
+            drivers,
+            limits,
+            rounds: Rounds::new(allocator),
+            spare: AcVec::new_in(allocator.clone()),
+        })
+    }
+
+    /// Makes the grouping as it was when it was new, for the next execution, which has at most
+    /// `drivers` drivers. They [follow](GroupDriver::renew).
+    pub fn renew(&mut self, drivers: usize, excess: &mut Excess) {
+        (self.drivers, self.limits) =
+            (drivers, Limits::for_row_size(drivers, self.spec.row_size()));
+        let empty = AcVec::new_in(self.spare.allocator().clone());
+        let mut sources = std::mem::replace(&mut self.spare, empty);
+        sources.clear();
+        if let Some(grouped) = self.rounds.renew(sources) {
+            self.spare = grouped.sources;
+        }
+        self.spare
+            .iter_mut()
+            .for_each(|source| source.renew(excess));
+        while self
+            .spare
+            .last()
+            .is_some_and(|source| excess.takes(source.base_bytes()))
+        {
+            pop(&mut self.spare);
+        }
+        if self.spare.is_empty() {
+            self.spare.renew(excess);
+        }
+    }
+
+    /// Takes the groups of a driver whose input ended, and returns their number, in which a
+    /// key counts as often as the driver gave up its table. Drivers may finish at once.
+    pub fn finish(&self, driver: &mut GroupDriver) -> KernelResult<usize> {
+        let Some(source) = driver.finish()? else {
+            return Ok(0);
+        };
+        let groups = source.groups();
+        self.rounds.add(source)?;
+        Ok(groups)
+    }
+
+    /// Plans the next round, once every driver finished and every task of the last round
+    /// ended, and returns its number of tasks, or 0 when the result is ready.
+    pub fn next_round(&self) -> KernelResult<usize> {
+        self.rounds.next(
+            |sources| Merge::new(&self.spec, self.partitioning, sources),
+            |merge| merge.next_round(&self.spec),
+        )
+    }
+
+    /// Runs the task `task` of the round with the memory of `driver`. All tasks may run at
+    /// once, each runs once, and an error ends the merge.
+    pub fn merge(&self, driver: &mut GroupDriver, task: usize) -> KernelResult<()> {
+        self.rounds.run(|merge| merge.run(&self.spec, task, driver))
+    }
+
+    /// The number of parts of the result, once every round ended.
+    pub fn parts(&self) -> KernelResult<usize> {
+        let grouped = self.rounds.result()?;
+        Ok(match grouped.partitioning.bits {
+            0 => grouped.whole.rows.div_ceil(PART_GROUPS),
+            _ => grouped.partitions.len(),
+        })
+    }
+
+    /// The bytes that the texts of call `call`, a `string_agg`, take in all groups of the result,
+    /// once every round ended: grouping sets, each a result of its own, have the limit together.
+    pub fn text_bytes(&self, call: usize) -> KernelResult<i64> {
+        let results = self.spec.results.get(call);
+        let results = results.ok_or_else(|| KernelError::invalid("a GROUP BY has no such call"))?;
+        let grouped = self.rounds.result()?;
+        Ok(grouped.text_bytes(results.aggregation as usize))
+    }
+
+    /// The part `index` of the result, once every round ended.
+    pub(super) fn part(&self, index: usize) -> KernelResult<Part> {
+        let grouped = self.rounds.result()?;
+        if index >= self.parts()? {
+            return Err(KernelError::invalid(format!(
+                "a GROUP BY has no part {index}"
+            )));
+        }
+        if let Some(merged) = grouped.partitions.get(index) {
+            let run = merged.groups.run();
+            return Ok(Part { run, first: 0, groups: run.rows });
+        }
+        let (run, first) = (grouped.whole, index * PART_GROUPS);
+        Ok(Part {
+            run,
+            first,
+            groups: PART_GROUPS.min(run.rows - first),
+        })
+    }
+}
+
+impl Merge {
+    fn new(
+        spec: &GroupSpec,
+        partitioning: Partitioning,
+        sources: AcVec<Found>,
+    ) -> KernelResult<Self> {
+        let allocator = sources.allocator().clone();
+        let groups: usize = sources.iter().map(|source| source.table_groups()).sum();
+        let largest = sources
+            .iter()
+            .map(|source| source.table_groups())
+            .max()
+            .unwrap_or(0);
+        let has_rows = sources.iter().any(|source| source.collected.rows.is_some());
+        let has_merged = sources.iter().any(|source| source.collected.merged() > 0);
+        let state_bytes: usize = sources.iter().map(|source| source.state_bytes()).sum();
+        // groups that are all in one table are the result
+        let is_shared = groups > largest;
+        let bits = if has_merged {
+            partitioning.bits
+        } else if has_rows || is_shared && groups >= PARALLEL_GROUPS {
+            let rows: usize = sources.iter().map(|source| source.collected.rows()).sum();
+            // large states are as much work as many groups
+            let work = (rows + groups).max(state_bytes / (PARALLEL_BYTES / PARALLEL_GROUPS));
+            partitioning.bits.min(Partitioning::most_bits(work)).max(1)
+        } else if is_shared && state_bytes >= PARALLEL_BYTES {
+            partitioning.bits
+        } else {
+            0
+        };
+        let mut merge = Self {
+            step: if bits > 0 {
+                Step::Spread
+            } else {
+                Step::MergeStates
+            },
+            round: Round::new(&allocator),
+            spread: if has_rows {
+                partitioning
+            } else {
+                Partitioning { bits, ..partitioning }
+            },
+            result: Grouped {
+                whole: GroupRun::EMPTY,
+                partitions: AcVec::new_in(allocator),
+                partitioning: Partitioning { bits, ..partitioning },
+                sources,
+            },
+        };
+        if bits == 0 {
+            merge.result.whole = match spec.keys {
+                Some(_) => merge.result.merge_tables(spec)?,
+                None => merge.result.merge_morsels(spec)?,
+            };
+        }
+        Ok(merge)
+    }
+
+    /// Takes what the last round made, and plans the next one that has tasks.
+    fn next_round(mut self, spec: &GroupSpec) -> KernelResult<Next<Self, Grouped>> {
+        let Self { step, round, result, .. } = &mut self;
+        round.end(|done| {
+            match done {
+                Done::Spread { source, groups, rows } => {
+                    if let Some(source) = result.sources.get_mut(source) {
+                        source.groups = Some(groups);
+                        source.collected.rows = Some(rows);
+                    }
+                }
+                Done::Merged(merged) => result.partitions.push(merged)?,
+                Done::MergedStates => {}
+            }
+            Ok(())
+        })?;
+        while round.tasks() == 0 {
+            *step = match step {
+                Step::Spread => {
+                    result.plan_spread(round)?;
+                    Step::Merge
+                }
+                Step::Merge => {
+                    result.plan_merge(spec, round)?;
+                    Step::MergeStates
+                }
+                Step::MergeStates => {
+                    result.plan_states(round)?;
+                    match round.tasks() {
+                        0 => Step::End,
+                        _ => Step::MergeStates,
+                    }
+                }
+                Step::End => {
+                    result.check_texts(spec)?;
+                    return Ok(Next::Result(self.result));
+                }
+            }
+        }
+        Ok(Next::Tasks(self.round.tasks(), self))
+    }
+
+    fn run(&self, spec: &GroupSpec, task: usize, driver: &mut GroupDriver) -> KernelResult<()> {
+        let partitioning = self.spread;
+        let allocator = &driver.allocator().clone();
+        let tier = driver.tier;
+        self.round.run(task, |task| match task {
+            Task::Spread { source, mut groups, rows } => {
+                let mut rows = match rows {
+                    Some(rows) => rows,
+                    None => Spread::of_partitions(partitioning, allocator)?,
+                };
+                groups.spread(spec, partitioning, 0, &mut rows)?;
+                groups.free_table();
+                Ok(Done::Spread { source, groups, rows })
+            }
+            Task::Merge { mut tables, buffers } => {
+                // Take the merger out of the driver so any OOM/error drops it instead of leaving
+                // half a partition in `driver.merger`.
+                let mut merger = match driver.merger.take() {
+                    Some(merger) => merger,
+                    None => {
+                        Box::try_new_in(Merger::new(spec, tier, allocator)?, allocator.clone())?
+                    }
+                };
+                let result = (|| -> KernelResult<Done> {
+                    let Merger { groups: new, input } = &mut *merger;
+                    input.buffers = buffers;
+                    let mut heaps = new_heaps(spec.aggregations.len(), allocator)?;
+                    heaps.iter_mut().for_each(Heap::defer_large_merges);
+                    // the most groups stay where they are
+                    tables.sort_unstable_by_key(Groups::len);
+                    let mut largest = pop(&mut tables);
+                    let groups = largest.as_mut().unwrap_or(new);
+                    while let Some(table) = pop(&mut tables) {
+                        let work = &mut input.work;
+                        // SAFETY: this is the only merge of these groups; `keeps_texts` copies any
+                        // newly inserted key texts into `groups` before `table` drops its arena.
+                        unsafe {
+                            groups.merge(spec, &table.run(), table.has_texts(), work, &mut heaps)
+                        }?;
+                    }
+                    input.merge_into(groups, spec, false, &mut heaps)?;
+                    let (groups, texts) = match largest {
+                        Some(groups) => {
+                            let (groups, texts) = groups.end();
+                            (groups, Some(texts))
+                        }
+                        None => (new.take()?, None),
+                    };
+                    Ok(Done::Merged(Merged { groups, heaps, _texts: texts }))
+                })();
+                if result.is_ok() {
+                    driver.merger = Some(merger);
+                }
+                result
+            }
+            Task::MergeStates { merge, task } => {
+                // SAFETY: the result has the heap, and each task of the round runs once.
+                unsafe { merge.run(tier, task, &mut driver.counted) }?;
+                Ok(Done::MergedStates)
+            }
+        })
+    }
+}
+
+impl Grouped {
+    /// Merges the groups of all drivers, which are few or nearly all of one driver, into the
+    /// table of the one that has the most.
+    fn merge_tables(&mut self, spec: &GroupSpec) -> KernelResult<GroupRun> {
+        let sources = &mut self.sources;
+        let largest = (0..sources.len()).max_by_key(|&source| sources[source].table_groups());
+        let Some(largest) = largest else {
+            return Ok(GroupRun::EMPTY);
+        };
+        sources.swap(0, largest);
+        let Some((whole, others)) = sources.split_first_mut() else {
+            return Ok(GroupRun::EMPTY);
+        };
+        let Source { groups: Some(groups), collected, .. } = &mut **whole else {
+            return Err(KernelError::invalid("a driver without its groups"));
+        };
+        if !others.is_empty() {
+            let heaps = collected.heaps.iter_mut();
+            heaps.for_each(Heap::defer_large_merges);
+            let mut work = Merging::new(spec, self.partitions.allocator());
+            let others = others.iter().filter_map(|source| source.groups.as_ref());
+            let mut rest: usize = others.clone().map(Groups::len).sum();
+            for (at, other) in others.enumerate() {
+                let known = groups.len();
+                // SAFETY: this is the only merge of these groups, and what they point at stays
+                // with the sources.
+                unsafe {
+                    groups.merge(spec, &other.run(), false, &mut work, &mut collected.heaps)
+                }?;
+                rest -= other.len();
+                if at == 0 {
+                    // the first one tells how many groups the others bring
+                    let added = groups.len() - known;
+                    groups.reserve(groups.len() + rest * added / other.len().max(1))?;
+                }
+            }
+        }
+        Ok(groups.run())
+    }
+
+    /// Merges the states of all morsels of a GROUP BY without a key into those of the first
+    /// one, in the order of the morsels. It has a group also without a row.
+    fn merge_morsels(&mut self, spec: &GroupSpec) -> KernelResult<GroupRun> {
+        let allocator = self.partitions.allocator();
+        if self.sources.is_empty() {
+            let mut source = Source::boxed(spec, Tier::detect(), allocator)?;
+            source.morsels.begin(spec, 0, &mut [])?;
+            self.sources.push(source)?;
+        }
+        let run = |states| GroupRun {
+            rows: 1,
+            states,
+            state_stride: spec.state_size,
+            ..GroupRun::EMPTY
+        };
+        if let [source] = &self.sources[..] {
+            if source.morsels.numbers.len() == 1 {
+                return Ok(run(source.morsels.states.row(0)));
+            }
+        }
+        // the number of each morsel, its states and the source that has them
+        let mut morsels: AcVec<(usize, u64, usize)> = AcVec::new_in(allocator.clone());
+        for (at, source) in self.sources.iter().enumerate() {
+            let Morsels { numbers, states, .. } = &source.morsels;
+            let numbers = numbers.iter().enumerate();
+            morsels.extend(numbers.map(|(row, &number)| (number, states.row(row), at)))?;
+        }
+        morsels.sort_unstable();
+        let Some((&(_, first, owner), others)) = morsels.split_first() else {
+            return Err(KernelError::invalid("a driver without its morsels"));
+        };
+        let heaps = &mut self.sources[owner].collected.heaps;
+        heaps.iter_mut().for_each(Heap::defer_large_merges);
+        let (into, mut from) = ([first; CHUNK], [0; CHUNK]);
+        for others in others.chunks(CHUNK) {
+            for (from, &(_, states, _)) in from.iter_mut().zip(others) {
+                *from = states;
+            }
+            let into = into.get(..others.len()).unwrap_or_default();
+            let from = from.get(..others.len()).unwrap_or_default();
+            // SAFETY: the sources have the states, and this is their only merge.
+            unsafe { merge_states(spec, into, from, heaps) }?;
+        }
+        Ok(run(first))
+    }
+
+    /// The bytes that the texts of the aggregation `at` take in all groups.
+    fn text_bytes(&self, at: usize) -> i64 {
+        let sources = self.sources.iter().map(|source| &source.collected.heaps);
+        let merged = self.partitions.iter().map(|merged| &merged.heaps);
+        let heaps = sources.chain(merged).filter_map(|heaps| heaps.get(at));
+        heaps
+            .map(|heap| heap.text_bytes)
+            .fold(0i64, i64::saturating_add)
+    }
+
+    /// Fails when the texts of a call take more in all groups than its results may.
+    fn check_texts(&self, spec: &GroupSpec) -> KernelResult<()> {
+        for (at, call) in spec.aggregations.iter().enumerate() {
+            call.located(call.aggregate.check_texts(self.text_bytes(at)))?;
+        }
+        Ok(())
+    }
+
+    /// The groups in the tables of the drivers.
+    fn plan_spread(&mut self, round: &mut Round<Task, Done>) -> KernelResult<()> {
+        for (source, own) in self.sources.iter_mut().enumerate() {
+            if let Some(groups) = own.groups.take_if(|groups| groups.len() > 0) {
+                let rows = own.collected.rows.take();
+                round.push(Task::Spread { source, groups, rows })?;
+            }
+        }
+        Ok(())
+    }
+
+    fn plan_merge(&mut self, spec: &GroupSpec, round: &mut Round<Task, Done>) -> KernelResult<()> {
+        for partition in 0..self.partitioning.count() {
+            let allocator = self.partitions.allocator();
+            let mut tables = AcVec::new_in(allocator.clone());
+            let mut buffers = AcVec::new_in(allocator.clone());
+            for source in self.sources.iter_mut() {
+                let Collected { rows, merged, .. } = &mut source.collected;
+                if let Some(rows) = rows {
+                    rows.take(self.partitioning, partition, spec.row_size(), &mut buffers)?;
+                }
+                if let Some(groups) = merged.get_mut(partition).and_then(Option::take) {
+                    tables.push(groups)?;
+                }
+            }
+            round.push(Task::Merge { tables, buffers })?;
+        }
+        Ok(())
+    }
+
+    /// The next tasks of the merges that wait in the heaps.
+    fn plan_states(&mut self, round: &mut Round<Task, Done>) -> KernelResult<()> {
+        let sources = self.sources.iter();
+        let heaps = sources.flat_map(|source| source.collected.heaps.iter());
+        let heaps = heaps.chain(
+            self.partitions
+                .iter()
+                .flat_map(|merged| merged.heaps.iter()),
+        );
+        for waiting in heaps.filter_map(|heap| heap.waiting.as_ref()) {
+            for &merge in waiting.iter() {
+                // SAFETY: the heap has the merge, and no task of the last round runs.
+                for task in 0..unsafe { merge.plan() } {
+                    round.push(Task::MergeStates { merge, task })?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cold]
+fn ended() -> KernelError {
+    KernelError::invalid("a driver of a GROUP BY goes on after it ended or failed")
+}

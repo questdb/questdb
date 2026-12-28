@@ -28,6 +28,7 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.QueryRegistry;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.mp.SOCountDownLatch;
@@ -71,6 +72,7 @@ public class QueryActivityMemoryTrackerTest extends AbstractCairoTest {
         // the self-query never breaches. The point is to prove memory_limit
         // reports a configured (non-zero) cap, not to trigger a breach.
         setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 128 * 1024 * 1024L);
+        sqlExecutionContext.setQueryEngine(configuration.getSqlQueryEngine());
     }
 
     /**
@@ -139,11 +141,13 @@ public class QueryActivityMemoryTrackerTest extends AbstractCairoTest {
             // memory_used (col 0) and memory_limit (col 1) deref on every visible
             // Entry. The do/while guarantees at least one scan even if the storm
             // finishes first.
+            final QueryEngine queryEngine = sqlExecutionContext.getQueryEngine();
             for (int r = 0; r < readerThreads; r++) {
                 final RecordCursorFactory factory = readerFactories[r];
                 new Thread(() -> {
                     TestUtils.await(barrier);
                     try (SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(engine)) {
+                        ctx.setQueryEngine(queryEngine);
                         do {
                             try (RecordCursor cursor = factory.getCursor(ctx)) {
                                 final Record record = cursor.getRecord();
@@ -215,14 +219,24 @@ public class QueryActivityMemoryTrackerTest extends AbstractCairoTest {
                 outerCtx.setMemoryTracker(outerTracker);
                 final long id = registry.register("nested-no-tracker", outerCtx);
                 try {
-                    assertQuery("SELECT memory_used IS NULL used_null, memory_limit IS NULL limit_null " +
-                            "FROM query_activity() WHERE query = 'nested-no-tracker'")
-                            .noLeakCheck()
-                            .noRandomAccess()
-                            .returns("""
-                                    used_null\tlimit_null
-                                    true\ttrue
-                                    """);
+                    final String sql = "SELECT memory_used IS NULL used_null, memory_limit IS NULL limit_null " +
+                            "FROM query_activity() WHERE query = 'nested-no-tracker'";
+                    final String expected = """
+                            used_null\tlimit_null
+                            true\ttrue
+                            """;
+                    if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                        assertQuery(sql)
+                                .noLeakCheck()
+                                .inferRandomAccess()
+                                .sizeMayVary()
+                                .returns(expected);
+                    } else {
+                        assertQuery(sql)
+                                .noLeakCheck()
+                                .noRandomAccess()
+                                .returns(expected);
+                    }
                 } finally {
                     // The nested register() did not acquire the tracker, so unregister()
                     // leaves it bound; mimic the outer workload and free it by hand.
@@ -238,11 +252,20 @@ public class QueryActivityMemoryTrackerTest extends AbstractCairoTest {
     public void testMemoryLimitColumnReflectsConfiguredLimit() throws Exception {
         // query_activity reports the running query against itself; with a limit
         // configured, memory_limit shows the cap and memory_used is non-negative.
-        assertQuery("select memory_used >= 0 used_ok, memory_limit from query_activity()")
-                .noRandomAccess()
-                .returns("""
-                        used_ok\tmemory_limit
-                        true\t134217728
-                        """);
+        final String sql = "select memory_used >= 0 used_ok, memory_limit from query_activity()";
+        final String expected = """
+                used_ok\tmemory_limit
+                true\t134217728
+                """;
+        if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+            assertQuery(sql)
+                    .inferRandomAccess()
+                    .sizeMayVary()
+                    .returns(expected);
+        } else {
+            assertQuery(sql)
+                    .noRandomAccess()
+                    .returns(expected);
+        }
     }
 }

@@ -282,11 +282,18 @@ frame once, all its rows, with the write path's `ParquetColumnTypeConverter`
 owns and charges to the query's memory tracker. A fixed->VARCHAR column publishes as native
 VARCHAR (`LAYOUT_VARCHAR`), not `VARCHAR_SLICE`. A batch scan decodes a Parquet frame in windows
 of rows (`ParquetMorselDecoder.decode(frame, columns, rowLo, rowHi, progress)`), ascending for a
-forward scan and descending for a backward one, and an index read decodes the rows it selects in
-windows of packed rows (`ParquetMorselDecoder.decodePacked(..., progress)`); the converter counts column-top
+forward scan and descending for a backward one, and an index read, or a scan of a frame whose
+dictionaries left few runs of rows, decodes the rows it selects in windows of packed rows
+(`ParquetMorselDecoder.decodePacked(..., progress)`); the converter counts column-top
 runs from buffer row 0, the first row of the decoded window, as the decode records them. Each
 window converts into the storage its batches own: storage that batches still read is left to them,
 and the next window converts into other storage.
+
+The decoder does not care where the bytes of a file come from: the table reader maps it, or, with
+`cairo.sql.batch.read.mode=io`, `ChunkReads` reads the byte ranges that
+`ParquetPartitionDecoder.listMissing(...)` names into a `cairo/read/ChunkWindow` before the decode. The
+`ParquetDecodeProgress` of a morsel keeps decompressed pages and dictionaries for every step that reads
+the row group - dictionary tests, filter columns, payload - so none reads or decompresses a page again.
 
 ### O3 Merge with Type-Converted Parquet
 

@@ -31,7 +31,7 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.batch.HostFunctionFactory;
+import io.questdb.griffin.batch.expr.HostFunctionFactory;
 import io.questdb.griffin.engine.functions.TimestampFunction;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.IntList;

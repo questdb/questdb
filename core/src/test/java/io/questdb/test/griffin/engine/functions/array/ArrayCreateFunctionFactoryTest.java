@@ -159,10 +159,19 @@ public class ArrayCreateFunctionFactoryTest extends AbstractCairoTest {
             // reads for each row
             bindVariableService.clear();
             bindVariableService.setDouble(0, 5.0);
-            for (String array : new String[]{"ARRAY[[1.0, 2.0], [$1]]", "ARRAY[[1.0], a]"}) {
+            for (String array : new String[]{"ARRAY[[1.0, 2.0], [$1]]", "ARRAY[[$1], [1.0, 2.0]]", "ARRAY[[1.0], a]"}) {
                 assertQuery("SELECT * FROM t WHERE a2 = " + array + " AND 1 = 2").noLeakCheck().returns("a\ta2\ta3\n");
                 assertQuery("SELECT " + array + " arr FROM t").noLeakCheck().failsWith("array shapes don't match");
             }
+            // as many elements in another shape
+            for (String array : new String[]{"ARRAY[[[1.0], [2.0]], [[$1, 3.0]]]", "ARRAY[[[1.0], [$1]], [[$1, $1]]]"}) {
+                assertQuery("SELECT * FROM t WHERE a3 = " + array + " AND 1 = 2").noLeakCheck().returns("a\ta2\ta3\n");
+                assertQuery("SELECT " + array + " arr FROM t").noLeakCheck().failsWith("array shapes don't match");
+            }
+            assertQuery("SELECT ARRAY[[[1.0], [2.0]], [[$1], [3.0]]] arr FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("arr\n[[[1.0],[2.0]],[[5.0],[3.0]]]\n");
             // nor does it know the shape of a NULL sub-array, or of an array with one
             for (String array : new String[]{"ARRAY[[1.0, 2.0], NULL::double[]]", "ARRAY[[1.0, 2.0], '{abc}'::double[]]"}) {
                 assertQuery("SELECT * FROM t WHERE a2 = " + array + " AND 1 = 2").noLeakCheck().returns("a\ta2\ta3\n");

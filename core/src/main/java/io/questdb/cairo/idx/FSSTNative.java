@@ -25,6 +25,7 @@
 package io.questdb.cairo.idx;
 
 import io.questdb.std.Os;
+import io.questdb.std.Unsafe;
 
 public final class FSSTNative {
 
@@ -42,6 +43,8 @@ public final class FSSTNative {
      * Mirrors cwida's {@code FSST_MAXHEADER}; minimum buffer for the table out param of {@link #trainAndCompressBlock}.
      */
     public static final int MAX_HEADER_SIZE = 2066;
+    private static final int MAX_SYMBOL_COUNT = 255;
+    private static final int TABLE_HEADER_SIZE = 17;
 
     /**
      * Encode one batch of strings with the given encoder. Returns the
@@ -136,6 +139,26 @@ public final class FSSTNative {
 
     public static long unpackCompressed(long packed) {
         return packed & ((1L << 48) - 1);
+    }
+
+    /**
+     * Whether a table of symbols fills the {@code tableLen} bytes at {@code tableAddr}. {@link #importTable} believes the
+     * numbers of symbols of each length that the table starts with, so a table of a damaged file has to pass here first.
+     */
+    static boolean isTable(long tableAddr, int tableLen) {
+        // a version of 8 bytes, a flag that the texts end with a zero, which those of an index do not, and the numbers of the
+        // symbols of 1 to 8 bytes
+        if (tableLen < TABLE_HEADER_SIZE || (Unsafe.getByte(tableAddr + Long.BYTES) & 1) != 0) {
+            return false;
+        }
+        int symbolCount = 0;
+        int size = TABLE_HEADER_SIZE;
+        for (int length = 1; length <= Long.BYTES; length++) {
+            final int count = Unsafe.getByte(tableAddr + Long.BYTES + length) & 0xFF;
+            symbolCount += count;
+            size += count * length;
+        }
+        return symbolCount <= MAX_SYMBOL_COUNT && size == tableLen;
     }
 
     private static native long compressBatch0(

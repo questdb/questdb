@@ -25,9 +25,11 @@ package io.questdb.test.griffin;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.IntList;
 import io.questdb.std.MemoryTracker;
@@ -105,6 +107,7 @@ public class StreamSampleByInterpolateTest extends AbstractCairoTest {
             engine.execute("INSERT INTO prices VALUES ('2024-01-01T00:10', 'a', 1), ('2024-01-01T02:10', 'a', 3)", context);
             query(context, "SELECT ts, avg(price) __sample_by_bucket FROM prices SAMPLE BY 1h FILL(LINEAR) ALIGN TO CALENDAR")
                     .withPlanContaining("keys: [__sample_by_bucket_]")
+                    .withBatchPlanContaining("Fill", "Sample By", "avg(price) AS __sample_by_bucket")
                     .returns(precision("""
                             ts\t__sample_by_bucket
                             2024-01-01T00:00:00.000000Z\t1.0
@@ -117,15 +120,34 @@ public class StreamSampleByInterpolateTest extends AbstractCairoTest {
     @Test
     public void testDescendingTimestampsFail() throws Exception {
         run((engine, compiler, context) -> {
-            final String sql = "SELECT ts, k, sum(v) s FROM (SELECT (7_200_000_000 - x * 3_600_000_000)::" + timestampType
-                    + " ts, 'k' || (x % 2) k, x v FROM long_sequence(3)) TIMESTAMP(ts) SAMPLE BY 1h FILL(LINEAR)";
+            final String src = "SELECT (7_200_000_000 - x * 3_600_000_000)::" + timestampType
+                    + " ts, 'k' || (x % 2) k, x v FROM long_sequence(3)";
+            final String sql = "SELECT ts, k, sum(v) s FROM (" + src + ") TIMESTAMP(ts) SAMPLE BY 1h FILL(LINEAR)";
+            final String orderedSql = "SELECT ts, k, sum(v) s FROM (" + src + " ORDER BY ts ASC) TIMESTAMP(ts) SAMPLE BY 1h FILL(LINEAR)";
             for (String align : new String[]{" ALIGN TO CALENDAR", " ALIGN TO FIRST OBSERVATION"}) {
-                try (RecordCursorFactory factory = compiler.compile(sql + align, context).getRecordCursorFactory();
-                     RecordCursor cursor = factory.getCursor(context)) {
-                    cursor.hasNext();
-                    Assert.fail("expected descending timestamps to fail");
-                } catch (CairoException e) {
-                    TestUtils.assertEquals("SAMPLE BY FILL(LINEAR) requires ascending designated timestamp order", e.getFlyweightMessage());
+                if (context.getQueryEngine() == QueryEngine.BATCH) {
+                    // BATCH treats TIMESTAMP(ts) as unordered and sorts by ts in TimeOrder; match LEGACY ORDER BY ts ASC.
+                    final String expected;
+                    context.setQueryEngine(QueryEngine.LEGACY);
+                    try (RecordCursorFactory ref = compiler.compile(orderedSql + align + " ORDER BY ts, k", context).getRecordCursorFactory();
+                         RecordCursor cursor = ref.getCursor(context)) {
+                        final StringSink expectedSink = new StringSink();
+                        CursorPrinter.println(cursor, ref.getMetadata(), expectedSink);
+                        expected = expectedSink.toString();
+                    } finally {
+                        context.setQueryEngine(QueryEngine.BATCH);
+                    }
+                    assertQuery(sql + align + " ORDER BY ts, k")
+                            .withEngine(engine).withContext(context).noLeakCheck().timestamp("ts")
+                            .returns(expected);
+                } else {
+                    try (RecordCursorFactory factory = compiler.compile(sql + align, context).getRecordCursorFactory();
+                         RecordCursor cursor = factory.getCursor(context)) {
+                        cursor.hasNext();
+                        Assert.fail("expected descending timestamps to fail");
+                    } catch (CairoException e) {
+                        TestUtils.assertEquals("SAMPLE BY FILL(LINEAR) requires ascending designated timestamp order", e.getFlyweightMessage());
+                    }
                 }
             }
         });
@@ -166,6 +188,7 @@ public class StreamSampleByInterpolateTest extends AbstractCairoTest {
             assertQuery("SELECT ts, avg(price) mean FROM prices SAMPLE BY 1h FILL(LINEAR) ALIGN TO FIRST OBSERVATION")
                     .withEngine(engine).withContext(context).noLeakCheck().timestamp("ts").expectSize()
                     .withPlanNotContaining("Stream Group By")
+                    .withBatchPlanContaining("Fill", "Sample By", "align: first observation")
                     .returns(precision("""
                             ts\tmean
                             2024-01-01T00:10:00.000000Z\t1.0
@@ -280,41 +303,48 @@ public class StreamSampleByInterpolateTest extends AbstractCairoTest {
             context.getBindVariableService().setDouble("max_price", 2049);
             final String sql = "SELECT ts, sym, avg(price) mean FROM prices WHERE price <= :max_price "
                     + "SAMPLE BY 1m FILL(LINEAR) ALIGN TO CALENDAR";
-            assertQuery(sql).withEngine(engine).withContext(context).noLeakCheck().assertsPlanContaining("Stream Group By");
-            try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory();
-                 MemoryTracker tracker = engine.getMemoryTrackerProvider().acquire(context.getSecurityContext(), 42, MemoryTrackerWorkload.MAT_VIEW_REFRESH)) {
-                context.setMemoryTracker(tracker);
-                try {
-                    for (int iteration = 0; iteration < 3; iteration++) {
-                        context.getBindVariableService().setDouble("max_price", 2049);
-                        try (RecordCursor cursor = factory.getCursor(context)) {
-                            cursor.hasNext();
-                            Assert.fail("expected grid resize limit breach");
-                        } catch (CairoException e) {
-                            TestUtils.assertContains(e.getFlyweightMessage(), "limit of 0 resizes exceeded in FILL(LINEAR)");
-                        }
-                        Assert.assertEquals(0, tracker.getUsed());
-                        context.getBindVariableService().setDouble("max_price", 3);
-                        try (RecordCursor cursor = factory.getCursor(context)) {
-                            for (int pass = 0; pass < 2; pass++) {
-                                int count = 0;
-                                while (cursor.hasNext()) {
-                                    final int bucket = count / 3;
-                                    final int key = count % 3;
-                                    TestUtils.assertEquals("k" + (key + 1), cursor.getRecord().getSymA(1));
-                                    Assert.assertEquals(bucket == 2 * key ? key + 1 : Double.NaN, cursor.getRecord().getDouble(2), 0.0);
-                                    count++;
-                                }
-                                Assert.assertEquals(15, count);
-                                cursor.toTop();
+            assertQuery(sql).withEngine(engine).withContext(context).noLeakCheck()
+                    .withBatchPlanContaining("Fill", "Sample By", "fill: [LINEAR]")
+                    .assertsPlanContaining("Stream Group By");
+            if (context.getQueryEngine() != QueryEngine.BATCH) {
+                // LEGACY enforces cairo.sql.map.max.resizes=0 on FILL(LINEAR); BATCH enforces cairo.query.memory.limit.bytes instead.
+                try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory();
+                     MemoryTracker tracker = engine.getMemoryTrackerProvider().acquire(context.getSecurityContext(), 42, MemoryTrackerWorkload.MAT_VIEW_REFRESH)) {
+                    context.setMemoryTracker(tracker);
+                    try {
+                        for (int iteration = 0; iteration < 3; iteration++) {
+                            context.getBindVariableService().setDouble("max_price", 2049);
+                            try (RecordCursor cursor = factory.getCursor(context)) {
+                                cursor.hasNext();
+                                Assert.fail("expected grid resize limit breach");
+                            } catch (CairoException e) {
+                                TestUtils.assertContains(e.getFlyweightMessage(), "limit of 0 resizes exceeded in FILL(LINEAR)");
                             }
+                            Assert.assertEquals(0, tracker.getUsed());
+                            context.getBindVariableService().setDouble("max_price", 3);
+                            try (RecordCursor cursor = factory.getCursor(context)) {
+                                for (int pass = 0; pass < 2; pass++) {
+                                    int count = 0;
+                                    while (cursor.hasNext()) {
+                                        final int bucket = count / 3;
+                                        final int key = count % 3;
+                                        TestUtils.assertEquals("k" + (key + 1), cursor.getRecord().getSymA(1));
+                                        Assert.assertEquals(bucket == 2 * key ? key + 1 : Double.NaN, cursor.getRecord().getDouble(2), 0.0);
+                                        count++;
+                                    }
+                                    Assert.assertEquals(15, count);
+                                    cursor.toTop();
+                                }
+                            }
+                            Assert.assertEquals(0, tracker.getUsed());
                         }
-                        Assert.assertEquals(0, tracker.getUsed());
+                    } finally {
+                        context.setMemoryTracker(null);
                     }
-                } finally {
-                    context.setMemoryTracker(null);
                 }
             }
+            context.getBindVariableService().setDouble("max_price", 2049);
+            assertBatchMemoryLimit(engine, context, sql, 64 * 1024L);
         });
     }
 
@@ -449,7 +479,9 @@ public class StreamSampleByInterpolateTest extends AbstractCairoTest {
             createPrices(context);
             insertPrices(context);
             final String sql = "SELECT ts, sym, avg(price) mean FROM prices SAMPLE BY 1h FILL(LINEAR) ALIGN TO CALENDAR";
-            assertQuery(sql).withEngine(engine).withContext(context).noLeakCheck().assertsPlanContaining("Stream Group By");
+            assertQuery(sql).withEngine(engine).withContext(context).noLeakCheck()
+                    .withBatchPlanContaining("Fill", "Sample By", "fill: [LINEAR]")
+                    .assertsPlanContaining("Stream Group By");
             try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 1);
                 try (RecordCursor cursor = factory.getCursor(context)) {
@@ -468,7 +500,10 @@ public class StreamSampleByInterpolateTest extends AbstractCairoTest {
                             try (RecordCursor cursor = factory.getCursor(context)) {
                                 if (iteration > 0) {
                                     Assert.assertTrue(cursor.hasNext());
-                                    Assert.assertTrue(tracker.getUsed() > 0);
+                                    if (iteration == 1 || context.getQueryEngine() != QueryEngine.BATCH) {
+                                        // BATCH reuses ExecutionMemory across subsequent runs after the first materialized iteration.
+                                        Assert.assertTrue(tracker.getUsed() > 0);
+                                    }
                                     cursor.toTop();
                                     int count = 0;
                                     while (cursor.hasNext()) {
@@ -531,6 +566,7 @@ public class StreamSampleByInterpolateTest extends AbstractCairoTest {
             assertQuery("SELECT ts, avg(price) mean, count() n FROM prices SAMPLE BY 1h FILL(LINEAR, 0) ALIGN TO CALENDAR")
                     .withEngine(engine).withContext(context).noLeakCheck().timestamp("ts").noRandomAccess()
                     .withPlanNotContaining("Stream Group By")
+                    .withBatchPlanContaining("Fill", "Sample By", "fill: [LINEAR, 0]")
                     .returns(precision("""
                             ts\tmean\tn
                             2024-01-01T00:00:00.000000Z\t1.0\t1
@@ -615,7 +651,9 @@ public class StreamSampleByInterpolateTest extends AbstractCairoTest {
             final String expected = TestUtils.printSqlToString(engine, context,
                     sql + " ALIGN TO FIRST OBSERVATION", new StringSink()).toString();
             assertQuery(sql + " ALIGN TO CALENDAR").withEngine(engine).withContext(context).noLeakCheck().expectSize()
-                    .withPlanContaining("Stream Group By").returns(expected);
+                    .withPlanContaining("Stream Group By")
+                    .withBatchPlanContaining("Fill", "Sample By", "keys: []")
+                    .returns(expected);
         });
     }
 
@@ -728,7 +766,9 @@ public class StreamSampleByInterpolateTest extends AbstractCairoTest {
                     sql + " ALIGN TO FIRST OBSERVATION ORDER BY ts, market", new StringSink()).toString();
             assertQuery(sql + " ALIGN TO CALENDAR ORDER BY ts, market")
                     .withEngine(engine).withContext(context).noLeakCheck().timestamp("ts").expectSize()
-                    .withPlanContaining("Sample By", "fill: linear", "Stream Group By").returns(expected);
+                    .withPlanContaining("Sample By", "fill: linear", "Stream Group By")
+                    .withBatchPlanContaining("Sort", "Fill", "Sample By", "Projection")
+                    .returns(expected);
         });
     }
 
@@ -766,7 +806,9 @@ public class StreamSampleByInterpolateTest extends AbstractCairoTest {
 
     private void assertLegacy(SqlExecutionContext context, String sql, String expected) throws Exception {
         assertQuery(sql).withEngine(context.getCairoEngine()).withContext(context).noLeakCheck().timestamp("ts").expectSize()
-                .withPlanNotContaining("Stream Group By").returns(precision(expected));
+                .withPlanNotContaining("Stream Group By")
+                .withBatchPlanContaining("Fill", "Sample By", "fill: [LINEAR]")
+                .returns(precision(expected));
     }
 
     private void assertMatchesLegacy(SqlExecutionContext context, String sql, String suffix) throws Exception {
@@ -798,9 +840,18 @@ public class StreamSampleByInterpolateTest extends AbstractCairoTest {
 
     private QueryAssertion query(SqlExecutionContext context, String sql) throws Exception {
         final String plan = TestUtils.printSqlToString(context.getCairoEngine(), context, "EXPLAIN " + sql, new StringSink()).toString();
-        Assert.assertEquals(plan, parallel, plan.contains("Async Stream Group By") || plan.contains("Async JIT Stream Group By"));
+        if (context.getQueryEngine() == QueryEngine.BATCH) {
+            // BATCH formats plans as Fill over Sample By without LEGACY's Async Stream Group By label.
+            TestUtils.assertContains(plan, "Fill");
+            TestUtils.assertContains(plan, "Sample By");
+            TestUtils.assertContains(plan, "fill: [LINEAR]");
+        } else {
+            Assert.assertEquals(plan, parallel, plan.contains("Async Stream Group By") || plan.contains("Async JIT Stream Group By"));
+        }
         return assertQuery(sql).withEngine(context.getCairoEngine()).withContext(context).noLeakCheck()
-                .timestamp("ts").expectSize().withPlanContaining("Sample By", "fill: linear", "Stream Group By");
+                .timestamp("ts").expectSize()
+                .withPlanContaining("Sample By", "fill: linear", "Stream Group By")
+                .withBatchPlanContaining("Fill", "Sample By", "fill: [LINEAR]");
     }
 
     private void run(CustomisableRunnable runnable) throws Exception {

@@ -24,37 +24,95 @@
 
 package io.questdb.griffin.batch;
 
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
+import io.questdb.std.IntList;
+import io.questdb.std.MemoryTracker;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
 
 /**
- * The delivery of drivers whose operators keep their consumer's state: each driver's pipeline hands its rows to the
- * local sink of its lane, which the consumer merges once the drivers end, so the drivers publish no batch and the
- * consumer takes none. Drivers whose operators keep all their rows, such as partial aggregates, have no sink. A
- * failure ends the execution as the plan's error contract says: at once, for a consumer whose legacy plan raises the
- * first error to arrive, or once no earlier morsel can fail, see {@link BatchDelivery#isArrivalFailure}.
+ * The delivery of drivers that keep what they produce in the {@link PipelineSink} their segment ends in, so the drivers
+ * publish no batch and the consumer takes none. A driver whose input ended finishes its state and claims a part of the
+ * round that runs, or parks until a later one has a part for it: the driver that ends a round, that of the finishes or
+ * one of parts, combines what is left and wakes as many as the parts keep busy. The delivery ends with the round that
+ * leaves nothing. Drivers whose operators keep all their rows themselves have no sink, and the delivery ends once each
+ * driver found no morsel left. The first failure to arrive ends the execution at once, unless a push can end the input:
+ * then the drivers read the morsels before the failed one, and the failure counts if the sink needs it.
  */
 final class LocalSinks extends SegmentDelivery.Headless {
-    private final boolean isYieldingEachStep;
-    private @Nullable Sink sink;
+    // what a driver does that runs no part: it finishes its state, or it claims the next part
+    private static final int CLAIMING = -2;
+    private static final int FINISHING = -1;
+    // the part each driver runs, which it alone reads
+    private final IntList driverParts = new IntList();
+    private final ObjList<BatchDriver> waitingDrivers = new ObjList<>(0);
+    // what the execution measures as EXPLAIN ANALYZE runs it, or null
+    private @Nullable PlanAnalysis analysis;
+    private int completedParts;
+    private boolean isComplete;
+    private int nextPart;
+    // the parts of the round, those of the first one being the states of the drivers
+    private int partCount;
+    private @Nullable PipelineSink sink;
+    // the operation the sink works for, where an analysis measures it
+    private int step;
 
-    /**
-     * With {@code isYieldingEachStep}, a consumer with a task wait that helps the drivers returns with saved state
-     * after each step it helps, see {@link SegmentSpec#yieldEachStep()}.
-     */
-    LocalSinks(MorselScheduler scheduler, boolean isArrivalFailure, boolean isYieldingEachStep) {
-        super(scheduler, isArrivalFailure);
-        this.isYieldingEachStep = isYieldingEachStep;
+    LocalSinks(MorselScheduler scheduler) {
+        super(scheduler, true);
     }
 
-    /**
-     * Takes a batch the pipeline of driver {@code driver} produced from morsel {@code ordinal}.
-     */
-    void accept(int driver, int ordinal, BatchView batch) {
-        if (sink == null) {
-            throw new IllegalStateException("terminal batch operator produced rows");
+    @Override
+    public boolean canEndInput() {
+        return sink != null && sink.canEndInput();
+    }
+
+    @Override
+    public Finish finishNext(BatchDriver driver) {
+        final int index = driver.getDriverIndex();
+        int part = driverParts.getQuick(index);
+        if (part == CLAIMING) {
+            synchronized (this) {
+                if (isComplete) {
+                    return Finish.DONE;
+                }
+                if (nextPart == partCount) {
+                    driver.park();
+                    waitingDrivers.add(driver);
+                    return Finish.PARKED;
+                }
+                part = nextPart++;
+            }
+            driverParts.setQuick(index, part);
         }
-        sink.accept(driver, ordinal, batch);
+        final boolean isEnded;
+        final int caller = enter();
+        try {
+            isEnded = sink == null || (part == FINISHING ? sink.finish(index) : sink.merge(part, index));
+        } finally {
+            leave(caller);
+        }
+        if (!isEnded) {
+            return Finish.CALL_AGAIN;
+        }
+        driverParts.setQuick(index, CLAIMING);
+        synchronized (this) {
+            if (++completedParts < partCount) {
+                return Finish.CALL_AGAIN;
+            }
+        }
+        // no other driver runs a part, and none claims one before the next round begins
+        if (driver.checkCancelled()) {
+            return Finish.DONE;
+        }
+        final int parts;
+        final int planner = enter();
+        try {
+            parts = sink == null || hasFailed() ? 0 : sink.combine();
+        } finally {
+            leave(planner);
+        }
+        beginRound(parts);
+        return Finish.CALL_AGAIN;
     }
 
     @Override
@@ -63,8 +121,34 @@ final class LocalSinks extends SegmentDelivery.Headless {
     }
 
     @Override
-    public boolean isYieldingEachStep() {
-        return isYieldingEachStep;
+    public boolean isArrivalFailure() {
+        return !canEndInput();
+    }
+
+    @Override
+    public synchronized boolean isEnded() {
+        return isComplete;
+    }
+
+    /**
+     * An input that a push can end starts with morsels of one batch, which double each time all drivers claimed one: so
+     * the drivers share the first rows, and read about as many past the end as before it at most.
+     */
+    @Override
+    public int morselRowLimit() {
+        return morselRowLimit(scheduler.getClaimedCount());
+    }
+
+    @Override
+    public int morselRowLimit(int claimedCount) {
+        final int limit = super.morselRowLimit();
+        if (!canEndInput()) {
+            return limit;
+        }
+        final int doublings = claimedCount / driverCount;
+        // a limit that is no doubled batch, as that of an execution without one, ends the doubling as well
+        final int most = Integer.SIZE - 1 - Integer.numberOfLeadingZeros(limit / BatchRuntime.BATCH_ROW_COUNT);
+        return doublings < most ? BatchRuntime.BATCH_ROW_COUNT << doublings : limit;
     }
 
     @Override
@@ -82,15 +166,8 @@ final class LocalSinks extends SegmentDelivery.Headless {
 
     @Override
     public @Nullable Throwable release(@Nullable Throwable failure) {
+        clearTracker();
         return failure;
-    }
-
-    /**
-     * Makes the lanes deliver their rows to {@code sink}, the consumer's in the execution that opened, see
-     * {@link DriverSegment#deliverLocally}.
-     */
-    void setSink(Sink sink) {
-        this.sink = sink;
     }
 
     @Override
@@ -103,10 +180,121 @@ final class LocalSinks extends SegmentDelivery.Headless {
     }
 
     /**
-     * The sink of the lanes of a consumer, which takes the rows the driver of each lane produced.
+     * Begins a round of {@code parts} parts on the driver that ended the last one, which claims a part itself.
      */
-    @FunctionalInterface
-    interface Sink {
-        void accept(int driver, int ordinal, BatchView batch);
+    private void beginRound(int parts) {
+        synchronized (this) {
+            completedParts = 0;
+            isComplete = parts == 0;
+            nextPart = 0;
+            partCount = parts;
+        }
+        for (int i = 1; i < parts; i++) {
+            final BatchDriver driver;
+            synchronized (this) {
+                if (waitingDrivers.size() == 0) {
+                    return;
+                }
+                driver = waitingDrivers.popLast();
+            }
+            driver.wakeIfParked();
+        }
+    }
+
+    /**
+     * The current thread works for the operation of the sink until it {@link #leave leaves}, where an analysis measures
+     * the execution.
+     */
+    private int enter() {
+        return analysis != null ? analysis.enter(step) : 0;
+    }
+
+    /**
+     * Whether a morsel failed whose rows the sink needs. The scheduler forgets the failure of any other.
+     */
+    private boolean hasFailed() {
+        final int failed = scheduler.getFailedMorsel();
+        if (failed < 0) {
+            return false;
+        }
+        if (sink == null || sink.needsMorsel(failed)) {
+            return true;
+        }
+        scheduler.endInput(failed);
+        return false;
+    }
+
+    private void leave(int caller) {
+        if (analysis != null) {
+            analysis.leave(caller);
+        }
+    }
+
+    /**
+     * Takes a batch the pipeline of driver {@code driver} produced from morsel {@code ordinal}.
+     */
+    void accept(int driver, int ordinal, BatchView batch) {
+        if (sink == null) {
+            throw new IllegalStateException("terminal batch operator produced rows");
+        }
+        final int caller = enter();
+        try {
+            sink.push(driver, ordinal, batch);
+        } finally {
+            leave(caller);
+        }
+    }
+
+    /**
+     * Completes the sink on the consumer, for {@code driverCount} drivers that have nothing to read and do not start, or
+     * for the only one, whose rows the consumer pushed itself, unless a morsel failed whose rows the sink needs.
+     */
+    void completeAlone(int driverCount, SqlExecutionCircuitBreaker circuitBreaker) {
+        if (sink != null && !hasFailed()) {
+            sink.completeAlone(driverCount, circuitBreaker);
+        }
+    }
+
+    @Nullable PipelineSink getSink() {
+        return sink;
+    }
+
+    boolean hasSink() {
+        return sink != null;
+    }
+
+    /**
+     * Whether the drivers have a sink that needs a row, see {@link PipelineSink#needsInput()}, or keep their rows themselves.
+     */
+    boolean needsInput() {
+        return sink == null || sink.needsInput();
+    }
+
+    /**
+     * Whether the sink needs the rows of morsel {@code ordinal} that no driver pushed yet.
+     */
+    boolean needsMorsel(int ordinal) {
+        return !canEndInput() || sink.needsMorsel(ordinal);
+    }
+
+    @Override
+    void open(@Nullable MemoryTracker tracker, int driverCount) {
+        super.open(tracker, driverCount);
+        waitingDrivers.clear();
+        driverParts.setAll(driverCount, FINISHING);
+        completedParts = 0;
+        isComplete = false;
+        nextPart = driverCount;
+        partCount = driverCount;
+    }
+
+    /**
+     * Makes the drivers keep their rows in {@code sink}, that of the execution that opened, see
+     * {@link DriverSegment#deliverLocally}. {@code analysis}: what EXPLAIN ANALYZE measures of the execution, or null.
+     */
+    void setSink(PipelineSink sink, @Nullable PlanAnalysis analysis) {
+        this.sink = sink;
+        this.analysis = analysis;
+        this.step = analysis != null ? analysis.stepOf(sink) : 0;
     }
 }

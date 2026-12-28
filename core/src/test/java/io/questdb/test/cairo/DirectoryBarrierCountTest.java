@@ -483,6 +483,7 @@ public class DirectoryBarrierCountTest extends AbstractCairoTest {
                         .expectSize()
                         .timestamp("ts")
                         .withPlanContaining("CoveringIndex on: s with: k, w, ts")
+                        .withBatchPlanContaining("Index Scan", "covering index: s")
                         .returns("s\tk\tw\tts\nb\tq\t3\t2024-01-02T00:00:00.000000Z\n");
             }
         });

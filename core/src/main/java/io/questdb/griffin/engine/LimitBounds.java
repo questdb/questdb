@@ -285,6 +285,16 @@ public final class LimitBounds implements QuietCloseable {
         }
 
         /**
+         * The rows the bounds select at most of at most {@code inputBound} rows, or of any number when that is -1; -1 when
+         * they set no bound.
+         */
+        public long getRowBound(long inputBound) {
+            final long limit = getLimit();
+            final long kept = limit < 0 ? inputBound : inputBound < 0 ? limit : Math.min(limit, inputBound);
+            return kept < 0 ? -1 : Math.max(Math.max(kept - getSkipFirst(), 0) - getSkipLast(), 0);
+        }
+
+        /**
          * The rows a sort skips at the start of the rows it keeps.
          */
         public long getSkipFirst() {

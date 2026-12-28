@@ -337,6 +337,7 @@ public class DropIndexTest extends AbstractCairoTest {
                         .expectSize()
                         .timestamp("ts")
                         .withPlanContaining("CoveringIndex on: s with: ts, d, vc")
+                        .withBatchPlanContaining("Index Scan", "covering index: s")
                         .returns("""
                                 ts\ts\td\tvc
                                 2024-01-01T00:00:00.000000Z\ty\t1.5\ta1

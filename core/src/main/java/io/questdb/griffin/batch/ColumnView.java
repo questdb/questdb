@@ -29,10 +29,11 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.VarcharTypeDriver;
 import io.questdb.cairo.arr.ArrayTypeDriver;
 import io.questdb.cairo.arr.BorrowedArray;
+import io.questdb.cairo.sql.PageFrame;
+import io.questdb.cairo.sql.PageFrameMemory;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.griffin.batch.kernel.NativeExpressions;
 import io.questdb.std.DirectIntList;
-import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.QuietCloseable;
 import io.questdb.std.Unsafe;
@@ -48,18 +49,20 @@ public final class ColumnView {
     public static final int LAYOUT_STRING = 4;
     public static final int LAYOUT_VARCHAR = 5;
     public static final int LAYOUT_VARCHAR_SLICE = 6;
+    public static final int LAYOUT_COMPACT = 8;
+    public static final int LAYOUT_DICT = 9;
     // the key of a descending identity mapping among the mappings a selection composes, see #selectMapping
     private static final long DESCENDING_KEY = 1L << 32;
     // the reserved word of an array aux entry, after its offset and size
     private static final int ROW_ARRAY_TYPE_OFFSET = Long.BYTES + Integer.BYTES;
-    boolean jitIneligible;
-    boolean isNativePage;
+    public boolean isNativePage;
     private long auxAddress;
     private long auxSize;
     private long dataAddress;
     // the owners of the value buffers and of the mapping, null for storage that outlives the execution's batches
     private @Nullable BufferOwner dataOwner;
     private long dataSize;
+    private long dictId;
     private int errorCount;
     // the records of the cells that hold an error, by physical row, see NativeExpressions#CELL_ERROR_SIZE
     private long errors;
@@ -93,7 +96,6 @@ public final class ColumnView {
         mappingOwner = that.mappingOwner;
         errorCount = that.errorCount;
         errors = that.errors;
-        jitIneligible = that.jitIneligible;
         isNativePage = that.isNativePage;
         hasRowArrayTypes = that.hasRowArrayTypes;
         layout = that.layout;
@@ -101,6 +103,7 @@ public final class ColumnView {
         recordCopier = that.recordCopier;
         dataAddress = that.dataAddress;
         dataSize = that.dataSize;
+        dictId = that.dictId;
         auxAddress = that.auxAddress;
         auxSize = that.auxSize;
         identityStart = that.identityStart;
@@ -127,7 +130,7 @@ public final class ColumnView {
         }
     }
 
-    long contiguousAddress(int shift) {
+    public long contiguousAddress(int shift) {
         return layout == LAYOUT_FIXED && dataAddress != 0 && isIdentity() && identityStart >= 0 && identityStep == 1 && errorCount == 0
                 ? dataAddress + ((long) identityStart << shift) : 0;
     }
@@ -155,6 +158,10 @@ public final class ColumnView {
         return dataSize;
     }
 
+    public long getDictId() {
+        return dictId;
+    }
+
     public int getIdentityStart() {
         return identityStart;
     }
@@ -174,25 +181,28 @@ public final class ColumnView {
         return layout;
     }
 
+    /**
+     * The owner of the row-index mapping buffer, or null when there is no mapping or it outlives the execution's batches.
+     */
+    public @Nullable BufferOwner getMappingOwner() {
+        return mappingOwner;
+    }
+
     public SymbolTable getSymbolTable() {
         return symbolTable;
     }
 
     /**
-     * Whether the reserved word of each array aux entry holds the type of its value, as {@link ColumnBuffer} stores
-     * it for a computed column whose declared type leaves the dimensions open, as an array bind variable's does
-     * until it is bound. The type is 0 for a NULL value.
+     * Whether the reserved word of each array aux entry holds the type of its value, as {@link ColumnBuffer} and the
+     * Rust engine store it for a computed column whose declared type leaves the dimensions open, as an array bind
+     * variable's does until it is bound. The word is 0 for a NULL value, and for one of the declared type.
      */
     public boolean hasRowArrayTypes() {
         return hasRowArrayTypes;
     }
 
-    boolean hasRowErrors() {
+    public boolean hasRowErrors() {
         return errorCount > 0;
-    }
-
-    boolean isJitIneligible() {
-        return jitIneligible || errorCount > 0;
     }
 
     public boolean isNativePage() {
@@ -270,7 +280,7 @@ public final class ColumnView {
         }
     }
 
-    static void checkIndex(int index, int physicalRowCount) {
+    public static void checkIndex(int index, int physicalRowCount) {
         if (index < 0 || index >= physicalRowCount) {
             throw CairoException.nonCritical().put("batch row index out of bounds [index=").put(index)
                     .put(", physicalRows=").put(physicalRowCount).put(']');
@@ -281,17 +291,17 @@ public final class ColumnView {
      * Attaches a row mapping of a view, whose producer has already bounded its rows, with its owner when the view
      * publishes.
      */
-    void mapIndexed(BatchMapping mapping) {
+    public void mapIndexed(BatchMapping mapping) {
         mapIndexed(mapping.getAddress(), mapping.allocation);
     }
 
     /** Attaches a slice of an index vector whose producer has already bounded its rows. */
-    void mapIndexed(long indexAddress) {
+    public void mapIndexed(long indexAddress) {
         mapIndexed(indexAddress, null);
     }
 
     /** Attaches a slice of an index vector that {@code owner} holds, whose producer has already bounded its rows. */
-    void mapIndexed(long indexAddress, @Nullable BufferOwner owner) {
+    public void mapIndexed(long indexAddress, @Nullable BufferOwner owner) {
         assert indexAddress != 0;
         this.indexAddress = indexAddress;
         mappingOwner = owner;
@@ -303,7 +313,6 @@ public final class ColumnView {
         this.dataOwner = null;
         this.errorCount = 0;
         this.errors = 0;
-        this.jitIneligible = false;
         this.isNativePage = false;
         this.hasRowArrayTypes = false;
         this.layout = layout;
@@ -311,17 +320,24 @@ public final class ColumnView {
         recordCopier = null;
         this.dataAddress = dataAddress;
         this.dataSize = dataSize;
+        this.dictId = 0;
         this.auxAddress = auxAddress;
         this.auxSize = auxSize;
         this.symbolTable = symbolTable;
         this.symbolOwner = null;
     }
 
+    public void ofDict(long codesAddress, long codesSize, long dictAuxAddress, long dictAuxSize, long dictId) {
+        assert dictId != 0 : "LAYOUT_DICT requires a non-zero dictId";
+        of(LAYOUT_DICT, codesAddress, codesSize, dictAuxAddress, dictAuxSize, null);
+        this.dictId = dictId;
+    }
+
     /**
      * Reads the values of an output of the Rust engine, which describes it at {@code address}, see
      * {@link NativeExpressions}, for {@code rowCount} rows.
      */
-    void ofOutput(long address, int rowCount, @Nullable SymbolTable symbolTable) {
+    public void ofOutput(long address, int rowCount, @Nullable SymbolTable symbolTable) {
         of(
                 Unsafe.getInt(address + NativeExpressions.OUTPUT_DESC_LAYOUT_OFFSET),
                 Unsafe.getLong(address + NativeExpressions.OUTPUT_DESC_DATA_OFFSET),
@@ -339,19 +355,105 @@ public final class ColumnView {
         errorCount = (int) Unsafe.getLong(address + NativeExpressions.OUTPUT_DESC_ERROR_COUNT_OFFSET);
     }
 
-    BatchCopier getRecordCopier() {
+    /**
+     * Reads the column that a Rust operator describes at {@code address}, as {@link #describe} does. {@code owner} holds
+     * its values and its mapping, or is null when they outlive the batches that read them.
+     */
+    public void ofDescriptor(long address, @Nullable BufferOwner owner, @Nullable SymbolTable symbolTable) {
+        ofDescriptor(address, owner, owner, symbolTable);
+    }
+
+    /**
+     * As {@link #ofDescriptor(long, BufferOwner, SymbolTable)}, for a column whose mapping {@code mappingOwner} holds, and
+     * its values {@code owner}.
+     */
+    public void ofDescriptor(long address, @Nullable BufferOwner owner, @Nullable BufferOwner mappingOwner, @Nullable SymbolTable symbolTable) {
+        of(
+                Unsafe.getInt(address + NativeExpressions.COLUMN_DESC_LAYOUT_OFFSET),
+                Unsafe.getLong(address + NativeExpressions.COLUMN_DESC_DATA_OFFSET),
+                Unsafe.getLong(address + NativeExpressions.COLUMN_DESC_DATA_SIZE_OFFSET),
+                Unsafe.getLong(address + NativeExpressions.COLUMN_DESC_AUX_OFFSET),
+                Unsafe.getLong(address + NativeExpressions.COLUMN_DESC_AUX_SIZE_OFFSET),
+                symbolTable
+        );
+        if (layout == LAYOUT_DICT) {
+            dictId = Unsafe.getLong(address + NativeExpressions.COLUMN_DESC_SYMBOLS_OFFSET);
+        }
+        // Rust copies the types of the values with their entries
+        hasRowArrayTypes = layout == LAYOUT_ARRAY;
+        dataOwner = owner;
+        mapDescribed(address, mappingOwner);
+        errors = Unsafe.getLong(address + NativeExpressions.COLUMN_DESC_ERRORS_OFFSET);
+        errorCount = (int) Unsafe.getLong(address + NativeExpressions.COLUMN_DESC_ERROR_COUNT_OFFSET);
+    }
+
+    /**
+     * Binds the view to column {@code columnIndex} of {@code memory}, of type {@code type}, whose VARCHAR values are slices
+     * when {@code isDecoded}, and returns true, or to an absent column when the memory has none, and returns false.
+     */
+    public boolean ofPage(PageFrameMemory memory, int columnIndex, int type, boolean isDecoded, @Nullable SymbolTable symbolTable) {
+        return ofPage(layoutOf(type, isDecoded), memory.getPageAddress(columnIndex), memory.getPageSize(columnIndex),
+                memory.getAuxPageAddress(columnIndex), memory.getAuxPageSize(columnIndex), symbolTable);
+    }
+
+    /**
+     * Binds the view to column {@code columnIndex} of {@code frame}, a native one, as
+     * {@link #ofPage(PageFrameMemory, int, int, boolean, SymbolTable)} does.
+     */
+    public boolean ofPage(PageFrame frame, int columnIndex, int type, @Nullable SymbolTable symbolTable) {
+        final boolean isVarSize = ColumnType.isVarSize(type);
+        return ofPage(layoutOf(type, false), frame.getPageAddress(columnIndex), frame.getPageSize(columnIndex),
+                isVarSize ? frame.getAuxPageAddress(columnIndex) : 0, isVarSize ? frame.getAuxPageSize(columnIndex) : 0, symbolTable);
+    }
+
+    private boolean ofPage(int layout, long dataAddress, long dataSize, long auxAddress, long auxSize, @Nullable SymbolTable symbolTable) {
+        final boolean isAbsent = switch (layout) {
+            case LAYOUT_VARCHAR, LAYOUT_VARCHAR_SLICE, LAYOUT_ARRAY -> auxAddress == 0;
+            default -> dataAddress == 0;
+        };
+        if (isAbsent) {
+            ofAbsent();
+            return false;
+        }
+        of(layout, dataAddress, dataSize, auxAddress, auxSize, symbolTable);
+        return true;
+    }
+
+    /**
+     * Reads the values of {@code input}, a column of a batch of {@code inputRows} rows that a Rust operator read, in the
+     * rows that the operator picked: it describes the column at {@code address} with a mapping that {@code owner} holds,
+     * or with that of the input, from some row on.
+     */
+    public void ofPicked(ColumnView input, int inputRows, long address, @Nullable BufferOwner owner) {
+        copyFrom(input);
+        final long index = Unsafe.getLong(address + NativeExpressions.COLUMN_DESC_INDEX_OFFSET);
+        if (indexAddress != 0 && index >= indexAddress && index < indexAddress + ((long) inputRows << 2)) {
+            indexAddress = index;
+        } else {
+            mapDescribed(address, owner);
+        }
+    }
+
+    public BatchCopier getRecordCopier() {
         return recordCopier;
     }
 
-    BatchView getRecordFields() {
+    public BatchView getRecordFields() {
         return recordFields;
     }
 
     void ofRecords(BatchView fields, BatchCopier copier, long rowIndexes, long rowIndexesSize) {
         of(LAYOUT_FIXED, rowIndexes, rowIndexesSize, 0, 0, null);
+        setRecords(fields, copier);
+        mapIdentity(0);
+    }
+
+    /**
+     * Makes the column, INT row indexes of {@code fields}, RECORDs of those rows.
+     */
+    public void setRecords(BatchView fields, BatchCopier copier) {
         recordFields = fields;
         recordCopier = copier;
-        mapIdentity(0);
     }
 
     public void ofAbsent() {
@@ -363,11 +465,11 @@ public final class ColumnView {
      * The address of the value of {@code row} in a column of values of {@code 1 << shift} bytes, or 0 for an absent
      * column, whose values are NULL.
      */
-    long fixedAddress(int row, int shift) {
+    public long fixedAddress(int row, int shift) {
         return layout == LAYOUT_ABSENT ? 0 : dataAddress + (physicalRow(row) << shift);
     }
 
-    int recordIndex(int row) {
+    public int recordIndex(int row) {
         final long physical = physicalRow(row);
         if (recordFields == null) {
             return -1;
@@ -390,7 +492,7 @@ public final class ColumnView {
      * The physical row of {@code row}, without raising its row error: for a reader that keeps the row and leaves the
      * error to whoever reads its value.
      */
-    long mappedRow(int row) {
+    public long mappedRow(int row) {
         return indexAddress == 0 ? identityStart + (long) identityStep * row : Unsafe.getInt(indexAddress + ((long) row << 2));
     }
 
@@ -398,7 +500,7 @@ public final class ColumnView {
      * Writes the descriptor of the column, whose values are of {@code type}, at {@code address}, see
      * {@link NativeExpressions}: its storage and its row mapping, which the Rust engine reads in place, and its errors.
      */
-    void describe(long address, int type) {
+    public void describe(long address, int type) {
         Unsafe.putInt(address + NativeExpressions.COLUMN_DESC_LAYOUT_OFFSET, layout);
         Unsafe.putInt(address + NativeExpressions.COLUMN_DESC_TYPE_OFFSET, type);
         Unsafe.putLong(address + NativeExpressions.COLUMN_DESC_DATA_OFFSET, dataAddress);
@@ -410,20 +512,20 @@ public final class ColumnView {
         Unsafe.putInt(address + NativeExpressions.COLUMN_DESC_IDENTITY_STEP_OFFSET, identityStep);
         Unsafe.putLong(address + NativeExpressions.COLUMN_DESC_ERRORS_OFFSET, errors);
         Unsafe.putLong(address + NativeExpressions.COLUMN_DESC_ERROR_COUNT_OFFSET, errorCount);
-        Unsafe.putLong(address + NativeExpressions.COLUMN_DESC_SYMBOLS_OFFSET, 0);
+        Unsafe.putLong(address + NativeExpressions.COLUMN_DESC_SYMBOLS_OFFSET, layout == LAYOUT_DICT ? dictId : 0);
     }
 
     /**
      * The address of the error of {@code row}, which its owner keeps as long as the values of the column, or 0.
      */
-    long errorAddress(int row) {
+    public long errorAddress(int row) {
         return errorCount > 0 ? findError(mappedRow(row)) : 0;
     }
 
     /**
      * Whether reading the value of {@code row} raises an error.
      */
-    boolean hasRowError(int row) {
+    public boolean hasRowError(int row) {
         return errorAddress(row) != 0;
     }
 
@@ -438,7 +540,7 @@ public final class ColumnView {
         return length;
     }
 
-    BorrowedArray arrayAt(int row, int columnType, BorrowedArray array) {
+    public BorrowedArray arrayAt(int row, int columnType, BorrowedArray array) {
         if (layout == LAYOUT_ABSENT) {
             array.ofNull();
             return array;
@@ -457,17 +559,21 @@ public final class ColumnView {
         );
     }
 
-    long variableAddress(int row) {
+    public long variableAddress(int row) {
         return dataAddress + Unsafe.getLong(auxAddress + (physicalRow(row) << 3));
     }
 
-    Utf8Sequence varchar(int row, Utf8SplitString view) {
+    public Utf8Sequence varchar(int row, Utf8SplitString view) {
+        if (layout == LAYOUT_DICT) {
+            final int code = Unsafe.getInt(dataAddress + (physicalRow(row) << 2));
+            return code < 0 ? null : VarcharTypeDriver.getSliceValue(auxAddress, code, view);
+        }
         return layout == LAYOUT_VARCHAR_SLICE
                 ? VarcharTypeDriver.getSliceValue(auxAddress, physicalRow(row), view)
                 : VarcharTypeDriver.getSplitValue(auxAddress, auxAddress + auxSize, dataAddress, dataAddress + dataSize, physicalRow(row), view);
     }
 
-    boolean canRetain() {
+    public boolean canRetain() {
         return errorCount == 0 && recordFields == null && (indexAddress == 0 || mappingOwner != null)
                 && (dataOwner != null || (auxAddress | dataAddress) == 0);
     }
@@ -484,7 +590,7 @@ public final class ColumnView {
      * identity column, otherwise a composed mapping in the index list of {@code output} from {@code firstSlot} on that
      * the columns of one mapping share, which {@code mappingKeys}, cleared by the caller for each selection, tells apart.
      */
-    void selectMapping(BatchMapping selection, BatchView output, LongList mappingKeys, int firstSlot) {
+    public void selectMapping(BatchMapping selection, BatchView output, LongList mappingKeys, int firstSlot) {
         if (isConstant()) {
             return;
         }
@@ -519,7 +625,19 @@ public final class ColumnView {
         mapIndexed(mapping);
     }
 
-    void setDataOwner(@Nullable BufferOwner owner) {
+    private void mapDescribed(long address, @Nullable BufferOwner owner) {
+        final long index = Unsafe.getLong(address + NativeExpressions.COLUMN_DESC_INDEX_OFFSET);
+        if (index != 0) {
+            mapIndexed(index, owner);
+        } else {
+            mapIdentity(
+                    Unsafe.getInt(address + NativeExpressions.COLUMN_DESC_IDENTITY_START_OFFSET),
+                    Unsafe.getInt(address + NativeExpressions.COLUMN_DESC_IDENTITY_STEP_OFFSET)
+            );
+        }
+    }
+
+    public void setDataOwner(@Nullable BufferOwner owner) {
         dataOwner = owner;
     }
 
@@ -539,11 +657,11 @@ public final class ColumnView {
         this.symbolTable = symbolTable;
     }
 
-    void setSymbolOwner(@Nullable BufferOwner owner) {
+    public void setSymbolOwner(@Nullable BufferOwner owner) {
         symbolOwner = owner;
     }
 
-    @Nullable BufferOwner getSymbolOwner() {
+    public @Nullable BufferOwner getSymbolOwner() {
         return symbolOwner;
     }
 

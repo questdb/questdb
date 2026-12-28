@@ -107,6 +107,9 @@ public final class Fiber implements FiberWaitCoordinator.Target {
     private volatile long reservationEpoch;
     @SuppressWarnings("unused")
     private volatile int retirementState;
+    // the mount the slice belongs to, see isSliceOver()
+    private long sliceMountVersion;
+    private long sliceStart;
     @SuppressWarnings("unused")
     private volatile int waitAdmission;
     private int yieldReason = YIELD_WAIT;
@@ -289,6 +292,14 @@ public final class Fiber implements FiberWaitCoordinator.Target {
         }
     }
 
+    /**
+     * Starts the slice of this mount over at {@code now}, see {@link #isSliceOver}.
+     */
+    public void beginSlice(long now) {
+        sliceMountVersion = mountVersion;
+        sliceStart = now;
+    }
+
     public long beginWaitBuild(int sourceCount) {
         final long token = tryBeginWaitBuild(sourceCount);
         if (token == TOKEN_REFUSED) {
@@ -376,6 +387,20 @@ public final class Fiber implements FiberWaitCoordinator.Target {
 
     public FiberWaitCoordinator getWaitCoordinator() {
         return waitCoordinator;
+    }
+
+    /**
+     * Whether the mounted Fiber has kept its worker for {@code sliceNanos} at {@code now}, a time in nanoseconds: its
+     * slice starts with the first check of the mount, whoever checks, so the executions that the Fiber runs one after
+     * another or one inside another share it. A clock that stepped back starts it over.
+     */
+    public boolean isSliceOver(long now, long sliceNanos) {
+        final long elapsed = now - sliceStart;
+        if (sliceMountVersion != mountVersion || elapsed < 0) {
+            beginSlice(now);
+            return false;
+        }
+        return elapsed >= sliceNanos;
     }
 
     @Override

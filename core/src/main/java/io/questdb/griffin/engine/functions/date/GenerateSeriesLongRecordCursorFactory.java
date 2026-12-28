@@ -33,11 +33,13 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.batch.BatchSource;
-import io.questdb.griffin.batch.ColumnBuffer;
+import io.questdb.griffin.batch.BatchRuntime;
+import io.questdb.griffin.batch.BatchSeriesProvider;
+import io.questdb.griffin.engine.functions.table.ArithmeticSeries;
 import io.questdb.std.IntList;
+import org.jetbrains.annotations.Nullable;
 
-public class GenerateSeriesLongRecordCursorFactory extends AbstractGenerateSeriesRecordCursorFactory {
+public class GenerateSeriesLongRecordCursorFactory extends AbstractGenerateSeriesRecordCursorFactory implements BatchSeriesProvider {
     private static final RecordMetadata METADATA;
     private GenerateSeriesLongRecordCursor cursor;
 
@@ -50,52 +52,67 @@ public class GenerateSeriesLongRecordCursorFactory extends AbstractGenerateSerie
     }
 
     @Override
+    public @Nullable Throwable closeSeries(@Nullable Throwable failure) {
+        return arguments.release(failure);
+    }
+
+    @Override
     public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
         if (cursor == null) {
             cursor = new GenerateSeriesLongRecordCursor();
         }
+        cursor.direction = SCAN_DIRECTION_OTHER;
         openSeries(executionContext, cursor.series);
+        final long step = cursor.series.getStep();
+        cursor.direction = step > 0 ? SCAN_DIRECTION_FORWARD : step < 0 ? SCAN_DIRECTION_BACKWARD : SCAN_DIRECTION_OTHER;
         cursor.of(executionContext);
         return cursor;
     }
 
     @Override
-    public BatchSource newBatchSource(IntList columnIndexes) {
-        return new SeriesBatchSource(this, columnIndexes) {
-            private final ArithmeticSeries series = new ArithmeticSeries();
-
-            @Override
-            void append(ColumnBuffer buffer) {
-                buffer.appendLong(series.value);
-            }
-
-            @Override
-            boolean nextRow() {
-                return series.next();
-            }
-
-            @Override
-            public long reportedSize() {
-                return series.size;
-            }
-
-            @Override
-            void openSeries(SqlExecutionContext executionContext) throws SqlException {
-                GenerateSeriesLongRecordCursorFactory.this.openSeries(executionContext, series);
-            }
-        };
+    public int getScanDirection() {
+        if (cursor != null && cursor.direction != SCAN_DIRECTION_OTHER) {
+            return cursor.direction;
+        }
+        return super.getScanDirection();
     }
 
-    void openSeries(SqlExecutionContext executionContext, ArithmeticSeries series) throws SqlException {
-        try (var ignored = arguments.open(executionContext)) {
-            series.of(startFunc.getLong(null), endFunc.getLong(null), stepFunc.getLong(null), stepPosition);
+    @Override
+    public boolean isDivisible() {
+        if (!hasConstantArguments()) {
+            return true;
         }
+        final ArithmeticSeries series = new ArithmeticSeries();
+        try {
+            readArguments(series);
+        } catch (SqlException e) {
+            // the call fails when it opens
+            return false;
+        }
+        return !BatchRuntime.isSmall(series.getSize());
+    }
+
+    @Override
+    public void openSeries(SqlExecutionContext executionContext, ArithmeticSeries series) throws SqlException {
+        try (var ignored = arguments.open(executionContext)) {
+            readArguments(series);
+        }
+    }
+
+    void readArguments(ArithmeticSeries series) throws SqlException {
+        series.of(startFunc.getLong(null), endFunc.getLong(null), stepFunc.getLong(null), stepPosition);
     }
 
     private static class GenerateSeriesLongRecordCursor extends AbstractGenerateSeriesRecordCursor {
         private final GenerateSeriesLongRecord recordA = new GenerateSeriesLongRecord();
         private final GenerateSeriesLongRecord recordB = new GenerateSeriesLongRecord();
         private final ArithmeticSeries series = new ArithmeticSeries();
+        private int direction = SCAN_DIRECTION_OTHER;
+
+        @Override
+        public void close() {
+            direction = SCAN_DIRECTION_OTHER;
+        }
 
         @Override
         public Record getRecord() {
@@ -111,7 +128,7 @@ public class GenerateSeriesLongRecordCursorFactory extends AbstractGenerateSerie
         public boolean hasNext() {
             circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
             if (series.next()) {
-                recordA.curr = series.value;
+                recordA.curr = series.getValue();
                 return true;
             }
             return false;
@@ -129,23 +146,21 @@ public class GenerateSeriesLongRecordCursorFactory extends AbstractGenerateSerie
 
         @Override
         public long size() {
-            return series.size;
+            return series.getSize();
         }
 
         @Override
         public void skipRows(Counter rowCount, long maxRowsAfterSkip) {
-            final long rowsToSkip = Math.max(0, Math.min(rowCount.get(), series.size - series.rowIndex));
-            series.rowIndex += rowsToSkip;
             // Leaves the record on the last row skipped over, or on toTop()'s sentinel when
             // nothing was skipped, so a skip of 0 stays a positional no-op.
-            recordAt(recordA, series.rowIndex);
-            rowCount.dec(rowsToSkip);
+            rowCount.dec(series.skip(rowCount.get()));
+            recordA.curr = series.getValue();
         }
 
         @Override
         public void toTop() {
             series.toTop();
-            recordA.curr = series.value;
+            recordA.curr = series.getValue();
         }
 
         private class GenerateSeriesLongRecord implements Record {
@@ -165,8 +180,8 @@ public class GenerateSeriesLongRecordCursorFactory extends AbstractGenerateSerie
                 // toTop()'s sentinel is the one position that is not a row, and it can wrap
                 // to the far side of start - so recognise it by its exact value rather than
                 // by which side of start it appears to fall on.
-                final long start = series.start;
-                final long step = series.step;
+                final long start = series.getStart();
+                final long step = series.getStep();
                 if (curr == start - step) {
                     return 0;
                 }

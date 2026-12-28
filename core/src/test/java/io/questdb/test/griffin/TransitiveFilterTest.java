@@ -25,6 +25,7 @@
 package io.questdb.test.griffin;
 
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.TextPlanSink;
 import io.questdb.std.Numbers;
 import io.questdb.test.AbstractCairoTest;
@@ -57,7 +58,25 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                                                     Row forward scan
                                                     Frame forward scan on: lp_trans_r
                             """
-            );
+            ,
+                    """
+                    --------------------------------------------------
+                    | Id | Operation          | Table      | Workers |
+                    --------------------------------------------------
+                    |  0 | Sort               |            |       1 |
+                    |  1 | └─Projection       |            |       1 |
+                    |* 2 |   └─Hash Join      |            |       1 |
+                    |* 3 |     ├─Table Scan   | lp_trans_l |       1 |
+                    |  4 |     └─Hash Build   |            |       1 |
+                    |* 5 |       └─Table Scan | lp_trans_r |       1 |
+                    --------------------------------------------------
+
+                      0 - keys: [lid, rid]
+                      1 - columns: [l.id AS lid, r.id AS rid]
+                      2 - condition: l.k = r.k
+                      3 - filter: l.k = 1
+                      5 - filter: r.k = 1
+                    """);
             assertRowsAndPlan(
                     query("1=l.k"),
                     "lid\trid\n1\t11\n",
@@ -79,7 +98,25 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                                                     Row forward scan
                                                     Frame forward scan on: lp_trans_r
                             """
-            );
+            ,
+                    """
+                    --------------------------------------------------
+                    | Id | Operation          | Table      | Workers |
+                    --------------------------------------------------
+                    |  0 | Sort               |            |       1 |
+                    |  1 | └─Projection       |            |       1 |
+                    |* 2 |   └─Hash Join      |            |       1 |
+                    |* 3 |     ├─Table Scan   | lp_trans_l |       1 |
+                    |  4 |     └─Hash Build   |            |       1 |
+                    |* 5 |       └─Table Scan | lp_trans_r |       1 |
+                    --------------------------------------------------
+
+                      0 - keys: [lid, rid]
+                      1 - columns: [l.id AS lid, r.id AS rid]
+                      2 - condition: l.k = r.k
+                      3 - filter: 1 = l.k
+                      5 - filter: r.k = 1
+                    """);
             assertRowsAndPlan(
                     query("l.k=CAST(1 AS INT)"),
                     "lid\trid\n1\t11\n",
@@ -101,7 +138,25 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                                                     Row forward scan
                                                     Frame forward scan on: lp_trans_r
                             """
-            );
+            ,
+                    """
+                    --------------------------------------------------
+                    | Id | Operation          | Table      | Workers |
+                    --------------------------------------------------
+                    |  0 | Sort               |            |       1 |
+                    |  1 | └─Projection       |            |       1 |
+                    |* 2 |   └─Hash Join      |            |       1 |
+                    |* 3 |     ├─Table Scan   | lp_trans_l |       1 |
+                    |  4 |     └─Hash Build   |            |       1 |
+                    |* 5 |       └─Table Scan | lp_trans_r |       1 |
+                    --------------------------------------------------
+
+                      0 - keys: [lid, rid]
+                      1 - columns: [l.id AS lid, r.id AS rid]
+                      2 - condition: l.k = r.k
+                      3 - filter: l.k = 1
+                      5 - filter: r.k = 1
+                    """);
             assertRowsAndPlan(
                     query("l.k=2-1"),
                     "lid\trid\n1\t11\n",
@@ -123,7 +178,25 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                                                     Row forward scan
                                                     Frame forward scan on: lp_trans_r
                             """
-            );
+            ,
+                    """
+                    --------------------------------------------------
+                    | Id | Operation          | Table      | Workers |
+                    --------------------------------------------------
+                    |  0 | Sort               |            |       1 |
+                    |  1 | └─Projection       |            |       1 |
+                    |* 2 |   └─Hash Join      |            |       1 |
+                    |* 3 |     ├─Table Scan   | lp_trans_l |       1 |
+                    |  4 |     └─Hash Build   |            |       1 |
+                    |* 5 |       └─Table Scan | lp_trans_r |       1 |
+                    --------------------------------------------------
+
+                      0 - keys: [lid, rid]
+                      1 - columns: [l.id AS lid, r.id AS rid]
+                      2 - condition: l.k = r.k
+                      3 - filter: l.k = 1
+                      5 - filter: r.k = 1
+                    """);
             bindVariableService.setInt(0, 1);
             for (String condition : new String[]{"l.k=$1", "$1=l.k", "l.k=CAST($1 AS INT)"}) {
                 final String sql = query(condition);
@@ -162,7 +235,24 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                                             Index forward scan on: k deferred: true
                                               filter: k='hit'
                                             Frame forward scan on: lp_trans_s
-                            """);
+                            """,
+                    """
+                    ------------------------------------------------
+                    | Id | Operation        | Table      | Workers |
+                    ------------------------------------------------
+                    |  0 | Projection       |            |       1 |
+                    |* 1 | └─Hash Join      |            |       1 |
+                    |* 2 |   ├─Table Scan   | lp_trans_m |       1 |
+                    |  3 |   └─Hash Build   |            |       1 |
+                    |* 4 |     └─Frame Scan | lp_trans_s |       1 |
+                    ------------------------------------------------
+
+                      0 - columns: [b.v]
+                      1 - condition: a.k = b.k
+                      2 - filter: a.k = 'hit'
+                      4 - filter: k = 'hit'
+                          selectivity: at least 1 of 2 sampled rows, threshold 1/4
+                    """);
             assertRowsAndPlan("SELECT b.v FROM lp_trans_m a JOIN lp_trans_s b ON a.ks=b.ks WHERE a.ks='hit'",
                     "v\n1\n",
                     """
@@ -180,7 +270,23 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: lp_trans_s
-                            """);
+                            """,
+                    """
+                    ------------------------------------------------
+                    | Id | Operation        | Table      | Workers |
+                    ------------------------------------------------
+                    |  0 | Projection       |            |       1 |
+                    |* 1 | └─Hash Join      |            |       1 |
+                    |* 2 |   ├─Table Scan   | lp_trans_m |       1 |
+                    |  3 |   └─Hash Build   |            |       1 |
+                    |* 4 |     └─Table Scan | lp_trans_s |       1 |
+                    ------------------------------------------------
+
+                      0 - columns: [b.v]
+                      1 - condition: a.ks = b.ks
+                      2 - filter: a.ks = 'hit'
+                      4 - filter: b.ks = 'hit'
+                    """);
             assertRowsAndPlan("SELECT b.v FROM lp_trans_m a JOIN lp_trans_s b ON a.ts=b.tn WHERE a.ts='2024-01-01T00:00:00.000001Z'",
                     "v\n1\n",
                     """
@@ -198,7 +304,23 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: lp_trans_s
-                            """);
+                            """,
+                    """
+                    ------------------------------------------------
+                    | Id | Operation        | Table      | Workers |
+                    ------------------------------------------------
+                    |  0 | Projection       |            |       1 |
+                    |* 1 | └─Hash Join      |            |       1 |
+                    |* 2 |   ├─Table Scan   | lp_trans_m |       1 |
+                    |  3 |   └─Hash Build   |            |       1 |
+                    |* 4 |     └─Table Scan | lp_trans_s |       1 |
+                    ------------------------------------------------
+
+                      0 - columns: [b.v]
+                      1 - condition: a.ts = b.tn
+                      2 - filter: a.ts = '2024-01-01T00:00:00.000001Z'::TIMESTAMP
+                      4 - filter: b.tn = 1704067200000001000::TIMESTAMP_NS
+                    """);
             execute("CREATE TABLE lp_trans_n(ts TIMESTAMP_NS,v INT)");
             execute("INSERT INTO lp_trans_n VALUES ('2024-01-01T00:00:00.000000001Z',1)");
             execute("CREATE TABLE lp_trans_u(ts TIMESTAMP,v INT)");
@@ -216,7 +338,22 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                                             Frame forward scan on: lp_trans_n
                                     Hash
                                         Empty table
-                            """);
+                            """,
+                    """
+                    ------------------------------------------------
+                    | Id | Operation        | Table      | Workers |
+                    ------------------------------------------------
+                    |  0 | Projection       |            |       1 |
+                    |* 1 | └─Hash Join      |            |       1 |
+                    |* 2 |   ├─Table Scan   | lp_trans_n |       1 |
+                    |  3 |   └─Hash Build   |            |       1 |
+                    |  4 |     └─Empty Scan | lp_trans_u |       1 |
+                    ------------------------------------------------
+
+                      0 - columns: [b.v]
+                      1 - condition: a.ts = b.ts
+                      2 - filter: a.ts = 1704067200000000001::TIMESTAMP_NS
+                    """);
             // Microsecond constants outside TIMESTAMP_NS range must not copy onto a TIMESTAMP_NS join key
             // and raise ImplicitCastException when no master row matches.
             assertRowsAndPlan("SELECT b.v FROM lp_trans_m a JOIN lp_trans_s b ON a.ts=b.tn WHERE a.ts='3000-01-01T00:00:00.000000Z'",
@@ -234,7 +371,22 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: lp_trans_m
-                            """);
+                            """,
+                    """
+                    ------------------------------------------------
+                    | Id | Operation        | Table      | Workers |
+                    ------------------------------------------------
+                    |  0 | Projection       |            |       1 |
+                    |* 1 | └─Hash Join      |            |       1 |
+                    |  2 |   ├─Table Scan   | lp_trans_s |       1 |
+                    |  3 |   └─Hash Build   |            |       1 |
+                    |* 4 |     └─Table Scan | lp_trans_m |       1 |
+                    ------------------------------------------------
+
+                      0 - columns: [b.v]
+                      1 - condition: a.ts = b.tn
+                      4 - filter: a.ts = '3000-01-01T00:00:00.000000Z'::TIMESTAMP
+                    """);
             assertRowsAndPlan("SELECT b.v FROM lp_trans_m a JOIN lp_trans_s b ON a.ts=b.tn WHERE a.ts='1600-01-01T00:00:00.000000Z'",
                     "v\n",
                     """
@@ -250,7 +402,22 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: lp_trans_m
-                            """);
+                            """,
+                    """
+                    ------------------------------------------------
+                    | Id | Operation        | Table      | Workers |
+                    ------------------------------------------------
+                    |  0 | Projection       |            |       1 |
+                    |* 1 | └─Hash Join      |            |       1 |
+                    |  2 |   ├─Table Scan   | lp_trans_s |       1 |
+                    |  3 |   └─Hash Build   |            |       1 |
+                    |* 4 |     └─Table Scan | lp_trans_m |       1 |
+                    ------------------------------------------------
+
+                      0 - columns: [b.v]
+                      1 - condition: a.ts = b.tn
+                      4 - filter: a.ts = '1600-01-01T00:00:00.000000Z'::TIMESTAMP
+                    """);
         });
     }
 
@@ -276,7 +443,25 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: lp_trans_r
-                            """);
+                            """,
+                    """
+                    --------------------------------------------------
+                    | Id | Operation          | Table      | Workers |
+                    --------------------------------------------------
+                    |  0 | Sort               |            |       1 |
+                    |  1 | └─Projection       |            |       1 |
+                    |* 2 |   └─Hash Join      |            |       1 |
+                    |* 3 |     ├─Table Scan   | lp_trans_l |       1 |
+                    |  4 |     └─Hash Build   |            |       1 |
+                    |* 5 |       └─Table Scan | lp_trans_r |       1 |
+                    --------------------------------------------------
+
+                      0 - keys: [lid, rid]
+                      1 - columns: [l.id AS lid, r.id AS rid]
+                      2 - condition: l.k = r.k
+                      3 - filter: l.k = 1
+                      5 - filter: r.k = 1
+                    """);
             assertRowsAndPlan(query("l.k=abs(1)"), "lid\trid\n1\t11\n",
                     """
                             Encode sort
@@ -295,7 +480,25 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: lp_trans_r
-                            """);
+                            """,
+                    """
+                    --------------------------------------------------
+                    | Id | Operation          | Table      | Workers |
+                    --------------------------------------------------
+                    |  0 | Sort               |            |       1 |
+                    |  1 | └─Projection       |            |       1 |
+                    |* 2 |   └─Hash Join      |            |       1 |
+                    |* 3 |     ├─Table Scan   | lp_trans_l |       1 |
+                    |  4 |     └─Hash Build   |            |       1 |
+                    |* 5 |       └─Table Scan | lp_trans_r |       1 |
+                    --------------------------------------------------
+
+                      0 - keys: [lid, rid]
+                      1 - columns: [l.id AS lid, r.id AS rid]
+                      2 - condition: l.k = r.k
+                      3 - filter: l.k = 1
+                      5 - filter: r.k = 1
+                    """);
             assertRowsAndPlan(query("l.k=null"), "lid\trid\n4\t14\n",
                     """
                             Encode sort
@@ -312,7 +515,24 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: lp_trans_l
-                            """);
+                            """,
+                    """
+                    --------------------------------------------------
+                    | Id | Operation          | Table      | Workers |
+                    --------------------------------------------------
+                    |  0 | Sort               |            |       1 |
+                    |  1 | └─Projection       |            |       1 |
+                    |* 2 |   └─Hash Join      |            |       1 |
+                    |  3 |     ├─Table Scan   | lp_trans_r |       1 |
+                    |  4 |     └─Hash Build   |            |       1 |
+                    |* 5 |       └─Table Scan | lp_trans_l |       1 |
+                    --------------------------------------------------
+
+                      0 - keys: [lid, rid]
+                      1 - columns: [l.id AS lid, r.id AS rid]
+                      2 - condition: l.k = r.k
+                      5 - filter: l.k IS NULL
+                    """);
             assertRowsAndPlan(query("l.k IS NULL"), "lid\trid\n4\t14\n",
                     """
                             Encode sort
@@ -329,7 +549,24 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: lp_trans_l
-                            """);
+                            """,
+                    """
+                    --------------------------------------------------
+                    | Id | Operation          | Table      | Workers |
+                    --------------------------------------------------
+                    |  0 | Sort               |            |       1 |
+                    |  1 | └─Projection       |            |       1 |
+                    |* 2 |   └─Hash Join      |            |       1 |
+                    |  3 |     ├─Table Scan   | lp_trans_r |       1 |
+                    |  4 |     └─Hash Build   |            |       1 |
+                    |* 5 |       └─Table Scan | lp_trans_l |       1 |
+                    --------------------------------------------------
+
+                      0 - keys: [lid, rid]
+                      1 - columns: [l.id AS lid, r.id AS rid]
+                      2 - condition: l.k = r.k
+                      5 - filter: l.k IS NULL
+                    """);
             assertRowsAndPlan(query("l.k = NULL"), "lid\trid\n4\t14\n",
                     """
                             Encode sort
@@ -346,7 +583,24 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: lp_trans_l
-                            """);
+                            """,
+                    """
+                    --------------------------------------------------
+                    | Id | Operation          | Table      | Workers |
+                    --------------------------------------------------
+                    |  0 | Sort               |            |       1 |
+                    |  1 | └─Projection       |            |       1 |
+                    |* 2 |   └─Hash Join      |            |       1 |
+                    |  3 |     ├─Table Scan   | lp_trans_r |       1 |
+                    |  4 |     └─Hash Build   |            |       1 |
+                    |* 5 |       └─Table Scan | lp_trans_l |       1 |
+                    --------------------------------------------------
+
+                      0 - keys: [lid, rid]
+                      1 - columns: [l.id AS lid, r.id AS rid]
+                      2 - condition: l.k = r.k
+                      5 - filter: l.k IS NULL
+                    """);
             assertRowsAndPlan(query("l.k=null::INT"), "lid\trid\n4\t14\n",
                     """
                             Encode sort
@@ -363,7 +617,24 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: lp_trans_l
-                            """);
+                            """,
+                    """
+                    --------------------------------------------------
+                    | Id | Operation          | Table      | Workers |
+                    --------------------------------------------------
+                    |  0 | Sort               |            |       1 |
+                    |  1 | └─Projection       |            |       1 |
+                    |* 2 |   └─Hash Join      |            |       1 |
+                    |  3 |     ├─Table Scan   | lp_trans_r |       1 |
+                    |  4 |     └─Hash Build   |            |       1 |
+                    |* 5 |       └─Table Scan | lp_trans_l |       1 |
+                    --------------------------------------------------
+
+                      0 - keys: [lid, rid]
+                      1 - columns: [l.id AS lid, r.id AS rid]
+                      2 - condition: l.k = r.k
+                      5 - filter: l.k = null
+                    """);
             assertRowsAndPlan("SELECT l.id lid,r.id rid FROM (SELECT id,k FROM lp_trans_l WHERE k=1) l "
                             + "JOIN lp_trans_r r ON l.k=r.k ORDER BY lid,rid", "lid\trid\n1\t11\n",
                     """
@@ -381,7 +652,24 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: lp_trans_l
-                            """);
+                            """,
+                    """
+                    --------------------------------------------------
+                    | Id | Operation          | Table      | Workers |
+                    --------------------------------------------------
+                    |  0 | Sort               |            |       1 |
+                    |  1 | └─Projection       |            |       1 |
+                    |* 2 |   └─Hash Join      |            |       1 |
+                    |  3 |     ├─Table Scan   | lp_trans_r |       1 |
+                    |  4 |     └─Hash Build   |            |       1 |
+                    |* 5 |       └─Table Scan | lp_trans_l |       1 |
+                    --------------------------------------------------
+
+                      0 - keys: [lid, rid]
+                      1 - columns: [l.id AS lid, r.id AS rid]
+                      2 - condition: l.k = r.k
+                      5 - filter: k = 1
+                    """);
             assertRowsAndPlan("SELECT l.id lid,r.id rid,x.id xid FROM lp_trans_l l "
                             + "JOIN lp_trans_r r ON l.k=r.k JOIN lp_trans_l x ON r.id=x.id+10 "
                             + "WHERE l.k=1 ORDER BY lid,rid,xid", "lid\trid\txid\n1\t11\t1\n",
@@ -407,7 +695,31 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: lp_trans_l
-                            """);
+                            """,
+                    """
+                    ----------------------------------------------------
+                    | Id | Operation            | Table      | Workers |
+                    ----------------------------------------------------
+                    |  0 | Sort                 |            |       1 |
+                    |  1 | └─Projection         |            |       1 |
+                    |* 2 |   └─Hash Join        |            |       1 |
+                    |* 3 |     ├─Hash Join      |            |       1 |
+                    |* 4 |     │ ├─Table Scan   | lp_trans_l |       1 |
+                    |  5 |     │ └─Hash Build   |            |       1 |
+                    |* 6 |     │   └─Table Scan | lp_trans_r |       1 |
+                    |  7 |     └─Hash Build     |            |       1 |
+                    |  8 |       └─Projection   |            |       1 |
+                    |  9 |         └─Table Scan | lp_trans_l |       1 |
+                    ----------------------------------------------------
+
+                      0 - keys: [lid, rid, xid]
+                      1 - columns: [l.id AS lid, r.id AS rid, x.id AS xid]
+                      2 - condition: r.id = x.id + 10
+                      3 - condition: l.k = r.k
+                      4 - filter: l.k = 1
+                      6 - filter: r.k = 1
+                      8 - columns: [x.id, x.id + 10 AS key]
+                    """);
         });
     }
 
@@ -443,7 +755,30 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: lp_trans_l
-                            """);
+                            """,
+                    """
+                    ----------------------------------------------------
+                    | Id | Operation            | Table      | Workers |
+                    ----------------------------------------------------
+                    |  0 | Sort                 |            |       1 |
+                    |  1 | └─Projection         |            |       1 |
+                    |* 2 |   └─Hash Join        |            |       1 |
+                    |* 3 |     ├─Hash Join      |            |       1 |
+                    |* 4 |     │ ├─Table Scan   | lp_trans_l |       1 |
+                    |  5 |     │ └─Hash Build   |            |       1 |
+                    |* 6 |     │   └─Table Scan | lp_trans_r |       1 |
+                    |  7 |     └─Hash Build     |            |       1 |
+                    |* 8 |       └─Table Scan   | lp_trans_l |       1 |
+                    ----------------------------------------------------
+
+                      0 - keys: [lid, rid, xid]
+                      1 - columns: [l.id AS lid, r.id AS rid, x.id AS xid]
+                      2 - condition: r.k = x.k
+                      3 - condition: l.k = r.k
+                      4 - filter: l.k = 1
+                      6 - filter: r.k = 1
+                      8 - filter: x.k = 1
+                    """);
             assertRowsOnly("SELECT l.id lid,r.id rid,x.id xid FROM lp_trans_l l "
                     + "JOIN lp_trans_r r ON r.k=x.k JOIN lp_trans_l x ON l.k=x.k "
                     + "WHERE l.k=1 ORDER BY lid,rid,xid", "lid\trid\txid\n1\t11\t1\n");
@@ -475,7 +810,30 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: lp_trans_l
-                            """);
+                            """,
+                    """
+                    ----------------------------------------------------
+                    | Id | Operation            | Table      | Workers |
+                    ----------------------------------------------------
+                    |  0 | Sort                 |            |       1 |
+                    |  1 | └─Projection         |            |       1 |
+                    |* 2 |   └─Hash Join        |            |       1 |
+                    |* 3 |     ├─Hash Join      |            |       1 |
+                    |* 4 |     │ ├─Table Scan   | lp_trans_l |       1 |
+                    |  5 |     │ └─Hash Build   |            |       1 |
+                    |* 6 |     │   └─Table Scan | lp_trans_r |       1 |
+                    |  7 |     └─Hash Build     |            |       1 |
+                    |* 8 |       └─Table Scan   | lp_trans_l |       1 |
+                    ----------------------------------------------------
+
+                      0 - keys: [lid, rid, xid]
+                      1 - columns: [l.id AS lid, r.id AS rid, x.id AS xid]
+                      2 - condition: r.k = x.k
+                      3 - condition: l.k = r.k
+                      4 - filter: l.k = 1
+                      6 - filter: r.k = 1
+                      8 - filter: x.k = 1
+                    """);
         });
     }
 
@@ -556,7 +914,25 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: lp_trans_r
-                            """);
+                            """,
+                    """
+                    --------------------------------------------------
+                    | Id | Operation          | Table      | Workers |
+                    --------------------------------------------------
+                    |  0 | Sort               |            |       1 |
+                    |  1 | └─Projection       |            |       1 |
+                    |* 2 |   └─Hash Join      |            |       1 |
+                    |* 3 |     ├─Table Scan   | lp_trans_l |       1 |
+                    |  4 |     └─Hash Build   |            |       1 |
+                    |* 5 |       └─Table Scan | lp_trans_r |       1 |
+                    --------------------------------------------------
+
+                      0 - keys: [lid, rid]
+                      1 - columns: [l.id AS lid, r.id AS rid]
+                      2 - condition: l.k = r.k
+                      3 - filter: l.k = 2 AND l.k = 1
+                      5 - filter: r.k = 1
+                    """);
             assertRowsAndPlan("SELECT l.id lid,r.id rid FROM lp_trans_l l "
                             + "JOIN lp_trans_r r ON l.k=r.k AND l.k=1 AND l.k=2 ORDER BY lid,rid", "lid\trid\n",
                     """
@@ -576,7 +952,25 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: lp_trans_r
-                            """);
+                            """,
+                    """
+                    --------------------------------------------------
+                    | Id | Operation          | Table      | Workers |
+                    --------------------------------------------------
+                    |  0 | Sort               |            |       1 |
+                    |  1 | └─Projection       |            |       1 |
+                    |* 2 |   └─Hash Join      |            |       1 |
+                    |* 3 |     ├─Table Scan   | lp_trans_l |       1 |
+                    |  4 |     └─Hash Build   |            |       1 |
+                    |* 5 |       └─Table Scan | lp_trans_r |       1 |
+                    --------------------------------------------------
+
+                      0 - keys: [lid, rid]
+                      1 - columns: [l.id AS lid, r.id AS rid]
+                      2 - condition: l.k = r.k
+                      3 - filter: l.k = 1 AND l.k = 2
+                      5 - filter: r.k = 2
+                    """);
             assertRowsAndPlan(query("l.k=1 AND l.k=2"), "lid\trid\n",
                     """
                             Encode sort
@@ -595,7 +989,25 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: lp_trans_r
-                            """);
+                            """,
+                    """
+                    --------------------------------------------------
+                    | Id | Operation          | Table      | Workers |
+                    --------------------------------------------------
+                    |  0 | Sort               |            |       1 |
+                    |  1 | └─Projection       |            |       1 |
+                    |* 2 |   └─Hash Join      |            |       1 |
+                    |* 3 |     ├─Table Scan   | lp_trans_l |       1 |
+                    |  4 |     └─Hash Build   |            |       1 |
+                    |* 5 |       └─Table Scan | lp_trans_r |       1 |
+                    --------------------------------------------------
+
+                      0 - keys: [lid, rid]
+                      1 - columns: [l.id AS lid, r.id AS rid]
+                      2 - condition: l.k = r.k
+                      3 - filter: l.k = 1 AND l.k = 2
+                      5 - filter: r.k = 2
+                    """);
             assertRowsAndPlan("SELECT l.id lid,r.id rid,x.id xid FROM lp_trans_l l "
                             + "JOIN lp_trans_r r ON l.k=r.k AND l.k=2 JOIN lp_trans_l x ON r.k=x.k "
                             + "WHERE l.k=1 ORDER BY lid,rid,xid", "lid\trid\txid\n",
@@ -624,7 +1036,30 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: lp_trans_l
-                            """);
+                            """,
+                    """
+                    ----------------------------------------------------
+                    | Id | Operation            | Table      | Workers |
+                    ----------------------------------------------------
+                    |  0 | Sort                 |            |       1 |
+                    |  1 | └─Projection         |            |       1 |
+                    |* 2 |   └─Hash Join        |            |       1 |
+                    |* 3 |     ├─Hash Join      |            |       1 |
+                    |* 4 |     │ ├─Table Scan   | lp_trans_l |       1 |
+                    |  5 |     │ └─Hash Build   |            |       1 |
+                    |* 6 |     │   └─Table Scan | lp_trans_r |       1 |
+                    |  7 |     └─Hash Build     |            |       1 |
+                    |* 8 |       └─Table Scan   | lp_trans_l |       1 |
+                    ----------------------------------------------------
+
+                      0 - keys: [lid, rid, xid]
+                      1 - columns: [l.id AS lid, r.id AS rid, x.id AS xid]
+                      2 - condition: r.k = x.k
+                      3 - condition: l.k = r.k
+                      4 - filter: l.k = 2 AND l.k = 1
+                      6 - filter: r.k = 1
+                      8 - filter: x.k = 1
+                    """);
         });
     }
 
@@ -661,7 +1096,25 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                                                         Row forward scan
                                                         Frame forward scan on: lp_trans_text_r_STRING
                                 """
-                );
+                ,
+                        """
+                        --------------------------------------------------------------
+                        | Id | Operation          | Table                  | Workers |
+                        --------------------------------------------------------------
+                        |  0 | Sort               |                        |       1 |
+                        |  1 | └─Projection       |                        |       1 |
+                        |* 2 |   └─Hash Join      |                        |       1 |
+                        |* 3 |     ├─Table Scan   | lp_trans_text_l_STRING |       1 |
+                        |  4 |     └─Hash Build   |                        |       1 |
+                        |* 5 |       └─Table Scan | lp_trans_text_r_STRING |       1 |
+                        --------------------------------------------------------------
+
+                          0 - keys: [lid, rid]
+                          1 - columns: [l.id AS lid, r.id AS rid]
+                          2 - condition: l.k = r.k
+                          3 - filter: l.k = 'aa'
+                          5 - filter: r.k = 'aa'
+                        """);
                 assertRowsAndPlan(
                         prefix + "'aa'=l.k ORDER BY lid,rid",
                         "lid\trid\n1\t11\n",
@@ -683,7 +1136,25 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                                                         Row forward scan
                                                         Frame forward scan on: lp_trans_text_r_STRING
                                 """
-                );
+                ,
+                        """
+                        --------------------------------------------------------------
+                        | Id | Operation          | Table                  | Workers |
+                        --------------------------------------------------------------
+                        |  0 | Sort               |                        |       1 |
+                        |  1 | └─Projection       |                        |       1 |
+                        |* 2 |   └─Hash Join      |                        |       1 |
+                        |* 3 |     ├─Table Scan   | lp_trans_text_l_STRING |       1 |
+                        |  4 |     └─Hash Build   |                        |       1 |
+                        |* 5 |       └─Table Scan | lp_trans_text_r_STRING |       1 |
+                        --------------------------------------------------------------
+
+                          0 - keys: [lid, rid]
+                          1 - columns: [l.id AS lid, r.id AS rid]
+                          2 - condition: l.k = r.k
+                          3 - filter: 'aa' = l.k
+                          5 - filter: r.k = 'aa'
+                        """);
                 assertRowsAndPlan(
                         prefix + "l.k~'^a' ORDER BY lid,rid",
                         "lid\trid\n1\t11\n",
@@ -705,7 +1176,25 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                                                         Row forward scan
                                                         Frame forward scan on: lp_trans_text_r_STRING
                                 """
-                );
+                ,
+                        """
+                        --------------------------------------------------------------
+                        | Id | Operation          | Table                  | Workers |
+                        --------------------------------------------------------------
+                        |  0 | Sort               |                        |       1 |
+                        |  1 | └─Projection       |                        |       1 |
+                        |* 2 |   └─Hash Join      |                        |       1 |
+                        |* 3 |     ├─Table Scan   | lp_trans_text_l_STRING |       1 |
+                        |  4 |     └─Hash Build   |                        |       1 |
+                        |* 5 |       └─Table Scan | lp_trans_text_r_STRING |       1 |
+                        --------------------------------------------------------------
+
+                          0 - keys: [lid, rid]
+                          1 - columns: [l.id AS lid, r.id AS rid]
+                          2 - condition: l.k = r.k
+                          3 - filter: l.k ~ '^a'
+                          5 - filter: r.k ~ '^a'
+                        """);
                 assertRowsAndPlan(
                         prefix + "l.k='aa' AND l.k~'^a' ORDER BY lid,rid",
                         "lid\trid\n1\t11\n",
@@ -727,7 +1216,25 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                                                         Row forward scan
                                                         Frame forward scan on: lp_trans_text_r_STRING
                                 """
-                );
+                ,
+                        """
+                        --------------------------------------------------------------
+                        | Id | Operation          | Table                  | Workers |
+                        --------------------------------------------------------------
+                        |  0 | Sort               |                        |       1 |
+                        |  1 | └─Projection       |                        |       1 |
+                        |* 2 |   └─Hash Join      |                        |       1 |
+                        |* 3 |     ├─Table Scan   | lp_trans_text_l_STRING |       1 |
+                        |  4 |     └─Hash Build   |                        |       1 |
+                        |* 5 |       └─Table Scan | lp_trans_text_r_STRING |       1 |
+                        --------------------------------------------------------------
+
+                          0 - keys: [lid, rid]
+                          1 - columns: [l.id AS lid, r.id AS rid]
+                          2 - condition: l.k = r.k
+                          3 - filter: l.k = 'aa' AND l.k ~ '^a'
+                          5 - filter: r.k ~ '^a'
+                        """);
                 assertRowsAndPlan(
                         prefix + "l.k~'^a' AND l.k='aa' ORDER BY lid,rid",
                         "lid\trid\n1\t11\n",
@@ -749,7 +1256,25 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                                                         Row forward scan
                                                         Frame forward scan on: lp_trans_text_r_STRING
                                 """
-                );
+                ,
+                        """
+                        --------------------------------------------------------------
+                        | Id | Operation          | Table                  | Workers |
+                        --------------------------------------------------------------
+                        |  0 | Sort               |                        |       1 |
+                        |  1 | └─Projection       |                        |       1 |
+                        |* 2 |   └─Hash Join      |                        |       1 |
+                        |* 3 |     ├─Table Scan   | lp_trans_text_l_STRING |       1 |
+                        |  4 |     └─Hash Build   |                        |       1 |
+                        |* 5 |       └─Table Scan | lp_trans_text_r_STRING |       1 |
+                        --------------------------------------------------------------
+
+                          0 - keys: [lid, rid]
+                          1 - columns: [l.id AS lid, r.id AS rid]
+                          2 - condition: l.k = r.k
+                          3 - filter: l.k ~ '^a' AND l.k = 'aa'
+                          5 - filter: r.k = 'aa'
+                        """);
                 bindVariableService.setStr(0, "aa");
                 assertRowsAndPlan(
                         prefix + "$1=l.k ORDER BY lid,rid",
@@ -772,7 +1297,25 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                                                         Row forward scan
                                                         Frame forward scan on: lp_trans_text_r_STRING
                                 """
-                );
+                ,
+                        """
+                        --------------------------------------------------------------
+                        | Id | Operation          | Table                  | Workers |
+                        --------------------------------------------------------------
+                        |  0 | Sort               |                        |       1 |
+                        |  1 | └─Projection       |                        |       1 |
+                        |* 2 |   └─Hash Join      |                        |       1 |
+                        |* 3 |     ├─Table Scan   | lp_trans_text_l_STRING |       1 |
+                        |  4 |     └─Hash Build   |                        |       1 |
+                        |* 5 |       └─Table Scan | lp_trans_text_r_STRING |       1 |
+                        --------------------------------------------------------------
+
+                          0 - keys: [lid, rid]
+                          1 - columns: [l.id AS lid, r.id AS rid]
+                          2 - condition: l.k = r.k
+                          3 - filter: $1 = l.k
+                          5 - filter: r.k = $1
+                        """);
             }
             {
                 final String prefix = "SELECT l.id lid,r.id rid FROM lp_trans_text_l_SYMBOL l JOIN lp_trans_text_r_SYMBOL r ON l.k=r.k WHERE ";
@@ -798,7 +1341,25 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                                                         Row forward scan
                                                         Frame forward scan on: lp_trans_text_r_SYMBOL
                                 """
-                );
+                ,
+                        """
+                        --------------------------------------------------------------
+                        | Id | Operation          | Table                  | Workers |
+                        --------------------------------------------------------------
+                        |  0 | Sort               |                        |       1 |
+                        |  1 | └─Projection       |                        |       1 |
+                        |* 2 |   └─Hash Join      |                        |       1 |
+                        |* 3 |     ├─Table Scan   | lp_trans_text_l_SYMBOL |       1 |
+                        |  4 |     └─Hash Build   |                        |       1 |
+                        |* 5 |       └─Table Scan | lp_trans_text_r_SYMBOL |       1 |
+                        --------------------------------------------------------------
+
+                          0 - keys: [lid, rid]
+                          1 - columns: [l.id AS lid, r.id AS rid]
+                          2 - condition: l.k = r.k
+                          3 - filter: l.k = 'aa'
+                          5 - filter: r.k = 'aa'
+                        """);
                 assertRowsAndPlan(
                         prefix + "'aa'=l.k ORDER BY lid,rid",
                         "lid\trid\n1\t11\n",
@@ -821,7 +1382,25 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                                                         Row forward scan
                                                         Frame forward scan on: lp_trans_text_r_SYMBOL
                                 """
-                );
+                ,
+                        """
+                        --------------------------------------------------------------
+                        | Id | Operation          | Table                  | Workers |
+                        --------------------------------------------------------------
+                        |  0 | Sort               |                        |       1 |
+                        |  1 | └─Projection       |                        |       1 |
+                        |* 2 |   └─Hash Join      |                        |       1 |
+                        |* 3 |     ├─Table Scan   | lp_trans_text_l_SYMBOL |       1 |
+                        |  4 |     └─Hash Build   |                        |       1 |
+                        |* 5 |       └─Table Scan | lp_trans_text_r_SYMBOL |       1 |
+                        --------------------------------------------------------------
+
+                          0 - keys: [lid, rid]
+                          1 - columns: [l.id AS lid, r.id AS rid]
+                          2 - condition: l.k = r.k
+                          3 - filter: 'aa' = l.k
+                          5 - filter: r.k = 'aa'
+                        """);
                 assertRowsAndPlan(
                         prefix + "l.k~'^a' ORDER BY lid,rid",
                         "lid\trid\n1\t11\n",
@@ -844,7 +1423,25 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                                                         Row forward scan
                                                         Frame forward scan on: lp_trans_text_r_SYMBOL
                                 """
-                );
+                ,
+                        """
+                        --------------------------------------------------------------
+                        | Id | Operation          | Table                  | Workers |
+                        --------------------------------------------------------------
+                        |  0 | Sort               |                        |       1 |
+                        |  1 | └─Projection       |                        |       1 |
+                        |* 2 |   └─Hash Join      |                        |       1 |
+                        |* 3 |     ├─Table Scan   | lp_trans_text_l_SYMBOL |       1 |
+                        |  4 |     └─Hash Build   |                        |       1 |
+                        |* 5 |       └─Table Scan | lp_trans_text_r_SYMBOL |       1 |
+                        --------------------------------------------------------------
+
+                          0 - keys: [lid, rid]
+                          1 - columns: [l.id AS lid, r.id AS rid]
+                          2 - condition: l.k = r.k
+                          3 - filter: l.k ~ '^a'
+                          5 - filter: r.k ~ '^a'
+                        """);
                 assertRowsAndPlan(
                         prefix + "l.k='aa' AND l.k~'^a' ORDER BY lid,rid",
                         "lid\trid\n1\t11\n",
@@ -867,7 +1464,25 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                                                         Row forward scan
                                                         Frame forward scan on: lp_trans_text_r_SYMBOL
                                 """
-                );
+                ,
+                        """
+                        --------------------------------------------------------------
+                        | Id | Operation          | Table                  | Workers |
+                        --------------------------------------------------------------
+                        |  0 | Sort               |                        |       1 |
+                        |  1 | └─Projection       |                        |       1 |
+                        |* 2 |   └─Hash Join      |                        |       1 |
+                        |* 3 |     ├─Table Scan   | lp_trans_text_l_SYMBOL |       1 |
+                        |  4 |     └─Hash Build   |                        |       1 |
+                        |* 5 |       └─Table Scan | lp_trans_text_r_SYMBOL |       1 |
+                        --------------------------------------------------------------
+
+                          0 - keys: [lid, rid]
+                          1 - columns: [l.id AS lid, r.id AS rid]
+                          2 - condition: l.k = r.k
+                          3 - filter: l.k = 'aa' AND l.k ~ '^a'
+                          5 - filter: r.k ~ '^a'
+                        """);
                 assertRowsAndPlan(
                         prefix + "l.k~'^a' AND l.k='aa' ORDER BY lid,rid",
                         "lid\trid\n1\t11\n",
@@ -890,7 +1505,25 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                                                         Row forward scan
                                                         Frame forward scan on: lp_trans_text_r_SYMBOL
                                 """
-                );
+                ,
+                        """
+                        --------------------------------------------------------------
+                        | Id | Operation          | Table                  | Workers |
+                        --------------------------------------------------------------
+                        |  0 | Sort               |                        |       1 |
+                        |  1 | └─Projection       |                        |       1 |
+                        |* 2 |   └─Hash Join      |                        |       1 |
+                        |* 3 |     ├─Table Scan   | lp_trans_text_l_SYMBOL |       1 |
+                        |  4 |     └─Hash Build   |                        |       1 |
+                        |* 5 |       └─Table Scan | lp_trans_text_r_SYMBOL |       1 |
+                        --------------------------------------------------------------
+
+                          0 - keys: [lid, rid]
+                          1 - columns: [l.id AS lid, r.id AS rid]
+                          2 - condition: l.k = r.k
+                          3 - filter: l.k ~ '^a' AND l.k = 'aa'
+                          5 - filter: r.k = 'aa'
+                        """);
                 bindVariableService.setStr(0, "aa");
                 assertRowsAndPlan(
                         prefix + "$1=l.k ORDER BY lid,rid",
@@ -914,7 +1547,25 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                                                         Row forward scan
                                                         Frame forward scan on: lp_trans_text_r_SYMBOL
                                 """
-                );
+                ,
+                        """
+                        --------------------------------------------------------------
+                        | Id | Operation          | Table                  | Workers |
+                        --------------------------------------------------------------
+                        |  0 | Sort               |                        |       1 |
+                        |  1 | └─Projection       |                        |       1 |
+                        |* 2 |   └─Hash Join      |                        |       1 |
+                        |* 3 |     ├─Table Scan   | lp_trans_text_l_SYMBOL |       1 |
+                        |  4 |     └─Hash Build   |                        |       1 |
+                        |* 5 |       └─Table Scan | lp_trans_text_r_SYMBOL |       1 |
+                        --------------------------------------------------------------
+
+                          0 - keys: [lid, rid]
+                          1 - columns: [l.id AS lid, r.id AS rid]
+                          2 - condition: l.k = r.k
+                          3 - filter: $1 = l.k
+                          5 - filter: r.k = $1
+                        """);
             }
         });
     }
@@ -943,7 +1594,25 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: lp_trans_r
-                            """);
+                            """,
+                    """
+                    --------------------------------------------------
+                    | Id | Operation          | Table      | Workers |
+                    --------------------------------------------------
+                    |  0 | Sort               |            |       1 |
+                    |  1 | └─Projection       |            |       1 |
+                    |* 2 |   └─Hash Join      |            |       1 |
+                    |* 3 |     ├─Table Scan   | lp_trans_l |       1 |
+                    |  4 |     └─Hash Build   |            |       1 |
+                    |* 5 |       └─Table Scan | lp_trans_r |       1 |
+                    --------------------------------------------------
+
+                      0 - keys: [lid, rid]
+                      1 - columns: [l.id AS lid, r.id AS rid]
+                      2 - condition: l.k = r.k
+                      3 - filter: l.k = 1
+                      5 - filter: r.k = 1
+                    """);
             bindVariableService.setInt(0, 1);
             assertRowsAndPlan(prefix + "$1=lk ORDER BY lid,rid", "lid\trid\n1\t11\n",
                     """
@@ -963,7 +1632,25 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: lp_trans_r
-                            """);
+                            """,
+                    """
+                    --------------------------------------------------
+                    | Id | Operation          | Table      | Workers |
+                    --------------------------------------------------
+                    |  0 | Sort               |            |       1 |
+                    |  1 | └─Projection       |            |       1 |
+                    |* 2 |   └─Hash Join      |            |       1 |
+                    |* 3 |     ├─Table Scan   | lp_trans_l |       1 |
+                    |  4 |     └─Hash Build   |            |       1 |
+                    |* 5 |       └─Table Scan | lp_trans_r |       1 |
+                    --------------------------------------------------
+
+                      0 - keys: [lid, rid]
+                      1 - columns: [l.id AS lid, r.id AS rid]
+                      2 - condition: l.k = r.k
+                      3 - filter: $1 = l.k
+                      5 - filter: r.k = $1
+                    """);
             assertRowsAndPlan("SELECT lid,rid FROM (SELECT l.id lid,r.id rid,l.k lk FROM lp_trans_l l "
                             + "JOIN lp_trans_r r ON l.k=r.k LIMIT 2) q WHERE lk=1 ORDER BY lid,rid", "lid\trid\n1\t11\n",
                     """
@@ -982,7 +1669,29 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                                                         PageFrame
                                                             Row forward scan
                                                             Frame forward scan on: lp_trans_r
-                            """);
+                            """,
+                    """
+                    --------------------------------------------------------
+                    | Id | Operation                | Table      | Workers |
+                    --------------------------------------------------------
+                    |  0 | Sort                     |            |       1 |
+                    |  1 | └─Projection             |            |       1 |
+                    |* 2 |   └─Filter               |            |       1 |
+                    |  3 |     └─Limit              |            |       1 |
+                    |  4 |       └─Projection       |            |       1 |
+                    |* 5 |         └─Hash Join      |            |       1 |
+                    |  6 |           ├─Table Scan   | lp_trans_l |       1 |
+                    |  7 |           └─Hash Build   |            |       1 |
+                    |  8 |             └─Table Scan | lp_trans_r |       1 |
+                    --------------------------------------------------------
+
+                      0 - keys: [lid, rid]
+                      1 - columns: [lid, rid]
+                      2 - filter: lk = 1
+                      3 - limit: 2
+                      4 - columns: [l.id AS lid, r.id AS rid, l.k AS lk]
+                      5 - condition: l.k = r.k
+                    """);
         });
     }
 
@@ -1013,7 +1722,25 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: lp_trans_text_r
-                            """);
+                            """,
+                    """
+                    -------------------------------------------------------
+                    | Id | Operation          | Table           | Workers |
+                    -------------------------------------------------------
+                    |  0 | Sort               |                 |       1 |
+                    |  1 | └─Projection       |                 |       1 |
+                    |* 2 |   └─Hash Join      |                 |       1 |
+                    |* 3 |     ├─Table Scan   | lp_trans_text_l |       1 |
+                    |  4 |     └─Hash Build   |                 |       1 |
+                    |* 5 |       └─Table Scan | lp_trans_text_r |       1 |
+                    -------------------------------------------------------
+
+                      0 - keys: [lid, rid]
+                      1 - columns: [l.id AS lid, r.id AS rid]
+                      2 - condition: l.k = r.k
+                      3 - filter: l.k ~ '^a'
+                      5 - filter: r.k ~ '^a'
+                    """);
             assertRowsAndPlan("SELECT lid,rid FROM (SELECT l.id lid,r.id rid,l.k lk FROM lp_trans_l l "
                             + "JOIN lp_trans_r r ON l.k=r.k) q WHERE lk=NULL ORDER BY lid,rid", "lid\trid\n4\t14\n",
                     """
@@ -1031,7 +1758,24 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: lp_trans_l
-                            """);
+                            """,
+                    """
+                    --------------------------------------------------
+                    | Id | Operation          | Table      | Workers |
+                    --------------------------------------------------
+                    |  0 | Sort               |            |       1 |
+                    |  1 | └─Projection       |            |       1 |
+                    |* 2 |   └─Hash Join      |            |       1 |
+                    |  3 |     ├─Table Scan   | lp_trans_r |       1 |
+                    |  4 |     └─Hash Build   |            |       1 |
+                    |* 5 |       └─Table Scan | lp_trans_l |       1 |
+                    --------------------------------------------------
+
+                      0 - keys: [lid, rid]
+                      1 - columns: [l.id AS lid, r.id AS rid]
+                      2 - condition: l.k = r.k
+                      5 - filter: l.k IS NULL
+                    """);
         });
     }
 
@@ -1072,7 +1816,21 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: lp_splice_s
-                            """);
+                            """,
+                    """
+                    -------------------------------------------------
+                    | Id | Operation        | Table       | Workers |
+                    -------------------------------------------------
+                    |  0 | Projection       |             |       1 |
+                    |* 1 | └─Filter         |             |       1 |
+                    |  2 |   └─Splice Join  |             |       1 |
+                    |  3 |     ├─Table Scan | lp_splice_m |       1 |
+                    |  4 |     └─Table Scan | lp_splice_s |       1 |
+                    -------------------------------------------------
+
+                      0 - columns: [m.ts, s.d]
+                      1 - filter: m.s = 'a'
+                    """);
             assertRowsAndPlan("SELECT m.ts,s.d,k.v FROM lp_splice_m m SPLICE JOIN lp_splice_s s JOIN lp_splice_k k ON m.s=k.s WHERE m.s='a'",
                     """
                             ts\td\tv
@@ -1097,7 +1855,26 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: lp_splice_k
-                            """);
+                            """,
+                    """
+                    ---------------------------------------------------
+                    | Id | Operation          | Table       | Workers |
+                    ---------------------------------------------------
+                    |  0 | Projection         |             |       1 |
+                    |* 1 | └─Hash Join        |             |       1 |
+                    |* 2 |   ├─Filter         |             |       1 |
+                    |  3 |   │ └─Splice Join  |             |       1 |
+                    |  4 |   │   ├─Table Scan | lp_splice_m |       1 |
+                    |  5 |   │   └─Table Scan | lp_splice_s |       1 |
+                    |  6 |   └─Hash Build     |             |       1 |
+                    |* 7 |     └─Table Scan   | lp_splice_k |       1 |
+                    ---------------------------------------------------
+
+                      0 - columns: [m.ts, s.d, k.v]
+                      1 - condition: m.s = k.s
+                      2 - filter: m.s = 'a'
+                      7 - filter: k.s = 'a'
+                    """);
         });
     }
 
@@ -1131,7 +1908,25 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: lp_trans_t
-                            """);
+                            """,
+                    """
+                    ------------------------------------------------------
+                    | Id | Operation              | Table      | Workers |
+                    ------------------------------------------------------
+                    |  0 | Projection             |            |       1 |
+                    |* 1 | └─Lt Join Frame Lookup |            |       1 |
+                    |* 2 |   ├─Table Scan         | lp_trans_t |       1 |
+                    |* 3 |   └─Table Scan         | lp_trans_t |       1 |
+                    ------------------------------------------------------
+
+                      0 - columns: [t.ts, u.d]
+                      1 - condition: t.s = u.s
+                      2 - filter: t.s = 'a'
+                      3 - filter: u.s = 'a'
+
+                    Note
+                      - output ordered by ts
+                    """);
             assertRowsAndPlan("SELECT t.ts,u.d,v.d vd FROM lp_trans_t t ASOF JOIN lp_trans_t u ON t.s=u.s "
                             + "JOIN lp_trans_t v ON t.s=v.s WHERE t.s='a' AND v.d<2",
                     """
@@ -1161,9 +1956,47 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: lp_trans_t
-                            """);
+                            """,
+                    """
+                    ----------------------------------------------------------
+                    | Id | Operation                  | Table      | Workers |
+                    ----------------------------------------------------------
+                    |  0 | Projection                 |            |       1 |
+                    |* 1 | └─Hash Join                |            |       1 |
+                    |* 2 |   ├─Asof Join Frame Lookup |            |       1 |
+                    |* 3 |   │ ├─Table Scan           | lp_trans_t |       1 |
+                    |* 4 |   │ └─Table Scan           | lp_trans_t |       1 |
+                    |  5 |   └─Hash Build             |            |       1 |
+                    |* 6 |     └─Table Scan           | lp_trans_t |       1 |
+                    ----------------------------------------------------------
+
+                      0 - columns: [t.ts, u.d, v.d AS vd]
+                      1 - condition: t.s = v.s
+                      2 - condition: t.s = u.s
+                      3 - filter: t.s = 'a'
+                      4 - filter: u.s = 'a'
+                      6 - filter: v.d < 2 AND v.s = 'a'
+
+                    Note
+                      - output ordered by ts
+                    """);
             assertQuery("SELECT t.ts,u.d FROM lp_trans_t t SPLICE JOIN lp_trans_t u ON t.s=u.s WHERE t.s='a'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------------
+                            | Id | Operation        | Table      | Workers |
+                            ------------------------------------------------
+                            |  0 | Projection       |            |       1 |
+                            |* 1 | └─Filter         |            |       1 |
+                            |* 2 |   └─Splice Join  |            |       1 |
+                            |  3 |     ├─Table Scan | lp_trans_t |       1 |
+                            |  4 |     └─Table Scan | lp_trans_t |       1 |
+                            ------------------------------------------------
+
+                              0 - columns: [t.ts, u.d]
+                              1 - filter: t.s = 'a'
+                              2 - condition: t.s = u.s
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Filter filter: t.s='a'
@@ -1211,11 +2044,80 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                     """;
             final String chainRows = "ax\tbx\tcx\n50\t4\t500\n50\t60\t500\n";
             assertRowsAndPlan("SELECT a.x ax,b.x bx,c.x cx FROM kc_a a JOIN kc_b b ON a.k=b.k JOIN kc_c c ON b.k=c.k "
-                    + "WHERE a.k=5 ORDER BY ax,bx,cx", chainRows, chain);
+                    + "WHERE a.k=5 ORDER BY ax,bx,cx", chainRows, chain,
+                    """
+                    -----------------------------------------------
+                    | Id | Operation            | Table | Workers |
+                    -----------------------------------------------
+                    |  0 | Sort                 |       |       1 |
+                    |  1 | └─Projection         |       |       1 |
+                    |* 2 |   └─Hash Join        |       |       1 |
+                    |* 3 |     ├─Hash Join      |       |       1 |
+                    |* 4 |     │ ├─Table Scan   | kc_a  |       1 |
+                    |  5 |     │ └─Hash Build   |       |       1 |
+                    |* 6 |     │   └─Table Scan | kc_b  |       1 |
+                    |  7 |     └─Hash Build     |       |       1 |
+                    |* 8 |       └─Table Scan   | kc_c  |       1 |
+                    -----------------------------------------------
+
+                      0 - keys: [ax, bx, cx]
+                      1 - columns: [a.x AS ax, b.x AS bx, c.x AS cx]
+                      2 - condition: b.k = c.k
+                      3 - condition: a.k = b.k
+                      4 - filter: a.k = 5
+                      6 - filter: b.k = 5
+                      8 - filter: c.k = 5
+                    """);
             assertRowsAndPlan("SELECT a.x ax,b.x bx,c.x cx FROM kc_a a JOIN kc_b b ON b.k=a.k JOIN kc_c c ON c.k=b.k "
-                    + "WHERE c.k=5 ORDER BY ax,bx,cx", chainRows, chain);
+                    + "WHERE c.k=5 ORDER BY ax,bx,cx", chainRows, chain,
+                    """
+                    -----------------------------------------------
+                    | Id | Operation            | Table | Workers |
+                    -----------------------------------------------
+                    |  0 | Sort                 |       |       1 |
+                    |  1 | └─Projection         |       |       1 |
+                    |* 2 |   └─Hash Join        |       |       1 |
+                    |* 3 |     ├─Hash Join      |       |       1 |
+                    |* 4 |     │ ├─Table Scan   | kc_a  |       1 |
+                    |  5 |     │ └─Hash Build   |       |       1 |
+                    |* 6 |     │   └─Table Scan | kc_b  |       1 |
+                    |  7 |     └─Hash Build     |       |       1 |
+                    |* 8 |       └─Table Scan   | kc_c  |       1 |
+                    -----------------------------------------------
+
+                      0 - keys: [ax, bx, cx]
+                      1 - columns: [a.x AS ax, b.x AS bx, c.x AS cx]
+                      2 - condition: b.k = c.k
+                      3 - condition: a.k = b.k
+                      4 - filter: a.k = 5
+                      6 - filter: b.k = 5
+                      8 - filter: c.k = 5
+                    """);
             assertRowsAndPlan("SELECT a.x ax,b.x bx,c.x cx FROM kc_a a,kc_b b,kc_c c "
-                    + "WHERE a.k=b.k AND b.k=c.k AND b.k=5 ORDER BY ax,bx,cx", chainRows, chain);
+                    + "WHERE a.k=b.k AND b.k=c.k AND b.k=5 ORDER BY ax,bx,cx", chainRows, chain,
+                    """
+                    -----------------------------------------------
+                    | Id | Operation            | Table | Workers |
+                    -----------------------------------------------
+                    |  0 | Sort                 |       |       1 |
+                    |  1 | └─Projection         |       |       1 |
+                    |* 2 |   └─Hash Join        |       |       1 |
+                    |* 3 |     ├─Hash Join      |       |       1 |
+                    |* 4 |     │ ├─Table Scan   | kc_a  |       1 |
+                    |  5 |     │ └─Hash Build   |       |       1 |
+                    |* 6 |     │   └─Table Scan | kc_b  |       1 |
+                    |  7 |     └─Hash Build     |       |       1 |
+                    |* 8 |       └─Table Scan   | kc_c  |       1 |
+                    -----------------------------------------------
+
+                      0 - keys: [ax, bx, cx]
+                      1 - columns: [a.x AS ax, b.x AS bx, c.x AS cx]
+                      2 - condition: b.k = c.k
+                      3 - condition: a.k = b.k
+                      4 - filter: a.k = 5
+                      6 - filter: b.k = 5
+                      8 - filter: c.k = 5
+                    """);
             assertRowsAndPlan("SELECT a.x ax,b.x bx FROM kc_a a JOIN kc_b b ON a.k=b.k WHERE b.k=2 ORDER BY ax,bx",
                     "ax\tbx\n20\t25\n",
                     """
@@ -1235,7 +2137,25 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: kc_b
-                            """);
+                            """,
+                    """
+                    ---------------------------------------------
+                    | Id | Operation          | Table | Workers |
+                    ---------------------------------------------
+                    |  0 | Sort               |       |       1 |
+                    |  1 | └─Projection       |       |       1 |
+                    |* 2 |   └─Hash Join      |       |       1 |
+                    |* 3 |     ├─Table Scan   | kc_a  |       1 |
+                    |  4 |     └─Hash Build   |       |       1 |
+                    |* 5 |       └─Table Scan | kc_b  |       1 |
+                    ---------------------------------------------
+
+                      0 - keys: [ax, bx]
+                      1 - columns: [a.x AS ax, b.x AS bx]
+                      2 - condition: a.k = b.k
+                      3 - filter: a.k = 2
+                      5 - filter: b.k = 2
+                    """);
             assertRowsAndPlan("SELECT a.x ax,b.x bx,c.x cx FROM kc_a a JOIN kc_b b ON a.s=b.s JOIN kc_c c ON b.s=c.s "
                             + "WHERE c.s='r' ORDER BY ax,bx,cx", chainRows,
                     """
@@ -1265,7 +2185,30 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: kc_c
-                            """);
+                            """,
+                    """
+                    -----------------------------------------------
+                    | Id | Operation            | Table | Workers |
+                    -----------------------------------------------
+                    |  0 | Sort                 |       |       1 |
+                    |  1 | └─Projection         |       |       1 |
+                    |* 2 |   └─Hash Join        |       |       1 |
+                    |* 3 |     ├─Hash Join      |       |       1 |
+                    |* 4 |     │ ├─Table Scan   | kc_a  |       1 |
+                    |  5 |     │ └─Hash Build   |       |       1 |
+                    |* 6 |     │   └─Table Scan | kc_b  |       1 |
+                    |  7 |     └─Hash Build     |       |       1 |
+                    |* 8 |       └─Table Scan   | kc_c  |       1 |
+                    -----------------------------------------------
+
+                      0 - keys: [ax, bx, cx]
+                      1 - columns: [a.x AS ax, b.x AS bx, c.x AS cx]
+                      2 - condition: b.s = c.s
+                      3 - condition: a.s = b.s
+                      4 - filter: a.s = 'r'
+                      6 - filter: b.s = 'r'
+                      8 - filter: c.s = 'r'
+                    """);
             // a LEFT join NULL-extends b, so the class of b.k and c.k holds no fact on a.k
             assertRowsAndPlan("SELECT a.x ax,b.x bx,c.x cx FROM kc_a a LEFT JOIN kc_b b ON a.k=b.k JOIN kc_c c ON b.k=c.k "
                             + "WHERE a.k=5 ORDER BY ax,bx,cx", chainRows,
@@ -1292,7 +2235,29 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: kc_c
-                            """);
+                            """,
+                    """
+                    -----------------------------------------------
+                    | Id | Operation            | Table | Workers |
+                    -----------------------------------------------
+                    |  0 | Sort                 |       |       1 |
+                    |  1 | └─Projection         |       |       1 |
+                    |* 2 |   └─Hash Join        |       |       1 |
+                    |* 3 |     ├─Hash Left Join |       |       1 |
+                    |* 4 |     │ ├─Table Scan   | kc_a  |       1 |
+                    |  5 |     │ └─Hash Build   |       |       1 |
+                    |* 6 |     │   └─Table Scan | kc_b  |       1 |
+                    |  7 |     └─Hash Build     |       |       1 |
+                    |  8 |       └─Table Scan   | kc_c  |       1 |
+                    -----------------------------------------------
+
+                      0 - keys: [ax, bx, cx]
+                      1 - columns: [a.x AS ax, b.x AS bx, c.x AS cx]
+                      2 - condition: b.k = c.k
+                      3 - condition: a.k = b.k
+                      4 - filter: a.k = 5
+                      6 - filter: b.k = 5
+                    """);
             try (RecordCursorFactory factory = select("SELECT a.x ax,b.x bx,c.x cx FROM kc_a a JOIN kc_b b ON a.k=b.k "
                     + "JOIN kc_c c ON b.k=c.k WHERE a.k=$1 ORDER BY ax,bx,cx")) {
                 for (int value : new int[]{5, Numbers.INT_NULL, 3, 5}) {
@@ -1326,7 +2291,25 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                                             Row forward scan
                                             Interval forward scan on: kc_t2
                                               intervals: [("2024-01-02T00:00:00.000000Z","2024-01-02T00:00:00.000000Z")]
-                            """);
+                            """,
+                    """
+                    --------------------------------------------
+                    | Id | Operation         | Table | Workers |
+                    --------------------------------------------
+                    |  0 | Projection        |       |       1 |
+                    |* 1 | └─Hash Join       |       |       1 |
+                    |* 2 |   ├─Interval Scan | kc_t1 |       1 |
+                    |* 3 |   └─Interval Scan | kc_t2 |       1 |
+                    --------------------------------------------
+
+                      0 - columns: [a.x AS ax, b.x AS bx]
+                      1 - condition: a.ts = b.ts
+                      2 - intervals: ts in 2024-01-02T00:00:00Z
+                      3 - intervals: ts in 2024-01-02T00:00:00Z
+
+                    Note
+                      - operation 1 builds the input that reports fewer rows when it executes and probes the other
+                    """);
         });
     }
 
@@ -1351,9 +2334,43 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                                             Frame forward scan on: kc_b
                     """;
             assertRowsAndPlan("SELECT a.x ax,b.x bx FROM kc_a a JOIN kc_b b ON a.k=b.k WHERE b.x>a.k ORDER BY ax,bx",
-                    "ax\tbx\n20\t25\n50\t60\n", plan);
+                    "ax\tbx\n20\t25\n50\t60\n", plan,
+                    """
+                    ---------------------------------------------
+                    | Id | Operation          | Table | Workers |
+                    ---------------------------------------------
+                    |  0 | Sort               |       |       1 |
+                    |  1 | └─Projection       |       |       1 |
+                    |* 2 |   └─Hash Join      |       |       1 |
+                    |  3 |     ├─Table Scan   | kc_a  |       1 |
+                    |  4 |     └─Hash Build   |       |       1 |
+                    |* 5 |       └─Table Scan | kc_b  |       1 |
+                    ---------------------------------------------
+
+                      0 - keys: [ax, bx]
+                      1 - columns: [a.x AS ax, b.x AS bx]
+                      2 - condition: a.k = b.k
+                      5 - filter: b.x > b.k
+                    """);
             assertRowsAndPlan("SELECT a.x ax,b.x bx FROM kc_a a JOIN kc_b b ON a.k=b.k AND b.x>a.k ORDER BY ax,bx",
-                    "ax\tbx\n20\t25\n50\t60\n", plan);
+                    "ax\tbx\n20\t25\n50\t60\n", plan,
+                    """
+                    ---------------------------------------------
+                    | Id | Operation          | Table | Workers |
+                    ---------------------------------------------
+                    |  0 | Sort               |       |       1 |
+                    |  1 | └─Projection       |       |       1 |
+                    |* 2 |   └─Hash Join      |       |       1 |
+                    |  3 |     ├─Table Scan   | kc_a  |       1 |
+                    |  4 |     └─Hash Build   |       |       1 |
+                    |* 5 |       └─Table Scan | kc_b  |       1 |
+                    ---------------------------------------------
+
+                      0 - keys: [ax, bx]
+                      1 - columns: [a.x AS ax, b.x AS bx]
+                      2 - condition: a.k = b.k
+                      5 - filter: b.x > b.k
+                    """);
             assertRowsOnly("SELECT a.x ax,b.x bx FROM kc_a a JOIN kc_b b ON a.k=b.k WHERE b.x+a.k>6 ORDER BY ax,bx",
                     "ax\tbx\n20\t25\n50\t4\n50\t60\n");
             assertRowsOnly("SELECT a.x ax,b.x bx FROM kc_a a JOIN (SELECT k,x FROM kc_b WHERE x>1) b ON a.k=b.k "
@@ -1369,6 +2386,22 @@ public class TransitiveFilterTest extends AbstractCairoTest {
             // an unstable conjunct stays above the join
             assertQuery("SELECT a.x ax,b.x bx FROM kc_a a JOIN kc_b b ON a.k=b.k WHERE b.x>a.k+rnd_int(0,1,0)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection         |       |       1 |
+                            |* 1 | └─Filter           |       |       1 |
+                            |* 2 |   └─Hash Join      |       |       1 |
+                            |  3 |     ├─Table Scan   | kc_b  |       1 |
+                            |  4 |     └─Hash Build   |       |       1 |
+                            |  5 |       └─Table Scan | kc_a  |       1 |
+                            ---------------------------------------------
+
+                              0 - columns: [a.x AS ax, b.x AS bx]
+                              1 - filter: b.x > a.k + rnd_int(0, 1, 0)
+                              2 - condition: a.k = b.k
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Filter filter: a.k+rnd_int(0,1,0)<b.x
@@ -1444,8 +2477,8 @@ public class TransitiveFilterTest extends AbstractCairoTest {
         assertQuery(outerJoinQuery(kind, on, where)).noLeakCheck().inferRandomAccess().inferTimestamp().sizeMayVary().returns(rows);
     }
 
-    private void assertRowsAndPlan(String sql, String rows, String plan) throws Exception {
-        assertQuery(sql).noLeakCheck().withPlan(plan).inferRandomAccess().inferTimestamp().sizeMayVary().returns(rows);
+    private void assertRowsAndPlan(String sql, String rows, String plan, String batchPlan) throws Exception {
+        assertQuery(sql).noLeakCheck().withPlan(plan).withBatchPlan(batchPlan).inferRandomAccess().inferTimestamp().sizeMayVary().returns(rows);
     }
 
     private void createRows() throws Exception {
@@ -1458,9 +2491,11 @@ public class TransitiveFilterTest extends AbstractCairoTest {
     private int filterCount(RecordCursorFactory factory) {
         final TextPlanSink plan = new TextPlanSink();
         plan.of(factory, sqlExecutionContext);
+        // BATCH prints pushed-down predicates as inline "filter:" lines rather than LEGACY "Filter" operator lines.
+        final String needle = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH ? "filter:" : "Filter";
         int count = 0;
         for (int i = 1, n = plan.getLineCount(); i <= n; i++) {
-            if (plan.getLine(i).toString().contains("Filter")) {
+            if (plan.getLine(i).toString().contains(needle)) {
                 count++;
             }
         }

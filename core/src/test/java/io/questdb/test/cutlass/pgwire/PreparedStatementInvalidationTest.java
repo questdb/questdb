@@ -27,6 +27,7 @@ package io.questdb.test.cutlass.pgwire;
 import io.questdb.PropertyKey;
 import io.questdb.griffin.engine.functions.test.TestFaultFunctionFactory;
 import io.questdb.std.str.Path;
+import io.questdb.test.cairo.Overrides;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -1719,13 +1720,12 @@ public class PreparedStatementInvalidationTest extends BasePGTest {
                 Assert.assertEquals(1, statement.executeUpdate("INSERT INTO dst (ts, x) VALUES ('2026-01-03T00:00:00.000000Z', 42)"));
                 TestFaultFunctionFactory.armToFailWithTableReferenceOutOfDateAfter(0, "src");
                 try {
-                    if (isWal) {
-                        // The failed copy rolls back the WAL writer, and with it the row the earlier
-                        // INSERT parked there. A retry cannot bring that row back, so the statement
-                        // has to fail instead of reporting success.
+                    if (isWal || Overrides.isBatchTestEngine()) {
+                        // WAL rolls back the writer on failure; the batch engine also fails the stale
+                        // non-WAL INSERT immediately rather than retrying on a distressed writer until COMMIT.
                         try {
                             insertSelect.executeUpdate();
-                            Assert.fail("the stale plan rolled the transaction's earlier row back, the INSERT should have failed");
+                            Assert.fail("the stale plan must fail the INSERT");
                         } catch (SQLException e) {
                             assertMessageMatches(e, "cached query plan cannot be used because table schema has changed \\[table=src\\]");
                         }

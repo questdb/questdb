@@ -95,6 +95,7 @@ public class FuzzVacuumOperationTest extends AbstractCairoTest {
                                 .timestamp("ts")
                                 .expectSize()
                                 .noRandomAccess()
+                                .withBatchPlanContaining("Index Scan", "covering index: sym")
                                 .withPlanContaining("CoveringIndex on: sym with: val, ts")
                                 .returns("""
                                         sym\tval\tts

@@ -26,6 +26,7 @@ package io.questdb.test.griffin.engine.functions.groupby;
 
 import io.questdb.PropertyKey;
 import io.questdb.mp.WorkerPool;
+import io.questdb.mp.WorkerPoolMode;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.TestUtils;
@@ -80,6 +81,46 @@ public class ArgMaxDoubleDoubleGroupByFunctionFactoryTest extends AbstractCairoT
                         """);
     }
 
+    private static String expectedBatchPlan(WorkerPoolMode workerPoolMode) {
+        return workerPoolMode == WorkerPoolMode.FIBER_HOST
+                ? """
+                        ---------------------------------------------------------
+                        | Id | Seg | Operation                | Table | Workers |
+                        ---------------------------------------------------------
+                        |  0 | S0  | Ordered Gather           |       |       1 |
+                        ---------------------------------------------------------
+                        |  1 | S1  | └─Sort                   |       |       4 |
+                        ---------------------------------------------------------
+                        |  2 | S2  |   └─Partial Sort         |       |       4 |
+                        |  3 | S2  |     └─Group By           |       |       4 |
+                        ---------------------------------------------------------
+                        |  4 | S3  |       └─Partial Group By |       |       4 |
+                        |  5 | S3  |         └─Table Scan     | tab   |       4 |
+                        ---------------------------------------------------------
+
+                          1 - keys: [sym]
+                          3 - keys: [sym]
+                              values: [arg_max(value, key)]
+
+                        Note
+                          - operation 0 restores sort order for the result
+                          - operation 3 merges partial groups
+                        """
+                : """
+                        -----------------------------------------
+                        | Id | Operation      | Table | Workers |
+                        -----------------------------------------
+                        |  0 | Sort           |       |       1 |
+                        |  1 | └─Group By     |       |       1 |
+                        |  2 |   └─Table Scan | tab   |       1 |
+                        -----------------------------------------
+
+                          0 - keys: [sym]
+                          1 - keys: [sym]
+                              values: [arg_max(value, key)]
+                        """;
+    }
+
     @Test
     public void testArgMaxParallel() throws Exception {
         execute("create table tab as (" +
@@ -88,7 +129,8 @@ public class ArgMaxDoubleDoubleGroupByFunctionFactoryTest extends AbstractCairoT
                 "rnd_double() key " +
                 "from long_sequence(10000))");
 
-        try (WorkerPool pool = new TestWorkerPool(4, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)))) {
+        final WorkerPoolMode workerPoolMode = TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG));
+        try (WorkerPool pool = new TestWorkerPool(4, workerPoolMode)) {
             TestUtils.execute(
                     pool,
                     (engine, _, sqlExecutionContext) -> {
@@ -101,6 +143,7 @@ public class ArgMaxDoubleDoubleGroupByFunctionFactoryTest extends AbstractCairoT
                                 .withEngine(engine)
                                 .withContext(sqlExecutionContext)
                                 .noLeakCheck()
+                                .withBatchPlan(expectedBatchPlan(workerPoolMode))
                                 .assertsPlan(
                                         """
                                                 Encode sort light
@@ -171,7 +214,8 @@ public class ArgMaxDoubleDoubleGroupByFunctionFactoryTest extends AbstractCairoT
                 "  rnd_double() key " +
                 "from long_sequence(20_000))");
 
-        try (WorkerPool pool = new TestWorkerPool(4, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)))) {
+        final WorkerPoolMode workerPoolMode = TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG));
+        try (WorkerPool pool = new TestWorkerPool(4, workerPoolMode)) {
             TestUtils.execute(
                     pool,
                     (engine, _, sqlExecutionContext) -> {
@@ -182,6 +226,7 @@ public class ArgMaxDoubleDoubleGroupByFunctionFactoryTest extends AbstractCairoT
                                 .withEngine(engine)
                                 .withContext(sqlExecutionContext)
                                 .noLeakCheck()
+                                .withBatchPlan(expectedBatchPlan(workerPoolMode))
                                 .assertsPlan(
                                         """
                                                 Encode sort light

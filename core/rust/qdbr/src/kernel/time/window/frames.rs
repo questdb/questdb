@@ -1,0 +1,469 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+
+//! The window of each row of a left batch, as a range of positions of the right side.
+//!
+//! The times of a batch give the bounds of its windows ([`Frames::read_bounds`]). Two searches
+//! per left row count the rows of its key up to either bound: each starts where the last one in
+//! that key ended, and the one for the end no earlier than at the start of the window. The counts
+//! then tell the windows, in a loop for each way to find the row that prevails.
+
+use crate::allocator::{AcVec, QdbAllocator};
+use crate::kernel::error::KernelResult;
+use crate::kernel::expr::errors::CellError;
+use crate::kernel::expr::input::ColumnDesc;
+use crate::kernel::expr::types::SqlType;
+use crate::kernel::lists::{renew_all, room_for, Excess, Renew};
+use crate::kernel::simd::{dispatch, Tier};
+use crate::kernel::sort::run::Loop;
+use crate::kernel::time::clocks::{Clocks, NULL_TIME};
+use crate::kernel::time::lookup::{first_error, RowTimes};
+use crate::kernel::time::reach::{Reach, RowReach};
+use crate::kernel::time::search::{count_all, count_through, is_ascending};
+use std::ops::Range;
+
+/// The keys whose last windows a driver remembers, a power of two.
+const PLACES: usize = 1 << 10;
+
+/// Where the row is that prevails when a window begins, the latest one before it.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Prevailing {
+    /// The windows do not have it.
+    Nowhere,
+    /// Among the rows of the right side.
+    InSide,
+    /// In the left side, see [`PrevailingRows`](super::prevailing::PrevailingRows).
+    InLeft,
+}
+
+/// What makes a [`FrameSpec`].
+#[derive(Copy, Clone, Debug)]
+pub struct FrameParts {
+    /// The column of the times of the left side, and its type.
+    pub time: (u32, SqlType),
+    /// How far a window reaches from the time of its row. A window without one of its bounds
+    /// is empty.
+    pub before: Reach,
+    pub after: Reach,
+    /// The row that a window has, too, unless it has one at its first time.
+    pub prevailing: Prevailing,
+}
+
+/// The windows of a join as its plan knows them.
+pub struct FrameSpec {
+    parts: FrameParts,
+    clocks: Clocks,
+    /// Whether only a filter tells which row prevails.
+    has_candidates: bool,
+}
+
+impl FrameSpec {
+    pub fn new(parts: FrameParts, right_time: SqlType, has_filter: bool) -> KernelResult<Self> {
+        Ok(Self {
+            parts,
+            clocks: Clocks::new(parts.time.1, right_time)?,
+            has_candidates: parts.prevailing != Prevailing::Nowhere && has_filter,
+        })
+    }
+
+    pub fn prevailing(&self) -> Prevailing {
+        self.parts.prevailing
+    }
+
+    pub fn has_candidates(&self) -> bool {
+        self.has_candidates
+    }
+
+    /// Whether constant bounds make every window guaranteed empty (`last < first` or NULL reach).
+    pub(crate) fn is_always_empty(&self) -> bool {
+        matches!(
+            (self.parts.before, self.parts.after),
+            (Reach::Constant(before), Reach::Constant(after))
+                if before == NULL_TIME
+                    || after == NULL_TIME
+                    || (before as i128 + after as i128) < 0
+        )
+    }
+}
+
+/// The rows that may prevail when a window begins, for a filter to choose from.
+#[derive(Copy, Clone, Debug)]
+pub struct Candidates {
+    /// The position of the first of them, which are the rows of the key before the window.
+    pub first: usize,
+    /// The position behind the rows of the window at its first time: one of them that passes
+    /// leaves no room for another.
+    pub ties_end: usize,
+}
+
+/// The state of one driver that finds windows.
+pub struct Frames {
+    times: RowTimes,
+    before: RowReach,
+    after: RowReach,
+    from: Edge,
+    to: Edge,
+    /// The time that a row at the start of its window has.
+    starts: AcVec<i64>,
+    places: AcVec<Place>,
+    windows: AcVec<Range<usize>>,
+    candidates: AcVec<Candidates>,
+    /// Whether each window has the row that prevails, when that is in the left side.
+    opens: AcVec<bool>,
+    tier: Tier,
+}
+
+/// One end of the windows of a batch: the last time before it, and the rows of the key up to
+/// there.
+struct Edge {
+    through: AcVec<i64>,
+    counts: AcVec<u64>,
+}
+
+/// The rows before the last window in a key and up to its end, where the next searches in the key
+/// start. Any place is right.
+#[derive(Copy, Clone, Default)]
+struct Place {
+    /// The position of the first row of the key.
+    first: usize,
+    from: usize,
+    to: usize,
+}
+
+impl Renew for Edge {
+    fn renew(&mut self, excess: &mut Excess) {
+        renew_all(&mut [&mut self.through, &mut self.counts], excess);
+    }
+}
+
+impl Edge {
+    fn new(allocator: &QdbAllocator) -> Self {
+        Self {
+            through: AcVec::new_in(allocator.clone()),
+            counts: AcVec::new_in(allocator.clone()),
+        }
+    }
+}
+
+impl Renew for Frames {
+    fn renew(&mut self, excess: &mut Excess) {
+        let Self { times, before, after, from, to, starts, .. } = self;
+        renew_all(&mut [times, before, after, from, to, starts], excess);
+        let Self { places, windows, candidates, opens, .. } = self;
+        renew_all(&mut [places, windows, candidates, opens], excess);
+    }
+}
+
+impl Frames {
+    pub fn new(spec: &FrameSpec, allocator: &QdbAllocator) -> KernelResult<Self> {
+        let FrameParts { time, before, after, .. } = spec.parts;
+        Ok(Self {
+            times: RowTimes::new(time, allocator)?,
+            before: RowReach::new(before, allocator)?,
+            after: RowReach::new(after, allocator)?,
+            from: Edge::new(allocator),
+            to: Edge::new(allocator),
+            starts: AcVec::new_in(allocator.clone()),
+            places: AcVec::new_in(allocator.clone()),
+            windows: AcVec::new_in(allocator.clone()),
+            candidates: AcVec::new_in(allocator.clone()),
+            opens: AcVec::new_in(allocator.clone()),
+            tier: Tier::detect(),
+        })
+    }
+
+    /// The positions of the windows of the batch, with the row that prevails unless there are
+    /// [`Frames::candidates`].
+    pub fn windows(&self) -> &[Range<usize>] {
+        &self.windows
+    }
+
+    /// The candidates of each window, empty when the windows have the rows that prevail.
+    pub fn candidates(&self) -> &[Candidates] {
+        &self.candidates
+    }
+
+    /// Whether the window of each row has the row that prevails in the left side.
+    pub fn opens(&self) -> &[bool] {
+        &self.opens
+    }
+
+    /// Finds the times that the windows of a left batch of at most
+    /// [`BATCH_ROWS`](crate::kernel::BATCH_ROWS) rows begin and end at, and returns the error of
+    /// the first row whose time or reach failed.
+    ///
+    /// # Safety
+    /// As for [`ColumnReader::read`](crate::kernel::row_store::ColumnReader::read).
+    pub unsafe fn read_bounds(
+        &mut self,
+        spec: &FrameSpec,
+        columns: &[ColumnDesc],
+        rows: usize,
+    ) -> KernelResult<Option<CellError>> {
+        // SAFETY: forwarded to the caller, here and below.
+        let mut failure = unsafe { self.times.read(columns, rows) }?;
+        for reach in [&mut self.before, &mut self.after] {
+            failure = first_error(failure, unsafe { reach.read(columns, rows) }?.as_slice());
+        }
+        self.bound(spec)?;
+        Ok(failure)
+    }
+
+    /// The last time before the window of each of the first `rows` rows, and the last one in it. A
+    /// window without rows ends where it begins, or before.
+    pub fn bounds(&self, rows: usize) -> (&[i64], &[i64]) {
+        let [from, to] = [&self.from, &self.to].map(|edge| &*edge.through);
+        (
+            from.get(..rows).unwrap_or(from),
+            to.get(..rows).unwrap_or(to),
+        )
+    }
+
+    /// Writes the times that the windows of the batch begin and end at.
+    fn bound(&mut self, spec: &FrameSpec) -> KernelResult<()> {
+        let times = self.times.values()?;
+        for bounds in [
+            &mut self.from.through,
+            &mut self.to.through,
+            &mut self.starts,
+        ] {
+            bounds.resize(times.len(), 0)?;
+        }
+        let bounds = (
+            &mut *self.from.through,
+            &mut *self.to.through,
+            &mut *self.starts,
+        );
+        if let (Some(before), Some(after)) = (self.before.constant(), self.after.constant()) {
+            let bound = || bound_each(spec.clocks, times, |_| (before, after), bounds);
+            dispatch(self.tier, Loop(bound));
+        } else {
+            let (before, after) = (self.before.lengths()?, self.after.lengths()?);
+            let bound = || bound_each(spec.clocks, times, |row| (before(row), after(row)), bounds);
+            dispatch(self.tier, Loop(bound));
+        }
+        Ok(())
+    }
+
+    /// Marks every window of the first `rows` rows as open (eligible for a prevailing row in the
+    /// left side) whenever its bounds are non-NULL, without scanning any right rows.
+    pub fn set_all_open(&mut self, rows: usize) -> KernelResult<()> {
+        self.windows.clear();
+        self.candidates.clear();
+        self.opens.clear();
+        let from = self.from.through.get(..rows).unwrap_or(&self.from.through);
+        self.opens
+            .extend(from.iter().map(|&before| before != NULL_TIME))?;
+        Ok(())
+    }
+
+    /// Sets every window of the first `rows` rows to empty (`0..0`).
+    pub fn set_empty(&mut self, rows: usize) -> KernelResult<()> {
+        self.windows.clear();
+        self.windows.resize_with(rows, || 0..0)?;
+        Ok(())
+    }
+
+    /// Finds the windows of the first `rows` rows of the batch whose bounds the driver read last.
+    /// `times` are those of the right side by position. `keys` has the positions of the rows of the
+    /// key of each left row, or is `None` when all rows have the same.
+    pub fn find(
+        &mut self,
+        spec: &FrameSpec,
+        times: &[i64],
+        keys: Option<&[Range<usize>]>,
+        rows: usize,
+    ) -> KernelResult<()> {
+        match keys {
+            Some(keys) => {
+                let keys = keys.iter().take(rows).cloned();
+                let places = PLACES.min((2 * rows).next_power_of_two());
+                self.count(places, times, keys.clone(), rows)?;
+                self.place(spec, times, keys)
+            }
+            None => {
+                if !self.count_ascending(times, rows)? {
+                    self.count(1, times, std::iter::repeat_n(0..times.len(), rows), rows)?;
+                }
+                self.place(spec, times, std::iter::repeat_n(0..times.len(), rows))
+            }
+        }
+    }
+
+    /// Counts the rows up to both ends of each window. The driver remembers at least `places` keys.
+    fn count(
+        &mut self,
+        places: usize,
+        times: &[i64],
+        keys: impl Iterator<Item = Range<usize>>,
+        rows: usize,
+    ) -> KernelResult<()> {
+        if self.places.len() < places {
+            self.places.resize_with(places, Place::default)?;
+        }
+        let Self { from, to, places, .. } = self;
+        let bounds = from.through.iter().zip(to.through.iter());
+        let counts = room_for(rows, &mut from.counts)?.iter_mut();
+        let counts = counts.zip(room_for(rows, &mut to.counts)?);
+        let count = || {
+            for ((key, (&before, &last)), (from, to)) in keys.zip(bounds).zip(counts) {
+                let place = place_of(places, key.start);
+                let own = times.get(key).unwrap_or_default();
+                place.from = count_through(own, before, place.from);
+                place.to = count_through(own, last, place.to.max(place.from));
+                (*from, *to) = (place.from as u64, place.to as u64);
+            }
+        };
+        dispatch(self.tier, Loop(count));
+        Ok(())
+    }
+
+    /// Counts for all windows at once when they rise in time and no key tells the rows apart, and
+    /// returns whether they do.
+    fn count_ascending(&mut self, times: &[i64], rows: usize) -> KernelResult<bool> {
+        if self.places.is_empty() {
+            self.places.resize_with(1, Place::default)?;
+        }
+        let (tier, place) = (self.tier, &mut self.places[0]);
+        let near = [&mut place.from, &mut place.to];
+        for (edge, near) in [&mut self.from, &mut self.to].into_iter().zip(near) {
+            let through = edge.through.get(..rows).unwrap_or_default();
+            if !is_ascending(tier, through) {
+                return Ok(false);
+            }
+            let counts = room_for(rows, &mut edge.counts)?;
+            *near = count_all(tier, times, through, *near, counts);
+        }
+        Ok(true)
+    }
+
+    /// Writes the positions of the windows, once both ends are counted, and what tells of the rows
+    /// that prevail.
+    fn place(
+        &mut self,
+        spec: &FrameSpec,
+        times: &[i64],
+        keys: impl Iterator<Item = Range<usize>>,
+    ) -> KernelResult<()> {
+        let Self { from, to, starts, windows, candidates, opens, .. } = self;
+        windows.clear();
+        candidates.clear();
+        opens.clear();
+        let counts = from.counts.iter().zip(to.counts.iter());
+        let counts = counts.map(|(&from, &to)| (from as usize, to.max(from) as usize));
+        let bounds = from.through.iter().zip(starts.iter());
+        let rows = keys.zip(counts).zip(bounds);
+        // whether no row of the window has its first time
+        let is_open = |key: &Range<usize>, from: usize, start: i64| {
+            let first = key.start + from;
+            first == key.end || times.get(first).is_some_and(|&time| time > start)
+        };
+        let find = || match spec.parts.prevailing {
+            Prevailing::Nowhere => {
+                windows.extend(rows.map(|((key, (from, to)), _)| key.start + from..key.start + to))
+            }
+            Prevailing::InSide if !spec.has_candidates => {
+                windows.extend(rows.map(|((key, (from, to)), (&before, &start))| {
+                    let has_first = before != NULL_TIME
+                        && from > 0
+                        && times.get(key.start + from - 1) != Some(&NULL_TIME)
+                        && is_open(&key, from, start);
+                    key.start + from - has_first as usize..key.start + to
+                }))
+            }
+            prevailing => {
+                for ((key, (from, to)), (&before, &start)) in rows {
+                    let first = key.start;
+                    windows.push(first + from..first + to)?;
+                    let opens_it = if spec.has_candidates {
+                        let own = times.get(key).unwrap_or_default();
+                        let ties = if before == NULL_TIME {
+                            from
+                        } else {
+                            count_through(own, start, from).clamp(from, to)
+                        };
+                        let cand_first = if before == NULL_TIME {
+                            first + from
+                        } else {
+                            first + count_through(own, NULL_TIME, 0).min(from)
+                        };
+                        candidates
+                            .push(Candidates { first: cand_first, ties_end: first + ties })?;
+                        true
+                    } else {
+                        is_open(&key, from, start)
+                    };
+                    if prevailing == Prevailing::InLeft {
+                        opens.push(opens_it && before != NULL_TIME)?;
+                    }
+                }
+                Ok(())
+            }
+        };
+        Ok(dispatch(self.tier, Loop(find))?)
+    }
+}
+
+/// The place that the last searches in the key whose rows begin at the position `first` ended at,
+/// or its front.
+#[inline(always)]
+fn place_of(places: &mut [Place], first: usize) -> &mut Place {
+    let slot = (first as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - PLACES.trailing_zeros());
+    let last = places.len() - 1;
+    let place = &mut places[slot as usize & last];
+    if place.first != first {
+        *place = Place { first, ..Place::default() };
+    }
+    place
+}
+
+/// Writes the last time before the window of each of `times`, the last one in it, and the last
+/// one that is not after its start. `lengths` tells how far the window of a row reaches.
+#[inline(always)]
+fn bound_each(
+    clocks: Clocks,
+    times: &[i64],
+    lengths: impl Fn(usize) -> (i64, i64),
+    (from, to, starts): (&mut [i64], &mut [i64], &mut [i64]),
+) {
+    let min_right = clocks.right_min_fine();
+    let bounds = from.iter_mut().zip(to).zip(starts);
+    for ((row, &time), ((from, to), start)) in times.iter().enumerate().zip(bounds) {
+        let (before, after) = lengths(row);
+        if time == NULL_TIME || before == NULL_TIME || after == NULL_TIME {
+            // no row is before NULL, so such a window is empty and nothing prevails
+            (*from, *to, *start) = (NULL_TIME, NULL_TIME, NULL_TIME);
+            continue;
+        }
+        let first = clocks.scale_left(time as i128 - before as i128);
+        let last = clocks.scale_left(time as i128 + after as i128);
+        if last < first || last < min_right {
+            (*from, *to, *start) = (NULL_TIME, NULL_TIME, NULL_TIME);
+        } else {
+            *from = clocks.before(Some(first));
+            *to = clocks.through(Some(last));
+            *start = clocks.through(Some(first));
+        }
+    }
+}

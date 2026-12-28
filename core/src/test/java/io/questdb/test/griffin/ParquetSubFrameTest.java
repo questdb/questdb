@@ -34,8 +34,10 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cairo.Overrides;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
+import org.junit.Before;
 import org.junit.Test;
 
 import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_ASC;
@@ -49,6 +51,13 @@ import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_DESC;
  * parquet; a sentinel row in 2024-01-02 keeps it non-active.
  */
 public class ParquetSubFrameTest extends AbstractCairoTest {
+
+    @Before
+    @Override
+    public void setUp() {
+        super.setUp();
+        Overrides.assumeLegacyEngine("Tests legacy Parquet PageFrameCursor sub-frame limits and random access");
+    }
 
     @Test
     public void testPageFrameRowLimitNeverExceedsMax() throws Exception {

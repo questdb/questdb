@@ -30,23 +30,32 @@
 //! Java reads a VARCHAR as a STRING to search it for a STRING, as in
 //! `strpos(v, 'a')`. For a constant, these kernels search the VARCHAR itself.
 
-use crate::allocator::AcVec;
+use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::error::KernelResult;
-use crate::kernel::expr::ops::kernels::{boolean, rows, splat, LANES};
+use crate::kernel::expr::errors::Fault;
+use crate::kernel::expr::input::{
+    fail_column_errors, load_pattern_matches_cached, ColumnDesc, DictBitCache, PatternHead,
+};
+use crate::kernel::expr::ops::kernels::{boolean, rows, splat, ALL_LANES, LANES};
 use crate::kernel::expr::ops::text::find::find;
 use crate::kernel::expr::ops::text::kernels::{
-    heads, is_null, lengths, longer_than, map2, settle, Views,
+    heads, is_ascii, is_null, lengths, longer_than, map1, map2, settle, Views,
 };
 use crate::kernel::expr::ops::text::units::Units;
 use crate::kernel::expr::ops::text::utf::{count_chars, equal_bytes, is_utf8, utf16_len};
-use crate::kernel::expr::ops::text::{is_constant, is_null_constant, text_arg};
+use crate::kernel::expr::ops::text::{is_null_constant, text_arg};
 use crate::kernel::expr::ops::Family;
+use crate::kernel::expr::prepared::{
+    PrepareFn, Prepared, PreparedKernel, Preparer, SetupArgs, SetupCx,
+};
 use crate::kernel::expr::program::{Context, RawInstr};
-use crate::kernel::expr::registry::{declared_type, Args, Conversion, Cx, Kernel, KernelFn, Op};
+use crate::kernel::expr::registry::{
+    declared_type, Args, Conversion, Cx, Kernel, KernelFn, Op, Scope,
+};
 use crate::kernel::expr::rows::keep_present;
 use crate::kernel::expr::types::{nulls, tag, SqlType};
 use crate::kernel::expr::vector::Vector;
-use crate::kernel::expr::view::{Utf16, Utf8, View};
+use crate::kernel::expr::view::{Utf16, Utf8, View, LEN_MASK};
 use std::mem::size_of;
 use std::simd::cmp::{SimdOrd, SimdPartialEq, SimdPartialOrd};
 use std::simd::Mask;
@@ -72,7 +81,7 @@ fn resolve(
         if !is_prefix {
             value[..4].copy_from_slice(&nulls::INT.to_le_bytes());
         }
-        return Ok(Some(Op::Fixed { value }));
+        return Ok(Some(cx.fixed(value)?));
     }
     let is_as_string =
         !is_varchar && cx.arg_type(raw, 0)? == SqlType::VARCHAR && is_utf8_constant(raw, cx, 1)?;
@@ -88,12 +97,21 @@ fn resolve(
         return Ok(None);
     }
     Ok(Some(if is_prefix {
-        let run: KernelFn = match (is_varchar, is_as_string) {
-            (true, _) => starts_with::<Utf8, false>,
-            (_, true) => starts_with::<Utf8, true>,
-            _ => starts_with::<Utf16, false>,
-        };
-        Op::Kernel(Kernel::new("STARTS_WITH", run, false))
+        if cx.arg(raw, 1)?.scope < Scope::Row && !cx.arg(raw, 1)?.can_fail {
+            let prepare: PrepareFn = match (is_varchar, is_as_string) {
+                (true, _) => prepare_starts_with::<Utf8, false>,
+                (_, true) => prepare_starts_with::<Utf8, true>,
+                _ => prepare_starts_with::<Utf16, false>,
+            };
+            Op::Prepared(Preparer::new(prepare, SetupArgs::at(1)).on_column(0))
+        } else {
+            let run: KernelFn = match (is_varchar, is_as_string) {
+                (true, _) => starts_with::<Utf8, false>,
+                (_, true) => starts_with::<Utf8, true>,
+                _ => starts_with::<Utf16, false>,
+            };
+            Op::Kernel(Kernel::new(run, false))
+        }
     } else {
         let run: KernelFn = match (is_varchar, is_as_string) {
             (true, _) => position::<Utf8, false>,
@@ -101,7 +119,7 @@ fn resolve(
             _ => position::<Utf16, false>,
         };
         Op::Guarded {
-            kernel: Kernel::new("POSITION", run, false),
+            kernel: Kernel::new(run, false),
             // Java searches a text that is not NULL for the other
             first: 0,
             guard: keep_present::<{ SqlType::STRING.code() }>,
@@ -112,24 +130,22 @@ fn resolve(
 /// Whether argument `index` is a constant text, not NULL, that is the same in
 /// UTF-8: one without half of a surrogate pair.
 fn is_utf8_constant(raw: &RawInstr, cx: &Context, index: usize) -> KernelResult<bool> {
-    if !is_constant(raw, cx, index)? || is_null_constant(raw, cx, index)? {
+    let Some(value) = cx.constant(raw, index)? else {
+        return Ok(false);
+    };
+    if is_null_constant(raw, cx, index)? {
         return Ok(false);
     }
-    let arg = cx.arg(raw, index)?;
+    let ty = cx.arg_type(raw, index)?;
     let is_text = |bytes: &[u8]| {
         let units = bytes.as_chunks().0.iter();
         char::decode_utf16(units.map(|&unit| u16::from_le_bytes(unit))).all(|c| c.is_ok())
     };
-    Ok(match (arg.op, arg.ty.tag()) {
+    Ok(match ty.tag() {
         // SAFETY: the constant points into the pool of the program that
         // resolves the call.
-        (Op::Fixed { value }, tag::STRING) => {
-            is_text(unsafe { View::of_value_bytes(&value).bytes(arg.ty) })
-        }
-        (Op::Constant { offset }, tag::CHAR) => {
-            let at = offset as usize;
-            cx.pool().get(at..at + 2).is_some_and(is_text)
-        }
+        tag::STRING => is_text(unsafe { View::of_value_bytes(&value).bytes(ty) }),
+        tag::CHAR => is_text(&value[..2]),
         _ => false,
     })
 }
@@ -143,6 +159,177 @@ fn is_utf8_constant(raw: &RawInstr, cx: &Context, index: usize) -> KernelResult<
 unsafe fn is_string(text: View) -> bool {
     // SAFETY: forwarded to the caller.
     text.is_ascii() || is_utf8(unsafe { text.units::<Utf8>() })
+}
+
+/// Prepared `STARTS_WITH(text, constant_or_bind)` kernel with direct-column prefix matching.
+struct StartsWithConst<E: Units, const AS_STRING: bool> {
+    /// `None` when the prefix argument is NULL (no row matches).
+    prefix: Option<AcVec<E::Unit>>,
+    /// Precomputed header/prefix filter for direct column scans (up to 6 bytes for VARCHAR, 4 for STRING).
+    column_head: PatternHead,
+    /// Precomputed 4-byte view-head filter for `run()` over computed vectors.
+    view_prefix: u64,
+    view_mask: u64,
+}
+
+fn prepare_starts_with<E: Units, const AS_STRING: bool>(
+    cx: &SetupCx,
+    args: &Args,
+) -> Result<Prepared, Fault> {
+    let view = args.get(1)?.first::<View>()?;
+    let (prefix, column_head, view_prefix, view_mask) = if view.is_null() {
+        (None, PatternHead::new(0, 0, 0, true, 0, 0), 0u64, 0u64)
+    } else {
+        // SAFETY: the preparation evaluated arg 1 in encoding `E`.
+        let units = unsafe { view.units::<E>() };
+        let mut owned = AcVec::with_capacity_in(units.len(), cx.allocator.clone())?;
+        owned.extend(units.iter().copied())?;
+        let bytes = E::bytes(&owned);
+        let max_prefix = if E::TYPE.tag() == tag::VARCHAR { 6 } else { 4 };
+        let prefix_bytes = bytes.len().min(max_prefix);
+        let mut raw_prefix = [0u8; 8];
+        for (dst, &byte) in raw_prefix.iter_mut().zip(bytes).take(prefix_bytes) {
+            *dst = byte;
+        }
+        let prefix_word = u64::from_le_bytes(raw_prefix);
+        let is_decided = bytes.len() <= max_prefix;
+        let column_head = PatternHead::new(
+            owned.len(),
+            LEN_MASK as usize,
+            prefix_bytes,
+            is_decided,
+            prefix_word,
+            0,
+        );
+        let view_bytes = bytes.len().min(4);
+        let view_mask = ((1u64 << (8 * view_bytes)) - 1) << 32;
+        let view_prefix = (prefix_word << 32) & view_mask;
+        (Some(owned), column_head, view_prefix, view_mask)
+    };
+    Ok(Prepared::new(
+        StartsWithConst::<E, AS_STRING> { prefix, column_head, view_prefix, view_mask },
+        cx.allocator,
+    )?)
+}
+
+impl<E: Units, const AS_STRING: bool> PreparedKernel for StartsWithConst<E, AS_STRING> {
+    type Scratch = DictBitCache;
+
+    fn scratch(&self, allocator: &QdbAllocator) -> KernelResult<DictBitCache> {
+        Ok(DictBitCache::new(allocator.clone()))
+    }
+
+    fn open(
+        &self,
+        scratch: &mut DictBitCache,
+        _services: &crate::kernel::expr::services::Services,
+    ) -> KernelResult<()> {
+        scratch.clear();
+        Ok(())
+    }
+
+    fn renew(&self, scratch: &mut DictBitCache, excess: &mut crate::kernel::lists::Excess) -> bool {
+        scratch.renew(excess)
+    }
+
+    fn run(
+        &self,
+        cx: &mut Cx,
+        args: &Args,
+        _: &mut DictBitCache,
+        out: &mut Vector,
+    ) -> KernelResult<()> {
+        let Some(prefix) = &self.prefix else {
+            return out.set_scalar(0u8);
+        };
+        let min_len = splat(prefix.len() as u64);
+        let view_prefix = splat(self.view_prefix);
+        let view_mask = splat(self.view_mask);
+        let is_short = prefix.len() <= E::PREFIX_UNITS;
+        let prefix_bytes = E::bytes(prefix);
+        map1(
+            cx,
+            args.get(0)?,
+            out,
+            #[inline(always)]
+            |views| {
+                let h = heads(views);
+                let found = !is_null(h)
+                    & lengths(h).simd_ge(min_len)
+                    & (h & view_mask).simd_eq(view_prefix);
+                let bits = found.to_bitmask();
+                if bits == 0 {
+                    return splat(0u8);
+                }
+                let ascii = is_ascii(h).to_bitmask();
+                let open = if !is_short {
+                    bits
+                } else if AS_STRING {
+                    bits & !ascii
+                } else {
+                    0
+                };
+                let bits = settle(
+                    bits,
+                    open,
+                    #[inline(always)]
+                    |lane| {
+                        // SAFETY: `map1` hands over selected rows in encoding `E`.
+                        let text = unsafe { views[lane].units::<E>() };
+                        let ok = is_short
+                            || text
+                                .get(..prefix.len())
+                                .is_some_and(|head| equal_bytes(E::bytes(head), prefix_bytes));
+                        if !ok {
+                            return false;
+                        }
+                        if AS_STRING && ascii >> lane & 1 == 0 {
+                            // SAFETY: `AS_STRING` only resolves for `Utf8` VARCHAR columns.
+                            is_utf8(E::bytes(text))
+                        } else {
+                            true
+                        }
+                    },
+                );
+                boolean(Mask::<i64, _>::from_bitmask(bits & ALL_LANES))
+            },
+        )
+    }
+
+    unsafe fn run_on(
+        &self,
+        desc: &ColumnDesc,
+        column: u32,
+        cx: &mut Cx,
+        cache: &mut DictBitCache,
+        out: &mut Vector,
+    ) -> KernelResult<()> {
+        let Some(prefix) = &self.prefix else {
+            out.set_scalar(0u8)?;
+            // SAFETY: forwarded to the caller.
+            return unsafe { fail_column_errors(desc, column, cx) };
+        };
+        let prefix_len = prefix.len();
+        let prefix_bytes = E::bytes(prefix);
+        // SAFETY: forwarded to the caller.
+        unsafe {
+            load_pattern_matches_cached::<E, AS_STRING>(
+                desc,
+                column,
+                cx,
+                self.column_head,
+                #[inline(always)]
+                |text, _| {
+                    text.get(..prefix_len)
+                        .is_some_and(|head| equal_bytes(E::bytes(head), prefix_bytes))
+                },
+                #[inline(always)]
+                |text| is_utf8(E::bytes(text)),
+                Some(cache),
+                out,
+            )
+        }
+    }
 }
 
 /// `Chars.startsWith` and `Utf8s.startsWith`; NULL starts with nothing, and

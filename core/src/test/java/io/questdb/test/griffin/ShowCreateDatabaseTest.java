@@ -36,7 +36,6 @@ import io.questdb.cairo.TableToken;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
-import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.griffin.PlanSink;
@@ -232,6 +231,13 @@ public class ShowCreateDatabaseTest extends AbstractCairoTest {
             execute("create table foo (ts timestamp, s symbol) timestamp(ts) partition by year bypass wal");
             assertQuery("SHOW CREATE DATABASE")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------------------
+                            | Id | Operation     | Table                | Workers |
+                            -------------------------------------------------------
+                            |  0 | Function Scan | show_create_database |       1 |
+                            -------------------------------------------------------
+                            """)
                     .assertsPlan("show_create_database\n");
         });
     }

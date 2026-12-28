@@ -40,6 +40,7 @@ import io.questdb.griffin.ExpiryPolicyParser;
 import io.questdb.griffin.ExpressionParser;
 import io.questdb.griffin.FunctionInstantiator;
 import io.questdb.griffin.FunctionParser;
+import io.questdb.griffin.HintArguments;
 import io.questdb.griffin.PostOrderTreeTraversalAlgo;
 import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
@@ -67,13 +68,13 @@ import io.questdb.griffin.plan.logical.GroupingPlan;
 import io.questdb.griffin.plan.logical.HorizonJoinPlan;
 import io.questdb.griffin.plan.logical.JoinInput;
 import io.questdb.griffin.plan.logical.JoinKind;
-import io.questdb.griffin.plan.logical.JoinOrderHints;
 import io.questdb.griffin.plan.logical.JoinPlan;
 import io.questdb.griffin.plan.logical.LatestByPlan;
 import io.questdb.griffin.plan.logical.LimitPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
+import io.questdb.griffin.plan.logical.PlanHints;
 import io.questdb.griffin.plan.logical.PlanNodePools;
 import io.questdb.griffin.plan.logical.PlanReadIds;
 import io.questdb.griffin.plan.logical.PlanTable;
@@ -154,7 +155,7 @@ public final class SqlBinder implements Mutable {
             OutputSchema emptySchema,
             PostOrderTreeTraversalAlgo traversalAlgo,
             PlanReadIds planReadIds,
-            JoinOrderHints joinOrderHints,
+            PlanHints planHints,
             CompilerTemporaries temporaries
     ) {
         this.configuration = configuration;
@@ -163,7 +164,7 @@ public final class SqlBinder implements Mutable {
         this.hintScopes = new ObjectPool<>(LowerCaseCharSequenceObjHashMap::new, 4, configuration.getSqlModelPoolCapacity());
         this.tmpOutputColumns = temporaries.newIntList();
         this.ctx = new BindContext(subqueryCompiler, functionParser, scopes, sqlNodePool, characterStore, emptySchema, planNodePools, planTables,
-                functionSources, expressionRewriter, functionInstantiator, traversalAlgo, planReadIds, joinOrderHints, temporaries);
+                functionSources, expressionRewriter, functionInstantiator, traversalAlgo, planReadIds, planHints, temporaries);
         this.expiryReadBinder = new ExpiryReadBinder(ctx, this, expiryPolicyParser);
         this.expiryPolicyBinder = new ExpiryPolicyBinder(ctx, this, expiryReadBinder, expiryPolicyParser, statementExpressionBinder);
         this.windowBinder = new WindowBinder(ctx, temporaries);
@@ -691,7 +692,7 @@ public final class SqlBinder implements Mutable {
         return index < 0 ? output.getTimestampColumnId() : output.getColumnId(index);
     }
 
-    private LogicalPlan bindFunctionSource(ExpressionNode expression, SqlExecutionContext executionContext) throws SqlException {
+    private FunctionSourcePlan bindFunctionSource(ExpressionNode expression, SqlExecutionContext executionContext) throws SqlException {
         ctx.addTableNameFunctionObject(expression);
         return ctx.functionSources.bind(expression, ctx.functionBinder, executionContext);
     }
@@ -754,15 +755,22 @@ public final class SqlBinder implements Mutable {
         enterModel(model);
         final BindScope scope = ctx.scope();
         final LowerCaseCharSequenceObjHashMap<CharSequence> previousHints = scope.currentHints;
+        final CharSequence previousQbName = scope.currentQbName;
         try {
             scope.currentHints = mergeHints(model, scope.currentHints);
             if (model.getNestedModel() != null) {
                 scope.currentHints = mergeHints(model.getNestedModel(), scope.currentHints);
             }
+            CharSequence rawQb = model.getHints().get(SqlHints.QB_NAME_HINT);
+            if (rawQb == null && model.getNestedModel() != null) {
+                rawQb = model.getNestedModel().getHints().get(SqlHints.QB_NAME_HINT);
+            }
+            scope.currentQbName = rawQb != null && !rawQb.isEmpty() ? parseBlockName(rawQb) : null;
             return bindQueryBlockWithHints(model, executionContext);
         } finally {
             modelDepth--;
             scope.currentHints = previousHints;
+            scope.currentQbName = previousQbName;
         }
     }
 
@@ -1039,7 +1047,9 @@ public final class SqlBinder implements Mutable {
             return bindQueryBlock(model, executionContext);
         }
         final LogicalPlan show = bindShow(model, executionContext);
+        final CharSequence setOpRfHint = scope.currentHints != null ? scope.currentHints.get(SqlHints.RUNTIME_FILTER_HINT) : null;
         LogicalPlan result = show != null ? show : bindSetOperationBranch(model, 0, executionContext);
+        scope.currentHints = withoutPlanHints(scope.currentHints, model.getHints());
         QueryModel branch = model;
         for (int branchIndex = 1; branch.getUnionModel() != null; branchIndex++) {
             final QueryModel next = branch.getUnionModel();
@@ -1051,6 +1061,7 @@ public final class SqlBinder implements Mutable {
             final SetOperationPlan operation = ctx.planNodes.setOperations.next().of(
                     result, right, setOperationKind(branch.getSetOperationType()), branch.getModelPosition(), next.getModelPosition(), !isContinuingUnion
             );
+            operation.setRuntimeFilterHint(setOpRfHint);
             SetOperationBinder.resolveTypes(ctx, operation, tmpOutputColumns);
             for (int i = 0, n = tmpOutputColumns.size(); i < n; i++) {
                 operation.getOutput().add(ctx.planNodes.nextColumnId(), result.getOutput().getColumnName(i), tmpOutputColumns.getQuick(i), result.getOutput().isVisible(i));
@@ -1116,7 +1127,10 @@ public final class SqlBinder implements Mutable {
             temporalJoinBinder.validateTimestampOffsetUnit(source, ctx.functionFactoryCache);
             return bindTimestamp(bindQuery(source.getNestedModel(), executionContext), source);
         } else if (source.getTableNameExpr() != null && source.getTableNameExpr().type == ExpressionNode.FUNCTION) {
-            return bindTimestamp(bindFunctionSource(source.getTableNameExpr(), executionContext), source);
+            final FunctionSourcePlan functionSource = bindFunctionSource(source.getTableNameExpr(), executionContext);
+            functionSource.setBindingAlias(sourceAlias(source));
+            functionSource.setQbName(ctx.scope().currentQbName);
+            return bindTimestamp(functionSource, source);
         } else {
             final ExpressionNode tableName = source.getTableNameExpr();
             if (tableName == null || tableName.type != ExpressionNode.LITERAL) {
@@ -1136,7 +1150,7 @@ public final class SqlBinder implements Mutable {
                         tableName.precedence, tableName.position);
                 // the name stays a dependency of a view: a table that takes it later replaces the function
                 ctx.addNamedObject(name);
-                final LogicalPlan functionSource;
+                final FunctionSourcePlan functionSource;
                 try {
                     functionSource = bindFunctionSource(call, executionContext);
                 } catch (SqlException e) {
@@ -1145,6 +1159,8 @@ public final class SqlBinder implements Mutable {
                     }
                     throw SqlException.tableDoesNotExist(tableName.position, name);
                 }
+                functionSource.setBindingAlias(sourceAlias(source));
+                functionSource.setQbName(ctx.scope().currentQbName);
                 return bindTimestamp(functionSource, source);
             }
             if (source.isUpdate()) {
@@ -1355,6 +1371,77 @@ public final class SqlBinder implements Mutable {
         return true;
     }
 
+    private void declarePlanHints(LowerCaseCharSequenceObjHashMap<CharSequence> own, @Nullable LowerCaseCharSequenceObjHashMap<CharSequence> inherited) {
+        final PlanHints planHints = ctx.planHints;
+        declareTablesHint(SqlHints.LEADING_HINT, own, inherited);
+        declareTablesHint(SqlHints.PLACE_GROUP_BY_HINT, own, inherited);
+        final int window = own.keyIndex(SqlHints.USE_WINDOW_HINT);
+        if (window < 0) {
+            final CharSequence hint = own.valueAt(window);
+            final CharSequence override = inherited != null ? inherited.get(SqlHints.USE_WINDOW_HINT) : null;
+            if (hint == null || hint.isEmpty()) {
+                planHints.declare(SqlHints.USE_WINDOW_HINT, hint, hint, override, "it names no sub-query");
+            } else {
+                final HintArguments names = ctx.hintArguments.of(hint);
+                while (names.next() != HintArguments.Token.END) {
+                    planHints.declare(SqlHints.USE_WINDOW_HINT, hint, names.getName(), override, "no join reads a sub-query of that name");
+                }
+            }
+        }
+        final int runtimeFilter = own.keyIndex(SqlHints.RUNTIME_FILTER_HINT);
+        if (runtimeFilter < 0) {
+            final CharSequence hint = own.valueAt(runtimeFilter);
+            final CharSequence override = inherited != null ? inherited.get(SqlHints.RUNTIME_FILTER_HINT) : null;
+            if (hint == null || hint.isEmpty()) {
+                planHints.declare(SqlHints.RUNTIME_FILTER_HINT, hint, hint, override, PlanHints.RF_NO_ELIGIBLE_JOIN);
+            } else {
+                final HintArguments args = ctx.hintArguments.of(hint);
+                HintArguments.Token token;
+                while ((token = args.next()) != HintArguments.Token.END) {
+                    if (token == HintArguments.Token.OPEN) {
+                        final int itemLo = args.getPosition() - 1;
+                        final HintArguments.Token first = args.next();
+                        final HintArguments.Token second = args.next();
+                        final HintArguments.Token close = args.next();
+                        assert first == HintArguments.Token.NAME && second == HintArguments.Token.NAME && close == HintArguments.Token.CLOSE;
+                        planHints.declare(SqlHints.RUNTIME_FILTER_HINT, hint, hint.subSequence(itemLo, args.getPosition()), override,
+                                PlanHints.RF_UNMATCHED_TARGET);
+                    } else {
+                        assert token == HintArguments.Token.NAME;
+                        planHints.declare(SqlHints.RUNTIME_FILTER_HINT, hint, args.getName(), override, PlanHints.RF_UNMATCHED_TARGET);
+                    }
+                }
+            }
+        }
+        final int parallel = own.keyIndex(SqlHints.PARALLEL_HINT);
+        if (parallel < 0) {
+            planHints.declareParallel(own.valueAt(parallel));
+        }
+        final int queryEngine = own.keyIndex(SqlHints.QUERY_ENGINE_HINT);
+        if (queryEngine < 0) {
+            planHints.declareQueryEngine(own.valueAt(queryEngine));
+        }
+        final int readMode = own.keyIndex(SqlHints.READ_MODE_HINT);
+        if (readMode < 0) {
+            planHints.declareReadMode(own.valueAt(readMode));
+        }
+    }
+
+    /**
+     * Declares the hint {@code name}, if the SELECT has it, whose arguments are the names of the inputs of one join.
+     */
+    private void declareTablesHint(
+            String name,
+            LowerCaseCharSequenceObjHashMap<CharSequence> own,
+            @Nullable LowerCaseCharSequenceObjHashMap<CharSequence> inherited
+    ) {
+        final int index = own.keyIndex(name);
+        if (index < 0) {
+            final CharSequence hint = own.valueAt(index);
+            ctx.planHints.declare(name, hint, hint, inherited != null ? inherited.get(name) : null, "no join has a different input for each name");
+        }
+    }
+
     /**
      * Enters {@code model}, a sub-query or query block one level below the current model, rejecting a level past
      * {@link #maxModelDepth} at the model.
@@ -1390,14 +1477,15 @@ public final class SqlBinder implements Mutable {
         if (model.isCteModel()) {
             inherited = null;
         }
+        final ObjList<CharSequence> ignored = model.getIgnoredHints();
+        for (int i = 0, n = ignored.size(); i < n; i++) {
+            ctx.planHints.addNote(ignored.getQuick(i));
+        }
         final LowerCaseCharSequenceObjHashMap<CharSequence> own = model.getHints();
         if (own.size() == 0) {
             return inherited;
         }
-        final int joinOrder = own.keyIndex(SqlHints.JOIN_ORDER_HINT);
-        if (joinOrder < 0) {
-            ctx.joinOrderHints.declare(own.valueAt(joinOrder), inherited != null ? inherited.get(SqlHints.JOIN_ORDER_HINT) : null);
-        }
+        declarePlanHints(own, inherited);
         final LowerCaseCharSequenceObjHashMap<CharSequence> merged = hintScopes.next();
         merged.putAll(own);
         if (inherited != null) {
@@ -1405,6 +1493,14 @@ public final class SqlBinder implements Mutable {
             merged.putAll(inherited);
         }
         return merged;
+    }
+
+    private CharSequence parseBlockName(CharSequence rawQb) {
+        final HintArguments blockName = ctx.hintArguments.of(rawQb);
+        blockName.next();
+        final CharacterStoreEntry entry = ctx.characterStore.newEntry();
+        entry.put(blockName.getTableSource(), blockName.getTableLo(), blockName.getTableHi());
+        return entry.toImmutable();
     }
 
     private OutputSchema projectionReferenceScope(OutputSchema source, CharSequence sourceAlias) {
@@ -1614,6 +1710,29 @@ public final class SqlBinder implements Mutable {
         return windowBinder.hasWindowProjectionReferences(model, source) ? projectionReferenceScope(ctx.windowBindingScope(source), sourceAlias) : null;
     }
 
+    /**
+     * The hints around the branches of a set operation after the first one, whose {@code own} hints apply to every
+     * branch but for its plan hints, which name its own tables.
+     */
+    private LowerCaseCharSequenceObjHashMap<CharSequence> withoutPlanHints(
+            @Nullable LowerCaseCharSequenceObjHashMap<CharSequence> hints,
+            LowerCaseCharSequenceObjHashMap<CharSequence> own
+    ) {
+        LowerCaseCharSequenceObjHashMap<CharSequence> remaining = hints;
+        for (int i = 0, n = own.getKeyCount(); i < n; i++) {
+            final CharSequence hint = own.getKey(i);
+            // a hint of a SELECT around the set operation replaces that of the first branch
+            if (hint != null && SqlHints.isPlanHint(hint) && hints.get(hint) == own.get(hint)) {
+                if (remaining == hints) {
+                    remaining = hintScopes.next();
+                    remaining.putAll(hints);
+                }
+                remaining.remove(hint);
+            }
+        }
+        return remaining;
+    }
+
     static boolean isReferenced(ProjectPlan project, int columnId) {
         for (int i = 0, n = project.getExpressions().size(); i < n; i++) {
             if (LogicalPlans.readsColumn(project.getExpressions().getQuick(i), columnId)) {
@@ -1783,6 +1902,8 @@ public final class SqlBinder implements Mutable {
             scan.markRowIdKept();
         }
         scan.setHints(scanHints(source, executionContext));
+        scan.setBindingAlias(sourceAlias(source));
+        scan.setQbName(ctx.scope().currentQbName);
         final ExpressionNode view = effectiveViewExpr(source);
         if (view != null) {
             // SqlParser.compileViewQuery() stamps the name of every view it expands with the definition it expanded

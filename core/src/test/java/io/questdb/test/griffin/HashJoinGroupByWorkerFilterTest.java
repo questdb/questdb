@@ -37,6 +37,7 @@ import io.questdb.griffin.engine.table.ClonedFunction;
 import io.questdb.mp.WorkerPoolMode;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cairo.Overrides;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.Nullable;
@@ -122,6 +123,7 @@ public class HashJoinGroupByWorkerFilterTest extends AbstractCairoTest {
     @Before
     public void setUp() {
         super.setUp();
+        Overrides.assumeLegacyEngine("Tests legacy AsyncHashJoinGroupByAtom per-worker ClonedFunction build filters");
         HashJoinBuildMode.PARALLEL.applyProperties(node1.getConfigurationOverrides());
     }
 

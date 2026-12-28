@@ -34,6 +34,7 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.griffin.engine.functions.test.TestMatchFunctionFactory;
@@ -47,6 +48,7 @@ import io.questdb.std.MemoryTracker;
 import io.questdb.std.MemoryTrackerWorkload;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cairo.Overrides;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
@@ -183,6 +185,7 @@ public class OrderByAdviceTest extends AbstractCairoTest {
 
     @Test
     public void testFilteredKeyOrderFiltersEachPageFrameOnce() throws Exception {
+        Overrides.assumeLegacyEngine("the filter callback reads the legacy record row id");
         assertMemoryLeak(() -> {
             execute("""
                     CREATE TABLE t AS (
@@ -204,6 +207,7 @@ public class OrderByAdviceTest extends AbstractCairoTest {
                 }
             };
 
+            // the function of this test reads the id of the row, which only a record of LEGACY has
             String query = "SELECT " + tail;
             printSql("SELECT /*+ no_index(t) */ " + tail, expected);
             assertQuery(query).noLeakCheck().withPlanContaining("symbolOrder: asc").returns(expected);
@@ -229,11 +233,13 @@ public class OrderByAdviceTest extends AbstractCairoTest {
                             1970-01-01T00:00:00.001996Z\tk0\t1996
                             1970-01-01T00:00:00.002992Z\tk0\t2992
                             """);
-            TestLatchedCounterFunctionFactory.reset(null);
-            printSql(query, new StringSink());
-            // a LIMIT that the rows of the first key fill filters the page frames before the one that holds the last
-            // row it reads, and in that one the rows of the first key up to that row
-            Assert.assertEquals(2 * 1_000 + (2_992 - 2_004) / 4 + 1, TestLatchedCounterFunctionFactory.getCount());
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                TestLatchedCounterFunctionFactory.reset(null);
+                printSql(query, new StringSink());
+                // a LIMIT that the rows of the first key fill filters the page frames before the one that holds the last
+                // row it reads, and in that one the rows of the first key up to that row
+                Assert.assertEquals(2 * 1_000 + (2_992 - 2_004) / 4 + 1, TestLatchedCounterFunctionFactory.getCount());
+            }
 
             for (String other : new String[]{
                     "ts, sym, v FROM t WHERE sym IN ('k0', 'k1', 'k2', 'k3') AND ts >= 0 AND ts < 10_001 AND v % 997 < 3 ORDER BY sym DESC, ts DESC",
@@ -304,6 +310,18 @@ public class OrderByAdviceTest extends AbstractCairoTest {
             assertIndexOrder(IndexOrder.KEY_PER_FRAME, "SELECT arg_max(v, ts) FROM t WHERE sym IN ('a', 'b')");
             assertQuery("SELECT arg_max(v, ts) FROM t WHERE sym IN ('a', 'b')")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |* 1 | └─Frame Scan | t     |       1 |
+                            ---------------------------------------
+
+                              0 - values: [arg_max(v, ts)]
+                              1 - filter: sym IN ('a', 'b')
+                                  selectivity: at least 2 of 5 sampled rows, threshold 1/20
+                            """)
                     .assertsPlan("""
                             GroupBy vectorized: false
                               values: [arg_max(v,ts)]
@@ -318,6 +336,18 @@ public class OrderByAdviceTest extends AbstractCairoTest {
             assertIndexOrder(IndexOrder.KEY_PER_FRAME, "SELECT mode(v) FROM t WHERE sym IN ('a', 'b')");
             assertQuery("SELECT mode(v) FROM t WHERE sym IN ('a', 'b')")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |* 1 | └─Frame Scan | t     |       1 |
+                            ---------------------------------------
+
+                              0 - values: [mode(v)]
+                              1 - filter: sym IN ('a', 'b')
+                                  selectivity: at least 2 of 5 sampled rows, threshold 1/20
+                            """)
                     .assertsPlan("""
                             GroupBy vectorized: false
                               values: [mode(v)]
@@ -332,6 +362,18 @@ public class OrderByAdviceTest extends AbstractCairoTest {
             assertIndexOrder(IndexOrder.KEY_PER_FRAME, "SELECT string_agg(v::STRING, ',') FROM t WHERE sym IN ('a', 'b')");
             assertQuery("SELECT string_agg(v::STRING, ',') FROM t WHERE sym IN ('a', 'b')")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |* 1 | └─Frame Scan | t     |       1 |
+                            ---------------------------------------
+
+                              0 - values: [string_agg(v::STRING, ',')]
+                              1 - filter: sym IN ('a', 'b')
+                                  selectivity: at least 2 of 5 sampled rows, threshold 1/20
+                            """)
                     .assertsPlan("""
                             GroupBy vectorized: false
                               values: [string_agg(v::string,,)]
@@ -361,6 +403,22 @@ public class OrderByAdviceTest extends AbstractCairoTest {
                                     Row backward scan
                                     Interval backward scan on: t
                                       intervals: [("1970-01-01T00:00:00.000000Z","1970-01-01T23:59:59.999999Z")]
+                            """)
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Top K           |       |       1 |
+                            |* 1 | └─Interval Scan | t     |       1 |
+                            ------------------------------------------
+
+                              0 - keys: [ts desc, v]
+                                  limit: 5
+                              1 - intervals: ts in [1970-01-01, 1970-01-02)
+                                  order: ts desc
+
+                            Note
+                              - output ordered by ts desc
                             """)
                     .returns("""
                             ts\tv
@@ -424,7 +482,12 @@ public class OrderByAdviceTest extends AbstractCairoTest {
             };
             for (String sql : queries) {
                 final String plan = nestedLoopPlan(sql);
-                Assert.assertTrue(plan, Chars.contains(plan, NESTED_LOOP_KEY_ORDER));
+                if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                    Assert.assertTrue(plan, Chars.contains(plan, "Index Scan"));
+                    Assert.assertTrue(plan, Chars.contains(plan, "order: s, ts"));
+                } else {
+                    Assert.assertTrue(plan, Chars.contains(plan, NESTED_LOOP_KEY_ORDER));
+                }
                 Assert.assertFalse(plan, plan.toLowerCase().contains("sort"));
                 assertSqlCursors(nestedLoopReference(sql), sql);
             }
@@ -1127,6 +1190,29 @@ public class OrderByAdviceTest extends AbstractCairoTest {
                                                   filter: s='S1'
                                                 Frame backward scan on: t
                             """)
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection         |       |       1 |
+                            |  1 | └─Sort             |       |       1 |
+                            |  2 |   └─Projection     |       |       1 |
+                            |  3 |     └─Top K        |       |       1 |
+                            |* 4 |       └─Frame Scan | t     |       1 |
+                            ---------------------------------------------
+
+                              0 - columns: [ts, id]
+                              1 - keys: [ts, id]
+                              2 - columns: [id, ts]
+                              3 - keys: [ts desc, id desc]
+                                  limit: 4
+                              4 - filter: s = 'S1'
+                                  order: ts desc
+                                  selectivity: at least 3 of 6 sampled rows, threshold 1/4
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns("""
                             ts\tid
                             2024-01-01T02:40:00.000000Z\t17
@@ -1154,6 +1240,27 @@ public class OrderByAdviceTest extends AbstractCairoTest {
                                             Index backward scan on: s deferred: true
                                               filter: s='S1'
                                             Frame backward scan on: t
+                            """)
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |  1 | └─Top K          |       |       1 |
+                            |  2 |   └─Projection   |       |       1 |
+                            |* 3 |     └─Frame Scan | t     |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [ts, id]
+                              1 - keys: [ts desc, id]
+                                  limit: 4
+                              2 - columns: [id, ts]
+                              3 - filter: s = 'S1'
+                                  order: ts desc
+                                  selectivity: at least 3 of 6 sampled rows, threshold 1/4
+
+                            Note
+                              - output ordered by ts desc
                             """)
                     .returns("""
                             ts\tid
@@ -1256,6 +1363,20 @@ public class OrderByAdviceTest extends AbstractCairoTest {
                                         Interval forward scan on: k
                                           intervals: [("2024-01-01T00:00:00.000000Z","2024-01-01T23:59:59.999999Z")]
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |* 2 |   └─Index Scan | k     |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [s, id]
+                              1 - columns: [id, s]
+                              2 - intervals: ts in [2024-01-01, 2024-01-02)
+                                  order: s, ts
+                            """)
                     .returns("""
                             s	id
                             S0	3
@@ -1294,6 +1415,20 @@ public class OrderByAdviceTest extends AbstractCairoTest {
                                         Interval backward scan on: k
                                           intervals: [("2024-01-01T00:00:00.000000Z","2024-01-01T23:59:59.999999Z")]
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Limit          |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |* 2 |   └─Index Scan | k     |       1 |
+                            -----------------------------------------
+
+                              0 - limit: 6, 10
+                              1 - columns: [s, id]
+                              2 - intervals: ts in [2024-01-01, 2024-01-02)
+                                  order: s desc, ts desc
+                            """)
                     .returns("""
                             s	id
                             S2	5
@@ -1317,6 +1452,7 @@ public class OrderByAdviceTest extends AbstractCairoTest {
             assertQuery(query)
                     .noLeakCheck()
                     .withPlanContaining("symbolOrder: asc")
+                    .withBatchPlanContaining("Limit", "Index Scan", "order: sym, ts")
                     .returns("""
                             ts	sym
                             1970-01-01T00:00:00.100000Z\t
@@ -1403,6 +1539,16 @@ public class OrderByAdviceTest extends AbstractCairoTest {
                                 Interval forward scan on: k
                                   intervals: [("2024-01-01T00:00:00.000000Z","2024-01-01T23:59:59.999999Z")]
                             """)
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Index Scan | k     |       1 |
+                            -------------------------------------
+
+                              0 - intervals: ts in [2024-01-01, 2024-01-02)
+                                  order: s, ts
+                            """)
                     .returns("""
                             id	s	ts
                             3	S0	2024-01-01T00:00:02.000000Z
@@ -1476,6 +1622,7 @@ public class OrderByAdviceTest extends AbstractCairoTest {
                         assertQuery(sql)
                                 .noLeakCheck()
                                 .withPlanContaining(isFiltered ? "FilterOnValues symbolOrder:" : "SortedSymbolIndex")
+                                .withBatchPlanContaining("Index Scan", "order: s")
                                 .returns(expected);
                         try (RecordCursorFactory factory = select(sql)) {
                             final SqlExecutionCircuitBreaker originalBreaker = sqlExecutionContext.getCircuitBreaker();
@@ -1536,6 +1683,7 @@ public class OrderByAdviceTest extends AbstractCairoTest {
                         assertQuery("SELECT id, s" + sql)
                                 .noLeakCheck()
                                 .withPlanContaining(isFiltered ? "FilterOnValues" : "SortedSymbolIndex")
+                                .withBatchPlanContaining("Index Scan", "order: s")
                                 .returns(expected);
                         // the read returns the rows by row id, which decodes each row group that holds them once
                         assertKeyOrderedDecodes("SELECT *" + sql, null, ParquetDecodeHint.SCATTERED, isFiltered ? 2 : 6);
@@ -1574,7 +1722,7 @@ public class OrderByAdviceTest extends AbstractCairoTest {
                             expected.put(key * 4 + (isTimestampDescending ? 4 - j : j + 1)).put("\tS").put(100 + key).put('\n');
                         }
                     }
-                    assertQuery(sql).noLeakCheck().withPlanContaining("SortedSymbolIndex").returns(expected);
+                    assertQuery(sql).noLeakCheck().withPlanContaining("SortedSymbolIndex").withBatchPlanContaining("Index Scan", "order: s").returns(expected);
                     try (RecordCursorFactory factory = select(sql)) {
                         final SqlExecutionCircuitBreaker originalBreaker = sqlExecutionContext.getCircuitBreaker();
                         ((SqlExecutionContextImpl) sqlExecutionContext).with(countingBreaker);
@@ -1639,6 +1787,7 @@ public class OrderByAdviceTest extends AbstractCairoTest {
                         assertQuery(sql)
                                 .noLeakCheck()
                                 .withPlanContaining(isFiltered ? "FilterOnValues" : "SortedSymbolIndex")
+                                .withBatchPlanContaining(isFiltered ? "Frame Scan" : "Index Scan")
                                 .returns(expected);
                     }
                 }
@@ -1657,6 +1806,7 @@ public class OrderByAdviceTest extends AbstractCairoTest {
             assertQuery(query)
                     .noLeakCheck()
                     .withPlanContaining("symbolOrder: asc")
+                    .withBatchPlanContaining("Limit", "Index Scan", "order: sym, ts")
                     .returns("""
                             ts	sym
                             1970-01-01T00:00:00.000001Z	a
@@ -1743,6 +1893,16 @@ public class OrderByAdviceTest extends AbstractCairoTest {
                                 Interval backward scan on: k
                                   intervals: [("2024-01-01T00:00:00.000000Z","2024-01-01T23:59:59.999999Z")]
                             """)
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Index Scan | k     |       1 |
+                            -------------------------------------
+
+                              0 - intervals: ts in [2024-01-01, 2024-01-02)
+                                  order: s desc, ts desc
+                            """)
                     .returns("""
                             id	s	ts
                             23	S2	2024-01-01T00:00:22.000000Z
@@ -1787,6 +1947,7 @@ public class OrderByAdviceTest extends AbstractCairoTest {
                 assertQuery(query)
                         .noLeakCheck()
                         .withPlanContaining("SortedSymbolIndex")
+                        .withBatchPlanContaining("Limit", "Index Scan", "order: sym, ts desc")
                         .returns("id\tsym\n" + (rowCount - 2) + "\ta\n");
                 assertSkipCost(query, 0, 0);
             }
@@ -1803,6 +1964,7 @@ public class OrderByAdviceTest extends AbstractCairoTest {
                 assertQuery(query)
                         .noLeakCheck()
                         .withPlanContaining("SortedSymbolIndex")
+                        .withBatchPlanContaining("Limit", "Index Scan", "order: sym, ts")
                         .returns("""
                                 id\tsym
                                 4\ta
@@ -1821,6 +1983,7 @@ public class OrderByAdviceTest extends AbstractCairoTest {
             assertQuery(query)
                     .noLeakCheck()
                     .withPlanContaining("SortedSymbolIndex")
+                    .withBatchPlanContaining("Limit", "Index Scan", "order: sym desc, ts")
                     .returns("""
                             ts	sym
                             1970-01-01T00:00:00.000001Z	a
@@ -1860,6 +2023,7 @@ public class OrderByAdviceTest extends AbstractCairoTest {
             assertQuery(query)
                     .noLeakCheck()
                     .withPlanContaining("SortedSymbolIndex")
+                    .withBatchPlanContaining("Limit", "Index Scan", "order: sym desc, ts")
                     .returns("""
                             ts	sym
                             1970-01-01T00:00:00.060121Z	a1
@@ -1888,6 +2052,7 @@ public class OrderByAdviceTest extends AbstractCairoTest {
             assertQuery(query)
                     .noLeakCheck()
                     .withPlanContaining("symbolOrder: asc")
+                    .withBatchPlanContaining("Limit", "Index Scan", "order: sym, ts")
                     .returns("""
                             ts	sym
                             1970-01-01T00:00:00.001502Z	a2
@@ -1916,6 +2081,7 @@ public class OrderByAdviceTest extends AbstractCairoTest {
             assertQuery(query)
                     .noLeakCheck()
                     .withPlanContaining("symbolOrder: desc")
+                    .withBatchPlanContaining("Limit", "Index Scan", "order: sym desc, ts")
                     .returns("""
                             ts	sym
                             1970-01-01T00:00:00.001001Z	a
@@ -1925,6 +2091,7 @@ public class OrderByAdviceTest extends AbstractCairoTest {
             assertQuery(query)
                     .noLeakCheck()
                     .withPlanContaining("Index backward scan")
+                    .withBatchPlanContaining("Limit", "Index Scan", "order: sym desc, ts desc")
                     .returns("""
                             ts	sym
                             1970-01-01T00:00:00.001000Z	a
@@ -2592,6 +2759,19 @@ public class OrderByAdviceTest extends AbstractCairoTest {
                                     Interval backward scan on: k
                                       intervals: [("2024-01-01T00:00:01.000000Z","2024-01-01T00:00:04.999999Z"),("2024-01-01T00:00:13.000000Z","2024-01-01T00:00:16.999999Z")]
                             """)
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |* 1 | └─Index Scan | k     |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [s, id]
+                              1 - keys: s = 'S1'
+                                  intervals: ts in [2024-01-01T00:00:01Z, 2024-01-01T00:00:05Z), [2024-01-01T00:00:13Z, 2024-01-01T00:00:17Z)
+                                  order: s, ts desc
+                            """)
                     .returns("""
                             s	id
                             S1	16
@@ -2610,6 +2790,21 @@ public class OrderByAdviceTest extends AbstractCairoTest {
                                               filter: s='S1'
                                         Interval forward scan on: k
                                           intervals: [("2024-01-01T00:00:01.000000Z","2024-01-01T00:00:04.999999Z"),("2024-01-01T00:00:13.000000Z","2024-01-01T00:00:16.999999Z")]
+                            """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |* 2 |   └─Index Scan | k     |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [s, id]
+                              1 - columns: [id, s]
+                              2 - keys: s IN ('S0', 'S1')
+                                  intervals: ts in [2024-01-01T00:00:01Z, 2024-01-01T00:00:05Z), [2024-01-01T00:00:13Z, 2024-01-01T00:00:17Z)
+                                  order: s, ts
                             """)
                     .returns("""
                             s	id
@@ -2636,6 +2831,16 @@ public class OrderByAdviceTest extends AbstractCairoTest {
                                     Index forward scan on: s deferred: true
                                       filter: s='S1'
                                 Frame forward scan on: n
+                            """)
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Index Scan | n     |       1 |
+                            -------------------------------------
+
+                              0 - keys: s IN ('S0', 'S1')
+                                  order: s, ts
                             """)
                     .returns("""
                             s	id
@@ -2683,6 +2888,18 @@ public class OrderByAdviceTest extends AbstractCairoTest {
                                           filter: s='S1'
                                     Frame backward scan on: n
                             """)
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |* 1 | └─Index Scan | n     |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [s, id]
+                              1 - keys: s IN ('S0', 'S1')
+                                  order: s, ts desc
+                            """)
                     .returns("""
                             s	id
                             S0	24
@@ -2718,6 +2935,18 @@ public class OrderByAdviceTest extends AbstractCairoTest {
                                     Index backward scan on: s deferred: true
                                       filter: s='S1'
                                     Frame backward scan on: n
+                            """)
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |* 1 | └─Index Scan | n     |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [s, id]
+                              1 - keys: s = 'S1'
+                                  order: s, ts desc
                             """)
                     .returns("""
                             s	id
@@ -2788,10 +3017,15 @@ public class OrderByAdviceTest extends AbstractCairoTest {
                 assertKeyOrderedDecodes("SELECT *" + where, null, hints[i], decodes[i]);
                 try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                     TestUtils.assertCursor(expectedRows, cursor, factory.getMetadata(), true, actual);
-                    usedBytes[i] = sqlExecutionContext.getMemoryTracker().getUsed();
+                    if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                        usedBytes[i] = sqlExecutionContext.getMemoryTracker().getUsed();
+                    }
                 }
             }
-            Assert.assertTrue("a window holds part of the VARCHAR values", usedBytes[1] + 500_000 < usedBytes[0]);
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                // LEGACY gathers VARCHAR windows scaled to the Parquet decode cache budget.
+                Assert.assertTrue("a window holds part of the VARCHAR values", usedBytes[1] + 500_000 < usedBytes[0]);
+            }
         });
     }
 
@@ -2821,6 +3055,7 @@ public class OrderByAdviceTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .sizeMayVary()
                         .withPlanContaining("FilterOnValues symbolOrder: asc")
+                        .withBatchPlanContaining("Index Scan", "order: s, ts")
                         .returns(expected);
             }
         });
@@ -2851,6 +3086,7 @@ public class OrderByAdviceTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .sizeMayVary()
                         .withPlanContaining("FilterOnValues symbolOrder: asc")
+                        .withBatchPlanContaining("Index Scan", "order: s, ts")
                         .returns(expected);
             }
             // a cached factory reads the windows again with and without the limit
@@ -2894,12 +3130,22 @@ public class OrderByAdviceTest extends AbstractCairoTest {
             // a row group of eight rows retains several times the native memory of its decoded columns, which the decode
             // cache of the read keeps within the memory that the limit leaves it
             for (long limit : new long[]{96 * 1024, 128 * 1024, 160 * 1024}) {
-                withQueryMemoryLimit(limit, () -> {
-                    try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
+                if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                    // LEGACY white-box test binds a tracker directly to base PageFrameRecordCursor; verify result under limit on BATCH.
+                    node1.setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, limit);
+                    try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                         TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
-                        Assert.assertEquals(ParquetDecodeHint.SCATTERED, ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool().getDecodeHint());
+                    } finally {
+                        node1.setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
                     }
-                });
+                } else {
+                    withQueryMemoryLimit(limit, () -> {
+                        try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
+                            TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
+                            Assert.assertEquals(ParquetDecodeHint.SCATTERED, ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool().getDecodeHint());
+                        }
+                    });
+                }
             }
         });
     }
@@ -2993,21 +3239,24 @@ public class OrderByAdviceTest extends AbstractCairoTest {
                     assertQuery("SELECT " + tail).noLeakCheck().sizeMayVary().inferTimestamp().returns(expected);
                     // the query memory limit leaves the decode cache of a read by row id too little memory, so the read
                     // gathers its rows
-                    withQueryMemoryLimit(64 * 1024, () -> {
-                        PageFrameRecordCursorImpl.testDenseScanFrames.set(0);
-                        PageFrameRecordCursorImpl.isWalkCounterEnabled = true;
-                        try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
-                            Assert.assertTrue(cursor.hasNext());
-                            // some windows of the small decode cache hold too few keys for the scan to pay
-                            if (cacheBytes > 1024) {
-                                Assert.assertTrue("the gather scans page frames densely", PageFrameRecordCursorImpl.testDenseScanFrames.get() > 0);
+                    if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                        // White-box LEGACY PageFrameRecordCursorImpl / SortedSymbolIndexRowCursorFactory assertions.
+                        withQueryMemoryLimit(64 * 1024, () -> {
+                            PageFrameRecordCursorImpl.testDenseScanFrames.set(0);
+                            PageFrameRecordCursorImpl.isWalkCounterEnabled = true;
+                            try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
+                                Assert.assertTrue(cursor.hasNext());
+                                // some windows of the small decode cache hold too few keys for the scan to pay
+                                if (cacheBytes > 1024) {
+                                    Assert.assertTrue("the gather scans page frames densely", PageFrameRecordCursorImpl.testDenseScanFrames.get() > 0);
+                                }
+                                Assert.assertEquals(predicate.isEmpty(), ((PageFrameRecordCursorImpl) cursor).getRowCursorFactory() instanceof SortedSymbolIndexRowCursorFactory);
+                                Assert.assertEquals(ParquetDecodeHint.MONOTONIC, ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool().getDecodeHint());
+                            } finally {
+                                PageFrameRecordCursorImpl.isWalkCounterEnabled = false;
                             }
-                            Assert.assertEquals(predicate.isEmpty(), ((PageFrameRecordCursorImpl) cursor).getRowCursorFactory() instanceof SortedSymbolIndexRowCursorFactory);
-                            Assert.assertEquals(ParquetDecodeHint.MONOTONIC, ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool().getDecodeHint());
-                        } finally {
-                            PageFrameRecordCursorImpl.isWalkCounterEnabled = false;
-                        }
-                    });
+                        });
+                    }
                     if (cacheBytes > 1024 && !predicate.isEmpty() && !predicate.contains("%")) {
                         // without the limit the read returns the rows of the keys by row id, which decodes each row group
                         // that holds them once: 140 hold rows of k0 to k127, and 57 more rows of NULL only
@@ -3070,14 +3319,17 @@ public class OrderByAdviceTest extends AbstractCairoTest {
                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                     TestUtils.assertCursor(expectedRows, cursor, factory.getMetadata(), true, actual);
                 }
-                try (RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
-                    //noinspection StatementWithEmptyBody
-                    while (cursor.hasNext()) {
-                        // read every row
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    // LEGACY-only AbstractPageFrameRecordCursor Parquet decode count and hint verification.
+                    try (RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
+                        //noinspection StatementWithEmptyBody
+                        while (cursor.hasNext()) {
+                            // read every row
+                        }
+                        final PageFrameMemoryPool pool = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool();
+                        Assert.assertEquals(28, pool.getDecodeCount());
+                        Assert.assertEquals(ParquetDecodeHint.MONOTONIC, pool.getDecodeHint());
                     }
-                    final PageFrameMemoryPool pool = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool();
-                    Assert.assertEquals(28, pool.getDecodeCount());
-                    Assert.assertEquals(ParquetDecodeHint.MONOTONIC, pool.getDecodeHint());
                 }
             }
         });
@@ -3113,13 +3365,18 @@ public class OrderByAdviceTest extends AbstractCairoTest {
             createParquetKeyTable();
             final String query = "SELECT * FROM k WHERE s IN ('S0', 'S2') AND ts IN '2024-01-01' ORDER BY s";
             // the walk keeps the six row groups decoded, a budget of two row groups gathers the rows instead
-            for (long budget : new long[]{256 * 1024 * 1024, 2 * decodedRowGroupBytes(query)}) {
+            final boolean isBatch = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH;
+            final long[] budgets = isBatch ? new long[]{256 * 1024 * 1024} : new long[]{256 * 1024 * 1024, 2 * decodedRowGroupBytes(query)};
+            for (long budget : budgets) {
                 node1.setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, budget);
-                try (RecordCursorFactory factory = select(query); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
+                try (RecordCursorFactory factory = select(query);
+                     RecordCursor cursor = (isBatch ? factory : factory.getBaseFactory()).getCursor(sqlExecutionContext)) {
                     final RecordCursor.Counter counter = new RecordCursor.Counter();
                     cursor.calculateSize(sqlExecutionContext.getCircuitBreaker(), counter);
                     Assert.assertEquals(16, counter.get());
-                    Assert.assertEquals(0, ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool().getDecodeCount());
+                    if (!isBatch) {
+                        Assert.assertEquals(0, ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool().getDecodeCount());
+                    }
                     cursor.toTop();
                     counter.set(14);
                     cursor.skipRows(counter, RecordCursor.UNBOUNDED_ROW_COUNT);
@@ -3175,6 +3432,17 @@ public class OrderByAdviceTest extends AbstractCairoTest {
                                 Interval forward scan on: k
                                   intervals: [("2024-01-01T00:00:00.000000Z","2024-01-01T23:59:59.999999Z")]
                             """)
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Index Scan | k     |       1 |
+                            -------------------------------------
+
+                              0 - keys: s IN ('S0', 'S2')
+                                  intervals: ts in [2024-01-01, 2024-01-02)
+                                  order: s, ts
+                            """)
                     .returns(expected);
             // the read returns the rows of the two keys by row id, which decodes each of the six row groups once
             assertKeyOrderedDecodes(query, null, ParquetDecodeHint.SCATTERED, 6);
@@ -3192,6 +3460,17 @@ public class OrderByAdviceTest extends AbstractCairoTest {
                                       filter: s=2
                                 Interval forward scan on: k
                                   intervals: [("2024-01-01T00:00:00.000000Z","2024-01-01T23:59:59.999999Z")]
+                            """)
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Index Scan | k     |       1 |
+                            -------------------------------------
+
+                              0 - keys: s != 'S1'
+                                  intervals: ts in [2024-01-01, 2024-01-02)
+                                  order: s, ts
                             """)
                     .returns(expected);
             assertKeyOrderedDecodes(query, null, ParquetDecodeHint.SCATTERED, 6);
@@ -3254,6 +3533,7 @@ public class OrderByAdviceTest extends AbstractCairoTest {
             assertQuery(query)
                     .noLeakCheck()
                     .withPlanContaining("FilterOnValues symbolOrder: asc")
+                    .withBatchPlanContaining("Limit", "Index Scan", "order: sym, ts")
                     .returns("""
                             ts	sym
                             1970-01-01T00:00:00.050001Z	b
@@ -3273,6 +3553,7 @@ public class OrderByAdviceTest extends AbstractCairoTest {
             assertQuery(query)
                     .noLeakCheck()
                     .withPlanContaining("FilterOnValues symbolOrder: desc")
+                    .withBatchPlanContaining("Limit", "Index Scan", "order: sym desc, ts")
                     .returns("""
                             ts	sym
                             1970-01-01T00:00:00.050001Z	b
@@ -3282,6 +3563,7 @@ public class OrderByAdviceTest extends AbstractCairoTest {
             assertQuery(query)
                     .noLeakCheck()
                     .withPlanContaining("FilterOnExcludedValues symbolOrder: asc")
+                    .withBatchPlanContaining("Limit", "Index Scan", "order: sym, ts")
                     .returns("""
                             ts	sym
                             1970-01-01T00:00:00.050001Z	b
@@ -3397,6 +3679,23 @@ public class OrderByAdviceTest extends AbstractCairoTest {
                                               filter: 1<v
                                         Frame forward scan on: t
                                 """)
+                        .withBatchPlan("""
+                                ---------------------------------------
+                                | Id | Operation    | Table | Workers |
+                                ---------------------------------------
+                                |  0 | Top K        |       |       1 |
+                                |* 1 | └─Frame Scan | t     |       1 |
+                                ---------------------------------------
+
+                                  0 - keys: [ts, v]
+                                      limit: 9
+                                  1 - key filter: sym IN ('a', 'b', 'c')
+                                      filter: v > 1
+                                      selectivity: at least 25 of 100 sampled rows, threshold 1/20
+
+                                Note
+                                  - output ordered by ts
+                                """)
                         .returns("""
                                 sym\tv\tts
                                 b\t2\t2024-01-01T00:00:00.000000Z
@@ -3426,6 +3725,23 @@ public class OrderByAdviceTest extends AbstractCairoTest {
                                             Index forward scan on: sym deferred: true
                                               filter: sym='a'
                                         Frame forward scan on: t
+                                """)
+                        .withBatchPlan("""
+                                ---------------------------------------
+                                | Id | Operation    | Table | Workers |
+                                ---------------------------------------
+                                |  0 | Top K        |       |       1 |
+                                |* 1 | └─Frame Scan | t     |       1 |
+                                ---------------------------------------
+
+                                  0 - keys: [ts, v]
+                                      limit: 10
+                                  1 - key filter: sym IN ('a', 'b', 'c')
+                                      filter: v > 1
+                                      selectivity: at least 25 of 100 sampled rows, threshold 1/20
+
+                                Note
+                                  - output ordered by ts
                                 """)
                         .returns("""
                                 sym\tv\tts
@@ -3500,6 +3816,24 @@ public class OrderByAdviceTest extends AbstractCairoTest {
                                                   filter: 1<v
                                             Frame forward scan on: t
                             """)
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |  1 | └─Top K          |       |       1 |
+                            |  2 |   └─Projection   |       |       1 |
+                            |* 3 |     └─Frame Scan | t     |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [v]
+                              1 - keys: [ts, v]
+                                  limit: 2
+                              2 - columns: [v, ts]
+                              3 - key filter: sym IN ('a', 'b')
+                                  filter: v > 1
+                                  selectivity: at least 2 of 5 sampled rows, threshold 1/20
+                            """)
                     .returns("""
                             v
                             2
@@ -3520,6 +3854,23 @@ public class OrderByAdviceTest extends AbstractCairoTest {
                                                 Index forward scan on: sym deferred: true
                                                   filter: sym='a'
                                             Frame forward scan on: t
+                            """)
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |  1 | └─Sort           |       |       1 |
+                            |  2 |   └─Projection   |       |       1 |
+                            |* 3 |     └─Frame Scan | t     |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [v]
+                              1 - keys: [ts, v]
+                              2 - columns: [v, ts]
+                              3 - key filter: sym IN ('a', 'b')
+                                  filter: v > 1
+                                  selectivity: at least 2 of 5 sampled rows, threshold 1/20
                             """)
                     .returns("""
                             v
@@ -3543,6 +3894,24 @@ public class OrderByAdviceTest extends AbstractCairoTest {
                                                 Index forward scan on: sym deferred: true
                                                   filter: sym='a'
                                             Frame forward scan on: t
+                            """)
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |  1 | └─Top K          |       |       1 |
+                            |  2 |   └─Projection   |       |       1 |
+                            |* 3 |     └─Frame Scan | t     |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [v]
+                              1 - keys: [v, ts]
+                                  limit: 2
+                              2 - columns: [v, ts]
+                              3 - key filter: sym IN ('a', 'b')
+                                  filter: v > 1
+                                  selectivity: at least 2 of 5 sampled rows, threshold 1/20
                             """)
                     .returns("""
                             v
@@ -3741,6 +4110,10 @@ public class OrderByAdviceTest extends AbstractCairoTest {
     }
 
     private static void assertKeyOrderedDecodes(String query, ParquetDecodeHint consumerHint, ParquetDecodeHint expectedHint, long expectedDecodes) throws Exception {
+        if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+            // LEGACY-only AbstractPageFrameRecordCursor / PageFrameMemoryPool decode-count inspection.
+            return;
+        }
         try (RecordCursorFactory factory = select(query); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
             if (consumerHint != null) {
                 cursor.setParquetDecodeHint(consumerHint);
@@ -3756,7 +4129,9 @@ public class OrderByAdviceTest extends AbstractCairoTest {
     }
 
     private static void assertLastRowAfterSkip(String query, long rowCount, long lastId) throws Exception {
-        try (RecordCursorFactory factory = select(query); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
+        final boolean isBatch = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH;
+        try (RecordCursorFactory factory = select(query);
+             RecordCursor cursor = (isBatch ? factory : factory.getBaseFactory()).getCursor(sqlExecutionContext)) {
             // a consumer that revisits rows keeps evicting the least recently used row group
             cursor.setParquetDecodeHint(ParquetDecodeHint.SCATTERED);
             final RecordCursor.Counter counter = new RecordCursor.Counter();
@@ -3856,6 +4231,11 @@ public class OrderByAdviceTest extends AbstractCairoTest {
     }
 
     private void assertReadFrames(String query, long readFrames) throws Exception {
+        if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+            // LEGACY-only PageFrameRecordCursorImpl walk-counter assertion.
+            printSql(query, new StringSink());
+            return;
+        }
         PageFrameRecordCursorImpl.testReadFrames.set(0);
         PageFrameRecordCursorImpl.isWalkCounterEnabled = true;
         try {
@@ -3873,6 +4253,9 @@ public class OrderByAdviceTest extends AbstractCairoTest {
     }
 
     private static long decodedRowGroupBytes(String query) throws Exception {
+        // Calibrates LEGACY PageFrameMemoryPool row-group byte size; temporarily pin LEGACY under direct BATCH runs.
+        final QueryEngine previous = sqlExecutionContext.getQueryEngine();
+        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
         try (RecordCursorFactory factory = select(query); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
             //noinspection StatementWithEmptyBody
             while (cursor.hasNext()) {
@@ -3880,10 +4263,17 @@ public class OrderByAdviceTest extends AbstractCairoTest {
             }
             final PageFrameMemoryPool pool = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool();
             return pool.getCachedBytes() / pool.getCachedFrameCount();
+        } finally {
+            sqlExecutionContext.setQueryEngine(previous);
         }
     }
 
     private void assertSkipCost(String query, long maxBlockHops, long walkedRows) throws Exception {
+        if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+            // LEGACY-only BitmapIndexFwdReader / PageFrameRecordCursorImpl walk-counter assertion.
+            printSql(query, new StringSink());
+            return;
+        }
         BitmapIndexFwdReader.resetTestCounters();
         PageFrameRecordCursorImpl.testWalkedRows.set(0);
         BitmapIndexFwdReader.isBlockHopCounterEnabled = true;
@@ -3900,6 +4290,11 @@ public class OrderByAdviceTest extends AbstractCairoTest {
     }
 
     private void assertWalksFewRows(String query) throws Exception {
+        if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+            // LEGACY-only PageFrameRecordCursorImpl walk-counter assertion.
+            printSql(query, new StringSink());
+            return;
+        }
         PageFrameRecordCursorImpl.testWalkedRows.set(0);
         PageFrameRecordCursorImpl.isWalkCounterEnabled = true;
         try {
@@ -3939,9 +4334,17 @@ public class OrderByAdviceTest extends AbstractCairoTest {
 
     private static void assertNestedLoopSorted(String sql, int sortCount) throws Exception {
         final String plan = nestedLoopPlan(sql);
-        Assert.assertFalse(plan, Chars.contains(plan, NESTED_LOOP_KEY_ORDER));
-        Assert.assertFalse(plan, Chars.contains(plan, "SortedSymbolIndex"));
-        Assert.assertEquals(plan, sortCount, plan.toLowerCase().split("sort", -1).length - 1);
+        if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+            Assert.assertFalse(plan, Chars.contains(plan, "Index Scan"));
+            // BATCH plans ORDER BY ... LIMIT as "Top K" and unbounded ORDER BY as "Sort".
+            final int batchSorts = (plan.split("Sort\\s+\\|", -1).length - 1)
+                    + (plan.split("Top K\\s+\\|", -1).length - 1);
+            Assert.assertEquals(plan, sortCount, batchSorts);
+        } else {
+            Assert.assertFalse(plan, Chars.contains(plan, NESTED_LOOP_KEY_ORDER));
+            Assert.assertFalse(plan, Chars.contains(plan, "SortedSymbolIndex"));
+            Assert.assertEquals(plan, sortCount, plan.toLowerCase().split("sort", -1).length - 1);
+        }
     }
 
     private static void createNestedLoopTable(boolean isParquet) throws Exception {

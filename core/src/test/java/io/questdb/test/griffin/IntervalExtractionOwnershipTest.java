@@ -27,6 +27,7 @@ package io.questdb.test.griffin;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.TextPlanSink;
 import io.questdb.std.Misc;
@@ -115,10 +116,21 @@ public class IntervalExtractionOwnershipTest extends AbstractCairoTest {
         assertPredicates(new String[]{"ts = owned_long($1) AND ts > '2020-01-03' AND ts < '2020-01-02'"}, (fixture, compiler, sql) -> {
             fixture.reset();
             try (RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
-                assertIntervalScan(factory);
+                // BATCH folds contradictory literal timestamp bounds straight into Empty Scan.
+                if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                    final TextPlanSink plan = new TextPlanSink();
+                    plan.of(factory, sqlExecutionContext);
+                    TestUtils.assertContains(plan.getSink(), "Empty Scan");
+                } else {
+                    assertIntervalScan(factory);
+                }
                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                     Assert.assertFalse(cursor.hasNext());
                 }
+            }
+            if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                // BATCH folds contradictory literal intervals into Empty Scan before instantiating owned_long($1).
+                return;
             }
             fixture.assertAllClosedOnce();
             fixture.assertLongInstantiationFaultSweep(compiler, sqlExecutionContext, sql);
@@ -153,7 +165,11 @@ public class IntervalExtractionOwnershipTest extends AbstractCairoTest {
     private static void assertIntervalScan(RecordCursorFactory factory) {
         final TextPlanSink plan = new TextPlanSink();
         plan.of(factory, sqlExecutionContext);
-        TestUtils.assertContains(plan.getSink(), "Interval forward scan");
+        // BATCH renders interval-pruned scans as "Interval Scan" rather than LEGACY "Interval forward scan".
+        TestUtils.assertContains(
+                plan.getSink(),
+                sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH ? "Interval Scan" : "Interval forward scan"
+        );
     }
 
     /**

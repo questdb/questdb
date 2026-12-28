@@ -64,6 +64,19 @@ public class IndexReloadTest extends AbstractCairoTest {
             // assert plan to ensure we're using index lookup
             assertQuery("select * from test_table where code = 'MLLEOYPHR' and ts in '2023-01-01T01'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation  | Table      | Workers |
+                            ------------------------------------------
+                            |* 0 | Index Scan | test_table |       1 |
+                            ------------------------------------------
+
+                              0 - keys: code = 'MLLEOYPHR'
+                                  intervals: ts in [2023-01-01T01:00:00Z, 2023-01-01T02:00:00Z)
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             DeferredSingleSymbolFilterPageFrame
                                 Index forward scan on: code deferred: true
@@ -209,6 +222,19 @@ public class IndexReloadTest extends AbstractCairoTest {
             // assert plan to ensure we're using index lookup
             assertQuery("select * from test_table where code = 'MLLEOYPHR' and ts in '2023-01-01T01'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation  | Table      | Workers |
+                            ------------------------------------------
+                            |* 0 | Index Scan | test_table |       1 |
+                            ------------------------------------------
+
+                              0 - keys: code = 'MLLEOYPHR'
+                                  intervals: ts in [2023-01-01T01:00:00Z, 2023-01-01T02:00:00Z)
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             DeferredSingleSymbolFilterPageFrame
                                 Index forward scan on: code deferred: true

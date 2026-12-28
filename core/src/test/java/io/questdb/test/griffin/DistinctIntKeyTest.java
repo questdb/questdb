@@ -32,6 +32,7 @@ import io.questdb.std.Files;
 import io.questdb.std.RostiAllocFacadeImpl;
 import io.questdb.std.str.Path;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cairo.Overrides;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
@@ -40,6 +41,7 @@ public class DistinctIntKeyTest extends AbstractCairoTest {
 
     @Test
     public void testDistinctFailAllocRosti() throws Exception {
+        Overrides.assumeLegacyEngine("Hooks legacy RostiAllocFacade; BATCH uses native Rust hash group-by");
         // fail Rosti instance #3
         int workerCount = 4;
         int failInstance = 3;

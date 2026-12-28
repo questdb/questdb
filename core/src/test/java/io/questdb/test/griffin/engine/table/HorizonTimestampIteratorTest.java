@@ -28,6 +28,7 @@ import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.engine.table.HorizonTimestampIterator;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
@@ -153,11 +154,13 @@ public class HorizonTimestampIteratorTest extends AbstractCairoTest {
     }
 
     private static void assertIteratorMatchesBruteForce(long[] offsets) throws Exception {
-        try (
-                RecordCursorFactory factory = select("master");
-                RecordCursor cursor = factory.getCursor(sqlExecutionContext);
-                HorizonTimestampIterator iterator = new HorizonTimestampIterator(offsets)
-        ) {
+        // HorizonTimestampIterator relies on legacy table-scan cursor.getRecordB() and rowId navigation.
+        withQueryEngine(QueryEngine.LEGACY, () -> {
+            try (
+                    RecordCursorFactory factory = select("master");
+                    RecordCursor cursor = factory.getCursor(sqlExecutionContext);
+                    HorizonTimestampIterator iterator = new HorizonTimestampIterator(offsets)
+            ) {
             final int timestampIndex = factory.getMetadata().getTimestampIndex();
             final LongList rowIdList = new LongList();
             final LongList timestampList = new LongList();
@@ -200,7 +203,8 @@ public class HorizonTimestampIteratorTest extends AbstractCairoTest {
                     Assert.assertEquals("pass " + pass + ", offset index " + k, rowCount, countByOffset[k]);
                 }
             }
-        }
+            }
+        });
     }
 
     private static void createMaster() throws Exception {

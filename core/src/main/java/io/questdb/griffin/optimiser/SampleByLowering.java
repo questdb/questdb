@@ -96,10 +96,12 @@ final class SampleByLowering implements OptimiserPass {
      * cursor computes the clause, see {@link GroupingPlan#isSampleByCursorRequired()}, and over a source other than a
      * table read that does not declare its timestamp, or that the clause bounds or fills, where the input designates
      * the timestamp and the cursor steps through the stride. The cursor keeps the order and the timestamp it publishes
-     * to the consumers above it, and streams. Grouping sets group over the bucket, since each set repeats the rows.
+     * to the consumers above it, and streams. Grouping sets group over the bucket, since each set repeats the rows, and
+     * so does a SAMPLE BY whose rows have no order that its engine relies on, see
+     * {@link GroupingPlan#isSampleByOrderDeclared()}.
      */
     static boolean isCursor(GroupingPlan sampleBy) {
-        return !sampleBy.hasGroupingSets() && (sampleBy.isSampleByCursorRequired() || !sampleBy.hasSampleByTableInput()
+        return !sampleBy.hasGroupingSets() && (sampleBy.isSampleByCursorRequired() || !sampleBy.isSampleByOrderDeclared() && !sampleBy.hasSampleByTableInput()
                 && sampleBy.hasSampleByDesignatedInput() && sampleBy.hasSampleBySteppableStride()
                 && (!sampleBy.hasSampleByTimestampDeclaration() || sampleBy.hasSampleByRange() || sampleBy.hasSampleByFill()));
     }
@@ -126,6 +128,9 @@ final class SampleByLowering implements OptimiserPass {
     }
 
     private LogicalPlan lower(LogicalPlan plan) {
+        if (context.isBatch() && plan instanceof GroupingPlan grouping && grouping.isSampleBy()) {
+            grouping.setSampleByOrderDeclared(TimeOrder.isDeclared(grouping.getChild()));
+        }
         return switch (plan) {
             case SampleByPlan sample -> isCursor(sample) ? lowerToCursor(sample) : lowerToAggregate(sample);
             case SortPlan sort when sort.isSampleByBucketOrder() && sampledGrouping(sort) instanceof SampleByPlan ->

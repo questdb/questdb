@@ -31,7 +31,9 @@
 //! `regex-automata` ([`automaton`]) run the patterns that need no backtracking,
 //! in time linear in the text. [`matcher`] picks one for each text: a test
 //! starts with the automaton, and a replacement, which needs the places of the
-//! groups, with the machine, until a text takes it too many steps.
+//! groups, with the machine, until a text takes it too many steps. The machine has a short
+//! way through the patterns that need no stack ([`direct`]). Both read the runs of a pattern
+//! a vector at a time ([`scan`]).
 //!
 //! The pattern compiles once, see [`crate::kernel::expr::prepared`]. What that
 //! allocates comes from the standard library's allocator, and counts to the
@@ -44,10 +46,12 @@ pub(crate) mod syntax;
 
 mod automaton;
 mod blocks;
+mod direct;
 mod grapheme;
 mod machine;
 pub(crate) mod matcher;
 mod program;
+mod scan;
 mod set;
 #[cfg(test)]
 mod tests;

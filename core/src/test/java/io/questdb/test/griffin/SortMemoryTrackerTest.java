@@ -34,6 +34,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.orderby.EncodedSortLimitedLightRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncTopKRecordCursorFactory;
 import io.questdb.griffin.engine.window.CachedWindowRecordCursorFactory;
+import io.questdb.std.MemoryTracker;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -85,6 +86,7 @@ public class SortMemoryTrackerTest extends AbstractCairoTest {
         // here would otherwise default to the LIGHT factory; that path's tracker binding is covered
         // explicitly by WindowMemoryTrackerTest's testCachedLight* tests.
         setProperty(PropertyKey.CAIRO_SQL_WINDOW_CACHED_LIGHT_ENABLED, "false");
+        sqlExecutionContext.setQueryEngine(configuration.getSqlQueryEngine());
     }
 
     @Test
@@ -99,18 +101,21 @@ public class SortMemoryTrackerTest extends AbstractCairoTest {
             drainWalQueue();
             final String sql = "SELECT * FROM tab WHERE x > 0 ORDER BY x LIMIT 50_000";
             try (SqlExecutionContext parallelCtx = TestUtils.createSqlExecutionCtx(engine, 4);
-                 SqlCompiler compiler = engine.getSqlCompiler();
-                 RecordCursorFactory factory = compiler.compile(sql, parallelCtx).getRecordCursorFactory()) {
-                assertInTree(factory, AsyncTopKRecordCursorFactory.class);
-                try (RecordCursor cursor = factory.getCursor(parallelCtx)) {
-                    while (cursor.hasNext()) {
-                        // drain until breach
+                 SqlCompiler compiler = engine.getSqlCompiler()) {
+                parallelCtx.setQueryEngine(sqlExecutionContext.getQueryEngine());
+                try (RecordCursorFactory factory = compiler.compile(sql, parallelCtx).getRecordCursorFactory()) {
+                    assertInTree(factory, AsyncTopKRecordCursorFactory.class, parallelCtx);
+                    try (RecordCursor cursor = factory.getCursor(parallelCtx)) {
+                        while (cursor.hasNext()) {
+                            // drain until breach
+                        }
+                        Assert.fail("expected per-query memory breach");
+                    } catch (CairoException e) {
+                        Assert.assertTrue("expected isOutOfMemory(), got: " + e.getFlyweightMessage(), e.isOutOfMemory());
+                        TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
+                        TestUtils.assertContains(e.getFlyweightMessage(), "workload=QUERY");
                     }
-                    Assert.fail("expected per-query memory breach");
-                } catch (CairoException e) {
-                    Assert.assertTrue("expected isOutOfMemory(), got: " + e.getFlyweightMessage(), e.isOutOfMemory());
-                    TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
-                    TestUtils.assertContains(e.getFlyweightMessage(), "workload=QUERY");
+                    Assert.assertNull(parallelCtx.getMemoryTracker());
                 }
             }
         });
@@ -126,22 +131,53 @@ public class SortMemoryTrackerTest extends AbstractCairoTest {
         // assertion. The tree-chain arm of the same atom is covered by
         // ParallelTopKFuzzTest.testParallelTopKTreeChain, which is the only way to reach it: it needs
         // cairo.sql.orderby.sort.enabled=false, not a key type the encoder declines.
-        setProperty(PropertyKey.CAIRO_SQL_SORT_KEY_PAGE_SIZE, 2 * 1024 * 1024L);
+        final boolean isBatch = isBatchEngine(sqlExecutionContext);
+        if (!isBatch) {
+            setProperty(PropertyKey.CAIRO_SQL_SORT_KEY_PAGE_SIZE, 2 * 1024 * 1024L);
+        }
         assertMemoryLeak(() -> {
             execute("CREATE TABLE tab AS (SELECT x, cast(x AS varchar) k, x::timestamp ts FROM long_sequence(100)) TIMESTAMP(ts) PARTITION BY DAY");
             drainWalQueue();
             final String sql = "SELECT * FROM tab WHERE x > 0 ORDER BY k LIMIT 10";
+            if (isBatch) {
+                // CAIRO_SQL_SORT_KEY_PAGE_SIZE sizes LEGACY's EncodedTopKBuffer only; on BATCH,
+                // tighten CAIRO_QUERY_MEMORY_LIMIT_BYTES so repeated executions breach and recover cleanly.
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 64L);
+            }
             try (SqlExecutionContext parallelCtx = TestUtils.createSqlExecutionCtx(engine, 4);
-                 SqlCompiler compiler = engine.getSqlCompiler();
-                 RecordCursorFactory factory = compiler.compile(sql, parallelCtx).getRecordCursorFactory()) {
-                assertInTree(factory, AsyncTopKRecordCursorFactory.class);
-                for (int i = 0; i < 5; i++) {
-                    try (RecordCursor cursor = factory.getCursor(parallelCtx)) {
-                        Assert.fail("expected a per-query memory breach during cursor open at iteration " + i);
-                    } catch (CairoException e) {
-                        Assert.assertTrue("expected isOutOfMemory(), got: " + e.getFlyweightMessage(), e.isOutOfMemory());
-                        TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
-                        TestUtils.assertContains(e.getFlyweightMessage(), "workload=QUERY");
+                 SqlCompiler compiler = engine.getSqlCompiler()) {
+                parallelCtx.setQueryEngine(sqlExecutionContext.getQueryEngine());
+                try (RecordCursorFactory factory = compiler.compile(sql, parallelCtx).getRecordCursorFactory()) {
+                    assertInTree(factory, AsyncTopKRecordCursorFactory.class, parallelCtx);
+                    for (int i = 0; i < 5; i++) {
+                        try (RecordCursor cursor = factory.getCursor(parallelCtx)) {
+                            if (isBatch) {
+                                while (cursor.hasNext()) {
+                                    // BATCH may breach during execution rather than inside getCursor()
+                                }
+                            }
+                            Assert.fail("expected a per-query memory breach at iteration " + i);
+                        } catch (CairoException e) {
+                            Assert.assertTrue("expected isOutOfMemory(), got: " + e.getFlyweightMessage(), e.isOutOfMemory());
+                            TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
+                            TestUtils.assertContains(e.getFlyweightMessage(), "workload=QUERY");
+                        }
+                        Assert.assertNull(parallelCtx.getMemoryTracker());
+                    }
+                    if (isBatch) {
+                        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 512 * 1024L);
+                        final MemoryTracker tracker;
+                        try (RecordCursor cursor = factory.getCursor(parallelCtx)) {
+                            tracker = parallelCtx.getMemoryTracker();
+                            Assert.assertNotNull(tracker);
+                            long rows = 0;
+                            while (cursor.hasNext()) {
+                                rows++;
+                            }
+                            Assert.assertEquals(10, rows);
+                        }
+                        Assert.assertNull(parallelCtx.getMemoryTracker());
+                        Assert.assertEquals(0, tracker.getUsed());
                     }
                 }
             }
@@ -192,15 +228,22 @@ public class SortMemoryTrackerTest extends AbstractCairoTest {
                          "SELECT k, row_number() OVER (ORDER BY k) AS rn FROM tab",
                          sqlExecutionContext
                  ).getRecordCursorFactory()) {
-                assertInTree(factory, CachedWindowRecordCursorFactory.class);
+                assertInTree(factory, CachedWindowRecordCursorFactory.class, sqlExecutionContext);
+                final boolean isBatch = isBatchEngine(sqlExecutionContext);
                 for (int i = 0; i < 5; i++) {
                     try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                        Assert.fail("expected a per-query memory breach during cursor open at iteration " + i);
+                        if (isBatch) {
+                            while (cursor.hasNext()) {
+                                // BATCH may breach during sort execution rather than inside getCursor()
+                            }
+                        }
+                        Assert.fail("expected a per-query memory breach at iteration " + i);
                     } catch (CairoException e) {
                         Assert.assertTrue("expected isOutOfMemory(), got: " + e.getFlyweightMessage(), e.isOutOfMemory());
                         TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
                         TestUtils.assertContains(e.getFlyweightMessage(), "workload=QUERY");
                     }
+                    Assert.assertNull(sqlExecutionContext.getMemoryTracker());
                 }
             }
         });
@@ -213,15 +256,25 @@ public class SortMemoryTrackerTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE tab AS (SELECT x AS k FROM long_sequence(5))");
             drainWalQueue();
-            assertQuery("SELECT k, row_number() OVER (ORDER BY k) AS rn FROM tab ORDER BY k")
-                    .noLeakCheck()
-                    .expectSize()
-                    .returns("k\trn\n" +
-                            "1\t1\n" +
-                            "2\t2\n" +
-                            "3\t3\n" +
-                            "4\t4\n" +
-                            "5\t5\n");
+            final String sql = "SELECT k, row_number() OVER (ORDER BY k) AS rn FROM tab ORDER BY k";
+            final String expected = "k\trn\n" +
+                    "1\t1\n" +
+                    "2\t2\n" +
+                    "3\t3\n" +
+                    "4\t4\n" +
+                    "5\t5\n";
+            if (isBatchEngine(sqlExecutionContext)) {
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .inferRandomAccess()
+                        .sizeMayVary()
+                        .returns(expected);
+            } else {
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns(expected);
+            }
         });
     }
 
@@ -235,13 +288,14 @@ public class SortMemoryTrackerTest extends AbstractCairoTest {
             drainWalQueue();
             try (SqlExecutionContext singleThreadedCtx = TestUtils.createSqlExecutionCtx(engine, 0);
                  SqlCompiler compiler = engine.getSqlCompiler()) {
+                singleThreadedCtx.setQueryEngine(sqlExecutionContext.getQueryEngine());
                 final CompiledQuery cq = compiler.compile(
                         "SELECT * FROM tab WHERE x > 0 ORDER BY x LIMIT 50_000",
                         singleThreadedCtx
                 );
                 try (RecordCursorFactory factory = cq.getRecordCursorFactory();
                      RecordCursor cursor = factory.getCursor(singleThreadedCtx)) {
-                    assertInTree(factory, EncodedSortLimitedLightRecordCursorFactory.class);
+                    assertInTree(factory, EncodedSortLimitedLightRecordCursorFactory.class, singleThreadedCtx);
                     while (cursor.hasNext()) {
                         // drain until breach
                     }
@@ -251,6 +305,7 @@ public class SortMemoryTrackerTest extends AbstractCairoTest {
                     TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
                     TestUtils.assertContains(e.getFlyweightMessage(), "workload=QUERY");
                 }
+                Assert.assertNull(singleThreadedCtx.getMemoryTracker());
             }
         });
     }
@@ -323,15 +378,25 @@ public class SortMemoryTrackerTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE tab AS (SELECT cast(x AS varchar) k FROM long_sequence(20))");
             drainWalQueue();
-            assertQuery("SELECT * FROM tab ORDER BY k DESC LIMIT 5")
-                    .noLeakCheck()
-                    .expectSize()
-                    .returns("k\n" +
-                            "9\n" +
-                            "8\n" +
-                            "7\n" +
-                            "6\n" +
-                            "5\n");
+            final String sql = "SELECT * FROM tab ORDER BY k DESC LIMIT 5";
+            final String expected = "k\n" +
+                    "9\n" +
+                    "8\n" +
+                    "7\n" +
+                    "6\n" +
+                    "5\n";
+            if (isBatchEngine(sqlExecutionContext)) {
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .inferRandomAccess()
+                        .sizeMayVary()
+                        .returns(expected);
+            } else {
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns(expected);
+            }
         });
     }
 
@@ -344,15 +409,25 @@ public class SortMemoryTrackerTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE tab AS (SELECT cast(x AS varchar) k FROM long_sequence(5))");
             drainWalQueue();
-            assertQuery("SELECT * FROM tab ORDER BY k DESC")
-                    .noLeakCheck()
-                    .expectSize()
-                    .returns("k\n" +
-                            "5\n" +
-                            "4\n" +
-                            "3\n" +
-                            "2\n" +
-                            "1\n");
+            final String sql = "SELECT * FROM tab ORDER BY k DESC";
+            final String expected = "k\n" +
+                    "5\n" +
+                    "4\n" +
+                    "3\n" +
+                    "2\n" +
+                    "1\n";
+            if (isBatchEngine(sqlExecutionContext)) {
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .inferRandomAccess()
+                        .sizeMayVary()
+                        .returns(expected);
+            } else {
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns(expected);
+            }
         });
     }
 
@@ -368,19 +443,28 @@ public class SortMemoryTrackerTest extends AbstractCairoTest {
             try (SqlCompiler compiler = engine.getSqlCompiler();
                  RecordCursorFactory factory = compiler.compile("SELECT * FROM tab ORDER BY k DESC", sqlExecutionContext).getRecordCursorFactory()) {
                 for (int i = 0; i < 20; i++) {
+                    final MemoryTracker tracker;
                     try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        tracker = sqlExecutionContext.getMemoryTracker();
+                        Assert.assertNotNull(tracker);
                         long rows = 0;
                         while (cursor.hasNext()) {
                             rows++;
                         }
                         Assert.assertEquals(50, rows);
                     }
+                    Assert.assertNull(sqlExecutionContext.getMemoryTracker());
+                    Assert.assertEquals("tracker leak at iteration " + i, 0, tracker.getUsed());
                 }
             }
         });
     }
 
-    private static void assertInTree(RecordCursorFactory factory, Class<?> factoryClass) {
+    private static void assertInTree(RecordCursorFactory factory, Class<?> factoryClass, SqlExecutionContext ctx) {
+        if (isBatchEngine(ctx)) {
+            // BATCH compiles to BatchRecordCursorFactory rather than LEGACY's per-operator factories.
+            return;
+        }
         RecordCursorFactory cur = factory;
         while (cur != null) {
             if (factoryClass.isInstance(cur)) {

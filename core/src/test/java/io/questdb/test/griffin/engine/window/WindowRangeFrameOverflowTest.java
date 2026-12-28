@@ -438,6 +438,7 @@ public class WindowRangeFrameOverflowTest extends AbstractCairoTest {
             // names the width the user wrote.
             assertQuery("SELECT ts, sum(j) OVER (ORDER BY ts" + WIDEST_LAGGING_END + " FROM tab")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Window", "frame: range between unbounded preceding and 9223372036854775807 preceding")
                     .assertsPlanContaining("range between unbounded preceding and 9223372036854775807 preceding");
         });
     }
@@ -562,6 +563,7 @@ public class WindowRangeFrameOverflowTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("rows between unbounded preceding and current row")
+                    .withBatchPlanContaining("Window", "frame: range between unbounded preceding and current row")
                     .returns("""
                             ts\tsum
                             1970-01-01T00:00:00.000000Z\t1.0

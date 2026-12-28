@@ -30,6 +30,7 @@ import io.questdb.cairo.VarcharTypeDriver;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.std.Misc;
+import io.questdb.std.Unsafe;
 import org.jetbrains.annotations.Nullable;
 
 /**
@@ -60,11 +61,11 @@ public final class BatchCopier {
         this.isCopyingRowIds = isCopyingRowIds;
     }
 
-    static BatchCopier forExecution(RecordMetadata metadata) {
+    public static BatchCopier forExecution(RecordMetadata metadata) {
         return new BatchCopier(metadata, false, null);
     }
 
-    static BatchCopier forExecution(RecordMetadata metadata, int[] columns) {
+    public static BatchCopier forExecution(RecordMetadata metadata, int[] columns) {
         return new BatchCopier(metadata, false, columns);
     }
 
@@ -72,15 +73,8 @@ public final class BatchCopier {
      * A copier for one execution whose copies take the values of the rows and leave the row-identity channel behind:
      * for an owner whose readers read no row id of its copies, and whose input defers no projection.
      */
-    static BatchCopier forValues(RecordMetadata metadata) {
+    public static BatchCopier forValues(RecordMetadata metadata) {
         return new BatchCopier(metadata, false, null, false);
-    }
-
-    /**
-     * {@link #forValues(RecordMetadata)} for the columns {@code columns} of {@code metadata}.
-     */
-    static BatchCopier forValues(RecordMetadata metadata, int[] columns) {
-        return new BatchCopier(metadata, false, columns, false);
     }
 
     public void append(BatchView source, int rowLo, int rowHi, BatchView target) {
@@ -127,15 +121,15 @@ public final class BatchCopier {
         target.setRowCount(first + hi - lo);
     }
 
-    int getColumnCount() {
+    public int getColumnCount() {
         return columns == null ? metadata.getColumnCount() : columns.length;
     }
 
-    int getColumnIndex(int index) {
+    public int getColumnIndex(int index) {
         return columns == null ? index : columns[index];
     }
 
-    long fixedRowBytes() {
+    public long fixedRowBytes() {
         long bytes = 0;
         for (int i = 0, n = getColumnCount(); i < n; i++) {
             final int type = metadata.getColumnType(getColumnIndex(i));
@@ -151,17 +145,24 @@ public final class BatchCopier {
     /**
      * The bytes a copy of rows {@code [lo, hi)} of the column takes, its values and their auxiliary entries.
      */
-    static long copyBytes(ColumnView col, int type, int lo, int hi) {
+    public static long copyBytes(ColumnView col, int type, int lo, int hi) {
         if (!ColumnType.isVarSize(type)) {
             return (long) (hi - lo) * ColumnType.sizeOf(type);
         }
         final ColumnTypeDriver driver = ColumnType.getDriver(type);
         long bytes = driver.getAuxVectorSize(hi - lo);
+        final int layout = col.getLayout();
         for (int r = lo; r < hi; r++) {
             final long row = col.mappedRow(r);
-            if (col.getLayout() == ColumnView.LAYOUT_VARCHAR_SLICE) {
+            if (layout == ColumnView.LAYOUT_VARCHAR_SLICE) {
                 final int size = VarcharTypeDriver.getSliceValueSize(col.getAuxAddress(), row);
                 bytes += size > VarcharTypeDriver.VARCHAR_MAX_BYTES_FULLY_INLINED ? size : 0;
+            } else if (layout == ColumnView.LAYOUT_DICT) {
+                final int code = Unsafe.getInt(col.getDataAddress() + (row << 2));
+                if (code >= 0) {
+                    final int size = VarcharTypeDriver.getSliceValueSize(col.getAuxAddress(), code);
+                    bytes += size > VarcharTypeDriver.VARCHAR_MAX_BYTES_FULLY_INLINED ? size : 0;
+                }
             } else {
                 bytes += driver.getDataVectorSize(col.getAuxAddress(), row, row);
             }
@@ -175,25 +176,5 @@ public final class BatchCopier {
             target.getBuffer(i, metadata.getColumnType(i)).clear();
         }
         target.setRowCount(0);
-    }
-
-    /**
-     * Whether every column the copier copies holds values of a fixed size, or none, as a NULL column does: a copy of
-     * rows then takes the same bytes for each, which {@link #reserve} makes room for.
-     */
-    boolean isFixedSize() {
-        return fixedRowBytes() >= 0;
-    }
-
-    /**
-     * Makes room in the columns of {@code target} that the copier copies for {@code rows} rows in all, at once, see
-     * {@link ColumnBuffer#reserve}; the copier copies values of fixed size alone, see {@link #isFixedSize}.
-     */
-    void reserve(BatchView target, long rows) {
-        assert isFixedSize();
-        for (int k = 0, n = getColumnCount(); k < n; k++) {
-            final int i = getColumnIndex(k);
-            target.getBuffer(i, metadata.getColumnType(i)).reserve(rows);
-        }
     }
 }

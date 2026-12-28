@@ -31,6 +31,7 @@ import io.questdb.cairo.sql.BindVariableService;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.std.Numbers;
@@ -137,6 +138,24 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                 assertQuery(sql)
                         .withContext(context)
                         .noLeakCheck()
+                        .withBatchPlan("""
+                                -------------------------------------------
+                                | Id | Operation        | Table | Workers |
+                                -------------------------------------------
+                                |  0 | Group By         |       |       1 |
+                                |* 1 | └─Hash Join      |       |       1 |
+                                |  2 |   ├─Table Scan   | t2    |       1 |
+                                |  3 |   └─Hash Build   |       |       1 |
+                                |* 4 |     └─Table Scan | t0    |       1 |
+                                -------------------------------------------
+
+                                  0 - values: [count()]
+                                  1 - condition: t0.k = t2.k
+                                  4 - filter: t0.sym = $1 AND t0.v > 15
+
+                                Note
+                                  - operation 3 counts matches per key
+                                """)
                         .assertsPlan(FUSED_COUNT_PLAN.formatted("(sym=$0::string and 15<v)"));
                 assertQuery(sql)
                         .withContext(context)
@@ -159,6 +178,26 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                 assertQuery(eqIntSql)
                         .withContext(context)
                         .noLeakCheck()
+                        .withBatchPlan("""
+                                ---------------------------------------------------
+                                | Id | Operation                | Table | Workers |
+                                ---------------------------------------------------
+                                |  0 | Group By                 |       |       1 |
+                                |* 1 | └─Filter                 |       |       1 |
+                                |* 2 |   └─Hash Right Join      |       |       1 |
+                                |* 3 |     ├─Conditional Filter |       |       1 |
+                                |* 4 |     │ ├─Table Scan       | t0    |       1 |
+                                |  5 |     │ └─Table Scan       | t0    |       1 |
+                                |  6 |     └─Hash Build         |       |       1 |
+                                |  7 |       └─Table Scan       | t2    |       1 |
+                                ---------------------------------------------------
+
+                                  0 - values: [count()]
+                                  1 - filter: t0.v = $1
+                                  2 - condition: t0.k = t2.k
+                                  3 - guard: null = $1
+                                  4 - filter: v = $1
+                                """)
                         .assertsPlan(OUTER_COUNT_PLAN.formatted("t0.v=$0::int", "(v=$0::int unless null=$0::int)"));
                 assertQuery(eqIntSql)
                         .withContext(context)
@@ -177,6 +216,27 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                 assertQuery(eqSymSql)
                         .withContext(context)
                         .noLeakCheck()
+                        .withBatchPlan("""
+                                ---------------------------------------------------
+                                | Id | Operation                | Table | Workers |
+                                ---------------------------------------------------
+                                |  0 | Group By                 |       |       1 |
+                                |* 1 | └─Filter                 |       |       1 |
+                                |* 2 |   └─Hash Right Join      |       |       1 |
+                                |* 3 |     ├─Conditional Filter |       |       1 |
+                                |* 4 |     │ ├─Frame Scan       | t0    |       1 |
+                                |  5 |     │ └─Table Scan       | t0    |       1 |
+                                |  6 |     └─Hash Build         |       |       1 |
+                                |  7 |       └─Table Scan       | t2    |       1 |
+                                ---------------------------------------------------
+
+                                  0 - values: [count()]
+                                  1 - filter: t0.sym = $1
+                                  2 - condition: t0.k = t2.k
+                                  3 - guard: null::symbol = $1
+                                  4 - filter: sym = $1
+                                      selectivity: at least 1 of 2 sampled rows, threshold 1/4
+                                """)
                         .assertsPlan(OUTER_COUNT_PLAN.formatted("t0.sym=$0::string", "(sym=$0::string unless null::symbol=$0::string)"));
                 assertQuery(eqSymSql)
                         .withContext(context)
@@ -198,6 +258,7 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                 assertQuery(rangeSql)
                         .withContext(context)
                         .noLeakCheck()
+                        .withBatchPlanContaining("Group By", "Hash Right Join", "Conditional Filter", "Interval Scan")
                         .assertsPlanContaining(
                                 "Async Hash Join Group By",
                                 "Conditional Filter",
@@ -250,6 +311,26 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                 assertQuery(sql)
                         .withContext(context)
                         .noLeakCheck()
+                        .withBatchPlan("""
+                                ---------------------------------------------------
+                                | Id | Operation                | Table | Workers |
+                                ---------------------------------------------------
+                                |  0 | Group By                 |       |       1 |
+                                |* 1 | └─Filter                 |       |       1 |
+                                |* 2 |   └─Hash Right Join      |       |       1 |
+                                |* 3 |     ├─Conditional Filter |       |       1 |
+                                |* 4 |     │ ├─Interval Scan    | t0    |       1 |
+                                |  5 |     │ └─Table Scan       | t0    |       1 |
+                                |  6 |     └─Hash Build         |       |       1 |
+                                |  7 |       └─Table Scan       | t2    |       1 |
+                                ---------------------------------------------------
+
+                                  0 - values: [count(), sum(t2.w), sum(t0.v) AS sum1]
+                                  1 - filter: t0.ts >= timestamp_text_ceil($1, TIMESTAMP) AND t0.ts <= timestamp_text_floor($2, TIMESTAMP)
+                                  2 - condition: t0.k = t2.k
+                                  3 - guard: null::TIMESTAMP >= timestamp_text_ceil($1, TIMESTAMP) AND null::TIMESTAMP <= timestamp_text_floor($2, TIMESTAMP)
+                                  4 - intervals: ts >= timestamp_text_ceil($1, TIMESTAMP) AND ts <= timestamp_text_floor($2, TIMESTAMP)
+                                """)
                         .assertsPlan(guardedIntervalPlan("[count(*),sum(t2.w),sum(t0.v)]", null));
                 assertQuery(sql)
                         .withContext(context)
@@ -273,6 +354,28 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                 assertQuery(onSql)
                         .withContext(context)
                         .noLeakCheck()
+                        .withBatchPlan("""
+                                ---------------------------------------------------
+                                | Id | Operation                | Table | Workers |
+                                ---------------------------------------------------
+                                |  0 | Group By                 |       |       1 |
+                                |* 1 | └─Filter                 |       |       1 |
+                                |* 2 |   └─Hash Right Join      |       |       1 |
+                                |* 3 |     ├─Conditional Filter |       |       1 |
+                                |* 4 |     │ ├─Interval Scan    | t0    |       1 |
+                                |* 5 |     │ └─Table Scan       | t0    |       1 |
+                                |  6 |     └─Hash Build         |       |       1 |
+                                |  7 |       └─Table Scan       | t2    |       1 |
+                                ---------------------------------------------------
+
+                                  0 - values: [count()]
+                                  1 - filter: t0.ts >= timestamp_text_ceil($1, TIMESTAMP) AND t0.ts <= timestamp_text_floor($2, TIMESTAMP)
+                                  2 - condition: t0.k = t2.k
+                                  3 - guard: null::TIMESTAMP >= timestamp_text_ceil($1, TIMESTAMP) AND null::TIMESTAMP <= timestamp_text_floor($2, TIMESTAMP)
+                                  4 - intervals: ts >= timestamp_text_ceil($1, TIMESTAMP) AND ts <= timestamp_text_floor($2, TIMESTAMP)
+                                      filter: v > 15
+                                  5 - filter: t0.v > 15
+                                """)
                         .assertsPlan(guardedIntervalPlan("[count(*)]", "15<v"));
                 assertQuery(onSql)
                         .withContext(context)
@@ -294,6 +397,7 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                 assertQuery(leftSql)
                         .withContext(context)
                         .noLeakCheck()
+                        .withBatchPlanContaining("Group By", "Hash Left Join", "Conditional Filter", "Interval Scan")
                         .assertsPlanContaining("Async Hash Join Group By", "Conditional Filter", "Interval forward scan on: t0");
                 assertQuery(leftSql)
                         .withContext(context)
@@ -324,6 +428,27 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                 assertQuery(residualSql)
                         .withContext(context)
                         .noLeakCheck()
+                        .withBatchPlan("""
+                                ---------------------------------------------------
+                                | Id | Operation                | Table | Workers |
+                                ---------------------------------------------------
+                                |  0 | Group By                 |       |       1 |
+                                |* 1 | └─Filter                 |       |       1 |
+                                |* 2 |   └─Hash Right Join      |       |       1 |
+                                |* 3 |     ├─Conditional Filter |       |       1 |
+                                |* 4 |     │ ├─Interval Scan    | t0    |       1 |
+                                |  5 |     │ └─Table Scan       | t0    |       1 |
+                                |  6 |     └─Hash Build         |       |       1 |
+                                |  7 |       └─Table Scan       | t2    |       1 |
+                                ---------------------------------------------------
+
+                                  0 - values: [count()]
+                                  1 - filter: t0.ts >= timestamp_text_ceil($1, TIMESTAMP) AND t0.v <= $2
+                                  2 - condition: t0.k = t2.k
+                                  3 - guard: null::TIMESTAMP >= timestamp_text_ceil($1, TIMESTAMP) AND null <= $2
+                                  4 - intervals: ts >= timestamp_text_ceil($1, TIMESTAMP)
+                                      filter: v <= $2
+                                """)
                         .assertsPlan(OUTER_COUNT_PLAN.formatted(
                                 "(t0.ts>=$0::string and $1::int>=t0.v)",
                                 "((ts>=$0::string and $1::int>=v) unless (null>=$0::string and $1::int>=null))"
@@ -382,10 +507,12 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                 assertQuery(subquerySql)
                         .withContext(context)
                         .noLeakCheck()
+                        .withBatchPlanContaining("Group By", "Hash Right Join", "Conditional Filter", "Interval Scan", "filter: v > 15")
                         .assertsPlanContaining("Async Hash Join Group By", " unless ", "Frame forward scan on: t0");
                 assertQuery(subquerySql)
                         .withContext(context)
                         .noLeakCheck()
+                        .withBatchPlanContaining("Conditional Filter", "Interval Scan")
                         .assertsPlanNotContaining("Conditional Filter", "Interval forward scan");
                 assertQuery(subquerySql)
                         .withContext(context)
@@ -408,6 +535,26 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                 assertQuery(plainSql)
                         .withContext(context)
                         .noLeakCheck()
+                        .withBatchPlan("""
+                                ---------------------------------------------------
+                                | Id | Operation                | Table | Workers |
+                                ---------------------------------------------------
+                                |  0 | Group By                 |       |       1 |
+                                |* 1 | └─Filter                 |       |       1 |
+                                |* 2 |   └─Hash Right Join      |       |       1 |
+                                |* 3 |     ├─Conditional Filter |       |       1 |
+                                |* 4 |     │ ├─Table Scan       | t3    |       1 |
+                                |  5 |     │ └─Table Scan       | t3    |       1 |
+                                |  6 |     └─Hash Build         |       |       1 |
+                                |  7 |       └─Table Scan       | t2    |       1 |
+                                ---------------------------------------------------
+
+                                  0 - values: [count()]
+                                  1 - filter: t3.ts >= timestamp_text_ceil($1, TIMESTAMP) AND t3.ts <= timestamp_text_floor($2, TIMESTAMP)
+                                  2 - condition: t3.k = t2.k
+                                  3 - guard: null::TIMESTAMP >= timestamp_text_ceil($1, TIMESTAMP) AND null::TIMESTAMP <= timestamp_text_floor($2, TIMESTAMP)
+                                  4 - filter: ts >= timestamp_text_ceil($1, TIMESTAMP) AND ts <= timestamp_text_floor($2, TIMESTAMP)
+                                """)
                         .assertsPlan(OUTER_COUNT_PLAN.replace("t0", "t3").formatted(
                                 "(t3.ts>=$0::string and $1::string>=t3.ts)",
                                 "((ts>=$0::string and $1::string>=ts) unless (null>=$0::string and $1::string>=null))"
@@ -499,10 +646,12 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                 assertQuery(sql)
                         .withContext(context)
                         .noLeakCheck()
+                        .withBatchPlanContaining("Group By", "Hash Right Join", "Conditional Filter", "Frame Scan")
                         .assertsPlanContaining("Conditional Filter", "Index forward scan on: sym");
                 assertQuery(sql)
                         .withContext(context)
                         .noLeakCheck()
+                        .withBatchPlanContaining("Conditional Filter", "Frame Scan")
                         .assertsPlanNotContaining("unless", "Hash Join Group By");
                 assertQuery(sql)
                         .withContext(context)
@@ -533,6 +682,24 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .expectSize()
+                        .withBatchPlan("""
+                                ----------------------------------------------
+                                | Id | Operation           | Table | Workers |
+                                ----------------------------------------------
+                                |  0 | Group By            |       |       1 |
+                                |* 1 | └─Hash Join         |       |       1 |
+                                |  2 |   ├─Table Scan      | t2    |       1 |
+                                |  3 |   └─Hash Build      |       |       1 |
+                                |* 4 |     └─Interval Scan | t0    |       1 |
+                                ----------------------------------------------
+
+                                  0 - values: [count()]
+                                  1 - condition: t0.k = t2.k
+                                  4 - intervals: ts in [2024-01-02, +inf)
+
+                                Note
+                                  - operation 3 counts matches per key
+                                """)
                         .withPlan("""
                                 Hash Join Group By Build Choice
                                   builds: input with fewer rows in its intervals
@@ -583,6 +750,24 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                             .noLeakCheck()
                             .noRandomAccess()
                             .expectSize()
+                            .withBatchPlan("""
+                                    -------------------------------------------
+                                    | Id | Operation        | Table | Workers |
+                                    -------------------------------------------
+                                    |  0 | Group By         |       |       1 |
+                                    |* 1 | └─Hash Join      |       |       1 |
+                                    |  2 |   ├─Table Scan   | t2    |       1 |
+                                    |  3 |   └─Hash Build   |       |       1 |
+                                    |* 4 |     └─Table Scan | t1    |       1 |
+                                    -------------------------------------------
+
+                                      0 - values: [count()]
+                                      1 - condition: t1.k = t2.k
+                                      4 - filter: t1.sym = 'a'
+
+                                    Note
+                                      - operation 3 counts matches per key
+                                    """)
                             .withPlan("""
                                     Async Hash Join Group By workers: 4
                                       logicalJoinType: inner
@@ -631,6 +816,24 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .expectSize()
+                        .withBatchPlan("""
+                                -------------------------------------------
+                                | Id | Operation        | Table | Workers |
+                                -------------------------------------------
+                                |  0 | Group By         |       |       1 |
+                                |* 1 | └─Hash Join      |       |       1 |
+                                |  2 |   ├─Table Scan   | t2    |       1 |
+                                |  3 |   └─Hash Build   |       |       1 |
+                                |* 4 |     └─Table Scan | t1    |       1 |
+                                -------------------------------------------
+
+                                  0 - values: [count()]
+                                  1 - condition: t1.k = t2.k
+                                  4 - filter: t1.v > 15 AND t1.lat * t1.lon < 1.0
+
+                                Note
+                                  - operation 3 counts matches per key
+                                """)
                         .withPlan("""
                                 Async Hash Join Group By workers: 4
                                   logicalJoinType: inner
@@ -657,6 +860,23 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .expectSize()
+                        .withBatchPlan("""
+                                ---------------------------------------------
+                                | Id | Operation          | Table | Workers |
+                                ---------------------------------------------
+                                |  0 | Group By           |       |       1 |
+                                |* 1 | └─Filter           |       |       1 |
+                                |* 2 |   └─Hash Join      |       |       1 |
+                                |  3 |     ├─Table Scan   | t2    |       1 |
+                                |  4 |     └─Hash Build   |       |       1 |
+                                |* 5 |       └─Table Scan | t1    |       1 |
+                                ---------------------------------------------
+
+                                  0 - values: [count()]
+                                  1 - filter: geo_distance_meters(t1.lat, t1.lon, 0.0, 0.0) < 500000
+                                  2 - condition: t1.k = t2.k
+                                  5 - filter: t1.v > 15
+                                """)
                         .withPlan("""
                                 Async Hash Join Group By workers: 4
                                   logicalJoinType: inner
@@ -713,6 +933,25 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                         .withContext(context)
                         .noLeakCheck()
                         .expectSize()
+                        .withBatchPlan("""
+                                ---------------------------------------------
+                                | Id | Operation          | Table | Workers |
+                                ---------------------------------------------
+                                |  0 | Sort               |       |       1 |
+                                |  1 | └─Group By         |       |       1 |
+                                |* 2 |   └─Hash Join      |       |       1 |
+                                |  3 |     ├─Table Scan   | t2    |       1 |
+                                |  4 |     └─Hash Build   |       |       1 |
+                                |* 5 |       └─Table Scan | t0    |       1 |
+                                ---------------------------------------------
+
+                                  0 - keys: [k]
+                                  1 - keys: [t0.k]
+                                      values: [count() AS c, sum(t2.w) AS w]
+                                      groups: by build row where join keys are unique and far apart
+                                  2 - condition: t0.k = t2.k
+                                  5 - filter: t0.sym = 'a'
+                                """)
                         .withPlan("""
                                 Encode sort light
                                   keys: [k]
@@ -753,6 +992,24 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                         .withContext(context)
                         .noLeakCheck()
                         .expectSize()
+                        .withBatchPlan("""
+                                ---------------------------------------------
+                                | Id | Operation          | Table | Workers |
+                                ---------------------------------------------
+                                |  0 | Sort               |       |       1 |
+                                |  1 | └─Group By         |       |       1 |
+                                |* 2 |   └─Hash Join      |       |       1 |
+                                |  3 |     ├─Table Scan   | t2    |       1 |
+                                |  4 |     └─Hash Build   |       |       1 |
+                                |* 5 |       └─Table Scan | t0    |       1 |
+                                ---------------------------------------------
+
+                                  0 - keys: [sym]
+                                  1 - keys: [t0.sym]
+                                      values: [count() AS c, sum(t2.w) AS w]
+                                  2 - condition: t0.k = t2.k
+                                  5 - filter: t0.sym IN ('a', 'b')
+                                """)
                         .withPlan("""
                                 Encode sort light
                                   keys: [sym]
@@ -809,6 +1066,7 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                             .noLeakCheck()
                             .noRandomAccess()
                             .expectSize()
+                            .withBatchPlanContaining("Group By", "Hash Join", isParallelFilter ? "Table Scan" : "Index Scan", "counts matches per key")
                             .withPlanContaining(isParallelFilter ? "buildJitFilter: sym='s1'" : "Index forward scan")
                             .withPlanNotContaining(isParallelFilter ? "Index forward scan" : "Hash Join Group By")
                             .returns("count\n" + countMatches(1) + "\n");
@@ -817,6 +1075,7 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                             .noLeakCheck()
                             .noRandomAccess()
                             .expectSize()
+                            .withBatchPlanContaining("Group By", "Hash Join", isParallelFilter ? "Table Scan" : "Frame Scan", "counts matches per key")
                             .withPlanContaining(isParallelFilter ? "buildJitFilter: sym in [s1,s3]" : "Index forward scan")
                             .withPlanNotContaining(isParallelFilter ? "Index forward scan" : "Hash Join Group By")
                             .returns("count\n" + (countMatches(1) + countMatches(3)) + "\n");
@@ -841,6 +1100,25 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .expectSize()
+                        .withBatchPlan("""
+                                -------------------------------------------
+                                | Id | Operation        | Table | Workers |
+                                -------------------------------------------
+                                |  0 | Group By         |       |       1 |
+                                |* 1 | └─Hash Join      |       |       1 |
+                                |* 2 |   ├─Frame Scan   | t0    |       1 |
+                                |  3 |   └─Hash Build   |       |       1 |
+                                |  4 |     └─Table Scan | t3    |       1 |
+                                -------------------------------------------
+
+                                  0 - values: [count()]
+                                  1 - condition: t0.k = t3.k
+                                  2 - filter: sym = 'a'
+                                      selectivity: at least 1 of 2 sampled rows, threshold 1/4
+
+                                Note
+                                  - operation 3 counts matches per key
+                                """)
                         .withPlan("""
                                 Count
                                     Hash Join Light
@@ -860,6 +1138,25 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .expectSize()
+                        .withBatchPlan("""
+                                -------------------------------------------
+                                | Id | Operation        | Table | Workers |
+                                -------------------------------------------
+                                |  0 | Group By         |       |       1 |
+                                |* 1 | └─Hash Join      |       |       1 |
+                                |  2 |   ├─Table Scan   | t2    |       1 |
+                                |  3 |   └─Hash Build   |       |       1 |
+                                |* 4 |     └─Frame Scan | t0    |       1 |
+                                -------------------------------------------
+
+                                  0 - values: [count()]
+                                  1 - condition: t0.k = t2.k
+                                  4 - filter: sym = 'a'
+                                      selectivity: at least 1 of 2 sampled rows, threshold 1/4
+
+                                Note
+                                  - operation 3 counts matches per key
+                                """)
                         .withPlan("""
                                 Count
                                     Hash Join Light
@@ -904,6 +1201,7 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                         .withContext(context)
                         .noLeakCheck()
                         .expectSize()
+                        .withBatchPlanContaining("Top K", "Group By", "Hash Join", "t0.sym IN ('a', 'b')")
                         .withPlanContaining("Async Hash Join Group By", "buildJitFilter: sym in [a,b]")
                         .withPlanNotContaining("Index forward scan")
                         .returns("""
@@ -915,6 +1213,7 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                         .withContext(context)
                         .noLeakCheck()
                         .expectSize()
+                        .withBatchPlanContaining("Top K", "limit: -1", "Group By", "Hash Join", "t0.sym IN ('a', 'b')")
                         .withPlanContaining("Async Hash Join Group By", "buildJitFilter: sym in [a,b]")
                         .withPlanNotContaining("Index forward scan")
                         .returns("""
@@ -925,6 +1224,7 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                         .withContext(context)
                         .noLeakCheck()
                         .expectSize()
+                        .withBatchPlanContaining("Cached Window", "Group By", "Hash Join", "t0.sym = 'a'")
                         .withPlanContaining("Async Hash Join Group By", "buildJitFilter: sym='a'")
                         .withPlanNotContaining("Index forward scan")
                         .returns("""
@@ -937,6 +1237,7 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .expectSize()
+                        .withBatchPlanContaining("Union All", "Group By", "Hash Join", "t0.sym = 'a'", "t0.sym = 'b'")
                         .withPlanContaining("buildJitFilter: sym='a'", "buildJitFilter: sym='b'")
                         .withPlanNotContaining("Index forward scan")
                         .returns("""
@@ -957,7 +1258,12 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
             try (SqlExecutionContextImpl context = fusedContext()) {
                 final String sql = "SELECT count(*)" + RIGHT_JOIN + " WHERE t0.sym = 'a'";
                 try (RecordCursorFactory factory = engine.select(sql, context)) {
-                    Assert.assertTrue(plan(factory, context).contains("Async Hash Join Group By"));
+                    final String planText = plan(factory, context);
+                    if (!isBatchEngine()) {
+                        Assert.assertTrue(planText.contains("Async Hash Join Group By"));
+                    } else {
+                        Assert.assertTrue(planText, planText.contains("Group By") && planText.contains("Hash Join"));
+                    }
                     Assert.assertEquals(3, count(factory, context));
                     // the new row of t0 matches the row of t2 with k 6, and t0 still holds fewer rows
                     execute("INSERT INTO t0 VALUES (6, 'a', 60, '2024-01-03T01:00')");
@@ -974,6 +1280,7 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .expectSize()
+                        .withBatchPlanContaining("Group By", "Hash Join", "t0.sym = 'a'", "counts matches per key")
                         .withPlanContaining("Async Hash Join Group By", "physicalJoinType: inner", "countStrategy: per key", "buildJitFilter: sym='a'")
                         .withPlanNotContaining("postJoinFilter:")
                         .returns("count\n4\n");
@@ -1120,12 +1427,19 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
         bindVariableService.clear();
         binds[0].assignBindVariables(bindVariableService);
         try (RecordCursorFactory fused = select(sql, context)) {
-            Assert.assertTrue(plan(fused, context).contains("Hash Join Group By"));
+            if (!isBatchEngine()) {
+                // Batch uses separate vectorized Hash Join and Group By operators rather than legacy fused HJGB.
+                Assert.assertTrue(plan(fused, context).contains("Hash Join Group By"));
+            }
             final RecordCursorFactory ordinary;
+            final QueryEngine prevEngine = context.getQueryEngine();
             context.setParallelHashJoinGroupByEnabled(false);
+            // Compare batch against the LEGACY ordinary baseline.
+            context.setQueryEngine(QueryEngine.LEGACY);
             try {
                 ordinary = select(sql, context);
             } finally {
+                context.setQueryEngine(prevEngine);
                 context.setParallelHashJoinGroupByEnabled(true);
             }
             try (ordinary) {
@@ -1133,7 +1447,14 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                 for (BindVariableTestSetter bind : binds) {
                     bindVariableService.clear();
                     bind.assignBindVariables(bindVariableService);
-                    Assert.assertEquals(sql, outcome(ordinary, context), outcome(fused, context));
+                    final String expected;
+                    context.setQueryEngine(QueryEngine.LEGACY);
+                    try {
+                        expected = outcome(ordinary, context);
+                    } finally {
+                        context.setQueryEngine(prevEngine);
+                    }
+                    Assert.assertEquals(sql, expected, outcome(fused, context));
                 }
             }
         }
@@ -1243,6 +1564,7 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                 .noLeakCheck()
                 .noRandomAccess()
                 .expectSize()
+                .withBatchPlanContaining("Group By", "Hash Join", "Table Scan", "counts matches per key")
                 .withPlan(FUSED_COUNT_PLAN.formatted(buildFilter))
                 .returns("count\n" + count + "\n");
     }
@@ -1253,6 +1575,7 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                 .noLeakCheck()
                 .noRandomAccess()
                 .expectSize()
+                .withBatchPlanContaining("Group By", "Hash Join", "Table Scan", "counts matches per key")
                 .withPlanContaining("Hash Join Group By workers: 4", planFragment)
                 .withPlanNotContaining("Index forward scan")
                 .returns("count\n" + count + "\n");
@@ -1264,6 +1587,7 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                 .noLeakCheck()
                 .noRandomAccess()
                 .expectSize()
+                .withBatchPlanContaining("Group By", "Hash Join", "counts matches per key")
                 .withPlanContaining(planFragment)
                 .withPlanNotContaining("Hash Join Group By")
                 .returns("count\n" + count + "\n");
@@ -1273,10 +1597,12 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
         assertQuery(sql)
                 .withContext(context)
                 .noLeakCheck()
+                .withBatchPlanContaining("Group By", "Hash Right Join", "Conditional Filter")
                 .assertsPlanContaining("Hash Right Outer Join", "Conditional Filter", filteredRead, "Frame forward scan on: t0");
         assertQuery(sql)
                 .withContext(context)
                 .noLeakCheck()
+                .withBatchPlanContaining("Conditional Filter")
                 .assertsPlanNotContaining("Hash Join Group By", " unless ");
     }
 }

@@ -83,6 +83,7 @@ public class UserFunctionsTest extends AbstractCairoTest {
                             .withEngine(engine)
                             .withContext(executionContext)
                             .noLeakCheck()
+                            .withBatchPlanContaining("Table Scan", "filter: x > 0 AND current_user() = 'alice' AND session_user() = 'alice'")
                             .assertsPlanContaining("Async");
 
                     try (RecordCursorFactory factory = compiler.compile(filterQuery, executionContext).getRecordCursorFactory()) {
@@ -103,6 +104,7 @@ public class UserFunctionsTest extends AbstractCairoTest {
                             .withEngine(engine)
                             .withContext(executionContext)
                             .noLeakCheck()
+                            .withBatchPlanContaining("Group By", "columns: [current_user(), session_user, count]", "keys: [session_user()]")
                             .assertsPlanContaining("Async");
 
                     try (RecordCursorFactory factory = compiler.compile(groupByQuery, executionContext).getRecordCursorFactory()) {
@@ -135,9 +137,11 @@ public class UserFunctionsTest extends AbstractCairoTest {
             ((SqlExecutionContextImpl) sqlExecutionContext).with(new CountingSecurityContext("UTC"));
             assertQuery(queryPrefix + "current_user()")
                     .noLeakCheck()
+                    .withBatchPlanContaining("timestamp_floor_utc('1h', ts, null, '00:00', current_user())")
                     .assertsPlanContaining("timestamp_floor_utc('1h',ts,null,'00:00',current_user())");
             assertQuery(queryPrefix + "session_user()")
                     .noLeakCheck()
+                    .withBatchPlanContaining("timestamp_floor_utc('1h', ts, null, '00:00', session_user())")
                     .assertsPlanContaining("timestamp_floor_utc('1h',ts,null,'00:00',session_user())");
         });
     }

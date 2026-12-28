@@ -21,52 +21,49 @@
  *  limitations under the License.
  *
  ******************************************************************************/
-//! How a decimal kernel reads its operands, writes its result and records
-//! its failures.
+//! The operands of decimal kernels: the integers a kernel computes in, the
+//! storages of decimals, and the narrowest integer for the digits of some
+//! operands.
 //!
-//! A kernel computes in one of three classes, the narrowest that holds every
-//! value it computes: 64-bit integers, [`LANES`] rows at a time through
-//! [`lanes1`], [`lanes2`] and [`lanes3`]; or `i128` or [`I256`], in the loops
-//! of [`vectors`] or row by row through [`rows`]. In each class NULL is the
-//! smallest value, whatever NULL the storage has, so a formula never sees the
-//! storage of its operands.
-//!
-//! Dense 64-bit operands, the common case, run in loops of their own. Every
-//! other storage shares one loop per formula, which matches the storage once
-//! per vector, a branch that always goes the same way: a loop for each
-//! combination of the four narrow widths would cost more code than it saves
-//! time. The row loops do the same with the storage of a kernel's class.
+//! A kernel computes in one of four classes: 32-bit integers, 64-bit ones,
+//! `i128` or [`I256`]. In each class, and in each storage, NULL is the smallest
+//! value.
 
 use crate::kernel::error::{KernelError, KernelResult};
-use crate::kernel::expr::errors::{ErrorKind, Failures, RowError};
-use crate::kernel::expr::ops::blocks::{Cell, Source, Words};
-pub use crate::kernel::expr::ops::kernels::rows;
-use crate::kernel::expr::ops::kernels::{
-    gather, lanes, scatter, sparse, splat, Lane, ALL_LANES, LANES, V,
-};
+use crate::kernel::expr::ops::blocks::{Cell, Lanes64, Words};
+use crate::kernel::expr::ops::kernels::{splat, LANES, V};
 use crate::kernel::expr::registry::{Args, Cx};
 use crate::kernel::expr::types::{tag, SqlType};
-use crate::kernel::expr::vector::{Sel, Vector};
-use crate::kernel::simd::{dispatch, Simd as Isa, SimdTask};
-use std::marker::PhantomData;
+use crate::kernel::expr::vector::Vector;
 use std::simd::cmp::SimdPartialEq;
 use std::simd::num::{SimdInt, SimdUint};
-use std::simd::{Mask, Select, Simd};
+use std::simd::{Mask, Select};
 
-use super::vectors::{self, Form};
+use super::strips::Output;
+use super::vectors;
 use super::wide::{mul_wide, pow10, pow10_u64, I256, MAX_DIGITS};
 
 /// NULL of the 64-bit class.
 pub const NULL: i64 = i64::MIN;
 
-/// The most digits every value of which a 64-bit and a 128-bit integer hold.
+/// The most digits every value of which a 32-bit, a 64-bit and a 128-bit
+/// integer hold.
+pub const DIGITS_32: u32 = 9;
 pub const DIGITS_64: u32 = 18;
 pub const DIGITS_128: u32 = 38;
 
-/// An integer a kernel computes decimals in. Its smallest value is NULL, and
-/// every conversion keeps it.
-pub trait Class: Copy + PartialEq + Ord + 'static {
+/// The values of a class, as a formula sees them.
+pub type Lanes<T> = <<T as Output>::Cell as Cell>::Lanes;
+
+/// An integer a kernel computes decimals in, whose [`Output::Cell`] is the
+/// storage of a decimal of its width. Its smallest value is NULL, and every
+/// conversion keeps it.
+pub trait Class: Output<Cell: Stored> + PartialEq + Ord + 'static {
     const NULL: Self;
+    /// Whether an operation on a value costs less than a wrong guess of whether
+    /// the value is NULL, so that a loop is better off without that branch.
+    const IS_LONG: bool = size_of::<Self>() <= size_of::<i64>();
+
     fn of_i64(value: i64) -> Self;
     fn of_i128(value: i128) -> Self;
     fn of_i256(value: I256) -> Self;
@@ -78,10 +75,87 @@ pub trait Class: Copy + PartialEq + Ord + 'static {
     /// `self * 10^k`, which the class holds.
     fn times_pow10(self, power: Self) -> Self;
     fn pow10(k: u32) -> Self;
+    /// The highest 64 bits, which are [`NULL`] in NULL and in no other value.
+    fn head(self) -> i64;
 
     #[inline(always)]
     fn is_null(self) -> bool {
-        self == Self::NULL
+        self.head() == NULL
+    }
+
+    /// Whether any of two values is NULL. The smaller one tells with one test. Of
+    /// two, the compiler moves each result to a register, which takes half as long
+    /// again in the loop of a product.
+    #[inline(always)]
+    fn has_null(self, other: Self) -> bool {
+        self.head().min(other.head()) == NULL
+    }
+}
+
+impl Class for i32 {
+    const NULL: Self = i32::MIN;
+
+    #[inline(always)]
+    fn of_i64(value: i64) -> Self {
+        if value == NULL {
+            i32::MIN
+        } else {
+            value as i32
+        }
+    }
+
+    #[inline(always)]
+    fn of_i128(value: i128) -> Self {
+        Self::of_i64(i64::of_i128(value))
+    }
+
+    #[inline(always)]
+    fn of_i256(value: I256) -> Self {
+        Self::of_i64(i64::of_i256(value))
+    }
+
+    #[inline(always)]
+    fn i64(self) -> i64 {
+        if self == i32::MIN {
+            NULL
+        } else {
+            self as i64
+        }
+    }
+
+    #[inline(always)]
+    fn i128(self) -> i128 {
+        self.i64().i128()
+    }
+
+    #[inline(always)]
+    fn i256(self) -> I256 {
+        self.i64().i256()
+    }
+
+    #[inline(always)]
+    fn add(self, other: Self) -> Self {
+        self.wrapping_add(other)
+    }
+
+    #[inline(always)]
+    fn sub(self, other: Self) -> Self {
+        self.wrapping_sub(other)
+    }
+
+    #[inline(always)]
+    fn times_pow10(self, power: Self) -> Self {
+        self.wrapping_mul(power)
+    }
+
+    #[inline(always)]
+    fn pow10(k: u32) -> Self {
+        pow10_u64(k) as i32
+    }
+
+    #[inline(always)]
+    fn head(self) -> i64 {
+        (self as i64) << 32
     }
 }
 
@@ -95,7 +169,7 @@ impl Class for i64 {
 
     #[inline(always)]
     fn of_i128(value: i128) -> Self {
-        if value == i128::MIN {
+        if value.is_null() {
             NULL
         } else {
             value as i64
@@ -153,6 +227,11 @@ impl Class for i64 {
     fn pow10(k: u32) -> Self {
         pow10_u64(k) as i64
     }
+
+    #[inline(always)]
+    fn head(self) -> i64 {
+        self
+    }
 }
 
 impl Class for i128 {
@@ -189,7 +268,7 @@ impl Class for i128 {
 
     #[inline(always)]
     fn i256(self) -> I256 {
-        if self == i128::MIN {
+        if self.is_null() {
             I256::NULL
         } else {
             I256::of(self)
@@ -214,6 +293,11 @@ impl Class for i128 {
     #[inline(always)]
     fn pow10(k: u32) -> Self {
         pow10(k).lo as i128
+    }
+
+    #[inline(always)]
+    fn head(self) -> i64 {
+        (self >> 64) as i64
     }
 }
 
@@ -276,21 +360,71 @@ impl Class for I256 {
         let power = pow10(k);
         Self { hi: power.hi as i128, lo: power.lo }
     }
+
+    #[inline(always)]
+    fn head(self) -> i64 {
+        self.hi.head()
+    }
+}
+
+/// Values of decimals as a formula takes them, whatever stores them.
+pub trait Form: Copy {
+    fn of_longs(values: Longs) -> Self;
+    /// The values of a wide decimal, the highest word first.
+    fn of_words<const W: usize>(words: Words<W>) -> Self;
+}
+
+/// Values of up to 64 bits, and which are NULL.
+#[derive(Copy, Clone)]
+pub struct Longs {
+    /// The value of each lane; any number in one that is NULL.
+    pub value: V<i64>,
+    pub is_null: Lanes64,
+}
+
+impl Longs {
+    /// The values, [`NULL`] in the lanes that are NULL.
+    #[inline(always)]
+    pub fn or_null(self) -> V<i64> {
+        self.is_null.select(splat(NULL), self.value)
+    }
+}
+
+impl Form for Longs {
+    #[inline(always)]
+    fn of_longs(values: Longs) -> Self {
+        values
+    }
+
+    /// The values, which 64 bits hold.
+    #[inline(always)]
+    fn of_words<const W: usize>(words: Words<W>) -> Self {
+        Self {
+            value: words[W - 1].cast(),
+            is_null: vectors::is_null(words),
+        }
+    }
 }
 
 /// A value as a decimal column of its width stores it.
 pub trait Stored: Cell {
+    /// The form that holds every value of the storage.
+    type Form: Form;
+
     fn to<T: Class>(self) -> T;
     fn of<T: Class>(value: T) -> Self;
-    /// [`Self::of`] of the values of the 64-bit class.
-    fn of_longs(values: V<i64>) -> Self::Lanes;
-    /// [`Self::of`] of wide values, the highest word first.
-    fn of_words<const W: usize>(words: Words<W>) -> Self::Lanes;
+    /// The values of `lanes`, all of which are present unless `HAS_NULL`.
+    fn form<F: Form, const HAS_NULL: bool>(lanes: Self::Lanes) -> F;
+    fn lanes_of(values: Self::Form) -> Self::Lanes;
+    /// The values of `cells`, when this is their storage.
+    fn cells<'a>(cells: &Cells<'a>) -> Option<&'a [Self]>;
 }
 
 macro_rules! narrow_stored {
-    ($($t:ty),*) => {$(
+    ($($t:ty: $cells:ident),*) => {$(
         impl Stored for $t {
+            type Form = Longs;
+
             #[inline(always)]
             fn to<T: Class>(self) -> T {
                 T::of_i64(if self == <$t>::MIN { NULL } else { self as i64 })
@@ -306,85 +440,88 @@ macro_rules! narrow_stored {
             }
 
             #[inline(always)]
-            fn of_longs(values: V<i64>) -> V<$t> {
-                nulls_as(values, <$t>::MIN as i64).cast()
+            fn form<F: Form, const HAS_NULL: bool>(lanes: V<$t>) -> F {
+                F::of_longs(Longs {
+                    value: lanes.cast(),
+                    // in the lanes of the storage, more of which fill a register
+                    is_null: if HAS_NULL {
+                        lanes.simd_eq(splat(<$t>::MIN)).cast()
+                    } else {
+                        Mask::splat(false)
+                    },
+                })
             }
 
             #[inline(always)]
-            fn of_words<const W: usize>(words: Words<W>) -> V<$t> {
-                Self::of_longs(i64::of_words(words))
+            fn lanes_of(Longs { value, is_null }: Longs) -> V<$t> {
+                <Self as Cell>::select(is_null, splat(<$t>::MIN), value.cast())
+            }
+
+            fn cells<'a>(cells: &Cells<'a>) -> Option<&'a [Self]> {
+                match *cells {
+                    Cells::$cells(values) => Some(values),
+                    _ => None,
+                }
             }
         }
     )*};
 }
 
-narrow_stored!(i8, i16, i32);
+narrow_stored!(i8: W8, i16: W16, i32: W32, i64: W64);
 
-impl Stored for i64 {
-    #[inline(always)]
-    fn to<T: Class>(self) -> T {
-        T::of_i64(self)
-    }
+macro_rules! wide_stored {
+    ($($w:literal: $cells:ident, |$value:ident| $to:expr, |$of:ident| $words:expr;)*) => {$(
+        impl Stored for [u64; $w] {
+            type Form = Words<$w>;
 
-    #[inline(always)]
-    fn of<T: Class>(value: T) -> Self {
-        value.i64()
-    }
+            #[inline(always)]
+            fn to<T: Class>(self) -> T {
+                let $value = self;
+                $to
+            }
 
-    #[inline(always)]
-    fn of_longs(values: V<i64>) -> V<i64> {
-        values
-    }
+            #[inline(always)]
+            fn of<T: Class>($of: T) -> Self {
+                $words
+            }
 
-    #[inline(always)]
-    fn of_words<const W: usize>(words: Words<W>) -> V<i64> {
-        vectors::is_null(words).select(splat(NULL), words[W - 1].cast())
-    }
+            #[inline(always)]
+            fn form<F: Form, const HAS_NULL: bool>(lanes: Words<$w>) -> F {
+                F::of_words(lanes)
+            }
+
+            #[inline(always)]
+            fn lanes_of(values: Words<$w>) -> Words<$w> {
+                values
+            }
+
+            fn cells<'a>(cells: &Cells<'a>) -> Option<&'a [Self]> {
+                match *cells {
+                    Cells::$cells(values) => Some(values),
+                    _ => None,
+                }
+            }
+        }
+    )*};
 }
 
-impl Stored for [u64; 2] {
-    #[inline(always)]
-    fn to<T: Class>(self) -> T {
-        T::of_i128(((self[0] as u128) << 64 | self[1] as u128) as i128)
-    }
-
-    #[inline(always)]
-    fn of<T: Class>(value: T) -> Self {
-        let value = value.i128();
-        [(value >> 64) as u64, value as u64]
-    }
-
-    #[inline(always)]
-    fn of_longs(values: V<i64>) -> Self::Lanes {
-        Form::of_longs(values)
-    }
-
-    #[inline(always)]
-    fn of_words<const W: usize>(words: Words<W>) -> Self::Lanes {
-        Form::of_words(words)
-    }
+wide_stored! {
+    2: W128,
+        |value| T::of_i128(((value[0] as u128) << 64 | value[1] as u128) as i128),
+        |value| [(value.i128() >> 64) as u64, value.i128() as u64];
+    4: W256, |value| T::of_i256(I256::of_words(value)), |value| value.i256().words();
 }
 
-impl Stored for [u64; 4] {
-    #[inline(always)]
-    fn to<T: Class>(self) -> T {
-        T::of_i256(I256::of_words(self))
-    }
+/// The lanes that hold `values` in the storage of the class `T`.
+#[inline(always)]
+pub fn lanes_of<T: Class>(values: Longs) -> Lanes<T> {
+    T::Cell::lanes_of(<T::Cell as Stored>::Form::of_longs(values))
+}
 
-    #[inline(always)]
-    fn of<T: Class>(value: T) -> Self {
-        value.i256().words()
-    }
-
-    #[inline(always)]
-    fn of_longs(values: V<i64>) -> Self::Lanes {
-        Form::of_longs(values)
-    }
-
-    #[inline(always)]
-    fn of_words<const W: usize>(words: Words<W>) -> Self::Lanes {
-        Form::of_words(words)
-    }
+/// The values of `lanes` of the class `T`.
+#[inline(always)]
+pub fn form<T: Class, F: Form>(lanes: Lanes<T>) -> F {
+    T::Cell::form::<F, true>(lanes)
 }
 
 /// The values of an operand, in the storage of its type. BYTE and SHORT have
@@ -403,7 +540,27 @@ pub enum Cells<'a> {
     W256(&'a [[u64; 4]]),
 }
 
-impl Cells<'_> {
+impl<'a> Cells<'a> {
+    /// The values of argument `index` of an instruction.
+    pub fn of(args: &Args<'a>, index: usize) -> KernelResult<Self> {
+        let ty = args.ty(index)?;
+        let vector = args.get(index)?;
+        Ok(match ty.tag() {
+            tag::BYTE => Cells::Byte(vector.values()?),
+            tag::SHORT => Cells::Short(vector.values()?),
+            tag::DECIMAL8 => Cells::W8(vector.values()?),
+            tag::DECIMAL16 => Cells::W16(vector.values()?),
+            tag::INT | tag::DECIMAL32 => Cells::W32(vector.values()?),
+            tag::LONG | tag::DATE | tag::TIMESTAMP | tag::DECIMAL64 => Cells::W64(vector.values()?),
+            tag::DECIMAL128 | tag::DECIMAL256 if vector.is_compact() => {
+                Cells::W64(vector.values()?)
+            }
+            tag::DECIMAL128 => Cells::W128(vector.values()?),
+            tag::DECIMAL256 => Cells::W256(vector.values()?),
+            _ => return Err(KernelError::invalid(format!("{ty} is no decimal operand"))),
+        })
+    }
+
     /// The bytes of a value.
     fn width(&self) -> usize {
         match self {
@@ -449,23 +606,16 @@ impl<'a> Operand<'a> {
     /// Argument `index` of an instruction.
     pub fn of(cx: &Cx, args: &Args<'a>, index: usize) -> KernelResult<Self> {
         let ty = args.ty(index)?;
-        let vector = args.get(index)?;
         let scale = if ty.is_decimal() {
             ty.decimal_scale()
         } else {
             0
         };
-        let cells = match ty.tag() {
-            tag::BYTE => Cells::Byte(vector.values()?),
-            tag::SHORT => Cells::Short(vector.values()?),
-            tag::DECIMAL8 => Cells::W8(vector.values()?),
-            tag::DECIMAL16 => Cells::W16(vector.values()?),
-            tag::INT | tag::DECIMAL32 => Cells::W32(vector.values()?),
-            tag::LONG | tag::DATE | tag::TIMESTAMP | tag::DECIMAL64 => Cells::W64(vector.values()?),
-            tag::DECIMAL128 => Cells::W128(vector.values()?),
-            tag::DECIMAL256 => Cells::W256(vector.values()?),
-            _ => return Err(KernelError::invalid(format!("{ty} is no decimal operand"))),
-        };
+        Self::of_cells(cx, args.get(index)?, Cells::of(args, index)?, scale)
+    }
+
+    /// The operand of the values `cells` of `vector`.
+    fn of_cells(cx: &Cx, vector: &Vector, cells: Cells<'a>, scale: u32) -> KernelResult<Self> {
         if vector.is_scalar() {
             return Ok(Self { cells: Cells::Same(cells.at(0)), scale });
         }
@@ -479,8 +629,42 @@ impl<'a> Operand<'a> {
         Ok(Self { cells, scale })
     }
 
+    /// The bits of the DOUBLE or FLOAT numbers `vector`, for a kernel of the
+    /// class of their width.
+    pub fn of_bits(cx: &Cx, vector: &'a Vector) -> KernelResult<Self> {
+        let cells = if vector.width() == size_of::<f32>() {
+            Cells::W32(vector.values()?)
+        } else {
+            Cells::W64(vector.values()?)
+        };
+        Self::of_cells(cx, vector, cells, 0)
+    }
+
     pub fn is_scalar(&self) -> bool {
         matches!(self.cells, Cells::Same(_))
+    }
+
+    /// The bytes of the narrowest storage that holds the values: that of the
+    /// operand, or for one value for every row the one its magnitude needs.
+    pub fn width(&self) -> usize {
+        match self.cells {
+            Cells::Same(value) if value.is_null() => 1,
+            Cells::Same(value) => match value.magnitude() {
+                magnitude if magnitude.hi != 0 || magnitude.lo >> 127 != 0 => 32,
+                magnitude if magnitude.lo >> 63 != 0 => 16,
+                magnitude if magnitude.lo >> 31 != 0 => 8,
+                _ => 4,
+            },
+            cells => cells.width(),
+        }
+    }
+
+    /// The one value of every row in the class `T`.
+    pub fn same<T: Class>(&self) -> Option<Lanes<T>> {
+        match self.cells {
+            Cells::Same(value) => Some(T::Cell::load(&[T::Cell::of(value); LANES])),
+            _ => None,
+        }
     }
 
     /// The operand at `scale`, at least its own, for a kernel whose class
@@ -501,70 +685,6 @@ impl<'a> Operand<'a> {
             cells => (Self { cells, scale }, up),
         }
     }
-}
-
-/// Reads the value of a row in the class `T`.
-pub trait Read<T>: Copy {
-    fn read(self, row: usize) -> T;
-}
-
-/// One value for every row.
-#[derive(Copy, Clone)]
-pub struct Same<T>(pub T);
-
-impl<T: Copy> Read<T> for Same<T> {
-    #[inline(always)]
-    fn read(self, _: usize) -> T {
-        self.0
-    }
-}
-
-/// The values of a dense operand in one storage.
-#[derive(Copy, Clone)]
-pub struct Dense<'a, S>(pub &'a [S]);
-
-impl<S: Stored, T: Class> Read<T> for Dense<'_, S> {
-    #[inline(always)]
-    fn read(self, row: usize) -> T {
-        self.0.get(row).map_or(T::NULL, |value| value.to())
-    }
-}
-
-/// The values of an operand in any storage.
-#[derive(Copy, Clone)]
-pub struct Any<'a>(pub Cells<'a>);
-
-impl<T: Class> Read<T> for Any<'_> {
-    #[inline(always)]
-    fn read(self, row: usize) -> T {
-        self.0.at(row)
-    }
-}
-
-/// Evaluates `$body` with `$reader`, a [`Read`] of the values of `$operand`
-/// in the class `$class`: one of its own for one value for every row and for
-/// each of the storages `$cells`, and one for all others.
-macro_rules! reading {
-    ($operand:expr, $class:ty, [$($cells:ident),*], |$reader:ident| $body:expr) => {
-        match $operand.cells {
-            $crate::kernel::expr::ops::decimal::operand::Cells::Same(value) => {
-                let $reader = $crate::kernel::expr::ops::decimal::operand::Same(
-                    <$class as $crate::kernel::expr::ops::decimal::operand::Class>::of_i256(value),
-                );
-                $body
-            }
-            $(
-                $crate::kernel::expr::ops::decimal::operand::Cells::$cells(values) => {
-                    let $reader = $crate::kernel::expr::ops::decimal::operand::Dense(values);
-                    $body
-                }
-            )*
-            cells => {
-                let $reader = $crate::kernel::expr::ops::decimal::operand::Any(cells);
-                $body
-            }
-        }
-    };
 }
 
 /// Evaluates `$body` with `$s` the type that stores a decimal of `$width`
@@ -603,566 +723,41 @@ macro_rules! storing {
     };
 }
 
-pub(super) use {reading, storing};
-
-/// A formula of `N` operands of the 64-bit class over a vector of rows.
-///
-/// A formula is a type rather than a closure: its method inlines into the
-/// loop of each instruction set, which a closure need not.
-pub trait Formula<const N: usize>: Copy {
-    type R: Output;
-
-    /// The values of the lanes, and the bits of the lanes that have one.
-    fn apply(self, x: [V<i64>; N]) -> (V<Self::R>, u64);
-
-    /// Why a lane has no value. A formula whose lanes always have one needs
-    /// no error of its own.
-    #[cold]
-    fn error(self, _: [i64; N]) -> RowError {
-        RowError::new(ErrorKind::DecimalOperation, [])
-    }
-}
-
-/// Loads the values of an operand a vector at a time.
-trait Load: Copy {
-    /// The rows from `block * LANES`; lanes past the last row are zero.
-    fn block(self, block: usize) -> V<i64>;
-    /// The rows of the enabled lanes.
-    fn gather(self, rows: Simd<usize, LANES>, enable: Mask<isize, LANES>) -> V<i64>;
-}
-
-/// [`Load`] for each operand of a formula.
-trait Loads<const N: usize>: Copy {
-    fn block(self, block: usize) -> [V<i64>; N];
-    fn gather(self, rows: Simd<usize, LANES>, enable: Mask<isize, LANES>) -> [V<i64>; N];
-}
-
-#[inline(always)]
-fn load_block<T: Lane>(values: &[T], block: usize) -> V<T> {
-    let (chunks, tail) = values.as_chunks::<LANES>();
-    match chunks.get(block) {
-        Some(chunk) => V::from_array(*chunk),
-        None => V::load_or_default(tail),
-    }
-}
-
-impl Load for Dense<'_, i64> {
-    #[inline(always)]
-    fn block(self, block: usize) -> V<i64> {
-        load_block(self.0, block)
-    }
-
-    #[inline(always)]
-    fn gather(self, rows: Simd<usize, LANES>, enable: Mask<isize, LANES>) -> V<i64> {
-        gather(self.0, rows, enable)
-    }
-}
-
-impl Load for Same<V<i64>> {
-    #[inline(always)]
-    fn block(self, _: usize) -> V<i64> {
-        self.0
-    }
-
-    #[inline(always)]
-    fn gather(self, _: Simd<usize, LANES>, _: Mask<isize, LANES>) -> V<i64> {
-        self.0
-    }
-}
-
-/// The values of an operand of any narrow storage.
-#[derive(Copy, Clone)]
-pub enum Narrow<'a> {
-    Same(V<i64>),
-    Byte(&'a [i8]),
-    Short(&'a [i16]),
-    W8(&'a [i8]),
-    W16(&'a [i16]),
-    W32(&'a [i32]),
-    W64(&'a [i64]),
-}
-
-impl<'a> Narrow<'a> {
-    pub fn of(operand: &Operand<'a>) -> KernelResult<Self> {
-        Ok(match operand.cells {
-            Cells::Same(value) => Narrow::Same(splat(i64::of_i256(value))),
-            Cells::Byte(values) => Narrow::Byte(values),
-            Cells::Short(values) => Narrow::Short(values),
-            Cells::W8(values) => Narrow::W8(values),
-            Cells::W16(values) => Narrow::W16(values),
-            Cells::W32(values) => Narrow::W32(values),
-            Cells::W64(values) => Narrow::W64(values),
-            Cells::W128(_) | Cells::W256(_) => {
-                return Err(KernelError::invalid("a wide decimal in a narrow kernel"))
+/// Evaluates `$body` with `$t` the narrowest class of 64 bits or more that
+/// holds a decimal of `$width` bytes.
+macro_rules! in_class {
+    ($width:expr, $t:ident => $body:expr) => {
+        match $width {
+            ..=8 => {
+                type $t = i64;
+                $body
             }
-        })
-    }
-
-    /// The value of each lane as the 64-bit class has it; `load` returns the
-    /// lanes of a storage.
-    #[inline(always)]
-    fn widen(self, load: impl LoadStored) -> V<i64> {
-        #[inline(always)]
-        fn null(value: V<i64>, null: i64) -> V<i64> {
-            value.simd_eq(splat(null)).select(splat(NULL), value)
-        }
-        match self {
-            Narrow::Same(value) => value,
-            Narrow::Byte(values) => load.load(values).cast(),
-            Narrow::Short(values) => load.load(values).cast(),
-            Narrow::W8(values) => null(load.load(values).cast(), i8::MIN as i64),
-            Narrow::W16(values) => null(load.load(values).cast(), i16::MIN as i64),
-            Narrow::W32(values) => null(load.load(values).cast(), i32::MIN as i64),
-            Narrow::W64(values) => load.load(values),
-        }
-    }
-}
-
-/// Which lanes of a storage [`Narrow::widen`] loads.
-trait LoadStored: Copy {
-    fn load<T: Lane>(self, values: &[T]) -> V<T>;
-}
-
-#[derive(Copy, Clone)]
-struct Block(usize);
-
-#[derive(Copy, Clone)]
-struct Rows(Simd<usize, LANES>, Mask<isize, LANES>);
-
-impl LoadStored for Block {
-    #[inline(always)]
-    fn load<T: Lane>(self, values: &[T]) -> V<T> {
-        load_block(values, self.0)
-    }
-}
-
-impl LoadStored for Rows {
-    #[inline(always)]
-    fn load<T: Lane>(self, values: &[T]) -> V<T> {
-        gather(values, self.0, self.1)
-    }
-}
-
-impl Load for Narrow<'_> {
-    #[inline(always)]
-    fn block(self, block: usize) -> V<i64> {
-        self.widen(Block(block))
-    }
-
-    #[inline(always)]
-    fn gather(self, rows: Simd<usize, LANES>, enable: Mask<isize, LANES>) -> V<i64> {
-        self.widen(Rows(rows, enable))
-    }
-}
-
-/// The values of a type of up to 64 bits, for the loops of [`super::vectors`].
-impl Source for Narrow<'_> {
-    type Lanes = V<i64>;
-
-    #[inline(always)]
-    fn zeros() -> V<i64> {
-        splat(0)
-    }
-
-    fn is_shared(&self) -> bool {
-        matches!(self, Narrow::Same(_))
-    }
-
-    #[inline(always)]
-    fn block(&self, block: usize) -> V<i64> {
-        Load::block(*self, block)
-    }
-
-    #[inline(always)]
-    fn pick(&self, rows: &[u32]) -> V<i64> {
-        let (rows, enable) = lanes(rows);
-        self.gather(rows, enable)
-    }
-}
-
-macro_rules! loads {
-    ($n:literal: $($t:ident $at:tt),*) => {
-        impl<$($t: Load),*> Loads<$n> for ($($t,)*) {
-            #[inline(always)]
-            fn block(self, block: usize) -> [V<i64>; $n] {
-                [$(self.$at.block(block)),*]
+            16 => {
+                type $t = i128;
+                $body
             }
-
-            #[inline(always)]
-            fn gather(
-                self,
-                rows: Simd<usize, LANES>,
-                enable: Mask<isize, LANES>,
-            ) -> [V<i64>; $n] {
-                [$(self.$at.gather(rows, enable)),*]
+            _ => {
+                type $t = $crate::kernel::expr::ops::decimal::wide::I256;
+                $body
             }
         }
     };
 }
 
-loads!(1: A 0);
-loads!(2: A 0, B 1);
-loads!(3: A 0, B 1, C 2);
-
-/// Stores the values of a formula a vector at a time.
-pub trait Store<R> {
-    fn block(&mut self, block: usize, value: V<R>)
-    where
-        R: Lane;
-    fn scatter(&mut self, rows: Simd<usize, LANES>, enable: Mask<isize, LANES>, value: V<R>)
-    where
-        R: Lane;
-}
-
-/// The result of a formula in the storage of the lanes.
-pub struct Exact<'a, R>(&'a mut [R]);
-
-#[inline(always)]
-fn store_block<T: Lane>(values: &mut [T], block: usize, value: V<T>) {
-    let (chunks, tail) = values.as_chunks_mut::<LANES>();
-    match chunks.get_mut(block) {
-        Some(chunk) => *chunk = value.to_array(),
-        None => value.store_select(tail, Mask::splat(true)),
-    }
-}
-
-impl<R: Lane> Store<R> for Exact<'_, R> {
-    #[inline(always)]
-    fn block(&mut self, block: usize, value: V<R>) {
-        store_block(self.0, block, value);
-    }
-
-    #[inline(always)]
-    fn scatter(&mut self, rows: Simd<usize, LANES>, enable: Mask<isize, LANES>, value: V<R>) {
-        scatter(value, self.0, rows, enable);
-    }
-}
-
-/// The result of a formula in any storage.
-pub enum AnyOut<'a> {
-    W8(&'a mut [i8]),
-    W16(&'a mut [i16]),
-    W32(&'a mut [i32]),
-    W64(&'a mut [i64]),
-    W128(&'a mut [[u64; 2]]),
-    W256(&'a mut [[u64; 4]]),
-}
-
-/// The value of each lane with `null` for NULL.
-#[inline(always)]
-fn nulls_as(value: V<i64>, null: i64) -> V<i64> {
-    value.simd_eq(splat(NULL)).select(splat(null), value)
-}
-
-impl Store<i64> for AnyOut<'_> {
-    #[inline(always)]
-    fn block(&mut self, block: usize, value: V<i64>) {
-        #[inline(always)]
-        fn store<S: Stored>(out: &mut [S], block: usize, value: V<i64>) {
-            let value = <S as Cell>::store(S::of_longs(value));
-            let (chunks, tail) = out.as_chunks_mut::<LANES>();
-            match chunks.get_mut(block) {
-                Some(chunk) => *chunk = value,
-                None => tail
-                    .iter_mut()
-                    .zip(value)
-                    .for_each(|(slot, value)| *slot = value),
+/// [`in_class`], with the class of 32 bits for a decimal of up to 4 bytes.
+macro_rules! in_narrowest_class {
+    ($width:expr, $t:ident => $body:expr) => {
+        match $width {
+            ..=4 => {
+                type $t = i32;
+                $body
             }
+            width => in_class!(width, $t => $body),
         }
-        match self {
-            AnyOut::W8(out) => store(out, block, value),
-            AnyOut::W16(out) => store(out, block, value),
-            AnyOut::W32(out) => store(out, block, value),
-            AnyOut::W64(out) => store(out, block, value),
-            AnyOut::W128(out) => store(out, block, value),
-            AnyOut::W256(out) => store(out, block, value),
-        }
-    }
-
-    #[inline(always)]
-    fn scatter(&mut self, rows: Simd<usize, LANES>, enable: Mask<isize, LANES>, value: V<i64>) {
-        #[inline(always)]
-        fn store<S: Stored>(
-            out: &mut [S],
-            rows: Simd<usize, LANES>,
-            enable: Mask<isize, LANES>,
-            value: V<i64>,
-        ) {
-            for (lane, value) in <S as Cell>::store(S::of_longs(value))
-                .into_iter()
-                .enumerate()
-            {
-                if enable.test(lane) {
-                    if let Some(slot) = out.get_mut(rows[lane]) {
-                        *slot = value;
-                    }
-                }
-            }
-        }
-        match self {
-            AnyOut::W8(out) => scatter(i8::of_longs(value), out, rows, enable),
-            AnyOut::W16(out) => scatter(i16::of_longs(value), out, rows, enable),
-            AnyOut::W32(out) => scatter(i32::of_longs(value), out, rows, enable),
-            AnyOut::W64(out) => scatter(value, out, rows, enable),
-            AnyOut::W128(out) => store(out, rows, enable, value),
-            AnyOut::W256(out) => store(out, rows, enable, value),
-        }
-    }
+    };
 }
 
-/// What a formula returns: a BOOLEAN, or a value of the 64-bit class, which a
-/// decimal of any width stores.
-pub trait Output: Lane {
-    type Any<'a>: Store<Self>;
-
-    /// The storage of the batch in `out` when it is that of the lanes.
-    fn exact(out: &mut Vector, rows: usize) -> KernelResult<Option<Exact<'_, Self>>>;
-    fn any(out: &mut Vector, rows: usize) -> KernelResult<Self::Any<'_>>;
-    /// Makes `out` the one value of every row.
-    fn scalar(out: &mut Vector, value: Self) -> KernelResult<()>;
-}
-
-impl Output for u8 {
-    type Any<'a> = Exact<'a, u8>;
-
-    fn exact(out: &mut Vector, rows: usize) -> KernelResult<Option<Exact<'_, u8>>> {
-        Ok(Some(Exact(out.dense(rows)?)))
-    }
-
-    fn any(out: &mut Vector, rows: usize) -> KernelResult<Exact<'_, u8>> {
-        Ok(Exact(out.dense(rows)?))
-    }
-
-    fn scalar(out: &mut Vector, value: u8) -> KernelResult<()> {
-        out.set_scalar(value)
-    }
-}
-
-impl Output for i64 {
-    type Any<'a> = AnyOut<'a>;
-
-    fn exact(out: &mut Vector, rows: usize) -> KernelResult<Option<Exact<'_, i64>>> {
-        if out.width() != size_of::<i64>() {
-            return Ok(None);
-        }
-        Ok(Some(Exact(out.dense(rows)?)))
-    }
-
-    fn any(out: &mut Vector, rows: usize) -> KernelResult<AnyOut<'_>> {
-        Ok(match out.width() {
-            1 => AnyOut::W8(out.dense(rows)?),
-            2 => AnyOut::W16(out.dense(rows)?),
-            4 => AnyOut::W32(out.dense(rows)?),
-            16 => AnyOut::W128(out.dense(rows)?),
-            32 => AnyOut::W256(out.dense(rows)?),
-            _ => AnyOut::W64(out.dense(rows)?),
-        })
-    }
-
-    fn scalar(out: &mut Vector, value: i64) -> KernelResult<()> {
-        storing!(out.width(), S => out.set_scalar(S::of(value)))
-    }
-}
-
-/// The loop of a formula over the rows of a batch, inside an instruction
-/// set.
-struct Loop<'a, const N: usize, F, L, S> {
-    formula: F,
-    loads: L,
-    store: S,
-    rows: usize,
-    sel: Sel<'a>,
-    /// Whether a row can fail: the loop then computes only the selection.
-    can_fail: bool,
-    failures: &'a mut Failures,
-    operands: PhantomData<[(); N]>,
-}
-
-impl<const N: usize, F, L, S> SimdTask for Loop<'_, N, F, L, S>
-where
-    F: Formula<N>,
-    L: Loads<N>,
-    S: Store<F::R>,
-{
-    type Output = KernelResult<()>;
-
-    #[inline(always)]
-    fn run<I: Isa>(self, _: I) -> KernelResult<()> {
-        let Self {
-            formula,
-            loads,
-            mut store,
-            rows,
-            sel,
-            can_fail,
-            failures,
-            ..
-        } = self;
-        let selected = match sel {
-            Sel::Rows(selected) if can_fail => Some(selected),
-            _ => sparse(sel, rows),
-        };
-        if let Some(selected) = selected {
-            for chunk in selected.chunks(LANES) {
-                let (at, enable) = lanes(chunk);
-                let x = loads.gather(at, enable);
-                let (value, ok) = formula.apply(x);
-                store.scatter(at, enable, value);
-                let bad = !ok & enable.to_bitmask();
-                if bad != 0 {
-                    fail(formula, x, bad, failures, |lane| {
-                        chunk.get(lane).map_or(usize::MAX, |&row| row as usize)
-                    })?;
-                }
-            }
-            return Ok(());
-        }
-        for block in 0..rows.div_ceil(LANES) {
-            let x = loads.block(block);
-            let (value, ok) = formula.apply(x);
-            store.block(block, value);
-            if ok != ALL_LANES {
-                let base = block * LANES;
-                let valid = ALL_LANES >> LANES.saturating_sub(rows - base);
-                let bad = !ok & valid;
-                if bad != 0 {
-                    fail(formula, x, bad, failures, |lane| base + lane)?;
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-/// Records the failure of the row of each lane of `bad`.
-#[cold]
-#[inline(never)]
-fn fail<const N: usize, F: Formula<N>>(
-    formula: F,
-    x: [V<i64>; N],
-    mut bad: u64,
-    failures: &mut Failures,
-    row_of: impl Fn(usize) -> usize,
-) -> KernelResult<()> {
-    let x = x.map(|x| x.to_array());
-    while bad != 0 {
-        let lane = bad.trailing_zeros() as usize & (LANES - 1);
-        bad &= bad - 1;
-        let error = formula.error(x.map(|x| x[lane & (LANES - 1)]));
-        failures.fail(row_of(lane), error)?;
-    }
-    Ok(())
-}
-
-fn run<const N: usize, F: Formula<N>>(
-    cx: &mut Cx,
-    formula: F,
-    can_fail: bool,
-    loads: impl Loads<N>,
-    store: impl Store<F::R>,
-) -> KernelResult<()> {
-    dispatch(
-        cx.tier,
-        Loop {
-            formula,
-            loads,
-            store,
-            rows: cx.rows,
-            sel: cx.sel,
-            can_fail,
-            failures: &mut *cx.failures,
-            operands: PhantomData,
-        },
-    )
-}
-
-/// The one value of a formula whose operands are the same on every row.
-fn run_scalar<const N: usize, F: Formula<N>>(
-    cx: &mut Cx,
-    formula: F,
-    x: [V<i64>; N],
-    out: &mut Vector,
-) -> KernelResult<()> {
-    let (value, ok) = formula.apply(x);
-    if ok & 1 != 0 {
-        return F::R::scalar(out, value.to_array()[0]);
-    }
-    F::R::any(out, cx.rows)?;
-    let failures = &mut *cx.failures;
-    let error = formula.error(x.map(|x| x.to_array()[0]));
-    cx.sel.try_for_each(|row| failures.fail(row, error))
-}
-
-/// Computes `formula` over one operand.
-pub fn lanes1<F: Formula<1>>(
-    cx: &mut Cx,
-    a: Operand,
-    out: &mut Vector,
-    can_fail: bool,
-    formula: F,
-) -> KernelResult<()> {
-    let a = Narrow::of(&a)?;
-    if let Narrow::Same(a) = a {
-        return run_scalar(cx, formula, [a], out);
-    }
-    let rows = cx.rows;
-    if let (Narrow::W64(a), Some(exact)) = (a, F::R::exact(out, rows)?) {
-        return run(cx, formula, can_fail, (Dense(a),), exact);
-    }
-    run(cx, formula, can_fail, (a,), F::R::any(out, rows)?)
-}
-
-/// Computes `formula` over two operands.
-pub fn lanes2<F: Formula<2>>(
-    cx: &mut Cx,
-    a: Operand,
-    b: Operand,
-    out: &mut Vector,
-    can_fail: bool,
-    formula: F,
-) -> KernelResult<()> {
-    let (a, b) = (Narrow::of(&a)?, Narrow::of(&b)?);
-    if let (Narrow::Same(a), Narrow::Same(b)) = (a, b) {
-        return run_scalar(cx, formula, [a, b], out);
-    }
-    let rows = cx.rows;
-    if let Some(exact) = F::R::exact(out, rows)? {
-        match (a, b) {
-            (Narrow::W64(a), Narrow::W64(b)) => {
-                return run(cx, formula, can_fail, (Dense(a), Dense(b)), exact)
-            }
-            (Narrow::W64(a), Narrow::Same(b)) => {
-                return run(cx, formula, can_fail, (Dense(a), Same(b)), exact)
-            }
-            (Narrow::Same(a), Narrow::W64(b)) => {
-                return run(cx, formula, can_fail, (Same(a), Dense(b)), exact)
-            }
-            _ => {}
-        }
-    }
-    run(cx, formula, can_fail, (a, b), F::R::any(out, rows)?)
-}
-
-/// Computes `formula` over three operands.
-pub fn lanes3<F: Formula<3>>(
-    cx: &mut Cx,
-    [a, b, c]: [Operand; 3],
-    out: &mut Vector,
-    can_fail: bool,
-    formula: F,
-) -> KernelResult<()> {
-    let (a, b, c) = (Narrow::of(&a)?, Narrow::of(&b)?, Narrow::of(&c)?);
-    if let (Narrow::Same(a), Narrow::Same(b), Narrow::Same(c)) = (a, b, c) {
-        return run_scalar(cx, formula, [a, b, c], out);
-    }
-    let rows = cx.rows;
-    if let (Narrow::W64(a), Narrow::Same(b), Narrow::Same(c)) = (a, b, c) {
-        if let Some(exact) = F::R::exact(out, rows)? {
-            return run(cx, formula, can_fail, (Dense(a), Same(b), Same(c)), exact);
-        }
-    }
-    run(cx, formula, can_fail, (a, b, c), F::R::any(out, rows)?)
-}
+pub(super) use {in_class, in_narrowest_class, storing};
 
 /// The digits of the largest value of a decimal operand's type and its scale,
 /// or `None` for a type that is neither a decimal nor an integer a decimal
@@ -1181,6 +776,7 @@ pub fn digits_of(ty: SqlType) -> Option<(u32, u32)> {
 /// The integer a kernel computes in.
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Width {
+    W32,
     W64,
     W128,
     W256,
@@ -1200,7 +796,9 @@ pub fn width_at(operands: &[(Operand, u32)], scale: u32) -> Width {
             cells => cells.width() <= width && up == 0 || digits + up <= capacity,
         }
     };
-    if operands.iter().all(|operand| fits(operand, 8, DIGITS_64)) {
+    if operands.iter().all(|operand| fits(operand, 4, DIGITS_32)) {
+        Width::W32
+    } else if operands.iter().all(|operand| fits(operand, 8, DIGITS_64)) {
         Width::W64
     } else if operands.iter().all(|operand| fits(operand, 16, DIGITS_128)) {
         Width::W128

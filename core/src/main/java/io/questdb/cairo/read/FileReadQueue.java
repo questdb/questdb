@@ -37,6 +37,7 @@ public final class FileReadQueue implements QuietCloseable {
     static final int LIST_NONE = 0;
     static final int LIST_READY = 1;
     static final int LIST_YIELDING = 2;
+    private final boolean isInline;
     private final FileReadPool pool;
     // the reads and tasks that a worker runs, which the pool counts while it holds them, see FileReadPool
     int inFlight;
@@ -52,14 +53,19 @@ public final class FileReadQueue implements QuietCloseable {
     private FileTask taskTail;
 
     FileReadQueue(FileReadPool pool) {
+        this(pool, false);
+    }
+
+    FileReadQueue(FileReadPool pool, boolean isInline) {
         this.pool = pool;
+        this.isInline = isInline;
     }
 
     /**
      * Takes {@code read} back when no worker has started it, see {@link FileReadPool#cancel(FileRead)}.
      */
     public boolean cancel(FileRead read) {
-        return pool.cancel(this, read);
+        return !isInline && pool.cancel(this, read);
     }
 
     /**
@@ -67,17 +73,23 @@ public final class FileReadQueue implements QuietCloseable {
      * False when the task waits in no queue: a thread runs or ran it.
      */
     public boolean cancel(FileTask task) {
-        return pool.cancel(this, task);
+        return !isInline && pool.cancel(this, task);
     }
 
     /**
      * Returns the queue to its pool, which hands it out again once the work of it in flight completed: the owner of a
-     * read or task that a worker runs may let go of it, see {@link ColumnWindow#release} and {@link IoPartition#release()}.
+     * read or task that a worker runs may let go of it, see {@link FileWindow#release} and {@link IoPartition#release()}.
      * No work may wait in the queue.
      */
     @Override
     public void close() {
-        pool.releaseQueue(this);
+        if (!isInline) {
+            pool.releaseQueue(this);
+        }
+    }
+
+    public boolean isAsync() {
+        return !isInline && pool.getWorkerCount() > 0;
     }
 
     /**
@@ -85,6 +97,10 @@ public final class FileReadQueue implements QuietCloseable {
      * queues, as {@link FileReadPool#submit(FileRead)} does.
      */
     public void submit(FileRead read) {
+        if (isInline) {
+            pool.executeReadInline(read);
+            return;
+        }
         pool.submit(this, read);
     }
 
@@ -93,14 +109,26 @@ public final class FileReadQueue implements QuietCloseable {
      * or once {@link FileReadPool#close()} has started, runs the task before returning. Allocates nothing either way.
      */
     public void submit(FileTask task) {
+        if (isInline) {
+            pool.executeTaskInline(task);
+            return;
+        }
         pool.submit(this, task);
     }
 
-    @Nullable ColumnWindow.ReleaseObserver getReleaseObserver() {
+    void submitBatch(FileRead head, FileRead tail, int count) {
+        if (isInline) {
+            pool.executeReadBatchInline(head);
+            return;
+        }
+        pool.submitBatch(this, head, tail, count);
+    }
+
+    @Nullable FileWindow.ReleaseObserver getReleaseObserver() {
         return pool.getReleaseObserver();
     }
 
-    @Nullable FileTask.ReleaseObserver getTaskReleaseObserver() {
+    public @Nullable FileTask.ReleaseObserver getTaskReleaseObserver() {
         return pool.getTaskReleaseObserver();
     }
 
@@ -139,6 +167,17 @@ public final class FileReadQueue implements QuietCloseable {
             read.prev = readTail;
         }
         readTail = read;
+    }
+
+    void pushBatch(FileRead head, FileRead tail) {
+        assert head != null && tail != null && head.prev == null && tail.next == null;
+        if (readTail == null) {
+            readHead = head;
+        } else {
+            readTail.next = head;
+            head.prev = readTail;
+        }
+        readTail = tail;
     }
 
     void push(FileTask task) {

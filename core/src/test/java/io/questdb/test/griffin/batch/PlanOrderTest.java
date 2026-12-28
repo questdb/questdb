@@ -73,6 +73,175 @@ public class PlanOrderTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testPrintedRowsDifferOnlyWhereThePlanLeavesThemOpen() throws Exception {
+        assertMemoryLeak(() -> {
+            createGroups();
+            final PlanOrderOracle oracle = new PlanOrderOracle(engine, sqlExecutionContext);
+            final String groups = "select k,count() c from t group by k";
+            // no order: the same groups in any order, each once
+            oracle.comparePrinted(groups, "k\tc\nA\t2\nB\t1\nC\t1\n", "k\tc\nC\t1\nA\t2\nB\t1\n");
+            assertPrintedDiffer(oracle, groups, "k\tc\nA\t2\nB\t1\nC\t1\n", "k\tc\nC\t1\nA\t2\nC\t1\n");
+            assertPrintedDiffer(oracle, groups, "k\tc\nA\t2\nB\t1\nC\t1\n", "k\tc\nC\t1\nA\t2\n");
+            assertPrintedDiffer(oracle, groups, "k\tc\nA\t2\nB\t1\nC\t1\n", "k\tn\nA\t2\nB\t1\nC\t1\n");
+            // the words alone are no clause
+            final String words = "select k,count() c,'order by k' \"order by\" from t /* order by k */ group by k -- order by k";
+            oracle.comparePrinted(words, "k\tc\torder by\nA\t2\torder by k\nB\t1\torder by k\n", "k\tc\torder by\nB\t1\torder by k\nA\t2\torder by k\n");
+            // an ORDER BY of the statement: the groups of equal keys in any order, the rows of a table in its order
+            oracle.comparePrinted(groups + " order by c", "k\tc\nB\t1\nC\t1\nA\t2\n", "k\tc\nC\t1\nB\t1\nA\t2\n");
+            assertPrintedDiffer(oracle, groups + " order by c", "k\tc\nB\t1\nC\t1\nA\t2\n", "k\tc\nA\t2\nB\t1\nC\t1\n");
+            assertPrintedDiffer(oracle, "select k,v from t order by k", "k\tv\nA\t1\nA\t2\n", "k\tv\nA\t2\nA\t1\n");
+            // the order of a table, with and without its timestamp
+            assertPrintedDiffer(oracle, "select k,ts from t", "k\tts\nA\t1\nB\t2\n", "k\tts\nB\t2\nA\t1\n");
+            assertPrintedDiffer(oracle, "select k from t where v > 0", "k\nA\nB\n", "k\nB\nA\n");
+            // a LIMIT keeps any of the groups, as many as it says
+            oracle.comparePrinted(groups + " limit 2", "k\tc\nA\t2\nB\t1\n", "k\tc\nC\t1\nA\t2\n");
+            assertPrintedDiffer(oracle, groups + " limit 2", "k\tc\nA\t2\nB\t1\n", "k\tc\nC\t1\nC\t1\n");
+            assertPrintedDiffer(oracle, groups + " limit 2", "k\tc\nA\t2\nB\t1\n", "k\tc\nA\t2\n");
+            assertPrintedDiffer(oracle, "select k,v::int v from t limit 1", "k\tv\nA\t1\n", "k\tv\nB\t2\n");
+            // the buckets come in the order of their timestamp, the groups of a bucket in any order
+            final String sample = "select ts,k,count() c from t sample by 1h";
+            oracle.comparePrinted(sample, "ts\tk\tc\n1\tA\t2\n1\tB\t1\n2\tA\t1\n", "ts\tk\tc\n1\tB\t1\n1\tA\t2\n2\tA\t1\n");
+            assertPrintedDiffer(oracle, sample, "ts\tk\tc\n1\tA\t2\n1\tB\t1\n2\tA\t1\n", "ts\tk\tc\n2\tA\t1\n1\tA\t2\n1\tB\t1\n");
+        });
+    }
+
+    @Test
+    public void testPrintedRowsOfAJoinHaveNoOrder() throws Exception {
+        assertMemoryLeak(() -> {
+            createGroups();
+            execute("create table u(k symbol,w int)");
+            execute("insert into u values('A',10),('A',20),('B',30)");
+            final PlanOrderOracle oracle = new PlanOrderOracle(engine, sqlExecutionContext);
+            final String join = "select t.v::int v,u.w from t join u on t.k = u.k";
+            final String rows = "v\tw\n1\t20\n1\t10\n2\t30\n3\t20\n3\t10\n";
+            oracle.comparePrinted(join, rows, "v\tw\n2\t30\n1\t10\n3\t10\n1\t20\n3\t20\n");
+            assertPrintedDiffer(oracle, join, rows, "v\tw\n2\t30\n1\t10\n1\t10\n1\t20\n3\t20\n");
+            // a sort orders the rows by its keys alone
+            oracle.comparePrinted(join + " order by w", "v\tw\n1\t10\n3\t10\n1\t20\n3\t20\n2\t30\n", "v\tw\n3\t10\n1\t10\n1\t20\n3\t20\n2\t30\n");
+            assertPrintedDiffer(oracle, join + " order by w", "v\tw\n1\t10\n3\t10\n1\t20\n3\t20\n2\t30\n", "v\tw\n1\t10\n1\t20\n3\t10\n3\t20\n2\t30\n");
+            // a LIMIT keeps any rows of the join, and any of equal keys once the rows are sorted
+            oracle.comparePrinted(join + " limit 2", "v\tw\n1\t20\n1\t10\n", "v\tw\n3\t10\n2\t30\n");
+            assertPrintedDiffer(oracle, join + " limit 2", "v\tw\n1\t20\n1\t10\n", "v\tw\n3\t10\n2\t20\n");
+            oracle.comparePrinted(join + " order by w limit 1", "v\tw\n1\t10\n", "v\tw\n3\t10\n");
+            assertPrintedDiffer(oracle, join + " order by w limit 1", "v\tw\n1\t10\n", "v\tw\n1\t20\n");
+            // a join that may read either side first gives up the timestamp of its master, which a LEFT join keeps
+            final String stamped = "select t.ts::long v,t.ts,u.w from t join u on t.k = u.k";
+            final String byTime = "v\tts\tw\n0\t1970-01-01T00:00:00.000000Z\t20\n0\t1970-01-01T00:00:00.000000Z\t10\n1\t1970-01-01T00:00:00.000001Z\t30\n";
+            final String bySide = "v\tts\tw\n1\t1970-01-01T00:00:00.000001Z\t30\n0\t1970-01-01T00:00:00.000000Z\t10\n0\t1970-01-01T00:00:00.000000Z\t20\n";
+            oracle.comparePrinted(stamped, byTime, bySide);
+            assertPrintedDiffer(oracle, stamped.replace("join", "left join"), byTime, bySide);
+            // the rows of a time join come in the order of its master
+            final String asof = "select t.v::int v,w.v::int w from t asof join t w";
+            assertPrintedDiffer(oracle, asof, "v\tw\n1\t1\n2\t2\n", "v\tw\n2\t2\n1\t1\n");
+        });
+    }
+
+    @Test
+    public void testPrintedRowsOfAJoinByTimeOverAJoinTieOnTheTimeOfTheMaster() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("create table m(id int,k int,ts timestamp) timestamp(ts) partition by day bypass wal");
+            execute("insert into m values(1,1,1),(2,2,2)");
+            execute("create table s(k int,tag int)");
+            execute("insert into s values(1,10),(1,11),(2,20)");
+            execute("create table q(price int,ts timestamp) timestamp(ts) partition by day bypass wal");
+            execute("insert into q values(5,0),(6,2)");
+            final PlanOrderOracle oracle = new PlanOrderOracle(engine, sqlExecutionContext);
+            // the master row 1 joins two rows, of one time, which read the same quote
+            final String head = "ts\tid\ttag\tprice\n";
+            final String t1 = "1970-01-01T00:00:00.000001Z\t1\t";
+            final String t2 = "1970-01-01T00:00:00.000002Z\t2\t20\t";
+            for (String[] join : new String[][]{{"asof", "6\n"}, {"lt", "5\n"}}) {
+                final String sql = "select m.ts,m.id,s.tag,q.price from m join s on m.k = s.k " + join[0] + " join q";
+                final String expected = head + t1 + "10\t5\n" + t1 + "11\t5\n" + t2 + join[1];
+                oracle.comparePrinted(sql, expected, head + t1 + "11\t5\n" + t1 + "10\t5\n" + t2 + join[1]);
+                // another quote, a row twice, and rows out of the order of their time
+                assertPrintedDiffer(oracle, sql, expected, head + t1 + "10\t5\n" + t1 + "11\t6\n" + t2 + join[1]);
+                assertPrintedDiffer(oracle, sql, expected, head + t1 + "10\t5\n" + t1 + "10\t5\n" + t2 + join[1]);
+                assertPrintedDiffer(oracle, sql, expected, head + t1 + "10\t5\n" + t2 + join[1] + t1 + "11\t5\n");
+            }
+        });
+    }
+
+    @Test
+    public void testPrintedRowsOfALimitedJoinComeFromTheWholeJoin() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("create table m(id int,k int,ts timestamp) timestamp(ts) partition by day bypass wal");
+            execute("insert into m values(1,1,1),(2,2,2),(3,1,3),(4,3,4)");
+            execute("create table s(k int,tag int)");
+            execute("insert into s values(1,10),(1,11),(2,20)");
+            final PlanOrderOracle oracle = new PlanOrderOracle(engine, sqlExecutionContext);
+            // the join without the LIMIT has the rows (2,20), (3,10) and (3,11): legacy reads the last master rows alone
+            // to find the last joined ones, and with them it would find no row for the master row 4
+            final String join = "select m.id,s.tag from m join s on m.k = s.k where m.id > 1";
+            for (String limit : new String[]{" limit -1", " limit 1"}) {
+                for (String row : new String[]{"2\t20\n", "3\t10\n", "3\t11\n"}) {
+                    oracle.comparePrinted(join + limit, "id\ttag\n3\t10\n", "id\ttag\n" + row);
+                }
+                // a row the filter excludes, a row the join has not, and a row too many
+                assertPrintedDiffer(oracle, join + limit, "id\ttag\n3\t10\n", "id\ttag\n1\t10\n");
+                assertPrintedDiffer(oracle, join + limit, "id\ttag\n3\t10\n", "id\ttag\n3\t20\n");
+                assertPrintedDiffer(oracle, join + limit, "id\ttag\n3\t10\n", "id\ttag\n3\t10\n3\t11\n");
+            }
+            // each row counts as often as the join has it
+            assertPrintedDiffer(oracle, join + " limit -2", "id\ttag\n3\t10\n3\t11\n", "id\ttag\n3\t11\n3\t11\n");
+            // the count reaches the filter over a join too
+            final String filtered = "select m.id,s.tag from m left join s on m.k = s.k where s.tag > 10 or m.id = 4 limit 1";
+            for (String row : new String[]{"1\t11\n", "2\t20\n", "3\t11\n", "4\tnull\n"}) {
+                oracle.comparePrinted(filtered, "id\ttag\n1\t11\n", "id\ttag\n" + row);
+            }
+            assertPrintedDiffer(oracle, filtered, "id\ttag\n1\t11\n", "id\ttag\n3\t10\n");
+        });
+    }
+
+    @Test
+    public void testPrintedRowsTieOnKeysTheOutputLeavesOut() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("create table m(id int,k int,ts timestamp) timestamp(ts) partition by day bypass wal");
+            execute("insert into m values(1,1,1),(2,2,2),(3,1,3)");
+            execute("create table s(k int,tag int)");
+            execute("insert into s values(1,10),(1,11),(2,20)");
+            final PlanOrderOracle oracle = new PlanOrderOracle(engine, sqlExecutionContext);
+            // each master row joins the rows of its key, which tie on the timestamp the select list leaves out
+            final String join = "select m.id,s.tag from m join s on m.k = s.k order by m.ts desc";
+            oracle.comparePrinted(join, "id\ttag\n3\t10\n3\t11\n2\t20\n1\t10\n1\t11\n", "id\ttag\n3\t11\n3\t10\n2\t20\n1\t10\n1\t11\n");
+            assertPrintedDiffer(oracle, join, "id\ttag\n3\t10\n3\t11\n2\t20\n1\t10\n1\t11\n", "id\ttag\n3\t10\n2\t20\n3\t11\n1\t10\n1\t11\n");
+            oracle.comparePrinted(join + " limit 1", "id\ttag\n3\t10\n", "id\ttag\n3\t11\n");
+            assertPrintedDiffer(oracle, join + " limit 1", "id\ttag\n3\t10\n", "id\ttag\n2\t20\n");
+            oracle.comparePrinted(join + " limit -1", "id\ttag\n1\t11\n", "id\ttag\n1\t10\n");
+            assertPrintedDiffer(oracle, join + " limit -1", "id\ttag\n1\t11\n", "id\ttag\n3\t10\n");
+            assertPrintedDiffer(oracle, join + " limit -2", "id\ttag\n1\t10\n1\t11\n", "id\ttag\n1\t10\n1\t10\n");
+            // the rows of a table keep their place among equal keys
+            execute("insert into m values(4,1,3)");
+            final String table = "select id from m order by ts desc";
+            assertPrintedDiffer(oracle, table, "id\n4\n3\n2\n1\n", "id\n3\n4\n1\n2\n");
+        });
+    }
+
+    @Test
+    public void testPrintedSumsDifferInTheirLastDigits() throws Exception {
+        assertMemoryLeak(() -> {
+            createGroups();
+            final PlanOrderOracle oracle = new PlanOrderOracle(engine, sqlExecutionContext);
+            final String sums = "select k,sum(v) s,max(v) m from t group by k";
+            final String expected = "k\ts\tm\nA\t10.0\t0.3\nB\t0.3\t0.3\n";
+            // the groups pair up by the values that have one text
+            oracle.comparePrinted(sums, expected, "k\ts\tm\nB\t0.30000000000000004\t0.3\nA\t9.999999999999998\t0.3\n");
+            assertPrintedDiffer(oracle, sums, expected, "k\ts\tm\nA\t10.0\t0.30000000000000004\nB\t0.3\t0.3\n");
+            assertPrintedDiffer(oracle, sums, expected, "k\ts\tm\nA\t10.00000001\t0.3\nB\t0.3\t0.3\n");
+            assertPrintedDiffer(oracle, sums, expected, "k\ts\tm\nA\tnull\t0.3\nB\t0.3\t0.3\n");
+            // an ORDER BY keeps the tolerance, an expression over the columns of a table has none
+            oracle.comparePrinted(sums + " order by k", expected, "k\ts\tm\nA\t9.999999999999998\t0.3\nB\t0.3\t0.3\n");
+            assertPrintedDiffer(oracle, "select v * 0.1 d from t", "d\n0.3\n", "d\n0.30000000000000004\n");
+            // an expression over a sum has that of the sum, unless its values are no floating point ones
+            final String ratio = "select sum(v) / count() r, sum(v)::string s, max(v) * 2 m from t";
+            oracle.comparePrinted(ratio, "r\ts\tm\n0.3\t0.3\t0.3\n", "r\ts\tm\n0.30000000000000004\t0.3\t0.3\n");
+            assertPrintedDiffer(oracle, ratio, "r\ts\tm\n0.3\t0.3\t0.3\n", "r\ts\tm\n0.30000001\t0.3\t0.3\n");
+            assertPrintedDiffer(oracle, ratio, "r\ts\tm\n0.3\t0.3\t0.3\n", "r\ts\tm\n0.3\t0.30000000000000004\t0.3\n");
+            assertPrintedDiffer(oracle, ratio, "r\ts\tm\n0.3\t0.3\t0.3\n", "r\ts\tm\n0.3\t0.3\t0.30000000000000004\n");
+        });
+    }
+
+    @Test
     public void testBoundsAndEqualKeys() throws Exception {
         assertMemoryLeak(() -> {
             createGroups();
@@ -356,6 +525,35 @@ public class PlanOrderTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSetOperationsKeepTheOrderOfUnionAllOnly() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE so (k LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO so VALUES (1, '2024-01-01'), (2, '2024-01-02'), (3, '2024-01-03')");
+            final PlanOrderOracle oracle = new PlanOrderOracle(engine, sqlExecutionContext);
+            final String[][] operations = {
+                    {"UNION ALL", "k < 0"}, {"UNION", "k < 0"}, {"EXCEPT", "k < 0"}, {"EXCEPT ALL", "k < 0"}, {"INTERSECT", "k > 0"}, {"INTERSECT ALL", "k > 0"}
+            };
+            for (String[] operation : operations) {
+                final String set = "(SELECT k FROM so " + operation[0] + " SELECT k FROM so WHERE " + operation[1] + ")";
+                final boolean isOrdered = operation[0].equals("UNION ALL");
+                oracle.verify("SELECT * FROM " + set, (query, rows) -> {
+                    Assert.assertEquals(3, rows.size());
+                    if (isOrdered) {
+                        Assert.assertThrows(AssertionError.class, () -> query.compare(rows.reversed()));
+                    } else {
+                        query.compare(rows.reversed());
+                    }
+                    Assert.assertThrows(AssertionError.class, () -> query.compare(List.of(rows.get(0), rows.get(0), rows.get(1))));
+                });
+                // the join may build either side of a keyed set operation, and designates a timestamp only over a fixed one
+                Assert.assertEquals(!isOrdered, oracle.hasOpenDesignation("SELECT so.ts, u.k FROM so JOIN " + set + " u ON u.k = so.k"));
+                Assert.assertFalse(oracle.hasOpenDesignation("SELECT * FROM " + set));
+            }
+            Assert.assertFalse(oracle.hasOpenDesignation("SELECT a.ts, b.k FROM so a JOIN so b ON a.k = b.k"));
+        });
+    }
+
+    @Test
     public void testTolerantSortKeyLeavesTheOrderOfLaterKeysOpen() throws Exception {
         assertMemoryLeak(() -> {
             execute("create table ip(k ipv4,v double)");
@@ -475,6 +673,11 @@ public class PlanOrderTest extends AbstractCairoTest {
                 Assert.assertThrows(AssertionError.class, () -> query.compare(changed));
             });
         });
+    }
+
+    private static void assertPrintedDiffer(PlanOrderOracle oracle, String sql, String expected, String actual) {
+        final AssertionError e = Assert.assertThrows(AssertionError.class, () -> oracle.comparePrinted(sql, expected, actual));
+        TestUtils.assertContains(e.getMessage(), actual);
     }
 
     private static void createGroups() throws Exception {

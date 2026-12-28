@@ -1,0 +1,322 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+
+package io.questdb.griffin.batch.kernel;
+
+import io.questdb.std.IntList;
+import io.questdb.std.MemoryTag;
+import io.questdb.std.Unsafe;
+import org.jetbrains.annotations.Nullable;
+
+import java.lang.invoke.MethodHandle;
+
+import static java.lang.foreign.ValueLayout.JAVA_INT;
+import static java.lang.foreign.ValueLayout.JAVA_LONG;
+
+/**
+ * The hash GROUP BY of the Rust engine, see {@code qdbr/src/kernel/group.rs}: every object is an address. The drivers
+ * group the rows that they take, each in a driver of its own, and bring the groups together in rounds of tasks; then
+ * readers return the groups, part by part. What a specification makes may outlive it; a grouping outlives whatever reads
+ * it.
+ */
+public final class NativeGroups {
+    public static final int CALL_ARGS_OFFSET = 8;
+    public static final int CALL_ARG_COUNT_OFFSET = 16;
+    /** The BOOLEAN column with the condition of the call's FILTER, or -1. */
+    public static final int CALL_CONDITION_OFFSET = 40;
+    /** The code of the function, see {@link NativeAggregates#function}. */
+    public static final int CALL_FUNCTION_OFFSET = 0;
+    public static final int CALL_PARAMS_OFFSET = 24;
+    public static final int CALL_PARAM_COUNT_OFFSET = 32;
+    public static final int CALL_POSITION_OFFSET = 44;
+    public static final int CALL_RESULT_OFFSET = 4;
+    public static final int CALL_SIZE = 48;
+    public static final int INPUT_COLUMNS_OFFSET = 0;
+    public static final int INPUT_COLUMN_COUNT_OFFSET = 8;
+    /** The place of the first row in the order of the input, of which each driver sees its part. */
+    public static final int INPUT_FIRST_TOKEN_OFFSET = 32;
+    /** A byte for each column, 1 for one whose texts stay where they are for as long as the groups, or 0 for none. */
+    public static final int INPUT_LASTING_OFFSET = 40;
+    public static final int INPUT_ROWS_OFFSET = 16;
+    public static final int INPUT_SIZE = 48;
+    public static final int SPEC_CALLS_OFFSET = 24;
+    public static final int SPEC_CALL_COUNT_OFFSET = 32;
+    /** 1 when the rows of a stream come from the last one of their table on, else 0. */
+    public static final int SPEC_IS_BACKWARD_OFFSET = 40;
+    public static final int SPEC_KEYS_OFFSET = 0;
+    public static final int SPEC_KEY_COUNT_OFFSET = 8;
+    /** The number of the first keys that order the rows, see {@link NativeStreamGroups}. */
+    public static final int SPEC_ORDERED_COUNT_OFFSET = 16;
+    public static final int SPEC_SIZE = 48;
+    private static final MethodHandle BEGIN = NativeCalls.bind("qdb_group_begin", JAVA_LONG, JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle BEGIN_PART = NativeCalls.bindGetter("qdb_group_reader_begin", JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle CREATE = NativeCalls.bind("qdb_group_create", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT);
+    private static final MethodHandle CREATE_DRIVER = NativeCalls.bind("qdb_group_create_driver", JAVA_LONG, JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle CREATE_READER = NativeCalls.bind("qdb_group_create_reader", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle CREATE_SPEC = NativeCalls.bind("qdb_group_create_spec", JAVA_LONG, JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle DESTROY = NativeCalls.bind("qdb_group_destroy", null, JAVA_LONG);
+    private static final MethodHandle DESTROY_DRIVER = NativeCalls.bind("qdb_group_destroy_driver", null, JAVA_LONG);
+    private static final MethodHandle DESTROY_READER = NativeCalls.bind("qdb_group_destroy_reader", null, JAVA_LONG);
+    private static final MethodHandle DESTROY_SPEC = NativeCalls.bind("qdb_group_destroy_spec", null, JAVA_LONG);
+    private static final MethodHandle FAILURE = NativeCalls.bindGetter("qdb_group_failure", JAVA_LONG);
+    private static final MethodHandle FETCH = NativeCalls.bind("qdb_group_reader_fetch", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle FINISH = NativeCalls.bind("qdb_group_finish", JAVA_LONG, JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle MERGE = NativeCalls.bind("qdb_group_merge", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle NEXT = NativeCalls.bind("qdb_group_reader_next", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle NEXT_ROUND = NativeCalls.bind("qdb_group_next_round", JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle PARTS = NativeCalls.bindGetter("qdb_group_parts", JAVA_LONG);
+    private static final MethodHandle PUSH = NativeCalls.bind("qdb_group_push", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle RENEW = NativeCalls.bind("qdb_group_renew", JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG);
+    private static final MethodHandle RENEW_DRIVER = NativeCalls.bind("qdb_group_renew_driver", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle RENEW_READER = NativeCalls.bind("qdb_group_renew_reader", JAVA_LONG, JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle TEXT_BYTES = NativeCalls.bindGetter("qdb_group_text_bytes", JAVA_LONG, JAVA_LONG);
+
+    private NativeGroups() {
+    }
+
+    /**
+     * The rows that follow are those of a morsel, numbered in the order of the input. Without keys the results of the
+     * morsels add up in that order, so the digits of a sum do not depend on the drivers.
+     */
+    public static void begin(long driver, long morsel) {
+        try {
+            NativeCalls.check((long) BEGIN.invokeExact(driver, morsel));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    /** Starts to read a part of the groups. */
+    public static void beginPart(long reader, long part) {
+        try {
+            NativeCalls.check((long) BEGIN_PART.invokeExact(reader, part));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    /**
+     * {@code expectedGroups}: the groups there may be, or 0; {@code priorBits}: the bits of the hash that all of the rows
+     * share.
+     */
+    public static long create(long spec, long allocator, int driverCount, long expectedGroups, int priorBits) {
+        try {
+            return NativeCalls.check((long) CREATE.invokeExact(spec, allocator, driverCount, expectedGroups, priorBits));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    public static long createDriver(long spec, long allocator) {
+        try {
+            return NativeCalls.check((long) CREATE_DRIVER.invokeExact(spec, allocator));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    /** The batches that it writes name no dictionary for their SYMBOL columns. */
+    /** A reader of the columns at the places {@code picked} among the keys and the results, or of all for null. */
+    public static long createReader(long spec, @Nullable IntList picked, long allocator) {
+        final int count = picked != null ? picked.size() : 0;
+        // no column is not every column
+        final long size = picked != null ? Math.max(count, 1L) * Integer.BYTES : 0;
+        final long address = size > 0 ? Unsafe.malloc(size, MemoryTag.NATIVE_DEFAULT) : 0;
+        try {
+            for (int i = 0; i < count; i++) {
+                Unsafe.putInt(address + (long) i * Integer.BYTES, picked.getQuick(i));
+            }
+            return NativeCalls.check((long) CREATE_READER.invokeExact(spec, address, (long) count, allocator));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        } finally {
+            Unsafe.free(address, size, MemoryTag.NATIVE_DEFAULT);
+        }
+    }
+
+    /** The specification that the {@link #SPEC_SIZE description} asks for, which the call reads. */
+    public static long createSpec(long description, long allocator) {
+        try {
+            return NativeCalls.check((long) CREATE_SPEC.invokeExact(description, allocator));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    public static void destroy(long grouping) {
+        try {
+            DESTROY.invokeExact(grouping);
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    public static void destroyDriver(long driver) {
+        try {
+            DESTROY_DRIVER.invokeExact(driver);
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    public static void destroyReader(long reader) {
+        try {
+            DESTROY_READER.invokeExact(reader);
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    public static void destroySpec(long spec) {
+        try {
+            DESTROY_SPEC.invokeExact(spec);
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    /**
+     * The address of the error of the cell that failed the last {@link #push}, see {@link NativeExpressions#cellError}.
+     */
+    public static long failure(long driver) {
+        try {
+            return NativeCalls.check((long) FAILURE.invokeExact(driver));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    /**
+     * Writes the groups added to {@code fetch}, see {@link NativeRowFetch}, to {@code batch}, by a reader of the calling
+     * thread. The locator of a group has its part in place of a frame, and its place among those that the reader
+     * returns of the part.
+     */
+    public static void fetch(long reader, long grouping, long fetch, long batch) {
+        try {
+            NativeCalls.check((long) FETCH.invokeExact(reader, grouping, fetch, batch));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    /** Ends the input of a driver, and returns the number of its groups. Threads may do so at once. */
+    public static long finish(long grouping, long driver) {
+        try {
+            return NativeCalls.check((long) FINISH.invokeExact(grouping, driver));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    /** Runs a task of the round to its end, on any thread, with a driver that no other thread uses. */
+    public static void merge(long grouping, long driver, long task) {
+        try {
+            NativeCalls.check((long) MERGE.invokeExact(grouping, driver, task));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    /** Writes the next groups of the part to {@code batch}, see {@link NativeRowBatch}, and returns the progress. */
+    public static int next(long reader, long grouping, long batch) {
+        try {
+            return (int) NativeCalls.check((long) NEXT.invokeExact(reader, grouping, batch));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    /**
+     * Plans the next round, once every driver finished and every task of the last round ended, and returns its number
+     * of tasks, or 0 once the groups are complete.
+     */
+    public static int nextRound(long grouping) {
+        try {
+            return (int) NativeCalls.check((long) NEXT_ROUND.invokeExact(grouping));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    /** The parts in which readers take the groups, once they are complete. */
+    public static int partCount(long grouping) {
+        try {
+            return (int) NativeCalls.check((long) PARTS.invokeExact(grouping));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    /**
+     * Groups the rows that the {@link #INPUT_SIZE description} at {@code input} names, and returns the progress: whether a
+     * cell {@link #failure failed}.
+     */
+    public static int push(long grouping, long driver, long input) {
+        try {
+            return (int) NativeCalls.check((long) PUSH.invokeExact(grouping, driver, input));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    /**
+     * Makes a grouping, whose groups go, as {@link #create} would for {@code driverCount} drivers. It keeps its memory for
+     * the next execution, but for {@code excess} bytes, or all that it has. {@link #renewDriver} does the same for each of
+     * its drivers then, and {@link #renewReader} for a reader.
+     */
+    public static void renew(long grouping, int driverCount, long excess) {
+        try {
+            NativeCalls.check((long) RENEW.invokeExact(grouping, driverCount, excess));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    public static void renewDriver(long driver, long grouping, long excess) {
+        try {
+            NativeCalls.check((long) RENEW_DRIVER.invokeExact(driver, grouping, excess));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    public static void renewReader(long reader, long excess) {
+        try {
+            NativeCalls.check((long) RENEW_READER.invokeExact(reader, excess));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    /**
+     * The bytes of the results of call {@code call} across all groups of {@code grouping}, once the groups are complete.
+     */
+    public static long textBytes(long grouping, long call) {
+        try {
+            return NativeCalls.check((long) TEXT_BYTES.invokeExact(grouping, call));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+}

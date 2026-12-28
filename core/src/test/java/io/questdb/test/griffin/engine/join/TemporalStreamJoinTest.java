@@ -162,7 +162,9 @@ public class TemporalStreamJoinTest extends AbstractCairoTest {
             final String sql = "SELECT l.ts, b.ts AS rts, b.v, b.n FROM probes l " + join + " JOIN (" + sub + ") b ON (k)";
             final String expected = TestUtils.printSqlToString(engine, context, sql.replace(sub, "SELECT *, 1L AS n FROM history"), new StringSink());
             assertQuery(sql).withEngine(engine).withContext(context).noLeakCheck()
-                    .timestamp("ts").expectSize().noRandomAccess().withPlanContaining("Materialize", lightJoinPlan(true)).returns(expected);
+                    .timestamp("ts").expectSize().noRandomAccess()
+                    .withBatchPlanContaining(batchSweepJoinPlan(), "Stream Group By")
+                    .withPlanContaining("Materialize", lightJoinPlan(true)).returns(expected);
         });
     }
 
@@ -200,6 +202,7 @@ public class TemporalStreamJoinTest extends AbstractCairoTest {
                     final String expected = TestUtils.printSqlToString(engine, context, query(oracle, true), new StringSink());
                     assertQuery(query(sub, true)).withEngine(engine).withContext(context).noLeakCheck()
                             .timestamp("ts").expectSize().noRandomAccess()
+                            .withBatchPlanContaining(batchSweepJoinPlan(), "Stream Group By")
                             .withPlanContaining("Materialize", "Stream Group By", lightJoinPlan(true)).returns(expected);
                 }
             }
@@ -217,9 +220,12 @@ public class TemporalStreamJoinTest extends AbstractCairoTest {
                 final String sql = "SELECT sum(b.n) AS total FROM l " + join + " JOIN (" + sub + ") b"
                         + (mode == 0 ? "" : " ON (k)");
                 assertQuery(sql).withEngine(engine).withContext(context).noLeakCheck()
+                        .withBatchPlanNotContaining("Ordered Build")
                         .assertsPlanNotContaining("Materialize");
                 assertQuery(sql).withEngine(engine).withContext(context).noLeakCheck()
-                        .expectSize().noRandomAccess().withPlanContaining("Stream Group By")
+                        .expectSize().noRandomAccess()
+                        .withBatchPlanContaining(batchSweepJoinPlan(), "Stream Group By")
+                        .withPlanContaining("Stream Group By")
                         .returns("total\n10000\n");
                 assertQuery(sql).withEngine(engine).withContext(context).noLeakCheck().fullFatJoins()
                         .expectSize().noRandomAccess()
@@ -255,6 +261,7 @@ public class TemporalStreamJoinTest extends AbstractCairoTest {
             final String sql = query(RHS, true);
             // EXPLAIN constructs and closes the adapted factory without opening a cursor.
             assertQuery(sql).withEngine(engine).withContext(context).noLeakCheck()
+                    .withBatchPlanContaining(batchSweepJoinPlan(), "Stream Group By")
                     .assertsPlanContaining("Materialize", lightJoinPlan(true));
             // The parser rejects negative tolerance before code generation. An unsupported unit instead
             // reaches tolerance() inside generateJoinAsof/Lt, after generateJoins has adopted the copy.
@@ -274,7 +281,10 @@ public class TemporalStreamJoinTest extends AbstractCairoTest {
                     .assertsPlanContaining("Stream Group By");
             try (RecordCursorFactory factory = compiler.compile(sub, context).getRecordCursorFactory()) {
                 Assert.assertFalse(factory.recordCursorSupportsRandomAccess());
-                Assert.assertTrue(factory.isRewindRecomputing());
+                if (!isBatchEngine()) {
+                    // BATCH factories stream directly and do not use LEGACY's isRewindRecomputing() copy fallback.
+                    Assert.assertTrue(factory.isRewindRecomputing());
+                }
                 Assert.assertEquals(ColumnType.INTERVAL_TIMESTAMP_MICRO, factory.getMetadata().getColumnType(1));
             }
             final String sql = query(sub, false);
@@ -312,14 +322,18 @@ public class TemporalStreamJoinTest extends AbstractCairoTest {
             createTables(engine, context, "VARCHAR", "'alpha'", "'beta'");
             final String sub = "SELECT * FROM (" + RHS + ") LIMIT -3";
             assertQuery(sub).withEngine(engine).withContext(context).noLeakCheck()
+                    .withBatchPlanContaining("Sort", "Limit", "Stream Group By", "limit: 3")
                     .assertsPlanContaining("Materialize", "Stream Group By");
             try (RecordCursorFactory factory = compiler.compile(sub, context).getRecordCursorFactory()) {
                 Assert.assertFalse(factory.recordCursorSupportsRandomAccess());
-                // The non-strict copy streams its base again on a rewind once its rows outgrow the memory limit, so
-                // it reports the rewind cost of its base, and the join keeps a copy of its own above the LIMIT.
-                Assert.assertTrue(factory.isRewindRecomputing());
+                if (!isBatchEngine()) {
+                    // The non-strict copy streams its base again on a rewind once its rows outgrow the memory limit, so
+                    // it reports the rewind cost of its base, and the join keeps a copy of its own above the LIMIT.
+                    Assert.assertTrue(factory.isRewindRecomputing());
+                }
             }
             assertQuery(query(sub, false)).withEngine(engine).withContext(context).noLeakCheck()
+                    .withBatchPlanContaining(batchSweepJoinPlan(), "Sort", "Limit", "Stream Group By", "limit: 3")
                     .withPlanContaining("Materialize\n            Limit value: -3")
                     .timestamp("ts").expectSize().noRandomAccess().returns(expectedTextRows());
         });
@@ -330,7 +344,9 @@ public class TemporalStreamJoinTest extends AbstractCairoTest {
         run((engine, compiler, context) -> {
             createTables(engine, context, "VARCHAR", "'alpha'", "'beta'");
             final String sql = query(RHS.replace("FROM r ", "FROM r WHERE test_match() "), true);
-            assertQuery(sql).withEngine(engine).withContext(context).noLeakCheck().assertsPlanContaining("Materialize", lightJoinPlan(true));
+            assertQuery(sql).withEngine(engine).withContext(context).noLeakCheck()
+                    .withBatchPlanContaining(batchSweepJoinPlan(), "Stream Group By", "filter: test_match()")
+                    .assertsPlanContaining("Materialize", lightJoinPlan(true));
             try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
                 for (int iteration = 0; iteration < 3; iteration++) {
                     final String expected = TestUtils.printSqlToString(engine, context, query(RHS, true).replace("FROM r ", "FROM r_hash "), new StringSink());
@@ -356,6 +372,7 @@ public class TemporalStreamJoinTest extends AbstractCairoTest {
             final String expected = TestUtils.printSqlToString(engine, context, query(RHS, true).replace("FROM r ", "FROM r_hash "), new StringSink());
             assertQuery(streamSql).withEngine(engine).withContext(context).noLeakCheck()
                     .timestamp("ts").expectSize(false).noRandomAccess()
+                    .withBatchPlanContaining(batchSweepJoinPlan(), "Stream Group By")
                     .withPlanContaining("Materialize", "Stream Group By", lightJoinPlan(true)).returns(expected);
         });
     }
@@ -366,9 +383,12 @@ public class TemporalStreamJoinTest extends AbstractCairoTest {
             createTables(engine, context, "VARCHAR", "'alpha'", "'beta'");
             final String sql = query(RHS + ", v", false);
             assertQuery(sql).withEngine(engine).withContext(context).noLeakCheck()
+                    .withBatchPlanNotContaining("Ordered Build")
                     .assertsPlanNotContaining("Materialize");
             assertQuery(sql).withEngine(engine).withContext(context).noLeakCheck()
-                    .timestamp("ts").expectSize().noRandomAccess().withPlanContaining("Stream Group By", "sort")
+                    .timestamp("ts").expectSize().noRandomAccess()
+                    .withBatchPlanContaining(batchSweepJoinPlan(), "Sort", "Stream Group By")
+                    .withPlanContaining("Stream Group By", "sort")
                     .returns(expectedTextRows());
         });
     }
@@ -380,11 +400,16 @@ public class TemporalStreamJoinTest extends AbstractCairoTest {
         run((engine, compiler, context) -> {
             createLargeTables(engine, context, false);
             final String union = "SELECT * FROM (SELECT ts, k, v, 1L AS n FROM r UNION ALL SELECT ts, k, v, 1L AS n FROM r WHERE ts < 0) TIMESTAMP(ts)";
-            assertQuery(query(union, false))
-                    .withEngine(engine)
-                    .withContext(context)
-                    .noLeakCheck()
-                    .failsWith("materialized rows exceed the memory limit [maxBytes=256]");
+            // the batch engine has no page budget for one copy: the memory limit of the query stops it
+            if (!isBatchEngine()) {
+                assertQuery(query(union, false))
+                        .withEngine(engine)
+                        .withContext(context)
+                        .noLeakCheck()
+                        .failsWith("materialized rows exceed the memory limit [maxBytes=256]");
+            } else {
+                assertBatchMemoryLimit(engine, context, query(union, false), 1_048_576);
+            }
             final String expected = TestUtils.printSqlToString(engine, context, query("SELECT ts, k, v, 1L AS n FROM r", false), new StringSink());
             Assert.assertEquals(expected, TestUtils.printSqlToString(engine, context, query(RHS, false), new StringSink()));
         });
@@ -427,10 +452,15 @@ public class TemporalStreamJoinTest extends AbstractCairoTest {
             // master row and keeps every left row, so no filter runs on l and the size is known.
             final String oracle = sql.replace("FROM r ", "FROM r_hash ");
             assertQuery(oracle).withEngine(engine).withContext(context).noLeakCheck()
-                    .timestamp("ts").expectSize().noRandomAccess().withPlanContaining("keyCheck: s=v").withPlanNotContaining("Filter")
+                    .timestamp("ts").expectSize().noRandomAccess()
+                    .withBatchPlanContaining(batchSweepJoinPlan(), "condition: l.s = b.s AND l.v = b.s")
+                    .withBatchPlanNotContaining("Filter")
+                    .withPlanContaining("keyCheck: s=v").withPlanNotContaining("Filter")
                     .returns(expected);
             assertQuery(sql).withEngine(engine).withContext(context).noLeakCheck()
                     .timestamp("ts").expectSize().noRandomAccess().columnType(1, ColumnType.SYMBOL).columnType(2, ColumnType.SYMBOL)
+                    .withBatchPlanContaining(batchSweepJoinPlan(), "Stream Group By", "condition: l.s = b.s AND l.v = b.s")
+                    .withBatchPlanNotContaining("Filter")
                     .withPlanContaining("Materialize", "Stream Group By", lightJoinPlan(true), "keyCheck: s=v")
                     .withPlanNotContaining("Filter").returns(expected);
         });
@@ -444,7 +474,9 @@ public class TemporalStreamJoinTest extends AbstractCairoTest {
                 final String sql = query(RHS, mode == 1);
                 final String expected = TestUtils.printSqlToString(engine, context, query("SELECT ts, k, v, 1L AS n FROM r", mode == 1), new StringSink());
                 assertQuery(sql).withEngine(engine).withContext(context).noLeakCheck()
-                        .timestamp("ts").expectSize().noRandomAccess().withPlanContaining("Materialize", lightJoinPlan(mode == 1)).returns(expected);
+                        .timestamp("ts").expectSize().noRandomAccess()
+                        .withBatchPlanContaining(batchSweepJoinPlan(), "Stream Group By")
+                        .withPlanContaining("Materialize", lightJoinPlan(mode == 1)).returns(expected);
                 try (
                         NetworkSqlExecutionCircuitBreaker breaker = new NetworkSqlExecutionCircuitBreaker(engine,
                                 new DefaultSqlExecutionCircuitBreakerConfiguration() {
@@ -515,14 +547,22 @@ public class TemporalStreamJoinTest extends AbstractCairoTest {
                 final String sub = "SELECT ts, k, v, count() AS n FROM " + right + " GROUP BY ts, k, v ORDER BY ts";
                 final String sql = "SELECT l.ts, l.k, b.ts AS rts, b.v, b.n FROM " + left + " l " + join
                         + " JOIN (" + sub + ") b ON (k) TOLERANCE 1s";
-                final String expected = TestUtils.printSqlToString(engine, context,
-                        sql.replace(sub, "SELECT *, 1L AS n FROM " + right), new StringSink());
+                final String reference = sql.replace(sub, "SELECT *, 1L AS n FROM " + right);
+                final String expected = TestUtils.printSqlToString(engine, context, reference, new StringSink());
                 assertQuery(sql).withEngine(engine).withContext(context).noLeakCheck()
                         .timestamp("ts").expectSize().noRandomAccess()
                         .columnType(2, (types & 2) == 0 ? ColumnType.TIMESTAMP : ColumnType.TIMESTAMP_NANO)
+                        .withBatchPlanContaining(batchSweepJoinPlan(), "Stream Group By", "tolerance: 1s")
                         .withPlanContaining("Materialize", "Stream Group By", lightJoinPlan(true)).returns(expected);
-                assertQuery(sql.replace("ORDER BY ts", "ORDER BY ts DESC")).withEngine(engine).withContext(context).noLeakCheck()
-                        .failsWith("right side of time series join doesn't have ASC timestamp order");
+                // the batch engine sorts a side that is in no ascending order of time
+                final String descending = sql.replace("ORDER BY ts", "ORDER BY ts DESC");
+                if (!isBatchEngine()) {
+                    assertQuery(descending).withEngine(engine).withContext(context).noLeakCheck()
+                            .failsWith("right side of time series join doesn't have ASC timestamp order");
+                } else {
+                    assertQuery(descending).withEngine(engine).withContext(context).noLeakCheck().withOrderQuery(reference)
+                            .timestamp("ts").sizeMayVary().noRandomAccess().returns(expected);
+                }
             }
         });
     }
@@ -538,6 +578,7 @@ public class TemporalStreamJoinTest extends AbstractCairoTest {
             final String expected = TestUtils.printSqlToString(engine, context, query("SELECT ts, v, 1L AS n FROM r", false), new StringSink());
             assertQuery(sql).withEngine(engine).withContext(context).noLeakCheck()
                     .timestamp("ts").expectSize().noRandomAccess()
+                    .withBatchPlanContaining(batchOrderedJoinPlan(), "Ordered Build", "Union All")
                     .withPlanContaining("Materialize", "Union All", lightJoinPlan(false)).returns(expected);
         });
     }
@@ -551,9 +592,12 @@ public class TemporalStreamJoinTest extends AbstractCairoTest {
             final String sql = "SELECT sum(b.n) AS total FROM l " + join
                     + " JOIN (SELECT ts, v, count() AS n FROM r GROUP BY ts, v ORDER BY ts) b ON (v)";
             assertQuery(sql).withEngine(engine).withContext(context).noLeakCheck()
+                    .withBatchPlanNotContaining("Ordered Build")
                     .assertsPlanNotContaining("Materialize");
             assertQuery(sql).withEngine(engine).withContext(context).noLeakCheck()
-                    .expectSize().noRandomAccess().withPlanContaining("Stream Group By")
+                    .expectSize().noRandomAccess()
+                    .withBatchPlanContaining(batchSweepJoinPlan(), "Stream Group By")
+                    .withPlanContaining("Stream Group By")
                     .returns("total\n10000\n");
         });
     }
@@ -579,9 +623,13 @@ public class TemporalStreamJoinTest extends AbstractCairoTest {
                     """, context);
             final String sub = "SELECT ts, v, count() AS n FROM r GROUP BY ts, v ORDER BY ts";
             final String sql = "SELECT l.ts, b.v, b.n FROM keys l " + join + " JOIN (" + sub + ") b ON (v)";
-            assertQuery(sql).withEngine(engine).withContext(context).noLeakCheck().assertsPlanNotContaining("Materialize");
             assertQuery(sql).withEngine(engine).withContext(context).noLeakCheck()
-                    .timestamp("ts").expectSize().noRandomAccess().withPlanContaining("Stream Group By")
+                    .withBatchPlanNotContaining("Ordered Build")
+                    .assertsPlanNotContaining("Materialize");
+            assertQuery(sql).withEngine(engine).withContext(context).noLeakCheck()
+                    .timestamp("ts").expectSize().noRandomAccess()
+                    .withBatchPlanContaining(batchSweepJoinPlan(), "Stream Group By")
+                    .withPlanContaining("Stream Group By")
                     .returns("""
                             ts\tv\tn
                             1970-01-01T00:00:02.000000Z\talpha\t2
@@ -611,16 +659,22 @@ public class TemporalStreamJoinTest extends AbstractCairoTest {
             final String sub = "SELECT ts, k, u, h, d, count() AS n FROM r GROUP BY ts, k, u, h, d ORDER BY ts";
             final String sql = "SELECT l.ts, b.u, b.h, b.d, b.n FROM l " + join + " JOIN (" + sub + ") b ON (k)";
             final String expected = TestUtils.printSqlToString(engine, context, sql.replace(sub, "SELECT *, 1L AS n FROM r"), new StringSink());
-            assertQuery(sql).withEngine(engine).withContext(context).noLeakCheck().assertsPlanNotContaining("Materialize");
             assertQuery(sql).withEngine(engine).withContext(context).noLeakCheck()
-                    .timestamp("ts").expectSize().noRandomAccess().withPlanContaining("Stream Group By").returns(expected);
+                    .withBatchPlanNotContaining("Ordered Build")
+                    .assertsPlanNotContaining("Materialize");
+            assertQuery(sql).withEngine(engine).withContext(context).noLeakCheck()
+                    .timestamp("ts").expectSize().noRandomAccess()
+                    .withBatchPlanContaining(batchSweepJoinPlan(), "Stream Group By")
+                    .withPlanContaining("Stream Group By").returns(expected);
         });
     }
 
     private void assertAgainstHash(CairoEngine engine, SqlExecutionContext context, String sql) throws Exception {
         final String expected = TestUtils.printSqlToString(engine, context, sql.replace("FROM r ", "FROM r_hash "), new StringSink());
         assertQuery(sql).withEngine(engine).withContext(context).noLeakCheck()
-                .timestamp("ts").expectSize().noRandomAccess().withPlanContaining("Materialize", "Stream Group By").returns(expected);
+                .timestamp("ts").expectSize().noRandomAccess()
+                .withBatchPlanContaining(batchSweepJoinPlan(), "Stream Group By")
+                .withPlanContaining("Materialize", "Stream Group By").returns(expected);
     }
 
     private void assertCopyLimitAndReuse(String error, boolean isQueryLimit) throws Exception {
@@ -629,7 +683,9 @@ public class TemporalStreamJoinTest extends AbstractCairoTest {
             final String sub = RHS.replace("FROM r ", "FROM r WHERE ts <= $1 ");
             final String sql = query(sub, false);
             context.getBindVariableService().setTimestamp(0, 10_000_000_000L);
-            assertQuery(sql).withEngine(engine).withContext(context).noLeakCheck().assertsPlanContaining("Materialize", lightJoinPlan(false));
+            assertQuery(sql).withEngine(engine).withContext(context).noLeakCheck()
+                    .withBatchPlanContaining(batchSweepJoinPlan(), "Stream Group By")
+                    .assertsPlanContaining("Materialize", lightJoinPlan(false));
             try (
                     RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory();
                     MemoryTracker tracker = engine.getMemoryTrackerProvider().acquire(context.getSecurityContext(), 42, MemoryTrackerWorkload.MAT_VIEW_REFRESH)
@@ -649,7 +705,12 @@ public class TemporalStreamJoinTest extends AbstractCairoTest {
                         } catch (CairoException e) {
                             TestUtils.assertContains(e.getFlyweightMessage(), error);
                             if (isQueryLimit) {
-                                TestUtils.assertContains(e.getFlyweightMessage(), "memoryTag=" + MemoryTag.NATIVE_RECORD_CHAIN);
+                                // BATCH charges retained temporal-join buffers to NATIVE_JOIN_MAP
+                                // instead of LEGACY's NATIVE_RECORD_CHAIN copy chain.
+                                TestUtils.assertContains(
+                                        e.getFlyweightMessage(),
+                                        "memoryTag=" + (isBatchEngine() ? MemoryTag.NATIVE_JOIN_MAP : MemoryTag.NATIVE_RECORD_CHAIN)
+                                );
                             }
                         }
                         Assert.assertTrue("the failure must occur after the join starts copying", hasCopiedRows);
@@ -672,6 +733,7 @@ public class TemporalStreamJoinTest extends AbstractCairoTest {
             createTables(engine, context, type, first, second);
             // Prove the supported producer independently of the failing temporal join.
             assertQuery(RHS).withEngine(engine).withContext(context).noLeakCheck()
+                    .withBatchPlanContaining("Stream Group By")
                     .assertsPlanContaining(isParallel && workerCount > 0 ? "Async Stream Group By" : "Stream Group By");
             try (RecordCursorFactory factory = compiler.compile(RHS, context).getRecordCursorFactory()) {
                 Assert.assertFalse(factory.recordCursorSupportsRandomAccess());
@@ -686,6 +748,7 @@ public class TemporalStreamJoinTest extends AbstractCairoTest {
             }
             assertQuery(sql).withEngine(engine).withContext(context).noLeakCheck()
                     .timestamp("ts").expectSize().noRandomAccess().columnType(1, columnType)
+                    .withBatchPlanContaining(batchSweepJoinPlan(), "Stream Group By")
                     .withPlanContaining("Materialize", lightJoinPlan(isKeyed)).returns(expected);
         });
     }
@@ -747,6 +810,14 @@ public class TemporalStreamJoinTest extends AbstractCairoTest {
                 1970-01-01T00:00:05.000000Z\tbeta\t1
                 1970-01-01T00:00:06.000000Z\t\t1
                 """;
+    }
+
+    private String batchOrderedJoinPlan() {
+        return "ASOF".equals(join) ? "Asof Join" : "Lt Join";
+    }
+
+    private String batchSweepJoinPlan() {
+        return "ASOF".equals(join) ? "Asof Join Sweep" : "Lt Join Sweep";
     }
 
     private String lightJoinPlan(boolean isKeyed) {

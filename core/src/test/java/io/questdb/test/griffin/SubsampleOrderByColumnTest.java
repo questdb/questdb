@@ -207,7 +207,9 @@ public class SubsampleOrderByColumnTest extends AbstractCairoTest {
                 // The descending table scan follows the INNER ts advice, not the final v sort.
                 // Check a projected key too: fusing the keep-filter must preserve its boundary.
                 assertQuery("SELECT ts, v FROM (SELECT * FROM t ORDER BY ts DESC) q SUBSAMPLE uniform(3) ORDER BY v")
-                        .withPlanContaining("keys: [v]").returns(SAMPLED_V_ORDER);
+                        .withPlanContaining("keys: [v]")
+                        .withBatchPlanContaining("Sort", "0 - keys: [v]", "Cached Window", "order: ts desc")
+                        .returns(SAMPLED_V_ORDER);
             }
         });
     }

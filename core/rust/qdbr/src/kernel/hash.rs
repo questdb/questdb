@@ -28,14 +28,18 @@
 //!
 //! ```text
 //!  bit 63                                                  bit 0
-//!  | partition (0..=10) | slot (next 0..=33) | ... | tag (21..=31) | ... |
+//!  | partition (0..=10) | entry (the next bits) | ... | tag (21..=31) | ... |
 //! ```
 //!
-//! - the top bits pick the partition (radix partitioning for parallel
-//!   build), the next bits the directory slot within it;
-//! - bits 21..=31 pick the 4-of-16 bloom tag of the slot ([`TAGS`]).
+//! - the top bits pick the [`partition`](crate::kernel::partition), so that
+//!   threads merge partitions apart, and the next bits the entry of its join
+//!   index;
+//! - bits 21..=31 pick the 4-of-16 bloom tag of the entry ([`TAGS`]).
 //!
-//! The two regions stay disjoint while partition and slot bits number at
+//! The [`key_map`](crate::kernel::key_map) of a partition or of a driver takes the bits
+//! from 6 on for a cache line, and none of the top ones.
+//!
+//! The two regions stay disjoint while partition and entry bits number at
 //! most 32, far past any memory budget. Both regions must look random for
 //! any key pattern, so each hash ends with a full-width mixing step.
 //!
@@ -58,7 +62,7 @@
 //!
 //! Each half of a product depends on a different set of input bits; the two
 //! folds make every output bit depend on both halves of the key. Without
-//! them, strided and negative keys cluster in the slot bits (chi-square
+//! them, strided and negative keys cluster in the entry bits (chi-square
 //! 6 standard deviations above a random function for keys `4096 * i`); with
 //! them, every key pattern of the distribution tests below spreads as a
 //! random function does.
@@ -68,19 +72,25 @@
 //! same whether a tier widens it to 64 bits or not; it is a bijection, so
 //! distinct keys stay distinct words.
 //!
-//! The tiers compute the word hash in [`crate::kernel::simd`]; the
-//! test-only `hash_word` is its scalar definition, which tests hold every tier to.
+//! The tiers compute the word hash in [`crate::kernel::simd`]; [`hash_word`]
+//! is its scalar definition, which tests hold every tier to.
 //!
-//! # Other keys
+//! # Keys of several words
 //!
-//! Fixed-width keys of other widths hash 8 bytes at a time with a folded
-//! multiply (`m = a * b` as 128 bits, result `lo ^ hi`), the mixing step of
-//! foldhash, wyhash and rapidhash. Variable-width keys use rapidhash v3.
+//! The key of several columns, or of one that a word cannot hold, takes the
+//! first line of the word hash for each of its words, with the result of the
+//! word before it in place of the seeds, and the other lines at the end. A
+//! text counts as one word, which its bytes give. With AVX2 a word takes 2
+//! instructions per row and with AVX-512 one; the folded multiply of foldhash
+//! and wyhash (`m = a * b` as 128 bits, result `lo ^ hi`), which no vector
+//! unit has, takes 8. On an Apple M4 both take the same time.
 //!
 //! The hashes are deterministic and unseeded, as those of the engine's Java
 //! maps are, so they never leave the process. Join keys chosen to collide
-//! share a directory slot, whose tuples a probe scans: they slow a join down
+//! share an entry of the index, whose rows a probe scans: they slow a join down
 //! and change no result.
+
+use std::simd::Simd;
 
 /// Seeds and multipliers of the word hash. The seeds are hexadecimal digits
 /// of pi (nothing-up-my-sleeve); the multipliers are the four 32-bit primes
@@ -94,18 +104,9 @@ pub const WORD_M3: u32 = 0x27D4_EB2F;
 
 /// The word hash, written as plainly as possible: the definition every SIMD
 /// tier must match bit for bit.
-#[cfg(test)]
+#[inline(always)]
 pub const fn hash_word(w: u64) -> u64 {
-    const LOW: u64 = 0xFFFF_FFFF;
-    // Each factor is below 2^32, so no product overflows.
-    let a = ((w & LOW) ^ WORD_S0 as u64) * WORD_M0 as u64;
-    let b = ((w >> 32) ^ WORD_S1 as u64) * WORD_M1 as u64;
-    let x = a ^ b.rotate_left(32);
-    let x = x ^ (x >> 32);
-    let c = (x & LOW) * WORD_M2 as u64;
-    let d = (x >> 32) * WORD_M3 as u64;
-    let y = c ^ d.rotate_left(32);
-    y ^ (y << 32)
+    finish_columns(fold_word(COLUMNS_SEED, w))
 }
 
 /// Multiplier of the word-folding rounds of [`hash_fixed`]: 2^64 / phi,
@@ -172,19 +173,66 @@ pub fn hash_var(key: &[u8]) -> u64 {
     rapidhash::v3::rapidhash_v3(key)
 }
 
-/// The partition of `hash` among `2^bits` partitions: its top `bits` bits.
-/// Shifting by `63 - bits` after a 1-bit shift keeps `bits == 0` (one
-/// partition) branch-free without an out-of-range shift.
+/// The hash of a key of several words starts with this value,
+pub const COLUMNS_SEED: u64 = (WORD_S1 as u64) << 32 | WORD_S0 as u64;
+
+/// takes one word after another,
 #[inline(always)]
-pub const fn partition_of(hash: u64, bits: u32) -> usize {
-    ((hash >> 1) >> (63 - bits)) as usize
+pub const fn fold_word(hash: u64, word: u64) -> u64 {
+    mix_halves(hash ^ word, WORD_M0, WORD_M1)
 }
 
-/// The directory slot of `hash`: the `63 - slot_shift` bits right below the
-/// `partition_bits` partition bits. `slot_shift` is `63 - log2(slots)`.
+/// and ends with this round. That of a single word is the word hash.
 #[inline(always)]
-pub const fn slot_of(hash: u64, partition_bits: u32, slot_shift: u32) -> usize {
-    (((hash << partition_bits) >> 1) >> slot_shift) as usize
+pub const fn finish_columns(hash: u64) -> u64 {
+    let y = mix_halves(hash ^ (hash >> 32), WORD_M2, WORD_M3);
+    y ^ (y << 32)
+}
+
+/// The products of the low and of the high half of `word`, whose halves meet.
+#[inline(always)]
+const fn mix_halves(word: u64, low: u32, high: u32) -> u64 {
+    // each factor is below 2^32, so no product overflows
+    let a = (word as u32 as u64) * low as u64;
+    let b = (word >> 32) * high as u64;
+    a ^ b.rotate_left(32)
+}
+
+/// [`fold_word`] for `N` hashes at once. Every tier turns these products into those of its
+/// 32-bit lanes; of the plain loop LLVM makes scalar code on ARM.
+#[inline(always)]
+pub fn fold_words<const N: usize>(hashes: Simd<u64, N>, words: Simd<u64, N>) -> Simd<u64, N> {
+    mix_halves_of(hashes ^ words, WORD_M0, WORD_M1)
+}
+
+/// [`finish_columns`] for `N` hashes at once.
+#[inline(always)]
+pub fn finish_hashes<const N: usize>(hashes: Simd<u64, N>) -> Simd<u64, N> {
+    let half = Simd::splat(32);
+    let y = mix_halves_of(hashes ^ (hashes >> half), WORD_M2, WORD_M3);
+    y ^ (y << half)
+}
+
+#[inline(always)]
+fn mix_halves_of<const N: usize>(words: Simd<u64, N>, low: u32, high: u32) -> Simd<u64, N> {
+    let half = Simd::splat(32);
+    let a = (words & Simd::splat(u32::MAX as u64)) * Simd::splat(low as u64);
+    let b = (words >> half) * Simd::splat(high as u64);
+    a ^ ((b << half) | (b >> half))
+}
+
+/// [`hash_word`] of 8 words: with AVX2 33 instructions, 17 with AVX-512, 79 with SSE2 and 44
+/// with NEON, where the plain vectors would take 77.
+#[inline(always)]
+pub fn hash_lanes(words: &[u64; 8]) -> [u64; 8] {
+    #[cfg(target_arch = "aarch64")]
+    return crate::kernel::simd::hash_lanes(words);
+    #[cfg(not(target_arch = "aarch64"))]
+    finish_hashes(fold_words(
+        Simd::splat(COLUMNS_SEED),
+        Simd::from_array(*words),
+    ))
+    .to_array()
 }
 
 /// The index of the bloom tag of `hash` in [`TAGS`]: bits 21..=31.
@@ -241,7 +289,7 @@ const fn build_tags() -> [u16; 2048] {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::collections::HashSet;
 
@@ -293,6 +341,25 @@ mod tests {
     }
 
     #[test]
+    fn lanes_hash_like_words() {
+        let words = [
+            0,
+            1,
+            u64::MAX,
+            1 << 63,
+            1 << 32,
+            u32::MAX as u64,
+            7_000,
+            !7_000,
+        ];
+        for turn in 0..8 {
+            let mut words = words;
+            words.rotate_left(turn);
+            assert_eq!(hash_lanes(&words), words.map(hash_word));
+        }
+    }
+
+    #[test]
     fn widths_and_tails_hash_differently() {
         // Keys that differ only in the last byte, for every width.
         for width in 1..=64usize {
@@ -320,19 +387,8 @@ mod tests {
     }
 
     #[test]
-    fn bit_regions() {
+    fn a_tag_index_is_bits_21_to_31() {
         let hash = 0xF0F0_0000_0000_0000u64 | (0x5A5u64 << 21);
-        assert_eq!(partition_of(hash, 0), 0);
-        assert_eq!(partition_of(hash, 4), 0xF);
-        assert_eq!(partition_of(hash, 8), 0xF0);
-        assert_eq!(partition_of(u64::MAX, 10), 1023);
-        // One slot: shift 63.
-        assert_eq!(slot_of(u64::MAX, 0, 63), 0);
-        assert_eq!(slot_of(u64::MAX, 10, 63), 0);
-        // Slot bits come after the partition bits.
-        assert_eq!(slot_of(hash, 4, 63 - 4), 0x0);
-        assert_eq!(slot_of(hash, 4, 63 - 8), 0x0F);
-        assert_eq!(slot_of(hash, 0, 63 - 8), 0xF0);
         assert_eq!(tag_index(hash), 0x5A5);
         assert_eq!(tag_index(u64::MAX), 2047);
     }
@@ -341,7 +397,7 @@ mod tests {
     /// of the chi-square statistic of a random function with as many
     /// buckets: positive when keys cluster, negative when they spread more
     /// evenly than chance.
-    fn chi_square_z(counts: &[u32]) -> f64 {
+    pub(crate) fn chi_square_z(counts: &[u32]) -> f64 {
         let n: u64 = counts.iter().map(|&c| c as u64).sum();
         let buckets = counts.len() as f64;
         let expected = n as f64 / buckets;
@@ -382,17 +438,19 @@ mod tests {
         ("shl 56 or i", |i| (i << 56) | i),
     ];
 
-    /// Bucket counts of 2^16 hashes over five bit regions: the top 12 bits
+    /// Bucket counts of 2^16 hashes over six bit regions: the top 12 bits
     /// (partitions and the first slot bits), bits 53..42 (slot bits under
     /// 10 partition bits), bits 43..32 (deep slot bits of one large
-    /// partition), the tag index, and the top 6 bits jointly with the top 6
-    /// tag-index bits, which shows a tag that follows the slot.
-    fn region_counts(hash: impl Fn(u64) -> u64, pattern: Pattern) -> [Vec<u32>; 5] {
+    /// partition), the tag index, the top 6 bits jointly with the top 6
+    /// tag-index bits, which shows a tag that follows the slot, and bits 17..6
+    /// (the lines of a key map).
+    fn region_counts(hash: impl Fn(u64) -> u64, pattern: Pattern) -> [Vec<u32>; 6] {
         let mut regions = [
             vec![0u32; 1 << 12],
             vec![0u32; 1 << 12],
             vec![0u32; 1 << 12],
             vec![0u32; 1 << 11],
+            vec![0u32; 1 << 12],
             vec![0u32; 1 << 12],
         ];
         for i in 0..1u64 << 16 {
@@ -402,12 +460,13 @@ mod tests {
             regions[2][((h >> 32) & 0xFFF) as usize] += 1;
             regions[3][tag_index(h)] += 1;
             regions[4][((h >> 58) << 6 | (tag_index(h) >> 5) as u64) as usize] += 1;
+            regions[5][((h >> 6) & 0xFFF) as usize] += 1;
         }
         regions
     }
 
     /// Structured keys must spread over partitions, slots and tags as a
-    /// random function would. A random function keeps all 110 statistics
+    /// random function would. A random function keeps all 132 statistics
     /// per hash within 3 standard deviations with high probability, and
     /// within 6 practically always; the word hash without its two folds
     /// reaches +6.4 (clustering, keys `4096 * i`) and -19 (negative keys).
@@ -421,23 +480,33 @@ mod tests {
         }
     }
 
-    /// Fixed keys of other widths: two-word keys with structure in either
-    /// word.
+    /// Keys of two words with structure in either word.
     #[test]
-    fn fixed_hash_spreads_structured_keys() {
-        let wide = |first: u64, second: u64| {
-            let key = [first.to_le_bytes(), second.to_le_bytes()].concat();
-            hash_fixed(&key)
-        };
-        for (name, pattern) in PATTERNS {
+    fn hashes_of_two_words_spread_structured_keys() {
+        fn fixed(first: u64, second: u64) -> u64 {
+            hash_fixed(&[first.to_le_bytes(), second.to_le_bytes()].concat())
+        }
+        fn columns(first: u64, second: u64) -> u64 {
+            finish_columns(fold_word(fold_word(COLUMNS_SEED, first), second))
+        }
+        type Wide = fn(u64, u64) -> u64;
+        let hashes: [(&str, Wide); 2] = [("fixed", fixed), ("columns", columns)];
+        for ((name, pattern), (kind, wide)) in PATTERNS
+            .into_iter()
+            .flat_map(|pattern| hashes.map(|hash| (pattern, hash)))
+        {
             for (half, hash) in [
                 ("first", &(|k| wide(k, 0)) as &dyn Fn(u64) -> u64),
                 ("second", &|k| wide(0, k)),
                 ("both", &|k| wide(k, k)),
+                ("a grid", &|k| wide(k & 0xFF, k >> 8)),
             ] {
                 for (region, counts) in region_counts(hash, pattern).iter().enumerate() {
                     let z = chi_square_z(counts);
-                    assert!(z.abs() < 6.0, "{name}, {half}, region {region}: z = {z:.2}");
+                    assert!(
+                        z.abs() < 6.0,
+                        "{name}, {kind}, {half}, region {region}: z = {z:.2}"
+                    );
                 }
             }
         }

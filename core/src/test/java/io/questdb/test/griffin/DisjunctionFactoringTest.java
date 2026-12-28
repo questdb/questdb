@@ -26,6 +26,7 @@ package io.questdb.test.griffin;
 
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.test.AbstractCairoTest;
 import org.junit.Assert;
 import org.junit.Test;
@@ -61,7 +62,6 @@ public class DisjunctionFactoringTest extends AbstractCairoTest {
                 WHERE p.pk = l.lk OR (p.pk = l.lk AND l.mode = 'SHIP')
                 ORDER BY l.id
                 """)
-                .onBothEngines()
                 .returns("""
                         id	pid
                         1	1
@@ -115,7 +115,6 @@ public class DisjunctionFactoringTest extends AbstractCairoTest {
                    OR (p.pk = l.lk AND l.mode = 'AIR' AND p.brand = $3 AND p.size <= 10 AND l.qty < $4)
                 ORDER BY l.id
                 """)
-                .onBothEngines()
                 .returns("""
                         id	pid
                         1	1
@@ -136,7 +135,6 @@ public class DisjunctionFactoringTest extends AbstractCairoTest {
         // (1, 1): A, size 1, qty 5; (4, 3): B, size 5, qty 15; (8, 6): NULL keys match, A, size 1, qty 5;
         // (10, 3) fails qty < 20 on its NULL, (7, 5) both brands on its NULL, (2, 1) qty < 10, (5, 3) qty < 20
         assertQuery(query + " ORDER BY l.id")
-                .onBothEngines()
                 .returns("""
                         id	pid
                         1	1
@@ -176,7 +174,6 @@ public class DisjunctionFactoringTest extends AbstractCairoTest {
                 WHERE (p.pk = 1 AND p.size = 1 AND l.lk = 1) OR (p.pk = 3 AND l.lk = 3 AND p.size < l.qty)
                 ORDER BY l.id
                 """)
-                .onBothEngines()
                 .returns("""
                         id	pid
                         1	1
@@ -216,7 +213,6 @@ public class DisjunctionFactoringTest extends AbstractCairoTest {
                 WHERE (l.id IS NULL AND p.brand = 'A') OR (l.id = 9 AND p.size = 1)
                 ORDER BY p.pid
                 """)
-                .onBothEngines()
                 .returns("""
                         pid	id
                         1	9
@@ -254,7 +250,6 @@ public class DisjunctionFactoringTest extends AbstractCairoTest {
                 WHERE (l.id = 2 AND p.brand = 'A') OR (l.id = 9 AND p.size = 1) OR (l.id = 2 AND p.size = 20)
                 """;
         assertQuery(query + " ORDER BY l.id")
-                .onBothEngines()
                 .returns("""
                         pid	id
                         1	2
@@ -298,7 +293,6 @@ public class DisjunctionFactoringTest extends AbstractCairoTest {
                     WHERE (p.brand = 'A' AND l.mode = 'SHIP') OR (p.brand = 'B' AND l.mode = 'SHIP')
                 ) ORDER BY id
                 """)
-                .onBothEngines()
                 .returns("""
                         id	pid
                         1	1
@@ -324,7 +318,6 @@ public class DisjunctionFactoringTest extends AbstractCairoTest {
                 LATEST ON ts PARTITION BY sym
                 """)
                 .noRandomAccess()
-                .onBothEngines()
                 .returns("""
                         sym	px
                         b	1
@@ -369,7 +362,6 @@ public class DisjunctionFactoringTest extends AbstractCairoTest {
                    OR (p.pk = l.lk AND l.id IN (3, 5) AND l.v::DECIMAL(1, 0) > 4)
                 """;
         assertQuery(keyFirst + " ORDER BY l.id")
-                .onBothEngines()
                 .returns("""
                         id	pid
                         1	1
@@ -398,7 +390,6 @@ public class DisjunctionFactoringTest extends AbstractCairoTest {
                    OR (l.id IN (3, 5) AND l.v::DECIMAL(1, 0) > 4 AND p.pk = l.lk)
                 """;
         assertQuery(keyLast + " ORDER BY l.id")
-                .onBothEngines()
                 .returns("""
                         id	pid
                         1	1
@@ -427,7 +418,6 @@ public class DisjunctionFactoringTest extends AbstractCairoTest {
                 WHERE (p.pk = l.lk AND l.id < 2 AND l.v::DECIMAL(1, 0) > 4)
                    OR (p.pk = l.lk AND l.v::DECIMAL(1, 0) > 4 AND l.id = 3)
                 """)
-                .onBothEngines()
                 .failsWith("inconvertible value: 50 [INT -> DECIMAL(1,0)]");
         // a term that does not bind fails the query at its own position
         assertException(
@@ -476,7 +466,6 @@ public class DisjunctionFactoringTest extends AbstractCairoTest {
                 WHERE (p.pk = l.lk AND p.brand = 'A' AND p.size < 10) OR (p.pk = l.lk AND p.brand = 'B')
                 ORDER BY l.id
                 """)
-                .onBothEngines()
                 .returns("""
                         id	pid
                         1	1
@@ -520,7 +509,6 @@ public class DisjunctionFactoringTest extends AbstractCairoTest {
                    OR (p.pk = l.lk AND p.brand = 'B' AND l.qty < 20)
                 """;
         assertQuery(query + " ORDER BY l.id")
-                .onBothEngines()
                 .returns("""
                         id	pid
                         2	1
@@ -560,7 +548,6 @@ public class DisjunctionFactoringTest extends AbstractCairoTest {
                    OR (p.pk = l.lk AND l.qty > (SELECT min(qty) FROM li) AND p.brand = 'B')
                 """;
         assertQuery(common + " ORDER BY l.id")
-                .onBothEngines()
                 .returns("""
                         id	pid
                         2	1
@@ -617,7 +604,6 @@ public class DisjunctionFactoringTest extends AbstractCairoTest {
                    OR (p.pk = l.lk AND rnd_int(0, 1, 0) >= 0 AND p.pid = 3 AND l.qty > rnd_int(0, 1, 0) * 0 + 20)
                 """;
         assertQuery(query + " ORDER BY l.id")
-                .onBothEngines()
                 .returns("""
                         id	pid
                         1	1
@@ -645,7 +631,8 @@ public class DisjunctionFactoringTest extends AbstractCairoTest {
     }
 
     private void assertPlan(String query, String expectedPlan) throws Exception {
-        assertQuery(query).noLeakCheck().assertsLogicalPlan(expectedPlan);
+        // Logical plan golden matches the legacy logical optimiser (BATCH runs extra rewrites such as OR -> IN)
+        withQueryEngine(QueryEngine.LEGACY, () -> assertQuery(query).noLeakCheck().assertsLogicalPlan(expectedPlan));
     }
 
     private void createTables() throws Exception {

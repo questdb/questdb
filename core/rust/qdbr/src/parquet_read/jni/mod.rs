@@ -2,7 +2,9 @@
 
 mod buffers;
 mod decode_progress;
+mod dictionary_filter;
 mod file_decoder;
+mod page_index;
 mod partition_decoder;
 
 use crate::parquet::error::{ParquetErrorExt, ParquetResult};

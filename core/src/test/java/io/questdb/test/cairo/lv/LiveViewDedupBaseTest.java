@@ -3766,7 +3766,9 @@ public class LiveViewDedupBaseTest extends AbstractLiveViewTest {
                         } else {
                             assertion.withPlanNotContaining("Hash Join Group By");
                         }
-                        assertion.returns(query[1]);
+                        assertion
+                                .withBatchPlanContaining("Group By", "Table Scan", "lv", "in memory: true")
+                                .returns(query[1]);
                     }
                 }
             }
@@ -3834,6 +3836,7 @@ public class LiveViewDedupBaseTest extends AbstractLiveViewTest {
                                     .expectSize()
                                     .withPlanContaining("LiveView", "inMemory: true")
                                     .withPlanNotContaining("Hash Join Group By")
+                                    .withBatchPlanContaining("Group By", "Table Scan", "lv", "in memory: true")
                                     .returns(query[1]);
                         }
                         final QueryAssertion probed = assertQuery(probedViewSql)
@@ -3845,7 +3848,9 @@ public class LiveViewDedupBaseTest extends AbstractLiveViewTest {
                         } else {
                             probed.withPlanNotContaining("Hash Join Group By");
                         }
-                        probed.returns(matchOnly);
+                        probed
+                                .withBatchPlanContaining("Group By", "Hash Join", "Table Scan", "lv", "in memory: true")
+                                .returns(matchOnly);
                         final QueryAssertion assertion = assertQuery(intKeySql)
                                 .withContext(context)
                                 .noLeakCheck()
@@ -3855,7 +3860,9 @@ public class LiveViewDedupBaseTest extends AbstractLiveViewTest {
                         } else {
                             assertion.withPlanNotContaining("Hash Join Group By");
                         }
-                        assertion.returns(intKeyExpected);
+                        assertion
+                                .withBatchPlanContaining("Group By", "Hash Left Join", "Hash Build", "Table Scan", "lv", "in memory: true")
+                                .returns(intKeyExpected);
                     }
                 }
             }

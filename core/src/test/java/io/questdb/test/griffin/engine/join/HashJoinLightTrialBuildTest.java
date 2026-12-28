@@ -42,9 +42,11 @@ import io.questdb.griffin.engine.join.HashJoinLightRecordCursorFactory;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cairo.Overrides;
 import io.questdb.test.tools.TableFunctionTestUtils;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
+import org.junit.Before;
 import org.junit.Test;
 
 import java.util.concurrent.atomic.AtomicLong;
@@ -102,6 +104,13 @@ public class HashJoinLightTrialBuildTest extends AbstractCairoTest {
     private static final AtomicLong evaluationCount = new AtomicLong();
     private static final AtomicLong keyReadCount = new AtomicLong();
     private static volatile long failAt = -1;
+
+    @Override
+    @Before
+    public void setUp() {
+        super.setUp();
+        Overrides.assumeLegacyEngine("Tests legacy HashJoinLightRecordCursorFactory 8x trial-build switch using Java-only counted() UDF");
+    }
 
     @Test
     public void testBuildDecidedBeforeSizeAndSkip() throws Exception {

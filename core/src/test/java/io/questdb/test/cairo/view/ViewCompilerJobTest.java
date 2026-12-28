@@ -222,14 +222,6 @@ public class ViewCompilerJobTest extends AbstractViewTest {
                 public void onGenerate() {
                     batchPlans.incrementAndGet();
                 }
-
-                @Override
-                public void onJitCompile() {
-                }
-
-                @Override
-                public void onJitSerialize() {
-                }
             });
             try {
                 for (QueryEngine mode : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {

@@ -22,27 +22,29 @@
  *
  ******************************************************************************/
 
-//! GREATEST and LEAST over numbers, DATE and
-//! TIMESTAMP; those of decimals are in `ops/decimal`.
+//! GREATEST and LEAST over numbers, DATE and TIMESTAMP, and the loop that those
+//! of decimals share (`ops/decimal`).
 //!
-//! The arguments read as DOUBLE when the result is a FLOAT or a DOUBLE, else as
-//! LONG, and the result narrows to the type of the call. NULL arguments do not
-//! count. When all are NULL the result is NULL, a DOUBLE one as the infinity
-//! the comparison starts from.
+//! The arguments read as the widest type among them, which is that of the
+//! call: a BYTE and a SHORT as an INT, a FLOAT beside another type as a DOUBLE.
+//! NULL arguments do not count. When all are NULL the result is NULL, a DOUBLE one
+//! as the infinity the comparison starts from.
 
 use crate::allocator::AcVec;
 use crate::kernel::error::KernelResult;
-use crate::kernel::expr::ops::kernels::{splat, Lane, Operand, LANES, V};
+use crate::kernel::expr::ops::blocks::{padded, Cell};
+use crate::kernel::expr::ops::kernels::{dense_values, splat, LANES, V};
 use crate::kernel::expr::ops::{convert_arg, Family};
 use crate::kernel::expr::program::{Context, RawInstr};
 use crate::kernel::expr::registry::{Args, Conversion, Cx, Kernel, KernelFn, Mode, Op};
-use crate::kernel::expr::types::{nulls, tag, SqlType};
+use crate::kernel::expr::types::{tag, SqlType};
 use crate::kernel::expr::vector::Vector;
 use crate::kernel::simd::{dispatch, Simd as Isa, SimdTask};
+use std::convert::identity;
 use std::marker::PhantomData;
-use std::simd::cmp::{SimdPartialEq, SimdPartialOrd};
+use std::simd::cmp::{SimdOrd, SimdPartialOrd};
 use std::simd::num::{SimdFloat, SimdInt};
-use std::simd::{Mask, Select};
+use std::simd::Select;
 
 pub(super) const FAMILY: Family = Family::new(resolve);
 
@@ -58,132 +60,181 @@ fn resolve(
     };
     fn run<A: Extreme, R: Narrowed<A>>(is_greatest: bool) -> KernelFn {
         if is_greatest {
-            extreme::<true, A, R>
+            fold::<true, A, R>
         } else {
-            extreme::<false, A, R>
+            fold::<false, A, R>
         }
     }
-    let kernel = match raw.ty.tag() {
-        tag::BYTE => run::<i64, i8>(is_greatest),
-        tag::SHORT => run::<i64, i16>(is_greatest),
-        tag::INT => run::<i64, i32>(is_greatest),
-        tag::LONG | tag::DATE | tag::TIMESTAMP => run::<i64, i64>(is_greatest),
-        tag::FLOAT => run::<f64, f32>(is_greatest),
-        tag::DOUBLE => run::<f64, f64>(is_greatest),
-        _ => return Ok(None),
-    };
     if raw.args.is_empty() {
         return Ok(None);
     }
-    let is_floating = matches!(raw.ty.tag(), tag::FLOAT | tag::DOUBLE);
+    let mut has_only_floats = true;
+    let mut has_only_ints = true;
+    for index in 0..raw.args.len() {
+        let from = cx.arg_type(raw, index)?.tag();
+        has_only_floats &= matches!(from, tag::FLOAT | tag::NULL);
+        has_only_ints &= matches!(from, tag::BYTE | tag::SHORT | tag::INT | tag::NULL);
+    }
+    let (kernel, read) = match raw.ty.tag() {
+        tag::BYTE if has_only_ints => (run::<i32, i8>(is_greatest), SqlType::INT),
+        tag::SHORT if has_only_ints => (run::<i32, i16>(is_greatest), SqlType::INT),
+        tag::INT if has_only_ints => (run::<i32, i32>(is_greatest), SqlType::INT),
+        tag::LONG | tag::DATE | tag::TIMESTAMP => (run::<i64, i64>(is_greatest), SqlType::LONG),
+        tag::FLOAT if has_only_floats => (run::<f32, f32>(is_greatest), SqlType::FLOAT),
+        tag::FLOAT => (run::<f64, f32>(is_greatest), SqlType::DOUBLE),
+        tag::DOUBLE => (run::<f64, f64>(is_greatest), SqlType::DOUBLE),
+        _ => return Ok(None),
+    };
     for index in 0..raw.args.len() {
         let from = cx.arg_type(raw, index)?;
-        let (target, mode) = if is_floating && from.is_decimal() {
-            (SqlType::DOUBLE, Mode::Cast)
-        } else if is_floating {
-            (SqlType::DOUBLE, Mode::Implicit)
+        let (target, mode) = if read == SqlType::DOUBLE && from.is_decimal() {
+            (read, Mode::Cast)
         } else if raw.ty.is_timestamp() && (from == SqlType::DATE || from.is_timestamp()) {
-            // a timestamp compares in the precision of the result
+            // A timestamp compares in the precision of the result. Java reads a
+            // DATE as microseconds first, which wrap for one far from 1970: the
+            // row then has an instant of no argument. Here it fails.
             (raw.ty, Mode::Compare)
         } else {
-            (SqlType::LONG, Mode::Implicit)
+            (read, Mode::Implicit)
         };
         convert_arg(raw, cx, index, target, mode, conversions)?;
     }
-    let name = if is_greatest { "GREATEST" } else { "LEAST" };
-    Ok(Some(Op::Kernel(Kernel::new(name, kernel, false))))
+    Ok(Some(Op::Kernel(Kernel::new(kernel, false))))
 }
 
-/// The type the arguments read as.
-trait Extreme: Lane {
-    /// What no argument leaves.
-    fn start<const IS_GREATEST: bool>() -> V<Self>;
-
-    /// `winner`, unless `value` is present and wins.
-    fn pick<const IS_GREATEST: bool>(winner: V<Self>, value: V<Self>) -> V<Self>;
+/// The type the arguments read as. A value enters the comparison as a rank, of
+/// which the greatest, or the least, wins; that of NULL loses against any other.
+pub(super) trait Extreme: Cell {
+    /// The rank of NULL.
+    fn start<const IS_GREATEST: bool>() -> Self::Lanes;
+    fn rank<const IS_GREATEST: bool>(value: Self::Lanes) -> Self::Lanes;
+    fn better<const IS_GREATEST: bool>(a: Self::Lanes, b: Self::Lanes) -> Self::Lanes;
+    /// The value whose rank won.
+    fn value<const IS_GREATEST: bool>(rank: Self::Lanes) -> Self::Lanes;
 }
 
-impl Extreme for i64 {
-    #[inline(always)]
-    fn start<const IS_GREATEST: bool>() -> V<i64> {
-        splat(nulls::LONG)
-    }
+macro_rules! integers {
+    ($($t:ty),*) => {$(
+        impl Extreme for $t {
+            #[inline(always)]
+            fn start<const IS_GREATEST: bool>() -> V<$t> {
+                splat(if IS_GREATEST { <$t>::MIN } else { <$t>::MAX })
+            }
 
-    #[inline(always)]
-    fn pick<const IS_GREATEST: bool>(winner: V<i64>, value: V<i64>) -> V<i64> {
-        // NULL is the smallest value, so no value is less, and an order that
-        // starts one above it puts NULL last
-        let wins = if IS_GREATEST {
-            value.simd_gt(winner)
-        } else {
-            (value - splat(1)).simd_lt(winner - splat(1))
-        };
-        wins.select(value, winner)
-    }
+            #[inline(always)]
+            fn rank<const IS_GREATEST: bool>(value: V<$t>) -> V<$t> {
+                // NULL is the smallest value, and one below it wraps to the largest
+                if IS_GREATEST {
+                    value
+                } else {
+                    value - splat(1)
+                }
+            }
+
+            #[inline(always)]
+            fn better<const IS_GREATEST: bool>(a: V<$t>, b: V<$t>) -> V<$t> {
+                if IS_GREATEST {
+                    a.simd_max(b)
+                } else {
+                    a.simd_min(b)
+                }
+            }
+
+            #[inline(always)]
+            fn value<const IS_GREATEST: bool>(rank: V<$t>) -> V<$t> {
+                if IS_GREATEST {
+                    rank
+                } else {
+                    rank + splat(1)
+                }
+            }
+        }
+    )*};
 }
 
-impl Extreme for f64 {
-    #[inline(always)]
-    fn start<const IS_GREATEST: bool>() -> V<f64> {
-        splat(if IS_GREATEST {
-            f64::NEG_INFINITY
-        } else {
-            f64::INFINITY
-        })
-    }
+integers!(i8, i16, i32, i64);
 
-    /// `Math.max` and `Math.min`, for which 0.0 is greater than -0.0.
-    #[inline(always)]
-    fn pick<const IS_GREATEST: bool>(winner: V<f64>, value: V<f64>) -> V<f64> {
-        let (wins, either) = if IS_GREATEST {
-            (
-                value.simd_gt(winner),
-                V::from_bits(value.to_bits() & winner.to_bits()),
-            )
-        } else {
-            (
-                value.simd_lt(winner),
-                V::from_bits(value.to_bits() | winner.to_bits()),
-            )
-        };
-        let picked = value
-            .simd_eq(winner)
-            .select(either, wins.select(value, winner));
-        value.is_finite().select(picked, winner)
-    }
+macro_rules! floats {
+    ($($t:ty: $value:expr),*) => {$(
+        impl Extreme for $t {
+            #[inline(always)]
+            fn start<const IS_GREATEST: bool>() -> V<$t> {
+                splat(if IS_GREATEST {
+                    <$t>::NEG_INFINITY
+                } else {
+                    <$t>::INFINITY
+                })
+            }
+
+            /// No infinity counts, as NULL does not.
+            #[inline(always)]
+            fn rank<const IS_GREATEST: bool>(value: V<$t>) -> V<$t> {
+                let is_finite = value.abs().simd_lt(splat(<$t>::INFINITY));
+                is_finite.select(value, Self::start::<IS_GREATEST>())
+            }
+
+            /// `Math.max` and `Math.min`, for which 0.0 is greater than -0.0.
+            #[inline(always)]
+            fn better<const IS_GREATEST: bool>(a: V<$t>, b: V<$t>) -> V<$t> {
+                if cfg!(target_arch = "aarch64") {
+                    // its instructions order the zeros
+                    return if IS_GREATEST { a.simd_max(b) } else { a.simd_min(b) };
+                }
+                // The instructions of x86 return the second of two equal
+                // numbers. Both orders of the two differ in the sign of a zero.
+                let (first, second) = if IS_GREATEST {
+                    (a.simd_gt(b).select(a, b), b.simd_gt(a).select(b, a))
+                } else {
+                    (a.simd_lt(b).select(a, b), b.simd_lt(a).select(b, a))
+                };
+                let (first, second) = (first.to_bits(), second.to_bits());
+                V::<$t>::from_bits(if IS_GREATEST {
+                    first & second
+                } else {
+                    first | second
+                })
+            }
+
+            #[inline(always)]
+            fn value<const IS_GREATEST: bool>(rank: V<$t>) -> V<$t> {
+                $value(rank)
+            }
+        }
+    )*};
+}
+
+floats!(f32: finite, f64: identity);
+
+/// NULL for the rank of NULL, which a FLOAT result does not keep.
+#[inline(always)]
+fn finite(rank: V<f32>) -> V<f32> {
+    let is_finite = rank.abs().simd_lt(splat(f32::INFINITY));
+    is_finite.select(rank, splat(f32::NAN))
 }
 
 /// The type of the result, to which the extreme narrows as a cast does.
-trait Narrowed<A: Lane>: Lane {
-    fn narrow(value: V<A>) -> V<Self>;
+pub(super) trait Narrowed<A: Cell>: Cell {
+    fn narrow(value: A::Lanes) -> Self::Lanes;
 }
 
-impl Narrowed<i64> for i8 {
+impl<A: Cell> Narrowed<A> for A {
     #[inline(always)]
-    fn narrow(value: V<i64>) -> V<i8> {
-        value.cast()
-    }
-}
-
-impl Narrowed<i64> for i16 {
-    #[inline(always)]
-    fn narrow(value: V<i64>) -> V<i16> {
-        value.cast()
-    }
-}
-
-impl Narrowed<i64> for i32 {
-    #[inline(always)]
-    fn narrow(value: V<i64>) -> V<i32> {
-        let is_null: Mask<i32, LANES> = value.simd_eq(splat(nulls::LONG)).cast();
-        is_null.select(splat(nulls::INT), value.cast())
-    }
-}
-
-impl Narrowed<i64> for i64 {
-    #[inline(always)]
-    fn narrow(value: V<i64>) -> V<i64> {
+    fn narrow(value: A::Lanes) -> A::Lanes {
         value
+    }
+}
+
+impl Narrowed<i32> for i8 {
+    #[inline(always)]
+    fn narrow(value: V<i32>) -> V<i8> {
+        value.cast()
+    }
+}
+
+impl Narrowed<i32> for i16 {
+    #[inline(always)]
+    fn narrow(value: V<i32>) -> V<i16> {
+        value.cast()
     }
 }
 
@@ -199,78 +250,158 @@ impl Narrowed<f64> for f32 {
     }
 }
 
-impl Narrowed<f64> for f64 {
-    #[inline(always)]
-    fn narrow(value: V<f64>) -> V<f64> {
-        value
-    }
-}
-
-fn extreme<const IS_GREATEST: bool, A: Extreme, R: Narrowed<A>>(
+/// The greatest or the least argument of each row.
+pub(super) fn fold<const IS_GREATEST: bool, A: Extreme, R: Narrowed<A>>(
     cx: &mut Cx,
     args: &Args,
     out: &mut Vector,
 ) -> KernelResult<()> {
-    let mut rows = cx.rows;
-    let mut is_scalar = true;
+    // the arguments that hold one value for every row are one of them
+    let mut shared = None;
+    let mut columns = [[].as_slice(); 2];
+    let mut count = 0;
     for index in 0..args.len() {
-        is_scalar &= args.get(index)?.is_scalar();
+        let vector = args.get(index)?;
+        if vector.is_scalar() {
+            let rank = A::rank::<IS_GREATEST>(A::load(&[vector.first::<A>()?; LANES]));
+            shared = Some(match shared {
+                Some(shared) => A::better::<IS_GREATEST>(shared, rank),
+                None => rank,
+            });
+            continue;
+        }
+        let values = dense_values::<A>(cx, vector)?;
+        if let Some(column) = columns.get_mut(count) {
+            *column = values;
+        }
+        count += 1;
     }
-    if is_scalar {
-        // one value, and a vector of rows no reader has
-        rows = 1;
+    if count == 0 {
+        let rank = shared.unwrap_or(A::start::<IS_GREATEST>());
+        let [value, ..] = R::store(R::narrow(A::value::<IS_GREATEST>(rank)));
+        return out.set_scalar(value);
     }
-    let values = out.dense::<R>(rows)?;
-    dispatch(
-        cx.tier,
-        Fold::<IS_GREATEST, A, R> { args, out: values, read: PhantomData },
-    )?;
-    if is_scalar {
-        out.share_first()?;
+    let out = out.dense::<R>(cx.rows)?;
+    let tier = cx.tier;
+    // most calls have a loop of their own, which takes no turn per argument
+    match (count, shared) {
+        (1, Some(_)) => {
+            let shared = move || shared;
+            dispatch(
+                tier,
+                Fold::<IS_GREATEST, A, R, _, _>::of([columns[0]], shared, out),
+            );
+        }
+        (2, None) => {
+            dispatch(
+                tier,
+                Fold::<IS_GREATEST, A, R, _, _>::of(columns, || None, out),
+            );
+        }
+        _ => {
+            let shared = shared.unwrap_or(A::start::<IS_GREATEST>());
+            let shared = move || Some(shared);
+            dispatch(tier, Fold::<IS_GREATEST, A, R, _, _>::of(args, shared, out));
+        }
     }
     Ok(())
 }
 
-struct Fold<'a, const IS_GREATEST: bool, A, R> {
-    args: &'a Args<'a>,
+/// The columns a call folds, each with a value for every row of the batch, which
+/// [`fold`] checked.
+trait Columns<A: Cell>: Copy {
+    fn each(self, f: impl FnMut(&[A]));
+}
+
+impl<A: Cell> Columns<A> for [&[A]; 1] {
+    #[inline(always)]
+    fn each(self, mut f: impl FnMut(&[A])) {
+        f(self[0]);
+    }
+}
+
+impl<A: Cell> Columns<A> for [&[A]; 2] {
+    #[inline(always)]
+    fn each(self, mut f: impl FnMut(&[A])) {
+        f(self[0]);
+        f(self[1]);
+    }
+}
+
+/// The arguments that are no value every row shares.
+impl<A: Cell> Columns<A> for &Args<'_> {
+    #[inline(always)]
+    fn each(self, mut f: impl FnMut(&[A])) {
+        for index in 0..self.len() {
+            if let Ok(vector) = self.get(index) {
+                if let (false, Ok(values)) = (vector.is_scalar(), vector.values::<A>()) {
+                    f(values);
+                }
+            }
+        }
+    }
+}
+
+struct Fold<'a, const IS_GREATEST: bool, A, R, C, S> {
+    columns: C,
+    /// The rank of the values that every row shares.
+    shared: S,
     out: &'a mut [R],
     read: PhantomData<A>,
 }
 
-/// The vectors that fold at once: enough that reading an argument costs little
-/// against folding it.
-const BLOCK: usize = 32;
+impl<'a, const IS_GREATEST: bool, A, R, C, S> Fold<'a, IS_GREATEST, A, R, C, S> {
+    fn of(columns: C, shared: S, out: &'a mut [R]) -> Self {
+        Self { columns, shared, out, read: PhantomData }
+    }
+}
 
-impl<const IS_GREATEST: bool, A: Extreme, R: Narrowed<A>> SimdTask for Fold<'_, IS_GREATEST, A, R> {
-    type Output = KernelResult<()>;
+impl<const IS_GREATEST: bool, A, R, C, S> SimdTask for Fold<'_, IS_GREATEST, A, R, C, S>
+where
+    A: Extreme,
+    R: Narrowed<A>,
+    C: Columns<A>,
+    S: Fn() -> Option<A::Lanes>,
+{
+    type Output = ();
 
     #[inline(always)]
-    fn run<S: Isa>(self, _: S) -> KernelResult<()> {
-        let Self { args, out, .. } = self;
-        let rows = out.len();
-        for (block, out) in out.chunks_mut(BLOCK * LANES).enumerate() {
-            let from = block * BLOCK * LANES;
-            let mut winners = [A::start::<IS_GREATEST>(); BLOCK];
-            for index in 0..args.len() {
-                match Operand::<A>::of_rows(args.get(index)?, rows)? {
-                    Operand::Scalar(value) => {
-                        for winner in winners.iter_mut() {
-                            *winner = A::pick::<IS_GREATEST>(*winner, value);
-                        }
-                    }
-                    Operand::Dense(values) => {
-                        let values = values.get(from..from + out.len()).unwrap_or_default();
-                        for (winner, values) in winners.iter_mut().zip(values.chunks(LANES)) {
-                            let value = V::load_or_default(values);
-                            *winner = A::pick::<IS_GREATEST>(*winner, value);
-                        }
-                    }
-                }
+    fn run<I: Isa>(self, _: I) {
+        let Self { columns, shared, out, .. } = self;
+        let shared = shared();
+        let (blocks, tail) = out.as_chunks_mut::<LANES>();
+        let extreme = {
+            #[inline(always)]
+            |block: usize, is_whole: bool| {
+                let mut winner = shared;
+                columns.each(
+                    #[inline(always)]
+                    |values| {
+                        let (blocks, tail) = values.as_chunks::<LANES>();
+                        let value = if is_whole {
+                            // SAFETY: a column has as many rows as `out`, all of
+                            // whose blocks are below the first one that is not whole.
+                            A::load(unsafe { blocks.get_unchecked(block) })
+                        } else {
+                            A::load(&padded(tail))
+                        };
+                        let rank = A::rank::<IS_GREATEST>(value);
+                        winner = Some(match winner {
+                            Some(winner) => A::better::<IS_GREATEST>(winner, rank),
+                            None => rank,
+                        });
+                    },
+                );
+                let winner = winner.unwrap_or(A::start::<IS_GREATEST>());
+                R::store(R::narrow(A::value::<IS_GREATEST>(winner)))
             }
-            for (out, winner) in out.chunks_mut(LANES).zip(winners) {
-                R::narrow(winner).store_select(out, Mask::splat(true));
-            }
+        };
+        let count = blocks.len();
+        for (block, out) in blocks.iter_mut().enumerate() {
+            *out = extreme(block, true);
         }
-        Ok(())
+        if !tail.is_empty() {
+            tail.copy_from_slice(&extreme(count, false)[..tail.len()]);
+        }
     }
 }

@@ -25,6 +25,8 @@
 package io.questdb.griffin.optimiser;
 
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionRequirements;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.Fallibility;
 import io.questdb.griffin.plan.logical.FunctionSourcePlan;
 import io.questdb.griffin.plan.logical.JoinInput;
@@ -33,6 +35,7 @@ import io.questdb.griffin.plan.logical.JoinNullExtension;
 import io.questdb.griffin.plan.logical.JoinPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
+import io.questdb.griffin.plan.logical.PlanExpressionVisitor;
 import io.questdb.griffin.plan.logical.PlanRewriter;
 import io.questdb.griffin.plan.logical.PlanVisitor;
 import io.questdb.griffin.plan.logical.ScanPlan;
@@ -41,7 +44,7 @@ import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.std.ObjList;
 
 /**
- * Joins the SEMI and ANTI steps, those of EXISTS and IN with a sub-query, early in a join that follows a join_order
+ * Joins the SEMI and ANTI steps, those of EXISTS and IN with a sub-query, early in a join that follows a leading
  * hint. Join ordering leaves them behind every input of FROM. Such a step only drops rows of the inputs it reads, so it
  * may join right after the last of them, and into the input itself when it reads only one: the steps after it then
  * join, and hash, only the rows it keeps.
@@ -54,6 +57,7 @@ import io.questdb.std.ObjList;
 final class SemiJoinPlacement implements OptimiserPass {
     private static final PlanVisitor SOURCE_READS = plan -> plan instanceof SourceReadPlan ? TreeWalk.STOP : TreeWalk.CONTINUE;
     private final OptimiserContext context;
+    private final ObservedFinder observedFinder = new ObservedFinder();
     private final PlanRewriter placements = this::placeSteps;
     private final JoinStepReads reads = new JoinStepReads();
 
@@ -71,14 +75,21 @@ final class SemiJoinPlacement implements OptimiserPass {
         return "semi-join placement";
     }
 
+    private static boolean hasObservedCondition(JoinInput step) {
+        return step.getOnResidual() != null && SqlExecutionRequirements.isObserved(step.getOnResidual())
+                || step.getPostJoinFilter() != null && SqlExecutionRequirements.isObserved(step.getPostJoinFilter());
+    }
+
     /**
-     * Whether the step may decide more rows, or the same ones earlier: a SEMI or ANTI step whose conditions are stable
-     * and fail on no column value, and whose input reads the rows of no other input, see {@link SourceReadPlan}.
+     * Whether the step may decide more rows, or the same ones earlier: a SEMI or ANTI step that no hint places, whose
+     * conditions are stable and fail on no column value, and whose input reads the rows of no other input, see
+     * {@link SourceReadPlan}.
      */
-    private static boolean isMovable(JoinInput step) {
-        return step.getJoinType().isFiltering() && !step.isDependent() && LogicalPlans.hasStableConditions(step)
+    private boolean isMovable(JoinInput step) {
+        return step.getJoinType().isFiltering() && step.getHintedBuildSide() == null && !step.isDependent() && LogicalPlans.hasStableConditions(step)
                 && (step.getOnResidual() == null || !Fallibility.mayFailOnColumnValue(step.getOnResidual()))
                 && (step.getPostJoinFilter() == null || !Fallibility.mayFailOnColumnValue(step.getPostJoinFilter()))
+                && !(context.isBatch() && (hasObservedCondition(step) || observedFinder.hasObserved(step.getInput())))
                 && step.getInput().walkTopDown(SOURCE_READS);
     }
 
@@ -87,9 +98,12 @@ final class SemiJoinPlacement implements OptimiserPass {
      * step, which keeps them all, or an INNER or CROSS step over an unfiltered input, without a condition besides its
      * keys. The first step drops none of its rows when its input is unfiltered.
      */
-    private static boolean isRowKeeping(ObjList<JoinInput> steps, int position) {
+    private boolean isRowKeeping(ObjList<JoinInput> steps, int position) {
         final JoinInput step = steps.getQuick(position);
         if (step.getPostJoinFilter() != null) {
+            return false;
+        }
+        if (context.isBatch() && (hasObservedCondition(step) || step.getInput() != null && observedFinder.hasObserved(step.getInput()))) {
             return false;
         }
         if (position == 0) {
@@ -114,8 +128,10 @@ final class SemiJoinPlacement implements OptimiserPass {
      * Whether the INNER or CROSS step at {@code position} may join only the rows of its input that a SEMI or ANTI step
      * over them keeps: nothing says that the steps before it leave out rows of the input.
      */
-    private static boolean isFilterable(ObjList<JoinInput> steps, int position) {
-        if (steps.getQuick(position).getJoinType().isBarrier()) {
+    private boolean isFilterable(ObjList<JoinInput> steps, int position) {
+        final JoinInput target = steps.getQuick(position);
+        if (target.getJoinType().isBarrier()
+                || context.isBatch() && (hasObservedCondition(target) || target.getInput() != null && observedFinder.hasObserved(target.getInput()))) {
             return false;
         }
         for (int i = 0; i < position; i++) {
@@ -145,6 +161,7 @@ final class SemiJoinPlacement implements OptimiserPass {
         if (lastRead > 0 && target == lastRead + 1 && reads.getMinPosition() == lastRead && isFilterable(steps, lastRead)) {
             final JoinInput source = steps.getQuick(lastRead);
             final JoinPlan filtered = context.joinOf(source.getInput(), step.getPosition());
+            filtered.setRuntimeFilterHint(join.getRuntimeFilterHint());
             join.moveStep(position, filtered);
             filtered.getOutput().setTimestampColumnId(LogicalPlans.joinTimestampColumnId(filtered, 2));
             source.setInput(filtered);
@@ -166,5 +183,34 @@ final class SemiJoinPlacement implements OptimiserPass {
             }
         }
         return plan;
+    }
+
+    private static final class ObservedFinder implements PlanExpressionVisitor, PlanVisitor {
+        private boolean hasObserved;
+
+        @Override
+        public TreeWalk visit(LogicalPlan plan) {
+            plan.visitReads(this);
+            return hasObserved ? TreeWalk.STOP : TreeWalk.CONTINUE;
+        }
+
+        @Override
+        public int visitColumnId(int columnId, int position) {
+            return columnId;
+        }
+
+        @Override
+        public BoundExpression visitExpression(BoundExpression expression) {
+            if (!hasObserved && SqlExecutionRequirements.isObserved(expression)) {
+                hasObserved = true;
+            }
+            return expression;
+        }
+
+        private boolean hasObserved(LogicalPlan plan) {
+            hasObserved = false;
+            plan.walkTopDown(this);
+            return hasObserved;
+        }
     }
 }

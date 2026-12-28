@@ -40,21 +40,23 @@ import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.batch.ColumnView;
-import io.questdb.griffin.batch.NativeBindings;
-import io.questdb.griffin.batch.NativeDictionary;
-import io.questdb.griffin.batch.NativeExecutionValues;
-import io.questdb.griffin.batch.NativeExpressionLowering;
-import io.questdb.griffin.batch.NativeLoweringScope;
-import io.questdb.griffin.batch.NativeProgramWriter;
-import io.questdb.griffin.batch.NativeSymbolTable;
+import io.questdb.griffin.batch.expr.NativeBindings;
+import io.questdb.griffin.batch.expr.NativeDictionary;
+import io.questdb.griffin.batch.expr.NativeExecutionValues;
+import io.questdb.griffin.batch.expr.NativeExpressionLowering;
+import io.questdb.griffin.batch.expr.NativeLoweringScope;
+import io.questdb.griffin.batch.expr.NativeProgramWriter;
+import io.questdb.griffin.batch.expr.NativeSymbolTable;
 import io.questdb.griffin.batch.ResultBatch;
 import io.questdb.griffin.batch.kernel.NativeExpressions;
 import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.BoundExpressionRewriter;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.GroupingPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.OutputSchema;
+import io.questdb.griffin.plan.logical.PlanNodePools;
 import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.std.BinarySequence;
@@ -98,6 +100,8 @@ final class NativeExpressionComparison {
     // whether a BETWEEN may leave a bound unread that LEGACY fails to read
     private boolean hasLazyBounds;
     private boolean hasPositions = true;
+    // whether the engine took the rows of the last batch one after another
+    private boolean isByRow;
     // whether a row's value depends on the rows before it, so that the engine evaluates each row once and in order
     private boolean isOrdered;
     private DirectArray lateArray;
@@ -179,11 +183,12 @@ final class NativeExpressionComparison {
         } catch (Exception e) {
             TestUtils.assertContains(message(e), " [" + position + "] " + message);
         }
+        final QueryEngine previousEngine = context.getQueryEngine();
         context.setQueryEngine(QueryEngine.BATCH);
         try {
             TestUtils.assertContains(readRows("SELECT " + projection + " FROM " + source, false, new ObjList<>()), " [" + position + "] " + message);
         } finally {
-            context.setQueryEngine(QueryEngine.LEGACY);
+            context.setQueryEngine(previousEngine);
         }
     }
 
@@ -223,6 +228,11 @@ final class NativeExpressionComparison {
     NativeExpressionComparison keyed(String column) {
         rowKey = column;
         return this;
+    }
+
+    /** See {@link NativeExpressions#isByRow}, of the last batch. */
+    boolean isByRow() {
+        return isByRow;
     }
 
     NativeExpressionComparison ordered() {
@@ -663,6 +673,7 @@ final class NativeExpressionComparison {
     private void evaluate(NativeProjection projected, String projection, ObjList<ObjList<String>> expected, String rowFailure) throws Exception {
         Assert.assertNotNull(projection, projected.values);
         expressionCount += projected.types.size();
+        final QueryEngine previousEngine = context.getQueryEngine();
         context.setQueryEngine(QueryEngine.BATCH);
         try {
             // a second execution finds everything the first left
@@ -691,7 +702,7 @@ final class NativeExpressionComparison {
                 projected.release();
             }
         } finally {
-            context.setQueryEngine(QueryEngine.LEGACY);
+            context.setQueryEngine(previousEngine);
         }
     }
 
@@ -749,6 +760,7 @@ final class NativeExpressionComparison {
                     }
                 }
                 values.evaluate(projected.state, descs, columnCount, rows);
+                isByRow = NativeExpressions.isByRow(projected.state);
                 assertRows(projected, projection + " mapping " + mapping, mapped, firstRow, expected, rowFailure);
             }
         } finally {
@@ -778,6 +790,7 @@ final class NativeExpressionComparison {
         final String sql = "SELECT " + projection + " FROM " + source;
         prepareCompile();
         context.setRandom(new Rnd(4, 17));
+        final QueryEngine previousEngine = context.getQueryEngine();
         context.setQueryEngine(QueryEngine.BATCH);
         try (Compiler compiler = new Compiler(projected)) {
             try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
@@ -796,7 +809,7 @@ final class NativeExpressionComparison {
             }
             throw e;
         } finally {
-            context.setQueryEngine(QueryEngine.LEGACY);
+            context.setQueryEngine(previousEngine);
         }
     }
 
@@ -912,18 +925,40 @@ final class NativeExpressionComparison {
         }
 
         void of(LogicalPlan plan, ObjList<CharSequence> columns, FunctionInstantiator instantiator, SqlExecutionContext context) throws SqlException {
-            final OutputSchema input = plan.inputAt(0).getOutput();
+            // Unwind any intermediate CSE projections inserted by the batch optimiser so this
+            // single-program harness lowers every expression directly over the source table columns.
+            final ObjList<ProjectPlan> childProjects = new ObjList<>();
+            LogicalPlan sourceInput = plan.inputAt(0);
+            while (sourceInput instanceof ProjectPlan childProject && childProject.isCse()) {
+                childProjects.add(childProject);
+                sourceInput = childProject.getChild();
+            }
+            final OutputSchema input = sourceInput.getOutput();
             for (int i = 0, n = input.getColumnCount(); i < n; i++) {
                 inputs.add(columns.indexOf(input.getColumnName(i).toString()));
                 inputTypes.add(input.getColumnType(i));
                 dictionaries.add(new NativeDictionary());
             }
+            final PlanNodePools pools = childProjects.size() > 0
+                    ? new PlanNodePools(context.getCairoEngine().getConfiguration())
+                    : null;
+            final BoundExpressionRewriter rewriter = pools != null
+                    ? new BoundExpressionRewriter(
+                    context.getCairoEngine().getConfiguration(),
+                    context.getCairoEngine().getFunctionFactoryCache(),
+                    pools,
+                    new ObjList<>(),
+                    new IntList()
+            ) : null;
             final long allocator = Unsafe.getNativeAllocator(MemoryTag.NATIVE_DEFAULT);
             try (NativeProgramWriter writer = new NativeProgramWriter()) {
                 final NativeLoweringScope scope = new NativeLoweringScope(input, writer, bindings, instantiator, context);
                 final ObjList<BoundExpression> expressions = expressions(plan);
                 for (int i = 0, n = expressions.size(); i < n; i++) {
-                    final BoundExpression expression = expressions.getQuick(i);
+                    BoundExpression expression = expressions.getQuick(i);
+                    for (int p = 0, m = childProjects.size(); p < m; p++) {
+                        expression = substituteCse(expression, childProjects.getQuick(p), pools, rewriter);
+                    }
                     types.add(expression.getDataType());
                     unreadBounds.add(null);
                     final int root = i;
@@ -945,6 +980,54 @@ final class NativeExpressionComparison {
             }
             state = NativeExpressions.createState(program, allocator);
             values = new NativeExecutionValues(bindings, instantiator, input, context);
+        }
+
+        private static BoundExpression substituteCse(
+                BoundExpression expression,
+                ProjectPlan projection,
+                PlanNodePools pools,
+                BoundExpressionRewriter rewriter
+        ) {
+            if (expression instanceof ColumnExpression column) {
+                final int index = projection.getOutput().getColumnIndexById(column.getColumnId());
+                if (index < 0) {
+                    return column;
+                }
+                final BoundExpression projected = projection.getExpressions().getQuick(index);
+                if (projected instanceof ColumnExpression projectedColumn) {
+                    final ColumnExpression mapped = pools.columns.next().of(
+                            projectedColumn.getColumnId(),
+                            column.getDataType(),
+                            column.getPosition(),
+                            column.isDirectReference() && projectedColumn.isDirectReference(),
+                            column.isCast() || projectedColumn.isCast()
+                    );
+                    mapped.copyFoldedSubqueriesFrom(column);
+                    mapped.copyFoldedSubqueriesFrom(projectedColumn);
+                    return mapped;
+                }
+                final FunctionExpression copied = (FunctionExpression) rewriter.copy(projected);
+                final FunctionExpression relocated = pools.functions.next().of(copied, column.getPosition());
+                relocated.copyFoldedSubqueriesFrom(copied);
+                relocated.copyFoldedSubqueriesFrom(column);
+                return relocated;
+            }
+            if (expression instanceof FunctionExpression call) {
+                final int n = call.getArgumentCount();
+                if (n == 0) {
+                    return call;
+                }
+                final ObjList<BoundExpression> args = new ObjList<>(n);
+                boolean changed = false;
+                for (int i = 0; i < n; i++) {
+                    final BoundExpression orig = call.argumentAt(i);
+                    final BoundExpression next = substituteCse(orig, projection, pools, rewriter);
+                    args.add(next);
+                    changed |= next != orig;
+                }
+                return changed ? rewriter.overArguments(call, args) : call;
+            }
+            return expression;
         }
 
         void release() {

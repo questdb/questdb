@@ -87,34 +87,8 @@ public final class StorageOrderProof {
      * reads the scan, see {@link #orderBase}, and passes its columns unchanged.
      */
     public static boolean isStoredOrder(LogicalPlan plan, ScanPlan scan, IntList columnIds, ObjList<SortDirection> directions, boolean isBackward) {
-        if (!keepsStoredOrder(scan)) {
-            return false;
-        }
-        final StorageOrder order = scan.getStorageOrder();
-        final int keyCount = order.getKeyCount();
-        int key = 0;
-        for (int i = 0, n = columnIds.size(); i < n; i++) {
-            final int sourceIndex = sourceIndex(plan, scan, columnIds.getQuick(i));
-            if (sourceIndex < 0) {
-                return false;
-            }
-            final boolean isDescending = directions.getQuick(i) == SortDirection.DESCENDING;
-            while (true) {
-                if (key < keyCount && order.getColumnIndex(key) == sourceIndex && (order.isDescending(key) != isBackward) == isDescending) {
-                    key++;
-                    break;
-                }
-                if (isPinned(plan, scan, sourceIndex)) {
-                    break;
-                }
-                if (key < keyCount && isPinned(plan, scan, order.getColumnIndex(key))) {
-                    key++;
-                    continue;
-                }
-                return false;
-            }
-        }
-        return true;
+        return keepsStoredOrder(scan)
+                && storedKeys(plan, scan, OrderKeys.scratch(0).ofTable(plan, scan, columnIds, directions), isBackward) == columnIds.size();
     }
 
     /**
@@ -150,6 +124,33 @@ public final class StorageOrderProof {
             }
         }
         return false;
+    }
+
+    /**
+     * The column an equality pins to a single value, see {@link #isExactEquality}: the column it compares with a value
+     * that is constant for the execution; null for any other call.
+     */
+    public static @Nullable ColumnExpression pinnedColumn(FunctionExpression call) {
+        if (!call.isEquality()) {
+            return null;
+        }
+        assert call.getArgumentCount() == 2 : "an equality compares two values";
+        final BoundExpression left = call.argumentAt(0);
+        final BoundExpression right = call.argumentAt(1);
+        final ColumnExpression column;
+        final BoundExpression value;
+        if (left instanceof ColumnExpression leftColumn) {
+            column = leftColumn;
+            value = right;
+        } else if (right instanceof ColumnExpression rightColumn) {
+            column = rightColumn;
+            value = left;
+        } else {
+            return null;
+        }
+        return isUnchanged(column) && value.isConstantOrRuntimeConstant() && !value.isVolatile()
+                && isExactEquality(column.getDataType(), value.getDataType())
+                ? column : null;
     }
 
     /**
@@ -232,10 +233,11 @@ public final class StorageOrderProof {
      * read delivers the order; null when neither does. {@code plan} reads the scan, see {@link #orderBase}.
      */
     public static @Nullable SortDirection readDirection(LogicalPlan plan, ScanPlan scan, IntList columnIds, ObjList<SortDirection> directions) {
-        if (isStoredOrder(plan, scan, columnIds, directions, false)) {
-            return SortDirection.ASCENDING;
+        if (!keepsStoredOrder(scan)) {
+            return null;
         }
-        return isStoredOrder(plan, scan, columnIds, directions, true) ? SortDirection.DESCENDING : null;
+        final int keys = storedKeys(plan, scan, OrderKeys.scratch(0).ofTable(plan, scan, columnIds, directions), false);
+        return Math.abs(keys) < columnIds.size() ? null : keys < 0 ? SortDirection.DESCENDING : SortDirection.ASCENDING;
     }
 
     /**
@@ -258,10 +260,28 @@ public final class StorageOrderProof {
     }
 
     /**
+     * How many of the leading {@code keys}, columns of the table, the rows of the scan have in the order the table keeps
+     * them in, or, with {@code isBackward}, in the reverse of it, see {@link PhysicalProperties#deliveredKeys}. A key of the
+     * table that a predicate between {@code top} and the scan pins, see {@link #isPinned}, can be left out.
+     */
+    static int storedKeys(LogicalPlan top, ScanPlan scan, OrderKeys keys, boolean isBackward) {
+        final StorageOrder order = scan.getStorageOrder();
+        keys.begin();
+        for (int i = 0, n = order.getKeyCount(); i < n; i++) {
+            final int column = order.getColumnIndex(i);
+            if (!keys.next(column, order.isDescending(i) ? SortDirection.DESCENDING : SortDirection.ASCENDING)
+                    && !keys.isPinned(column) && !isPinned(top, scan, column)) {
+                break;
+            }
+        }
+        return keys.end(isBackward);
+    }
+
+    /**
      * Whether access path planning has decided how the scan reads the table: until then, the predicates over the scan
      * are filters above it, and the scan has no residual.
      */
-    private static boolean isAccessPathDecided(ScanPlan scan) {
+    static boolean isAccessPathDecided(ScanPlan scan) {
         return scan.isPhysicalFactReadable() && scan.getAccessPath() != null;
     }
 
@@ -315,32 +335,5 @@ public final class StorageOrderProof {
         }
         final ColumnExpression column = pinnedColumn(call);
         return column != null && sourceIndex(input, scan, column.getColumnId()) == sourceIndex;
-    }
-
-    /**
-     * The column an equality pins to a single value, see {@link #isExactEquality}: the column it compares with a value
-     * that is constant for the execution; null for any other call.
-     */
-    private static @Nullable ColumnExpression pinnedColumn(FunctionExpression call) {
-        if (!call.isEquality()) {
-            return null;
-        }
-        assert call.getArgumentCount() == 2 : "an equality compares two values";
-        final BoundExpression left = call.argumentAt(0);
-        final BoundExpression right = call.argumentAt(1);
-        final ColumnExpression column;
-        final BoundExpression value;
-        if (left instanceof ColumnExpression leftColumn) {
-            column = leftColumn;
-            value = right;
-        } else if (right instanceof ColumnExpression rightColumn) {
-            column = rightColumn;
-            value = left;
-        } else {
-            return null;
-        }
-        return isUnchanged(column) && value.isConstantOrRuntimeConstant() && !value.isVolatile()
-                && isExactEquality(column.getDataType(), value.getDataType())
-                ? column : null;
     }
 }

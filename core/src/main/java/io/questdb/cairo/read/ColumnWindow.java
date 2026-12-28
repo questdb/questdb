@@ -26,15 +26,11 @@ package io.questdb.cairo.read;
 
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnTypeDriver;
-import io.questdb.log.Log;
-import io.questdb.log.LogFactory;
 import io.questdb.std.DirectIntList;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.ObjList;
-import io.questdb.std.QuietCloseable;
 import org.jetbrains.annotations.Nullable;
-import org.jetbrains.annotations.TestOnly;
 
 /**
  * Rows of columns of an {@link IoTableReader}, read from the files of one partition into buffers of the window's own:
@@ -61,32 +57,22 @@ import org.jetbrains.annotations.TestOnly;
  * would take more than its byte limit holds fewer of the selected rows, from the first in the order of the scan, at
  * least one, and the caller's list of the rows keeps those alone: before it reads their values and aux entries, and
  * again once the aux entries tell the bytes of their data.
- * <p>
- * No thread waits for a read of a window. The owner lets go of a window it no longer reads with {@link #release}: a
- * window whose reads are in flight then belongs to them, which keep the files of the partition open, and the thread
- * that completes the last of them hands the buffers back to the owner.
  */
-public final class ColumnWindow implements QuietCloseable {
-    private static final Log LOG = LogFactory.getLog(ColumnWindow.class);
+public final class ColumnWindow extends FileWindow {
     private static final int PHASE_DATA = 2;
     private static final int PHASE_FIXED_AND_AUX = 1;
     private static final int PHASE_IDLE = 0;
     private static final int PHASE_READY = 3;
     private final ObjList<WindowColumn> columns = new ObjList<>();
-    private final WindowReads reads = new WindowReads(this);
     private final SelectedRows selectedRows = new SelectedRows(this);
     private long alignment;
     // the bytes the rows of a window take at most, see fitByteLimit and SelectedRows; 0 for no limit
     private long byteLimit;
-    // the partition whose files the reads in flight of the released window keep open, see release
-    private @Nullable IoPartition heldPartition;
     // whether the scan reads the rows of the window from the last to the first
     private boolean isBackward;
+    private boolean isGapOfRows;
     // the rows a window of every row of its range holds at least, unless their data alone takes more than the byte limit
     private long minRows;
-    // the owner the reads in flight of the released window hand its buffers back to, see release
-    private @Nullable Owner owner;
-    private IoPartition partition;
     private int phase = PHASE_IDLE;
     // the window read before this one, which the caller keeps until this one has started its data reads
     private @Nullable ColumnWindow previous;
@@ -96,7 +82,6 @@ public final class ColumnWindow implements QuietCloseable {
     // the rows of a window of selected rows, as ascending offsets from its first row, which the caller keeps until the
     // window is ready; null for a window of every row of its range
     private @Nullable DirectIntList rows;
-    private @Nullable MemoryTracker tracker;
 
     /**
      * Whether every read of the window has completed, and the window holds its rows. Call it on the window's thread,
@@ -112,6 +97,7 @@ public final class ColumnWindow implements QuietCloseable {
         if (phase == PHASE_FIXED_AND_AUX) {
             phase = PHASE_DATA;
             reads.beginPhase();
+            boolean isSubmitted = false;
             try {
                 if (rows == null) {
                     fitByteLimit();
@@ -121,9 +107,15 @@ public final class ColumnWindow implements QuietCloseable {
                 for (int i = 0, n = columns.size(); i < n; i++) {
                     readData(columns.getQuick(i));
                 }
-            } finally {
                 previous = null;
+                isSubmitted = true;
                 reads.endPhaseStart();
+            } finally {
+                if (!isSubmitted) {
+                    previous = null;
+                    phase = PHASE_IDLE;
+                    reads.abortPhaseStart();
+                }
             }
             if (!reads.isComplete()) {
                 return false;
@@ -156,7 +148,9 @@ public final class ColumnWindow implements QuietCloseable {
      * Takes back the reads of the window that no thread of the pool has started, which then never fill its buffers:
      * only the reads in progress hold it. The window holds no rows until it reads again.
      */
+    @Override
     public void dropQueuedReads() {
+        previous = null;
         if (reads.isComplete()) {
             return;
         }
@@ -183,9 +177,7 @@ public final class ColumnWindow implements QuietCloseable {
         return byteLimit;
     }
 
-    /**
-     * The bytes the buffers of the window hold, which its tracker charges.
-     */
+    @Override
     public long getCapacity() {
         long capacity = 0;
         for (int i = 0, n = columns.size(); i < n; i++) {
@@ -205,6 +197,7 @@ public final class ColumnWindow implements QuietCloseable {
     /**
      * The bytes of the column files that the last read of the window needs, before alignment, each counted once.
      */
+    @Override
     public long getNeededBytes() {
         long bytes = 0;
         for (int i = 0, n = columns.size(); i < n; i++) {
@@ -219,14 +212,6 @@ public final class ColumnWindow implements QuietCloseable {
      */
     public long getNeededBytes(int columnIndex) {
         return columns.getQuick(columnIndex).neededBytes;
-    }
-
-    /**
-     * The bytes that the reads the window started since its last read began ask the column files for, at aligned
-     * offsets and lengths; the blocks it copied from the window before it are not read.
-     */
-    public long getReadBytes() {
-        return reads.getReadBytes();
     }
 
     /**
@@ -266,10 +251,24 @@ public final class ColumnWindow implements QuietCloseable {
     }
 
     /**
-     * Whether no read of the window is in flight, so that its owner may free its buffers or read into them again.
+     * Takes a copy of what the window that continues {@code window}, a ready one of every row, may copy from it. That
+     * window then takes this one as the one before, see {@link #read}, and the memory of {@code window} is free for it.
      */
-    public boolean isSettled() {
-        return reads.isSettled();
+    public void keepRest(ColumnWindow window) {
+        assert window.phase == PHASE_READY && window.rows == null && window.reader == reader && window.isBackward == isBackward;
+        partition = window.partition;
+        rowLo = window.rowLo;
+        rowHi = window.rowHi;
+        previous = null;
+        rows = null;
+        for (int i = 0, n = columns.size(); i < n; i++) {
+            final WindowColumn column = columns.getQuick(i);
+            final WindowColumn before = window.columns.getQuick(i);
+            column.aux.keepRest(before.aux, isBackward);
+            column.data.keepRest(before.data, isBackward);
+            column.slots.close();
+        }
+        phase = PHASE_READY;
     }
 
     /**
@@ -310,12 +309,14 @@ public final class ColumnWindow implements QuietCloseable {
         this.reader = reader;
         this.tracker = tracker;
         this.isBackward = isBackward;
+        this.isGapOfRows = isGapOfRows;
         this.byteLimit = byteLimit;
         this.minRows = minRows;
         alignment = reader.getReadAlignment();
         selectedRows.of(alignment, reader.getGapBytes(), isBackward, isGapOfRows);
         phase = PHASE_IDLE;
         previous = null;
+        rows = null;
     }
 
     /**
@@ -343,43 +344,7 @@ public final class ColumnWindow implements QuietCloseable {
         begin(partition, rowLo, rowHi, columnSet, null, rows);
     }
 
-    /**
-     * Lets go of the window, which reads no more until {@link #of} binds it again: takes back the reads no thread of
-     * the pool has started, see {@link #dropQueuedReads()}, and returns true when no read of the window is in flight,
-     * so that the caller may free its buffers or bind it again at once. Otherwise the window belongs to its reads in
-     * progress, which keep the files of the partition open, and returns false: {@code owner} learns of the hand-off at
-     * once, on this thread, see {@link Owner#onHandOff}, and the thread that completes the last read lets go of the
-     * files and hands the buffers back to it, see {@link Owner#onReadsSettled}. No thread waits for the reads.
-     */
-    public boolean release(Owner owner) {
-        dropQueuedReads();
-        previous = null;
-        if (reads.isSettled()) {
-            final boolean isSettled = reads.release();
-            assert isSettled;
-            return true;
-        }
-        assert partition.isOpen();
-        partition.acquireForReads();
-        heldPartition = partition;
-        this.owner = owner;
-        owner.onHandOff(this);
-        final ReleaseObserver observer = reads.getQueue().getReleaseObserver();
-        if (observer != null) {
-            observer.onHandOff(this);
-        }
-        if (reads.release()) {
-            // the reads completed after the window looked, before it let go: this thread settles it
-            settle();
-        }
-        return false;
-    }
-
-    /**
-     * Credits the tracker that charges the buffers of the window with the bytes they hold, and frees them later
-     * without one: the owner of a released window does so when the tracker cannot outlive its own owner, see
-     * {@link Owner#onHandOff}.
-     */
+    @Override
     public void untrack() {
         if (tracker != null) {
             for (int i = 0, n = columns.size(); i < n; i++) {
@@ -412,38 +377,15 @@ public final class ColumnWindow implements QuietCloseable {
                 .put(']');
     }
 
-    /**
-     * Lets go of the files of the partition that the reads of the released window kept open and hands its buffers back
-     * to its owner, once no read holds them, on the thread that completed the last read.
-     */
-    void settle() {
-        final IoPartition held = heldPartition;
-        final Owner releasedOwner = owner;
-        final FileReadQueue queue = reads.getQueue();
-        assert held != null && releasedOwner != null;
-        heldPartition = null;
-        owner = null;
-        try {
-            held.releaseForReads();
-        } catch (Throwable th) {
-            LOG.critical().$("could not close the column files of a released window [partitionIndex=").$(held.getPartitionIndex())
-                    .$(", error=").$(th).I$();
-        }
-        try {
-            releasedOwner.onReadsSettled(this);
-        } catch (Throwable th) {
-            LOG.critical().$("could not free a released window [error=").$(th).I$();
-        }
-        final ReleaseObserver observer = queue.getReleaseObserver();
-        if (observer != null) {
-            observer.onSettled(this);
-        }
-    }
-
     private void begin(IoPartition partition, long rowLo, long rowHi, @Nullable IntHashSet columnSet, @Nullable ColumnWindow previous,
                        @Nullable DirectIntList rows) {
         assert reads.isComplete() && rowLo < rowHi;
         this.partition = partition;
+        final long partAlignment = partition.getReadAlignment();
+        if (partAlignment != alignment) {
+            alignment = partAlignment;
+            selectedRows.of(alignment, reader.getGapBytes(), isBackward, isGapOfRows);
+        }
         this.previous = previous;
         this.rowLo = rowLo;
         this.rowHi = rowHi;
@@ -458,12 +400,18 @@ public final class ColumnWindow implements QuietCloseable {
         }
         phase = PHASE_FIXED_AND_AUX;
         reads.beginPhase();
+        boolean isSubmitted = false;
         try {
             for (int i = 0, n = columns.size(); i < n; i++) {
                 readFixedOrAux(columns.getQuick(i));
             }
-        } finally {
+            isSubmitted = true;
             reads.endPhaseStart();
+        } finally {
+            if (!isSubmitted) {
+                phase = PHASE_IDLE;
+                reads.abortPhaseStart();
+            }
         }
     }
 
@@ -655,50 +603,5 @@ public final class ColumnWindow implements QuietCloseable {
             column.dataAddress = column.data.payload();
             column.dataSize = dataHi - dataLo;
         }
-    }
-
-    public interface Listener {
-        /**
-         * The reads the window started have completed; called on the thread that completed the last of them. The
-         * window may have settled by then, and its owner may have freed it or read into it again: the listener wakes
-         * the window's thread and reads nothing of the window.
-         */
-        void onReadsComplete(ColumnWindow window);
-    }
-
-    /**
-     * The owner of the buffers of a window, which it lets go of with {@link #release} while reads may be in flight.
-     */
-    public interface Owner {
-        /**
-         * The release of {@code window} handed it to its reads in flight; called on the releasing thread before any of
-         * them may settle it. The owner keeps whatever charges its memory until {@link #onReadsSettled}.
-         */
-        void onHandOff(ColumnWindow window);
-
-        /**
-         * No read holds the buffers of the released {@code window} any more, which are the owner's again to free or to
-         * read into once {@link #of} binds the window again; called once after each {@link #onHandOff}, on the thread
-         * that completed the last read, or on the releasing thread when they completed as it let go.
-         */
-        void onReadsSettled(ColumnWindow window);
-    }
-
-    /**
-     * Test hook that learns of the windows released with reads in flight, see
-     * {@link FileReadPool#setReleaseObserver}.
-     */
-    @TestOnly
-    public interface ReleaseObserver {
-        /**
-         * A release handed {@code window} to its reads in flight, on the releasing thread.
-         */
-        void onHandOff(ColumnWindow window);
-
-        /**
-         * The reads of the released {@code window} settled, and its owner and the files are released, on the thread that
-         * completed the last read.
-         */
-        void onSettled(ColumnWindow window);
     }
 }

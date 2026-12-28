@@ -34,6 +34,7 @@ import io.questdb.griffin.FunctionFactoryCache;
 import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.FunctionInstantiator;
 import io.questdb.griffin.FunctionParser;
+import io.questdb.griffin.HintArguments;
 import io.questdb.griffin.PostOrderTreeTraversalAlgo;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -54,11 +55,11 @@ import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.ForwardingPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.HorizonJoinPlan;
-import io.questdb.griffin.plan.logical.JoinOrderHints;
 import io.questdb.griffin.plan.logical.LimitPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
+import io.questdb.griffin.plan.logical.PlanHints;
 import io.questdb.griffin.plan.logical.PlanNodePools;
 import io.questdb.griffin.plan.logical.PlanReadIds;
 import io.questdb.griffin.plan.logical.PlanTables;
@@ -120,7 +121,8 @@ final class BindContext implements Mutable {
     final FunctionInstantiator functionInstantiator;
     final TableFunctionSources functionSources;
     final PlanNodePools planNodes;
-    final JoinOrderHints joinOrderHints;
+    final HintArguments hintArguments = new HintArguments();
+    final PlanHints planHints;
     final PlanReadIds planReadIds;
     final PlanTables planTables;
     final ObjectPool<ExpressionNode> syntheticNodes;
@@ -181,7 +183,7 @@ final class BindContext implements Mutable {
             FunctionInstantiator functionInstantiator,
             PostOrderTreeTraversalAlgo traverseAlgo,
             PlanReadIds planReadIds,
-            JoinOrderHints joinOrderHints,
+            PlanHints planHints,
             CompilerTemporaries temporaries
     ) {
         this.scopes = scopes;
@@ -198,7 +200,7 @@ final class BindContext implements Mutable {
         this.tmpScope = temporaries.scope;
         this.tmpOuterColumns = temporaries.newIntList();
         this.planReadIds = planReadIds;
-        this.joinOrderHints = joinOrderHints;
+        this.planHints = planHints;
         this.functionFactoryCache = functionParser.getFunctionFactoryCache();
         this.functionBinder = new FunctionBinder(this, functionParser.getFunctionResolver(), subqueryCompiler, traverseAlgo, temporaries);
         this.selectOverrideMapRoom = new RetainedRoom(selectOverrides.capacity());

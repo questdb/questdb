@@ -357,10 +357,11 @@ fn a_function_has_one_result_in_every_shape_of_its_arguments() {
                 }
                 let root = call.write(&mut w, &args);
                 w.root(root);
-                let mut s = state(&w, &tas);
+                let mut s = slotted(&w, &tas);
                 for (slot, value) in binds.iter().enumerate() {
-                    s.set_bind(slot as u32, value.as_deref()).unwrap();
+                    s.bind_value(slot as u32, value.as_deref());
                 }
+                s.open().unwrap();
                 let picked: Vec<Vec<Bytes>> = columns
                     .iter()
                     .map(|&i| group.iter().map(|&row| rows[i][row].clone()).collect())
@@ -960,9 +961,9 @@ fn a_field_of_0_fails_as_the_execution_opens() {
     let imms = [code, code, SqlType::INT.code() as i64, 23];
     let root = w.instr("SPLIT_PART", 0, ty, &args, &imms);
     w.root(root);
-    let mut s = state(&w, &tas);
+    let mut s = slotted(&w, &tas);
     for (index, expected) in [(0i32, None), (2, text(ty, "b")), (0, None)] {
-        s.set_bind(0, Some(&index.to_le_bytes())).unwrap();
+        s.bind_value(0, Some(&index.to_le_bytes()));
         s.open().unwrap();
         let errors: Vec<_> = s.errors().iter().map(|e| (e.row, e.kind, e.a)).collect();
         if index == 0 {

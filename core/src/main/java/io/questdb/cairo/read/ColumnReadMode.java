@@ -28,8 +28,8 @@ import io.questdb.std.Chars;
 import org.jetbrains.annotations.Nullable;
 
 /**
- * How the batch engine reads the column files of a native partition: through the mappings of the table reader, or with
- * explicit reads into buffers of its own.
+ * How the batch engine reads the files of a partition, the column files of a native one or the file of a Parquet one:
+ * through the mappings of the table reader, or with explicit reads into buffers of its own.
  */
 public enum ColumnReadMode {
     MMAP("mmap"),

@@ -47,7 +47,7 @@ use crate::kernel::expr::ops::{convert_arg, Family};
 use crate::kernel::expr::program::{Context, RawInstr};
 use crate::kernel::expr::registry::{Args, Conversion, Cx, Kernel, Mode, Op, Staging};
 use crate::kernel::expr::types::{nulls, SqlType};
-use crate::kernel::expr::vector::{Sel, Vector, MAX_WIDTH};
+use crate::kernel::expr::vector::{Sel, Vector};
 use crate::kernel::simd::Tier;
 
 pub(in crate::kernel::expr::ops) const FAMILY: Family = Family::new(resolve);
@@ -58,7 +58,7 @@ fn resolve(
     conversions: &mut AcVec<Option<Conversion>>,
 ) -> KernelResult<Option<Op>> {
     match raw.name {
-        "INT_ARRAY_DEREFERENCE" => Ok(Some(Op::Fixed { value: [0; MAX_WIDTH] })),
+        "INT_ARRAY_DEREFERENCE" => Ok(Some(cx.fixed(Default::default())?)),
         "ARRAY_DIM_LENGTH" => {
             check_call(raw, 2, 1)?;
             if !array_arg(raw, cx, 0, conversions)? {
@@ -66,8 +66,8 @@ fn resolve(
             }
             convert_arg(raw, cx, 1, SqlType::INT, Mode::Implicit, conversions)?;
             Ok(Some(Op::Staged {
-                kernel: Kernel::new("ARRAY_DIM_LENGTH", dim_length, true),
-                staging: Staging { operand: dimension_first, keep: keep_measured },
+                kernel: Kernel::new(dim_length, true),
+                staging: &Staging { operand: dimension_first, keep: keep_measured },
             }))
         }
         "ARRAY_POSITION" | "ARRAY_INSERTION_POINT" => {
@@ -86,19 +86,16 @@ fn resolve(
                 convert_arg(raw, cx, 2, SqlType::BOOLEAN, Mode::Implicit, conversions)?;
             }
             let kernel = if is_insertion {
-                Kernel::new("ARRAY_INSERTION_POINT", insertion_point, true)
+                Kernel::new(insertion_point, true)
             } else {
-                Kernel::new("ARRAY_POSITION", position, true)
+                Kernel::new(position, true)
             };
             Ok(Some(Op::Staged {
                 kernel,
-                staging: Staging {
-                    operand: if count == 3 {
-                        array_flag_value
-                    } else {
-                        array_value
-                    },
-                    keep: keep_searched,
+                staging: if count == 3 {
+                    &Staging { operand: array_flag_value, keep: keep_searched }
+                } else {
+                    &Staging { operand: array_value, keep: keep_searched }
                 },
             }))
         }

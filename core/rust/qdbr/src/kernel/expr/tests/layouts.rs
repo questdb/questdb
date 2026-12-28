@@ -27,7 +27,7 @@
 
 use crate::kernel::expr::input::{layout, ColumnDesc};
 use crate::kernel::expr::output::OutputDesc;
-use crate::kernel::expr::types::SqlType;
+use crate::kernel::expr::types::{tag, SqlType};
 
 /// The bytes of a value, or `None` for NULL.
 pub type Bytes = Option<Vec<u8>>;
@@ -188,6 +188,51 @@ impl Column {
         column
     }
 
+    /// An ARRAY column whose non-null entries are already serialized array bytes (shape + pad + data).
+    pub fn raw_arrays(values: &[Bytes], ty: SqlType) -> Self {
+        let mut column = Self::new(layout::ARRAY, ty);
+        for value in values {
+            while !column.data.len().is_multiple_of(8) {
+                column.data.push(0);
+            }
+            let offset = column.data.len();
+            match value {
+                None => column.aux.extend([offset as u64, 0]),
+                Some(entry) => {
+                    column.data.extend(entry);
+                    let size = entry.len() as u64;
+                    column
+                        .aux
+                        .extend([offset as u64, size | (ty.code() as u32 as u64) << 32]);
+                }
+            }
+        }
+        column
+    }
+
+    /// The column of the one value `value` of a slot: the units of a text, the bytes
+    /// of a BINARY or a fixed width, or the data entry of an array of the type `ty`,
+    /// which `declared`, the type of the slot, may not tell.
+    pub fn of_value(declared: SqlType, ty: SqlType, value: Bytes) -> Self {
+        let column = match (declared.tag(), &value) {
+            (tag::VARCHAR, _) => Self::varchar(&[value]),
+            (tag::STRING, _) => Self::strings(&[value]),
+            (tag::BINARY, _) => Self::binary(&[value]),
+            (_, None) => Self::new(layout::ABSENT, declared),
+            (tag::ARRAY, Some(entry)) => {
+                let mut column = Self::new(layout::ARRAY, declared);
+                column.data.extend(entry);
+                let size = entry.len() as u64;
+                column
+                    .aux
+                    .extend([0, size | (ty.code() as u32 as u64) << 32]);
+                column
+            }
+            _ => Self::fixed(declared, &[value]),
+        };
+        Self { ty: declared, ..column }
+    }
+
     /// The column, read row for row.
     pub fn desc(&self) -> ColumnDesc {
         assert_eq!(self.data.as_ptr() as usize % 8, 0);
@@ -309,4 +354,49 @@ pub fn read(output: &OutputDesc, rows: usize) -> Vec<Bytes> {
     };
     let values: Vec<Bytes> = (0..held).map(one).collect();
     (0..rows).map(|row| values[row % held].clone()).collect()
+}
+
+/// `Mapping::placed` (via `input::load_placed`) allows null data/aux pointers when
+/// `placed.rows == 0` across fixed, compact, and variable-width column layouts.
+#[test]
+fn load_placed_allows_zero_rows_with_null_memory() {
+    use crate::allocator::TestAllocatorState;
+    use crate::kernel::expr::input::{load_placed, Placed};
+    use crate::kernel::expr::vector::OwnedVector;
+
+    let tas = TestAllocatorState::new();
+    let cases = [
+        (SqlType::LONG, layout::FIXED),
+        (SqlType::decimal(20, 2), layout::COMPACT),
+        (SqlType::VARCHAR, layout::VARCHAR),
+        (SqlType::VARCHAR, layout::VARCHAR_SLICE),
+        (SqlType::STRING, layout::STRING),
+        (SqlType::BINARY, layout::BINARY),
+        (SqlType::double_array(1), layout::ARRAY),
+    ];
+    for (ty, col_layout) in cases {
+        let desc = ColumnDesc {
+            layout: col_layout,
+            ty: ty.code(),
+            data: 0,
+            data_size: 0,
+            aux: 0,
+            aux_size: 0,
+            index: 0,
+            identity_start: 0,
+            identity_step: 1,
+            errors: 0,
+            error_count: 0,
+            symbols: 0,
+        };
+        let placed = Placed {
+            rows: 0,
+            moves: std::iter::empty::<(usize, usize)>(),
+            is_last: true,
+        };
+        let mut out = OwnedVector::new(ty.vector_width().unwrap(), tas.allocator());
+        // SAFETY: `placed.rows == 0` and `placed.moves` is empty, so no memory is read.
+        unsafe { load_placed(&desc, 0, &placed, ty, 0, true, &mut out) }
+            .unwrap_or_else(|err| panic!("{ty} layout {col_layout}: {err:?}"));
+    }
 }

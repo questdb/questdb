@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.batch;
 
+import io.questdb.griffin.batch.scan.ScanAccess;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -39,6 +40,7 @@ import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.QuietCloseable;
 import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
 /**
  * The open of an execution: its steps run in evaluation order. {@link #then} runs a step, which waits in place, without
@@ -57,29 +59,62 @@ import org.jetbrains.annotations.Nullable;
 public final class BatchOpen implements TaskWait.Sink, QuietCloseable {
     // Most opens run synchronously. Allocate the step array only on the first wait.
     private final ObjList<Step> deferred = new ObjList<>(0);
-    private final SqlExecutionContext executionContext;
+    private SqlExecutionContext executionContext;
     // the pending injection of the engine's test hooks for a cursor's open, which alone resumes at a consumer, or null
-    private final @Nullable BatchTestHooks.PendingInjection injection;
+    private @Nullable BatchTestHooks.PendingInjection injection;
     // the segments of a cursor's open
-    private final @Nullable ObjList<DriverSegment> segments;
+    private @Nullable ObjList<DriverSegment> segments;
     private @Nullable TaskWait captured;
+    // incremented on each reset so callers checking BatchOpen identity across executions never collide on a reused instance
+    private long generation;
     // the cursor of the sub-query whose open waits, which the waiting step that opened it takes back when it runs again
     private @Nullable RecordCursor heldCursor;
     private @Nullable RecordCursorFactory heldFactory;
     // the scan access of the input of the stage whose open runs, which the pipeline that opens the stage sets
     private @Nullable ScanAccess inputScanAccess;
+    // the source of the pipeline whose stage open runs, for operators that observe morsel ordinals
+    private @Nullable BatchSource inputSource;
     private int insertAt;
+    // a step runs without a task-wait sink, and so do the steps that it runs
+    private boolean isInPlace;
     private boolean isWaiting;
     private int next;
+    private boolean retainsInputPages;
+
+    BatchOpen() {
+    }
 
     public BatchOpen(SqlExecutionContext executionContext) {
         this(executionContext, null);
     }
 
     BatchOpen(SqlExecutionContext executionContext, @Nullable ObjList<DriverSegment> segments) {
+        this(executionContext, segments, segments != null ? executionContext.getCairoEngine().getBatchTestHooks().getPendingInjection() : null);
+    }
+
+    private BatchOpen(SqlExecutionContext executionContext, @Nullable ObjList<DriverSegment> segments, @Nullable BatchTestHooks.PendingInjection injection) {
+        this.executionContext = executionContext;
+        this.segments = segments;
+        this.injection = injection;
+    }
+
+    /**
+     * Reinitializes this open for another execution without allocating a fresh {@link BatchOpen}.
+     */
+    BatchOpen reset(SqlExecutionContext executionContext, @Nullable ObjList<DriverSegment> segments) {
+        generation++;
+        deferred.clear();
+        next = insertAt = 0;
+        isWaiting = false;
+        captured = null;
+        heldFactory = null;
+        heldCursor = null;
+        inputScanAccess = null;
+        setInputSource(null, false);
         this.executionContext = executionContext;
         this.segments = segments;
         this.injection = segments != null ? executionContext.getCairoEngine().getBatchTestHooks().getPendingInjection() : null;
+        return this;
     }
 
     /**
@@ -140,22 +175,19 @@ public final class BatchOpen implements TaskWait.Sink, QuietCloseable {
         return open != null ? open.openHeld(factory, executionContext) : factory.getCursor(executionContext);
     }
 
-    private static boolean waitsForWal(@Nullable BoundExpression expression) {
-        return expression != null && SqlExecutionRequirements.requiresLiveWalProgress(expression);
+    /**
+     * Opens a source of the execution that {@code outer} opens within the step that runs, including the steps the source
+     * defers: the release of the execution stops the drivers of the source with all others.
+     */
+    public static void openInPlace(BatchSource source, BatchOpen outer) throws SqlException {
+        try (BatchOpen open = new BatchOpen(outer.executionContext, outer.segments, null)) {
+            source.beginOpen(open);
+            open.finish();
+        }
     }
 
-    /**
-     * Waits for {@code wait} to fire, keeping the stack, see {@link TaskWait#awaitInPlace}. The wait fires on its event,
-     * the query's cancellation or the periodic control check, which the step that runs next observes.
-     */
-    private static void awaitInPlace(TaskWait wait) {
-        try {
-            if (TaskWait.awaitInPlace(wait) == FiberWaitCoordinator.REASON_SHUTDOWN) {
-                throw abortedException();
-            }
-        } finally {
-            wait.close();
-        }
+    private static boolean waitsForWal(@Nullable BoundExpression expression) {
+        return expression != null && SqlExecutionRequirements.requiresLiveWalProgress(expression);
     }
 
     private static CairoException abortedException() {
@@ -180,6 +212,13 @@ public final class BatchOpen implements TaskWait.Sink, QuietCloseable {
     }
 
     /**
+     * Runs {@code step}, the first one of an open, which registers the others.
+     */
+    void begin(Step step) throws SqlException {
+        runInPlace(step);
+    }
+
+    /**
      * Abandons the open: the components it opened are released apart, and a wait and a sub-query's cursor it holds are
      * closed.
      */
@@ -193,6 +232,11 @@ public final class BatchOpen implements TaskWait.Sink, QuietCloseable {
         captured = null;
         heldFactory = null;
         heldCursor = null;
+        inputScanAccess = null;
+        setInputSource(null, false);
+        executionContext = null;
+        segments = null;
+        injection = null;
         CairoException.rethrowCleanupFailure(Misc.freeBestEffort(Misc.freeBestEffort(null, wait), cursor));
     }
 
@@ -205,6 +249,15 @@ public final class BatchOpen implements TaskWait.Sink, QuietCloseable {
 
     public SqlExecutionContext getExecutionContext() {
         return executionContext;
+    }
+
+    public long getGeneration() {
+        return generation;
+    }
+
+    @TestOnly
+    boolean isClosedForTesting() {
+        return deferred.size() == 0 && !isWaiting && captured == null && heldCursor == null && executionContext == null && segments == null;
     }
 
     public boolean isPending() {
@@ -235,7 +288,12 @@ public final class BatchOpen implements TaskWait.Sink, QuietCloseable {
                     captured = null;
                     if (wait != null) {
                         if (sink != null) {
-                            sink.accept(wait);
+                            try {
+                                sink.accept(wait);
+                            } catch (Throwable th) {
+                                Misc.free(wait, th);
+                                throw th;
+                            }
                             throw QueryPendingException.INSTANCE;
                         }
                         awaitInPlace(wait);
@@ -263,17 +321,61 @@ public final class BatchOpen implements TaskWait.Sink, QuietCloseable {
      * the pipeline that opens the stage sets it for the call that opens the stage, which reads it before any step it
      * defers.
      */
-    @Nullable ScanAccess getInputScanAccess() {
+    public @Nullable ScanAccess getInputScanAccess() {
         return inputScanAccess;
+    }
+
+    public @Nullable BatchSource getInputSource() {
+        return inputSource;
+    }
+
+    /**
+     * Whether the native pages in the batches of the stage whose open runs stay mapped until the pipeline releases its
+     * source, after the stage, see {@link BatchSource#retainsNativePages}.
+     */
+    public boolean retainsInputPages() {
+        return retainsInputPages;
     }
 
     void setInputScanAccess(@Nullable ScanAccess access) {
         inputScanAccess = access;
     }
 
+    void setInputSource(@Nullable BatchSource source, boolean retainsPages) {
+        inputSource = source;
+        retainsInputPages = retainsPages;
+    }
+
+    public int markSegments() {
+        return segments != null ? segments.size() : 0;
+    }
+
     void register(DriverSegment segment) {
         if (segments != null) {
             segments.add(segment);
+        }
+    }
+
+    public void truncateSegments(int mark) {
+        if (segments != null && segments.size() > mark) {
+            for (int i = segments.size() - 1; i >= mark; i--) {
+                segments.setQuick(i, null);
+            }
+            segments.setPos(mark);
+        }
+    }
+
+    /**
+     * Waits for {@code wait} to fire, keeping the stack, see {@link TaskWait#awaitInPlace}. The wait fires on its event,
+     * the query's cancellation or the periodic control check, which the step that runs next observes.
+     */
+    private void awaitInPlace(TaskWait wait) {
+        try {
+            if (PlanAnalysis.awaitInPlace(wait, executionContext) == FiberWaitCoordinator.REASON_SHUTDOWN) {
+                throw abortedException();
+            }
+        } finally {
+            wait.close();
         }
     }
 
@@ -330,17 +432,31 @@ public final class BatchOpen implements TaskWait.Sink, QuietCloseable {
             defer(step);
         } else {
             // a wait the step meets waits in place: the open does not run it again
-            final TaskWait.Sink previous = TaskWait.enter(null);
-            try {
-                step.run(this);
-            } finally {
-                TaskWait.enter(previous);
-            }
+            runInPlace(step);
+        }
+    }
+
+    private void runInPlace(Step step) throws SqlException {
+        if (isInPlace) {
+            step.run(this);
+            return;
+        }
+        final TaskWait.Scope waits = TaskWait.scope();
+        final TaskWait.Sink previous = waits.enter(null);
+        isInPlace = true;
+        try {
+            step.run(this);
+        } finally {
+            isInPlace = false;
+            waits.enter(previous);
         }
     }
 
     private void runWaiting(Step step) throws SqlException {
-        final TaskWait.Sink previous = TaskWait.enter(this);
+        final TaskWait.Scope waits = TaskWait.scope();
+        final TaskWait.Sink previous = waits.enter(this);
+        final boolean wasInPlace = isInPlace;
+        isInPlace = false;
         try {
             if (!injectPending()) {
                 step.run(this);
@@ -350,7 +466,8 @@ public final class BatchOpen implements TaskWait.Sink, QuietCloseable {
             assert captured != null : "a waiting step registered its wait with another sink";
             isWaiting = true;
         } finally {
-            TaskWait.enter(previous);
+            isInPlace = wasInPlace;
+            waits.enter(previous);
         }
         defer(new Waiting(step));
     }

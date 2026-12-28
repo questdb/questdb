@@ -27,6 +27,7 @@ package io.questdb.griffin.plan.logical;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjectFactory;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * A prepared table-function relation; executable ownership belongs to the compiler.
@@ -37,6 +38,7 @@ public final class FunctionSourcePlan extends LeafPlan {
     private final OutputSchema recordSchema = new OutputSchema();
     private final IntList sourceColumnIndexes = new IntList();
     private RequirementFact administrativeFact;
+    private CharSequence bindingAlias;
     private boolean hasExternalDataSource;
     private boolean isDeterministic;
     private boolean isEmpty;
@@ -46,12 +48,15 @@ public final class FunctionSourcePlan extends LeafPlan {
     private boolean isStableAcrossRewinds;
     private RequirementFact nonDeterministicFact;
     private int orderedColumnIndex = -1;
+    private CharSequence qbName;
     private CharSequence recordName;
     private PhysicalProperties.ScanDirection scanDirection = PhysicalProperties.ScanDirection.UNKNOWN;
 
     @Override
     void ownNames() {
         super.ownNames();
+        bindingAlias = Chars.toString(bindingAlias);
+        qbName = Chars.toString(qbName);
         recordSchema.ownNames();
         recordName = Chars.toString(recordName);
     }
@@ -63,6 +68,7 @@ public final class FunctionSourcePlan extends LeafPlan {
         recordSchema.clearAndTrim();
         sourceColumnIndexes.clear();
         administrativeFact = null;
+        bindingAlias = null;
         hasExternalDataSource = false;
         isDeterministic = false;
         isEmpty = false;
@@ -72,6 +78,7 @@ public final class FunctionSourcePlan extends LeafPlan {
         isStableAcrossRewinds = false;
         nonDeterministicFact = null;
         orderedColumnIndex = -1;
+        qbName = null;
         recordName = null;
         scanDirection = PhysicalProperties.ScanDirection.UNKNOWN;
     }
@@ -96,6 +103,20 @@ public final class FunctionSourcePlan extends LeafPlan {
      */
     public RequirementFact getAdministrativeFact() {
         return administrativeFact;
+    }
+
+    /**
+     * The alias the query gives this table-function source, or null for none.
+     */
+    public @Nullable CharSequence getBindingAlias() {
+        return bindingAlias;
+    }
+
+    /**
+     * The {@code qb_name} of the query block that bound this source, or null when the block has none.
+     */
+    public @Nullable CharSequence getQbName() {
+        return qbName;
     }
 
     /**
@@ -206,6 +227,14 @@ public final class FunctionSourcePlan extends LeafPlan {
         administrativeFact = fact;
     }
 
+    public void setBindingAlias(@Nullable CharSequence bindingAlias) {
+        this.bindingAlias = bindingAlias;
+    }
+
+    public void setQbName(@Nullable CharSequence qbName) {
+        this.qbName = qbName;
+    }
+
     public void setDeterministic(boolean isDeterministic) {
         this.isDeterministic = isDeterministic;
     }
@@ -258,6 +287,7 @@ public final class FunctionSourcePlan extends LeafPlan {
         visitor.facts("sourceColumnIndexes", sourceColumnIndexes);
         pushdown.visitFacts(visitor);
         visitor.fact("administrativeFact", administrativeFact);
+        visitor.fact("bindingAlias", bindingAlias);
         visitor.fact("hasExternalDataSource", hasExternalDataSource);
         visitor.fact("isDeterministic", isDeterministic);
         visitor.fact("isEmpty", isEmpty);
@@ -267,6 +297,7 @@ public final class FunctionSourcePlan extends LeafPlan {
         visitor.fact("isStableAcrossRewinds", isStableAcrossRewinds);
         visitor.fact("nonDeterministicFact", nonDeterministicFact);
         visitor.fact("orderedColumnIndex", orderedColumnIndex);
+        visitor.fact("qbName", qbName);
         visitor.fact("recordName", recordName);
         visitor.fact("scanDirection", scanDirection);
     }

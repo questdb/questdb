@@ -25,16 +25,23 @@
 package io.questdb.griffin;
 
 import io.questdb.cairo.CairoException;
+import io.questdb.griffin.batch.expr.HostFunctionFactory;
+import io.questdb.griffin.plan.logical.BottomUpPlanVisitor;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.CursorExpression;
+import io.questdb.griffin.plan.logical.ExpressionVisitor;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.LogicalPlan;
+import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.PlanExpressionVisitor;
+import io.questdb.griffin.plan.logical.PlanVisitor;
 import io.questdb.griffin.plan.logical.RequirementFact;
 import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.std.Chars;
+import io.questdb.std.FiberLocal;
 import io.questdb.std.IntList;
 import io.questdb.std.Mutable;
+import io.questdb.std.ObjHashSet;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
 
@@ -69,7 +76,16 @@ public final class SqlExecutionRequirements implements Mutable {
     private static final int IS_SOURCE = 1 << 29;
     private static final int IS_STATEMENT = 1 << 30;
     private static final int IS_VIEW_ALTERABLE = 1 << 28;
+    private static final ExpressionVisitor ROW_DEPENDENCY = SqlExecutionRequirements::visitRowDependency;
+    private static final ExpressionVisitor ROW_OR_SUBQUERY_DEPENDENCY = SqlExecutionRequirements::visitRowOrSubqueryDependency;
     private static final int STORED_VIEW_REQUIREMENTS = DISCLOSES_OBJECTS | REQUIRES_ENTERPRISE_SECURITY_CONTEXT;
+    private static final ExpressionVisitor WAL_DEPENDENCY = SqlExecutionRequirements::visitWalDependency;
+    private static final FiberLocal<AdministrativeCallVisitor> tlAdminCallVisitor = new FiberLocal<>(AdministrativeCallVisitor::new);
+    private static final FiberLocal<ObservedCallPlanVisitor> tlObservedCallPlanVisitor = new FiberLocal<>(ObservedCallPlanVisitor::new);
+    private static final FiberLocal<ObservedPlanVisitor> tlObservedPlanVisitor = new FiberLocal<>(ObservedPlanVisitor::new);
+    private static final FiberLocal<ObservedSubqueryCallPlanVisitor> tlObservedSubqueryCallPlanVisitor = new FiberLocal<>(ObservedSubqueryCallPlanVisitor::new);
+    private static final FiberLocal<ObservedSubqueryPlanVisitor> tlObservedSubqueryPlanVisitor = new FiberLocal<>(ObservedSubqueryPlanVisitor::new);
+    private static final FiberLocal<WalReadVisitor> tlWalReadVisitor = new FiberLocal<>(WalReadVisitor::new);
     // the requirements of each deferred function or SHOW statement, with the IS_* facts about it
     private final IntList deferred = new IntList();
     private final ObjList<String> deferredNames = new ObjList<>();
@@ -111,7 +127,8 @@ public final class SqlExecutionRequirements implements Mutable {
      * checks the calls and SHOW statements of the subquery itself as it admits them, see
      * {@link FunctionResolver}. A sub-query nested in that subquery runs only the calls, table functions and
      * SHOW statements its generated plan keeps, so code generation checks those where it adopts, builds or takes
-     * them, see {@link FunctionInstantiator} and {@link TableFunctionSources}.
+     * them, see {@link FunctionInstantiator} and {@link TableFunctionSources}, and the batch engine checks the calls
+     * of a plan before it generates it, see {@link #checkViewMetadataPlan}.
      *
      * @param fact the call or statement, or null
      * @throws SqlException when the subquery may not use the function or statement
@@ -122,13 +139,160 @@ public final class SqlExecutionRequirements implements Mutable {
         }
     }
 
+    /**
+     * Throws at the first call of {@code plan}, bottom up, that a PIVOT IN subquery may not use where it derives an
+     * ordinary view's metadata, see {@link #checkViewMetadataSubquery}. The walk does not enter a sub-query, whose plan
+     * is checked as it generates.
+     */
+    public static void checkViewMetadataPlan(LogicalPlan plan) throws SqlException {
+        final AdministrativeCallVisitor visitor = tlAdminCallVisitor.get();
+        final RequirementFact previous = visitor.first;
+        visitor.first = null;
+        final RequirementFact found;
+        try {
+            plan.walkBottomUp(visitor);
+            found = visitor.first;
+        } finally {
+            visitor.first = previous;
+        }
+        checkViewMetadataSubquery(found);
+    }
+
+    /**
+     * Whether the batch engine may compute the expression for a batch of rows before whatever reads its values: it draws
+     * no random value, and no one can tell when it runs, see {@link #isObserved}.
+     */
+    public static boolean isComputedAhead(BoundExpression expression) {
+        return (expression.getFunctionFlags() & BoundExpression.RANDOM) == 0 && !isObserved(expression);
+    }
+
+    /**
+     * Whether the expression may evaluate for other rows, more often or at another time than the query has it: it keeps
+     * its value for a row while the execution lasts, and no one can tell when it runs, see
+     * {@link #isObservedIncludingSubqueries(BoundExpression)}.
+     */
+    public static boolean isMovable(BoundExpression expression) {
+        return LogicalPlans.isStableWithinExecution(expression) && !isObservedIncludingSubqueries(expression);
+    }
+
+    public static boolean isMovable(ObjList<? extends BoundExpression> expressions) {
+        for (int i = 0, n = expressions.size(); i < n; i++) {
+            if (!isMovable(expressions.getQuick(i))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Whether the expression calls a function of an extension whose calls have an effect, so that others can count them,
+     * see {@link HostFunctionFactory#canReadAhead}.
+     */
+    public static boolean hasObservedCall(BoundExpression expression) {
+        return !expression.walk(ROW_DEPENDENCY);
+    }
+
+    /**
+     * Whether any expression read by {@code plan} or its subtree calls an observed host function, see
+     * {@link #hasObservedCall(BoundExpression)}.
+     */
+    public static boolean hasObservedCall(LogicalPlan plan) {
+        return tlObservedCallPlanVisitor.get().matches(plan);
+    }
+
+    /**
+     * Whether {@code expression} calls an observed host function directly or inside any nested subquery (including
+     * uncorrelated scalar subqueries). Used by elimination and deduplication passes that must not drop or merge
+     * subqueries whose execution has observable host side effects.
+     */
+    public static boolean hasObservedCallIncludingSubqueries(BoundExpression expression) {
+        return !expression.walk(ROW_OR_SUBQUERY_DEPENDENCY);
+    }
+
+    /**
+     * Whether any expression read by {@code plan} or its subtree (including nested subqueries) calls an observed
+     * host function.
+     */
+    public static boolean hasObservedCallIncludingSubqueries(LogicalPlan plan) {
+        return tlObservedSubqueryCallPlanVisitor.get().matches(plan);
+    }
+
+    /**
+     * Whether others can tell when, and for which rows, the expression evaluates: it waits for WAL progress, or has an
+     * observed call, see {@link #hasObservedCall}. Uncorrelated subqueries evaluate once per execution and do not make
+     * their enclosing row expression row-observed; use {@link #isObservedIncludingSubqueries(BoundExpression)} where
+     * dropping or merging an uncorrelated subquery must still be prevented.
+     */
+    public static boolean isObserved(BoundExpression expression) {
+        return requiresLiveWalProgress(expression) || hasObservedCall(expression);
+    }
+
+    /**
+     * Whether any expression read by {@code plan} or its subtree is observed, see {@link #isObserved(BoundExpression)}.
+     */
+    public static boolean isObserved(LogicalPlan plan) {
+        return tlObservedPlanVisitor.get().matches(plan);
+    }
+
+    /**
+     * Whether {@code expression} waits for WAL progress or calls an observed host function, including inside any
+     * nested uncorrelated subquery.
+     */
+    public static boolean isObservedIncludingSubqueries(BoundExpression expression) {
+        return requiresLiveWalProgress(expression) || hasObservedCallIncludingSubqueries(expression);
+    }
+
+    /**
+     * Whether any expression read by {@code plan} or its subtree (including nested uncorrelated subqueries) waits for
+     * WAL progress or calls an observed host function.
+     */
+    public static boolean isObservedIncludingSubqueries(LogicalPlan plan) {
+        return tlObservedSubqueryPlanVisitor.get().matches(plan);
+    }
+
+    /**
+     * Whether {@code call} itself (not descending into its arguments) waits for WAL progress or is an observed host
+     * function call.
+     */
+    public static boolean isObservedCall(FunctionExpression call) {
+        return (call.getOverload().getFactory().getExecutionRequirements() & REQUIRES_LIVE_WAL_PROGRESS) != 0
+                || call.getOverload().getImplementation() instanceof HostFunctionFactory function && !function.canReadAhead();
+    }
+
     public static boolean requiresLiveWalProgress(BoundExpression expression) {
-        return !expression.walk(SqlExecutionRequirements::visitWalDependency);
+        return !expression.walk(WAL_DEPENDENCY);
     }
 
     public static boolean requiresLiveWalProgress(LogicalPlan plan) {
-        final WalReadVisitor visitor = new WalReadVisitor();
-        return !plan.walkTopDown(visitor::visitPlan);
+        return tlWalReadVisitor.get().matches(plan);
+    }
+
+    private static TreeWalk visitRowDependency(BoundExpression expression) {
+        if (expression instanceof FunctionExpression call
+                && call.getOverload().getImplementation() instanceof HostFunctionFactory function
+                && !function.canReadAhead()) {
+            return TreeWalk.STOP;
+        }
+        // Only a correlated subquery executes per outer row; an uncorrelated scalar subquery runs once per execution
+        // and shares its value across workers, so it does not make the enclosing row expression row-observed.
+        if (expression instanceof CursorExpression cursor
+                && cursor.getSubquery().isCorrelated()
+                && hasObservedCallIncludingSubqueries(cursor.getPlan())) {
+            return TreeWalk.STOP;
+        }
+        return TreeWalk.CONTINUE;
+    }
+
+    private static TreeWalk visitRowOrSubqueryDependency(BoundExpression expression) {
+        if (expression instanceof FunctionExpression call
+                && call.getOverload().getImplementation() instanceof HostFunctionFactory function
+                && !function.canReadAhead()) {
+            return TreeWalk.STOP;
+        }
+        if (expression instanceof CursorExpression cursor && hasObservedCallIncludingSubqueries(cursor.getPlan())) {
+            return TreeWalk.STOP;
+        }
+        return TreeWalk.CONTINUE;
     }
 
     private static TreeWalk visitWalDependency(BoundExpression expression) {
@@ -336,8 +500,14 @@ public final class SqlExecutionRequirements implements Mutable {
                 executionContext);
     }
 
-    private static final class WalReadVisitor implements PlanExpressionVisitor {
-        private boolean found;
+    private static final class AdministrativeCallVisitor implements BottomUpPlanVisitor, PlanExpressionVisitor {
+        private @Nullable RequirementFact first;
+
+        @Override
+        public boolean visit(LogicalPlan plan) {
+            plan.visitReads(this);
+            return first == null;
+        }
 
         @Override
         public int visitColumnId(int columnId, int position) {
@@ -346,13 +516,97 @@ public final class SqlExecutionRequirements implements Mutable {
 
         @Override
         public BoundExpression visitExpression(BoundExpression expression) {
-            found = found || requiresLiveWalProgress(expression);
+            if (first == null) {
+                first = RequirementFact.firstAdministrative(expression);
+            }
+            return expression;
+        }
+    }
+
+    /**
+     * Base plan visitor that shares a visited set across recursive subquery walks so nested subqueries
+     * and shared CTE DAGs traverse in O(V + E) rather than O(2^D).
+     */
+    private abstract static class DeduplicatingPlanVisitor implements PlanVisitor, PlanExpressionVisitor {
+        private final ObjHashSet<LogicalPlan> visited = new ObjHashSet<>();
+        private int depth;
+        private boolean isFound;
+
+        @Override
+        public final TreeWalk visit(LogicalPlan plan) {
+            if (!visited.add(plan)) {
+                return TreeWalk.SKIP_CHILDREN;
+            }
+            plan.visitReads(this);
+            return isFound ? TreeWalk.STOP : TreeWalk.CONTINUE;
+        }
+
+        @Override
+        public final int visitColumnId(int columnId, int position) {
+            return columnId;
+        }
+
+        @Override
+        public final BoundExpression visitExpression(BoundExpression expression) {
+            if (!isFound && matchesExpression(expression)) {
+                isFound = true;
+            }
             return expression;
         }
 
-        private TreeWalk visitPlan(LogicalPlan plan) {
-            plan.visitReads(this);
-            return found ? TreeWalk.STOP : TreeWalk.CONTINUE;
+        final boolean matches(LogicalPlan plan) {
+            if (visited.contains(plan)) {
+                return false;
+            }
+            final boolean previousFound = isFound;
+            isFound = false;
+            depth++;
+            try {
+                return !plan.walkTopDown(this);
+            } finally {
+                depth--;
+                isFound = previousFound;
+                if (depth == 0) {
+                    visited.clear();
+                }
+            }
+        }
+
+        abstract boolean matchesExpression(BoundExpression expression);
+    }
+
+    private static final class ObservedCallPlanVisitor extends DeduplicatingPlanVisitor {
+        @Override
+        boolean matchesExpression(BoundExpression expression) {
+            return hasObservedCall(expression);
+        }
+    }
+
+    private static final class ObservedPlanVisitor extends DeduplicatingPlanVisitor {
+        @Override
+        boolean matchesExpression(BoundExpression expression) {
+            return isObserved(expression);
+        }
+    }
+
+    private static final class ObservedSubqueryCallPlanVisitor extends DeduplicatingPlanVisitor {
+        @Override
+        boolean matchesExpression(BoundExpression expression) {
+            return hasObservedCallIncludingSubqueries(expression);
+        }
+    }
+
+    private static final class ObservedSubqueryPlanVisitor extends DeduplicatingPlanVisitor {
+        @Override
+        boolean matchesExpression(BoundExpression expression) {
+            return isObservedIncludingSubqueries(expression);
+        }
+    }
+
+    private static final class WalReadVisitor extends DeduplicatingPlanVisitor {
+        @Override
+        boolean matchesExpression(BoundExpression expression) {
+            return requiresLiveWalProgress(expression);
         }
     }
 }

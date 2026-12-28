@@ -37,6 +37,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
+import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
 
 /**
@@ -163,5 +164,57 @@ public interface TablePageFrameCursor extends PageFrameCursor {
         if (reader != null) {
             reader.setScanProfile(profile);
         }
+    }
+
+    /**
+     * Attaches dynamic runtime-filter Parquet page-index descriptors (resolved per partition by stable writer index)
+     * for Level 2C {@code ColumnIndex} pruning, or clears them when {@code writerIndexes} is null or empty.
+     */
+    default void setDynamicPageFilters(
+            @Nullable IntList writerIndexes,
+            @Nullable IntList columnTypes,
+            @Nullable LongList rfHandles,
+            @Nullable DynamicPageStatsListener listener
+    ) {
+    }
+
+    /**
+     * Attaches dynamic runtime-filter Parquet pushdown conditions for the current execution, or clears them when
+     * {@code conditions} is null or empty.
+     */
+    default void setDynamicPushdownConditions(
+            @Nullable ObjList<PushdownFilterCondition> conditions,
+            @Nullable DynamicRowGroupListener listener
+    ) {
+    }
+
+    /**
+     * Replaces the underlying {@link PartitionFrameCursor} (for dynamic Level 1 partition pruning) and returns the
+     * previous cursor so the caller can restore and close it without double-releasing the {@link TableReader}.
+     */
+    default @Nullable PartitionFrameCursor swapPartitionFrameCursor(PartitionFrameCursor replacement) {
+        return null;
+    }
+
+    /**
+     * Listener notified with per-RF page-index pruning stats after each evaluated Parquet row group.
+     */
+    @FunctionalInterface
+    interface DynamicPageStatsListener {
+        void onDynamicPageStats(int rfIndex, long prunedPages, long totalPages);
+    }
+
+    /**
+     * Listener notified once per evaluated Parquet row group when dynamic pushdown conditions are active.
+     */
+    @FunctionalInterface
+    interface DynamicRowGroupListener {
+        /**
+         * Reports that a Parquet row group was evaluated against the dynamic pushdown conditions.
+         *
+         * @param prunedConditionIndex index into the dynamic conditions list that pruned the row group, or {@code -1}
+         *                             when no dynamic condition pruned it
+         */
+        void onDynamicRowGroup(int prunedConditionIndex);
     }
 }

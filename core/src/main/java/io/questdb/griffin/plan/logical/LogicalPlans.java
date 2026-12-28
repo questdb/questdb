@@ -26,6 +26,8 @@ package io.questdb.griffin.plan.logical;
 
 import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.FunctionFactory;
+import io.questdb.griffin.QueryEngine;
+import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlKeywords;
 import io.questdb.griffin.SymbolKeyExtractor;
 import io.questdb.griffin.engine.functions.ArithmeticFunctionFactory;
@@ -58,7 +60,7 @@ public final class LogicalPlans {
     private static final PlanVisitor EXTERNAL_SOURCES = plan -> plan instanceof FunctionSourcePlan source && source.hasExternalDataSource()
             ? TreeWalk.STOP : TreeWalk.CONTINUE;
     private static final long MIN_NON_NULL = Numbers.LONG_NULL + 1;
-    private static final PlanVisitor ONCE_BUILT = plan -> plan instanceof DomainReadPlan
+    private static final PlanVisitor ONCE_BUILT = plan -> plan instanceof DomainReadPlan || plan instanceof SharedReadPlan
             || plan instanceof SourceReadPlan read && (read.getAlgorithm() != ReadPlan.Algorithm.REGENERATED || read.getSharedHead() != null)
             || plan instanceof AggregatePlan aggregate && aggregate.getReaderCount() > 0 ? TreeWalk.STOP : TreeWalk.CONTINUE;
     private static final int ORDER_STABLE = 2;
@@ -66,7 +68,7 @@ public final class LogicalPlans {
     private static final int RESULT_STABLE = 1;
     private static final int SEQUENCE_STABLE = RESULT_STABLE | ORDER_STABLE;
     private static final PlanVisitor ROW_ID_SCANS = plan -> plan instanceof ScanPlan scan && scan.isRowIdKept() ? TreeWalk.STOP : TreeWalk.CONTINUE;
-    private static final PlanVisitor SOURCE_READ_REBUILDS = plan -> plan instanceof SourceReadPlan || plan instanceof DomainReadPlan
+    private static final PlanVisitor SOURCE_READ_REBUILDS = plan -> plan instanceof ReadPlan
             || plan instanceof AggregatePlan aggregate && aggregate.getReaderCount() > 0
             || plan instanceof JoinPlan join && holdsDecorrelatedStep(join) ? TreeWalk.STOP : TreeWalk.CONTINUE;
     private static final FiberLocal<OrderRange> tlOrderRange = new FiberLocal<>(OrderRange::new);
@@ -136,7 +138,7 @@ public final class LogicalPlans {
             case SortPlan sort -> canPushSetTimestampThrough(sort, columnIndex);
             case SetOperationPlan operation -> canPushSetTimestampThrough(operation, columnIndex);
             case AggregatePlan _, DistinctPlan _, DomainReadPlan _, FillPlan _, FunctionSourcePlan _, GuardedReadPlan _,
-                 HorizonJoinPlan _, JoinPlan _, LatestByPlan _, LimitPlan _, SampleByPlan _, SourceReadPlan _,
+                 HorizonJoinPlan _, JoinPlan _, LatestByPlan _, LimitPlan _, SampleByPlan _, SharedReadPlan _, SourceReadPlan _,
                  WindowJoinPlan _, WindowPlan _ -> false;
         };
     }
@@ -226,6 +228,30 @@ public final class LogicalPlans {
     }
 
     /**
+     * The plan that lists column {@code id} of the output of {@code plan} among columns of its own: the first projection,
+     * aggregate, scan or other operator below filters, sorts and joins, which pass the columns of their inputs on under
+     * their ids. A join whose UNNEST computes the column lists it itself.
+     */
+    public static LogicalPlan columnOwner(LogicalPlan plan, int id) {
+        while (true) {
+            switch (plan) {
+                case FilterPlan _, SortPlan _ -> plan = plan.inputAt(0);
+                case GuardedReadPlan read -> plan = read.getOpen();
+                case JoinPlan join -> {
+                    final int source = findJoinColumnSource(join, id);
+                    if (source < 0 || join.getInputs().getQuick(source).getUnnest() != null) {
+                        return plan;
+                    }
+                    plan = join.getInputs().getQuick(source).getInput();
+                }
+                default -> {
+                    return plan;
+                }
+            }
+        }
+    }
+
+    /**
      * The plan whose own expression or scan defines the column, followed through column-only projections, filters,
      * sorts and joins.
      */
@@ -270,7 +296,7 @@ public final class LogicalPlans {
                     plan = source.getInput();
                 }
                 case AggregatePlan _, DistinctPlan _, DomainReadPlan _, FillPlan _, FunctionSourcePlan _,
-                     HorizonJoinPlan _, LatestByPlan _, LimitPlan _, SampleByPlan _, ScanPlan _, SourceReadPlan _,
+                     HorizonJoinPlan _, LatestByPlan _, LimitPlan _, SampleByPlan _, ScanPlan _, SharedReadPlan _, SourceReadPlan _,
                      WindowJoinPlan _, WindowPlan _ -> {
                     // LIMIT, grouping, DISTINCT and other operators define their own
                     // predicate scope. Existing timestamp provenance also stops here.
@@ -311,7 +337,7 @@ public final class LogicalPlans {
             case HorizonJoinPlan _, WindowJoinPlan _ -> true;
             case AggregatePlan _, DistinctPlan _, DomainReadPlan _, FillPlan _, FilterPlan _, FunctionSourcePlan _,
                  GuardedReadPlan _, LatestByPlan _, LimitPlan _, ProjectPlan _, ScanPlan _, SetOperationPlan _,
-                 SortPlan _, SourceReadPlan _, WindowPlan _ -> false;
+                 SortPlan _, SharedReadPlan _, SourceReadPlan _, WindowPlan _ -> false;
         };
     }
 
@@ -572,6 +598,28 @@ public final class LogicalPlans {
     }
 
     /**
+     * A hash of the expression, equal for expressions that are the same, see {@link #isSameExpression}.
+     */
+    public static int hashOf(BoundExpression expression) {
+        return 31 * expression.getDataType() + switch (expression) {
+            case ColumnExpression column -> 2 * column.getColumnId() + (column.isCast() ? 1 : 0);
+            case ConstantExpression constant -> constant.valueHash();
+            case BindVariableExpression variable -> variable.getName() == null ? 0 : Chars.hashCode(variable.getName());
+            case FunctionExpression call -> {
+                int hash = System.identityHashCode(call.getOverload());
+                hash = 31 * hash + call.getFunctionFlags();
+                hash = 31 * hash + (call.isProjectedOffset() ? 1 : 0);
+                hash = 31 * hash + (call.isSetOperation() ? 1 : 0);
+                for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+                    hash = 31 * hash + hashOf(call.argumentAt(i));
+                }
+                yield hash;
+            }
+            default -> 0;
+        };
+    }
+
+    /**
      * True when the values of the aggregate do not depend on the order of its input rows: its grouping keys and the
      * arguments of its aggregate functions depend on no row order, and no aggregate function is order-sensitive.
      */
@@ -729,13 +777,14 @@ public final class LogicalPlans {
      * True when the value of the window function at {@code index} depends on the order its input delivers its rows in,
      * the input's own order: its window has no ORDER BY, and the function reads rows by their position, as
      * {@code row_number()} and {@code lag()} do, rather than ranking them among peers or aggregating its frame, see
-     * {@link FunctionFactory#isFrameAggregate()}, or aggregates a frame narrower than the partition.
+     * {@link FunctionFactory#isFrameAggregate()}, as the aggregates of a GROUP BY do too, or it aggregates a frame
+     * narrower than the partition, but for that of its own row, see {@link WindowSpec#isOfCurrentRow()}.
      */
     public static boolean isInputOrderRead(WindowPlan window, int index) {
         final WindowSpec spec = window.getSpecs().getQuick(index);
         final FunctionFactory factory = window.getFunctions().getQuick(index).getOverload().getFactory();
-        return spec.getOrderByColumnIds().size() == 0
-                && (!factory.isFrameAggregate() && !factory.isPeerRanking() || !spec.isPartitionFrame());
+        return spec.getOrderByColumnIds().size() == 0 && !spec.isOfCurrentRow()
+                && (!factory.isGroupBy() && !factory.isFrameAggregate() && !factory.isPeerRanking() || !spec.isPartitionFrame());
     }
 
     /**
@@ -744,6 +793,16 @@ public final class LogicalPlans {
     public static boolean isIntegerLiteral(BoundExpression expression) {
         return expression instanceof ConstantExpression constant && constant.isLiteral() && constant.getSource() == null
                 && (constant.getDataType() == ColumnType.INT || constant.getDataType() == ColumnType.LONG);
+    }
+
+    /**
+     * Whether the type is an integer of at most 64 bits. Of two of them, the greater one holds every value of the other.
+     */
+    public static boolean isInteger(int type) {
+        return switch (ColumnType.tagOf(type)) {
+            case ColumnType.BYTE, ColumnType.SHORT, ColumnType.INT, ColumnType.LONG -> true;
+            default -> false;
+        };
     }
 
     /**
@@ -829,15 +888,21 @@ public final class LogicalPlans {
     }
 
     /**
+     * Whether join keys on columns of the two types match exactly the values that {@link #keyEqualityName} equates, and
+     * two columns that match a third one match each other: where the keys match what {@code =} pairs, see
+     * {@link #isKeyMatchType}, and for two timestamps of any precision.
+     */
+    public static boolean isExactKeyType(int typeA, int typeB) {
+        return isKeyMatchType(typeA, typeB) || ColumnType.isTimestamp(typeA) && ColumnType.isTimestamp(typeB);
+    }
+
+    /**
      * Whether join keys on one column that pair it with a column of {@code typeA} and a column of {@code typeB} match
      * exactly where the key equality of the two columns holds, see {@link #keyEqualityName}, so that one of the keys
-     * answers for both there: where the keys match what {@code =} pairs, see {@link #isKeyMatchType}, and for two
-     * FLOAT or two DOUBLE columns and two timestamps of any precision.
+     * answers for both there: those of {@link #isExactKeyType}, and two FLOAT or two DOUBLE columns.
      */
     public static boolean isKeyEqualityType(int typeA, int typeB) {
-        return isKeyMatchType(typeA, typeB)
-                || typeA == typeB && isFloatingPoint(typeA)
-                || ColumnType.isTimestamp(typeA) && ColumnType.isTimestamp(typeB);
+        return isExactKeyType(typeA, typeB) || typeA == typeB && isFloatingPoint(typeA);
     }
 
     /**
@@ -891,6 +956,15 @@ public final class LogicalPlans {
             }
         }
         return outer;
+    }
+
+    /**
+     * The error of a time series join whose {@code side}, left or right, designates no timestamp. The BATCH engine takes
+     * the rows of a side in any order, so there any TIMESTAMP column will do.
+     */
+    public static SqlException missingTimestamp(CharSequence side, int position, QueryEngine engine) {
+        final SqlException error = SqlException.$(position, side).put(" side of time series join has no timestamp");
+        return engine == QueryEngine.BATCH ? error.put(", name one with TIMESTAMP(column)") : error;
     }
 
     /**
@@ -1002,6 +1076,16 @@ public final class LogicalPlans {
     }
 
     /**
+     * Whether the type is an integer or a floating point number of at most 64 bits, each of which reads as a DOUBLE.
+     */
+    public static boolean isPrimitiveNumber(int type) {
+        return switch (ColumnType.tagOf(type)) {
+            case ColumnType.BYTE, ColumnType.SHORT, ColumnType.INT, ColumnType.LONG, ColumnType.FLOAT, ColumnType.DOUBLE -> true;
+            default -> false;
+        };
+    }
+
+    /**
      * Whether the plan holds a node the generator builds once: a decorrelation domain that domain reads read, a domain
      * read, or a source read that takes a shared cursor of its source's factory, see
      * {@link ReadPlan.Algorithm#SHARED}, or of the head of its source's set operations, see
@@ -1058,9 +1142,7 @@ public final class LogicalPlans {
      * True when the calls are the same one over the same arguments, see {@link #isSameExpression}.
      */
     public static boolean isSameCall(FunctionExpression call, FunctionExpression other) {
-        if (call.getOverload() != other.getOverload() || call.getFunctionFlags() != other.getFunctionFlags()
-                || call.isProjectedOffset() != other.isProjectedOffset() || call.isSetOperation() != other.isSetOperation()
-                || call.getArgumentCount() != other.getArgumentCount()) {
+        if (!isSameFunction(call, other) || call.isProjectedOffset() != other.isProjectedOffset()) {
             return false;
         }
         for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
@@ -1089,6 +1171,15 @@ public final class LogicalPlans {
             case FunctionExpression call -> isSameCall(call, (FunctionExpression) other);
             case CursorExpression _, OuterColumnExpression _ -> false;
         };
+    }
+
+    /**
+     * Whether the calls call the same function, whatever their arguments and whether filter pushdown took one of them
+     * out of a projection, see {@link FunctionExpression#isProjectedOffset}.
+     */
+    public static boolean isSameFunction(FunctionExpression call, FunctionExpression other) {
+        return call.getOverload() == other.getOverload() && call.getFunctionFlags() == other.getFunctionFlags()
+                && call.isSetOperation() == other.isSetOperation() && call.getArgumentCount() == other.getArgumentCount();
     }
 
     /**
@@ -1308,21 +1399,23 @@ public final class LogicalPlans {
      * The column id of the designated timestamp that the first {@code stepCount} of the join's {@link #orderedSteps}
      * designate: the first input's while the join leads with it and none of those steps drops it, see
      * {@link JoinInput#isMasterTimestampDropped}, unless the join declares its timestamp explicitly, or replaces the rows
-     * with a standalone UNNEST; -1 otherwise.
+     * with a standalone UNNEST, or leaves the column out as unread, see {@link JoinPlan#isNarrowed}; -1 otherwise.
      */
     public static int joinTimestampColumnId(JoinPlan join, int stepCount) {
         if (!isFirstInputLeading(join)) {
             return -1;
         }
         final ObjList<JoinInput> steps = orderedSteps(join);
+        final int timestampId = steps.getQuick(0).getSourceOutput().getTimestampColumnId();
         for (int i = 1; i < stepCount; i++) {
             final JoinInput step = steps.getQuick(i);
             if (step.getUnnest() != null && step.getUnnest().isStandalone()
-                    || step.isMasterTimestampDropped() && !join.hasExplicitTimestamp()) {
+                    || step.isMasterTimestampDropped() && !join.hasExplicitTimestamp()
+                    || join.isNarrowed() && step.getOutput().getColumnIndexById(timestampId) < 0) {
                 return -1;
             }
         }
-        return steps.getQuick(0).getSourceOutput().getTimestampColumnId();
+        return timestampId;
     }
 
     /**
@@ -1502,11 +1595,25 @@ public final class LogicalPlans {
     }
 
     /**
-     * The input column the projection passes through as the given output column, or -1 when it computes that column.
+     * The input column the projection passes through as the given output column, resolving any intra-projection
+     * aliases within {@code project}, or -1 when it computes that column.
      */
     public static int projectedSourceColumnId(ProjectPlan project, int columnId) {
-        final ColumnExpression column = passedColumn(project, columnId);
-        return column == null ? -1 : column.getColumnId();
+        final OutputSchema output = project.getOutput();
+        final OutputSchema input = project.getChild().getOutput();
+        final int count = output.getColumnCount();
+        for (int steps = 0; steps < count; steps++) {
+            final int index = output.getColumnIndexById(columnId);
+            if (index < 0 || !(project.getExpressions().getQuick(index) instanceof ColumnExpression column)) {
+                return -1;
+            }
+            columnId = column.getColumnId();
+            final int nextIndex = output.getColumnIndexById(columnId);
+            if (nextIndex < 0 || nextIndex == index) {
+                return input.getColumnIndexById(columnId) >= 0 ? columnId : -1;
+            }
+        }
+        return -1;
     }
 
     /**
@@ -1929,7 +2036,7 @@ public final class LogicalPlans {
             }
             case AggregatePlan _, DistinctPlan _, DomainReadPlan _, FillPlan _, FunctionSourcePlan _, GuardedReadPlan _,
                  HorizonJoinPlan _, JoinPlan _, LatestByPlan _, LimitPlan _, SampleByPlan _, ScanPlan _,
-                 SetOperationPlan _, SourceReadPlan _, WindowJoinPlan _, WindowPlan _ -> -1;
+                 SetOperationPlan _, SharedReadPlan _, SourceReadPlan _, WindowJoinPlan _, WindowPlan _ -> -1;
         };
     }
 
@@ -2279,7 +2386,7 @@ public final class LogicalPlans {
             case GuardedReadPlan read -> isStable(read.getGuard())
                     ? stability(read.getFiltered(), isParallelGroupByEnabled, readColumnIds)
                       & stability(read.getOpen(), isParallelGroupByEnabled, readColumnIds) : 0;
-            case DomainReadPlan _, HorizonJoinPlan _, SourceReadPlan _, WindowJoinPlan _ -> 0;
+            case DomainReadPlan _, HorizonJoinPlan _, SharedReadPlan _, SourceReadPlan _, WindowJoinPlan _ -> 0;
         };
     }
 

@@ -34,12 +34,14 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.vm.api.MemoryA;
 import io.questdb.griffin.QueryEngine;
+import io.questdb.std.Numbers;
 import io.questdb.std.Rnd;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
+import org.junit.Assert;
 import org.junit.Test;
 
 import java.util.Arrays;
@@ -352,7 +354,10 @@ public class NativeExecutionValueExpressionTest extends AbstractCairoTest {
             final NativeExpressionComparison x = new NativeExpressionComparison(sqlExecutionContext, COLUMNS, "x").ordered();
             for (String call : new String[]{
                     "rnd_boolean()", "rnd_byte()", "rnd_byte(-10, 10)", "rnd_short()", "rnd_short(-10, 10)", "rnd_char()", "rnd_int()",
-                    "rnd_int(-1000, 1000, 5)", "rnd_int(0, 10, 0)", "rnd_long()", "rnd_long(-1000, 1000, 5)", "rnd_ipv4()", "rnd_ipv4('10.0.0.0/8', 5)",
+                    "rnd_int(-1000, 1000, 5)", "rnd_int(0, 10, 0)", "rnd_long()", "rnd_long(-1000, 1000, 5)",
+                    "rnd_int(0, 2_147_483_647, 1)", "rnd_int(-2_147_483_647, 2_147_483_647, 1)",
+                    "rnd_long(0, 9_223_372_036_854_775_807, 1)", "rnd_long(-9_223_372_036_854_775_807, 9_223_372_036_854_775_807, 1)",
+                    "rnd_ipv4()", "rnd_ipv4('10.0.0.0/8', 5)",
                     "rnd_float()", "rnd_float(5)", "rnd_double()", "rnd_double(5)", "rnd_date()",
                     "rnd_date(to_date('2020', 'yyyy'), to_date('2030', 'yyyy'), 5)",
                     "rnd_timestamp(to_timestamp('2020', 'yyyy'), to_timestamp('2030', 'yyyy'), 5)",
@@ -378,6 +383,56 @@ public class NativeExecutionValueExpressionTest extends AbstractCairoTest {
             x.compare("rnd_boolean() AND rnd_boolean(), rnd_boolean() OR i > 0, i > 0 AND rnd_boolean(), coalesce(i, rnd_int(0, 5, 0))");
             x.compare("rnd_symbol('a', 'b') = y, length(rnd_str(1, 9, 2)), left(rnd_varchar(1, 9, 2), 2)");
             x.compare("timestamp_sequence(ts, 10), timestamp_sequence(ts, l), timestamp_sequence(NULL::TIMESTAMP, 10)");
+        });
+    }
+
+    /**
+     * Where each condition over the random calls of a row reads the row alone or one call, which every row makes that comes to
+     * it, the engine computes vectors, and one row after another elsewhere. The numbers are LEGACY's either way.
+     */
+    @Test
+    public void testRandomCallsUnderConditions() throws Exception {
+        assertMemoryLeak(() -> {
+            createTable();
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 7);
+            bindVariableService.setInt(1, Numbers.INT_NULL);
+            bindVariableService.setBoolean(2, false);
+            final NativeExpressionComparison x = new NativeExpressionComparison(sqlExecutionContext, COLUMNS, "x").ordered();
+            for (String expression : new String[]{
+                    "rnd_int(0, 9, 0) < 5 AND rnd_boolean()",
+                    "rnd_boolean() OR rnd_double() < 0.5",
+                    "rnd_int(0, 9, 0) < $1 AND NOT rnd_boolean() OR rnd_long() > 0",
+                    "abs(rnd_int(-9, 9, 0)) + 1 < 5 AND rnd_boolean()",
+                    "coalesce(rnd_int(0, 9, 0), 3) > 5 AND rnd_boolean()",
+                    "CASE WHEN i > 0 THEN rnd_int() ELSE rnd_int(1, 5, 0) END",
+                    "CASE WHEN rnd_int(0, 9, 0) < 5 THEN rnd_long() WHEN rnd_boolean() THEN 5 ELSE rnd_long(1, 5, 0) END",
+                    // conditions over a kernel that the values of the program or the execution prepare
+                    "CASE WHEN v = 'a' THEN rnd_int() WHEN s IN ('ab', '5') THEN 5 ELSE rnd_int(1, 5, 0) END",
+                    "CASE WHEN i = $1 OR y = 'a' THEN rnd_int() ELSE rnd_int(1, 5, 0) END",
+                    "v = 'a' AND rnd_boolean() OR i IN (1, 5) AND rnd_boolean()",
+                    "CASE WHEN $3 THEN rnd_boolean() ELSE true END AND rnd_boolean()"
+            }) {
+                x.compare(expression);
+                Assert.assertFalse(expression, x.isByRow());
+            }
+            for (String expression : new String[]{
+                    // the row and a call, or two calls
+                    "rnd_int(0, 9, 0) < i AND rnd_boolean()",
+                    "rnd_int(0, 9, 0) < rnd_int(0, 9, 0) AND rnd_boolean() OR rnd_boolean()",
+                    // rows that come to the condition and make no call
+                    "coalesce($1, rnd_int()) > 5 AND rnd_boolean()",
+                    "coalesce($2, rnd_int()) > 5 AND rnd_boolean()",
+                    "CASE WHEN $3 THEN rnd_int() ELSE 0 END > 5 AND rnd_boolean()",
+                    // a call that takes one number for a NULL, and two for any other value
+                    "rnd_int(0, 9, 2) < 5 AND rnd_boolean()",
+                    // a condition that may fail, or that counts its rows
+                    "CASE WHEN m / (m + 10m) > 0 THEN rnd_int() ELSE rnd_int(1, 5, 0) END",
+                    "CASE WHEN timestamp_sequence(0, 1) < '1970-01-01T00:00:00.000100Z' THEN rnd_int() ELSE rnd_int(1, 5, 0) END"
+            }) {
+                x.compare(expression);
+                Assert.assertTrue(expression, x.isByRow());
+            }
         });
     }
 
@@ -465,6 +520,7 @@ public class NativeExecutionValueExpressionTest extends AbstractCairoTest {
     }
 
     private static void printRows(String sql, QueryEngine queryEngine, StringSink sink) throws Exception {
+        final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
         sqlExecutionContext.setQueryEngine(queryEngine);
         try (RecordCursorFactory factory = select(sql)) {
             sqlExecutionContext.setRandom(new Rnd(11, 13));
@@ -476,7 +532,7 @@ public class NativeExecutionValueExpressionTest extends AbstractCairoTest {
                 sink.put("error: ").put(e.getMessage()).put('\n');
             }
         } finally {
-            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+            sqlExecutionContext.setQueryEngine(previousEngine);
         }
     }
 

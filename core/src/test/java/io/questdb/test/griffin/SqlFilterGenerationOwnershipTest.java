@@ -97,30 +97,14 @@ public class SqlFilterGenerationOwnershipTest extends AbstractCairoTest {
                         fixture.assertLongInstantiationFaultSweep(compiler, sqlExecutionContext, sql);
                         fixture.failLongClose(null);
                     }
-                    // the plan compiles both columns and frees them, then the build does: the second column's kernel fails to
-                    // compile in each
-                    final String sql = "SELECT owned_long(a) o, owned_long(k) p FROM t";
-                    int instantiationCount = 0;
-                    for (int compilation = 2; compilation < 5; compilation += 2) {
-                        fixture.reset();
-                        fixture.failLongCompilation(compilation);
-                        final SqlException failure = Assert.assertThrows(SqlException.class, () -> compiler.compile(sql, sqlExecutionContext));
-                        Assert.assertEquals(sql.lastIndexOf("owned_long"), failure.getPosition());
-                        TestUtils.assertEquals(OwnershipFixture.LONG_COMPILATION_FAULT, failure.getFlyweightMessage());
-                        fixture.assertAllClosedOnce();
-                        instantiationCount = fixture.longCount();
-                    }
-                    // only the built projection's copy of the first column, the last one, fails to close
-                    Assert.assertEquals(3, instantiationCount);
-                    final RuntimeException closeFailure = new RuntimeException("owned_long close");
+                    // the plan compiles every expression before it creates a function, so one that does not compile
+                    // leaves nothing to close
+                    final String sql = "SELECT owned_long(a) o, unrouted(k) p FROM t";
                     fixture.reset();
-                    fixture.failLongClose(closeFailure, instantiationCount - 1);
                     final SqlException thrown = Assert.assertThrows(SqlException.class, () -> compiler.compile(sql, sqlExecutionContext));
-                    TestUtils.assertEquals(OwnershipFixture.LONG_COMPILATION_FAULT, thrown.getFlyweightMessage());
-                    Assert.assertTrue(OwnershipFixture.hasSuppressed(thrown, closeFailure));
-                    fixture.failLongCompilation(-1);
-                    fixture.failLongClose(null);
-                    fixture.assertAllClosedOnce();
+                    Assert.assertEquals(sql.indexOf("unrouted"), thrown.getPosition());
+                    TestUtils.assertEquals(OwnershipFixture.UNROUTED_FAULT, thrown.getFlyweightMessage());
+                    Assert.assertEquals(0, fixture.longCount());
                 } finally {
                     sqlExecutionContext.setQueryEngine(previous);
                 }
@@ -344,6 +328,7 @@ public class SqlFilterGenerationOwnershipTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .timestamp("ts")
                     .withPlanContaining("Async Window Fast Join", "master filter: 0<qty")
+                    .withBatchPlanContaining("Window Join", "filter: qty > 0")
                     .returns("""
                             ts\tsym\ts
                             2024-01-01T00:01:00.000000Z\ta\t10.0

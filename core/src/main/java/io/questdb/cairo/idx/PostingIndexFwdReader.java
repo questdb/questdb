@@ -34,6 +34,7 @@ import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.Path;
+import org.jetbrains.annotations.Nullable;
 
 public class PostingIndexFwdReader extends AbstractPostingIndexReader {
     private static final int MIN_BUFFER_CAPACITY = 4;
@@ -117,6 +118,9 @@ public class PostingIndexFwdReader extends AbstractPostingIndexReader {
         long indexMaxValue = entryMaxValue >= 0 ? Math.min(maxValue, entryMaxValue) : maxValue;
 
         if (key == 0 && columnTop > 0 && minValue < columnTop) {
+            if (key < keyCount) {
+                openRequiredSidecars(requiredCoverColumns);
+            }
             NullCursor nc;
             if (freeNullCursors.size() > 0) {
                 nc = freeNullCursors.popLast();
@@ -184,43 +188,36 @@ public class PostingIndexFwdReader extends AbstractPostingIndexReader {
     @Override
     public RowCursor getDetachedCursor(int key, long minValue, long maxValue, int[] requiredCoverColumns) {
         reloadConditionally();
+        return key < keyCount || hasImplicitNulls(key, minValue)
+                ? getDetachedCursor(key, minValue, maxValue, requiredCoverColumns, null)
+                : EmptyRowCursor.INSTANCE;
+    }
 
-        // Mirror getCursor's clamp of the index-walked upper bound to the
-        // picked chain entry's MAX_VALUE.
-        long indexMaxValue = entryMaxValue >= 0 ? Math.min(maxValue, entryMaxValue) : maxValue;
-
-        if (key == 0 && columnTop > 0 && minValue < columnTop) {
-            NullCursor nc = new NullCursor();
-            nc.isDetached = true;
-            // of() can throw (e.g. OOM growing the block buffer). A detached cursor is
-            // never in the reader's free list, so nothing else would reclaim it; release
-            // its native scratch on a mid-of() failure (mirrors getCursor).
-            try {
-                nc.of(key, minValue, indexMaxValue);
-            } catch (Throwable th) {
-                nc.releaseResources();
-                throw th;
-            }
-            nc.nullPos = minValue;
-            final long hi = maxValue == Long.MAX_VALUE ? Long.MAX_VALUE : maxValue + 1;
-            nc.nullCount = Math.min(columnTop, hi);
-            return nc;
-        }
-
+    @Override
+    public CoveringRowCursor getDetachedCursor(int key, long minValue, long maxValue, int[] requiredCoverColumns, @Nullable CoveringRowCursor reused) {
+        reloadConditionally();
+        final boolean hasImplicitNulls = hasImplicitNulls(key, minValue);
         if (key < keyCount) {
             openRequiredSidecars(requiredCoverColumns);
-            Cursor c = new Cursor();
-            c.isDetached = true;
-            try {
-                c.of(key, minValue, indexMaxValue);
-            } catch (Throwable th) {
-                c.releaseResources();
-                throw th;
-            }
-            return c;
         }
-
-        return EmptyRowCursor.INSTANCE;
+        // a null cursor also reads the keys without implicit nulls, so that a read of several keys keeps one cursor
+        final Cursor cursor = reused instanceof Cursor own && own.owner() == this && (own instanceof NullCursor || !hasImplicitNulls) ? own
+                : hasImplicitNulls ? new NullCursor() : new Cursor();
+        cursor.isDetached = true;
+        // of() can throw (e.g. OOM growing the block buffer). A detached cursor is never in the reader's free list, so
+        // nothing else would reclaim a new one; release its native scratch (mirrors getCursor).
+        try {
+            // the clamp of the upper bound mirrors getCursor's
+            cursor.of(key, minValue, entryMaxValue >= 0 ? Math.min(maxValue, entryMaxValue) : maxValue);
+        } catch (Throwable th) {
+            cursor.releaseResources();
+            throw th;
+        }
+        if (cursor instanceof NullCursor nulls) {
+            nulls.nullPos = minValue;
+            nulls.nullCount = !hasImplicitNulls ? minValue : Math.min(columnTop, maxValue == Long.MAX_VALUE ? Long.MAX_VALUE : maxValue + 1);
+        }
+        return cursor;
     }
 
     private class Cursor extends AbstractCoveringCursor {
@@ -983,6 +980,39 @@ public class PostingIndexFwdReader extends AbstractPostingIndexReader {
             this.blockBufferEnd = 0;
         }
 
+        @Override
+        protected int takeDecoded(long address, int count, int rowOffset) {
+            final long offset = rowOffset - minValue;
+            int taken;
+            if (constantDeltaRemaining > 0) {
+                taken = Math.min(count, constantDeltaRemaining);
+                while (taken > 0 && constantDeltaValue + (taken - 1) * constantDeltaStep > maxValue) {
+                    taken--;
+                }
+                for (int i = 0; i < taken; i++) {
+                    Unsafe.putInt(address + ((long) i << 2), (int) (constantDeltaValue + offset + i * constantDeltaStep));
+                }
+                constantDeltaValue += taken * constantDeltaStep;
+                constantDeltaRemaining -= taken;
+            } else {
+                final long values = blockBufferAddr + ((long) blockBufferPos << 3);
+                taken = Math.min(count, blockBufferEnd - blockBufferPos);
+                // the last row was in the range, so those behind it are not before its first
+                while (!bufferRangeChecked && taken > 0 && Unsafe.getLong(values + ((long) (taken - 1) << 3)) > maxValue) {
+                    taken--;
+                }
+                for (int i = 0; i < taken; i++) {
+                    Unsafe.putInt(address + ((long) i << 2), (int) (Unsafe.getLong(values + ((long) i << 3)) + offset));
+                }
+                blockBufferPos += taken;
+            }
+            if (coverCount > 0) {
+                sidecarOrdinal += taken;
+                cachedSidecarIdx += taken;
+            }
+            return taken;
+        }
+
         void of(int key, long minValue, long maxValue) {
             this.cursorGenCount = genCount;
             clearBlockState();
@@ -1024,6 +1054,10 @@ public class PostingIndexFwdReader extends AbstractPostingIndexReader {
             advanceToNextRelevantGen();
         }
 
+        PostingIndexFwdReader owner() {
+            return PostingIndexFwdReader.this;
+        }
+
         protected void releaseResources() {
             if (blockBufferAddr != 0) {
                 Unsafe.free(blockBufferAddr, (long) blockBufferCapacity * Long.BYTES, MemoryTag.NATIVE_INDEX_READER);
@@ -1062,9 +1096,33 @@ public class PostingIndexFwdReader extends AbstractPostingIndexReader {
         public boolean hasNext() {
             if (nullPos < nullCount) {
                 next = nullPos++;
+                cachedSidecarIdx = -1;
                 return true;
             }
             return super.hasNext();
+        }
+
+        @Override
+        public int nextRows(long address, int count, int rowOffset) {
+            int written = 0;
+            for (; written < count && nullPos < nullCount; nullPos++) {
+                Unsafe.putInt(address + ((long) written++ << 2), (int) (nullPos + rowOffset - minValue));
+            }
+            return written + super.nextRows(address + ((long) written << 2), count - written, rowOffset);
+        }
+
+        @Override
+        public int readRun(long address, int count, int rowOffset) {
+            assert count > 0;
+            if (nullPos < nullCount) {
+                int written = 0;
+                for (; written < count && nullPos < nullCount; nullPos++) {
+                    Unsafe.putInt(address + ((long) written++ << 2), (int) (nullPos + rowOffset - minValue));
+                }
+                setNullRunState(written);
+                return written;
+            }
+            return super.readRun(address, count, rowOffset);
         }
 
         @Override

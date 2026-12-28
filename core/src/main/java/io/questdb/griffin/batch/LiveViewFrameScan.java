@@ -25,6 +25,7 @@
 
 package io.questdb.griffin.batch;
 
+import io.questdb.griffin.batch.scan.IndexScan;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.PageFrameCursor;
 import io.questdb.cairo.sql.SymbolTable;
@@ -34,6 +35,7 @@ import io.questdb.griffin.engine.table.PageFrameRecordCursorFactory;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
 /**
  * The read of a range of the frames of a live view's applied base, which the scan closes once it ends: through one of
@@ -73,7 +75,7 @@ public final class LiveViewFrameScan extends LiveViewScan {
             scan.read = new LiveViewRead.Serial(context.getCairoEngine().getConfiguration(), factory.getMetadata(), operators, backward,
                     keyColumn < 0 ? null : IndexScan.backwardKey(keyColumn, symbolKey), isFiltered);
             scan.isReadOwned = true;
-            scan.open(BatchRuntime.BATCH_ROW_COUNT, -1, context);
+            scan.open(isFiltered ? input.batchRows(0) : BatchRuntime.BATCH_ROW_COUNT, -1, context);
             return scan;
         } catch (Throwable th) {
             Misc.free(scan, th);
@@ -114,6 +116,12 @@ public final class LiveViewFrameScan extends LiveViewScan {
         return read.source().getSymbolTable(columnIndex);
     }
 
+    /** A raw skip sets the scan's lower bound before the first claim or decode. */
+    @TestOnly
+    public boolean hasDeferredSkip() {
+        return skipped > 0 && !isStarted && read.scan.claimedScanRows() == 0;
+    }
+
     @Override
     public SymbolTable newSymbolTable(int columnIndex) {
         return read.source().newSymbolTable(columnIndex);
@@ -127,10 +135,10 @@ public final class LiveViewFrameScan extends LiveViewScan {
     public void ofAppliedRange(LiveViewInputProjection input, PageFrameCursor cursor, boolean isProjected, long rowBudget,
                                SqlExecutionContext context) throws SqlException {
         assert read == null && this.cursor == null;
-        this.cursor = cursor;
-        read = input.read(rowBudget, isProjected);
         try {
-            open(LiveViewInputProjection.batchRows(rowBudget), input.getProjectedTimestampIndex(isProjected), context);
+            this.cursor = cursor;
+            read = input.read(rowBudget, isProjected);
+            open(input.batchRows(rowBudget), input.getProjectedTimestampIndex(isProjected), context);
         } catch (Throwable th) {
             Misc.free(this, th);
             throw th;

@@ -82,6 +82,7 @@ public class CoveringIndexBindVariableKeyTest extends AbstractCairoTest {
                     .skipRandomAccessProbe()
                     .sizeMayVary()
                     .withPlanContaining("CoveringIndex backup: true op: latest on: sym with: val")
+                    .withBatchPlanContaining("Latest By", "Index Scan", "keys: sym = $1", "covering index: sym")
                     .returns("""
                             sym\tval
                             \t20.0
@@ -108,6 +109,7 @@ public class CoveringIndexBindVariableKeyTest extends AbstractCairoTest {
                     .sizeMayVary()
                     .timestamp("ts")
                     .withPlanContaining("CoveringIndex")
+                    .withBatchPlanContaining("Index Scan", "keys: sym IN ($1, 'A')", "covering index: sym")
                     .returns("""
                             ts\tsym\tval
                             2024-01-01T00:00:00.000000Z\tA\t10.0
@@ -132,6 +134,7 @@ public class CoveringIndexBindVariableKeyTest extends AbstractCairoTest {
                     .sizeMayVary()
                     .timestamp("ts")
                     .withPlanContaining("CoveringIndex")
+                    .withBatchPlanContaining("Index Scan", "keys: sym = $1", "covering index: sym")
                     .returns("""
                             ts\tsym\tval
                             2024-01-01T01:00:00.000000Z\t\t20.0
@@ -157,6 +160,7 @@ public class CoveringIndexBindVariableKeyTest extends AbstractCairoTest {
                     .sizeMayVary()
                     .timestamp("ts")
                     .withPlanContaining("CoveringIndex")
+                    .withBatchPlanContaining("Index Scan", "keys: sym = $1", "covering index: sym")
                     .returns("""
                             ts\tsym\tval
                             2024-01-01T00:00:00.000000Z\tA\t10.0
@@ -169,6 +173,7 @@ public class CoveringIndexBindVariableKeyTest extends AbstractCairoTest {
                     .sizeMayVary()
                     .timestamp("ts")
                     .withPlanContaining("CoveringIndex")
+                    .withBatchPlanContaining("Index Scan", "keys: sym = $1", "covering index: sym")
                     .returns("ts\tsym\tval\n");
         });
     }
@@ -188,6 +193,7 @@ public class CoveringIndexBindVariableKeyTest extends AbstractCairoTest {
                     .skipRandomAccessProbe()
                     .sizeMayVary()
                     .withPlanContaining("backup: true")
+                    .withBatchPlanContaining("Latest By", "Index Scan", "keys: sym IN ($1, 'A')", "covering index: sym")
                     .returns("""
                             sym\tval
                             \t20.0
@@ -240,6 +246,7 @@ public class CoveringIndexBindVariableKeyTest extends AbstractCairoTest {
                     .sizeMayVary()
                     .timestamp("ts")
                     .withPlanContaining("CoveringIndex backup: true")
+                    .withBatchPlanContaining("Index Scan", "keys: sym IN ($1, 'A')", "covering index: sym")
                     .returns("""
                             ts\tsym\tval
                             2024-01-01T00:00:00.000000Z\t\t10.0
@@ -266,6 +273,7 @@ public class CoveringIndexBindVariableKeyTest extends AbstractCairoTest {
                     .sizeMayVary()
                     .timestamp("ts")
                     .withPlanContaining("CoveringIndex backup: true")
+                    .withBatchPlanContaining("Index Scan", "keys: sym = $1", "covering index: sym")
                     .returns("""
                             ts\tsym\tval
                             2024-01-01T00:00:00.000000Z\t\t10.0

@@ -50,15 +50,21 @@
 //! that drivers share the kernel without locks. The state makes the scratch when
 //! it opens and keeps it from batch to batch.
 
-use crate::allocator::QdbAllocator;
+use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::arena::Arena;
+use crate::kernel::expr::draws::{Numbers, Places};
 use crate::kernel::expr::errors::{Fault, RowError};
 use crate::kernel::expr::eval::{Batch, Evaluator, Memory};
+use crate::kernel::expr::input::ColumnDesc;
+use crate::kernel::expr::ops::time::buckets::FixedBuckets;
+use crate::kernel::expr::program::Program;
+use crate::kernel::expr::registers::vector_mut;
 use crate::kernel::expr::registry::{Args, Cx, Scope};
 use crate::kernel::expr::services::Services;
 use crate::kernel::expr::types::SqlType;
-use crate::kernel::expr::vector::Vector;
+use crate::kernel::expr::vector::{OwnedVector, Vector};
+use crate::kernel::lists::Excess;
 use std::any::Any;
 use std::cell::RefCell;
 
@@ -90,10 +96,42 @@ pub trait PreparedKernel: Send + Sync + 'static {
         Ok(())
     }
 
+    /// Releases per-execution resources held in `scratch`, freeing reusable memory while `excess`
+    /// asks. Returns whether the boxed scratch stays for the next execution.
+    fn renew(&self, _scratch: &mut Self::Scratch, _excess: &mut Excess) -> bool {
+        false
+    }
+
+    /// What the kernel has counted over its rows, for one that does: where a piece of a batch
+    /// evaluates again, the state puts back what it was before.
+    fn count<'a>(&self, _scratch: &'a mut Self::Scratch) -> Option<&'a mut i64> {
+        None
+    }
+
+    /// How many numbers of the random sequence a value takes, for a kernel every value of
+    /// which takes as many, and none fails.
+    fn numbers(&self) -> Option<u16> {
+        None
+    }
+
+    /// The buckets of the timestamps `first` and `last`, for a kernel that rounds each timestamp
+    /// down to the start of its bucket, if all buckets between the two have the same width.
+    fn fixed_buckets(&self, _first: i64, _last: i64) -> Option<FixedBuckets> {
+        None
+    }
+
+    /// Computes the vector as [`PreparedKernel::run`] does, for a kernel with
+    /// [`PreparedKernel::numbers`]: from those of `numbers` at the `places` of the rows,
+    /// and leaves the sequence where it is.
+    fn draw(&self, _: &Cx, _numbers: &Numbers, _: Places, _: &mut Vector) -> KernelResult<()> {
+        Err(KernelError::invalid("a kernel that draws from no place"))
+    }
+
     /// Computes the instruction's vector as any
     /// [`KernelFn`](crate::kernel::expr::registry::KernelFn) does. `args`
     /// holds the operands at their positions in the call; those of the setup
-    /// have no values here.
+    /// have no values here. A text of the vector lies in the arena of `cx`, in that of an
+    /// operand or in the kernel, never in `scratch`, which the next batch writes.
     fn run(
         &self,
         cx: &mut Cx,
@@ -101,6 +139,23 @@ pub trait PreparedKernel: Send + Sync + 'static {
         scratch: &mut Self::Scratch,
         out: &mut Vector,
     ) -> KernelResult<()>;
+
+    /// Computes the vector as [`PreparedKernel::run`] does, from the column `desc` of the
+    /// batch, its number `column`: for a kernel whose [`Preparer`] names an argument that it
+    /// reads there.
+    ///
+    /// # Safety
+    /// As for [`load`](crate::kernel::expr::input::load).
+    unsafe fn run_on(
+        &self,
+        _desc: &ColumnDesc,
+        _column: u32,
+        _: &mut Cx,
+        _scratch: &mut Self::Scratch,
+        _: &mut Vector,
+    ) -> KernelResult<()> {
+        Err(KernelError::invalid("a kernel that reads no column"))
+    }
 }
 
 /// A [`PreparedKernel`] of any type.
@@ -126,7 +181,23 @@ trait Erased: Send + Sync {
 
     fn to_top(&self, scratch: &mut Scratch) -> KernelResult<()>;
 
+    fn renew(&self, scratch: &mut Scratch, excess: &mut Excess);
+
+    fn count<'a>(&self, scratch: &'a mut Scratch) -> KernelResult<Option<&'a mut i64>>;
+
     fn reads_operands(&self) -> bool;
+
+    fn numbers(&self) -> Option<u16>;
+
+    fn fixed_buckets(&self, first: i64, last: i64) -> Option<FixedBuckets>;
+
+    fn draw(
+        &self,
+        cx: &Cx,
+        numbers: &Numbers,
+        places: Places,
+        out: &mut Vector,
+    ) -> KernelResult<()>;
 
     fn run(
         &self,
@@ -136,11 +207,41 @@ trait Erased: Send + Sync {
         allocator: &QdbAllocator,
         out: &mut Vector,
     ) -> KernelResult<()>;
+
+    /// # Safety
+    /// As for [`PreparedKernel::run_on`].
+    unsafe fn run_on(
+        &self,
+        desc: &ColumnDesc,
+        column: u32,
+        cx: &mut Cx,
+        scratch: &mut Scratch,
+        allocator: &QdbAllocator,
+        out: &mut Vector,
+    ) -> KernelResult<()>;
 }
 
 impl<K: PreparedKernel> Erased for K {
     fn reads_operands(&self) -> bool {
         PreparedKernel::reads_operands(self)
+    }
+
+    fn numbers(&self) -> Option<u16> {
+        PreparedKernel::numbers(self)
+    }
+
+    fn fixed_buckets(&self, first: i64, last: i64) -> Option<FixedBuckets> {
+        PreparedKernel::fixed_buckets(self, first, last)
+    }
+
+    fn draw(
+        &self,
+        cx: &Cx,
+        numbers: &Numbers,
+        places: Places,
+        out: &mut Vector,
+    ) -> KernelResult<()> {
+        PreparedKernel::draw(self, cx, numbers, places, out)
     }
 
     fn open(
@@ -166,6 +267,24 @@ impl<K: PreparedKernel> Erased for K {
         }
     }
 
+    fn renew(&self, scratch: &mut Scratch, excess: &mut Excess) {
+        if let Some(boxed) = scratch.as_mut() {
+            if let Ok(inner) = scratch_of::<K>(boxed) {
+                if PreparedKernel::renew(self, inner, excess) {
+                    return;
+                }
+            }
+            *scratch = None;
+        }
+    }
+
+    fn count<'a>(&self, scratch: &'a mut Scratch) -> KernelResult<Option<&'a mut i64>> {
+        Ok(match scratch {
+            Some(scratch) => PreparedKernel::count(self, scratch_of::<K>(scratch)?),
+            None => None,
+        })
+    }
+
     fn run(
         &self,
         cx: &mut Cx,
@@ -181,6 +300,25 @@ impl<K: PreparedKernel> Erased for K {
             .as_mut()
             .ok_or_else(|| KernelError::invalid("a kernel without its scratch"))?;
         PreparedKernel::run(self, cx, args, scratch_of::<K>(scratch)?, out)
+    }
+
+    unsafe fn run_on(
+        &self,
+        desc: &ColumnDesc,
+        column: u32,
+        cx: &mut Cx,
+        scratch: &mut Scratch,
+        allocator: &QdbAllocator,
+        out: &mut Vector,
+    ) -> KernelResult<()> {
+        if scratch.is_none() {
+            Erased::open(self, scratch, &cx.services, allocator)?;
+        }
+        let scratch = scratch
+            .as_mut()
+            .ok_or_else(|| KernelError::invalid("a kernel without its scratch"))?;
+        // SAFETY: forwarded to the caller.
+        unsafe { PreparedKernel::run_on(self, desc, column, cx, scratch_of::<K>(scratch)?, out) }
     }
 }
 
@@ -267,12 +405,48 @@ pub type PrepareFn = fn(&SetupCx, &Args) -> Result<Prepared, Fault>;
 /// How an operation prepares its kernel.
 #[derive(Copy, Clone)]
 pub struct Preparer {
-    pub name: &'static str,
     pub prepare: PrepareFn,
     /// The arguments `prepare` reads, none of which changes from row to row.
     pub setup: SetupArgs,
-    /// Whether a row of the kernel can fail.
+    /// Whether a row of the kernel can fail, or leaves a trace, as one that is counted does: the
+    /// kernel then sees the rows that a reader needs, and no others.
     pub can_fail: bool,
+    /// Whether the kernel computes the SYMBOL of its argument, a STRING.
+    pub is_interning: bool,
+    /// The argument that the kernel reads from the column of the batch if it is one, see
+    /// [`PreparedKernel::run_on`], so that no batch evaluates it. The setup reads the others.
+    pub column: Option<u8>,
+    /// Whether the kernel [cuts](KernelError::cut) a piece whose rows take long.
+    pub may_cut: bool,
+}
+
+impl Preparer {
+    /// A preparer that reads the arguments `setup`, for a kernel no row of which fails.
+    pub const fn new(prepare: PrepareFn, setup: SetupArgs) -> Self {
+        Self {
+            prepare,
+            setup,
+            can_fail: false,
+            is_interning: false,
+            column: None,
+            may_cut: false,
+        }
+    }
+
+    /// The preparer of a kernel that may cut a piece.
+    pub const fn cutting(self) -> Self {
+        Self { may_cut: true, ..self }
+    }
+
+    /// The preparer of a kernel that can read its argument `index` from a column.
+    pub const fn on_column(self, index: u8) -> Self {
+        Self { column: Some(index), ..self }
+    }
+
+    /// The preparer of a kernel some of whose rows may fail.
+    pub const fn failing(prepare: PrepareFn, setup: SetupArgs) -> Self {
+        Self { can_fail: true, ..Self::new(prepare, setup) }
+    }
 }
 
 /// A prepared kernel of a program: the instruction it computes, and the
@@ -289,6 +463,8 @@ pub struct Preparation {
 pub struct DriverKernel {
     kernel: Option<Prepared>,
     scratch: Scratch,
+    /// What the kernel had counted before the piece, see [`PreparedKernel::count`].
+    count: i64,
 }
 
 impl DriverKernel {
@@ -323,10 +499,73 @@ impl DriverKernel {
         }
     }
 
+    /// Releases per-execution state, keeping reusable scratch for program-scoped kernels unless
+    /// `excess` asks to free it.
+    pub fn renew(&mut self, preparation: &Preparation, excess: &mut Excess) {
+        self.count = 0;
+        if self.kernel.is_some() {
+            self.set(None);
+            return;
+        }
+        match preparation.kernel.as_ref() {
+            Some(Prepared(kernel)) => kernel.renew(&mut self.scratch, excess),
+            None => self.scratch = None,
+        }
+    }
+
+    /// Notes what the kernel of `preparation` counted so far.
+    pub fn mark(&mut self, preparation: &Preparation) -> KernelResult<()> {
+        if let Some(Prepared(kernel)) = preparation.kernel.as_ref().or(self.kernel.as_ref()) {
+            let count = kernel.count(&mut self.scratch)?;
+            self.count = count.map_or(0, |count| *count);
+        }
+        Ok(())
+    }
+
+    /// Goes back to the last [`DriverKernel::mark`], as the rows since then evaluate again.
+    pub fn rewind(&mut self, preparation: &Preparation) -> KernelResult<()> {
+        if let Some(Prepared(kernel)) = preparation.kernel.as_ref().or(self.kernel.as_ref()) {
+            if let Some(count) = kernel.count(&mut self.scratch)? {
+                *count = self.count;
+            }
+        }
+        Ok(())
+    }
+
     /// Whether the kernel of `preparation` reads its operands.
     pub fn reads_operands(&self, preparation: &Preparation) -> KernelResult<bool> {
         let Prepared(kernel) = self.kernel(preparation)?;
         Ok(kernel.reads_operands())
+    }
+
+    /// See [`PreparedKernel::numbers`].
+    pub fn numbers(&self, preparation: &Preparation) -> KernelResult<Option<u16>> {
+        let Prepared(kernel) = self.kernel(preparation)?;
+        Ok(kernel.numbers())
+    }
+
+    /// See [`PreparedKernel::fixed_buckets`].
+    pub fn fixed_buckets(
+        &self,
+        preparation: &Preparation,
+        first: i64,
+        last: i64,
+    ) -> Option<FixedBuckets> {
+        let Prepared(kernel) = self.kernel(preparation).ok()?;
+        kernel.fixed_buckets(first, last)
+    }
+
+    /// See [`PreparedKernel::draw`].
+    pub fn draw(
+        &self,
+        preparation: &Preparation,
+        cx: &Cx,
+        numbers: &Numbers,
+        places: Places,
+        out: &mut Vector,
+    ) -> KernelResult<()> {
+        let Prepared(kernel) = self.kernel(preparation)?;
+        kernel.draw(cx, numbers, places, out)
     }
 
     /// Runs the kernel of `preparation`.
@@ -344,6 +583,28 @@ impl DriverKernel {
             .or(self.kernel.as_ref())
             .ok_or_else(|| not_prepared(preparation))?;
         kernel.run(cx, args, &mut self.scratch, allocator, out)
+    }
+
+    /// See [`PreparedKernel::run_on`].
+    ///
+    /// # Safety
+    /// As there.
+    pub unsafe fn run_on(
+        &mut self,
+        preparation: &Preparation,
+        desc: &ColumnDesc,
+        column: u32,
+        cx: &mut Cx,
+        allocator: &QdbAllocator,
+        out: &mut Vector,
+    ) -> KernelResult<()> {
+        let Prepared(kernel) = preparation
+            .kernel
+            .as_ref()
+            .or(self.kernel.as_ref())
+            .ok_or_else(|| not_prepared(preparation))?;
+        // SAFETY: forwarded to the caller.
+        unsafe { kernel.run_on(desc, column, cx, &mut self.scratch, allocator, out) }
     }
 
     fn kernel<'a>(&'a self, preparation: &'a Preparation) -> KernelResult<&'a Prepared> {
@@ -379,28 +640,70 @@ pub fn prepare(
             "instruction {at} prepares no kernel"
         )));
     };
-    let args = batch.program.args(instr);
+    let program = batch.program;
+    let args = program.args(instr);
     memory.failures.begin_root(0)?;
-    for (index, &arg) in args.iter().enumerate() {
-        if !preparer.setup.contains(index) {
-            continue;
-        }
-        // SAFETY: the batch describes no columns.
-        unsafe { evaluator.evaluate(arg, batch, memory) }?;
-        if memory.failures.has_root_failures() {
-            return Ok(None);
+    // Clears every vector aliased to a temporary list `OwnedVector` before `lists` drops on
+    // any exit path (normal return, setup cell failure, OOM, or unwind).
+    struct ListGuard<'a> {
+        program: &'a Program,
+        args: &'a [u16],
+        memory: &'a mut Memory,
+        lists: AcVec<OwnedVector>,
+    }
+
+    impl Drop for ListGuard<'_> {
+        fn drop(&mut self) {
+            for &arg in self.args {
+                if self
+                    .program
+                    .instr(arg as usize)
+                    .is_ok_and(|instr| instr.op.is_list())
+                {
+                    if let Ok(vector) = vector_mut(&mut self.memory.registers.vectors, arg) {
+                        vector.clear();
+                    }
+                }
+            }
         }
     }
-    let cx = SetupCx {
-        ty: instr.ty,
-        flags: instr.flags,
-        imms: batch.program.imms(instr),
-        allocator,
-        data: RefCell::new(memory.failures.data()),
-        services: batch.services,
+
+    let prepared = {
+        // no register has room for a list
+        let mut guard = ListGuard {
+            program,
+            args,
+            memory: &mut *memory,
+            lists: AcVec::new_in(allocator.clone()),
+        };
+        for (index, &arg) in args.iter().enumerate() {
+            if !preparer.setup.contains(index) {
+                continue;
+            }
+            if program.instr(arg as usize)?.op.is_list() {
+                guard.lists.reserve(1)?;
+                let values = evaluator.read_list(arg, batch, guard.memory)?;
+                guard.lists.push(values)?;
+                continue;
+            }
+            // SAFETY: the batch describes no columns.
+            unsafe { evaluator.evaluate(arg, batch, guard.memory) }?;
+            if guard.memory.failures.has_root_failures() {
+                return Ok(None);
+            }
+        }
+        let Memory { registers, failures, .. } = &mut *guard.memory;
+        let cx = SetupCx {
+            ty: instr.ty,
+            flags: instr.flags,
+            imms: program.imms(instr),
+            allocator,
+            data: RefCell::new(failures.data()),
+            services: batch.services,
+        };
+        (preparer.prepare)(&cx, &Args::of(program, instr, &registers.vectors))
     };
-    let args = Args::of(batch.program, instr, &memory.vectors);
-    match (preparer.prepare)(&cx, &args) {
+    match prepared {
         Ok(kernel) => Ok(Some(kernel)),
         Err(Fault::Kernel(error)) => Err(error),
         Err(Fault::Value(error)) => {

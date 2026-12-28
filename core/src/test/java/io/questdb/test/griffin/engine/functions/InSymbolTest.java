@@ -267,6 +267,7 @@ public class InSymbolTest extends AbstractCairoTest {
             assertQuery("SELECT k FROM t WHERE s IN ('A', CASE WHEN NOT (SELECT max(k) > 2 FROM t) THEN 'B' ELSE 'C' END)")
                     .noLeakCheck()
                     .withPlanContaining("Async Filter")
+                    .withBatchPlanContaining("Table Scan", "Subquery #1", "filter: s IN ('A', case(NOT (subquery #1), 'B', 'C'))")
                     .returns("k\n1\n3\n");
             assertQuery("SELECT s, count() FROM t WHERE s IN (CASE WHEN NOT (SELECT max(k) > 2 FROM t) THEN 'B' ELSE 'C' END) GROUP BY s")
                     .noLeakCheck()

@@ -626,8 +626,17 @@ public class ParquetInPlaceIndexConcurrentReaderTest extends AbstractCairoTest {
                 .returns("count\n2\n");
         // the index, not a full scan, must serve the reader queries
         final String planFragment = indexClause.contains("INCLUDE") ? "CoveringIndex on: sym" : "Index forward scan on: sym";
-        assertQuery(indexQuery("s1")).noLeakCheck().assertsPlanContaining(planFragment);
-        assertQuery(plainQuery("s1")).noLeakCheck().assertsPlanNotContaining("Index");
+        assertQuery(indexQuery("s1"))
+                .noLeakCheck()
+                .withBatchPlanContaining(indexClause.contains("INCLUDE")
+                        ? new String[]{"Index Scan", "covering index: sym"}
+                        : new String[]{"Index Scan", "keys: sym = 's1'"})
+                .assertsPlanContaining(planFragment);
+        assertQuery(plainQuery("s1"))
+                .noLeakCheck()
+                .withBatchPlanContaining("Table Scan", "filter: concat(sym, '') = 's1'")
+                .withBatchPlanNotContaining("Index Scan")
+                .assertsPlanNotContaining("Index");
     }
 
     private static long srcTxn(TableToken srcToken) {

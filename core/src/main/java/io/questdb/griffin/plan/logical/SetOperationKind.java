@@ -36,6 +36,13 @@ public enum SetOperationKind {
     INTERSECT_ALL;
 
     /**
+     * Whether the operation returns each tuple once: every operation without ALL.
+     */
+    public boolean isDistinct() {
+        return this == UNION || this == EXCEPT || this == INTERSECT;
+    }
+
+    /**
      * Whether the operation keys the rows of its inputs in a map to combine them: every operation but UNION ALL, which
      * concatenates them.
      */

@@ -234,6 +234,17 @@ public class InTest extends AbstractCairoTest {
 
         assertQuery("SELECT count(*) FROM anomaly_log " +
                 "where action IN (-2, 0, -1) ")
+                .withBatchPlan("""
+                        ---------------------------------------------
+                        | Id | Operation    | Table       | Workers |
+                        ---------------------------------------------
+                        |  0 | Group By     |             |       1 |
+                        |* 1 | └─Table Scan | anomaly_log |       1 |
+                        ---------------------------------------------
+
+                          0 - values: [count()]
+                          1 - filter: action IN (-2, 0, -1)
+                        """)
                 .withPlan("""
                         Count
                             Async JIT Filter workers: 1
@@ -247,6 +258,17 @@ public class InTest extends AbstractCairoTest {
                 .returns("count\n889\n");
         assertQuery("SELECT count(*) FROM anomaly_log " +
                 "where action IN (null, -2, 0, -1) ")
+                .withBatchPlan("""
+                        ---------------------------------------------
+                        | Id | Operation    | Table       | Workers |
+                        ---------------------------------------------
+                        |  0 | Group By     |             |       1 |
+                        |* 1 | └─Table Scan | anomaly_log |       1 |
+                        ---------------------------------------------
+
+                          0 - values: [count()]
+                          1 - filter: action IN (null, -2, 0, -1)
+                        """)
                 .withPlan("""
                         Count
                             Async JIT Filter workers: 1
@@ -265,6 +287,17 @@ public class InTest extends AbstractCairoTest {
         bindVariableService.setInt("d", Numbers.INT_NULL);
         assertQuery("SELECT count(*) FROM anomaly_log " +
                 "where action IN (:a, :b, :c, :d) ")
+                .withBatchPlan("""
+                        ---------------------------------------------
+                        | Id | Operation    | Table       | Workers |
+                        ---------------------------------------------
+                        |  0 | Group By     |             |       1 |
+                        |* 1 | └─Table Scan | anomaly_log |       1 |
+                        ---------------------------------------------
+
+                          0 - values: [count()]
+                          1 - filter: action IN (:a, :b, :c, :d)
+                        """)
                 .withPlan("""
                         Count
                             Async JIT Filter workers: 1

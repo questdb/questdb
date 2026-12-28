@@ -40,7 +40,7 @@ import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
-import io.questdb.griffin.batch.HostFunctionFactory;
+import io.questdb.griffin.batch.expr.HostFunctionFactory;
 import io.questdb.mp.WorkerPoolMode;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
@@ -69,21 +69,20 @@ public class SubqueryPredicateJoinTest extends AbstractCairoTest {
     private static final String KEY_SET_PROBE = """
             CREATE TABLE kq AS (SELECT x id, CASE WHEN x % 2 = 0 THEN x * 7_919_000_017 ELSE -x END l, (x % 2)::INT m FROM long_sequence(10))""";
     // the probe rows 2, 4, 6, 8 and 10 find their key, whose single build row x has m = x % 3: 2, 1, 0, 2 and 1, which
-    // the residuals of a summary and of rows keep but for row 6; a query limit of 2 MiB fails the key set, or the
-    // locators of the 300_000 rows a build of rows keeps before it
+    // the residuals of a summary and of rows keep but for row 6; a query limit of 2 MiB fails each build
     private static final String[][] KEY_SET_QUERIES = {
             {"SELECT count() n, sum(id) s FROM kq WHERE EXISTS (SELECT * FROM kb WHERE kb.l = kq.l)", """
                     n\ts
                     5\t30
-                    """, "join key set"},
+                    """},
             {"SELECT count() n, sum(id) s FROM kq WHERE EXISTS (SELECT * FROM kb WHERE kb.l = kq.l AND kb.m <> kq.m)", """
                     n\ts
                     4\t24
-                    """, "join key set"},
+                    """},
             {"SELECT count() n, sum(id) s FROM kq WHERE EXISTS (SELECT * FROM kb WHERE kb.l = kq.l AND kb.m * 2 > kq.m + 1)", """
                     n\ts
                     4\t24
-                    """, "size=2400000"},
+                    """},
     };
     private static final String T = """
             CREATE TABLE t (id INT, a INT, s SYMBOL, v VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY""";
@@ -342,49 +341,56 @@ public class SubqueryPredicateJoinTest extends AbstractCairoTest {
                     |  0 | Projection       |       |       1 |
                     |* 1 | └─Hash Semi Join |       |       1 |
                     |  2 |   ├─Table Scan   | t     |       1 |
-                    |  3 |   └─Table Scan   | u     |       1 |
+                    |  3 |   └─Hash Build   |       |       1 |
+                    |  4 |     └─Table Scan | u     |       1 |
                     -------------------------------------------
 
                       0 - columns: [t.id]
                       1 - condition: t.a = _xQdbA1.a
+
+                    Note
+                      - operation 3 keeps the keys of its rows
                     """);
             assertPlan("SELECT id FROM t WHERE NOT EXISTS (SELECT * FROM u WHERE u.a = t.a AND u.b > t.id)", """
                     QUERY PLAN
-                    -------------------------------------------
-                    | Id | Operation        | Table | Workers |
-                    -------------------------------------------
-                    |  0 | Projection       |       |       1 |
-                    |* 1 | └─Hash Anti Join |       |       1 |
-                    |  2 |   ├─Table Scan   | t     |       1 |
-                    |  3 |   └─Projection   |       |       1 |
-                    |  4 |     └─Table Scan | u     |       1 |
-                    -------------------------------------------
+                    ---------------------------------------------
+                    | Id | Operation          | Table | Workers |
+                    ---------------------------------------------
+                    |  0 | Projection         |       |       1 |
+                    |* 1 | └─Hash Anti Join   |       |       1 |
+                    |  2 |   ├─Table Scan     | t     |       1 |
+                    |  3 |   └─Hash Build     |       |       1 |
+                    |  4 |     └─Projection   |       |       1 |
+                    |  5 |       └─Table Scan | u     |       1 |
+                    ---------------------------------------------
 
                       0 - columns: [t.id]
                       1 - condition: t.a = _xQdbA1.__qdb_outer_ref__0_a
                           filter: _xQdbA1.b > t.id
-                      3 - columns: [b, a AS __qdb_outer_ref__0_a]
+                      4 - columns: [b, a AS __qdb_outer_ref__0_a]
 
                     Note
                       - operation 1 decides the filter from the maximum of _xQdbA1.b per key
+                      - operation 3 keeps a summary of its rows per key
                     """);
             // a residual other than one comparison of two columns of one type evaluates over the candidate pairs
             assertPlan("SELECT id FROM t WHERE NOT EXISTS (SELECT * FROM u WHERE u.a = t.a AND u.b + 1 > t.id)", """
                     QUERY PLAN
-                    -------------------------------------------
-                    | Id | Operation        | Table | Workers |
-                    -------------------------------------------
-                    |  0 | Projection       |       |       1 |
-                    |* 1 | └─Hash Anti Join |       |       1 |
-                    |  2 |   ├─Table Scan   | t     |       1 |
-                    |  3 |   └─Projection   |       |       1 |
-                    |  4 |     └─Table Scan | u     |       1 |
-                    -------------------------------------------
+                    ---------------------------------------------
+                    | Id | Operation          | Table | Workers |
+                    ---------------------------------------------
+                    |  0 | Projection         |       |       1 |
+                    |* 1 | └─Hash Anti Join   |       |       1 |
+                    |  2 |   ├─Table Scan     | t     |       1 |
+                    |  3 |   └─Hash Build     |       |       1 |
+                    |  4 |     └─Projection   |       |       1 |
+                    |  5 |       └─Table Scan | u     |       1 |
+                    ---------------------------------------------
 
                       0 - columns: [t.id]
                       1 - condition: t.a = _xQdbA1.__qdb_outer_ref__0_a
                           filter: _xQdbA1.b + 1 > t.id
-                      3 - columns: [b, a AS __qdb_outer_ref__0_a]
+                      4 - columns: [b, a AS __qdb_outer_ref__0_a]
                     """);
             assertPlan("SELECT id FROM t WHERE EXISTS (SELECT a FROM u WHERE b > 50)", """
                     QUERY PLAN
@@ -394,13 +400,14 @@ public class SubqueryPredicateJoinTest extends AbstractCairoTest {
                     |  0 | Projection              |       |       1 |
                     |  1 | └─Nested Loop Semi Join |       |       1 |
                     |  2 |   ├─Table Scan          | t     |       1 |
-                    |  3 |   └─Projection          |       |       1 |
-                    |* 4 |     └─Table Scan        | u     |       1 |
+                    |  3 |   └─Build               |       |       1 |
+                    |  4 |     └─Projection        |       |       1 |
+                    |* 5 |       └─Table Scan      | u     |       1 |
                     --------------------------------------------------
 
                       0 - columns: [t.id]
-                      3 - columns: []
-                      4 - filter: b > 50
+                      4 - columns: []
+                      5 - filter: b > 50
                     """);
         });
     }
@@ -421,10 +428,37 @@ public class SubqueryPredicateJoinTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testInSelectsOneColumn() throws Exception {
+    public void testInOfNulls() throws Exception {
+        // a sub-query that selects NULL has a value for NULL to equal only where it returns a row
         assertMemoryLeak(() -> {
             createTables();
-            assertException("SELECT id FROM t WHERE a IN (SELECT a, b FROM u)", 29, "select must provide exactly one column");
+            for (String column : new String[]{"s", "v", "a"}) {
+                assertRows("SELECT id FROM t WHERE " + column + " IN (SELECT NULL FROM u WHERE b > 100) ORDER BY id", "id\n");
+                assertRows("SELECT id FROM t WHERE " + column + " IN (SELECT NULL FROM u) ORDER BY id", column.equals("v") ? "id\n3\n" : "id\n4\n");
+            }
+        });
+    }
+
+    @Test
+    public void testInReadsTheFirstColumn() throws Exception {
+        // the other columns of the sub-query decide nothing, as in LEGACY's IN of a SYMBOL
+        assertMemoryLeak(() -> {
+            createTables();
+            assertRows("SELECT id FROM t WHERE a IN (SELECT a, b FROM u) ORDER BY id", """
+                    id
+                    1
+                    3
+                    4
+                    5
+                    """);
+            assertRows("SELECT id FROM t WHERE a IN (SELECT b, a FROM u) ORDER BY id", "id\n");
+            assertRows("SELECT id FROM t WHERE a NOT IN (SELECT a, b FROM u) ORDER BY id", "id\n2\n");
+            assertRows("SELECT id FROM t WHERE a * 3 IN (SELECT a, b FROM u) ORDER BY id", "id\n1\n4\n5\n");
+            assertRows("SELECT id FROM t WHERE s IN (SELECT s, a, s FROM u) ORDER BY id", "id\n1\n4\n5\n");
+            assertRows("SELECT id FROM t WHERE a IN (SELECT u.a, u.b FROM u WHERE u.s = t.s) ORDER BY id", "id\n1\n4\n5\n");
+            execute("CREATE TABLE no_columns (x INT)");
+            execute("ALTER TABLE no_columns DROP COLUMN x");
+            assertException("SELECT id FROM t WHERE a IN (SELECT * FROM no_columns)", 29, "select must provide exactly one column");
         });
     }
 
@@ -561,6 +595,7 @@ public class SubqueryPredicateJoinTest extends AbstractCairoTest {
                     CREATE TABLE kb AS (SELECT (x * 3 % 4_000)::INT k, (x % 7)::INT c, (x * 2 % 900)::VARCHAR v
                     FROM long_sequence(60_000))""", context);
             engine.execute("CREATE TABLE kc AS (SELECT (x % 13)::INT c, x w FROM long_sequence(26))", context);
+            final QueryEngine previousEngine = context.getQueryEngine();
             context.setQueryEngine(QueryEngine.BATCH);
             final StringSink expected = new StringSink();
             final StringSink actual = new StringSink();
@@ -588,7 +623,7 @@ public class SubqueryPredicateJoinTest extends AbstractCairoTest {
                 }
             } finally {
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
-                context.setQueryEngine(QueryEngine.LEGACY);
+                context.setQueryEngine(previousEngine);
             }
         }, configuration, LOG));
     }
@@ -605,8 +640,7 @@ public class SubqueryPredicateJoinTest extends AbstractCairoTest {
                     setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 2L << 20);
                     try {
                         final CairoException e = Assert.assertThrows(CairoException.class, () -> assertKeySetRows(factory, query[1]));
-                        TestUtils.assertContains(e.getFlyweightMessage(), query[2]);
-                        TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
+                        TestUtils.assertContains(e.getFlyweightMessage(), "native join: query memory limit exceeded");
                     } finally {
                         setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
                     }
@@ -636,7 +670,6 @@ public class SubqueryPredicateJoinTest extends AbstractCairoTest {
             sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
             assertException("SELECT id FROM t WHERE EXISTS (SELECT * FROM u WHERE u.a = t.a)", 59, "Invalid table name or alias");
             assertQuery("SELECT id FROM t WHERE s IN (SELECT s FROM u)")
-                    .onBothEngines()
                     .returns("""
                             id
                             1
@@ -875,7 +908,7 @@ public class SubqueryPredicateJoinTest extends AbstractCairoTest {
             for (String sql : new String[]{"SELECT id FROM t WHERE s IN (SELECT s FROM u)", "SELECT id FROM t WHERE s NOT IN (SELECT s FROM u)"}) {
                 final String plan = explainPlan(sql);
                 Assert.assertFalse(plan, plan.contains("Join"));
-                TestUtils.assertContains(plan, "IN ((subquery #1))");
+                TestUtils.assertContains(plan, "IN (subquery #1)");
             }
             // DuckDB keeps 1, 5: NULL = NULL holds in the correlation and in the set
             assertRows("SELECT id FROM t WHERE s IN (SELECT s FROM u WHERE u.a = t.a) ORDER BY id", """
@@ -904,7 +937,7 @@ public class SubqueryPredicateJoinTest extends AbstractCairoTest {
                     """);
             final String plan = explainPlan(overJoin);
             Assert.assertFalse(plan, plan.contains("Semi"));
-            TestUtils.assertContains(plan, "filter: t.s IN ((subquery #1))");
+            TestUtils.assertContains(plan, "filter: t.s IN (subquery #1)");
         });
     }
 

@@ -25,6 +25,7 @@
 package io.questdb.test.griffin;
 
 import io.questdb.PropertyKey;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.std.Chars;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
@@ -159,6 +160,7 @@ public class MapGrowthDuringScanTest extends AbstractCairoTest {
                 assertQuery("SELECT * FROM (SELECT k, count() c, ts FROM t SAMPLE BY 1h FILL(0) ALIGN TO CALENDAR) ORDER BY ts, k")
                         .timestamp("ts")
                         .withPlanContaining("Sample By Fill")
+                        .withBatchPlanContaining("Fill", "Stream Group By")
                         .returns(expected);
             }
         });
@@ -187,8 +189,14 @@ public class MapGrowthDuringScanTest extends AbstractCairoTest {
                     + (isFiltered ? " AND l.v < r.v" : "")
                     + " ORDER BY lv, rv";
             printSql("EXPLAIN " + sql, isFullFat);
-            TestUtils.assertContains(sink, "Hash " + (joinKind.equals("FULL") ? "Full" : "Right") + " Outer Join" + (isFullFat ? "\n" : " Light\n"));
-            Assert.assertEquals(isFiltered, Chars.contains(sink, "filter: l.v<r.v"));
+            // BATCH renders Hash Full/Right Join with inline "filter:" rather than LEGACY Hash Outer Join operator names.
+            if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                TestUtils.assertContains(sink, "Hash " + (joinKind.equals("FULL") ? "Full" : "Right") + " Join");
+                Assert.assertEquals(isFiltered, Chars.contains(sink, "filter: l.v < r.v"));
+            } else {
+                TestUtils.assertContains(sink, "Hash " + (joinKind.equals("FULL") ? "Full" : "Right") + " Outer Join" + (isFullFat ? "\n" : " Light\n"));
+                Assert.assertEquals(isFiltered, Chars.contains(sink, "filter: l.v<r.v"));
+            }
             for (int pageSize = 48; pageSize <= 256; pageSize += 8) {
                 setProperty(PropertyKey.CAIRO_SQL_SMALL_MAP_PAGE_SIZE, pageSize);
                 assertQuery(sql)
@@ -222,6 +230,7 @@ public class MapGrowthDuringScanTest extends AbstractCairoTest {
                         .noRandomAccess()
                         .sizeMayVary()
                         .withPlanContaining("Splice Join")
+                        .withBatchPlanContaining("Splice Join")
                         .returns(expected);
             }
         });

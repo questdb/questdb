@@ -1070,6 +1070,59 @@ public class CoveringCompressor {
     }
 
     /**
+     * Whether a block of values of {@code columnType} may lie at {@code srcAddr}, ahead of the end of the {@code size} bytes
+     * there. The reads of a block believe its header, so a block of a damaged file has to pass here first. Values that the
+     * damage changed inside a well-formed block go unnoticed.
+     */
+    public static boolean isBlock(long srcAddr, long size, int columnType) {
+        final int tag = ColumnType.tagOf(columnType);
+        final int headerSize = switch (tag) {
+            case ColumnType.DOUBLE -> DOUBLE_HEADER_SIZE;
+            case ColumnType.FLOAT -> FLOAT_ALP_HEADER_SIZE;
+            case ColumnType.LONG, ColumnType.TIMESTAMP, ColumnType.DATE, ColumnType.GEOLONG, ColumnType.DECIMAL64 -> LONG_HEADER_SIZE;
+            case ColumnType.INT, ColumnType.IPv4, ColumnType.GEOINT, ColumnType.SYMBOL, ColumnType.DECIMAL32 -> INT_HEADER_SIZE;
+            case ColumnType.SHORT, ColumnType.CHAR, ColumnType.GEOSHORT, ColumnType.DECIMAL16 -> SHORT_HEADER_SIZE;
+            case ColumnType.BYTE, ColumnType.BOOLEAN, ColumnType.GEOBYTE, ColumnType.DECIMAL8 -> BYTE_HEADER_SIZE;
+            case ColumnType.LONG128, ColumnType.UUID, ColumnType.DECIMAL128, ColumnType.LONG256, ColumnType.DECIMAL256 -> Integer.BYTES;
+            default -> -1;
+        };
+        if (headerSize < 0 || size < Integer.BYTES) {
+            return false;
+        }
+        final int width = ColumnType.sizeOf(columnType);
+        if (width <= 0) {
+            return false;
+        }
+        final boolean isFloating = tag == ColumnType.DOUBLE || tag == ColumnType.FLOAT;
+        int count = Unsafe.getInt(srcAddr);
+        final boolean isRaw = headerSize == Integer.BYTES || isFloating && (count & RAW_BLOCK_FLAG) != 0;
+        if (isRaw) {
+            count &= isFloating ? ~RAW_BLOCK_FLAG : -1;
+            return count >= 0 && Integer.BYTES + (long) count * width <= size;
+        }
+        if (count < 0 || size < headerSize) {
+            return false;
+        }
+        if (!isFloating) {
+            int bitWidth = Unsafe.getByte(srcAddr + Integer.BYTES) & 0xFF;
+            long blockSize = headerSize;
+            if (width == Long.BYTES && (bitWidth & LINEAR_PRED_FLAG) == LINEAR_PRED_FLAG) {
+                bitWidth &= BW_MASK_6BIT;
+                blockSize = LONG_LINEAR_PRED_HEADER_SIZE;
+            }
+            return bitWidth <= width * Byte.SIZE && blockSize + packedDataSizeLong(count, bitWidth) <= size;
+        }
+        final int maxExponent = tag == ColumnType.DOUBLE ? MAX_EXPONENT : MAX_EXPONENT_FLOAT;
+        final int bitWidth = Unsafe.getByte(srcAddr + 6) & 0xFF;
+        final int exceptionCount = Unsafe.getInt(srcAddr + 7);
+        return (Unsafe.getByte(srcAddr + 4) & 0xFF) <= maxExponent
+                && (Unsafe.getByte(srcAddr + 5) & 0xFF) <= maxExponent
+                && bitWidth <= width * Byte.SIZE
+                && exceptionCount >= 0 && exceptionCount <= count
+                && headerSize + packedDataSizeLong(count, bitWidth) + (long) exceptionCount * (Integer.BYTES + width) <= size;
+    }
+
+    /**
      * Read a single ALP-compressed double at the given index.
      * Parses the header, unpacks one FoR value, ALP-decodes it, and checks exceptions.
      */

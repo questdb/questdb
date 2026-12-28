@@ -25,6 +25,7 @@
 
 package io.questdb.griffin.batch;
 
+import io.questdb.cairo.SymbolMapReader;
 import io.questdb.cairo.sql.DelegatingRecord;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.StaticSymbolTable;
@@ -39,20 +40,23 @@ import org.jetbrains.annotations.Nullable;
  * tables it hands out read the tables of the pipeline's current execution, so a consumer keeps them when its cursor
  * executes again, until the cursor closes.
  */
-final class SelectOutput extends ResultBatch.Output {
+public final class SelectOutput extends ResultBatch.Output {
     private final ObjList<CursorSymbolTable> symbolTables = new ObjList<>();
 
-    SelectOutput(BatchPipeline pipeline) {
+    public SelectOutput(BatchPipeline pipeline) {
         super(pipeline, true, !pipeline.hasDeferredProjection());
+        if (hasDirectColumns) {
+            pipeline.retainOutput();
+        }
     }
 
     @Override
-    void clearSymbolTables() {
+    public void clearSymbolTables() {
         symbolTables.clear();
     }
 
     @Override
-    SymbolTable getSymbolTable(int columnIndex) {
+    public SymbolTable getSymbolTable(int columnIndex) {
         CursorSymbolTable view = symbolTables.getQuiet(columnIndex);
         if (view == null) {
             final SymbolTable table = pipeline.getSymbolTable(columnIndex);
@@ -67,17 +71,17 @@ final class SelectOutput extends ResultBatch.Output {
     }
 
     @Override
-    Record newFacade(BatchRecord record) {
+    public Record newFacade(BatchRecord record) {
         return hasDirectColumns ? record : new DelegatingRecord();
     }
 
     @Override
-    SymbolTable newSymbolTable(int columnIndex) {
+    public SymbolTable newSymbolTable(int columnIndex) {
         return pipeline.newSymbolTable(columnIndex);
     }
 
     @Override
-    void open(SqlExecutionContext executionContext) {
+    public void open(SqlExecutionContext executionContext) {
         for (int i = 0, n = symbolTables.size(); i < n; i++) {
             final CursorSymbolTable view = symbolTables.getQuick(i);
             if (view != null) {
@@ -98,6 +102,11 @@ final class SelectOutput extends ResultBatch.Output {
         protected SymbolTable table;
 
         @Override
+        public @Nullable SymbolMapReader getBackingSymbolMapReader() {
+            return table.getBackingSymbolMapReader();
+        }
+
+        @Override
         public boolean supportsKeyValueAccess() {
             return table.supportsKeyValueAccess();
         }
@@ -111,6 +120,11 @@ final class SelectOutput extends ResultBatch.Output {
         public CharSequence valueOf(int key) {
             return table.valueOf(key);
         }
+
+        @Override
+        public CharSequence valueOfOnce(int key) {
+            return table.valueOfOnce(key);
+        }
     }
 
     private static final class CursorStaticSymbolTable extends CursorSymbolTable implements StaticSymbolTable {
@@ -122,6 +136,11 @@ final class SelectOutput extends ResultBatch.Output {
         @Override
         public int getSymbolCount() {
             return staticTable(table).getSymbolCount();
+        }
+
+        @Override
+        public long getSymbolTableGeneration() {
+            return staticTable(table).getSymbolTableGeneration();
         }
 
         @Override

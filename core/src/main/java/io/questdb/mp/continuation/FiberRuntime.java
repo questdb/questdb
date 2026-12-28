@@ -68,6 +68,9 @@ public final class FiberRuntime {
     // MPMC queue on every selection. The countdown measures successful selections, not time; 61
     // also leaves room for a global probe within the default mount budget of 64.
     private static final int GLOBAL_PROBE_INTERVAL = 61;
+    // the time that a Worker runs Fibers of other queues before it looks at the global queue again, whatever their
+    // number: a few of them that compute for a whole slice each would hold a new request up for as many slices
+    private static final long GLOBAL_PROBE_RUN_NANOS = 1_000_000L;
     private static final Log LOG = LogFactory.getLog(FiberRuntime.class);
     private static final long OWNED_DRAIN_TIME_BUDGET_NANOS = 10_000_000L;
     private static final int PROCESS_OWNED = 2;
@@ -350,6 +353,11 @@ public final class FiberRuntime {
     }
 
     @TestOnly
+    public static long getGlobalProbeRunNanosForTesting() {
+        return GLOBAL_PROBE_RUN_NANOS;
+    }
+
+    @TestOnly
     public static long getOwnedDrainTimeBudgetNanosForTesting() {
         return OWNED_DRAIN_TIME_BUDGET_NANOS;
     }
@@ -605,6 +613,7 @@ public final class FiberRuntime {
         scope.fiberDrainRuntime = this;
         int attempts = 0;
         long drainStartNanos = 0;
+        long runStartNanos = 0;
         try {
             while (hasCurrentMountBudget(scope)) {
                 final Fiber fiber = selectOwned(shard);
@@ -612,12 +621,15 @@ public final class FiberRuntime {
                     break;
                 }
                 if (attempts == 0) {
-                    drainStartNanos = System.nanoTime();
+                    drainStartNanos = runStartNanos = System.nanoTime();
                 }
                 attempts++;
                 scope.fiberDrainMountCount++;
                 processSelected(fiber, ownerContext);
-                if (System.nanoTime() - drainStartNanos >= OWNED_DRAIN_TIME_BUDGET_NANOS) {
+                final long runEndNanos = System.nanoTime();
+                onOwnedRun(shard, runEndNanos - runStartNanos);
+                runStartNanos = runEndNanos;
+                if (runEndNanos - drainStartNanos >= OWNED_DRAIN_TIME_BUDGET_NANOS) {
                     ownedDrainTimeoutCount.increment();
                     break;
                 }
@@ -1880,6 +1892,16 @@ public final class FiberRuntime {
         return victim;
     }
 
+    /**
+     * Makes the global probe due once Fibers of other queues ran for long since the last one. The run of a Fiber of the
+     * global queue counts for nothing, so injected work that runs for long leaves every other turn to the local queue.
+     */
+    private void onOwnedRun(Shard shard, long nanos) {
+        if (!shard.isGlobalSelection && (shard.runNanosSinceGlobalProbe += nanos) >= GLOBAL_PROBE_RUN_NANOS) {
+            shard.globalProbeCountdown = 0;
+        }
+    }
+
     private void onOwnedSelection(Shard shard) {
         shard.globalProbeCountdown--;
     }
@@ -2252,14 +2274,25 @@ public final class FiberRuntime {
         return null;
     }
 
+    private @Nullable Fiber selectGlobal(Shard ownerShard) {
+        final Fiber fiber = runQueue.tryDequeue();
+        if (fiber != null) {
+            ownerShard.isGlobalSelection = true;
+            ownerShard.runNanosSinceGlobalProbe = 0;
+            onOwnedSelection(ownerShard);
+            globalSelectionCount.increment();
+        }
+        return fiber;
+    }
+
     private @Nullable Fiber selectOwned(Shard ownerShard) {
         Fiber fiber;
+        ownerShard.isGlobalSelection = false;
         if (ownerShard.globalProbeCountdown <= 0) {
             ownerShard.globalProbeCountdown = GLOBAL_PROBE_INTERVAL;
-            fiber = runQueue.tryDequeue();
+            ownerShard.runNanosSinceGlobalProbe = 0;
+            fiber = selectGlobal(ownerShard);
             if (fiber != null) {
-                onOwnedSelection(ownerShard);
-                globalSelectionCount.increment();
                 return fiber;
             }
         }
@@ -2279,10 +2312,8 @@ public final class FiberRuntime {
         // Invariant: an empty local queue always checks the global queue. The scheduled probe
         // counts down only on successful selections, so a Worker whose Jobs stay busy and whose
         // local queue is empty would otherwise never select injected work.
-        fiber = runQueue.tryDequeue();
+        fiber = selectGlobal(ownerShard);
         if (fiber != null) {
-            onOwnedSelection(ownerShard);
-            globalSelectionCount.increment();
             return fiber;
         }
         if (ownerWorkerCount > 1) {
@@ -2902,6 +2933,9 @@ public final class FiberRuntime {
         private final int workerId;
         private SuspensionScope.CarrierScope carrierScope;
         private int globalProbeCountdown;
+        // whether the owner took the Fiber it runs from the global queue
+        private boolean isGlobalSelection;
+        private long runNanosSinceGlobalProbe;
         private int stealCursor;
 
         private Shard(int workerId, int capacity, int globalProbeCountdown, int stealCursor) {

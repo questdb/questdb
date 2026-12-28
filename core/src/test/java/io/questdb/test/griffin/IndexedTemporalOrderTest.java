@@ -25,6 +25,7 @@
 package io.questdb.test.griffin;
 
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.TextPlanSink;
@@ -91,10 +92,35 @@ public class IndexedTemporalOrderTest extends AbstractCairoTest {
         try (RecordCursorFactory factory = compile(sql)) {
             final TextPlanSink plan = new TextPlanSink();
             plan.of(factory, sqlExecutionContext);
-            TestUtils.assertContains(plan.getSink(), "Index forward scan");
-            Assert.assertFalse(plan.getSink().toString().contains("sort"));
+            if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                assertBatchIndexPlan(plan.getSink());
+            } else {
+                TestUtils.assertContains(plan.getSink(), "Index forward scan");
+                Assert.assertFalse(plan.getSink().toString().contains("sort"));
+            }
             assertFactory(factory).withContext(sqlExecutionContext).inferTimestamp().inferRandomAccess().sizeMayVary().returns(rows);
         }
+        if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+            final QueryEngine previous = sqlExecutionContext.getQueryEngine();
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            try (RecordCursorFactory factory = compile(sql)) {
+                final TextPlanSink plan = new TextPlanSink();
+                plan.of(factory, sqlExecutionContext);
+                assertBatchIndexPlan(plan.getSink());
+                assertFactory(factory).withContext(sqlExecutionContext).inferTimestamp().inferRandomAccess().sizeMayVary().returns(rows);
+            } finally {
+                sqlExecutionContext.setQueryEngine(previous);
+            }
+        }
+    }
+
+    private static void assertBatchIndexPlan(CharSequence plan) {
+        // BATCH retains Index Scan (keys: s = 'A', order: s, ts) without sorting by s,
+        // while sorting the temporal join input by a.ts because the scan order is (s, ts).
+        TestUtils.assertContains(plan, "Index Scan");
+        TestUtils.assertContains(plan, "keys: s = 'A'");
+        TestUtils.assertContains(plan, "order: s, ts");
+        Assert.assertFalse(plan.toString(), plan.toString().contains("keys: [s]"));
     }
 
     private RecordCursorFactory compile(String sql) throws SqlException {

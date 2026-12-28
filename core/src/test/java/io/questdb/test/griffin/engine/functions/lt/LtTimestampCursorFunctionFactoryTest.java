@@ -155,6 +155,44 @@ public class LtTimestampCursorFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCursorCallOfAnotherTypeFailsOnBothEngines() throws Exception {
+        // binding cannot tell the column of a cursor call, so the function of the comparison rejects its type: an engine
+        // that skips the check reads the column as a type it has not, or finds no row
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x AS (SELECT timestamp_sequence('2024-01-01', 86_400_000_000L) ts, x::INT i, x l, x::DOUBLE d, 'a' || x s, ('a' || x)::SYMBOL sym FROM long_sequence(3))");
+            final String instants = "generate_series('2024-01-02'::timestamp, '2024-01-02'::timestamp, '1d')";
+            final Object[][] cases = {
+                    {"ts < ", "long_sequence(1)", "cannot compare TIMESTAMP and LONG"},
+                    {"ts > ", "long_sequence(1)", "cannot compare TIMESTAMP and LONG"},
+                    {"ts = ", "long_sequence(1)", "cannot compare TIMESTAMP and LONG"},
+                    {"ts != ", "long_sequence(1)", "cannot compare TIMESTAMP and LONG"},
+                    {"ts BETWEEN '2024-01-01' AND ", "long_sequence(1)", "cannot compare TIMESTAMP and LONG"},
+                    {"ts BETWEEN ", "long_sequence(1) AND '2024-01-02'", "cannot compare TIMESTAMP and LONG"},
+                    {"i = ", instants, "cannot compare INT and TIMESTAMP"},
+                    {"l < ", instants, "cannot compare LONG and TIMESTAMP"},
+                    {"d > ", instants, "cannot compare DOUBLE and TIMESTAMP"},
+                    {"s = ", "long_sequence(1)", "cannot compare STRING and LONG"},
+                    {"sym IN ", "long_sequence(1)", "supported column types are VARCHAR, SYMBOL and STRING, found: LONG"},
+                    {"sym NOT IN ", "long_sequence(1)", "supported column types are VARCHAR, SYMBOL and STRING, found: LONG"},
+                    {"ts < ", "table_columns('x')", "select must provide exactly one column"}
+            };
+            for (Object[] c : cases) {
+                final String prefix = "SELECT i FROM x WHERE " + c[0];
+                // the error of an IN points at the operator, that of a comparison at the cursor
+                final int position = prefix.endsWith("IN ") ? prefix.length() - 3 : prefix.length();
+                assertQuery(prefix + c[1]).noLeakCheck().fails(position, (String) c[2]);
+            }
+            // a cursor call of a type the function takes, beside an operand that reads a sub-query of its own
+            assertQuery("SELECT i FROM x WHERE CASE WHEN ts < (SELECT max(ts) FROM x) THEN ts END < " + instants)
+                    .noLeakCheck()
+                    .returns("i\n1\n");
+            assertQuery("SELECT i FROM x WHERE ts BETWEEN " + instants + " AND " + instants)
+                    .noLeakCheck()
+                    .returns("i\n2\n");
+        });
+    }
+
+    @Test
     public void testCompareTimestampWithString() throws Exception {
         assertMemoryLeak(() -> {
             execute("create table x as (" +
@@ -600,6 +638,20 @@ public class LtTimestampCursorFunctionFactoryTest extends AbstractCairoTest {
             // thread-safe
             assertQuery("select * from x where ts::string::timestamp < (select null)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------------------
+                            | Id | Operation           | Table         | Workers |
+                            ------------------------------------------------------
+                            |* 0 | Table Scan          | x             |       1 |
+                            |  1 | └─Subquery #1       |               |       1 |
+                            |  2 |   └─Projection      |               |       1 |
+                            |  3 |     └─Function Scan | long_sequence |       1 |
+                            ------------------------------------------------------
+
+                              0 - filter: ts::STRING::TIMESTAMP < (subquery #1)
+                              2 - columns: [null AS null]
+                              3 - count: 1
+                            """)
                     .assertsPlan("""
                             Async Filter workers: 1
                               filter: ts::string::timestamp < cursor\s
@@ -613,6 +665,20 @@ public class LtTimestampCursorFunctionFactoryTest extends AbstractCairoTest {
 
             assertQuery("select * from x where ts::string::timestamp < (select 1::timestamp)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------------------
+                            | Id | Operation           | Table         | Workers |
+                            ------------------------------------------------------
+                            |* 0 | Table Scan          | x             |       1 |
+                            |  1 | └─Subquery #1       |               |       1 |
+                            |  2 |   └─Projection      |               |       1 |
+                            |  3 |     └─Function Scan | long_sequence |       1 |
+                            ------------------------------------------------------
+
+                              0 - filter: ts::STRING::TIMESTAMP < (subquery #1)
+                              2 - columns: [1::TIMESTAMP AS cast]
+                              3 - count: 1
+                            """)
                     .assertsPlan("""
                             Async Filter workers: 1
                               filter: ts::string::timestamp < cursor\s
@@ -626,6 +692,20 @@ public class LtTimestampCursorFunctionFactoryTest extends AbstractCairoTest {
 
             assertQuery("select * from x where ts::string::timestamp < (select '2015-03-11'::string)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------------------
+                            | Id | Operation           | Table         | Workers |
+                            ------------------------------------------------------
+                            |* 0 | Table Scan          | x             |       1 |
+                            |  1 | └─Subquery #1       |               |       1 |
+                            |  2 |   └─Projection      |               |       1 |
+                            |  3 |     └─Function Scan | long_sequence |       1 |
+                            ------------------------------------------------------
+
+                              0 - filter: ts::STRING::TIMESTAMP < (subquery #1)
+                              2 - columns: ['2015-03-11' AS cast]
+                              3 - count: 1
+                            """)
                     .assertsPlan("""
                             Async Filter workers: 1
                               filter: ts::string::timestamp < cursor\s
@@ -639,6 +719,20 @@ public class LtTimestampCursorFunctionFactoryTest extends AbstractCairoTest {
 
             assertQuery("select * from x where ts::string::timestamp < (select '2015-03-12'::varchar)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------------------
+                            | Id | Operation           | Table         | Workers |
+                            ------------------------------------------------------
+                            |* 0 | Table Scan          | x             |       1 |
+                            |  1 | └─Subquery #1       |               |       1 |
+                            |  2 |   └─Projection      |               |       1 |
+                            |  3 |     └─Function Scan | long_sequence |       1 |
+                            ------------------------------------------------------
+
+                              0 - filter: ts::STRING::TIMESTAMP < (subquery #1)
+                              2 - columns: ['2015-03-12' AS cast]
+                              3 - count: 1
+                            """)
                     .assertsPlan("""
                             Async Filter workers: 1
                               filter: ts::string::timestamp < cursor\s
@@ -654,6 +748,20 @@ public class LtTimestampCursorFunctionFactoryTest extends AbstractCairoTest {
 
             assertQuery("select * from x where ts < (select null)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------------------
+                            | Id | Operation           | Table         | Workers |
+                            ------------------------------------------------------
+                            |* 0 | Table Scan          | x             |       1 |
+                            |  1 | └─Subquery #1       |               |       1 |
+                            |  2 |   └─Projection      |               |       1 |
+                            |  3 |     └─Function Scan | long_sequence |       1 |
+                            ------------------------------------------------------
+
+                              0 - filter: ts < (subquery #1)
+                              2 - columns: [null AS null]
+                              3 - count: 1
+                            """)
                     .assertsPlan("""
                             Async Filter workers: 1
                               filter: ts [thread-safe] < cursor\s
@@ -667,6 +775,20 @@ public class LtTimestampCursorFunctionFactoryTest extends AbstractCairoTest {
 
             assertQuery("select * from x where ts < (select 1::timestamp)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------------------
+                            | Id | Operation           | Table         | Workers |
+                            ------------------------------------------------------
+                            |* 0 | Table Scan          | x             |       1 |
+                            |  1 | └─Subquery #1       |               |       1 |
+                            |  2 |   └─Projection      |               |       1 |
+                            |  3 |     └─Function Scan | long_sequence |       1 |
+                            ------------------------------------------------------
+
+                              0 - filter: ts < (subquery #1)
+                              2 - columns: [1::TIMESTAMP AS cast]
+                              3 - count: 1
+                            """)
                     .assertsPlan("""
                             Async Filter workers: 1
                               filter: ts [thread-safe] < cursor\s
@@ -680,6 +802,20 @@ public class LtTimestampCursorFunctionFactoryTest extends AbstractCairoTest {
 
             assertQuery("select * from x where ts < (select '2015-03-11'::string)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------------------
+                            | Id | Operation           | Table         | Workers |
+                            ------------------------------------------------------
+                            |* 0 | Table Scan          | x             |       1 |
+                            |  1 | └─Subquery #1       |               |       1 |
+                            |  2 |   └─Projection      |               |       1 |
+                            |  3 |     └─Function Scan | long_sequence |       1 |
+                            ------------------------------------------------------
+
+                              0 - filter: ts < (subquery #1)
+                              2 - columns: ['2015-03-11' AS cast]
+                              3 - count: 1
+                            """)
                     .assertsPlan("""
                             Async Filter workers: 1
                               filter: ts [thread-safe] < cursor\s
@@ -693,6 +829,20 @@ public class LtTimestampCursorFunctionFactoryTest extends AbstractCairoTest {
 
             assertQuery("select * from x where ts < (select '2015-03-12'::varchar)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------------------
+                            | Id | Operation           | Table         | Workers |
+                            ------------------------------------------------------
+                            |* 0 | Table Scan          | x             |       1 |
+                            |  1 | └─Subquery #1       |               |       1 |
+                            |  2 |   └─Projection      |               |       1 |
+                            |  3 |     └─Function Scan | long_sequence |       1 |
+                            ------------------------------------------------------
+
+                              0 - filter: ts < (subquery #1)
+                              2 - columns: ['2015-03-12' AS cast]
+                              3 - count: 1
+                            """)
                     .assertsPlan("""
                             Async Filter workers: 1
                               filter: ts [thread-safe] < cursor\s

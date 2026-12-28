@@ -25,6 +25,7 @@
 package io.questdb.griffin.batch;
 
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.sql.async.AsyncQueryErrorState;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.QuietCloseable;
@@ -36,18 +37,22 @@ import java.util.function.Consumer;
  * A batch that leaves its producer: a view of the producer's output and one reference to each distinct owner of the
  * storage the view reads. Its producer publishes it again only after the consumer has released it.
  */
-final class BatchLease implements QuietCloseable, Consumer<BatchView> {
+public final class BatchLease implements QuietCloseable, Consumer<BatchView> {
     private final @Nullable BatchDriver driver;
     // the distinct owners the published view reads, each holding one reference
     private final ObjList<BufferOwner> owners = new ObjList<>();
     private final BatchView view;
+    // the error of the row that the view stands for, or null before the first one
+    private @Nullable AsyncQueryErrorState rowError;
+    // whether the driver has the lease among those it may publish again, which it reads and writes under their lock
+    private boolean isFree;
     private int ordinal;
 
     /**
      * {@code driver}: the driver that publishes the batch to a delivery of its segment, or null for a reader that
      * publishes its batches itself.
      */
-    BatchLease(@Nullable BatchDriver driver, int columnCount) {
+    public BatchLease(@Nullable BatchDriver driver, int columnCount) {
         this.driver = driver;
         this.view = new BatchView(columnCount, 1);
     }
@@ -59,11 +64,28 @@ final class BatchLease implements QuietCloseable, Consumer<BatchView> {
 
     @Override
     public void accept(BatchView result) {
+        final AsyncQueryErrorState error = result.getRowError();
+        if (error != null) {
+            // the producer goes on with the next row, so the lease has a copy
+            if (rowError == null) {
+                rowError = new AsyncQueryErrorState();
+            }
+            rowError.clear();
+            rowError.setError(error.buildException());
+            view.setRowCount(0);
+            view.setRowError(rowError);
+            return;
+        }
         for (int i = 0, n = view.getColumnCount(); i < n; i++) {
             view.getColumn(i).copyFrom(result.getColumn(i));
         }
         view.passRows(result);
-        view.retainColumns(this);
+        view.setRowError(null);
+        if (driver != null) {
+            driver.getWindowCopier().copySmallWindows(view, this);
+        } else {
+            view.retainColumns(this);
+        }
     }
 
     int getOrdinal() {
@@ -78,26 +100,20 @@ final class BatchLease implements QuietCloseable, Consumer<BatchView> {
     /**
      * The distinct owners of the storage the published view reads.
      */
-    ObjList<BufferOwner> getStorageOwners() {
+    public ObjList<BufferOwner> getStorageOwners() {
         return owners;
     }
 
-    BatchView getView() {
+    public BatchView getView() {
         return view;
     }
 
-    /**
-     * The bytes of values, offsets and row selections that the operators of the published view wrote into pooled
-     * buffers.
-     */
-    long getWrittenBytes() {
-        long bytes = 0;
-        for (int i = 0, n = owners.size(); i < n; i++) {
-            if (owners.getQuick(i) instanceof BufferPool.Allocation allocation) {
-                bytes += allocation.getWrittenBytes();
-            }
-        }
-        return bytes;
+    boolean isFree() {
+        return isFree;
+    }
+
+    void setFree(boolean isFree) {
+        this.isFree = isFree;
     }
 
     void setOrdinal(int ordinal) {
@@ -107,7 +123,7 @@ final class BatchLease implements QuietCloseable, Consumer<BatchView> {
     /**
      * Lets go of the owners the published view reads, so the lease can publish again.
      */
-    @Nullable Throwable releaseOwners(@Nullable Throwable failure) {
+    public @Nullable Throwable releaseOwners(@Nullable Throwable failure) {
         failure = view.release(failure);
         for (int i = 0, n = owners.size(); i < n; i++) {
             try {
@@ -125,6 +141,7 @@ final class BatchLease implements QuietCloseable, Consumer<BatchView> {
             owners.checkCapacity(owners.size() + 1);
             owner.retain();
             owners.add(owner);
+            retain(owner.getPages());
         }
     }
 }

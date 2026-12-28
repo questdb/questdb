@@ -46,8 +46,8 @@ import org.junit.Test;
 
 /**
  * What the batch engine's scan of mapped frames builds to address the frames it reads, whatever read mode the suite
- * runs with: the frame memory pools and Parquet decoders of its drivers, and the frames, and native bytes, of frame
- * addresses each driver holds, and the columns of decoded frames its storages convert. A driver keeps the addresses of
+ * runs with: the frame memory pools and Parquet decoders of its drivers, and the frames, and bytes, of frame addresses
+ * each driver holds, and the columns of decoded frames its storages convert. A driver keeps the addresses of
  * the frame of the morsel it reads, four per column, and builds no pool: a storage that decodes a Parquet frame builds a
  * decoder of its own, which it keeps for the executions after it, and converts each column of a decode once.
  */
@@ -86,22 +86,25 @@ public class MorselSourceMemoryTest extends AbstractCairoTest {
     @Test
     public void testNativeFramesOfParallelDrivers() throws Exception {
         final int workers = 4;
+        // the thread of the query runs one beside them
+        final int drivers = workers + 1;
         assertMemoryLeak(() -> TestUtils.execute(
                 new TestWorkerPool("morsel-source-memory", workers, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST),
                 (engine, compiler, context) -> {
+                    engine.getBatchTestHooks().setSmallDataShared(true);
                     // frames of 20 rows: the one partition is 1_000 frames, each a morsel that one driver claims
                     context.changePageFrameSizes(10, 20);
                     engine.execute("CREATE TABLE t AS (SELECT x a, x::VARCHAR v, timestamp_sequence(0, 1_000_000) ts "
                             + "FROM long_sequence(20_000)) TIMESTAMP(ts) PARTITION BY DAY", context);
                     final ExchangeEvidence evidence = evidence(compiler, context, "SELECT sum(a) sa, max(v) mv FROM t",
                             "sa\tmv\n" + sumOfSequence(20_000) + "\t9999\n");
-                    Assert.assertEquals(workers, evidence.getDrivers());
+                    Assert.assertEquals(drivers, evidence.getDrivers());
                     Assert.assertEquals(0, evidence.getFramePools());
                     Assert.assertEquals(0, evidence.getFrameDecoders());
                     // each driver holds the frame it claimed last, if it claimed any
-                    Assert.assertTrue("frames " + evidence.getStoredFrames(), evidence.getStoredFrames() >= 1 && evidence.getStoredFrames() <= workers);
+                    Assert.assertTrue("frames " + evidence.getStoredFrames(), evidence.getStoredFrames() >= 1 && evidence.getStoredFrames() <= drivers);
                     // each driver opens with the addresses of a frame of two columns
-                    Assert.assertEquals(workers * 2 * FRAME_COLUMN_BYTES, evidence.getStoredFrameBytes());
+                    Assert.assertEquals(drivers * 2 * FRAME_COLUMN_BYTES, evidence.getStoredFrameBytes());
                 },
                 configuration,
                 LOG
@@ -211,6 +214,7 @@ public class MorselSourceMemoryTest extends AbstractCairoTest {
      * converts the columns the first did.
      */
     private static ExchangeEvidence evidence(SqlCompiler compiler, SqlExecutionContext context, String sql, String expected) throws SqlException {
+        final QueryEngine previousEngine = context.getQueryEngine();
         context.setQueryEngine(QueryEngine.BATCH);
         try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
             ExchangeEvidence first = null;
@@ -237,7 +241,7 @@ public class MorselSourceMemoryTest extends AbstractCairoTest {
             Assert.assertEquals(first.getConvertedColumns(), evidence.getConvertedColumns());
             return first;
         } finally {
-            context.setQueryEngine(QueryEngine.LEGACY);
+            context.setQueryEngine(previousEngine);
         }
     }
 

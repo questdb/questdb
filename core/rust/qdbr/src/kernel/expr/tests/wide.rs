@@ -1322,9 +1322,8 @@ fn an_execution_value_that_is_no_prefix_fails() {
             &[hash.code() as i64, ty.code() as i64, 41, 42],
         );
         w.root(within);
-        let mut s = state(&w, &tas);
-        s.set_bind(0, Some(&value.to_le_bytes()[..ty.fixed_width().unwrap()]))
-            .unwrap();
+        let mut s = slotted(&w, &tas);
+        s.bind_value(0, Some(&value.to_le_bytes()[..ty.fixed_width().unwrap()]));
         s.open().unwrap();
         match failure {
             None => {
@@ -1351,7 +1350,7 @@ fn an_execution_value_that_is_no_prefix_fails() {
             .collect();
         let within = w.call("WITHIN_GEOHASH", T::BOOLEAN, &args);
         w.root(within);
-        assert_eq!(evaluate::<u8>(&mut state(&w, &tas), &[], 2), [[0; 2]]);
+        assert_eq!(evaluate::<u8>(&mut slotted(&w, &tas), &[], 2), [[0; 2]]);
     }
 }
 
@@ -1513,7 +1512,7 @@ fn a_network_no_address_is_in_reads_no_address() {
                 let imms = [declared(args[0]), declared(args[1]), 17, 18];
                 let root = w.instr(name, 0, T::BOOLEAN, &args, &imms);
                 w.root(root);
-                state(&w, &tas)
+                slotted(&w, &tas)
             };
             let read = if is_inclusive { vec![0, 3, 4] } else { vec![0] };
             let mut s = call(&|w| w.column(1, ty));
@@ -1525,7 +1524,7 @@ fn a_network_no_address_is_in_reads_no_address() {
             for (row, network) in networks.iter().enumerate().filter(|(row, _)| *row != 1) {
                 let mut s = call(&|w| w.bind(0, ty));
                 let network = Operand::texts(ty, &[*network]).cells.remove(0);
-                s.set_bind(0, network.as_deref()).unwrap();
+                s.bind_value(0, network.as_deref());
                 s.open().unwrap();
                 assert!(s.errors().is_empty());
                 // SAFETY: the column outlives the evaluation.

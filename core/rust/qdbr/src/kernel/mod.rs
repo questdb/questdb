@@ -40,16 +40,15 @@
 //!   data-race free.
 //! - **Java cancels.** A kernel call is short and bounded by the batch it was
 //!   given; cancellation happens between calls, in Java. Kernels never block
-//!   on anything but each other's short critical work: a call may wait for
-//!   another call to finish a step every call needs (see
-//!   [`unchained::KeySet::finalize_partition`]), never for Java.
+//!   on anything: work that needs another call to finish belongs to a later
+//!   round of calls (see [`rounds`]).
 //! - **Java limits memory.** Every allocation goes through the
 //!   [`QdbAllocator`](crate::allocator::QdbAllocator) Java passed at creation,
 //!   so the per-query memory limit and the global RSS limit see it. That
 //!   includes the boxes of the kernel objects themselves. A call over a batch
 //!   allocates nothing per row; growth is amortised over many rows.
 //! - **Rust computes over memory Java passes by address.** Inputs are
-//!   `#[repr(C)]` descriptors (see [`keys::KeyBatch`]) that point at Java's
+//!   `#[repr(C)]` descriptors (see [`boundary::ColumnDesc`]) that point at Java's
 //!   reusable native buffers. Rust validates a descriptor once per call
 //!   (null pointers, widths, counts, offsets, row indexes) and then works on
 //!   borrowed slices. Raw pointers become slices only in `unsafe`
@@ -68,27 +67,102 @@
 //!
 //! # Kernels
 //!
-//! - [`unchained`]: the key set behind SEMI and ANTI joins
-//!   (`EXISTS`, `IN (subquery)`, `NOT EXISTS`), built in parallel and probed
-//!   concurrently: distinct keys alone, every build row's key with a row
-//!   reference for a residual Java evaluates, or a per-key summary for a
-//!   residual `build_value OP probe_value`.
+//! - [`join`]: the hash join, whose build side keeps whole rows, their distinct
+//!   keys alone, or a summary per key where a SEMI or ANTI join needs no more,
+//!   and the join without an equality.
+//!
+//! - [`group`]: GROUP BY and DISTINCT, for rows in any order and for those already ordered
+//!   by the keys.
+//!
+//! - [`sample_by`]: the buckets of a SAMPLE BY that its rows start.
+//! - [`fill`]: the FILL of a SAMPLE BY, which adds the buckets that have no rows.
+//! - [`latest`]: LATEST ON, the newest row of each key.
 //!
 //! - [`expr`]: the expression engine, which evaluates the projections, the
 //!   join residuals and the computed keys of a batch.
 //!
-//! [`simd`] holds the SIMD tiers the kernels run on, and [`hash`] the hash
-//! functions they share.
+//! - [`sort`]: ORDER BY, with a LIMIT only the best rows: drivers encode the keys
+//!   of their rows, and tasks sort a range of the keys each; and a merge of inputs that
+//!   are in order already.
+//!
+//! - [`pipeline`]: neighbouring steps of a pipeline, which one call takes a batch through.
+//!
+//! - `series`: the rows of `long_sequence` and `generate_series`.
+//!
+//! - [`time`]: the joins that pair rows by time: ASOF, LT, HORIZON, WINDOW, SPLICE and
+//!   MARKOUT.
+//!
+//! - [`dictionary`]: the texts and keys of a computed SYMBOL, which all threads
+//!   of an execution read and extend without a lock.
+//!
+//! - [`agg`]: the aggregate functions, over the states of groups wherever they
+//!   live.
+//!
+//! - [`window`]: the window functions and SUBSAMPLE, over the rows of a window in
+//!   its order, a range of positions at a time.
+//!
+//! # What they share
+//!
+//! [`key_columns`] turns the columns of a key into the word that kernels compare and the
+//! hash that places it, [`key_map`] numbers the keys that a driver meets, [`partition`]
+//! spreads the rows of a driver by that hash, and [`row_store`] keeps rows past their
+//! batch, for the kernels that read them again. [`tokens`] are the places of rows in the
+//! order of the input, for functions that depend on it. [`levels`] covers a range of blocks
+//! with few nodes of a tree over them.
+//! [`progress`] says what a call left, and [`rounds`] are the tasks in which threads merge
+//! what the drivers of a blocking kernel collected. [`simd`] holds the SIMD tiers the kernels run on,
+//! and [`hash`] the hash functions. `held` is how an entry point keeps a kernel object, with
+//! its error, between the calls of Java. [`bitmap_index`] reads the index of a SYMBOL column,
+//! [`symbol_map`] finds the key of a text in a table's dictionary, and [`key_rows`] the rows of a
+//! frame that have one of some symbols, by an index or by the column.
 
+pub mod agg;
+pub mod bitmap_index;
 #[cfg(feature = "jni-exports")]
 mod boundary;
+pub mod covering;
+pub mod dictionary;
 pub mod error;
 pub mod expr;
+pub mod fill;
+#[cfg(test)]
+mod fixtures;
+pub mod group;
 pub mod hash;
-pub mod keys;
+#[cfg(feature = "jni-exports")]
+pub mod held;
+pub mod join;
+pub mod key_columns;
+pub mod key_map;
+pub mod key_rows;
+mod key_runs;
+pub mod key_spec;
+pub mod latest;
+pub mod levels;
+pub mod lists;
+pub mod order_by;
+pub mod partition;
+mod per_driver;
+pub mod pipeline;
 pub mod prefetch;
+pub mod progress;
+pub mod rounds;
+pub mod row_store;
+pub mod runtime_filter;
+pub mod sample_by;
+#[cfg(feature = "jni-exports")]
+mod series;
 pub mod simd;
-pub mod unchained;
+pub mod sort;
+pub mod symbol_map;
+pub mod text_words;
+pub mod time;
+pub mod tokens;
+pub mod unnest;
+pub mod window;
+
+/// The most rows of a batch between two steps.
+pub const BATCH_ROWS: usize = 2048;
 
 /// The seed of a randomized kernel test: `QDB_KERNEL_TEST_SEED`, or the
 /// clock. Printed, so that every failure reproduces.

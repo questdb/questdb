@@ -32,7 +32,8 @@ import io.questdb.cairo.mv.MatViewDefinition;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.batch.BatchExecution;
-import io.questdb.griffin.batch.BatchPlan;
+import io.questdb.griffin.batch.plan.PhysicalPlan;
+import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.griffin.engine.ops.Operation;
 import io.questdb.griffin.model.ExecutionModel;
 import io.questdb.griffin.model.ExpressionNode;
@@ -52,10 +53,12 @@ import java.util.function.Consumer;
 public interface SqlCompiler extends QuietCloseable, Mutable {
 
     /**
-     * Builds another execution of the prepared batch plan whose descriptors {@code descriptors} are, see
-     * {@link PreparedBatchPlan#newExecution}.
+     * Builds another execution of {@code physicalPlan} for the prepared batch plan, see
+     * {@link PreparedBatchPlan#newExecution}. {@code analysis}: what the execution measures as EXPLAIN ANALYZE runs it,
+     * or null.
      */
-    BatchExecution newBatchExecution(PreparedBatchPlan plan, BatchPlan descriptors, SqlExecutionContext context) throws SqlException;
+    BatchExecution newBatchExecution(PreparedBatchPlan plan, PhysicalPlan physicalPlan, SqlExecutionContext context, @Nullable PlanAnalysis analysis)
+            throws SqlException;
 
     /**
      * Returns the SQL of a materialized view with the explicit column names that CREATE MATERIALIZED VIEW

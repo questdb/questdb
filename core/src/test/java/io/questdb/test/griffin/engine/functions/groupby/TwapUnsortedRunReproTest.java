@@ -30,6 +30,7 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.PlanSink;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.TextPlanSink;
 import io.questdb.griffin.engine.functions.groupby.TwapGroupByFunction;
@@ -126,29 +127,41 @@ public class TwapUnsortedRunReproTest extends AbstractCairoTest {
 
                     final String sql = "SELECT twap(price, ts) FROM tab";
                     try (RecordCursorFactory factory = engine.select(sql, sqlExecutionContext)) {
-                        final TwapGroupByFunction twap = findOwnerTwapFunction(factory);
+                        final boolean isBatch = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH;
+                        // TwapGroupByFunction memoization cache is specific to LEGACY Java aggregate functions.
+                        final TwapGroupByFunction twap = isBatch ? null : findOwnerTwapFunction(factory);
                         try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                             Assert.assertTrue("cursor returned no row", cursor.hasNext());
                             // Force the getDouble cache to populate.
                             final double observed = cursor.getRecord().getDouble(0);
                             Assert.assertEquals(EXPECTED_TWAP, observed, 0.0);
-                            Assert.assertNotEquals(
-                                    "after getDouble populates the memoization cache, cachedPtr must be non-zero",
+                            if (!isBatch) {
+                                Assert.assertNotEquals(
+                                        "after getDouble populates the memoization cache, cachedPtr must be non-zero",
+                                        0L, readCachedPtr(twap)
+                                );
+                            }
+                        }
+                        if (isBatch) {
+                            // Verify factory reuse produces the same TWAP on BATCH.
+                            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                Assert.assertTrue("cursor returned no row on reuse", cursor.hasNext());
+                                Assert.assertEquals(EXPECTED_TWAP, cursor.getRecord().getDouble(0), 0.0);
+                            }
+                        } else {
+                            // cursor.close() above triggers frameSequence.reset() ->
+                            // atom.clear() -> function.clear() on the owner. The
+                            // fix in TwapGroupByFunction.clear() must zero cachedPtr
+                            // so the next factory reuse cycle cannot return a stale
+                            // value when the allocator hands out the same address
+                            // again.
+                            Assert.assertEquals(
+                                    "after cursor close, TwapGroupByFunction.clear() must reset cachedPtr to 0; "
+                                            + "otherwise a reused factory can return a previous run's TWAP whenever "
+                                            + "the GroupByAllocator's next allocation collides with the stale address.",
                                     0L, readCachedPtr(twap)
                             );
                         }
-                        // cursor.close() above triggers frameSequence.reset() ->
-                        // atom.clear() -> function.clear() on the owner. The
-                        // fix in TwapGroupByFunction.clear() must zero cachedPtr
-                        // so the next factory reuse cycle cannot return a stale
-                        // value when the allocator hands out the same address
-                        // again.
-                        Assert.assertEquals(
-                                "after cursor close, TwapGroupByFunction.clear() must reset cachedPtr to 0; "
-                                        + "otherwise a reused factory can return a previous run's TWAP whenever "
-                                        + "the GroupByAllocator's next allocation collides with the stale address.",
-                                0L, readCachedPtr(twap)
-                        );
                     }
                 }, configuration, LOG);
             }
@@ -302,18 +315,23 @@ public class TwapUnsortedRunReproTest extends AbstractCairoTest {
                     // this the value checks below could pass on the owner read
                     // alone, or vacuously on a serial / non-shared plan.
                     try (RecordCursorFactory factory = engine.select(sql, sqlExecutionContext)) {
-                        final PlanSink planSink = new TextPlanSink();
-                        planSink.of(factory, sqlExecutionContext);
-                        final String plan = planSink.getSink().toString();
-                        Assert.assertTrue(
-                                "expected an Async Group By (parallel path) in the plan, was:\n" + plan,
-                                plan.contains("Async Group By")
-                        );
-                        final TwapGroupByFunction dependent = findSharedDependentTwapFunction(factory);
-                        Assert.assertNotNull(
-                                "expected a shared dependent TwapGroupByFunction wired by the lateral join",
-                                dependent
-                        );
+                        final boolean isBatch = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH;
+                        TwapGroupByFunction dependent = null;
+                        // Async Group By / shared TwapGroupByFunction memoization inspection is LEGACY-only.
+                        if (!isBatch) {
+                            final PlanSink planSink = new TextPlanSink();
+                            planSink.of(factory, sqlExecutionContext);
+                            final String plan = planSink.getSink().toString();
+                            Assert.assertTrue(
+                                    "expected an Async Group By (parallel path) in the plan, was:\n" + plan,
+                                    plan.contains("Async Group By")
+                            );
+                            dependent = findSharedDependentTwapFunction(factory);
+                            Assert.assertNotNull(
+                                    "expected a shared dependent TwapGroupByFunction wired by the lateral join",
+                                    dependent
+                            );
+                        }
                         try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                             final Record record = cursor.getRecord();
                             int rows = 0;
@@ -322,14 +340,16 @@ public class TwapUnsortedRunReproTest extends AbstractCairoTest {
                                 Assert.assertEquals(EXPECTED_TWAP, record.getDouble(0), 0.0);
                             }
                             Assert.assertEquals(keyCount, rows);
-                            // The lateral predicate min_val <= o.t reads the shared
-                            // dependent, so its getDouble memoization must have
-                            // populated - proof the dependent (not only the owner)
-                            // read off the shared allocator.
-                            Assert.assertNotEquals(
-                                    "the shared dependent twap must be read at runtime via the lateral predicate",
-                                    0L, readCachedPtr(dependent)
-                            );
+                            if (!isBatch) {
+                                // The lateral predicate min_val <= o.t reads the shared
+                                // dependent, so its getDouble memoization must have
+                                // populated - proof the dependent (not only the owner)
+                                // read off the shared allocator.
+                                Assert.assertNotEquals(
+                                        "the shared dependent twap must be read at runtime via the lateral predicate",
+                                        0L, readCachedPtr(dependent)
+                                );
+                            }
                         }
                     }
 
@@ -601,11 +621,15 @@ public class TwapUnsortedRunReproTest extends AbstractCairoTest {
                     ORDER BY sub.rate
                     """;
             try (RecordCursorFactory factory = select(sql)) {
-                final TwapGroupByFunction dependent = findSharedDependentTwapFunction(factory);
-                Assert.assertNotNull(
-                        "expected a shared dependent TwapGroupByFunction in the lateral-join factory",
-                        dependent
-                );
+                final boolean isBatch = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH;
+                // Shared dependent TwapGroupByFunction pointer checks apply only to LEGACY Java aggregate functions.
+                final TwapGroupByFunction dependent = isBatch ? null : findSharedDependentTwapFunction(factory);
+                if (!isBatch) {
+                    Assert.assertNotNull(
+                            "expected a shared dependent TwapGroupByFunction in the lateral-join factory",
+                            dependent
+                    );
+                }
                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                     final Record record = cursor.getRecord();
                     boolean hadRow = false;
@@ -614,19 +638,28 @@ public class TwapUnsortedRunReproTest extends AbstractCairoTest {
                         hadRow = true;
                     }
                     Assert.assertTrue("lateral join returned no rows", hadRow);
-                    Assert.assertNotEquals(
-                            "the dependent's getDouble cache must populate while the lateral subquery reads o.t",
+                    if (!isBatch) {
+                        Assert.assertNotEquals(
+                                "the dependent's getDouble cache must populate while the lateral subquery reads o.t",
+                                0L, readCachedPtr(dependent)
+                        );
+                    }
+                }
+                if (isBatch) {
+                    // Verify lateral-join factory reuse succeeds on BATCH.
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        Assert.assertTrue("lateral join returned no rows on reuse", cursor.hasNext());
+                    }
+                } else {
+                    // Closing the cursor closes the owner GroupByRecordCursor, whose
+                    // clear() must fan out to the dependent and zero its cachedPtr.
+                    Assert.assertEquals(
+                            "after cursor close, the owner's clear() must reset the shared dependent's cachedPtr "
+                                    + "to 0; otherwise a reused factory can return the dependent's previous-run TWAP "
+                                    + "when the GroupByAllocator's next allocation collides with the stale address.",
                             0L, readCachedPtr(dependent)
                     );
                 }
-                // Closing the cursor closes the owner GroupByRecordCursor, whose
-                // clear() must fan out to the dependent and zero its cachedPtr.
-                Assert.assertEquals(
-                        "after cursor close, the owner's clear() must reset the shared dependent's cachedPtr "
-                                + "to 0; otherwise a reused factory can return the dependent's previous-run TWAP "
-                                + "when the GroupByAllocator's next allocation collides with the stale address.",
-                        0L, readCachedPtr(dependent)
-                );
             }
         });
     }

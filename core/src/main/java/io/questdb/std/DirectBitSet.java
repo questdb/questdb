@@ -111,6 +111,13 @@ public class DirectBitSet implements Mutable, Closeable, Reopenable {
         return (word & 1L << bitIndex) != 0L;
     }
 
+    /**
+     * The address of the words that hold the bits.
+     */
+    public long getAddress() {
+        return address;
+    }
+
     public boolean getAndSet(int bitIndex) {
         int wi = wordIndex(bitIndex);
         checkCapacity(wi + 1);

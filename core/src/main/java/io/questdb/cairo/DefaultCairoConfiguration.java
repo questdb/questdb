@@ -161,6 +161,11 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     }
 
     @Override
+    public int getBatchScanProfileEvictPartitionMultiplier() {
+        return 2;
+    }
+
+    @Override
     public int getBinaryEncodingMaxLength() {
         return 32768;
     }
@@ -772,6 +777,11 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     }
 
     @Override
+    public long getMmapHugePageMinBytes() {
+        return 2L * Numbers.SIZE_1MB;
+    }
+
+    @Override
     public int getO3CallbackQueueCapacity() {
         return 1024;
     }
@@ -928,6 +938,11 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     @Override
     public int getParquetExportVersion() {
         return ParquetVersion.PARQUET_VERSION_V1;
+    }
+
+    @Override
+    public int getParquetPageIndexMinSliceRows() {
+        return ParquetMetaFileReader.DEFAULT_MIN_SLICE_ROWS;
     }
 
     @Override
@@ -1953,6 +1968,11 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     }
 
     @Override
+    public boolean isBatchScanProfileEnabled() {
+        return true;
+    }
+
+    @Override
     public boolean isCairoMetadataCacheSnapshotOrdered() {
         return false;
     }
@@ -2064,6 +2084,11 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
 
     @Override
     public boolean isMatViewRowExpiryCleanupEnabled() {
+        return true;
+    }
+
+    @Override
+    public boolean isMmapHugePageEnabled() {
         return true;
     }
 
@@ -2194,6 +2219,11 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
 
     @Override
     public boolean isSqlWindowCachedLightEnabled() {
+        return true;
+    }
+
+    @Override
+    public boolean isSqlWindowJoinDecomposeEnabled() {
         return true;
     }
 

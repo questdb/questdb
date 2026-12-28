@@ -62,8 +62,7 @@ import java.util.regex.Pattern;
  *     <li>an ORDER BY over a projection that passes a column of variable size on unchanged, under a filter or not:
  *     the sort keeps that column by locator and reads it back from the column files as it emits its rows.</li>
  *     <li>an ASOF, LT, SPLICE or HORIZON JOIN, or a hash join, that reads a column of variable size of a primary table
- *     it sweeps or builds: its latest rows or its build pin the windows of that column up to their share of the
- *     query's limit, keep the rows past it by locator, and read them back as they publish them.</li>
+ *     it sweeps or builds, and so copies the values that it keeps out of the windows of that column.</li>
  * </ul>
  * It pins the settings a run that reads explicitly picks as well, see {@link ExplicitReadSettings}: every worker count of
  * the file read pool, direct IO on and off, window budgets far below the morsels of the fuzz tables, which split a
@@ -137,7 +136,6 @@ public class IoScanShapeCoverageTest {
         int smallWindowRuns = 0;
         int alwaysLateRuns = 0;
         int noGapRuns = 0;
-        int locatingRuns = 0;
         for (int i = 0; i < runs; i++) {
             // the generator of a run seeded from the clock moments after the one before, as TestUtils.generateRandom
             // seeds and warms it
@@ -163,7 +161,6 @@ public class IoScanShapeCoverageTest {
             smallWindowRuns += settings.windowByteLimit() > 0 && settings.windowByteLimit() <= 512 ? 1 : 0;
             alwaysLateRuns += Double.isInfinite(settings.lateFractionLimit()) ? 1 : 0;
             noGapRuns += settings.lateGapBytes() == 0 ? 1 : 0;
-            locatingRuns += settings.isPinning() ? 0 : 1;
         }
         Assert.assertTrue(explicitRuns + " of " + runs + " runs read explicitly, want a third", 3 * explicitRuns >= runs);
         Assert.assertTrue(directRuns + " of " + explicitRuns + " runs read past the page cache, want a quarter", 4 * directRuns >= explicitRuns);
@@ -183,10 +180,6 @@ public class IoScanShapeCoverageTest {
         Assert.assertTrue(noGapRuns + " of " + explicitRuns + " runs read each row apart, want a quarter", 4 * noGapRuns >= explicitRuns);
         Assert.assertTrue((explicitRuns - noGapRuns) + " of " + explicitRuns + " runs span the gaps between rows, want a quarter",
                 4 * (explicitRuns - noGapRuns) >= explicitRuns);
-        // row stores that keep every row of a scan by locator, and those that pin its windows within their shares
-        Assert.assertTrue(locatingRuns + " of " + explicitRuns + " runs keep the rows of joins by locator, want a quarter", 4 * locatingRuns >= explicitRuns);
-        Assert.assertTrue((explicitRuns - locatingRuns) + " of " + explicitRuns + " runs pin the rows of joins, want a quarter",
-                4 * (explicitRuns - locatingRuns) >= explicitRuns);
     }
 
     @Test

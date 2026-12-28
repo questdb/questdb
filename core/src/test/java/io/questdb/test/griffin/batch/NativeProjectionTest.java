@@ -60,14 +60,6 @@ public class NativeProjectionTest extends AbstractCairoTest {
             }
 
             @Override
-            public void onJitCompile() {
-            }
-
-            @Override
-            public void onJitSerialize() {
-            }
-
-            @Override
             public void onNativeProgram() {
                 programs.incrementAndGet();
             }
@@ -113,6 +105,8 @@ public class NativeProjectionTest extends AbstractCairoTest {
                     + "$5::VARCHAR f, $1 * 2 j, $2 + 1.5 k, from_base64('AQAB') m FROM t";
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             bind(5, 0.5, 1, "x", "text");
+            // Reset count after createTable() so we only count the native program for select(sql)
+            programs.set(0);
             try (RecordCursorFactory factory = select(sql)) {
                 Assert.assertEquals(1, programs.get());
                 // each execution of one plan reads the values bound when it opens, NULL and an empty text included

@@ -55,10 +55,10 @@ public class BatchExecutionPoolTest {
             Assert.assertEquals(0, plan.intValue());
             Assert.assertEquals(1, second.intValue());
             Assert.assertNull(pool.release(plan, true, null));
-            Assert.assertTrue(discarded.isEmpty());
+            Assert.assertEquals(Set.of(0), discarded);
             final RuntimeException cleanup = new RuntimeException("cleanup");
             Assert.assertSame(cleanup, pool.release(second, false, cleanup));
-            Assert.assertEquals(Set.of(1), discarded);
+            Assert.assertEquals(Set.of(0, 1), discarded);
             final Integer third = pool.acquire(null);
             Assert.assertEquals(2, third.intValue());
             pool.release(third);
@@ -66,7 +66,7 @@ public class BatchExecutionPoolTest {
             Assert.assertEquals(3, pool.acquire(null).intValue());
             pool.release(2);
             pool.release(3);
-            Assert.assertEquals(Set.of(1, 3), discarded);
+            Assert.assertEquals(Set.of(0, 1, 3), discarded);
         }
         Assert.assertEquals(Set.of(0, 1, 2, 3), discarded);
     }

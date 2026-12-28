@@ -812,6 +812,9 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
             }
             select.close();
         }
+        if (!circuitBreaker.isTimerSet()) {
+            circuitBreaker.resetTimer();
+        }
         portal.compileNewSQL(sql, engine, sqlExecutionContext, taiPool, false);
     }
 
@@ -1252,6 +1255,9 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
         }
 
         if (cachedStatus != CACHE_HIT_INSERT_VALID && cachedStatus != CACHE_HIT_SELECT_VALID) {
+            if (!circuitBreaker.isTimerSet()) {
+                circuitBreaker.resetTimer();
+            }
             // When parameter types are not supplied we will assume that the types are STRING
             // this is done by default, when CairoEngine compiles the SQL text. Assuming we're
             // compiling the SQL from scratch.
@@ -1297,6 +1303,9 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
             throw msgKaput().put("invalid UTF8 bytes in parse query");
         }
         sqlExecutionContext.initNow();
+        if (!circuitBreaker.isTimerSet()) {
+            circuitBreaker.resetTimer();
+        }
         CharSequence activeSqlText = sqlTextCharacterStore.toImmutable();
         try (SqlCompiler compiler = engine.getSqlCompiler()) {
             compiler.compileBatch(activeSqlText, sqlExecutionContext, batchCallback);
@@ -1507,11 +1516,10 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
 
     private void prepareForNewQuery() {
         LOG.debug().$("prepare for new query").$();
-        // Bound the cancel sentinel to a single query: a cancel for a prior, already-finished query
-        // can leave powerUpTime == MIN_VALUE on this reused per-connection breaker, and the guarded
-        // per-query resets do not clear it. prepareForNewQuery() runs once before each query (every
-        // Sync, both protocols), at which point any sentinel belongs to a finished query.
-        circuitBreaker.clearCancelSentinel();
+        // Reset the connection breaker between queries so neither a prior cancel sentinel
+        // (powerUpTime == MIN_VALUE) nor a stale start timestamp from an idle connection
+        // can prematurely trip the next query during compilation (e.g. PIVOT IN subqueries).
+        circuitBreaker.unsetTimer();
         Misc.clear(bindVariableService);
         freezeRecvBuffer = false;
         sqlExecutionContext.setCacheHit(false);

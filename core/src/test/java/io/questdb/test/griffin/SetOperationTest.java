@@ -26,6 +26,7 @@ package io.questdb.test.griffin;
 
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.TextPlanSink;
@@ -322,14 +323,7 @@ public class SetOperationTest extends AbstractCairoTest {
                         1970-01-01T00:00:00.000004Z	5.0	a
                         1970-01-01T00:00:00.000005Z	6.0	a
                         """);
-                try (RecordCursorFactory factory = compile(sql)) {
-                    final TextPlanSink plan = new TextPlanSink();
-                    plan.of(factory, sqlExecutionContext);
-                    TestUtils.assertContains(plan.getSink(), "Union All Merge");
-                    TestUtils.assertContains(plan.getSink(), "branches: 3");
-                    Assert.assertFalse(plan.getSink().toString(), plan.getSink().toString().contains("sort"));
-                    Assert.assertFalse(plan.getSink().toString(), plan.getSink().toString().contains("Sort"));
-                }
+                assertMergePlan(sql, 3);
             }
             {
                 final String direction = "DESC";
@@ -344,14 +338,7 @@ public class SetOperationTest extends AbstractCairoTest {
                         1970-01-01T00:00:00.000001Z	2.0	a
                         1970-01-01T00:00:00.000000Z	1.0	b
                         """);
-                try (RecordCursorFactory factory = compile(sql)) {
-                    final TextPlanSink plan = new TextPlanSink();
-                    plan.of(factory, sqlExecutionContext);
-                    TestUtils.assertContains(plan.getSink(), "Union All Merge");
-                    TestUtils.assertContains(plan.getSink(), "branches: 3");
-                    Assert.assertFalse(plan.getSink().toString(), plan.getSink().toString().contains("sort"));
-                    Assert.assertFalse(plan.getSink().toString(), plan.getSink().toString().contains("Sort"));
-                }
+                assertMergePlan(sql, 3);
             }
         });
     }
@@ -373,7 +360,7 @@ public class SetOperationTest extends AbstractCairoTest {
                     1970-01-01T00:00:00.000001Z	2
                     1970-01-01T00:00:00.000000Z	1
                     """);
-            assertPlan(limited, "Encode sort", "Union All Merge");
+            assertPlan(limited, "Encode sort", "Union All Merge", "Sort", "Merge Union All");
             final String widened = "SELECT * FROM (SELECT ts,id FROM lp_set_a"
                     + " UNION ALL SELECT ts,id FROM lp_set_ns) ORDER BY ts";
             assertRowsOnly(widened, """
@@ -382,7 +369,7 @@ public class SetOperationTest extends AbstractCairoTest {
                     1970-01-01T00:00:00.000002000Z	3
                     1970-01-01T00:00:00.000004000Z	5
                     """);
-            assertPlan(widened, "Encode sort", "Union All Merge");
+            assertPlan(widened, "Encode sort", "Union All Merge", "Sort", "Merge Union All");
             final String extraKey = "SELECT * FROM (SELECT ts,id FROM lp_set_a"
                     + " UNION ALL SELECT ts,id FROM lp_set_b) ORDER BY ts,id";
             assertRowsOnly(extraKey, """
@@ -392,7 +379,7 @@ public class SetOperationTest extends AbstractCairoTest {
                     1970-01-01T00:00:00.000003Z	4
                     1970-01-01T00:00:00.000004Z	5
                     """);
-            assertPlan(extraKey, "Encode sort", "Union All Merge");
+            assertPlan(extraKey, "Encode sort", "Union All Merge", "Sort", "Merge Union All");
         });
     }
 
@@ -419,7 +406,10 @@ public class SetOperationTest extends AbstractCairoTest {
             try (retained) {
                 final TextPlanSink plan = new TextPlanSink();
                 plan.of(retained, sqlExecutionContext);
-                TestUtils.assertContains(plan.getSink(), "Union All Merge");
+                TestUtils.assertContains(
+                        plan.getSink(),
+                        sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH ? "Merge Union All" : "Union All Merge"
+                );
                 assertFactory(retained).withContext(sqlExecutionContext).inferTimestamp().inferRandomAccess().sizeMayVary().returns("""
                         ts	s
                         1970-01-01T00:00:00.000000Z	b
@@ -916,12 +906,50 @@ public class SetOperationTest extends AbstractCairoTest {
         }
     }
 
-    private void assertPlan(String sql, String present, String absent) throws SqlException {
-        try (RecordCursorFactory factory = compile(sql)) {
-            final TextPlanSink plan = new TextPlanSink();
-            plan.of(factory, sqlExecutionContext);
-            TestUtils.assertContains(plan.getSink(), present);
-            Assert.assertFalse(plan.getSink().toString(), plan.getSink().toString().contains(absent));
+    private void assertMergePlan(String sql, int branches) throws SqlException {
+        final QueryEngine previous = sqlExecutionContext.getQueryEngine();
+        try {
+            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+            try (RecordCursorFactory factory = compile(sql)) {
+                final TextPlanSink plan = new TextPlanSink();
+                plan.of(factory, sqlExecutionContext);
+                TestUtils.assertContains(plan.getSink(), "Union All Merge");
+                TestUtils.assertContains(plan.getSink(), "branches: " + branches);
+                Assert.assertFalse(plan.getSink().toString(), plan.getSink().toString().contains("sort"));
+                Assert.assertFalse(plan.getSink().toString(), plan.getSink().toString().contains("Sort"));
+            }
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            try (RecordCursorFactory factory = compile(sql)) {
+                final TextPlanSink plan = new TextPlanSink();
+                plan.of(factory, sqlExecutionContext);
+                TestUtils.assertContains(plan.getSink(), "Merge Union All");
+                Assert.assertFalse(plan.getSink().toString(), plan.getSink().toString().contains("sort"));
+                Assert.assertFalse(plan.getSink().toString(), plan.getSink().toString().contains("Sort"));
+            }
+        } finally {
+            sqlExecutionContext.setQueryEngine(previous);
+        }
+    }
+
+    private void assertPlan(String sql, String legacyPresent, String legacyAbsent, String batchPresent, String batchAbsent) throws SqlException {
+        final QueryEngine previous = sqlExecutionContext.getQueryEngine();
+        try {
+            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+            try (RecordCursorFactory factory = compile(sql)) {
+                final TextPlanSink plan = new TextPlanSink();
+                plan.of(factory, sqlExecutionContext);
+                TestUtils.assertContains(plan.getSink(), legacyPresent);
+                Assert.assertFalse(plan.getSink().toString(), plan.getSink().toString().contains(legacyAbsent));
+            }
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            try (RecordCursorFactory factory = compile(sql)) {
+                final TextPlanSink plan = new TextPlanSink();
+                plan.of(factory, sqlExecutionContext);
+                TestUtils.assertContains(plan.getSink(), batchPresent);
+                Assert.assertFalse(plan.getSink().toString(), plan.getSink().toString().contains(batchAbsent));
+            }
+        } finally {
+            sqlExecutionContext.setQueryEngine(previous);
         }
     }
 

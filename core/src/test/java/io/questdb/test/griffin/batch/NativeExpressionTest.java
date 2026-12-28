@@ -30,13 +30,28 @@ import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.FunctionFactoryDescriptor;
+import io.questdb.griffin.FunctionInstantiator;
 import io.questdb.griffin.FunctionResolver;
 import io.questdb.griffin.ScalarLowering;
 import io.questdb.griffin.SqlException;
-import io.questdb.griffin.batch.NativeProgramWriter;
+import io.questdb.griffin.batch.expr.NativeProgramWriter;
 import io.questdb.griffin.batch.kernel.NativeExpressions;
+import io.questdb.griffin.batch.kernel.NativePipelines;
+import io.questdb.griffin.batch.kernel.NativeRowBatch;
+import io.questdb.griffin.engine.functions.conditional.CaseFunctionFactory;
+import io.questdb.griffin.engine.functions.constants.BooleanConstant;
+import io.questdb.griffin.engine.functions.constants.ByteConstant;
+import io.questdb.griffin.engine.functions.constants.CharConstant;
+import io.questdb.griffin.engine.functions.constants.ConstantFunction;
+import io.questdb.griffin.engine.functions.constants.DateConstant;
+import io.questdb.griffin.engine.functions.constants.DoubleConstant;
+import io.questdb.griffin.engine.functions.constants.FloatConstant;
+import io.questdb.griffin.engine.functions.constants.IPv4Constant;
 import io.questdb.griffin.engine.functions.constants.IntConstant;
+import io.questdb.griffin.engine.functions.constants.LongConstant;
 import io.questdb.griffin.engine.functions.constants.NullConstant;
+import io.questdb.griffin.engine.functions.constants.ShortConstant;
+import io.questdb.griffin.engine.functions.constants.TimestampConstant;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.MemoryTag;
@@ -89,10 +104,14 @@ public class NativeExpressionTest extends AbstractCairoTest {
     @Test
     public void testDescriptorLayoutsMatchRust() {
         Assert.assertEquals(NativeExpressions.COLUMN_DESC_SIZE, NativeExpressions.columnDescSize());
+        Assert.assertEquals(NativeExpressions.LOOKUP_DESC_SIZE, NativeExpressions.lookupDescSize());
         Assert.assertEquals(NativeExpressions.OUTPUT_DESC_SIZE, NativeExpressions.outputDescSize());
         Assert.assertEquals(NativeExpressions.CELL_ERROR_SIZE, NativeExpressions.cellErrorSize());
+        Assert.assertEquals(NativeExpressions.SLOT_DESC_SIZE, NativeExpressions.slotDescSize());
         Assert.assertEquals(NativeExpressions.SYMBOLS_DESC_SIZE, NativeExpressions.symbolsDescSize());
         Assert.assertEquals(NativeExpressions.VALUES_DESC_SIZE, NativeExpressions.valuesDescSize());
+        Assert.assertEquals(NativeRowBatch.DESC_SIZE, NativeRowBatch.descSize());
+        Assert.assertEquals(NativePipelines.STEP_SIZE, NativePipelines.stepSize());
     }
 
     @Test
@@ -132,6 +151,53 @@ public class NativeExpressionTest extends AbstractCairoTest {
     }
 
     /**
+     * Evaluates every ported overload where the engine takes another way to its rows than for columns read as a whole, and
+     * compares them with the scalar function all the same: with an argument that is a constant of the program, and under
+     * a CASE, which reads the call on the rows that choose it. No row that leaves the call out fails.
+     */
+    @Test
+    public void testEveryPortedOverloadWithConstantsAndUnderAChoice() throws Exception {
+        assertMemoryLeak(() -> {
+            final Set<String> compared = new TreeSet<>();
+            final long[] counts = new long[3];
+            try (NativeProgramWriter writer = new NativeProgramWriter()) {
+                final ObjList<FunctionFactoryDescriptor> overloads = fixedWidthOverloads();
+                for (int i = 0, n = overloads.size(); i < n; i++) {
+                    final FunctionFactoryDescriptor overload = overloads.getQuick(i);
+                    final int[] types = argumentTypes(overload);
+                    if (types.length == 0 || !supports(writer, overload, types)) {
+                        continue;
+                    }
+                    final String label = label(overload, types);
+                    final int type;
+                    try (Function scalar = scalarOf(overload, types)) {
+                        type = scalar.getType();
+                        if (!isPrimitive(type)) {
+                            continue;
+                        }
+                    }
+                    for (int at = 0; at < types.length; at++) {
+                        final int constantCount = compareConstants(writer, overload, types, label, at, counts);
+                        Assert.assertTrue(label + " has no constant " + at, constantCount > 0 || types.length == 1);
+                    }
+                    try (Function choice = choiceOf(overload, types)) {
+                        // the call evaluates at every row, or only at those that choose it, many or few
+                        for (boolean isApart : new boolean[]{false, true}) {
+                            compareChosen(writer, overload, types, type, choice, label, isApart, new long[]{0, 1}, counts);
+                            compareChosen(writer, overload, types, type, choice, label, isApart, new long[]{0, 0, 0, 0, 0, 0, 0, 0, 0, 1}, counts);
+                        }
+                    }
+                    compared.add(overload.getScalarLowering().name());
+                }
+            }
+            final Set<String> missing = new TreeSet<>(REQUIRED);
+            missing.removeAll(compared);
+            Assert.assertEquals("operations not compared", Set.of(), missing);
+            Assert.assertTrue("failed rows " + counts[2], counts[2] > 0);
+        });
+    }
+
+    /**
      * Passes every argument of every ported overload as a column of each fixed-width type the binder converts to the
      * declared type, and compares the rows with the scalar function, which reads the argument through the getter of
      * its declared type. Fails on a conversion the engine rejects.
@@ -162,6 +228,19 @@ public class NativeExpressionTest extends AbstractCairoTest {
                         if (isDeclared || !isBindable(types, declared)) {
                             continue;
                         }
+                        if (declared.length == 2
+                                && ColumnType.isTimestamp(declared[0])
+                                && ColumnType.isTimestamp(declared[1])
+                                && !ColumnType.isTimestamp(ColumnType.getHigherPrecisionTimestampType(
+                                ColumnType.getTimestampType(types[0]),
+                                ColumnType.getTimestampType(types[1])))) {
+                            continue;
+                        }
+                        if ((overload.getScalarLowering() == ScalarLowering.Operation.ADD_TIMESTAMP_LONG
+                                || overload.getScalarLowering() == ScalarLowering.Operation.SUB_TIMESTAMP_LONG)
+                                && !ColumnType.isTimestamp(ColumnType.getTimestampType(types[0]))) {
+                            continue;
+                        }
                         try (Function scalar = scalarOf(overload, types)) {
                             if (scalar == null || !isPrimitive(scalar.getType()) || !readsEveryRow(scalar, types)) {
                                 continue;
@@ -183,41 +262,54 @@ public class NativeExpressionTest extends AbstractCairoTest {
     }
 
     /**
-     * COALESCE takes any number of values: compares it over every pair of fixed-width types, and over three values of
-     * each type, where past two values a FLOAT or DOUBLE that is not finite reads as NULL.
+     * COALESCE, GREATEST and LEAST take any number of values: compares each over every pair of fixed-width types, and over
+     * three values of each type, where past two values a FLOAT or DOUBLE that is not finite reads as NULL.
      */
     @Test
-    public void testCoalesceAgainstScalarFactory() throws Exception {
+    public void testChoicesAgainstScalarFactory() throws Exception {
         assertMemoryLeak(() -> {
-            FunctionFactoryDescriptor coalesce = null;
             final ObjList<FunctionFactoryDescriptor> all = new ObjList<>();
             engine.getFunctionFactoryCache().getFactories().forEach((name, list) -> all.addAll(list));
+            final ObjList<FunctionFactoryDescriptor> choices = new ObjList<>();
             for (int i = 0, n = all.size(); i < n; i++) {
-                if (all.getQuick(i).getScalarLowering() == ScalarLowering.Operation.COALESCE) {
-                    coalesce = all.getQuick(i);
+                final ScalarLowering.Operation operation = all.getQuick(i).getScalarLowering();
+                if (operation == ScalarLowering.Operation.COALESCE || isExtreme(operation)) {
+                    choices.add(all.getQuick(i));
                 }
             }
-            Assert.assertNotNull(coalesce);
-            final long[] counts = new long[3];
-            final Set<String> rejected = new TreeSet<>();
+            Assert.assertEquals(3, choices.size());
             try (NativeProgramWriter writer = new NativeProgramWriter()) {
-                for (int left : CANDIDATES) {
-                    for (int right : CANDIDATES) {
-                        compareCoalesce(writer, coalesce, new int[]{left, right}, counts, rejected);
+                for (int i = 0; i < choices.size(); i++) {
+                    final FunctionFactoryDescriptor choice = choices.getQuick(i);
+                    final long[] counts = new long[3];
+                    final Set<String> rejected = new TreeSet<>();
+                    for (int left : CANDIDATES) {
+                        for (int right : CANDIDATES) {
+                            // the one pair that differs on purpose, see NativeTimeExpressionTest#testExtremesOfDatesOutOfRange
+                            final boolean isDateOfNanos = left == ColumnType.DATE && right == ColumnType.TIMESTAMP_NANO
+                                    || left == ColumnType.TIMESTAMP_NANO && right == ColumnType.DATE;
+                            if (!isDateOfNanos || !isExtreme(choice.getScalarLowering())) {
+                                compareChoice(writer, choice, new int[]{left, right}, counts, rejected);
+                            }
+                        }
+                        compareChoice(writer, choice, new int[]{left, left, left}, counts, rejected);
                     }
-                    compareCoalesce(writer, coalesce, new int[]{left, left, left}, counts, rejected);
+                    final String name = choice.getScalarLowering().name();
+                    Assert.assertEquals(name + " of these types", Set.of(), rejected);
+                    // every pair and triple of one type, and the pairs whose types fold into one; GREATEST and LEAST take
+                    // no BOOLEAN, CHAR or IPv4
+                    final int typeCount = isExtreme(choice.getScalarLowering()) ? CANDIDATES.length - 3 : CANDIDATES.length;
+                    Assert.assertTrue("compared " + name + " variants " + counts[0], counts[0] >= 2L * typeCount);
                 }
             }
-            Assert.assertEquals("COALESCE of these types", Set.of(), rejected);
-            // every pair of one type, and the pairs whose types fold into one
-            Assert.assertTrue("compared COALESCE variants " + counts[0], counts[0] >= 2 * CANDIDATES.length);
         });
     }
 
     /**
      * Rounds DOUBLE values, ties and long fractions included, to every scale in and around the range each rounding
      * takes, NULL and the extremes of INT included: as a column, and as a constant, which the scalar factory folds into
-     * a NULL constant, the rounding to an integer or a rounding of a fixed scale.
+     * a NULL constant, the rounding to an integer or a rounding of a fixed scale. A CHAR constant is the scale its digit
+     * spells.
      */
     @Test
     public void testRoundToEveryScale() throws Exception {
@@ -256,12 +348,15 @@ public class NativeExpressionTest extends AbstractCairoTest {
                     for (long scale : scales) {
                         compareConstantScale(writer, overload, values, IntConstant.newInstance((int) scale), counts);
                     }
+                    for (char digit = '0'; digit <= '9'; digit++) {
+                        compareConstantScale(writer, overload, values, CharConstant.newInstance(digit), counts);
+                    }
                     compareConstantScale(writer, overload, values, NullConstant.NULL, counts);
                     seen.add(name);
                 }
             }
             Assert.assertEquals(ROUNDING, seen);
-            Assert.assertTrue("compared rounding variants " + counts[0], counts[0] >= ROUNDING.size() * (scales.length + 2L));
+            Assert.assertTrue("compared rounding variants " + counts[0], counts[0] >= ROUNDING.size() * (scales.length + 12L));
         });
     }
 
@@ -277,7 +372,7 @@ public class NativeExpressionTest extends AbstractCairoTest {
         final String name = overload.getScalarLowering().name();
         final int scaleType = scale.getType();
         final boolean isNull = ColumnType.tagOf(scaleType) == ColumnType.NULL;
-        final long bits = isNull ? 0 : scale.getInt(null);
+        final long bits = isNull ? 0 : ColumnType.isChar(scaleType) ? scale.getChar(null) : scale.getInt(null);
         final String label = name + " (DOUBLE, " + ColumnType.nameOf(scaleType) + " constant " + (isNull ? "NULL" : bits) + ")";
         // the factory takes over the scale
         try (Function scalar = overload.getFactory().newInstance(0, args, positions, configuration, sqlExecutionContext)) {
@@ -291,18 +386,126 @@ public class NativeExpressionTest extends AbstractCairoTest {
         }
     }
 
-    private static void compareCoalesce(NativeProgramWriter writer, FunctionFactoryDescriptor coalesce, int[] types, long[] counts,
-                                        Set<String> rejected) {
-        try (Function scalar = scalarOf(coalesce, types)) {
+    /**
+     * Compares the overload under a CASE that chooses it where one more argument, a BOOLEAN of {@code flags}, is true, with
+     * the CASE of the scalar functions. With {@code isApart} another condition makes it too much work to evaluate
+     * everything at every row.
+     */
+    private static void compareChosen(NativeProgramWriter writer, FunctionFactoryDescriptor overload, int[] types, int callType, Function choice,
+                                      String label, boolean isApart, long[] flags, long[] counts) {
+        final int arity = types.length;
+        final int resultType = choice.getType();
+        final int[] allTypes = Arrays.copyOf(types, arity + 1);
+        allTypes[arity] = ColumnType.BOOLEAN;
+        final long[][] values = new long[arity + 1][];
+        for (int i = 0; i < arity; i++) {
+            values[i] = values(types[i]);
+        }
+        values[arity] = flags;
+        writer.clear();
+        writer.argument(writer.column(arity, ColumnType.BOOLEAN), ColumnType.BOOLEAN);
+        final int[] args = new int[arity];
+        for (int i = 0; i < arity; i++) {
+            args[i] = writer.column(i, types[i]);
+        }
+        writer.argument(call(writer, overload, types, args, callType), resultType);
+        if (isApart) {
+            int condition = writer.column(arity, ColumnType.BOOLEAN);
+            for (int i = 0; i < 11; i++) {
+                writer.argument(condition, ColumnType.BOOLEAN);
+                condition = writer.call("NOT", 0, ColumnType.BOOLEAN, 1);
+            }
+            writer.argument(condition, ColumnType.BOOLEAN);
+            writer.argument(writer.constant(resultType, nullBits(resultType), 0), resultType);
+        }
+        writer.root(writer.call("CASE", 0, resultType, isApart ? 4 : 2));
+        final long program = NativeExpressions.createProgram(Unsafe.getNativeAllocator(MemoryTag.NATIVE_DEFAULT), writer.program(), writer.size());
+        run(program, allTypes, values, choice, label + (isApart ? " chosen apart of " : " chosen of ") + flags.length, false, counts);
+    }
+
+    private static void compareChoice(NativeProgramWriter writer, FunctionFactoryDescriptor choice, int[] types, long[] counts,
+                                      Set<String> rejected) {
+        try (Function scalar = scalarOf(choice, types)) {
             // the scalar factory rejects types that fold into no common type
             if (scalar == null || !isPrimitive(scalar.getType())) {
                 return;
             }
-            final String label = label(coalesce, types);
-            if (compare(writer, coalesce, types, scalar, label, true, counts) == Outcome.REJECTED) {
+            final String label = label(choice, types);
+            if (compare(writer, choice, types, scalar, label, true, counts) == Outcome.REJECTED) {
                 rejected.add(label);
             }
         }
+    }
+
+    /** {@code CASE WHEN flag THEN f(..) END} of the scalar functions, where the flag is the column after those of f. */
+    private static Function choiceOf(FunctionFactoryDescriptor overload, int[] types) throws SqlException {
+        final ObjList<Function> args = new ObjList<>();
+        args.add(FunctionResolver.createColumn(0, types.length, ColumnType.BOOLEAN, false));
+        args.add(scalarOf(overload, types));
+        final IntList positions = new IntList();
+        positions.add(0);
+        positions.add(0);
+        return new CaseFunctionFactory().newInstance(0, args, positions, configuration, sqlExecutionContext);
+    }
+
+    /**
+     * Compares the overload with argument {@code at} as a constant, for each of its values, and the others as columns. The
+     * scalar factory gets the constant too, which some of them read as they build their function.
+     */
+    private static int compareConstants(NativeProgramWriter writer, FunctionFactoryDescriptor overload, int[] types, String label, int at,
+                                        long[] counts) {
+        final int arity = types.length;
+        final long[][] values = new long[arity][];
+        for (int i = 0; i < arity; i++) {
+            values[i] = values(types[i]);
+        }
+        final int[] fixed = new int[arity];
+        final int[] args = new int[arity];
+        int constantCount = 0;
+        for (int k = 0; k < values[at].length; k++) {
+            Arrays.fill(fixed, -1);
+            fixed[at] = k;
+            try (Function scalar = scalarOf(overload, types, at, values[at][k])) {
+                // the binder folds the calls that the factory folds, see FunctionFactory.getConstness()
+                if (scalar == null || scalar instanceof ConstantFunction || !isPrimitive(scalar.getType())) {
+                    continue;
+                }
+                writer.clear();
+                for (int i = 0; i < arity; i++) {
+                    args[i] = i == at ? writer.constant(types[i], values[i][k], 0) : writer.column(i, types[i]);
+                }
+                writer.root(call(writer, overload, types, args, scalar.getType()));
+                final long program = NativeExpressions.createProgram(Unsafe.getNativeAllocator(MemoryTag.NATIVE_DEFAULT), writer.program(), writer.size());
+                long state = 0;
+                try {
+                    state = NativeExpressions.createState(program, Unsafe.getNativeAllocator(MemoryTag.NATIVE_DEFAULT));
+                    evaluate(state, types, values, fixed, false, scalar, label + " constant", counts);
+                    constantCount++;
+                } finally {
+                    NativeExpressions.destroyState(state);
+                    NativeExpressions.destroyProgram(program);
+                }
+            }
+        }
+        return constantCount;
+    }
+
+    /** The constant of {@code type} that a column of the type reads for {@code bits}, as {@link FunctionInstantiator} builds it. */
+    private static Function constantOf(int type, long bits) {
+        return switch (ColumnType.tagOf(type)) {
+            case ColumnType.BOOLEAN -> BooleanConstant.of(bits == 1);
+            case ColumnType.BYTE -> ByteConstant.newInstance((byte) bits);
+            case ColumnType.SHORT -> ShortConstant.newInstance((short) bits);
+            case ColumnType.CHAR -> CharConstant.newInstance((char) bits);
+            case ColumnType.INT -> IntConstant.newInstance((int) bits);
+            case ColumnType.LONG -> LongConstant.newInstance(bits);
+            case ColumnType.DATE -> DateConstant.newInstance(bits);
+            case ColumnType.TIMESTAMP -> TimestampConstant.newInstance(bits, type);
+            case ColumnType.FLOAT -> new FloatConstant(Float.intBitsToFloat((int) bits));
+            case ColumnType.DOUBLE -> new DoubleConstant(Double.longBitsToDouble(bits));
+            case ColumnType.IPv4 -> IPv4Constant.newInstance((int) bits);
+            default -> throw new AssertionError(ColumnType.nameOf(type));
+        };
     }
 
     private static int[] argumentTypes(FunctionFactoryDescriptor overload) {
@@ -312,6 +515,11 @@ public class NativeExpressionTest extends AbstractCairoTest {
             types[i] = overload.getArgType(i);
         }
         return types;
+    }
+
+    /** Whether the operation is GREATEST or LEAST. */
+    private static boolean isExtreme(ScalarLowering.Operation operation) {
+        return operation == ScalarLowering.Operation.GREATEST || operation == ScalarLowering.Operation.LEAST;
     }
 
     /** The registered overloads of an operation over fixed-width arguments. */
@@ -337,6 +545,17 @@ public class NativeExpressionTest extends AbstractCairoTest {
             sink.append(i > 0 ? ", " : "").append(ColumnType.nameOf(types[i]));
         }
         return sink.append(')').toString();
+    }
+
+    /** The call of the overload over the instructions {@code args}, which returns its own. */
+    private static int call(NativeProgramWriter writer, FunctionFactoryDescriptor overload, int[] declared, int[] args, int resultType) {
+        // the arguments in the order of the operation
+        final boolean isSwapped = overload.isSwapped() && args.length == 2;
+        for (int i = 0; i < args.length; i++) {
+            final int at = isSwapped ? 1 - i : i;
+            writer.argument(args[at], declared[at]);
+        }
+        return writer.call(overload.getScalarLowering().name(), overload.isNegated() ? NativeExpressions.FLAG_NEGATED : 0, resultType, args.length);
     }
 
     /** Whether the binder passes arguments of {@code types} to an overload of {@code declared} types. */
@@ -394,15 +613,11 @@ public class NativeExpressionTest extends AbstractCairoTest {
 
     /** The engine's program of the overload over columns of {@code types}, or 0 when it rejects it. */
     private static long program(NativeProgramWriter writer, FunctionFactoryDescriptor overload, int[] declared, int[] types, int resultType) {
-        final int arity = declared.length;
-        // the arguments in the order of the operation
-        final boolean isSwapped = overload.isSwapped() && arity == 2;
-        for (int i = 0; i < arity; i++) {
-            final int at = isSwapped ? 1 - i : i;
-            writer.argument(writer.column(at, types[at]), declared[at]);
+        final int[] args = new int[declared.length];
+        for (int i = 0; i < args.length; i++) {
+            args[i] = writer.column(i, types[i]);
         }
-        writer.root(writer.call(overload.getScalarLowering().name(), overload.isNegated() ? NativeExpressions.FLAG_NEGATED : 0,
-                resultType, arity));
+        writer.root(call(writer, overload, declared, args, resultType));
         try {
             return NativeExpressions.createProgram(Unsafe.getNativeAllocator(MemoryTag.NATIVE_DEFAULT), writer.program(), writer.size());
         } catch (CairoException e) {
@@ -704,15 +919,21 @@ public class NativeExpressionTest extends AbstractCairoTest {
      * CAST's second argument, its target type, is a column of the type.
      */
     private static Function scalarOf(FunctionFactoryDescriptor overload, int[] types) {
+        return scalarOf(overload, types, -1, 0);
+    }
+
+    /** As {@link #scalarOf(FunctionFactoryDescriptor, int[])}, with argument {@code constantAt}, unless it is -1, the constant {@code bits}. */
+    private static Function scalarOf(FunctionFactoryDescriptor overload, int[] types, int constantAt, long bits) {
         final ObjList<Function> args = new ObjList<>();
         final IntList positions = new IntList();
         try {
             for (int i = 0, n = isVariadic(overload) ? types.length : overload.getSigArgCount(); i < n; i++) {
-                args.add(FunctionResolver.createColumn(i, i, i < types.length ? types[i] : overload.getArgType(i), false));
+                args.add(i == constantAt ? constantOf(types[i], bits)
+                        : FunctionResolver.createColumn(i, i, i < types.length ? types[i] : overload.getArgType(i), false));
                 positions.add(i);
             }
             return overload.getFactory().newInstance(0, args, positions, configuration, sqlExecutionContext);
-        } catch (SqlException | RuntimeException | AssertionError e) {
+        } catch (SqlException | RuntimeException e) {
             // the factory takes no arguments of these types, which the binder never passes it
             return null;
         }
@@ -779,7 +1000,8 @@ public class NativeExpressionTest extends AbstractCairoTest {
     }
 
     private static class ScalarRow implements Record {
-        private final long[] values = new long[3];
+        // those of the function, and the flag that chooses it
+        private final long[] values = new long[4];
 
         @Override
         public boolean getBool(int col) {

@@ -254,9 +254,9 @@ public class StorageOrderTest extends AbstractCairoTest {
                     x\t100\t800
                     y\t50\t899
                     """;
-            assertSorted("SELECT s, a, b FROM ix WHERE s IN ('x', 'y') ORDER BY a DESC", true, xyDescending);
-            // each key's rows come backward, in the order requested, and a top K merges them
-            assertSorted("SELECT s, a, b FROM ix WHERE s IN ('x', 'y') ORDER BY a DESC LIMIT 3", true, """
+            // the batch engine merges the rows of several keys backward too, legacy sorts them
+            assertSortedOnLegacyAlone("SELECT s, a, b FROM ix WHERE s IN ('x', 'y') ORDER BY a DESC", xyDescending);
+            assertSortedOnLegacyAlone("SELECT s, a, b FROM ix WHERE s IN ('x', 'y') ORDER BY a DESC LIMIT 3", """
                     s\ta\tb
                     x\t500\t0
                     y\t450\t99
@@ -321,7 +321,8 @@ public class StorageOrderTest extends AbstractCairoTest {
                     """);
             // the merged rows of several keys come in no order of the keys against the stored order
             assertSorted("SELECT s, a, b FROM ix WHERE s IN ('x', 'y') ORDER BY b DESC, a", true, xy);
-            assertSorted("SELECT s, a, b FROM ix WHERE s IN ('x', 'z') AND a = 100 ORDER BY b", true, """
+            // b falls among the rows of one a, which the batch engine reads backward
+            assertSortedOnLegacyAlone("SELECT s, a, b FROM ix WHERE s IN ('x', 'z') AND a = 100 ORDER BY b", """
                     s\ta\tb
                     z\t100\t799
                     x\t100\t800
@@ -554,7 +555,10 @@ public class StorageOrderTest extends AbstractCairoTest {
                     3\ta\t2024-01-03T00:00:00.000000Z\t2024-02-03T00:00:00.000000Z
                     1\ta\t2024-01-01T00:00:00.000000Z\t2024-02-01T00:00:00.000000Z
                     """);
-            assertQuery(byTs2).assertsPlanContaining("Index backward scan on: s");
+            assertQuery(byTs2)
+                    .withBatchPlanContaining("Frame Scan", "order: ts desc", "output ordered by ts2 desc")
+                    .withBatchPlanNotContaining("Sort", "Top K")
+                    .assertsPlanContaining("Index backward scan on: s");
         });
     }
 
@@ -597,6 +601,92 @@ public class StorageOrderTest extends AbstractCairoTest {
                     b\t4
                     """);
             assertSorted("SELECT s, x FROM ti WHERE ts IN '2024-01-01' ORDER BY s, ts, x", true, byTs);
+        });
+    }
+
+    @Test
+    public void testBatchBackwardMultiKeyOnlyFlipsDesignatedTimestamp() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE ks_nots (id INT, k INT, a INT)");
+            execute("""
+                    INSERT INTO ks_nots VALUES
+                        (1, 1, 1),
+                        (2, 1, 1),
+                        (3, 1, 2),
+                        (4, 2, 1),
+                        (5, 2, 1),
+                        (6, 2, 2)
+                    """);
+            execute("CREATE TABLE ks_ts (id INT, k INT, a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO ks_ts VALUES
+                        (1, 1, 1, '2024-01-01T00:00:00.000000Z'),
+                        (2, 1, 1, '2024-01-01T00:00:00.000000Z'),
+                        (3, 2, 1, '2024-01-01T00:00:00.000000Z'),
+                        (4, 2, 1, '2024-01-01T00:00:00.000000Z'),
+                        (5, 1, 2, '2024-01-02T00:00:00.000000Z'),
+                        (6, 1, 1, '2024-01-02T00:00:00.000000Z'),
+                        (7, 1, 1, '2024-01-02T00:00:00.000000Z')
+                    """);
+            engine.setStorageOrderOverride((token, table, order) -> {
+                if (token.getTableName().equals("ks_nots")) {
+                    order.clear();
+                    order.add(table.getColumnIndex("k"), false);
+                    order.setGlobal(true);
+                } else if (token.getTableName().equals("ks_ts")) {
+                    order.clear();
+                    order.add(table.getColumnIndex("ts"), false);
+                    order.add(table.getColumnIndex("k"), false);
+                    order.setGlobal(true);
+                }
+            });
+            try {
+                // Non-designated StorageOrder leading key k DESC, a MUST NOT flip backward on BATCH (preserving LEGACY ties).
+                final String byNonDesignated = "SELECT id, k, a FROM ks_nots ORDER BY k DESC, a";
+                final String nonDesignatedBatchPlan = plan(byNonDesignated, QueryEngine.BATCH);
+                Assert.assertFalse(nonDesignatedBatchPlan, nonDesignatedBatchPlan.contains("order: k desc"));
+                assertRows(assertQuery(byNonDesignated), """
+                        id\tk\ta
+                        4\t2\t1
+                        5\t2\t1
+                        6\t2\t2
+                        1\t1\t1
+                        2\t1\t1
+                        3\t1\t2
+                        """);
+
+                // Pinning ts exposes non-designated stored key k: k DESC, a MUST NOT flip backward on BATCH either.
+                final String byPinnedNonDesignated = "SELECT id, k, a, ts FROM ks_ts WHERE ts = '2024-01-01T00:00:00.000000Z' ORDER BY k DESC, a";
+                final String pinnedNonDesignatedBatchPlan = plan(byPinnedNonDesignated, QueryEngine.BATCH);
+                Assert.assertFalse(pinnedNonDesignatedBatchPlan, pinnedNonDesignatedBatchPlan.contains("order: k desc"));
+                Assert.assertFalse(pinnedNonDesignatedBatchPlan, pinnedNonDesignatedBatchPlan.contains("order: ts desc"));
+                assertRows(assertQuery(byPinnedNonDesignated), """
+                        id\tk\ta\tts
+                        3\t2\t1\t2024-01-01T00:00:00.000000Z
+                        4\t2\t1\t2024-01-01T00:00:00.000000Z
+                        1\t1\t1\t2024-01-01T00:00:00.000000Z
+                        2\t1\t1\t2024-01-01T00:00:00.000000Z
+                        """);
+
+                // Designated timestamp ts DESC, a flips backward on BATCH and matches LEGACY tie order on (ts, a).
+                final String byDesignated = "SELECT id, k, a, ts FROM ks_ts ORDER BY ts DESC, a";
+                final String designatedLegacyPlan = plan(byDesignated, QueryEngine.LEGACY);
+                final String designatedBatchPlan = plan(byDesignated, QueryEngine.BATCH);
+                Assert.assertTrue(designatedLegacyPlan, designatedLegacyPlan.contains("Frame forward scan"));
+                Assert.assertTrue(designatedBatchPlan, designatedBatchPlan.contains("order: ts desc"));
+                assertRows(assertQuery(byDesignated).timestampDesc("ts"), """
+                        id\tk\ta\tts
+                        6\t1\t1\t2024-01-02T00:00:00.000000Z
+                        7\t1\t1\t2024-01-02T00:00:00.000000Z
+                        5\t1\t2\t2024-01-02T00:00:00.000000Z
+                        1\t1\t1\t2024-01-01T00:00:00.000000Z
+                        2\t1\t1\t2024-01-01T00:00:00.000000Z
+                        3\t2\t1\t2024-01-01T00:00:00.000000Z
+                        4\t2\t1\t2024-01-01T00:00:00.000000Z
+                        """);
+            } finally {
+                engine.setStorageOrderOverride(null);
+            }
         });
     }
 
@@ -764,11 +854,9 @@ public class StorageOrderTest extends AbstractCairoTest {
         });
     }
 
-    private static void assertPlanSorts(String sql, boolean isSorted) throws SqlException {
-        for (QueryEngine queryEngine : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
-            final String plan = plan(sql, queryEngine);
-            Assert.assertEquals(queryEngine + ": " + sql + '\n' + plan, isSorted, SORT.matcher(plan).find());
-        }
+    private static void assertPlanSorts(String sql, QueryEngine queryEngine, boolean isSorted) throws SqlException {
+        final String plan = plan(sql, queryEngine);
+        Assert.assertEquals(queryEngine + ": " + sql + '\n' + plan, isSorted, SORT.matcher(plan).find());
     }
 
     private void assertSorted(String sql, boolean isSorted, String expected) throws Exception {
@@ -781,9 +869,20 @@ public class StorageOrderTest extends AbstractCairoTest {
      * {@code expected} on both engines.
      */
     private void assertSorted(String sql, boolean isSorted, QueryAssertion query, String expected) throws Exception {
-        assertPlanSorts(sql, isSorted);
+        assertPlanSorts(sql, QueryEngine.LEGACY, isSorted);
+        assertPlanSorts(sql, QueryEngine.BATCH, isSorted);
+        assertRows(query, expected);
+    }
+
+    private void assertSortedOnLegacyAlone(String sql, String expected) throws Exception {
+        assertPlanSorts(sql, QueryEngine.LEGACY, true);
+        assertPlanSorts(sql, QueryEngine.BATCH, false);
+        assertRows(assertQuery(sql), expected);
+    }
+
+    private static void assertRows(QueryAssertion query, String expected) throws Exception {
         // a sort the plan leaves out changes whether the cursor knows its size, which the test does not pin
-        query.noLeakCheck().onBothEngines().inferRandomAccess().sizeMayVary().returns(expected);
+        query.noLeakCheck().inferRandomAccess().sizeMayVary().returns(expected);
     }
 
     private static void createStored() throws SqlException {

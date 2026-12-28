@@ -259,6 +259,7 @@ public class CompositeFunctionConstnessTest extends AbstractCairoTest {
             assertQuery(rightOr)
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlanContaining("Hash Join", "filter: a.x IN (1, 2,")
                     .withPlanContaining("Hash Join Light")
                     .returns("""
                             id\tk
@@ -269,6 +270,7 @@ public class CompositeFunctionConstnessTest extends AbstractCairoTest {
             final String fullOr = "SELECT a.id, b.k FROM a FULL JOIN b ON a.id = b.id WHERE " + or300 + " ORDER BY a.id";
             assertQuery(fullOr)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Left Join", "filter: a.x IN (1, 2,")
                     .withPlanContaining("Hash Left Outer Join Light")
                     .returns("""
                             id\tk
@@ -280,6 +282,7 @@ public class CompositeFunctionConstnessTest extends AbstractCairoTest {
             final String nonRejOr = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.id WHERE a.x IS NULL OR " + or300 + " ORDER BY b.k";
             assertQuery(nonRejOr)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Right Join", "filter: a.x IN (null, 1, 2,")
                     .withPlanContaining("Hash Right Outer Join Light")
                     .returns("""
                             id\tk
@@ -296,6 +299,7 @@ public class CompositeFunctionConstnessTest extends AbstractCairoTest {
             assertQuery(rightAnd)
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlanContaining("Hash Join", "filter: a.x > 0 AND a.x NOT IN (1001, 1002,")
                     .withPlanContaining("Hash Join Light")
                     .returns("""
                             id\tk
@@ -314,6 +318,7 @@ public class CompositeFunctionConstnessTest extends AbstractCairoTest {
             assertQuery(rightTsOr)
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlanContaining("Hash Join", "Interval Scan", "intervals: ts in 2024-01-01T00:00:00Z,")
                     .withPlanContaining("Interval forward scan on: a")
                     .returns("""
                             id\tk

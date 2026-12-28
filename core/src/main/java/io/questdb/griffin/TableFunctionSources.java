@@ -56,6 +56,7 @@ import io.questdb.griffin.model.QueryModel;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.FunctionSourcePlan;
+import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PhysicalProperties;
 import io.questdb.griffin.plan.logical.PlanNodePools;
@@ -71,6 +72,7 @@ import io.questdb.std.str.Path;
 import org.jetbrains.annotations.Nullable;
 
 import java.io.Closeable;
+import java.util.Objects;
 import java.util.function.Consumer;
 
 /**
@@ -291,6 +293,8 @@ public final class TableFunctionSources implements Closeable, Mutable {
         copy.setProjectable(plan.isProjectable());
         copy.copyPhysicalProperties(plan);
         copy.setRecordName(plan.getRecordName());
+        copy.setBindingAlias(plan.getBindingAlias());
+        copy.setQbName(plan.getQbName());
         copy.setNonDeterministicFact(plan.getNonDeterministicFact());
         copy.setAdministrativeFact(plan.getAdministrativeFact());
         prepared.add(copy);
@@ -330,6 +334,22 @@ public final class TableFunctionSources implements Closeable, Mutable {
         final int index = prepared.indexOf(plan);
         return index < 0 ? null : calls.getQuick(index);
     }
+
+    /**
+     * Whether the two sources read the same rows: they stem from the same call, of stable arguments, that reads one
+     * state of its data each time it runs, and for the same view or none. A file may change between two reads of a
+     * statement, which one read of it cannot see.
+     */
+    public boolean isSameSource(FunctionSourcePlan plan, FunctionSourcePlan other) {
+        final int index = prepared.indexOf(plan);
+        final int otherIndex = prepared.indexOf(other);
+        final FunctionExpression call = calls.getQuick(index);
+        final FunctionExpression otherCall = calls.getQuick(otherIndex);
+        return call != null && otherCall != null && LogicalPlans.isSameCall(call, otherCall) && !call.isVolatile()
+                && (plan.isDeterministic() || plan.hasExternalDataSource() && plan.isStableAcrossRewinds())
+                && Objects.equals(views.getQuick(index), views.getQuick(otherIndex));
+    }
+
     public RecordCursorFactory takeFactory(FunctionSourcePlan plan, SqlExecutionContext executionContext) throws SqlException {
         final RecordCursorFactory factory = takeSourceFactory(plan, executionContext);
         if (plan.getRecordName() == null) {

@@ -331,6 +331,7 @@ public class AddIndexTest extends AbstractCairoTest {
                     .expectSize()
                     .timestamp("ts")
                     .withPlanContaining("CoveringIndex on: s")
+                    .withBatchPlanContaining("Index Scan", "covering index: s")
                     .returns("""
                             v\tts
                             1\t2024-01-01T00:00:00.000000Z
@@ -376,6 +377,7 @@ public class AddIndexTest extends AbstractCairoTest {
                     .expectSize()
                     .timestamp("ts")
                     .withPlanContaining("CoveringIndex on: s")
+                    .withBatchPlanContaining("Index Scan", "covering index: s")
                     .returns("""
                             v\tts
                             1\t2024-01-01T00:00:00.000000Z
@@ -389,6 +391,7 @@ public class AddIndexTest extends AbstractCairoTest {
                     .expectSize()
                     .timestamp("ts")
                     .withPlanContaining("CoveringIndex on: s")
+                    .withBatchPlanContaining("Index Scan", "covering index: s")
                     .returns("""
                             v\tts
                             2\t2024-01-01T12:00:00.000000Z
@@ -488,6 +491,7 @@ public class AddIndexTest extends AbstractCairoTest {
                     .expectSize()
                     .timestamp("ts")
                     .withPlanContaining("CoveringIndex on: s")
+                    .withBatchPlanContaining("Index Scan", "covering index: s")
                     .returns("""
                             v\tts
                             1\t2024-01-01T00:00:00.000000Z
@@ -500,6 +504,7 @@ public class AddIndexTest extends AbstractCairoTest {
                     .expectSize()
                     .timestamp("ts")
                     .withPlanContaining("CoveringIndex on: s")
+                    .withBatchPlanContaining("Index Scan", "covering index: s")
                     .returns("""
                             v\tts
                             2\t2024-01-01T12:00:00.000000Z
@@ -612,6 +617,8 @@ public class AddIndexTest extends AbstractCairoTest {
                     .supportsRandomAccess(!isCovering)
                     .expectSize(isCovering)
                     .withPlanContaining(plan)
+                    // Non-covering 2/4 selectivity exceeds the 1/4 adaptive index threshold, falling back to Frame Scan.
+                    .withBatchPlanContaining(isCovering ? "Index Scan" : "Frame Scan", isCovering ? "covering index: s" : "selectivity:")
                     .returns("""
                             v
                             1
@@ -622,6 +629,7 @@ public class AddIndexTest extends AbstractCairoTest {
                     .supportsRandomAccess(!isCovering)
                     .expectSize(isCovering)
                     .withPlanContaining(plan)
+                    .withBatchPlanContaining("Index Scan", isCovering ? "covering index: s" : "keys: s = 'b'")
                     .returns("""
                             v
                             2
@@ -681,6 +689,7 @@ public class AddIndexTest extends AbstractCairoTest {
                     .expectSize()
                     .timestamp("ts")
                     .withPlanContaining("CoveringIndex on: s")
+                    .withBatchPlanContaining("Index Scan", "covering index: s")
                     .returns("""
                             v\tts
                             1\t2024-01-01T00:00:00.000000Z
@@ -694,6 +703,7 @@ public class AddIndexTest extends AbstractCairoTest {
                     .expectSize()
                     .timestamp("ts")
                     .withPlanContaining("CoveringIndex on: s")
+                    .withBatchPlanContaining("Index Scan", "covering index: s")
                     .returns("""
                             v\tts
                             2\t2024-01-01T12:00:00.000000Z
@@ -745,6 +755,8 @@ public class AddIndexTest extends AbstractCairoTest {
             assertQuery("SELECT v FROM x WHERE s = 'a'")
                     .noLeakCheck()
                     .withPlanContaining("Index forward scan on: s")
+                    // 2/4 (or 1/1 sampled) exceeds the 1/4 adaptive index threshold, falling back to Frame Scan.
+                    .withBatchPlanContaining("Frame Scan", "selectivity:")
                     .returns("""
                             v
                             1
@@ -805,6 +817,7 @@ public class AddIndexTest extends AbstractCairoTest {
                     .expectSize()
                     .timestamp("ts")
                     .withPlanContaining("CoveringIndex on: s")
+                    .withBatchPlanContaining("Index Scan", "covering index: s")
                     .returns("""
                             v\tts
                             1\t2024-01-01T00:00:00.000000Z
@@ -818,6 +831,7 @@ public class AddIndexTest extends AbstractCairoTest {
                     .expectSize()
                     .timestamp("ts")
                     .withPlanContaining("CoveringIndex on: s")
+                    .withBatchPlanContaining("Index Scan", "covering index: s")
                     .returns("""
                             v\tts
                             2\t2024-01-01T12:00:00.000000Z

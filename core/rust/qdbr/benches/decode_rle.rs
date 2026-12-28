@@ -12,7 +12,7 @@ use parquet2::metadata::Descriptor;
 use parquet2::page::{DataPage, DataPageHeader, DataPageHeaderV1, DictPage};
 use parquet2::schema::types::{ParquetType, PrimitiveType};
 use qdb_core::col_type::{ColumnType, ColumnTypeTag};
-use questdbr::allocator::{MemTracking, QdbAllocator};
+use questdbr::allocator::{Accounts, MemTracking, QdbAllocator};
 use questdbr::parquet::QdbMetaCol;
 use questdbr::parquet_read::decode::decode_page;
 use questdbr::parquet_read::page;
@@ -33,6 +33,7 @@ const RUN_LEN: usize = 64;
 struct BenchAllocator {
     _mem_tracking: Box<MemTracking>,
     _tagged_used: Box<AtomicUsize>,
+    _accounts: Box<Accounts>,
     allocator: QdbAllocator,
 }
 
@@ -40,10 +41,17 @@ impl BenchAllocator {
     fn new() -> Self {
         let mem_tracking = Box::new(MemTracking::new());
         let tagged_used = Box::new(AtomicUsize::new(0));
-        let allocator = QdbAllocator::new(&*mem_tracking, std::ptr::null(), &*tagged_used, 65);
+        let accounts = Box::new(Accounts::new(
+            &*mem_tracking,
+            std::ptr::null(),
+            &*tagged_used,
+            65,
+        ));
+        let allocator = accounts.allocator();
         Self {
             _mem_tracking: mem_tracking,
             _tagged_used: tagged_used,
+            _accounts: accounts,
             allocator,
         }
     }
@@ -314,6 +322,7 @@ fn decode_page_ref(
         header: &page.header,
         buffer: &page.buffer,
         descriptor: &page.descriptor,
+        position: None,
     };
     let dp = dict.map(|d| page::DictPage {
         buffer: &d.buffer,

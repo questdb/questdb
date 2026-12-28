@@ -174,6 +174,7 @@ public class LateralJoinSharedColumnNameTest extends AbstractCairoTest {
             assertQuery("SELECT o.id, l.* FROM ot o JOIN LATERAL " + body)
                     .noLeakCheck()
                     .withPlanContaining("Filter filter: o.ts<l.ts1")
+                    .withBatchPlanContaining("filter: l.ts1 > o.ts")
                     .returns(matched);
             // no quote of C follows the order of outer row 3
             assertQuery("SELECT o.id, l.* FROM ot o LEFT JOIN LATERAL " + body)
@@ -338,9 +339,45 @@ public class LateralJoinSharedColumnNameTest extends AbstractCairoTest {
                     """;
             assertQuery("SELECT o.id, l.* FROM po o JOIN LATERAL (SELECT * FROM pt t WHERE t.sym = o.sym AND t.ts > o.ts) l")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation            | Table | Workers |
+                            -----------------------------------------------
+                            |  0 | Projection           |       |       1 |
+                            |* 1 | └─Filter             |       |       1 |
+                            |* 2 |   └─Hash Join        |       |       1 |
+                            |  3 |     ├─Table Scan     | po    |       1 |
+                            |  4 |     └─Hash Build     |       |       1 |
+                            |  5 |       └─Projection   |       |       1 |
+                            |  6 |         └─Table Scan | pt    |       1 |
+                            -----------------------------------------------
+
+                              0 - columns: [o.id, l.sym, l.px, l.qty, l.ts]
+                              1 - filter: l.ts > o.ts
+                              2 - condition: o.sym = l.__qdb_outer_ref__0_sym
+                              5 - columns: [sym, px, qty, ts, sym AS __qdb_outer_ref__0_sym]
+                            """)
                     .assertsPlan(plan);
             assertQuery("SELECT o.id, l.* FROM po o JOIN LATERAL (SELECT t.px, t.qty FROM pt t WHERE t.sym = o.sym AND t.ts > o.ts) l")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation            | Table | Workers |
+                            -----------------------------------------------
+                            |  0 | Projection           |       |       1 |
+                            |* 1 | └─Filter             |       |       1 |
+                            |* 2 |   └─Hash Join        |       |       1 |
+                            |  3 |     ├─Table Scan     | po    |       1 |
+                            |  4 |     └─Hash Build     |       |       1 |
+                            |  5 |       └─Projection   |       |       1 |
+                            |  6 |         └─Table Scan | pt    |       1 |
+                            -----------------------------------------------
+
+                              0 - columns: [o.id, l.px, l.qty]
+                              1 - filter: l.ts > o.ts
+                              2 - condition: o.sym = l.__qdb_outer_ref__0_sym
+                              5 - columns: [px, qty, sym AS __qdb_outer_ref__0_sym, ts]
+                            """)
                     .assertsPlan(plan);
         });
     }
@@ -376,6 +413,29 @@ public class LateralJoinSharedColumnNameTest extends AbstractCairoTest {
                                                             PageFrame
                                                                 Row forward scan
                                                                 Frame forward scan on: wb
+                            """)
+                    .withBatchPlan("""
+                            ---------------------------------------------------
+                            | Id | Operation                | Table | Workers |
+                            ---------------------------------------------------
+                            |  0 | Sort                     |       |       1 |
+                            |  1 | └─Projection             |       |       1 |
+                            |* 2 |   └─Hash Join            |       |       1 |
+                            |  3 |     ├─Table Scan         | wo    |       1 |
+                            |  4 |     └─Hash Build         |       |       1 |
+                            |  5 |       └─Projection       |       |       1 |
+                            |* 6 |         └─Hash Join      |       |       1 |
+                            |  7 |           ├─Table Scan   | wa    |       1 |
+                            |  8 |           └─Hash Build   |       |       1 |
+                            |* 9 |             └─Table Scan | wb    |       1 |
+                            ---------------------------------------------------
+
+                              0 - keys: [oid, id]
+                              1 - columns: [o.id AS oid, l.id, l.x, l.id1, l.x1]
+                              2 - condition: o.k = l.__qdb_outer_ref__0_k
+                              5 - columns: [a.id, a.x, b.id AS id1, b.x AS x1, a.x AS __qdb_outer_ref__0_k]
+                              6 - condition: a.x = b.x
+                              9 - filter: b.id > b.x
                             """)
                     .expectSize()
                     .returns("""

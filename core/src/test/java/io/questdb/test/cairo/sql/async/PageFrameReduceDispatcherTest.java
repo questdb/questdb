@@ -56,8 +56,10 @@ import io.questdb.cairo.sql.async.UnorderedPageFrameReducer;
 import io.questdb.cairo.sql.async.UnorderedPageFrameSequence;
 import io.questdb.cairo.sql.async.WorkStealingStrategy;
 import io.questdb.griffin.DefaultSqlExecutionCircuitBreakerConfiguration;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.table.AsyncFilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncGroupByRecordCursorFactory;
@@ -1323,6 +1325,22 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: s
                         """,
+                """
+                        -------------------------------------------
+                        | Id | Operation        | Table | Workers |
+                        -------------------------------------------
+                        |  0 | Projection       |       |       1 |
+                        |* 1 | └─Hash Join      |       |       1 |
+                        |* 2 |   ├─Table Scan   | t     |       1 |
+                        |  3 |   └─Hash Build   |       |       1 |
+                        |* 4 |     └─Table Scan | s     |       1 |
+                        -------------------------------------------
+
+                          0 - columns: [t.k]
+                          1 - condition: t.k = s.k
+                          2 - filter: t.vt IS NULL
+                          4 - filter: s.ct = 'u'
+                        """,
                 "[2,5]",
                 7
         );
@@ -1352,6 +1370,26 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                                                 Row forward scan
                                                 Frame forward scan on: s
                         """,
+                """
+                        -----------------------------------------------
+                        | Id | Operation            | Table | Workers |
+                        -----------------------------------------------
+                        |  0 | Projection           |       |       1 |
+                        |* 1 | └─Hash Join          |       |       1 |
+                        |* 2 |   ├─Table Scan       | t     |       1 |
+                        |  3 |   └─Hash Build       |       |       1 |
+                        |  4 |     └─Limit          |       |       1 |
+                        |  5 |       └─Projection   |       |       1 |
+                        |* 6 |         └─Table Scan | s     |       1 |
+                        -----------------------------------------------
+
+                          0 - columns: [t.k]
+                          1 - condition: t.k = s.k
+                          2 - filter: t.vt IS NULL
+                          4 - limit: 1
+                          5 - columns: [k]
+                          6 - filter: ct = 'u'
+                        """,
                 "[2]",
                 7
         );
@@ -1375,6 +1413,22 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: t
+                        """,
+                """
+                        -----------------------------------------
+                        | Id | Operation      | Table | Workers |
+                        -----------------------------------------
+                        |  0 | Union All      |       |       1 |
+                        |  1 | ├─Projection   |       |       1 |
+                        |* 2 | │ └─Table Scan | s     |       1 |
+                        |  3 | └─Projection   |       |       1 |
+                        |* 4 |   └─Table Scan | t     |       1 |
+                        -----------------------------------------
+
+                          1 - columns: [k]
+                          2 - filter: ct = 'u'
+                          3 - columns: [k]
+                          4 - filter: vt IS NULL
                         """,
                 "[2,5,1,2,3,4,5,6]",
                 7
@@ -1557,7 +1611,7 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                 final AtomicInteger rowCount = new AtomicInteger();
                 try (
                         SqlCompiler compiler = engine.getSqlCompiler();
-                        RecordCursorFactory factory = compiler.compile("SELECT * FROM tab WHERE x > 0", sqlExecutionContext).getRecordCursorFactory()
+                        RecordCursorFactory factory = compileLegacy(compiler, "SELECT * FROM tab WHERE x > 0", sqlExecutionContext)
                 ) {
                     TestUtils.assertFactoryInTree(factory, AsyncFilteredRecordCursorFactory.class);
                     final FiberTask ownerTask = new FiberTask() {
@@ -2130,7 +2184,7 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                     1,
                     PageFrameReduceTask.TYPE_FILTER
             );
-            try (RecordCursorFactory factory = select("SELECT * FROM ordered_error")) {
+            try (RecordCursorFactory factory = selectLegacy("SELECT * FROM ordered_error")) {
                 frameSequence.of(
                         factory,
                         sqlExecutionContext,
@@ -2314,7 +2368,7 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                     PageFrameReduceTask.TYPE_FILTER
             );
             final AtomicReference<Throwable> ownerFailure = new AtomicReference<>();
-            try (RecordCursorFactory factory = select("SELECT * FROM ordered_publication")) {
+            try (RecordCursorFactory factory = selectLegacy("SELECT * FROM ordered_publication")) {
                 frameSequence.of(
                         factory,
                         sqlExecutionContext,
@@ -2688,7 +2742,7 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                     return true;
                 }
             };
-            try (RecordCursorFactory suspendedFactory = select("SELECT * FROM suspended")) {
+            try (RecordCursorFactory suspendedFactory = selectLegacy("SELECT * FROM suspended")) {
                 sqlExecutionContext.getAsyncRandom().reset(42, 42);
                 suspendedSequence.of(suspendedFactory, sqlExecutionContext, new SCSequence(), PartitionFrameCursorFactory.ORDER_ASC);
                 suspendedSequence.prepareForDispatch();
@@ -2707,7 +2761,7 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                             PageFrameReduceTask.TYPE_FILTER
                     );
                     waitingSequences.add(waitingSequence);
-                    waitingFactories.add(select("SELECT * FROM waiting"));
+                    waitingFactories.add(selectLegacy("SELECT * FROM waiting"));
                     sqlExecutionContext.getAsyncRandom().reset(42, 42);
                     waitingSequence.of(waitingFactories.getLast(), sqlExecutionContext, new SCSequence(), PartitionFrameCursorFactory.ORDER_ASC);
                     waitingSequence.prepareForDispatch();
@@ -2942,7 +2996,7 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                     1,
                     PageFrameReduceTask.TYPE_FILTER
             );
-            try (RecordCursorFactory factory = select("SELECT * FROM ordered_stop")) {
+            try (RecordCursorFactory factory = selectLegacy("SELECT * FROM ordered_stop")) {
                 frameSequence.of(
                         factory,
                         sqlExecutionContext,
@@ -3217,7 +3271,7 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
             try (
                     NetworkSqlExecutionCircuitBreaker breaker = new NetworkSqlExecutionCircuitBreaker(engine, new DefaultSqlExecutionCircuitBreakerConfiguration());
                     SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1).with(sqlExecutionContext.getSecurityContext(), null, null, -1, breaker);
-                    RecordCursorFactory factory = compiler.compile("staged", sqlExecutionContext).getRecordCursorFactory()
+                    RecordCursorFactory factory = compileLegacy(compiler, "staged", sqlExecutionContext)
             ) {
                 frameSequence.of(factory, context, null, PartitionFrameCursorFactory.ORDER_ASC);
                 frameSequence.prepareForDispatch();
@@ -3257,10 +3311,11 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
             engine.getMessageBus().setPageFrameReduceDispatcher(dispatcher);
             try (
                     SqlCompiler compiler = engine.getSqlCompiler();
-                    RecordCursorFactory factory = compiler.compile(
+                    RecordCursorFactory factory = compileLegacy(
+                            compiler,
                             "SELECT * FROM plain_owner WHERE completed = null",
                             sqlExecutionContext
-                    ).getRecordCursorFactory()
+                    )
             ) {
                 TestUtils.assertFactoryInTree(factory, AsyncJitFilteredRecordCursorFactory.class);
                 final long mountCount = runtime.getMountCount();
@@ -4322,7 +4377,7 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
             final MPSequence pubSeq = engine.getMessageBus().getUnorderedPageFrameReducePubSeq();
             final MCSequence subSeq = engine.getMessageBus().getUnorderedPageFrameReduceSubSeq();
             final LongList claimedCursors = new LongList();
-            try (RecordCursorFactory factory = select("SELECT * FROM unordered_steal_rebind")) {
+            try (RecordCursorFactory factory = selectLegacy("SELECT * FROM unordered_steal_rebind")) {
                 // Saturate the global queue with foreign tasks so the owner's publish attempt
                 // fails, then leave exactly one task available: the owner's first direct steal
                 // succeeds (rebinding the work-steal breaker), the second finds nothing and
@@ -4573,7 +4628,7 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                     },
                     1
             );
-            try (RecordCursorFactory factory = select("SELECT * FROM unordered_error")) {
+            try (RecordCursorFactory factory = selectLegacy("SELECT * FROM unordered_error")) {
                 frameSequence.of(factory, sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
                 frameSequence.prepareForDispatch();
                 final FiberTask ownerTask = new FiberTask() {
@@ -4672,7 +4727,7 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                     1
             );
             final AtomicReference<Throwable> ownerFailure = new AtomicReference<>();
-            try (RecordCursorFactory factory = select("SELECT * FROM unordered_publication")) {
+            try (RecordCursorFactory factory = selectLegacy("SELECT * FROM unordered_publication")) {
                 frameSequence.of(factory, sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
                 frameSequence.prepareForDispatch();
                 Assert.assertEquals(2, frameSequence.getFrameCount());
@@ -5394,7 +5449,7 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                     return true;
                 }
             };
-            try (RecordCursorFactory factory = select("SELECT * FROM suspended")) {
+            try (RecordCursorFactory factory = selectLegacy("SELECT * FROM suspended")) {
                 frameSequence.of(factory, sqlExecutionContext, new SCSequence(), PartitionFrameCursorFactory.ORDER_ASC);
                 frameSequence.prepareForDispatch();
 
@@ -5493,7 +5548,7 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
             try (
                     NetworkSqlExecutionCircuitBreaker breaker = new NetworkSqlExecutionCircuitBreaker(engine, new DefaultSqlExecutionCircuitBreakerConfiguration());
                     SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1).with(sqlExecutionContext.getSecurityContext(), null, null, -1, breaker);
-                    RecordCursorFactory factory = compiler.compile("tracked", sqlExecutionContext).getRecordCursorFactory()
+                    RecordCursorFactory factory = compileLegacy(compiler, "tracked", sqlExecutionContext)
             ) {
                 failing.of(factory, context, null, PartitionFrameCursorFactory.ORDER_ASC);
                 failing.prepareForDispatch();
@@ -5590,7 +5645,7 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
             try (
                     NetworkSqlExecutionCircuitBreaker breaker = new NetworkSqlExecutionCircuitBreaker(engine, new DefaultSqlExecutionCircuitBreakerConfiguration());
                     SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1).with(sqlExecutionContext.getSecurityContext(), null, null, -1, breaker);
-                    RecordCursorFactory factory = select("tracked")
+                    RecordCursorFactory factory = selectLegacy("tracked")
             ) {
                 sequence.of(factory, context, isCompletionTracked ? null : new SCSequence(), PartitionFrameCursorFactory.ORDER_ASC);
                 sequence.prepareForDispatch();
@@ -5721,7 +5776,7 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
             try (
                     NetworkSqlExecutionCircuitBreaker breaker = new NetworkSqlExecutionCircuitBreaker(engine, new DefaultSqlExecutionCircuitBreakerConfiguration());
                     SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1).with(sqlExecutionContext.getSecurityContext(), null, null, -1, breaker);
-                    RecordCursorFactory factory = compiler.compile("busy_worker", sqlExecutionContext).getRecordCursorFactory()
+                    RecordCursorFactory factory = compileLegacy(compiler, "busy_worker", sqlExecutionContext)
             ) {
                 sequence.of(factory, context, null, PartitionFrameCursorFactory.ORDER_ASC);
                 sequence.prepareForDispatch();
@@ -5870,7 +5925,7 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
             try (
                     NetworkSqlExecutionCircuitBreaker breaker = new NetworkSqlExecutionCircuitBreaker(engine, new DefaultSqlExecutionCircuitBreakerConfiguration());
                     SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1).with(sqlExecutionContext.getSecurityContext(), null, null, -1, breaker);
-                    RecordCursorFactory factory = select("tracked")
+                    RecordCursorFactory factory = selectLegacy("tracked")
             ) {
                 sequence.of(factory, context, null, PartitionFrameCursorFactory.ORDER_ASC);
                 sequence.prepareForDispatch();
@@ -6010,7 +6065,7 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
             try (
                     NetworkSqlExecutionCircuitBreaker breaker = new NetworkSqlExecutionCircuitBreaker(engine, new DefaultSqlExecutionCircuitBreakerConfiguration());
                     SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1).with(sqlExecutionContext.getSecurityContext(), null, null, -1, breaker);
-                    RecordCursorFactory factory = select("blocked_collect")
+                    RecordCursorFactory factory = selectLegacy("blocked_collect")
             ) {
                 ownerSequence.of(factory, context, collectSubSeq, PartitionFrameCursorFactory.ORDER_ASC);
                 ownerSequence.prepareForDispatch();
@@ -6112,6 +6167,22 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                                                 Row forward scan
                                                 Frame forward scan on: s
                         """,
+                """
+                        ---------------------------------------------
+                        | Id | Operation          | Table | Workers |
+                        ---------------------------------------------
+                        |  0 | Projection         |       |       1 |
+                        |  1 | └─Cross Join       |       |       1 |
+                        |  2 |   ├─Table Scan     | t     |       1 |
+                        |  3 |   └─Build          |       |       1 |
+                        |  4 |     └─Projection   |       |       1 |
+                        |* 5 |       └─Table Scan | s     |       1 |
+                        ---------------------------------------------
+
+                          0 - columns: [t.k * 10 + s.k AS column]
+                          4 - columns: [k]
+                          5 - filter: ct = 'u'
+                        """,
                 "[12,15,22,25,32,35,42,45,52,55,62,65]",
                 expectedPublishedFrames
         );
@@ -6120,6 +6191,7 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
     private void assertForeignFiberQueryCompletes(
             String query,
             String expectedPlan,
+            String expectedBatchPlan,
             String expectedKeys,
             long expectedPublishedFrames
     ) throws Exception {
@@ -6136,7 +6208,12 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                     """, sqlExecutionContext);
             execute(compiler, "CREATE TABLE s AS (SELECT k, 'u' AS ct FROM t WHERE k % 3 = 2)", sqlExecutionContext);
             sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
-            assertQuery(query).withEngine(engine).withContext(sqlExecutionContext).noLeakCheck().assertsPlan(expectedPlan);
+            assertQuery(query)
+                    .withEngine(engine)
+                    .withContext(sqlExecutionContext)
+                    .noLeakCheck()
+                    .withBatchPlan(expectedBatchPlan)
+                    .assertsPlan(expectedPlan);
 
             final FiberRuntime ownerRuntime = new FiberRuntime(1);
             final FiberRuntime queryRuntime = new FiberRuntime(4);
@@ -6149,7 +6226,7 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                 engine.getMessageBus().setPageFrameReduceDispatcher(dispatcher);
                 final AtomicReference<Throwable> failure = new AtomicReference<>();
                 final LongList keys = new LongList();
-                try (RecordCursorFactory factory = compiler.compile(query, sqlExecutionContext).getRecordCursorFactory()) {
+                try (RecordCursorFactory factory = compileLegacy(compiler, query, sqlExecutionContext)) {
                     final FiberTask ownerTask = new FiberTask() {
                         @Override
                         protected void onError(Throwable th) {
@@ -6253,8 +6330,8 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
             final FiberTask suspendedOwner = newCollectingTask(suspendedSequence, suspendedCollectedCount, failure);
             final FiberTask waitingOwner = newCollectingTask(waitingSequence, waitingCollectedCount, failure);
             try (
-                    RecordCursorFactory suspendedFactory = select("SELECT * FROM suspended");
-                    RecordCursorFactory waitingFactory = select("SELECT * FROM waiting")
+                    RecordCursorFactory suspendedFactory = selectLegacy("SELECT * FROM suspended");
+                    RecordCursorFactory waitingFactory = selectLegacy("SELECT * FROM waiting")
             ) {
                 sqlExecutionContext.getAsyncRandom().reset(42, 42);
                 suspendedSequence.of(suspendedFactory, sqlExecutionContext, new SCSequence(), PartitionFrameCursorFactory.ORDER_ASC);
@@ -6364,8 +6441,8 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
             final AtomicInteger suspendedCollectedCount = new AtomicInteger();
             final FiberTask suspendedOwner = newCollectingTask(suspendedSequence, suspendedCollectedCount, failure);
             try (
-                    RecordCursorFactory suspendedFactory = select("SELECT * FROM suspended");
-                    RecordCursorFactory waitingFactory = select("SELECT * FROM waiting")
+                    RecordCursorFactory suspendedFactory = selectLegacy("SELECT * FROM suspended");
+                    RecordCursorFactory waitingFactory = selectLegacy("SELECT * FROM waiting")
             ) {
                 sqlExecutionContext.getAsyncRandom().reset(42, 42);
                 suspendedSequence.of(suspendedFactory, sqlExecutionContext, new SCSequence(), PartitionFrameCursorFactory.ORDER_ASC);
@@ -6538,7 +6615,7 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
 
     private void assertQueryCancelledByQuiesce(String sql) throws SqlException {
         try (
-                RecordCursorFactory factory = select(sql);
+                RecordCursorFactory factory = selectLegacy(sql);
                 RecordCursor cursor = factory.getCursor(sqlExecutionContext)
         ) {
             //noinspection StatementWithEmptyBody
@@ -6561,7 +6638,7 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
         final AtomicInteger rowCount = new AtomicInteger();
         try (
                 SqlCompiler compiler = engine.getSqlCompiler();
-                RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()
+                RecordCursorFactory factory = compileLegacy(compiler, sql, sqlExecutionContext)
         ) {
             TestUtils.assertFactoryInTree(factory, expectedFactoryClass);
             final FiberTask ownerTask = new FiberTask() {
@@ -6651,8 +6728,8 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                 }
             };
             try (
-                    RecordCursorFactory ownerFactory = select("SELECT * FROM unordered_slot");
-                    RecordCursorFactory foreignFactory = select("SELECT * FROM unordered_slot")
+                    RecordCursorFactory ownerFactory = selectLegacy("SELECT * FROM unordered_slot");
+                    RecordCursorFactory foreignFactory = selectLegacy("SELECT * FROM unordered_slot")
             ) {
                 ownerSequence.of(ownerFactory, sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
                 ownerSequence.prepareForDispatch();
@@ -6770,8 +6847,7 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                     final AtomicReference<Throwable> ownerFailure = new AtomicReference<>();
                     try (
                             SqlCompiler compiler = testEngine.getSqlCompiler();
-                            RecordCursorFactory factory = compiler.compile("SELECT * FROM " + tableName, executionContext)
-                                    .getRecordCursorFactory();
+                            RecordCursorFactory factory = compileLegacy(compiler, "SELECT * FROM " + tableName, executionContext);
                             PageFrameReduceDispatcher dispatcher = new PageFrameReduceDispatcher(
                                     testEngine,
                                     testEngine.getMessageBus(),
@@ -7032,7 +7108,7 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                 }
                 restoredSource.set(SuspensionScope.getCancellationSource());
             };
-            try (RecordCursorFactory factory = select("local_reduce")) {
+            try (RecordCursorFactory factory = selectLegacy("local_reduce")) {
                 sequence.of(factory, sqlExecutionContext, null, PartitionFrameCursorFactory.ORDER_ASC);
                 sequence.prepareForDispatch();
                 Assert.assertEquals(2, sequence.getTaskCount());
@@ -7119,8 +7195,7 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                 restoredSource.set(SuspensionScope.getCancellationSource());
             };
             try (
-                    RecordCursorFactory factory = compiler.compile("unordered_local_reduce", sqlExecutionContext)
-                            .getRecordCursorFactory()
+                    RecordCursorFactory factory = compileLegacy(compiler, "unordered_local_reduce", sqlExecutionContext)
             ) {
                 frameSequence.of(factory, sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
                 frameSequence.prepareForDispatch();
@@ -7311,6 +7386,27 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
         @Override
         public int getTaskFrameCount(int taskIndex) {
             return 1;
+        }
+    }
+
+    // White-box PageFrameReduceDispatcher / PageFrameSequence tests target LEGACY page-frame factories.
+    private static RecordCursorFactory compileLegacy(SqlCompiler compiler, String sql, SqlExecutionContext context) throws SqlException {
+        final QueryEngine previousEngine = context.getQueryEngine();
+        context.setQueryEngine(QueryEngine.LEGACY);
+        try {
+            return compiler.compile(sql, context).getRecordCursorFactory();
+        } finally {
+            context.setQueryEngine(previousEngine);
+        }
+    }
+
+    private static RecordCursorFactory selectLegacy(String sql) throws SqlException {
+        final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+        try {
+            return select(sql);
+        } finally {
+            sqlExecutionContext.setQueryEngine(previousEngine);
         }
     }
 }

@@ -1,0 +1,537 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+
+package io.questdb.test.griffin.batch;
+
+import io.questdb.Metrics;
+import io.questdb.PropertyKey;
+import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
+import io.questdb.griffin.SqlCompiler;
+import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.batch.BatchRecordCursorFactory;
+import io.questdb.griffin.batch.ExchangeEvidence;
+import io.questdb.griffin.batch.SegmentInput;
+import io.questdb.mp.WorkerPoolMode;
+import io.questdb.mp.continuation.FiberRuntime;
+import io.questdb.mp.continuation.FiberTask;
+import io.questdb.mp.continuation.LaunchResult;
+import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.mp.TestWorkerPool;
+import io.questdb.test.tools.TestUtils;
+import org.junit.After;
+import org.junit.Assert;
+import org.junit.Test;
+
+import java.util.Arrays;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicLong;
+
+/**
+ * How the drivers of a segment share the rows of a scan: large tables cut into fixed 122_880-row morsels (DuckDB's row
+ * group size), while smaller tables statically cut finer so every driver gets ~4 morsels down to 16_384 rows per morsel.
+ * Cuts for rounded aggregates do not depend on the driver count, so a DOUBLE sum has the same last digits however many
+ * drivers run.
+ */
+public class MorselCutTest extends AbstractCairoTest {
+    // the workers and the thread of the query
+    private static final int DRIVERS = 5;
+    private static final int FRAME_ROWS = 1_000_000;
+    private static final int MORSEL_ROWS = 122_880;
+    private static final int WORKERS = DRIVERS - 1;
+
+    @After
+    @Override
+    public void tearDown() throws Exception {
+        testMicrosClock = defaultMicrosecondClock;
+        super.tearDown();
+    }
+
+    @Test
+    public void testClaimCutsAnOpenFrameUnderTheLock() throws Exception {
+        final int frames = 3;
+        final CountDownLatch held = new CountDownLatch(WORKERS);
+        final CountDownLatch release = new CountDownLatch(1);
+        assertOnWorkers((compiler, context) -> {
+            context.getCairoEngine().execute("CREATE TABLE t AS (SELECT x FROM long_sequence(" + frames * FRAME_ROWS + "))", context);
+            // the query's thread runs both drivers, as each worker has a task that waits: nobody waits for a claim
+            context.getCairoEngine().getBatchTestHooks().setPlannedDrivers(2);
+            final FiberRuntime runtime = context.getCairoEngine().getMessageBus().getQueryParallelFiberDispatcher().getRuntime();
+            for (int i = 0; i < WORKERS; i++) {
+                Assert.assertEquals(LaunchResult.LAUNCHED, runtime.launch(new FiberTask() {
+                    @Override
+                    protected boolean runStep() {
+                        held.countDown();
+                        TestUtils.await(release);
+                        return true;
+                    }
+                }));
+            }
+            TestUtils.await(held);
+            try {
+                final ExchangeEvidence evidence = new ExchangeEvidence();
+                Assert.assertEquals(1_999_999, run("SELECT count(*) FROM t WHERE x > 1_000_001", evidence, compiler, context), 0);
+                Assert.assertEquals(countMorsels(framesOf(frames * FRAME_ROWS)), evidence.getMorsels());
+                // a driver holds the claim outside the lock to open a frame, to take the addresses of one that the other
+                // opened, and to find that none is left
+                final long heldClaims = evidence.getHeldClaims();
+                Assert.assertTrue("held claims " + heldClaims, heldClaims > frames && heldClaims <= 2 * frames + 1);
+            } finally {
+                release.countDown();
+            }
+        });
+    }
+
+    /**
+     * No more drivers run than find a morsel, however much each row costs; tiny tables stay on one driver, medium tables
+     * cut finer for balanced drivers, and large tables cap at 122_880 rows per morsel.
+     */
+    @Test
+    public void testDriversFollowTheRows() throws Exception {
+        // a driver that is fast enough reads the few rows alone, before the others join it
+        final AtomicLong micros = new AtomicLong();
+        testMicrosClock = () -> micros.addAndGet(1_000);
+        assertOnWorkers((compiler, context) -> {
+            context.getCairoEngine().getBatchTestHooks().setPlannedDrivers(DRIVERS);
+            for (int rows : new int[]{10_000, SegmentInput.MIN_MORSEL_ROWS, 20_000, MORSEL_ROWS, FRAME_ROWS, 3 * FRAME_ROWS}) {
+                context.getCairoEngine().execute("CREATE TABLE t AS (SELECT x, x::VARCHAR s FROM long_sequence(" + rows + "))", context);
+                final int morselSize = SegmentInput.morselRows(rows, MORSEL_ROWS, DRIVERS, false);
+                final long morsels = countMorselsOf(morselSize, framesOf(rows));
+                for (String sql : new String[]{"SELECT sum(x) FROM t WHERE x > 0", "SELECT sum(x) FROM t WHERE s ~ '^[0-9]'"}) {
+                    final ExchangeEvidence evidence = new ExchangeEvidence();
+                    Assert.assertEquals(sql, rows * (rows + 1L) / 2, run(sql, evidence, compiler, context), 0);
+                    Assert.assertEquals(sql + ", rows " + rows, morsels, evidence.getMorsels());
+                    Assert.assertEquals(sql + ", rows " + rows, Math.min(DRIVERS, morsels), evidence.getActiveDrivers());
+                }
+                context.getCairoEngine().execute("DROP TABLE t", context);
+            }
+        });
+    }
+
+    /**
+     * Small and medium tables cut finer than 122_880 rows so every driver stays balanced, while rounded aggregates keep a
+     * driver-independent cut with bit-identical DOUBLE results across both {@code mmap} and {@code io} read modes.
+     */
+    @Test
+    public void testSmallTableCutsFinerAndKeepsFixedSumDeterministic() throws Exception {
+        final int rows = 1_500_000;
+        long expectedFixedBits = 0;
+        long expectedFixedMorsels = 0;
+        for (String mode : new String[]{"mmap", "io"}) {
+            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, mode);
+            final long[] modeResult = new long[2];
+            assertOnWorkers((compiler, context) -> {
+                context.getCairoEngine().execute("CREATE TABLE t AS (SELECT x / 7.0 d FROM long_sequence(" + rows + "))", context);
+                final int fixedMorsel = SegmentInput.morselRows(rows, MORSEL_ROWS, 1, true);
+                Assert.assertTrue("fixedMorsel=" + fixedMorsel, fixedMorsel >= SegmentInput.MIN_MORSEL_ROWS && fixedMorsel < MORSEL_ROWS);
+                final long fixedMorsels = countMorselsOf(fixedMorsel, framesOf(rows));
+                final double sum = assertCuts("SELECT sum(d) FROM t", fixedMorsels, 1, compiler, context);
+                final double exact = sumOfSevenths(rows);
+                Assert.assertEquals(exact, sum, exact * 1e-12);
+                modeResult[0] = Double.doubleToRawLongBits(sum);
+                modeResult[1] = fixedMorsels;
+
+                // Verify the requested read mode actually ran (io performs explicit reads, mmap does not)
+                context.getCairoEngine().getBatchTestHooks().setPlannedDrivers(DRIVERS);
+                final ExchangeEvidence fixedEvidence = new ExchangeEvidence();
+                final double modeSum = run("SELECT sum(d) FROM t", fixedEvidence, compiler, context);
+                Assert.assertEquals(modeResult[0], Double.doubleToRawLongBits(modeSum));
+                Assert.assertEquals(fixedMorsels, fixedEvidence.getMorsels());
+                Assert.assertEquals(mode, mode.equals("io"), fixedEvidence.getNeededReadBytes() > 0);
+
+                if (mode.equals("mmap")) {
+                    final int parallelMorsel = SegmentInput.morselRows(rows, MORSEL_ROWS, DRIVERS, false);
+                    Assert.assertTrue("parallelMorsel=" + parallelMorsel, parallelMorsel >= SegmentInput.MIN_MORSEL_ROWS && parallelMorsel < MORSEL_ROWS);
+                    final long expectedMorsels = countMorselsOf(parallelMorsel, framesOf(rows));
+                    assertMorsels("SELECT count(*) FROM t WHERE d > 1", String.valueOf(rows - 7), expectedMorsels, expectedMorsels, compiler, context);
+                } else {
+                    // Explicit IO splits non-fixed-morsel partitions across drivers and keeps MORSEL_ROWS
+                    final long expectedMorsels = DRIVERS * countMorselsOf(MORSEL_ROWS, rows / DRIVERS);
+                    assertMorsels("SELECT count(*) FROM t WHERE d > 1", String.valueOf(rows - 7), expectedMorsels, expectedMorsels, compiler, context);
+                }
+                context.getCairoEngine().execute("DROP TABLE t", context);
+            });
+            if (expectedFixedMorsels > 0) {
+                Assert.assertEquals("mmap vs io morsels", expectedFixedMorsels, modeResult[1]);
+                Assert.assertEquals("mmap vs io sum bits", expectedFixedBits, modeResult[0]);
+            } else {
+                expectedFixedBits = modeResult[0];
+                expectedFixedMorsels = modeResult[1];
+            }
+        }
+    }
+
+    /**
+     * A selective filter before ORDER BY shrinks the sorted row count well below the input scan bound;
+     * {@code SortedInput} re-sizes its morsels in {@code prepare()} so downstream drivers split the sorted rows in parallel.
+     */
+    @Test
+    public void testFilteredSortSplitsSortedInputMorselsAfterPrepare() throws Exception {
+        final int totalRows = 2_000_000;
+        final int step = 25;
+        final int sortedRows = totalRows / step; // 80_000 rows
+        assertOnWorkers((compiler, context) -> {
+            context.getCairoEngine().execute("CREATE TABLE t AS (SELECT x, (" + totalRows + " - x) k FROM long_sequence(" + totalRows + "))", context);
+            context.getCairoEngine().getBatchTestHooks().setPlannedDrivers(DRIVERS);
+
+            // Inner scan cuts 2_000_000 rows (2 frames) for DRIVERS; outer SortedInput cuts 80_000 sorted rows
+            // into finer morsels (16_384 rows -> 5 morsels instead of 1 morsel of 100_352 rows).
+            final int scanMorsel = SegmentInput.morselRows(totalRows, MORSEL_ROWS, DRIVERS, false);
+            final long scanMorsels = countMorselsOf(scanMorsel, framesOf(totalRows));
+            final int sortedMorsel = SegmentInput.morselRows(sortedRows, MORSEL_ROWS, DRIVERS, false);
+            Assert.assertTrue("sortedMorsel=" + sortedMorsel + " < scanMorsel=" + scanMorsel, sortedMorsel < scanMorsel);
+            final long sortedMorsels = countMorselsOf(sortedMorsel, sortedRows);
+            Assert.assertTrue("sortedMorsels=" + sortedMorsels, sortedMorsels >= DRIVERS);
+
+            // Combine sum(x) (needs all 80_000 rows) with first(x) (preserves ORDER BY k, prevents Top-K)
+            // so the outer parallel segment reads all 80_000 rows from SortedInput across drivers.
+            final String sql = "SELECT sum(x), first(x) FROM (SELECT x, k FROM t WHERE x % " + step + " = 0 ORDER BY k)";
+            final long expectedSum = (long) step * sortedRows * (sortedRows + 1L) / 2L;
+            final ExchangeEvidence evidence = new ExchangeEvidence();
+            Assert.assertEquals(expectedSum, run(sql, evidence, compiler, context), 0);
+            Assert.assertEquals(scanMorsels + sortedMorsels, evidence.getMorsels());
+            Assert.assertEquals(DRIVERS, evidence.getActiveDrivers());
+        });
+    }
+
+    /**
+     * A mixed UNION ALL combining a finely cut branch with a coarse-morsel branch keeps full driver parallelism
+     * instead of throttling active drivers by the coarse branch's morsel row limit.
+     */
+    @Test
+    public void testMixedUnionAllBranchesKeepFullParallelism() throws Exception {
+        assertOnWorkers((compiler, context) -> {
+            context.getCairoEngine().getBatchTestHooks().setPlannedDrivers(DRIVERS);
+            final String sql = "SELECT sum(x) FROM ("
+                    + "SELECT x FROM long_sequence(80_000)"
+                    + " UNION ALL "
+                    + "SELECT x FROM (SELECT x, count(*) OVER (ORDER BY x) c FROM long_sequence(10_000))"
+                    + ")";
+            final ExchangeEvidence evidence = new ExchangeEvidence();
+            final long expected = 80_000L * 80_001L / 2 + 10_000L * 10_001L / 2;
+            Assert.assertEquals(expected, run(sql, evidence, compiler, context), 0);
+            Assert.assertEquals(DRIVERS, evidence.getActiveDrivers());
+        });
+    }
+
+    @Test
+    public void testDriversShareOneCut() throws Exception {
+        final int rows = 12 * FRAME_ROWS;
+        assertOnWorkers((compiler, context) -> {
+            context.getCairoEngine().execute("CREATE TABLE t AS (SELECT x / 7.0 d, x % 5 k, (x * 10_000)::TIMESTAMP ts FROM long_sequence(" + rows + ")) TIMESTAMP(ts)", context);
+            assertCuts("SELECT count(*) FROM t WHERE d > 1", countMorsels(framesOf(rows)), 1, compiler, context);
+            // the sum rounds by morsel, so its last digits show where the scan was cut
+            final double sum = assertCuts("SELECT sum(d) FROM t", countMorsels(framesOf(rows)), 1, compiler, context);
+            final double exact = sumOfSevenths(rows);
+            Assert.assertEquals(exact, sum, exact * 1e-12);
+            // the last bucket goes out in a morsel of its own. A plan for one driver finds the buckets in a step above the scan
+            assertCuts("SELECT max(d) m, ts FROM t SAMPLE BY 1h", countMorsels(framesOf(rows)) + 1, 2, compiler, context);
+        });
+    }
+
+    @Test
+    public void testEachBranchOfAUnionIsCutOnItsOwn() throws Exception {
+        final int rows = 12 * FRAME_ROWS;
+        assertOnWorkers((compiler, context) -> {
+            context.getCairoEngine().execute("CREATE TABLE t AS (SELECT x / 7.0 d FROM long_sequence(" + rows + "))", context);
+            final String union = "(SELECT d FROM t UNION ALL SELECT d FROM t)";
+            // a plan for one driver reads the UNION in a step of its own, below the aggregate
+            assertCuts("SELECT count(*) FROM " + union + " WHERE d > 1", 2 * countMorsels(framesOf(rows)), 2, compiler, context);
+            final double sum = assertCuts("SELECT sum(d) FROM " + union, 2 * countMorsels(framesOf(rows)), 2, compiler, context);
+            final double exact = 2 * sumOfSevenths(rows);
+            Assert.assertEquals(exact, sum, exact * 1e-12);
+        });
+    }
+
+    @Test
+    public void testLimitEndsTheScan() throws Exception {
+        assertOnWorkers((compiler, context) -> {
+            context.getCairoEngine().execute("CREATE TABLE t AS (SELECT x FROM long_sequence(" + 12 * FRAME_ROWS + "))", context);
+            final ExchangeEvidence evidence = new ExchangeEvidence();
+            Assert.assertEquals(1, run("SELECT x FROM t WHERE x > 0 LIMIT 10", evidence, compiler, context), 0);
+            // the drivers read no further ahead of the consumer than their window, which holds 4 morsels for each
+            Assert.assertTrue("morsels " + evidence.getMorsels(), evidence.getMorsels() <= 4 * DRIVERS);
+        });
+    }
+
+    @Test
+    public void testLimitDoesNotChangeTheCut() throws Exception {
+        final int rows = 12 * FRAME_ROWS;
+        final long morsels = countMorsels(framesOf(rows));
+        assertOnWorkers((compiler, context) -> {
+            context.getCairoEngine().execute("CREATE TABLE t AS (SELECT x, x::TIMESTAMP ts FROM long_sequence(" + rows + ")) TIMESTAMP(ts)", context);
+            context.getCairoEngine().getBatchTestHooks().setPlannedDrivers(DRIVERS);
+            // the row is in the last morsel, which its driver may not complete once the query has it
+            assertMorsels("SELECT x FROM t WHERE x > 11_999_998 LIMIT 1", "11999999", morsels - 1, morsels, compiler, context);
+            assertMorsels("SELECT x FROM t WHERE x > 11_999_998 ORDER BY ts LIMIT 1", "11999999", morsels - 1, morsels, compiler, context);
+        });
+    }
+
+    @Test
+    public void testLimitedRowsAreCutOnTheirOwn() throws Exception {
+        assertOnWorkers((compiler, context) -> {
+            context.getCairoEngine().execute("CREATE TABLE t AS (SELECT x FROM long_sequence(" + 12 * FRAME_ROWS + "))", context);
+            context.getCairoEngine().getBatchTestHooks().setPlannedDrivers(DRIVERS);
+            final long expected = countMorselsOf(SegmentInput.morselRows(FRAME_ROWS, MORSEL_ROWS, DRIVERS, false), FRAME_ROWS);
+            // the scan serves the first rows of 12 frames, and cuts them as those of a table of as many
+            assertMorsels("SELECT sum(x) FROM (SELECT x FROM t LIMIT 1_000_000)", "500000500000", expected, expected, compiler, context);
+            // the frames begin with the range
+            assertMorsels("SELECT sum(x) FROM (SELECT x FROM t LIMIT 500_000, 1_500_000)", "1000000500000", expected, expected, compiler, context);
+        });
+    }
+
+    @Test
+    public void testReadModesShareOneCut() throws Exception {
+        final int rows = 9 * FRAME_ROWS;
+        final String[] queries = {
+                "SELECT sum(d) FROM t",
+                // the rows go through a filter, which one mode may push down to the scan
+                "SELECT sum(d) FROM t WHERE k <> 3",
+                // no scan knows the rows of an interval before it searches them
+                "SELECT sum(d) FROM t WHERE ts >= '1970-01-01T05' AND ts < '1970-01-02T18'",
+                "SELECT avg(d) FROM (SELECT d FROM t UNION ALL SELECT d FROM t)",
+        };
+        for (boolean isParquet : new boolean[]{false, true}) {
+            final long[] morsels = new long[queries.length];
+            final long[] sums = new long[queries.length];
+            for (String mode : new String[]{"mmap", "io"}) {
+                setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, mode);
+                assertOnWorkers((compiler, context) -> {
+                    // 3 days of 3_000_000 rows
+                    context.getCairoEngine().execute("CREATE TABLE t AS (SELECT x / 7.0 d, x % 5 k, ((x - 1) * 28_800)::TIMESTAMP ts FROM long_sequence(" + rows + ")) TIMESTAMP(ts) PARTITION BY DAY", context);
+                    if (isParquet) {
+                        context.getCairoEngine().execute("ALTER TABLE t CONVERT PARTITION TO PARQUET WHERE ts >= 0", context);
+                    }
+                    for (int i = 0; i < queries.length; i++) {
+                        final ExchangeEvidence evidence = new ExchangeEvidence();
+                        final long sum = Double.doubleToRawLongBits(run(queries[i], evidence, compiler, context));
+                        if (!isParquet) {
+                            Assert.assertEquals(queries[i], mode.equals("io"), evidence.getNeededReadBytes() > 0);
+                        }
+                        if (morsels[i] > 0) {
+                            Assert.assertEquals(queries[i] + " parquet=" + isParquet, morsels[i], evidence.getMorsels());
+                            Assert.assertEquals(queries[i] + " parquet=" + isParquet, sums[i], sum);
+                        }
+                        morsels[i] = evidence.getMorsels();
+                        sums[i] = sum;
+                    }
+                    if (!isParquet) {
+                        Assert.assertEquals(countMorsels(framesOf(rows)), morsels[0]);
+                        Assert.assertEquals(countMorsels(framesOf(rows)), morsels[1]);
+                    }
+                    context.getCairoEngine().execute("DROP TABLE t", context);
+                });
+            }
+        }
+    }
+
+    /**
+     * The drivers share the rows of a frame, so a partition is one frame, however many drivers there are.
+     */
+    @Test
+    public void testPartitionsAreNotCutByTheDrivers() throws Exception {
+        assertOnWorkers((compiler, context) -> {
+            // 4 days of 300_000 rows: at 61_440 rows/morsel an unsplit partition has 5 morsels (20 total), whereas
+            // frames cut for 5 drivers (100_000 rows each) would have 2 morsels per frame (24 total)
+            context.getCairoEngine().execute("CREATE TABLE t AS (SELECT x::VARCHAR s, ((x - 1) * 288_000)::TIMESTAMP ts FROM long_sequence(1_200_000)) TIMESTAMP(ts) PARTITION BY DAY", context);
+            context.getCairoEngine().getBatchTestHooks().setPlannedDrivers(DRIVERS);
+            final long expected = 4 * countMorselsOf(SegmentInput.morselRows(1_200_000, MORSEL_ROWS, DRIVERS, false), 300_000);
+            assertMorsels("SELECT count(*) FROM t WHERE s ~ '7$'", "120000", expected, expected, compiler, context);
+        });
+    }
+
+    @Test
+    public void testParquetAndPrunedRowGroups() throws Exception {
+        // Parquet partitions cut into multiple row groups: both read modes produce identical floating-point bits across
+        // driver counts, and row-group min/max pruning skips pruned row groups so fewer morsels run
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 50_000);
+        final int rows = 600_001;
+        final String[] queries = {
+                "SELECT sum(d) FROM t",
+                "SELECT sum(d) FROM t WHERE x > 400_000",
+                "SELECT sum(d) FROM t WHERE ts >= '1970-01-02' AND x > 300_000",
+        };
+        // the row groups that the statistics leave, and the partition of the last row
+        final long[] expected = {12 + 1, 4 + 1, 2 + 4 + 1};
+        final long[] modeMorsels = new long[queries.length];
+        final long[] modeSums = new long[queries.length];
+        for (String mode : new String[]{"mmap", "io"}) {
+            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, mode);
+            assertOnWorkers((compiler, context) -> {
+                // 3 daily partitions of 200_000 rows, 4 Parquet row groups each, and the row of the last partition, which
+                // stays native
+                context.getCairoEngine().execute("CREATE TABLE t AS (SELECT x, x / 7.0 d, ((x - 1) * 432_000)::TIMESTAMP ts FROM long_sequence(" + rows + ")) TIMESTAMP(ts) PARTITION BY DAY", context);
+                context.getCairoEngine().execute("ALTER TABLE t CONVERT PARTITION TO PARQUET WHERE ts >= 0", context);
+                for (int i = 0; i < queries.length; i++) {
+                    final String sql = queries[i];
+                    long expectedBits = 0;
+                    long expectedMorsels = 0;
+                    for (int drivers = 1; drivers <= DRIVERS; drivers++) {
+                        context.getCairoEngine().getBatchTestHooks().setPlannedDrivers(drivers);
+                        final ExchangeEvidence evidence = new ExchangeEvidence();
+                        final double value = run(sql, evidence, compiler, context);
+                        final long bits = Double.doubleToRawLongBits(value);
+                        if (drivers == 1) {
+                            expectedBits = bits;
+                            expectedMorsels = evidence.getMorsels();
+                        } else {
+                            Assert.assertEquals(mode + " " + sql + " drivers=" + drivers, expectedBits, bits);
+                            Assert.assertEquals(mode + " " + sql + " drivers=" + drivers, expectedMorsels, evidence.getMorsels());
+                        }
+                    }
+                    if (modeMorsels[i] > 0) {
+                        Assert.assertEquals(sql, modeMorsels[i], expectedMorsels);
+                        Assert.assertEquals(sql, modeSums[i], expectedBits);
+                    } else {
+                        modeMorsels[i] = expectedMorsels;
+                        modeSums[i] = expectedBits;
+                    }
+                }
+                Assert.assertArrayEquals(expected, modeMorsels);
+                final double exactFull = sumOfSevenths(rows);
+                Assert.assertEquals(exactFull, Double.longBitsToDouble(modeSums[0]), exactFull * 1e-12);
+                final double exactTail = sumOfSevenths(rows) - sumOfSevenths(400_000);
+                Assert.assertEquals(exactTail, Double.longBitsToDouble(modeSums[1]), exactTail * 1e-12);
+                context.getCairoEngine().execute("DROP TABLE t", context);
+            });
+        }
+    }
+
+    private static void assertBetween(String message, long least, long most, long actual) {
+        Assert.assertTrue(message + ": " + actual + ", expected " + least + " to " + most, least <= actual && actual <= most);
+    }
+
+    /**
+     * Expects {@code morsels} morsels and the same bits of the result from {@code leastDrivers} drivers or more, and
+     * returns the result.
+     */
+    private static double assertCuts(String sql, long morsels, int leastDrivers, SqlCompiler compiler, SqlExecutionContext context) throws Exception {
+        double result = 0;
+        for (int drivers = leastDrivers; drivers <= DRIVERS; drivers++) {
+            context.getCairoEngine().getBatchTestHooks().setPlannedDrivers(drivers);
+            final ExchangeEvidence evidence = new ExchangeEvidence();
+            final double own = run(sql, evidence, compiler, context);
+            final String message = sql + ", drivers " + drivers;
+            Assert.assertEquals(message, morsels, evidence.getMorsels());
+            Assert.assertEquals(message, drivers, evidence.getActiveDrivers());
+            Assert.assertTrue(message, drivers == leastDrivers || Double.doubleToRawLongBits(own) == Double.doubleToRawLongBits(result));
+            result = own;
+        }
+        return result;
+    }
+
+    private static void assertMorsels(String sql, String expected, long least, long most, SqlCompiler compiler, SqlExecutionContext context) throws Exception {
+        final ExchangeEvidence evidence = new ExchangeEvidence();
+        Assert.assertEquals(sql, Double.parseDouble(expected), run(sql, evidence, compiler, context), 0);
+        assertBetween(sql, least, most, evidence.getMorsels());
+    }
+
+    private static void assertOnWorkers(CutTest test) throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, FRAME_ROWS);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 100_000);
+        assertMemoryLeak(() -> {
+            final TestWorkerPool pool = new TestWorkerPool("morsel-cut", WORKERS, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
+            TestUtils.execute(pool, (engine, compiler, context) -> {
+                final QueryEngine previousEngine = context.getQueryEngine();
+                context.setQueryEngine(QueryEngine.BATCH);
+                // that of a server
+                engine.getBatchTestHooks().setMorselRows(MORSEL_ROWS);
+                try {
+                    test.run(compiler, context);
+                } finally {
+                    engine.getBatchTestHooks().setPlannedDrivers(0);
+                    context.setQueryEngine(previousEngine);
+                }
+            }, configuration, LOG);
+        });
+    }
+
+    /**
+     * The morsels of a scan of {@code frames}, rows of each.
+     */
+    private static long countMorsels(int... frames) {
+        return countMorselsOf(MORSEL_ROWS, frames);
+    }
+
+    /**
+     * The morsels of a scan of {@code frames}, rows of each, that hold {@code morselRows} rows at most.
+     */
+    static long countMorselsOf(int morselRows, int... frames) {
+        long morsels = 0;
+        for (int frame : frames) {
+            morsels += (frame + morselRows - 1) / morselRows;
+        }
+        return morsels;
+    }
+
+    /**
+     * The rows of each frame of a table of {@code rows} rows without partitions.
+     */
+    private static int[] framesOf(int rows) {
+        final int[] frames = new int[(rows + FRAME_ROWS - 1) / FRAME_ROWS];
+        Arrays.fill(frames, FRAME_ROWS);
+        frames[frames.length - 1] = rows - (frames.length - 1) * FRAME_ROWS;
+        return frames;
+    }
+
+    private static double run(String sql, ExchangeEvidence evidence, SqlCompiler compiler, SqlExecutionContext context) throws Exception {
+        try (
+                RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory();
+                RecordCursor cursor = factory.getCursor(context)
+        ) {
+            Assert.assertTrue(cursor.hasNext());
+            final double value = switch (ColumnType.tagOf(factory.getMetadata().getColumnType(0))) {
+                case ColumnType.LONG -> cursor.getRecord().getLong(0);
+                default -> cursor.getRecord().getDouble(0);
+            };
+            while (cursor.hasNext()) {
+                // reads the rest
+            }
+            ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(evidence);
+            return value;
+        }
+    }
+
+    /**
+     * The sum of 1 / 7 to {@code count} / 7, which carries what each addition loses.
+     */
+    private static double sumOfSevenths(int count) {
+        double sum = 0;
+        double lost = 0;
+        for (int x = 1; x <= count; x++) {
+            final double value = x / 7.0 - lost;
+            final double next = sum + value;
+            lost = next - sum - value;
+            sum = next;
+        }
+        return sum;
+    }
+
+    @FunctionalInterface
+    private interface CutTest {
+        void run(SqlCompiler compiler, SqlExecutionContext context) throws Exception;
+    }
+}

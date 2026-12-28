@@ -43,7 +43,7 @@ import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.batch.HostFunctionFactory;
+import io.questdb.griffin.batch.expr.HostFunctionFactory;
 import io.questdb.griffin.engine.EmptyTableRecordCursorFactory;
 import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.griffin.engine.functions.LongFunction;
@@ -70,28 +70,28 @@ import org.junit.Assert;
  * {@link #assertMetadataFaultSweep} fails each {@code getColumnType()} call a compilation makes, one
  * at a time; {@link #assertCompileOomSweep} covers the constructors that do allocate.
  * {@code owned_long} fails its own lifecycle on demand: {@link #assertLongInstantiationFaultSweep} fails
- * each instantiation a compilation makes, {@link #failLongCompilation} fails a batch compilation of its kernel, and
- * {@link #assertCursorFails} runs a query whose {@code owned_long} fails {@code init()} or its value read.
+ * each instantiation a compilation makes, and {@link #assertCursorFails} runs a query whose {@code owned_long} fails
+ * {@code init()} or its value read. {@code unrouted} has no lowering, so the batch engine fails to compile its call,
+ * see {@link #UNROUTED_FAULT}.
  */
 final class OwnershipFixture implements AutoCloseable {
-    static final String LONG_COMPILATION_FAULT = "owned_long compilation fault";
+    static final String UNROUTED_FAULT = "function declares no batch route: unrouted(L)";
     private static final String LONG_FUNCTION = "owned_long";
     private static final String LONG_INSTANTIATION_FAULT = "owned_long instantiation fault";
     private static final int OOM_SWEEP_SLACK_MAX = 16 * 1024 * 1024;
     private static final int OOM_SWEEP_STEP = 64;
     private static final String TABLE_FUNCTION = "owned_table";
+    private static final String UNROUTED_FUNCTION = "unrouted";
     private final FunctionFactoryCache functionFactoryCache;
     private final ObjList<TrackingLong> longs = new ObjList<>();
     private final ObjList<TableSpec> specs = new ObjList<>();
     private final ObjList<TrackingFactory> tables = new ObjList<>();
     private int columnTypeCalls;
     private int failingColumnTypeCall = -1;
-    private int failingLongCompilation = -1;
     private int failingLongInstantiation = -1;
     private boolean isLongInstantiationFaultRaised;
     private boolean isLongRuntimeConstant = true;
     private RuntimeException longCloseFailure;
-    private int longCompilations;
     private int longCloseFailureSkipCount;
     private RuntimeException longInitFailure;
     private int longInstantiations;
@@ -157,6 +157,23 @@ final class OwnershipFixture implements AutoCloseable {
                 return function;
             }
         }, LONG_FUNCTION);
+        register(new FunctionFactory() {
+            @Override
+            public int getResultType(IntList argTypes) {
+                return ColumnType.LONG;
+            }
+
+            @Override
+            public String getSignature() {
+                return UNROUTED_FUNCTION + "(L)";
+            }
+
+            @Override
+            public Function newInstance(int position, ObjList<Function> args, IntList argPositions,
+                                        CairoConfiguration configuration, SqlExecutionContext context) {
+                return args.getQuick(0);
+            }
+        }, UNROUTED_FUNCTION);
     }
 
     static boolean hasSuppressed(Throwable thrown, Throwable expected) {
@@ -339,6 +356,7 @@ final class OwnershipFixture implements AutoCloseable {
     public void close() {
         functionFactoryCache.getFactories().remove(TABLE_FUNCTION);
         functionFactoryCache.getFactories().remove(LONG_FUNCTION);
+        functionFactoryCache.getFactories().remove(UNROUTED_FUNCTION);
     }
 
     void failLongClose(RuntimeException failure) {
@@ -366,14 +384,6 @@ final class OwnershipFixture implements AutoCloseable {
         }
     }
 
-    /**
-     * Fails the {@code call}-th batch compilation of an {@code owned_long} kernel since the last {@link #reset()}
-     * with an {@link SqlException} at the call's position; -1 disarms the failure.
-     */
-    void failLongCompilation(int call) {
-        failingLongCompilation = call;
-    }
-
     void failLongInit(RuntimeException failure) {
         longInitFailure = failure;
     }
@@ -398,7 +408,6 @@ final class OwnershipFixture implements AutoCloseable {
         tables.clear();
         longs.clear();
         columnTypeCalls = 0;
-        longCompilations = 0;
         longInstantiations = 0;
         isLongInstantiationFaultRaised = false;
     }

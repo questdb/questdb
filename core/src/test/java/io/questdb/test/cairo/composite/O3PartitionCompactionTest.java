@@ -3454,6 +3454,7 @@ public class O3PartitionCompactionTest extends AbstractCairoTest {
     private void assertTypedFrontMatchesExpected() throws Exception {
         assertQuery("select i, c_varchar from x where c_covering = 'b' and ts in '" + SPLIT_DAY + "'")
                 .noLeakCheck()
+                .withBatchPlanContaining("Index Scan", "covering index: c_covering")
                 .assertsPlanContaining("CoveringIndex on: c_covering");
         assertSqlCursors("expected", "select * from x where ts in '" + SPLIT_DAY + "'");
         assertSqlCursors(

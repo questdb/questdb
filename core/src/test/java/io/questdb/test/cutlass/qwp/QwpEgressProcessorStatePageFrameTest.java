@@ -30,6 +30,7 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cutlass.qwp.server.egress.QwpEgressProcessorState;
 import io.questdb.griffin.CompiledQuery;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cairo.Overrides;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
@@ -38,6 +39,7 @@ public class QwpEgressProcessorStatePageFrameTest extends AbstractCairoTest {
 
     @Test
     public void testBeginStreamingPageFrameRejectsMetadataOnlyFrames() throws Exception {
+        Overrides.assumeLegacyEngine("tests legacy single-key covering-index metadata-only PageFrameCursor");
         // A single-key covering index scan produces page frames that carry no column data.
         // The columnar emit path reads frame addresses directly, so it would ship NULLs; the
         // upgrade processor streams such a factory through the RecordCursor path instead.

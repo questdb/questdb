@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.batch;
 
+import io.questdb.griffin.batch.scan.TableScan;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.DelegatingRecord;
 import io.questdb.cairo.sql.Record;
@@ -97,8 +98,9 @@ public final class ResultBatch extends SubqueryRows implements Consumer<BatchVie
         nextRow = 0;
     }
 
+    /** Moves to the next row for a consumer that reads row by row and may stop at any of them, see {@link Source#pollResult}. */
     public boolean advanceRow() {
-        if (ensureRows()) {
+        if (hasRows(poll(1))) {
             nextRow();
             return true;
         }
@@ -143,6 +145,20 @@ public final class ResultBatch extends SubqueryRows implements Consumer<BatchVie
     }
 
     /**
+     * Returns the pipeline's symbol table for output column {@code column}, settling any pending open
+     * in place first. Unlike {@link #getSymbolTable(int)}, this works before the first batch is polled.
+     */
+    public @Nullable SymbolTable getPipelineSymbolTable(int column) {
+        if (source.isOpenPending()) {
+            final Status settled = settleOpenInPlace();
+            if (settled == Status.FAILED) {
+                throw failure;
+            }
+        }
+        return output.pipeline.getSymbolTable(column);
+    }
+
+    /**
      * The dictionary the keys of a SYMBOL column of the current batch belong to, or null when the rows of the batch
      * are evaluated as they are read. A column can publish another dictionary in every batch.
      */
@@ -155,22 +171,18 @@ public final class ResultBatch extends SubqueryRows implements Consumer<BatchVie
 
     @Override
     public boolean ensureRows() {
-        return switch (poll()) {
-            case READY -> true;
-            case END -> false;
-            case PENDING -> throw QueryPendingException.INSTANCE;
-            case FAILED -> throw failure;
-        };
+        return hasRows(poll());
+    }
+
+    public boolean ensureRows(long maxRows) {
+        if (maxRows <= 0) {
+            throw new IllegalArgumentException("maxRows must be positive: " + maxRows);
+        }
+        return hasRows(poll(maxRows));
     }
 
     public Status poll() {
-        if (remaining() > 0) {
-            return Status.READY;
-        }
-        if (status == Status.FAILED) {
-            return status;
-        }
-        return status = source.pollResult(this, waitSink());
+        return poll(Long.MAX_VALUE);
     }
 
     public RuntimeException getFailure() {
@@ -212,6 +224,25 @@ public final class ResultBatch extends SubqueryRows implements Consumer<BatchVie
      */
     public Status settleOpenInPlace() {
         return settleOpen(null);
+    }
+
+    private boolean hasRows(Status status) {
+        return switch (status) {
+            case READY -> true;
+            case END -> false;
+            case PENDING -> throw QueryPendingException.INSTANCE;
+            case FAILED -> throw failure;
+        };
+    }
+
+    private Status poll(long rows) {
+        if (remaining() > 0) {
+            return Status.READY;
+        }
+        if (status == Status.FAILED) {
+            return status;
+        }
+        return status = source.pollResult(this, rows, waitSink());
     }
 
     private Status settleOpen(@Nullable TaskWait.Sink sink) {
@@ -307,6 +338,11 @@ public final class ResultBatch extends SubqueryRows implements Consumer<BatchVie
                 } catch (QueryPendingException pending) {
                     suspended = true;
                     throw pending;
+                } finally {
+                    // the copy moves the columns as they grow
+                    if (stagedRecord != null) {
+                        stagedRecord.of(rows);
+                    }
                 }
             }
             canPin = !suspended && end == firstRow + rows.getRowCount();
@@ -317,7 +353,7 @@ public final class ResultBatch extends SubqueryRows implements Consumer<BatchVie
                 return peekRow(offset);
             }
             if (stagedRecord == null) {
-                stagedRecord = new BatchRecord();
+                stagedRecord = new BatchRecord(true);
                 stagedRecord.of(rows);
             }
             return stagedRecord.at(nextRow + offset - firstRow);
@@ -336,14 +372,16 @@ public final class ResultBatch extends SubqueryRows implements Consumer<BatchVie
     public abstract static class Output implements QuietCloseable {
         // the batch's columns are the output's, which a consumer of whole batches reads
         final boolean hasBatchColumns;
-        final boolean hasDirectColumns;
+        public final boolean hasDirectColumns;
         // the pipeline the output reads the rows of
-        final BatchPipeline pipeline;
+        public final BatchPipeline pipeline;
         private BatchView batch;
+        // the facade when it reads the rows of a deferred projection as well, which each row binds, or null
+        private @Nullable DelegatingRecord deferred;
         private Record facade;
         private BatchRecord record;
 
-        Output(BatchPipeline pipeline, boolean hasBatchColumns, boolean hasDirectColumns) {
+        public Output(BatchPipeline pipeline, boolean hasBatchColumns, boolean hasDirectColumns) {
             assert hasBatchColumns || !hasDirectColumns;
             this.pipeline = pipeline;
             this.hasBatchColumns = hasBatchColumns;
@@ -353,6 +391,7 @@ public final class ResultBatch extends SubqueryRows implements Consumer<BatchVie
         @Override
         public void close() {
             of(null);
+            deferred = null;
             facade = null;
             record = Misc.free(record);
         }
@@ -363,25 +402,34 @@ public final class ResultBatch extends SubqueryRows implements Consumer<BatchVie
 
         final Record at(int row) {
             final Record result = getRecord();
-            if (result instanceof DelegatingRecord deferred) {
-                deferred.of(record.at(row));
-            } else {
-                record.setRow(row);
-            }
+            moveTo(row);
             return result;
+        }
+
+        /** Moves the record of the rows to {@code row}, when a consumer reads through it. */
+        final void moveTo(int row) {
+            if (record != null) {
+                if (deferred != null) {
+                    deferred.of(record.at(row));
+                } else {
+                    record.setRow(row);
+                }
+            }
         }
 
         /**
          * Forgets the symbol tables the closed cursor handed out, so that the next cursor hands out its own.
          */
-        void clearSymbolTables() {
+        public void clearSymbolTables() {
         }
 
         final Record getRecord() {
             if (facade == null) {
-                record = new BatchRecord(hasBatchColumns);
-                record.of(batch);
-                facade = newFacade(record);
+                final BatchRecord rows = new BatchRecord(hasBatchColumns);
+                rows.of(batch);
+                facade = newFacade(rows);
+                deferred = facade instanceof DelegatingRecord delegating ? delegating : null;
+                record = rows;
             }
             return facade;
         }
@@ -390,20 +438,20 @@ public final class ResultBatch extends SubqueryRows implements Consumer<BatchVie
          * The symbol table of output column {@code columnIndex}, which a cursor's consumer keeps across the
          * executions of the cursor.
          */
-        abstract SymbolTable getSymbolTable(int columnIndex);
+        public abstract SymbolTable getSymbolTable(int columnIndex);
 
         /**
          * The record a consumer reads the output's row through, over {@code record}, the record of the batch's rows.
          */
-        abstract Record newFacade(BatchRecord record);
+        public abstract Record newFacade(BatchRecord record);
 
-        abstract SymbolTable newSymbolTable(int columnIndex);
+        public abstract SymbolTable newSymbolTable(int columnIndex);
 
         final void of(@Nullable BatchView batch) {
             this.batch = batch;
             if (record != null) {
                 record.of(batch);
-                if (batch == null && facade instanceof DelegatingRecord deferred) {
+                if (batch == null && deferred != null) {
                     deferred.of(null);
                 }
             }
@@ -413,13 +461,13 @@ public final class ResultBatch extends SubqueryRows implements Consumer<BatchVie
          * The last step of an open of the execution, once the pipeline is open. A step that waits runs again from its
          * start.
          */
-        abstract void open(SqlExecutionContext executionContext) throws SqlException;
+        public abstract void open(SqlExecutionContext executionContext) throws SqlException;
 
         /**
          * Ends an execution of the output: it reads no batch until it opens again. Returns {@code failure} with a
          * cleanup failure folded in.
          */
-        @Nullable Throwable release(@Nullable Throwable failure) {
+        public @Nullable Throwable release(@Nullable Throwable failure) {
             of(null);
             return failure;
         }
@@ -427,10 +475,11 @@ public final class ResultBatch extends SubqueryRows implements Consumer<BatchVie
 
     public interface Source {
         /**
-         * Delivers the next batch to {@code sink}. {@code waitSink}: the consumer's task-wait sink, which the poll runs
+         * Delivers the next batch to {@code sink}, whose consumer still reads {@code rows} rows of the result, see
+         * {@link BatchOperator#demand}. {@code waitSink}: the consumer's task-wait sink, which the poll runs
          * under and passes the waits it meets to, or null.
          */
-        Status pollResult(ResultBatch sink, @Nullable TaskWait.Sink waitSink);
+        Status pollResult(ResultBatch sink, long rows, @Nullable TaskWait.Sink waitSink);
 
         boolean isOpenPending();
 

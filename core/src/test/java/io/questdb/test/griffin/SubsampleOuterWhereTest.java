@@ -78,10 +78,13 @@ public class SubsampleOuterWhereTest extends AbstractCairoTest {
                     final QueryAssertion query = assertQuery("SELECT * FROM (" + sample + ") WHERE x > 0");
                     if (isLight) {
                         query.withPlanContaining("CachedWindowLightSelect")
-                                .withPlanNotContaining("__keep_subsample and");
+                                .withPlanNotContaining("__keep_subsample and")
+                                .withBatchPlanContaining("Cached Window", "filter: x > 0", "filter: __keep_subsample")
+                                .withBatchPlanNotContaining("__keep_subsample AND");
                     } else {
                         query.withPlanContaining("CachedWindow")
-                                .withPlanNotContaining("CachedWindowLight");
+                                .withPlanNotContaining("CachedWindowLight")
+                                .withBatchPlanContaining("Cached Window", "filter: x > 0", "filter: __keep_subsample");
                     }
                     query.timestamp("ts").returns(HEADER + LAST_ROW);
                 }
@@ -149,6 +152,7 @@ public class SubsampleOuterWhereTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .withPlanContaining("Filter", "CachedWindowLight")
                     .withPlanNotContaining("CachedWindowLightSelect")
+                    .withBatchPlanContaining("Cached Window", "filter: __keep_subsample AND x > 0")
                     .returns("""
                             ts\tx\tv\t__keep_subsample
                             2024-01-01T04:00:00.000000Z\t5\t50.0\ttrue
@@ -163,6 +167,7 @@ public class SubsampleOuterWhereTest extends AbstractCairoTest {
             final String sample = "SELECT ts, x, v FROM (SELECT ts, x, v FROM t) WHERE x > 0 SUBSAMPLE lttb(v, 2)";
             assertFusedQuery(sample).timestamp("ts")
                     .withPlanContaining("CachedWindowLightSelect", "Async ", "filter: 0<x")
+                    .withBatchPlanContaining("Cached Window", "Table Scan", "3 - filter: x > 0")
                     .returns("""
                             ts\tx\tv
                             2024-01-01T01:00:00.000000Z\t2\t20.0
@@ -170,6 +175,7 @@ public class SubsampleOuterWhereTest extends AbstractCairoTest {
                             """);
             assertFusedQuery("SELECT * FROM (" + sample + ") WHERE x < 5")
                     .timestamp("ts").withPlanContaining("CachedWindowLightSelect", "Async ", "filter: 0<x")
+                    .withBatchPlanContaining("Cached Window", "1 - filter: x < 5", "4 - filter: x > 0")
                     .returns("""
                             ts\tx\tv
                             2024-01-01T01:00:00.000000Z\t2\t20.0
@@ -177,6 +183,8 @@ public class SubsampleOuterWhereTest extends AbstractCairoTest {
             // An ordinary subquery has no barrier and retains scan-level filtering.
             assertQuery("SELECT * FROM (SELECT ts, x, v FROM t) WHERE x = 3")
                     .timestamp("ts").withPlanContaining("Async ", "filter: x=3")
+                    .withBatchPlanContaining("Table Scan", "0 - filter: x = 3")
+                    .withBatchPlanNotContaining("Filter")
                     .returns("""
                             ts\tx\tv
                             2024-01-01T02:00:00.000000Z\t3\t30.0
@@ -197,7 +205,10 @@ public class SubsampleOuterWhereTest extends AbstractCairoTest {
             // A predicate on the nullable side drops the NULL-extended rows, so the join runs as an inner join, which
             // may hash the smaller input and then declares no timestamp.
             assertFusedQuery("SELECT s.ts, s.x, s.v, r.x AS rx FROM (" + SAMPLE + ") s LEFT JOIN t r ON s.x = r.x WHERE r.x > 0")
-                    .withPlanContaining("Hash Join Light").noRandomAccess().returns(expected);
+                    .withPlanContaining("Hash Join Light")
+                    .withBatchPlanContaining("Hash Join", "7 - filter: r.x > 0")
+                    .withBatchPlanNotContaining("Hash Left Join")
+                    .noRandomAccess().returns(expected);
         });
     }
 
@@ -232,6 +243,7 @@ public class SubsampleOuterWhereTest extends AbstractCairoTest {
             createTable();
             assertFusedQuery("SELECT * FROM (" + SAMPLE + ") WHERE x > 0")
                     .timestamp("ts").withPlanContaining("CachedWindowLightSelect", "Filter filter: 0<x")
+                    .withBatchPlanContaining("Cached Window", "1 - filter: x > 0", "2 - filter: __keep_subsample")
                     .returns(HEADER + LAST_ROW);
         });
     }
@@ -275,6 +287,7 @@ public class SubsampleOuterWhereTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .withPlanContaining("CachedWindow", "AsOf Join")
                     .withPlanNotContaining("CachedWindowLight")
+                    .withBatchPlanContaining("Cached Window", "Asof Join Frame Lookup", "1 - filter: x > 0", "2 - filter: __keep_subsample")
                     .returns("""
                             ts\tx\tv\tbx
                             2024-01-01T04:00:00.000000Z\t5\t50.0\t5
@@ -289,6 +302,8 @@ public class SubsampleOuterWhereTest extends AbstractCairoTest {
             createTable();
             assertFusedQuery("SELECT * FROM (SELECT ts, avg(v) AS value FROM t SAMPLE BY 1h SUBSAMPLE lttb(value, 2)) WHERE value > 10")
                     .timestamp("ts").withPlanContaining("CachedWindowLightSelect", "Group By")
+                    .withBatchPlanContaining("Cached Window", "Group By", "1 - filter: value > 10")
+                    .withBatchPlanNotContaining("Stream Group By")
                     .returns("""
                             ts\tvalue
                             2024-01-01T04:00:00.000000Z\t50.0
@@ -305,6 +320,7 @@ public class SubsampleOuterWhereTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM (SELECT ts, avg(v) AS value FROM t SAMPLE BY 1h SUBSAMPLE lttb(value, 2)) WHERE value > 10")
                     .noLeakCheck().timestamp("ts")
                     .withPlanContaining("CachedWindow", "Stream Group By").withPlanNotContaining("CachedWindowLightSelect")
+                    .withBatchPlanContaining("Cached Window", "Stream Group By", "1 - filter: value > 10")
                     .returns("""
                             ts\tvalue
                             2024-01-01T04:00:00.000000Z\t50.0
@@ -312,6 +328,7 @@ public class SubsampleOuterWhereTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM (SELECT DISTINCT ts, x, v FROM t SUBSAMPLE uniform(2)) WHERE x > 0")
                     .noLeakCheck()
                     .withPlanContaining("CachedWindow", "Async Stream Group By").withPlanNotContaining("CachedWindowLightSelect")
+                    .withBatchPlanContaining("Cached Window", "Stream Group By", "1 - filter: x > 0")
                     .returns(HEADER + LAST_ROW);
         });
     }
@@ -336,6 +353,7 @@ public class SubsampleOuterWhereTest extends AbstractCairoTest {
             assertQuery(sample).timestamp("ts")
                     .withPlanContaining("CachedWindow", "functions: [row_number()]")
                     .withPlanNotContaining("CachedWindowLight")
+                    .withBatchPlanContaining("Cached Window", "└─Window", "functions: [row_number() AS rn]")
                     .returns("""
                             ts\tx\tv\trn
                             2024-01-01T00:00:00.000000Z\t0\t10.0\t1
@@ -344,6 +362,7 @@ public class SubsampleOuterWhereTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM (" + sample + ") WHERE rn > 1").timestamp("ts")
                     .withPlanContaining("CachedWindow", "functions: [row_number()]")
                     .withPlanNotContaining("CachedWindowLight")
+                    .withBatchPlanContaining("Cached Window", "└─Window", "functions: [row_number() AS rn]", "1 - filter: rn > 1")
                     .returns("""
                             ts\tx\tv\trn
                             2024-01-01T04:00:00.000000Z\t5\t50.0\t5
@@ -357,6 +376,8 @@ public class SubsampleOuterWhereTest extends AbstractCairoTest {
             createTable();
             assertFusedQuery("SELECT * FROM (" + SAMPLE + ") WHERE ts >= '2024-01-01T01:00:00.000000Z'")
                     .timestamp("ts").withPlanNotContaining("Interval forward scan")
+                    .withBatchPlanContaining("1 - filter: ts >=")
+                    .withBatchPlanNotContaining("Interval Scan")
                     .returns(HEADER + LAST_ROW);
             bindVariableService.setLong(0, 0);
             assertFusedQuery("SELECT * FROM (" + SAMPLE + ") WHERE x > $1")
@@ -393,6 +414,8 @@ public class SubsampleOuterWhereTest extends AbstractCairoTest {
             // A user's boolean with the helper's spelling must not block ordinary pushdown.
             assertQuery("SELECT * FROM (SELECT * FROM c) WHERE __keep_subsample AND v = 30")
                     .timestamp("ts").withPlanContaining("Async ")
+                    .withBatchPlanContaining("Table Scan", "0 - filter: __keep_subsample AND v = 30")
+                    .withBatchPlanNotContaining("Filter")
                     .returns("""
                             ts\t__keep_subsample\t__keep_subsample1\tv
                             2024-01-01T02:00:00.000000Z\ttrue\tfalse\t30.0
@@ -413,6 +436,8 @@ public class SubsampleOuterWhereTest extends AbstractCairoTest {
     }
 
     private QueryAssertion assertFusedQuery(String query) {
-        return assertQuery(query).withPlanContaining("CachedWindowLightSelect");
+        return assertQuery(query)
+                .withPlanContaining("CachedWindowLightSelect")
+                .withBatchPlanContaining("Cached Window", "filter: __keep_subsample");
     }
 }

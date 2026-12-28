@@ -25,7 +25,6 @@
 package io.questdb.test.griffin.batch;
 
 import io.questdb.cairo.CairoConfiguration;
-import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
@@ -40,7 +39,6 @@ import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.griffin.engine.functions.RecordFreeFunctionFactory;
 import io.questdb.griffin.engine.functions.eq.EqIntFunctionFactory;
 import io.questdb.griffin.engine.table.ParquetRowGroupFilter;
-import io.questdb.jit.JitUtil;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import io.questdb.test.AbstractCairoTest;
@@ -49,7 +47,7 @@ import org.junit.Test;
 
 public class BatchPredicateOverrideTest extends AbstractCairoTest {
     @Test
-    public void testJitUsesBoundEquality() throws Exception {
+    public void testFilterUsesBoundEquality() throws Exception {
         checkOverride(false);
     }
 
@@ -58,10 +56,9 @@ public class BatchPredicateOverrideTest extends AbstractCairoTest {
         checkOverride(true);
     }
 
-    private static int count(String predicate, boolean expectJit) throws SqlException {
+    private static int count(String predicate) throws SqlException {
         try (RecordCursorFactory factory = select("select i from t where " + predicate);
              RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-            Assert.assertEquals(expectJit, factory.usesCompiledFilter());
             int rows = 0;
             while (cursor.hasNext()) {
                 rows++;
@@ -78,7 +75,6 @@ public class BatchPredicateOverrideTest extends AbstractCairoTest {
                 execute("alter table t convert partition to parquet list '1970-01-01'");
             }
             final SqlExecutionContextImpl context = (SqlExecutionContextImpl) sqlExecutionContext;
-            final int jitMode = context.getJitMode();
             final boolean pruning = context.isParquetRowGroupPruningEnabled();
             final ObjList<FunctionFactoryDescriptor> equalities = engine.getFunctionFactoryCache().getFactories().get("=");
             final Equality override = new Equality();
@@ -87,12 +83,12 @@ public class BatchPredicateOverrideTest extends AbstractCairoTest {
                 index++;
             }
             final FunctionFactoryDescriptor original = equalities.getQuick(index);
+            final QueryEngine previousEngine = context.getQueryEngine();
             try {
                 context.setQueryEngine(QueryEngine.BATCH);
-                context.setJitMode(parquet ? SqlJitMode.JIT_MODE_DISABLED : SqlJitMode.JIT_MODE_ENABLED);
                 context.setParquetRowGroupPruningEnabled(parquet);
                 ParquetRowGroupFilter.resetRowGroupsSkipped();
-                Assert.assertEquals(0, count("i=99", !parquet && JitUtil.isJitSupported()));
+                Assert.assertEquals(0, count("i=99"));
                 if (parquet) {
                     Assert.assertEquals(1, ParquetRowGroupFilter.getRowGroupsSkipped());
                 }
@@ -100,14 +96,13 @@ public class BatchPredicateOverrideTest extends AbstractCairoTest {
                 for (String predicate : new String[]{"i=99", "i=99 or i=100"}) {
                     override.reads = 0;
                     ParquetRowGroupFilter.resetRowGroupsSkipped();
-                    Assert.assertEquals(5, count(predicate, false));
+                    Assert.assertEquals(5, count(predicate));
                     Assert.assertEquals(5, override.reads);
                     Assert.assertEquals(0, ParquetRowGroupFilter.getRowGroupsSkipped());
                 }
             } finally {
                 equalities.setQuick(index, original);
-                context.setQueryEngine(QueryEngine.LEGACY);
-                context.setJitMode(jitMode);
+                context.setQueryEngine(previousEngine);
                 context.setParquetRowGroupPruningEnabled(pruning);
             }
         });

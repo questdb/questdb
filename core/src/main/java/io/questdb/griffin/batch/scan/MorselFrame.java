@@ -1,0 +1,306 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+
+package io.questdb.griffin.batch.scan;
+
+import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.sql.PageFrame;
+import io.questdb.cairo.sql.PageFrameAddressCache;
+import io.questdb.cairo.sql.PageFrameMemory;
+import io.questdb.cairo.sql.PageFrameMemoryPool;
+import io.questdb.cairo.sql.PartitionFormat;
+import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.griffin.engine.table.parquet.ParquetDecoder;
+import io.questdb.std.DirectLongList;
+import io.questdb.std.IntHashSet;
+import io.questdb.std.Rows;
+import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
+
+/**
+ * The frame of the morsel a {@link MorselSource} reads, copied as the source claims the morsel: the page frame a scan
+ * hands over is valid only during the claim. It is the one frame the source keeps, and the next claim overwrites it,
+ * because the batches of a morsel copy the addresses they read and keep the pages through their owners. As a
+ * {@link PageFrameMemory} it serves the pages of a native frame, column by column and in no native list, as only Java
+ * reads them; of a Parquet frame it keeps the decoder and the row group, which the storages of the source decode.
+ */
+public final class MorselFrame implements PageFrameMemory {
+    private static final int AUX_ADDRESS = 2;
+    private static final int AUX_SIZE = 3;
+    private static final int DATA_ADDRESS = 0;
+    private static final int DATA_SIZE = 1;
+    // the addresses serve the pages of a native frame; the values of a Parquet frame are in the decode of a storage
+    private static final String NOT_NATIVE = "the addresses of a claimed Parquet frame are in the decode of its storage";
+    // the longs of a column in the pages
+    private static final int PAGE_LONGS = 4;
+    private final int columnCount;
+    private final RecordMetadata metadata;
+    // per column of a native frame: the addresses and the sizes of its pages, see PAGE_LONGS
+    private final long[] pages;
+    // counts the claims, which tells a claim apart from the claims of the same frame before it
+    private long claim = -1;
+    private byte format = -1;
+    private long frameSize;
+    private @Nullable ParquetDecoder parquetDecoder;
+    private int parquetRowGroup;
+    private int parquetRowGroupHi;
+    private int parquetRowGroupLo;
+    private long rowIdOffset;
+    private int serial = -1;
+
+    MorselFrame(RecordMetadata metadata) {
+        this.metadata = metadata;
+        columnCount = metadata.getColumnCount();
+        pages = new long[columnCount * PAGE_LONGS];
+    }
+
+    @Override
+    public long getAuxPageAddress(int columnIndex) {
+        assert format == PartitionFormat.NATIVE : NOT_NATIVE;
+        return pages[columnIndex * PAGE_LONGS + AUX_ADDRESS];
+    }
+
+    @Override
+    public DirectLongList getAuxPageAddresses() {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public long getAuxPageSize(int columnIndex) {
+        assert format == PartitionFormat.NATIVE : NOT_NATIVE;
+        return pages[columnIndex * PAGE_LONGS + AUX_SIZE];
+    }
+
+    @Override
+    public DirectLongList getAuxPageSizes() {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public int getColumnCount() {
+        return columnCount;
+    }
+
+    @Override
+    public int getColumnOffset() {
+        return 0;
+    }
+
+    @Override
+    public byte getFrameFormat() {
+        return format;
+    }
+
+    @Override
+    public int getFrameIndex() {
+        return serial;
+    }
+
+    @Override
+    public long getPageAddress(int columnIndex) {
+        assert format == PartitionFormat.NATIVE : NOT_NATIVE;
+        return pages[columnIndex * PAGE_LONGS + DATA_ADDRESS];
+    }
+
+    @Override
+    public DirectLongList getPageAddresses() {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public long getPageSize(int columnIndex) {
+        assert format == PartitionFormat.NATIVE : NOT_NATIVE;
+        return pages[columnIndex * PAGE_LONGS + DATA_SIZE];
+    }
+
+    @Override
+    public DirectLongList getPageSizes() {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public PageFrameMemoryPool getPool() {
+        return null;
+    }
+
+    @Override
+    public long getRowCount() {
+        return frameSize;
+    }
+
+    @Override
+    public long getRowIdOffset() {
+        return rowIdOffset;
+    }
+
+    @Override
+    public int getSourceColumnType(int columnIndex) {
+        return -1;
+    }
+
+    @Override
+    public boolean hasColumnTypeCasts() {
+        return false;
+    }
+
+    @Override
+    public boolean populateRemainingColumns(IntHashSet filterColumnIndexes, DirectLongList filteredRows, boolean fillWithNulls) {
+        // a native frame holds every column
+        throw new UnsupportedOperationException();
+    }
+
+    /**
+     * Forgets the claimed frame.
+     */
+    void forget() {
+        format = -1;
+        serial = -1;
+        parquetDecoder = null;
+    }
+
+    /**
+     * The bytes the frame's addresses take.
+     */
+    @TestOnly
+    long getAddressBytes() {
+        return (long) pages.length * Long.BYTES;
+    }
+
+    long getClaim() {
+        return claim;
+    }
+
+    long getFrameSize() {
+        return frameSize;
+    }
+
+    public ParquetDecoder getParquetDecoder() {
+        return parquetDecoder;
+    }
+
+    public int getParquetRowGroup() {
+        return parquetRowGroup;
+    }
+
+    int getParquetRowGroupHi() {
+        return parquetRowGroupHi;
+    }
+
+    int getParquetRowGroupLo() {
+        return parquetRowGroupLo;
+    }
+
+    /**
+     * Whether the source claimed a frame that it has not forgotten.
+     */
+    @TestOnly
+    boolean isClaimed() {
+        return serial >= 0;
+    }
+
+    /**
+     * Whether the decoder of the claimed Parquet frame resumes its row group through a decode progress.
+     */
+    boolean isDecodeProgressSupported() {
+        return format == PartitionFormat.PARQUET && parquetDecoder.isDecodeProgressSupported();
+    }
+
+    /**
+     * Whether the claim before took {@code frame}, a native frame at {@code serial} of the scan.
+     */
+    boolean isOf(PageFrame frame, int serial) {
+        return this.serial == serial && format == PartitionFormat.NATIVE && frame.getFormat() == PartitionFormat.NATIVE
+                && frameSize == frame.getPartitionHi() - frame.getPartitionLo()
+                && rowIdOffset == Rows.toRowID(frame.getPartitionIndex(), frame.getPartitionLo());
+    }
+
+    /**
+     * Copies {@code frame}, which is valid only during this call, the frame at {@code serial} of the scan.
+     */
+    void of(PageFrame frame, int serial) {
+        assert frame.getCoveredIncludeIndices() == null : "a covering index read publishes its values through CoveredIndexRows, not the frame";
+        claim++;
+        if (isOf(frame, serial)) {
+            return;
+        }
+        format = frame.getFormat();
+        frameSize = frame.getPartitionHi() - frame.getPartitionLo();
+        rowIdOffset = Rows.toRowID(frame.getPartitionIndex(), frame.getPartitionLo());
+        parquetDecoder = frame.getParquetDecoder();
+        parquetRowGroup = frame.getParquetRowGroup();
+        parquetRowGroupLo = frame.getParquetRowGroupLo();
+        parquetRowGroupHi = frame.getParquetRowGroupHi();
+        this.serial = serial;
+        if (format == PartitionFormat.NATIVE) {
+            for (int i = 0, page = 0; i < columnCount; i++, page += PAGE_LONGS) {
+                pages[page + DATA_ADDRESS] = frame.getPageAddress(i);
+                pages[page + DATA_SIZE] = frame.getPageSize(i);
+                final boolean isVarSize = ColumnType.isVarSize(metadata.getColumnType(i));
+                pages[page + AUX_ADDRESS] = isVarSize ? frame.getAuxPageAddress(i) : 0;
+                pages[page + AUX_SIZE] = isVarSize ? frame.getAuxPageSize(i) : 0;
+            }
+        }
+    }
+
+    /**
+     * Row group {@code rowGroup}, of {@code rowCount} rows whose ids start at {@code rowIdOffset}, of the file of
+     * {@code decoder}, the frame at {@code serial} of the scan.
+     */
+    void of(ParquetDecoder decoder, int rowGroup, int rowCount, long rowIdOffset, int serial) {
+        of(decoder, rowGroup, 0, rowCount, rowIdOffset, serial);
+    }
+
+    /**
+     * Slice {@code [rowGroupLo, rowGroupHi)} of row group {@code rowGroup}, whose ids start at {@code rowIdOffset},
+     * of the file of {@code decoder}, the frame at {@code serial} of the scan.
+     */
+    void of(ParquetDecoder decoder, int rowGroup, int rowGroupLo, int rowGroupHi, long rowIdOffset, int serial) {
+        format = PartitionFormat.PARQUET;
+        frameSize = rowGroupHi - rowGroupLo;
+        this.rowIdOffset = rowIdOffset;
+        parquetDecoder = decoder;
+        parquetRowGroup = rowGroup;
+        parquetRowGroupLo = rowGroupLo;
+        parquetRowGroupHi = rowGroupHi;
+        this.serial = serial;
+        claim++;
+    }
+
+    /**
+     * Parquet frame {@code index} of {@code frames}.
+     */
+    void of(PageFrameAddressCache frames, int index) {
+        of(frames.getParquetDecoder(index), frames.getParquetRowGroup(index), (int) frames.getFrameSize(index), frames.getRowIdOffset(index), index);
+        parquetRowGroupLo = frames.getParquetRowGroupLo(index);
+        parquetRowGroupHi = frames.getParquetRowGroupHi(index);
+    }
+
+    /**
+     * The row of the row group of the claimed Parquet frame that is row {@code frameRow} of the frame, at most the end of
+     * the frame.
+     */
+    public int toRowGroupRow(int frameRow) {
+        return (int) Math.min(parquetRowGroupHi, parquetRowGroupLo + (long) frameRow);
+    }
+}

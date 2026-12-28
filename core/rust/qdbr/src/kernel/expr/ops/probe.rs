@@ -44,12 +44,7 @@ fn resolve(
     _cx: &Context,
     _conversions: &mut AcVec<Option<Conversion>>,
 ) -> KernelResult<Option<Op>> {
-    Ok((raw.name == "PROBE").then_some(Op::Prepared(Preparer {
-        name: "PROBE",
-        prepare,
-        setup: SetupArgs::at(1),
-        can_fail: false,
-    })))
+    Ok((raw.name == "PROBE").then_some(Op::Prepared(Preparer::new(prepare, SetupArgs::at(1)))))
 }
 
 fn prepare(cx: &SetupCx, args: &Args) -> Result<Prepared, Fault> {

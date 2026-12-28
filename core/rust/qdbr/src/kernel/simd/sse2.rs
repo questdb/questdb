@@ -31,13 +31,10 @@
 //! intrinsics; its loads and stores go through pointers to arrays at least
 //! as large as the access, as each block states.
 
-use super::{
-    copy_tail, dst8, shuffle_each, KeyRange, RowMask, Simd, Words, CHUNK, COMPRESS8, COUNT8,
-    TUPLE_PADDING,
-};
+use super::{shuffle_each, KeyRange, Simd, Words, CHUNK, COMPRESS8};
 use crate::kernel::hash::{WORD_M0, WORD_M1, WORD_M2, WORD_M3, WORD_S0, WORD_S1};
 use std::arch::x86_64::*;
-use std::simd::u8x16;
+use std::simd::{i16x32, i16x8, i32x16, i32x4, u8x16};
 
 #[derive(Clone, Copy)]
 pub struct Sse2;
@@ -53,8 +50,11 @@ fn eq64(a: __m128i, b: __m128i) -> __m128i {
 }
 
 impl Simd for Sse2 {
-    const U64_WINDOW: usize = 32;
-    const U32_WINDOW: usize = 16;
+    const REGISTER_BYTES: usize = 16 * 16;
+    const HAS_FMA: bool = false;
+    const COMPARES_WORDS: bool = false;
+    const HAS_I64_ORDER: bool = false;
+    const HAS_SHUFFLE: bool = false;
 
     #[inline(always)]
     fn hash_words(self, words: &Words, hashes: &mut [u64; CHUNK], len: usize) {
@@ -99,29 +99,60 @@ impl Simd for Sse2 {
     }
 
     #[inline(always)]
-    fn first_u64(self, window: &[u8; TUPLE_PADDING], key: u64) -> usize {
-        // SAFETY: `window` holds 32 bytes.
-        let hits = unsafe {
-            let p = window.as_ptr() as *const __m128i;
-            let keys = _mm_set1_epi64x(key as i64);
-            let low = _mm_movemask_pd(_mm_castsi128_pd(eq64(_mm_loadu_si128(p), keys)));
-            let high = _mm_movemask_pd(_mm_castsi128_pd(eq64(_mm_loadu_si128(p.add(1)), keys)));
-            low | high << 2
+    fn number_of_u64(self, line: &[u32; 16], word: u64) -> u32 {
+        // SAFETY: `line` holds 64 bytes.
+        let equal = unsafe {
+            let p = line.as_ptr() as *const __m128i;
+            let wanted = _mm_set1_epi64x(word as i64);
+            let equal = |at: usize| {
+                let equal = eq64(_mm_loadu_si128(p.add(at)), wanted);
+                _mm_movemask_pd(_mm_castsi128_pd(equal)) as u32
+            };
+            equal(0) | equal(1) << 2 | equal(2) << 4
         };
-        (hits | 1 << 4).trailing_zeros() as usize
+        // the lanes from 5 on hold numbers
+        let at = 10 + (equal | 1 << 5).trailing_zeros() as usize;
+        // SAFETY: a line has 16 numbers and words of 4 bytes, and `at` is at most 15.
+        unsafe { *line.get_unchecked(at) }
     }
 
     #[inline(always)]
-    fn first_u32(self, window: &[u8; TUPLE_PADDING], key: u32) -> usize {
-        // SAFETY: `window` holds 16 bytes and more.
-        let hits = unsafe {
-            let v = _mm_loadu_si128(window.as_ptr() as *const __m128i);
-            _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(
-                v,
-                _mm_set1_epi32(key as i32),
-            )))
+    fn number_of_u32(self, line: &[u32; 16], word: u32) -> u32 {
+        // SAFETY: `line` holds 32 bytes and more.
+        let equal = unsafe {
+            let p = line.as_ptr() as *const __m128i;
+            let wanted = _mm_set1_epi32(word as i32);
+            let low = _mm_cmpeq_epi32(_mm_loadu_si128(p), wanted);
+            let high = _mm_cmpeq_epi32(_mm_loadu_si128(p.add(1)), wanted);
+            _mm_movemask_epi8(_mm_packs_epi16(
+                _mm_packs_epi32(low, high),
+                _mm_setzero_si128(),
+            ))
         };
-        (hits | 1 << 4).trailing_zeros() as usize
+        let at = 8 + (equal as u32 | 1 << 7).trailing_zeros() as usize;
+        // SAFETY: a line has 16 numbers and words of 4 bytes, and `at` is at most 15.
+        unsafe { *line.get_unchecked(at) }
+    }
+
+    #[inline(always)]
+    fn number_of_pair(self, line: &[u32; 16], pair: [u64; 2]) -> u32 {
+        // SAFETY: `line` holds 64 bytes and `pair` 16.
+        let equal = unsafe {
+            let p = line.as_ptr() as *const __m128i;
+            let wanted = _mm_loadu_si128(pair.as_ptr() as *const __m128i);
+            let equal = |at: usize| _mm_cmpeq_epi32(_mm_loadu_si128(p.add(at)), wanted);
+            // a bit for each 4 bytes, the last 4 of them for the numbers
+            _mm_movemask_epi8(_mm_packs_epi16(
+                _mm_packs_epi32(equal(0), equal(1)),
+                _mm_packs_epi32(equal(2), _mm_setzero_si128()),
+            ))
+        } as usize;
+        let halves = equal & equal >> 1;
+        let found = halves & halves >> 2 & 0x111 | 1 << 12;
+        // 4 bits of a pair for the 4 bytes of a number
+        let offset = found.trailing_zeros() as usize;
+        // SAFETY: the offset is 0, 4, 8 or 12, and 4 numbers follow the pairs.
+        unsafe { *line.as_ptr().add(12).byte_add(offset) }
     }
 
     /// SSE2 has no such instruction.
@@ -131,41 +162,63 @@ impl Simd for Sse2 {
     }
 
     #[inline(always)]
-    fn compress(self, mask: &RowMask, base: usize, out: &mut [i32], mut written: usize) -> usize {
-        for (w, &bits) in mask.iter().enumerate() {
-            if bits == 0 {
-                continue;
-            }
-            for (b, byte) in bits.to_le_bytes().into_iter().enumerate() {
-                let first = (base + w * 64 + b * 8) as i32;
-                let count = COUNT8[byte as usize] as usize;
-                // SAFETY: the table row holds 8 bytes; `dst` and `buffer`
-                // hold 8 indexes.
-                unsafe {
-                    let zero = _mm_setzero_si128();
-                    let offsets = _mm_unpacklo_epi8(
-                        _mm_loadl_epi64(COMPRESS8[byte as usize].as_ptr() as *const __m128i),
-                        zero,
-                    );
-                    let first = _mm_set1_epi32(first);
-                    let low = _mm_add_epi32(_mm_unpacklo_epi16(offsets, zero), first);
-                    let high = _mm_add_epi32(_mm_unpackhi_epi16(offsets, zero), first);
-                    match dst8(out, written) {
-                        Some(dst) => {
-                            _mm_storeu_si128(dst.as_mut_ptr() as *mut __m128i, low);
-                            _mm_storeu_si128(dst.as_mut_ptr().add(4) as *mut __m128i, high);
-                        }
-                        None => {
-                            let mut buffer = [0i32; 8];
-                            _mm_storeu_si128(buffer.as_mut_ptr() as *mut __m128i, low);
-                            _mm_storeu_si128(buffer.as_mut_ptr().add(4) as *mut __m128i, high);
-                            copy_tail(out, written, &buffer, count);
-                        }
-                    }
-                }
-                written += count;
+    fn add_pairs(self, sums: i32x16, values: i16x32) -> i32x16 {
+        let mut pairs = [0; 16];
+        let (targets, _) = pairs.as_chunks_mut::<4>();
+        let (sources, _) = values.as_array().as_chunks::<8>();
+        for (target, source) in targets.iter_mut().zip(sources) {
+            // SAFETY: register-only arithmetic.
+            let added =
+                unsafe { _mm_madd_epi16(i16x8::from_array(*source).into(), _mm_set1_epi16(1)) };
+            *target = i32x4::from(added).to_array();
+        }
+        sums + i32x16::from_array(pairs)
+    }
+
+    #[inline(always)]
+    unsafe fn write_rows(self, rows: u64, first: u32, out: *mut u32) -> usize {
+        let mut written = 0;
+        // SAFETY: the table row holds 8 bytes, and `out` has room for 8 rows from each count
+        // on, which grows by 8 at most.
+        unsafe {
+            let zero = _mm_setzero_si128();
+            let mut first = _mm_set1_epi32(first as i32);
+            for byte in rows.to_le_bytes() {
+                let offsets = _mm_unpacklo_epi8(
+                    _mm_loadl_epi64(COMPRESS8[byte as usize].as_ptr() as *const __m128i),
+                    zero,
+                );
+                let low = _mm_add_epi32(_mm_unpacklo_epi16(offsets, zero), first);
+                let high = _mm_add_epi32(_mm_unpackhi_epi16(offsets, zero), first);
+                _mm_storeu_si128(out.add(written) as *mut __m128i, low);
+                _mm_storeu_si128(out.add(written + 4) as *mut __m128i, high);
+                written += COUNT8[byte as usize] as usize;
+                first = _mm_add_epi32(first, _mm_set1_epi32(8));
             }
         }
         written
     }
+
+    /// SSE2 has no shuffle whose places are values.
+    #[inline(always)]
+    unsafe fn write_kept(self, rows: &[u32; 8], kept: u8, out: *mut u32) -> usize {
+        let mut written = 0;
+        for (lane, &row) in rows.iter().enumerate() {
+            // SAFETY: `out` has room for 8 rows, one for each.
+            unsafe { out.add(written).write(row) };
+            written += (kept >> lane & 1) as usize;
+        }
+        written
+    }
 }
+
+/// Set bits of each byte value: SSE2 has no instruction that counts them.
+static COUNT8: [u8; 256] = {
+    let mut table = [0; 256];
+    let mut byte = 0;
+    while byte < 256 {
+        table[byte] = (byte as u8).count_ones() as u8;
+        byte += 1;
+    }
+    table
+};

@@ -54,31 +54,53 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
             final String named = "SELECT l.sym, r.vk FROM l JOIN r ON l.sym = r.vk WHERE l.sym = :v";
             bindVariableService.clear();
             bindVariableService.setStr("v", "42");
-            assertQuery(named).noLeakCheck().noRandomAccess().withPlanContaining("filter: :v::string=vk").returns(expected);
+            assertQuery(named).noLeakCheck().noRandomAccess()
+                    .withPlanContaining("filter: :v::string=vk")
+                    .withBatchPlanContaining("filter: l.sym = :v", "filter: r.vk = :v")
+                    .returns(expected);
             bindVariableService.clear();
             bindVariableService.setVarchar("v", new Utf8String("42"));
-            assertQuery(named).noLeakCheck().noRandomAccess().withPlanContaining("filter: vk=:v::varchar").returns(expected);
+            assertQuery(named).noLeakCheck().noRandomAccess()
+                    .withPlanContaining("filter: vk=:v::varchar")
+                    .withBatchPlanContaining("filter: l.sym = :v", "filter: r.vk = :v")
+                    .returns(expected);
 
             // A CHAR compares as text too; no row holds 'x'.
             bindVariableService.clear();
             bindVariableService.setChar("v", 'x');
-            assertQuery(named).noLeakCheck().noRandomAccess().withPlanContaining("filter: :v::char=vk").returns("sym\tvk\n");
+            assertQuery(named).noLeakCheck().noRandomAccess()
+                    .withPlanContaining("filter: :v::char=vk")
+                    .withBatchPlanContaining("filter: l.sym = :v", "filter: r.vk = :v")
+                    .returns("sym\tvk\n");
 
             // An INT converts the VARCHAR, which fails on 's2', so the copy stays out.
             bindVariableService.clear();
             bindVariableService.setInt("v", 42);
-            assertQuery(named).noLeakCheck().noRandomAccess().withPlanNotContaining("filter: vk", "=vk").returns(expected);
+            assertQuery(named).noLeakCheck().noRandomAccess()
+                    .withPlanNotContaining("filter: vk", "=vk")
+                    .withBatchPlanContaining("filter: l.sym = :v")
+                    .withBatchPlanNotContaining("filter: r.vk")
+                    .returns(expected);
 
             // An indexed bind variable without a type takes STRING from the comparison with a text column.
             final String indexed = "SELECT l.sym, r.vk FROM l JOIN r ON l.sym = r.vk WHERE l.sym = $1";
             bindVariableService.clear();
-            assertQuery(indexed).noLeakCheck().assertsPlanContaining("filter: $0::string=vk");
+            assertQuery(indexed).noLeakCheck()
+                    .withBatchPlanContaining("filter: l.sym = $1", "filter: r.vk = $1")
+                    .assertsPlanContaining("filter: $0::string=vk");
             bindVariableService.clear();
             bindVariableService.setStr(0, "42");
-            assertQuery(indexed).noLeakCheck().noRandomAccess().withPlanContaining("filter: $0::string=vk").returns(expected);
+            assertQuery(indexed).noLeakCheck().noRandomAccess()
+                    .withPlanContaining("filter: $0::string=vk")
+                    .withBatchPlanContaining("filter: l.sym = $1", "filter: r.vk = $1")
+                    .returns(expected);
             bindVariableService.clear();
             bindVariableService.setLong(0, 42);
-            assertQuery(indexed).noLeakCheck().noRandomAccess().withPlanNotContaining("filter: vk", "=vk").returns(expected);
+            assertQuery(indexed).noLeakCheck().noRandomAccess()
+                    .withPlanNotContaining("filter: vk", "=vk")
+                    .withBatchPlanContaining("filter: l.sym = $1")
+                    .withBatchPlanNotContaining("filter: r.vk")
+                    .returns(expected);
         });
     }
 
@@ -152,11 +174,26 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                                 "                PageFrame\n" +
                                 "                    Row forward scan\n" +
                                 "                    Frame forward scan on: r\n")
+                        .withBatchPlan("-------------------------------------------\n" +
+                                "| Id | Operation        | Table | Workers |\n" +
+                                "-------------------------------------------\n" +
+                                "|  0 | Projection       |       |       1 |\n" +
+                                "|* 1 | └─Hash Join      |       |       1 |\n" +
+                                "|* 2 |   ├─Table Scan   | l     |       1 |\n" +
+                                "|  3 |   └─Hash Build   |       |       1 |\n" +
+                                "|* 4 |     └─Table Scan | r     |       1 |\n" +
+                                "-------------------------------------------\n" +
+                                "\n" +
+                                "  0 - columns: [l.sym, r.sym AS sym1]\n" +
+                                "  1 - condition: l.sym = r.sym\n" +
+                                "  2 - filter: l.sym = " + literal + "\n" +
+                                "  4 - filter: r.sym = " + literal + "\n")
                         .returns(expected);
                 assertQuery("SELECT l.sym, r_idx.sym FROM l JOIN r_idx ON l.sym = r_idx.sym WHERE l.sym = " + literal)
                         .noLeakCheck()
                         .noRandomAccess()
                         .withPlanContaining("Index forward scan on: sym deferred: true\n                  filter: sym='" + literal + "'")
+                        .withBatchPlanContaining("Index Scan", "r_idx", "keys: sym = " + literal)
                         .returns(expected);
             }
 
@@ -183,6 +220,7 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .withPlanContaining("Index forward scan on: sym deferred: true\n                  filter: sym='" + value + "'")
+                        .withBatchPlanContaining("Index Scan", "r_idx", "keys: sym = " + value)
                         .returns(expected);
             }
             assertExceptionNoLeakCheck(
@@ -229,6 +267,22 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                                                 Row forward scan
                                                 Frame forward scan on: r
                             """)
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |* 1 | └─Hash Join      |       |       1 |
+                            |* 2 |   ├─Table Scan   | l     |       1 |
+                            |  3 |   └─Hash Build   |       |       1 |
+                            |* 4 |     └─Table Scan | r     |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [l.k, r.k AS k1]
+                              1 - condition: l.k = r.k
+                              2 - filter: l.k = 1
+                              4 - filter: r.k = 1
+                            """)
                     .returns("""
                             k\tk1
                             1\t1
@@ -252,6 +306,24 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                                             Interval forward scan on: r
                                               intervals: [("2024-01-01T00:00:00.000000Z","2024-01-01T00:00:00.000000Z")]
                             """)
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Projection        |       |       1 |
+                            |* 1 | └─Hash Join       |       |       1 |
+                            |* 2 |   ├─Interval Scan | l     |       1 |
+                            |* 3 |   └─Interval Scan | r     |       1 |
+                            --------------------------------------------
+
+                              0 - columns: [l.ts, r.ts AS ts1]
+                              1 - condition: l.ts = r.ts
+                              2 - intervals: ts in 2024-01-01T00:00:00Z
+                              3 - intervals: ts in 2024-01-01T00:00:00Z
+
+                            Note
+                              - operation 1 builds the input that reports fewer rows when it executes and probes the other
+                            """)
                     .returns("""
                             ts\tts1
                             2024-01-01T00:00:00.000000Z\t2024-01-01T00:00:00.000000Z
@@ -262,6 +334,7 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("filter: sym='s2'", "filter: vk='s2'")
+                    .withBatchPlanContaining("filter: l.sym = 's2'", "filter: r.vk = 's2'")
                     .returns("""
                             sym\tvk
                             s2\ts2
@@ -270,6 +343,7 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("filter: sym='x'", "filter: vk='x'")
+                    .withBatchPlanContaining("filter: l.sym = 'x'", "filter: r.vk = 'x'")
                     .returns("sym\tvk\n");
 
             // A regular expression matches the text of every text type the same way, including on
@@ -278,6 +352,7 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("filter: sym ~ 4", "filter: vk ~ 4")
+                    .withBatchPlanContaining("filter: l.sym ~ '4'", "filter: r.vk ~ '4'")
                     .returns("""
                             sym\tvk
                             -42\t-42
@@ -302,6 +377,26 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: r
+                            """)
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection         |       |       1 |
+                            |* 1 | └─Hash Join        |       |       1 |
+                            |  2 |   ├─Projection     |       |       1 |
+                            |* 3 |   │ └─Table Scan   | r     |       1 |
+                            |  4 |   └─Hash Build     |       |       1 |
+                            |  5 |     └─Projection   |       |       1 |
+                            |* 6 |       └─Table Scan | r     |       1 |
+                            ---------------------------------------------
+
+                              0 - columns: [a.vk, b.vk AS vk1]
+                              1 - condition: a.vk = b.vk
+                              2 - columns: [concat(vk, '') AS vk]
+                              3 - filter: concat(vk, '') ~ '4'
+                              5 - columns: [concat(vk, '') AS vk]
+                              6 - filter: concat(vk, '') ~ '4'
                             """)
                     .returns("""
                             vk\tvk1
@@ -349,6 +444,24 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                                                 Row forward scan
                                                 Frame forward scan on: r
                             """)
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |* 1 | └─Hash Join      |       |       1 |
+                            |  2 |   ├─Projection   |       |       1 |
+                            |* 3 |   │ └─Table Scan | l     |       1 |
+                            |  4 |   └─Hash Build   |       |       1 |
+                            |* 5 |     └─Table Scan | r     |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [a.k, b.k AS k1]
+                              1 - condition: a.k = b.k
+                              2 - columns: [k + 0 AS k]
+                              3 - filter: k + 0 = 1
+                              5 - filter: b.k = 1
+                            """)
                     .returns("""
                             k\tk1
                             1\t1
@@ -372,6 +485,24 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: r
+                            """)
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection         |       |       1 |
+                            |* 1 | └─Hash Join        |       |       1 |
+                            |* 2 |   ├─Table Scan     | l     |       1 |
+                            |  3 |   └─Hash Build     |       |       1 |
+                            |  4 |     └─Projection   |       |       1 |
+                            |* 5 |       └─Table Scan | r     |       1 |
+                            ---------------------------------------------
+
+                              0 - columns: [a.k, b.k AS k1]
+                              1 - condition: a.k = b.k
+                              2 - filter: a.k = 1
+                              4 - columns: [k + 0 AS k]
+                              5 - filter: k + 0 = 1
                             """)
                     .returns("""
                             k\tk1
@@ -401,6 +532,26 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                                                     Row forward scan
                                                     Frame forward scan on: r
                             """)
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection         |       |       1 |
+                            |* 1 | └─Hash Join        |       |       1 |
+                            |  2 |   ├─Projection     |       |       1 |
+                            |* 3 |   │ └─Table Scan   | l     |       1 |
+                            |  4 |   └─Hash Build     |       |       1 |
+                            |  5 |     └─Projection   |       |       1 |
+                            |* 6 |       └─Table Scan | r     |       1 |
+                            ---------------------------------------------
+
+                              0 - columns: [a.k, b.k AS k1]
+                              1 - condition: a.k = b.k
+                              2 - columns: [k + 0 AS k]
+                              3 - filter: k + 0 = 1
+                              5 - columns: [k + 0 AS k]
+                              6 - filter: k + 0 = 1
+                            """)
                     .returns("""
                             k\tk1
                             1\t1
@@ -428,6 +579,26 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                                                     Row forward scan
                                                     Frame forward scan on: r
                             """)
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection         |       |       1 |
+                            |* 1 | └─Hash Join        |       |       1 |
+                            |  2 |   ├─Projection     |       |       1 |
+                            |* 3 |   │ └─Table Scan   | l     |       1 |
+                            |  4 |   └─Hash Build     |       |       1 |
+                            |  5 |     └─Projection   |       |       1 |
+                            |* 6 |       └─Table Scan | r     |       1 |
+                            ---------------------------------------------
+
+                              0 - columns: [a.k, b.k AS k1]
+                              1 - condition: a.k = b.k
+                              2 - columns: [k + $1 AS k]
+                              3 - filter: k + $1 = 1
+                              5 - columns: [k + $1 AS k]
+                              6 - filter: k + $1 = 1
+                            """)
                     .returns("""
                             k\tk1
                             1\t1
@@ -441,6 +612,8 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanNotContaining("filter: sym", "=sym")
+                    .withBatchPlanContaining("filter: concat(vk, '') = -42")
+                    .withBatchPlanNotContaining("filter: b.sym")
                     .returns("""
                             vk\tsym
                             -042\t-042
@@ -449,6 +622,7 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("filter: sym='7'")
+                    .withBatchPlanContaining("filter: concat(vk, '') = '7'", "filter: b.sym = '7'")
                     .returns("vk\tsym\n");
 
             // Base text column paired with a computed text column: numeric constant must not copy onto
@@ -459,6 +633,8 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanNotContaining("filter: vk")
+                    .withBatchPlanContaining("filter: a.sym = -42")
+                    .withBatchPlanNotContaining("filter: concat(vk")
                     .returns("""
                             sym\tvk
                             -42\t-42
@@ -485,6 +661,26 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                                                 Interval forward scan on: r
                                                   intervals: [("2024-01-01T00:00:00.000000Z","2024-01-01T00:00:00.000000Z")]
                             """)
+                    .withBatchPlan("""
+                            ----------------------------------------------
+                            | Id | Operation           | Table | Workers |
+                            ----------------------------------------------
+                            |  0 | Projection          |       |       1 |
+                            |* 1 | └─Hash Join         |       |       1 |
+                            |* 2 |   ├─Interval Scan   | l     |       1 |
+                            |  3 |   └─Projection      |       |       1 |
+                            |* 4 |     └─Interval Scan | r     |       1 |
+                            ----------------------------------------------
+
+                              0 - columns: [a.ts, b.ts AS ts1]
+                              1 - condition: a.ts = b.ts
+                              2 - intervals: ts in 2024-01-01T00:00:00Z
+                              3 - columns: [dateadd('h', 0, ts) AS ts]
+                              4 - intervals: ts in 2024-01-01T00:00:00Z
+
+                            Note
+                              - operation 1 builds the input that reports fewer rows when it executes and probes the other
+                            """)
                     .returns("""
                             ts\tts1
                             2024-01-01T00:00:00.000000Z\t2024-01-01T00:00:00.000000Z
@@ -493,6 +689,7 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Interval forward scan on: r")
+                    .withBatchPlanContaining("Interval Scan   | r", "intervals: ts in 2024-01-01T00:00:00Z")
                     .returns("""
                             ts\tts1
                             2024-01-01T00:00:00.000000Z\t2024-01-01T00:00:00.000000Z
@@ -503,6 +700,7 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Interval forward scan on: r")
+                    .withBatchPlanContaining("Interval Scan | r", "intervals: ts in 2024-01-01T00:00:00Z")
                     .returns("""
                             ts\tts1
                             2024-01-01T00:00:00.000000Z\t2024-01-01T00:00:00.000000Z
@@ -518,6 +716,8 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanNotContaining("filter: ts", "Interval forward scan on: l_us")
+                    .withBatchPlanContaining("Table Scan    | l_us", "Interval Scan | r_ns")
+                    .withBatchPlanNotContaining("Interval Scan | l_us", "filter:")
                     .returns("""
                             ts\tts1
                             1970-01-01T00:00:00.001000000Z\t1970-01-01T00:00:00.001000Z
@@ -586,6 +786,19 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                                     "                PageFrame\n" +
                                     "                    Row forward scan\n" +
                                     "                    Frame forward scan on: l\n")
+                            .withBatchPlan("-------------------------------------------\n" +
+                                    "| Id | Operation        | Table | Workers |\n" +
+                                    "-------------------------------------------\n" +
+                                    "|  0 | Projection       |       |       1 |\n" +
+                                    "|* 1 | └─Hash Join      |       |       1 |\n" +
+                                    "|  2 |   ├─Table Scan   | r     |       1 |\n" +
+                                    "|  3 |   └─Hash Build   |       |       1 |\n" +
+                                    "|* 4 |     └─Table Scan | l     |       1 |\n" +
+                                    "-------------------------------------------\n" +
+                                    "\n" +
+                                    "  0 - columns: [l." + lc + " AS a, r." + rc + " AS b]\n" +
+                                    "  1 - condition: l." + lc + " = r." + rc + "\n" +
+                                    "  4 - filter: l." + lc + " = -42\n")
                             .returns("""
                                     a\tb
                                     -42\t-42
@@ -620,6 +833,19 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                                 "                PageFrame\n" +
                                 "                    Row forward scan\n" +
                                 "                    Frame forward scan on: l\n")
+                        .withBatchPlan("-------------------------------------------\n" +
+                                "| Id | Operation        | Table | Workers |\n" +
+                                "-------------------------------------------\n" +
+                                "|  0 | Projection       |       |       1 |\n" +
+                                "|* 1 | └─Hash Join      |       |       1 |\n" +
+                                "|  2 |   ├─Table Scan   | r     |       1 |\n" +
+                                "|  3 |   └─Hash Build   |       |       1 |\n" +
+                                "|* 4 |     └─Table Scan | l     |       1 |\n" +
+                                "-------------------------------------------\n" +
+                                "\n" +
+                                "  0 - columns: [l.sym, r." + rc + " AS x, r.c1]\n" +
+                                "  1 - condition: l.sym = r." + rc + "\n" +
+                                "  4 - filter: l.sym = -42\n")
                         .returns("""
                                 sym\tx\tc1
                                 -42\t-42\t1.5
@@ -648,6 +874,8 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .inferRandomAccess()
                         .withPlanNotContaining("filter: vk", "=vk")
+                        .withBatchPlanContaining("filter: l.sym = 42")
+                        .withBatchPlanNotContaining("filter: r.vk")
                         .returns(expected);
             }
             // The r rows precede the l rows, so ASOF and LT JOIN find the r row of the key.
@@ -656,6 +884,8 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .inferRandomAccess()
                         .withPlanNotContaining("filter: vk", "=vk")
+                        .withBatchPlanContaining("filter: l.sym = 42")
+                        .withBatchPlanNotContaining("filter: r.vk")
                         .returns(expected);
             }
             // The predicate on the projection of a join reaches the join through the sub-query.
@@ -663,6 +893,8 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanNotContaining("filter: vk", "=vk")
+                    .withBatchPlanContaining("filter: l.sym = 42")
+                    .withBatchPlanNotContaining("filter: r.vk")
                     .returns("""
                             k\tvk
                             42\t42
@@ -684,6 +916,8 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .withPlanNotContaining("filter: sym", "=sym")
+                        .withBatchPlanContaining("filter: l." + lc + " = -42")
+                        .withBatchPlanNotContaining("filter: r.sym")
                         .returns("""
                                 x\tsym
                                 -042\t-042
@@ -717,6 +951,8 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanNotContaining("filter: k=0", "filter: 0=k")
+                    .withBatchPlanContaining("Hash Right Join", "filter: sub.k = 0")
+                    .withBatchPlanNotContaining("filter: b.k")
                     .returns(expectedRight);
 
             assertQuery("""
@@ -727,6 +963,8 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanNotContaining("filter: k=0", "filter: 0=k")
+                    .withBatchPlanContaining("Hash Full Join", "filter: sub.k = 0")
+                    .withBatchPlanNotContaining("filter: b.k")
                     .returns(expectedRight);
 
             // Positive control: sub.flag is INT (rejects NULL), so WHERE sub.flag = 10 pushes onto b_int.
@@ -740,6 +978,8 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("filter: k=10")
+                    .withBatchPlanContaining("filter: y.v = 10", "filter: b_int.k = 10")
+                    .withBatchPlanNotContaining("Hash Right Join")
                     .returns("""
                             flag\tk
                             10\t10
@@ -755,6 +995,8 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanNotContaining("filter: k=0", "filter: 0=k")
+                    .withBatchPlanContaining("Hash Right Join", "filter: sub.k = 0")
+                    .withBatchPlanNotContaining("filter: b.k")
                     .returns(expectedRight);
 
             assertQuery("""
@@ -765,6 +1007,8 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("filter: k=10")
+                    .withBatchPlanContaining("filter: y.v = 10", "filter: b_int.k = 10")
+                    .withBatchPlanNotContaining("Hash Right Join")
                     .returns("""
                             flag\tk
                             10\t10
@@ -784,6 +1028,8 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanNotContaining("filter: k=0", "filter: 0=k")
+                    .withBatchPlanContaining("Hash Right Join", "filter: sub.flag1 = 0")
+                    .withBatchPlanNotContaining("filter: b.k")
                     .returns("""
                             flag1\tk
                             0\t0
@@ -828,6 +1074,7 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Interval forward scan on: r")
+                    .withBatchPlanContaining("Interval Scan     | r", "Interval Scan | y")
                     .returns(tsExpected);
 
             // Reverse order preserves interval pruning into y inside the join subquery.
@@ -841,6 +1088,7 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .expectSize()
                     .timestamp("ts1")
                     .withPlanContaining("Interval forward scan on: y")
+                    .withBatchPlanContaining("Interval Scan | y", "Interval Scan         | r")
                     .returns(tsExpected);
 
             // Two join subqueries on INT = INT push the filter into both inner tables.
@@ -882,6 +1130,34 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                                                             Row forward scan
                                                             Frame forward scan on: y
                             """)
+                    .withBatchPlan("""
+                            --------------------------------------------------
+                            |  Id | Operation              | Table | Workers |
+                            --------------------------------------------------
+                            |   0 | Projection             |       |       1 |
+                            |*  1 | └─Hash Join            |       |       1 |
+                            |   2 |   ├─Projection         |       |       1 |
+                            |*  3 |   │ └─Hash Join        |       |       1 |
+                            |   4 |   │   ├─Table Scan     | x     |       1 |
+                            |   5 |   │   └─Hash Build     |       |       1 |
+                            |*  6 |   │     └─Table Scan   | y     |       1 |
+                            |   7 |   └─Hash Build         |       |       1 |
+                            |   8 |     └─Projection       |       |       1 |
+                            |*  9 |       └─Hash Join      |       |       1 |
+                            |  10 |         ├─Table Scan   | x     |       1 |
+                            |  11 |         └─Hash Build   |       |       1 |
+                            |* 12 |           └─Table Scan | y     |       1 |
+                            --------------------------------------------------
+
+                               0 - columns: [a.k, b.k AS k1]
+                               1 - condition: a.k = b.k
+                               2 - columns: [y.k]
+                               3 - condition: x.id = y.id
+                               6 - filter: y.k = 1
+                               8 - columns: [y.k]
+                               9 - condition: x.id = y.id
+                              12 - filter: y.k = 1
+                            """)
                     .returns("""
                             k\tk1
                             1\t1
@@ -906,6 +1182,8 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .expectSize()
                     .timestamp("ts")
                     .withPlanNotContaining("Interval forward scan on: y_ns")
+                    .withBatchPlanContaining("Table Scan | y_ns", "Interval Scan      | r_us")
+                    .withBatchPlanNotContaining("Interval Scan | y_ns", "filter:")
                     .returns("""
                             ts\tts1
                             1970-01-01T00:00:00.001000Z\t1970-01-01T00:00:00.001000000Z
@@ -940,6 +1218,8 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .withPlanNotContaining("filter: vk", "=vk")
+                        .withBatchPlanContaining("filter: l.sym = 42")
+                        .withBatchPlanNotContaining("filter: r.vk")
                         .returns(expected);
             }
             // Text-typed cast targets safely copy as text without failing on non-numeric rows.
@@ -951,6 +1231,7 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .withPlanContaining("filter: vk='42'")
+                        .withBatchPlanContaining("filter: l.sym = '42'", "filter: r.vk = '42'")
                         .returns(expected);
             }
             assertExceptionNoLeakCheck(
@@ -964,6 +1245,8 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanNotContaining("filter: vk", "=vk")
+                    .withBatchPlanContaining("filter: 42 = l.sym")
+                    .withBatchPlanNotContaining("filter: r.vk")
                     .returns(expected);
 
             // SYMBOL = SYMBOL join folds cast('42' as (1 + 1)) to INT(42) and pushes onto r_sym's index.
@@ -971,6 +1254,7 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Index forward scan on: sym deferred: true\n                  filter: sym='42'")
+                    .withBatchPlanContaining("Index Scan", "r_sym", "keys: sym = 42")
                     .returns("""
                             sym\tsym1
                             42\t42
@@ -981,6 +1265,8 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanNotContaining("filter: vk", "=vk")
+                    .withBatchPlanContaining("filter: l_str.s = 42")
+                    .withBatchPlanNotContaining("filter: r.vk")
                     .returns("""
                             s\tvk
                             42\t42
@@ -991,6 +1277,8 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
             assertQuery("SELECT l_num.sym, r_num.vk FROM l_num JOIN r_num ON l_num.sym = r_num.vk WHERE r_num.vk = cast('42' as (1 + 1)) ORDER BY l_num.sym")
                     .noLeakCheck()
                     .withPlanNotContaining("filter: sym", "=sym")
+                    .withBatchPlanContaining("filter: r_num.vk = 42")
+                    .withBatchPlanNotContaining("filter: l_num.sym")
                     .returns("""
                             sym\tvk
                             042\t042
@@ -1002,16 +1290,19 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("filter: vk='42'")
+                    .withBatchPlanContaining("filter: l.sym = '42'", "filter: r.vk = '42'")
                     .returns(expected);
             assertQuery("SELECT l.sym, r.vk FROM l JOIN r ON l.sym = r.vk WHERE l.sym = '42'::VARCHAR")
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("filter: vk='42'")
+                    .withBatchPlanContaining("filter: l.sym = '42'", "filter: r.vk = '42'")
                     .returns(expected);
             assertQuery("SELECT l.sym, r.vk FROM l JOIN r ON l.sym = r.vk WHERE l.sym = 'x'::CHAR")
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("filter: vk='x'")
+                    .withBatchPlanContaining("filter: l.sym = 'x'", "filter: r.vk = 'x'")
                     .returns("sym\tvk\n");
         });
     }
@@ -1124,6 +1415,7 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("filter: vk='42'")
+                    .withBatchPlanContaining("filter: l.sym = '42'", "filter: r.vk = '42'")
                     .returns("""
                             sym\tvk
                             42\t42
@@ -1160,11 +1452,28 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                                             Interval forward scan on: l
                                               intervals: [("1970-01-01T00:00:00.001000Z","1970-01-01T00:00:00.001000Z")]
                             """)
+                    .withBatchPlan("""
+                            ----------------------------------------------
+                            | Id | Operation           | Table | Workers |
+                            ----------------------------------------------
+                            |  0 | Projection          |       |       1 |
+                            |* 1 | └─Hash Join         |       |       1 |
+                            |  2 |   ├─Table Scan      | r     |       1 |
+                            |  3 |   └─Hash Build      |       |       1 |
+                            |* 4 |     └─Interval Scan | l     |       1 |
+                            ----------------------------------------------
+
+                              0 - columns: [l.ts, r.ts AS ts1]
+                              1 - condition: l.ts = r.ts
+                              4 - intervals: ts in 1970-01-01T00:00:00.001Z
+                            """)
                     .returns(expected);
             assertQuery("SELECT l.ts, r.ts FROM r JOIN l ON r.ts = l.ts WHERE r.ts = 1_000_000")
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanNotContaining("Interval forward scan on: l")
+                    .withBatchPlanContaining("Table Scan      | l", "Interval Scan | r")
+                    .withBatchPlanNotContaining("Interval Scan | l")
                     .returns(expected);
         });
     }
@@ -1183,6 +1492,9 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
             execute("INSERT INTO c VALUES (1), (2)");
             execute("INSERT INTO d VALUES (1), (2), (3)");
 
+            final String expectedK1 = isBatchEngine() ? "filter: d.k = 1" : "filter: k=1";
+            final String forbiddenK2 = isBatchEngine() ? "d.k = 2" : "k=2";
+
             final String leftSql = "SELECT a.k ak, b.k bk, c.k ck, d.k dk FROM a LEFT JOIN b ON b.k = a.k"
                     + " JOIN c ON c.k = a.k AND a.k = 1 JOIN d ON d.k = a.k ORDER BY dk";
             assertQuery(leftSql)
@@ -1191,7 +1503,7 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                             ak\tbk\tck\tdk
                             1\t1\t1\t1
                             """);
-            Assert.assertTrue(scanFilter(leftSql, "d"), scanFilter(leftSql, "d").contains("filter: k=1"));
+            Assert.assertTrue(scanFilter(leftSql, "d"), scanFilter(leftSql, "d").contains(expectedK1));
 
             final String rightSql = "SELECT a.k ak, c.k ck, d.k dk FROM a JOIN c ON c.k = a.k AND a.k = 1"
                     + " RIGHT JOIN d ON d.k = a.k ORDER BY dk";
@@ -1212,8 +1524,8 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .returns("ak\tdk\n");
             final String whereScan = scanFilter(whereSql, "d");
-            Assert.assertTrue(whereScan, whereScan.contains("filter: k=1"));
-            Assert.assertFalse(whereScan, whereScan.contains("k=2"));
+            Assert.assertTrue(whereScan, whereScan.contains(expectedK1));
+            Assert.assertFalse(whereScan, whereScan.contains(forbiddenK2));
 
             // of two ON facts on one column, the later one stands
             final String onSql = "SELECT a.k ak, d.k dk FROM a LEFT JOIN b ON b.k = a.k"
@@ -1223,8 +1535,8 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .returns("ak\tdk\n");
             final String onScan = scanFilter(onSql, "d");
-            Assert.assertTrue(onScan, onScan.contains("filter: k=1"));
-            Assert.assertFalse(onScan, onScan.contains("k=2"));
+            Assert.assertTrue(onScan, onScan.contains(expectedK1));
+            Assert.assertFalse(onScan, onScan.contains(forbiddenK2));
 
             // the binder derives a.k = a.n from the ON keys after the WHERE conjuncts; with a NULL column it is no fact
             final String derivedSql = "SELECT a.k ak, d.k dk FROM (SELECT k, NULL n FROM a) a JOIN c ON c.k = a.k AND a.n = c.k"
@@ -1234,7 +1546,7 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .returns("ak\tdk\n");
             final String derivedScan = scanFilter(derivedSql, "d");
-            Assert.assertTrue(derivedScan, derivedScan.contains("filter: k=1"));
+            Assert.assertTrue(derivedScan, derivedScan.contains(expectedK1));
             Assert.assertFalse(derivedScan, derivedScan.contains("null"));
         });
     }
@@ -1268,6 +1580,22 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                                                 Row forward scan
                                                 Frame forward scan on: b
                             """)
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |* 1 | └─Hash Join      |       |       1 |
+                            |* 2 |   ├─Table Scan   | a     |       1 |
+                            |  3 |   └─Hash Build   |       |       1 |
+                            |* 4 |     └─Table Scan | b     |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [a.k, b.k AS k1]
+                              1 - condition: a.k = b.k
+                              2 - filter: a.k = 1
+                              4 - filter: b.k = 1
+                            """)
                     .returns("""
                             k\tk1
                             1\t1
@@ -1287,6 +1615,22 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: b
+                            """)
+                    .withBatchPlan("""
+                            ----------------------------------------------
+                            | Id | Operation           | Table | Workers |
+                            ----------------------------------------------
+                            |  0 | Projection          |       |       1 |
+                            |* 1 | └─Filter            |       |       1 |
+                            |* 2 |   └─Hash Right Join |       |       1 |
+                            |  3 |     ├─Table Scan    | a     |       1 |
+                            |  4 |     └─Hash Build    |       |       1 |
+                            |  5 |       └─Table Scan  | b     |       1 |
+                            ----------------------------------------------
+
+                              0 - columns: [a.flag, b.flag AS flag1]
+                              1 - filter: a.flag = false
+                              2 - condition: a.flag = b.flag
                             """)
                     .returns("""
                             flag\tflag1
@@ -1322,6 +1666,7 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .timestamp("ts")
                     .withPlanContaining("Interval forward scan on: r")
+                    .withBatchPlanContaining("Interval Scan | r", "intervals: ts in 2024-02-20T00:00:00Z")
                     .returns("""
                             ts\tv\tval
                             2024-02-20T00:00:00.000000Z\t10.0\t100
@@ -1349,6 +1694,7 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .timestamp("ts")
                     .withPlanContaining("Interval forward scan on: r_ns")
+                    .withBatchPlanContaining("Interval Scan | r_ns", "intervals: ts in 2024-02-20T00:00:00Z")
                     .returns("""
                             ts\tv\tval
                             2024-02-20T00:00:00.000000000Z\t10.0\t100
@@ -1364,6 +1710,8 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .timestamp("ts")
                     .withPlanNotContaining("Interval forward scan on: r_ns")
+                    .withBatchPlanContaining("Table Scan    | r_ns")
+                    .withBatchPlanNotContaining("Interval Scan | r_ns")
                     .returns("""
                             ts\tv\tval
                             2024-02-20T00:00:00.000000Z\t10.0\t100
@@ -1380,6 +1728,7 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .timestamp("ts")
                     .withPlanContaining("Interval forward scan on: r")
+                    .withBatchPlanContaining("Interval Scan   | r", "intervals: ts in 2024-02-20T00:00:00Z")
                     .returns("""
                             ts\tv\tval
                             2024-02-20T00:00:00.000000Z\t10.0\t100
@@ -1394,6 +1743,7 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Interval forward scan on: r")
+                    .withBatchPlanContaining("Interval Scan    | r", "intervals: ts in 2024-02-20T00:00:00Z")
                     .returns("""
                             ts\tv\tval
                             2024-02-20T00:00:00.000000Z\t10.0\t100
@@ -1424,6 +1774,8 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanNotContaining("filter: k=0", "filter: 0=k")
+                    .withBatchPlanContaining("Hash Right Join", "filter: sub.k = 0")
+                    .withBatchPlanNotContaining("filter: b.k")
                     .returns(expectedRight);
 
             // Dotted alias "a.b" colliding with table alias "a" must not strip "a." to resolve "b" (INT).
@@ -1435,6 +1787,8 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanNotContaining("filter: k=0", "filter: 0=k")
+                    .withBatchPlanContaining("Hash Right Join", "filter: sub.a.b = 0")
+                    .withBatchPlanNotContaining("filter: b.k")
                     .returns("""
                             a.b\tk
                             0\t0
@@ -1452,6 +1806,8 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("filter: k=10")
+                    .withBatchPlanContaining("filter: v = 10", "filter: b_int.k = 10")
+                    .withBatchPlanNotContaining("Hash Right Join")
                     .returns("""
                             b\tk
                             10\t10
@@ -1466,6 +1822,8 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanNotContaining("filter: k=0", "filter: 0=k")
+                    .withBatchPlanContaining("Hash Right Join", "filter: sub.k = 0")
+                    .withBatchPlanNotContaining("filter: b.k")
                     .returns(expectedRight);
 
             // View over swapped aliases (exercises view expansion + stacked choose models).
@@ -1478,6 +1836,8 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanNotContaining("filter: k=0", "filter: 0=k")
+                    .withBatchPlanContaining("Hash Right Join", "filter: v_swap.k = 0")
+                    .withBatchPlanNotContaining("filter: b.k")
                     .returns(expectedRight);
 
             // Shared CTE referenced twice (second reference wraps the model in QueryModelWrapper).
@@ -1495,6 +1855,8 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanNotContaining("filter: k=0", "filter: 0=k")
+                    .withBatchPlanContaining("Hash Right Join", "filter: c2.k = 0")
+                    .withBatchPlanNotContaining("filter: b.k")
                     .returns(expectedRight);
         });
     }
@@ -1519,6 +1881,8 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanNotContaining("filter: vk=42", "filter: 42=vk", "concat(vk,'')=42")
+                    .withBatchPlanContaining("filter: sym = 42")
+                    .withBatchPlanNotContaining("concat(vk, '') = 42")
                     .returns("""
                             k\tvk
                             42\t42
@@ -1533,6 +1897,7 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("filter: k=42")
+                    .withBatchPlanContaining("filter: k = 42", "filter: b_int.k = 42")
                     .returns("""
                             sym\tk
                             42\t42
@@ -1559,6 +1924,8 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanNotContaining("filter: ts_ns=1000", "filter: 1000=ts_ns")
+                    .withBatchPlanContaining("filter: r_us.ts = 1000")
+                    .withBatchPlanNotContaining("filter: ts_ns")
                     .returns("""
                             ts\tts1
                             1970-01-01T00:00:00.001000000Z\t1970-01-01T00:00:00.001000Z
@@ -1573,6 +1940,7 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("filter: 1000000=ts_ns")
+                    .withBatchPlanContaining("filter: r_ns.ts = 1000000", "filter: ts_ns = 1000000")
                     .returns("""
                             ts\tts1
                             1970-01-01T00:00:00.001000000Z\t1970-01-01T00:00:00.001000000Z
@@ -1596,6 +1964,7 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanNotContaining("60000000000=ts", "Async JIT Filter")
+                    .withBatchPlanNotContaining("filter: r_us.ts")
                     .returns(expectedSampleByUs);
 
             assertQuery("""
@@ -1606,6 +1975,7 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Async JIT Filter workers: 1\n              filter: ts=60000000000L")
+                    .withBatchPlanContaining("filter: r_ns.ts = 60000000000")
                     .returns(expectedSampleByNs);
 
             // SAMPLE BY over join subquery (runs before resolveJoinColumns): second branch y.ts is TIMESTAMP_NS
@@ -1628,6 +1998,7 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanNotContaining("60000000000=ts", "Async JIT Filter")
+                    .withBatchPlanNotContaining("filter: r_us.ts")
                     .returns(expectedSampleByUs);
 
             assertQuery("""
@@ -1642,6 +2013,7 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Async JIT Filter workers: 1\n              filter: ts=60000000000L")
+                    .withBatchPlanContaining("filter: r_ns.ts = 60000000000")
                     .returns(expectedSampleByNs);
 
             // Quoted table alias qualifier "y t".ts.
@@ -1657,6 +2029,7 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanNotContaining("60000000000=ts", "Async JIT Filter")
+                    .withBatchPlanNotContaining("filter: r_us.ts")
                     .returns(expectedSampleByUs);
 
             assertQuery("""
@@ -1671,6 +2044,7 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Async JIT Filter workers: 1\n              filter: ts=60000000000L")
+                    .withBatchPlanContaining("filter: r_ns.ts = 60000000000")
                     .returns(expectedSampleByNs);
 
             // Second join branch is a subquery (joinColumn == null before resolveJoinColumns): must return -1
@@ -1687,6 +2061,7 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanNotContaining("60000000000=ts", "Async JIT Filter")
+                    .withBatchPlanNotContaining("filter: r_us.ts")
                     .returns(expectedSampleByUs);
 
             // Unqualified timestamp from a subquery second branch (neither branch has ts in aliasToColumnMap
@@ -1705,6 +2080,7 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanNotContaining("60000000000=ts", "Async JIT Filter")
+                    .withBatchPlanNotContaining("filter: r_us.ts")
                     .returns(expectedSampleByUs);
 
             // Unaliased first-branch subquery (aliasExpr == null) joined with y: must skip the null aliasExpr
@@ -1721,6 +2097,7 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanNotContaining("60000000000=ts", "Async JIT Filter")
+                    .withBatchPlanNotContaining("filter: r_us.ts")
                     .returns(expectedSampleByUs);
 
             assertQuery("""
@@ -1735,6 +2112,7 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Async JIT Filter workers: 1\n              filter: ts=60000000000L")
+                    .withBatchPlanContaining("filter: r_ns.ts = 60000000000")
                     .returns(expectedSampleByNs);
 
             // Ambiguous unqualified column and duplicate table alias in SAMPLE BY join subquery return -1
@@ -1769,11 +2147,13 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .withPlanContaining("filter: vk='42'")
+                        .withBatchPlanContaining("filter: l.sym = '42'", "filter: r.vk = '42'")
                         .returns(expected);
                 assertQuery("SELECT l.sym, r_sym.sym FROM l JOIN r_sym ON l.sym = r_sym.sym WHERE l.sym = " + expr)
                         .noLeakCheck()
                         .noRandomAccess()
                         .withPlanContaining("Index forward scan on: sym deferred: true\n                  filter: sym='42'")
+                        .withBatchPlanContaining("Index Scan", "r_sym", "keys: sym = '42'")
                         .returns("""
                                 sym\tsym1
                                 42\t42
@@ -1785,6 +2165,7 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("filter: vk='x'")
+                    .withBatchPlanContaining("filter: l.sym = 'x'", "filter: r.vk = 'x'")
                     .returns("sym\tvk\n");
 
             // Cast of a bind variable to VARCHAR copies even when the bind variable is INT.
@@ -1794,6 +2175,7 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("filter: vk=$0::int::varchar")
+                    .withBatchPlanContaining("filter: l.sym = $1::VARCHAR", "filter: r.vk = $1::VARCHAR")
                     .returns(expected);
 
             // Runtime-constant text functions current_user() and session_user() copy onto the slave.
@@ -1802,6 +2184,7 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .withPlanContaining("filter: " + fn + "=vk")
+                        .withBatchPlanContaining("filter: l.sym = " + fn, "filter: r.vk = " + fn)
                         .returns("sym\tvk\n");
             }
 
@@ -1810,6 +2193,8 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanNotContaining("filter: vk", "=vk")
+                    .withBatchPlanContaining("filter: l.sym = 42")
+                    .withBatchPlanNotContaining("filter: r.vk")
                     .returns(expected);
             execute("CREATE TABLE l_ts_sym (sym SYMBOL)");
             execute("INSERT INTO l_ts_sym VALUES ('2024-01-01T00:00:00.000000Z')");
@@ -1817,6 +2202,8 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanNotContaining("filter: vk", "=vk")
+                    .withBatchPlanContaining("filter: l_ts_sym.sym = now()")
+                    .withBatchPlanNotContaining("filter: r.vk")
                     .returns("sym\tvk\n");
 
             // NULL::VARCHAR does not copy across a RIGHT JOIN (does not reject NULL).
@@ -1824,6 +2211,8 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanNotContaining("filter: vk", "=vk")
+                    .withBatchPlanContaining("Hash Right Join", "filter: l.sym = null")
+                    .withBatchPlanNotContaining("filter: r.vk")
                     .returns("""
                             sym\tvk
                             \ts2
@@ -1859,6 +2248,21 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                                                 Row forward scan
                                                 Frame forward scan on: l
                             """)
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |* 1 | └─Hash Join      |       |       1 |
+                            |  2 |   ├─Table Scan   | r     |       1 |
+                            |  3 |   └─Hash Build   |       |       1 |
+                            |* 4 |     └─Table Scan | l     |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [l.sym, r.sym AS sym1]
+                              1 - condition: l.sym = r.sym
+                              4 - filter: l.sym = 1704067200000000::TIMESTAMP
+                            """)
                     .returns("""
                             sym\tsym1
                             2024-01-01T00:00:00.000000Z\t2024-01-01T00:00:00.000000Z
@@ -1888,6 +2292,8 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanNotContaining("filter: k=0", "filter: 0=k")
+                    .withBatchPlanContaining("Hash Right Join", "filter: sub.k_out = 0")
+                    .withBatchPlanNotContaining("filter: b.k")
                     .returns("""
                             k_out\tk
                             0\t0
@@ -1898,11 +2304,34 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
 
     // l.sym = 42 holds for one l row, which joins with one r row; r.vk = 's2' fails to convert to INT, and
     // r.vk = '042' converts to 42. The r rows precede the l rows, for the ASOF and LT JOIN to find them.
-    // the four plan lines above the scan of the table: the filter of the scan, when it has one
+    // the filter of the table scan, when it has one
     private static String scanFilter(String sql, String table) throws SqlException {
         sink.clear();
         printSql("EXPLAIN " + sql);
         final String plan = sink.toString();
+        if (isBatchEngine()) {
+            final String[] lines = plan.split("\n");
+            String scanId = null;
+            for (String line : lines) {
+                if (!line.startsWith("|")) {
+                    continue;
+                }
+                final String[] cols = line.split("\\|");
+                if (cols.length >= 4 && cols[2].contains("Scan") && cols[3].trim().equals(table)) {
+                    scanId = cols[1].replace("*", "").trim();
+                    break;
+                }
+            }
+            Assert.assertNotNull(plan, scanId);
+            final String prefix = scanId + " - ";
+            final StringBuilder detail = new StringBuilder();
+            for (String line : lines) {
+                if (line.trim().startsWith(prefix)) {
+                    detail.append(line).append('\n');
+                }
+            }
+            return detail.toString();
+        }
         final int scan = plan.indexOf("Frame forward scan on: " + table + '\n');
         Assert.assertTrue(plan, scan > -1);
         int start = scan;
@@ -1934,9 +2363,17 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                 sqlExecutionContext.setParallelHashJoinGroupByEnabled(isFused);
                 final String operator = "Hash Join Group By";
                 if (isFused) {
-                    assertQuery(query).noLeakCheck().noRandomAccess().expectSize().withPlanContaining(operator).returns(expected);
+                    assertQuery(query).noLeakCheck().noRandomAccess().expectSize()
+                            .withPlanContaining(operator)
+                            .withBatchPlanContaining("Group By", "Hash Join", "filter: l.lk != 102 AND l.sym = -42")
+                            .withBatchPlanNotContaining("r.vk = -42")
+                            .returns(expected);
                 } else {
-                    assertQuery(query).noLeakCheck().noRandomAccess().expectSize().withPlanNotContaining(operator).returns(expected);
+                    assertQuery(query).noLeakCheck().noRandomAccess().expectSize()
+                            .withPlanNotContaining(operator)
+                            .withBatchPlanContaining("Group By", "Hash Join", "filter: l.lk != 102 AND l.sym = -42")
+                            .withBatchPlanNotContaining("r.vk = -42")
+                            .returns(expected);
                 }
             }
         } finally {

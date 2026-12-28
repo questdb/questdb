@@ -1,39 +1,476 @@
 //! Specialized decoder for RLE-dictionary-encoded VarcharSlice columns.
 //!
-//! Combines RLE index decoding with direct VarcharSlice aux entry writing,
-//! eliminating the `RleDictionarySlicer` → `VarcharSliceColumnSink` indirection.
-//! Dict values are pre-computed into 16-byte aux entries at construction time,
-//! so each decoded index requires only a single 16-byte memcpy.
+//! Combines SIMD RLE index decoding ([`SimdRleStream`]) with hoisted dictionary
+//! bounds checking and 4x-unrolled 16-byte `copy_nonoverlapping` aux gathers,
+//! eliminating both per-element bounds checks and alignment UB.
 
+#[cfg(test)]
+use crate::kernel::simd::Tier;
 use crate::parquet::error::{fmt_err, ParquetResult};
-use crate::parquet_read::column_sink::Pushable;
+use crate::parquet_read::column_sink::{Pushable, SparseRows, Values};
+use crate::parquet_read::decode::make_room;
 use crate::parquet_read::decoders::dictionary::BaseVarDictDecoder;
-use crate::parquet_read::decoders::{try_reserve_dict_values, RepeatN, RleIterator};
-use crate::parquet_read::page::DictPage;
+use crate::parquet_read::decoders::simd_unpack::{
+    report_oob_u16, report_oob_u32, report_oob_u8, PackConsumer, RleBatchConsumer, SimdRleStream,
+    NARROW_STEP, WIDE_STEP,
+};
+use crate::parquet_read::decoders::spread::spread;
+use crate::parquet_read::decoders::try_reserve_dict_values;
+use crate::parquet_read::page::{DictPage, ValuePosition};
 use crate::parquet_read::ColumnChunkBuffers;
 use crate::parquet_write::varchar::SLICE_NULL_HEADER;
-
-use parquet2::encoding::bitpacked;
-use parquet2::encoding::hybrid_rle::{Decoder, HybridEncoded};
+use std::ptr;
 
 const AUX_ENTRY_SIZE: usize = 16;
 
+const _: () = assert!(std::mem::size_of::<[u64; 2]>() == AUX_ENTRY_SIZE);
+
 pub struct RleDictVarcharSliceDecoder<'a> {
     buffers: &'a mut ColumnChunkBuffers,
-    /// Pre-computed aux entries for each dict value: [len_and_flags, ptr].
+    /// Pre-computed aux entries for each dict value: `[len_and_flags, ptr]`.
     dict_aux: Vec<[u64; 2]>,
     null_entry: [u64; 2],
     dict_len: u32,
-    decoder: Option<Decoder<'a>>,
-    data: RleIterator<'a>,
+    stream: SimdRleStream<'a>,
+}
+
+struct VarcharSliceGather {
+    dict_aux_ptr: *const u8,
+    dict_len: u32,
+    aux_dst: *mut u8,
+    written: usize,
+}
+
+impl VarcharSliceGather {
+    #[inline(always)]
+    fn gather_u8_unchecked(&mut self, indices: &[u8]) {
+        let dict_ptr = self.dict_aux_ptr;
+        // SAFETY: `aux_dst` has reserved room for `self.written + indices.len()` entries.
+        let mut dst = unsafe { self.aux_dst.add(self.written * AUX_ENTRY_SIZE) };
+        let len = indices.len();
+        let ptr = indices.as_ptr();
+        let mut i = 0usize;
+        while i + 4 <= len {
+            // SAFETY: caller verified every index `< dict_len`; `dict_aux` holds `dict_len`
+            // 16-byte entries; `aux_dst` and `dict_aux` do not overlap.
+            unsafe {
+                let i0 = *ptr.add(i) as usize;
+                let i1 = *ptr.add(i + 1) as usize;
+                let i2 = *ptr.add(i + 2) as usize;
+                let i3 = *ptr.add(i + 3) as usize;
+                ptr::copy_nonoverlapping(dict_ptr.add(i0 * AUX_ENTRY_SIZE), dst, AUX_ENTRY_SIZE);
+                ptr::copy_nonoverlapping(
+                    dict_ptr.add(i1 * AUX_ENTRY_SIZE),
+                    dst.add(AUX_ENTRY_SIZE),
+                    AUX_ENTRY_SIZE,
+                );
+                ptr::copy_nonoverlapping(
+                    dict_ptr.add(i2 * AUX_ENTRY_SIZE),
+                    dst.add(2 * AUX_ENTRY_SIZE),
+                    AUX_ENTRY_SIZE,
+                );
+                ptr::copy_nonoverlapping(
+                    dict_ptr.add(i3 * AUX_ENTRY_SIZE),
+                    dst.add(3 * AUX_ENTRY_SIZE),
+                    AUX_ENTRY_SIZE,
+                );
+                dst = dst.add(4 * AUX_ENTRY_SIZE);
+            }
+            i += 4;
+        }
+        while i < len {
+            // SAFETY: as above.
+            unsafe {
+                let idx = *ptr.add(i) as usize;
+                ptr::copy_nonoverlapping(dict_ptr.add(idx * AUX_ENTRY_SIZE), dst, AUX_ENTRY_SIZE);
+                dst = dst.add(AUX_ENTRY_SIZE);
+            }
+            i += 1;
+        }
+        self.written += len;
+    }
+
+    #[inline(always)]
+    fn gather_u16_unchecked(&mut self, indices: &[u16]) {
+        let dict_ptr = self.dict_aux_ptr;
+        // SAFETY: `aux_dst` has reserved room for `self.written + indices.len()` entries.
+        let mut dst = unsafe { self.aux_dst.add(self.written * AUX_ENTRY_SIZE) };
+        let len = indices.len();
+        let ptr = indices.as_ptr();
+        let mut i = 0usize;
+        while i + 4 <= len {
+            // SAFETY: caller verified every index `< dict_len`; `dict_aux` and `aux_dst` are disjoint.
+            unsafe {
+                let i0 = *ptr.add(i) as usize;
+                let i1 = *ptr.add(i + 1) as usize;
+                let i2 = *ptr.add(i + 2) as usize;
+                let i3 = *ptr.add(i + 3) as usize;
+                ptr::copy_nonoverlapping(dict_ptr.add(i0 * AUX_ENTRY_SIZE), dst, AUX_ENTRY_SIZE);
+                ptr::copy_nonoverlapping(
+                    dict_ptr.add(i1 * AUX_ENTRY_SIZE),
+                    dst.add(AUX_ENTRY_SIZE),
+                    AUX_ENTRY_SIZE,
+                );
+                ptr::copy_nonoverlapping(
+                    dict_ptr.add(i2 * AUX_ENTRY_SIZE),
+                    dst.add(2 * AUX_ENTRY_SIZE),
+                    AUX_ENTRY_SIZE,
+                );
+                ptr::copy_nonoverlapping(
+                    dict_ptr.add(i3 * AUX_ENTRY_SIZE),
+                    dst.add(3 * AUX_ENTRY_SIZE),
+                    AUX_ENTRY_SIZE,
+                );
+                dst = dst.add(4 * AUX_ENTRY_SIZE);
+            }
+            i += 4;
+        }
+        while i < len {
+            // SAFETY: as above.
+            unsafe {
+                let idx = *ptr.add(i) as usize;
+                ptr::copy_nonoverlapping(dict_ptr.add(idx * AUX_ENTRY_SIZE), dst, AUX_ENTRY_SIZE);
+                dst = dst.add(AUX_ENTRY_SIZE);
+            }
+            i += 1;
+        }
+        self.written += len;
+    }
+
+    #[inline(always)]
+    fn gather_u32_unchecked(&mut self, indices: &[u32]) {
+        let dict_ptr = self.dict_aux_ptr;
+        // SAFETY: `aux_dst` has reserved room for `self.written + indices.len()` entries.
+        let mut dst = unsafe { self.aux_dst.add(self.written * AUX_ENTRY_SIZE) };
+        let len = indices.len();
+        let ptr = indices.as_ptr();
+        let mut i = 0usize;
+        while i + 4 <= len {
+            // SAFETY: caller verified every index `< dict_len`; `dict_aux` and `aux_dst` are disjoint.
+            unsafe {
+                let i0 = *ptr.add(i) as usize;
+                let i1 = *ptr.add(i + 1) as usize;
+                let i2 = *ptr.add(i + 2) as usize;
+                let i3 = *ptr.add(i + 3) as usize;
+                ptr::copy_nonoverlapping(dict_ptr.add(i0 * AUX_ENTRY_SIZE), dst, AUX_ENTRY_SIZE);
+                ptr::copy_nonoverlapping(
+                    dict_ptr.add(i1 * AUX_ENTRY_SIZE),
+                    dst.add(AUX_ENTRY_SIZE),
+                    AUX_ENTRY_SIZE,
+                );
+                ptr::copy_nonoverlapping(
+                    dict_ptr.add(i2 * AUX_ENTRY_SIZE),
+                    dst.add(2 * AUX_ENTRY_SIZE),
+                    AUX_ENTRY_SIZE,
+                );
+                ptr::copy_nonoverlapping(
+                    dict_ptr.add(i3 * AUX_ENTRY_SIZE),
+                    dst.add(3 * AUX_ENTRY_SIZE),
+                    AUX_ENTRY_SIZE,
+                );
+                dst = dst.add(4 * AUX_ENTRY_SIZE);
+            }
+            i += 4;
+        }
+        while i < len {
+            // SAFETY: as above.
+            unsafe {
+                let idx = *ptr.add(i) as usize;
+                ptr::copy_nonoverlapping(dict_ptr.add(idx * AUX_ENTRY_SIZE), dst, AUX_ENTRY_SIZE);
+                dst = dst.add(AUX_ENTRY_SIZE);
+            }
+            i += 1;
+        }
+        self.written += len;
+    }
+}
+
+impl PackConsumer for VarcharSliceGather {
+    #[inline(always)]
+    fn consume_u8_full<const CHECK_BOUNDS: bool>(
+        &mut self,
+        indices: &[u8; NARROW_STEP],
+        max_idx: u32,
+    ) -> ParquetResult<()> {
+        if CHECK_BOUNDS && max_idx >= self.dict_len {
+            return Err(report_oob_u8(indices, self.dict_len));
+        }
+        let dict_ptr = self.dict_aux_ptr;
+        // SAFETY: `aux_dst` has reserved room for `NARROW_STEP` entries.
+        let mut dst = unsafe { self.aux_dst.add(self.written * AUX_ENTRY_SIZE) };
+        let (chunks, _) = indices.as_chunks::<4>();
+        for chunk in chunks {
+            // SAFETY: every index `< dict_len`; `dict_aux` and `aux_dst` do not overlap.
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    dict_ptr.add(chunk[0] as usize * AUX_ENTRY_SIZE),
+                    dst,
+                    AUX_ENTRY_SIZE,
+                );
+                ptr::copy_nonoverlapping(
+                    dict_ptr.add(chunk[1] as usize * AUX_ENTRY_SIZE),
+                    dst.add(AUX_ENTRY_SIZE),
+                    AUX_ENTRY_SIZE,
+                );
+                ptr::copy_nonoverlapping(
+                    dict_ptr.add(chunk[2] as usize * AUX_ENTRY_SIZE),
+                    dst.add(2 * AUX_ENTRY_SIZE),
+                    AUX_ENTRY_SIZE,
+                );
+                ptr::copy_nonoverlapping(
+                    dict_ptr.add(chunk[3] as usize * AUX_ENTRY_SIZE),
+                    dst.add(3 * AUX_ENTRY_SIZE),
+                    AUX_ENTRY_SIZE,
+                );
+                dst = dst.add(4 * AUX_ENTRY_SIZE);
+            }
+        }
+        self.written += NARROW_STEP;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn consume_u8_tail<const CHECK_BOUNDS: bool>(
+        &mut self,
+        indices: &[u8; NARROW_STEP],
+        len: usize,
+        max_idx: u32,
+    ) -> ParquetResult<()> {
+        if CHECK_BOUNDS && max_idx >= self.dict_len {
+            return Err(report_oob_u8(&indices[..len], self.dict_len));
+        }
+        self.gather_u8_unchecked(&indices[..len]);
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn consume_bytes_unchecked(&mut self, bytes: &[u8]) {
+        self.gather_u8_unchecked(bytes);
+    }
+
+    #[inline(always)]
+    fn consume_u16_full<const CHECK_BOUNDS: bool>(
+        &mut self,
+        indices: &[u16; WIDE_STEP],
+        max_idx: u32,
+    ) -> ParquetResult<()> {
+        if CHECK_BOUNDS && max_idx >= self.dict_len {
+            return Err(report_oob_u16(indices, self.dict_len));
+        }
+        let dict_ptr = self.dict_aux_ptr;
+        // SAFETY: `aux_dst` has reserved room for `WIDE_STEP` entries.
+        let mut dst = unsafe { self.aux_dst.add(self.written * AUX_ENTRY_SIZE) };
+        let (chunks, _) = indices.as_chunks::<4>();
+        for chunk in chunks {
+            // SAFETY: every index `< dict_len`; `dict_aux` and `aux_dst` do not overlap.
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    dict_ptr.add(chunk[0] as usize * AUX_ENTRY_SIZE),
+                    dst,
+                    AUX_ENTRY_SIZE,
+                );
+                ptr::copy_nonoverlapping(
+                    dict_ptr.add(chunk[1] as usize * AUX_ENTRY_SIZE),
+                    dst.add(AUX_ENTRY_SIZE),
+                    AUX_ENTRY_SIZE,
+                );
+                ptr::copy_nonoverlapping(
+                    dict_ptr.add(chunk[2] as usize * AUX_ENTRY_SIZE),
+                    dst.add(2 * AUX_ENTRY_SIZE),
+                    AUX_ENTRY_SIZE,
+                );
+                ptr::copy_nonoverlapping(
+                    dict_ptr.add(chunk[3] as usize * AUX_ENTRY_SIZE),
+                    dst.add(3 * AUX_ENTRY_SIZE),
+                    AUX_ENTRY_SIZE,
+                );
+                dst = dst.add(4 * AUX_ENTRY_SIZE);
+            }
+        }
+        self.written += WIDE_STEP;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn consume_u16_tail<const CHECK_BOUNDS: bool>(
+        &mut self,
+        indices: &[u16; WIDE_STEP],
+        len: usize,
+        max_idx: u32,
+    ) -> ParquetResult<()> {
+        if CHECK_BOUNDS && max_idx >= self.dict_len {
+            return Err(report_oob_u16(&indices[..len], self.dict_len));
+        }
+        self.gather_u16_unchecked(&indices[..len]);
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn consume_u32_full<const CHECK_BOUNDS: bool>(
+        &mut self,
+        indices: &[u32; WIDE_STEP],
+        max_idx: u32,
+    ) -> ParquetResult<()> {
+        if CHECK_BOUNDS && max_idx >= self.dict_len {
+            return Err(report_oob_u32(indices, self.dict_len));
+        }
+        let dict_ptr = self.dict_aux_ptr;
+        // SAFETY: `aux_dst` has reserved room for `WIDE_STEP` entries.
+        let mut dst = unsafe { self.aux_dst.add(self.written * AUX_ENTRY_SIZE) };
+        let (chunks, _) = indices.as_chunks::<4>();
+        for chunk in chunks {
+            // SAFETY: every index `< dict_len`; `dict_aux` and `aux_dst` do not overlap.
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    dict_ptr.add(chunk[0] as usize * AUX_ENTRY_SIZE),
+                    dst,
+                    AUX_ENTRY_SIZE,
+                );
+                ptr::copy_nonoverlapping(
+                    dict_ptr.add(chunk[1] as usize * AUX_ENTRY_SIZE),
+                    dst.add(AUX_ENTRY_SIZE),
+                    AUX_ENTRY_SIZE,
+                );
+                ptr::copy_nonoverlapping(
+                    dict_ptr.add(chunk[2] as usize * AUX_ENTRY_SIZE),
+                    dst.add(2 * AUX_ENTRY_SIZE),
+                    AUX_ENTRY_SIZE,
+                );
+                ptr::copy_nonoverlapping(
+                    dict_ptr.add(chunk[3] as usize * AUX_ENTRY_SIZE),
+                    dst.add(3 * AUX_ENTRY_SIZE),
+                    AUX_ENTRY_SIZE,
+                );
+                dst = dst.add(4 * AUX_ENTRY_SIZE);
+            }
+        }
+        self.written += WIDE_STEP;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn consume_u32_tail<const CHECK_BOUNDS: bool>(
+        &mut self,
+        indices: &[u32; WIDE_STEP],
+        len: usize,
+        max_idx: u32,
+    ) -> ParquetResult<()> {
+        if CHECK_BOUNDS && max_idx >= self.dict_len {
+            return Err(report_oob_u32(&indices[..len], self.dict_len));
+        }
+        self.gather_u32_unchecked(&indices[..len]);
+        Ok(())
+    }
+}
+
+impl RleBatchConsumer for VarcharSliceGather {
+    #[inline(always)]
+    fn consume_rle(&mut self, value: u32, count: usize) -> ParquetResult<()> {
+        if value >= self.dict_len {
+            return Err(fmt_err!(
+                Layout,
+                "index {} is out of dict bounds {}",
+                value,
+                self.dict_len
+            ));
+        }
+        let mut entry = [0u8; AUX_ENTRY_SIZE];
+        // SAFETY: `value < dict_len`, `dict_aux` holds `dict_len` 16-byte entries.
+        unsafe {
+            ptr::copy_nonoverlapping(
+                self.dict_aux_ptr.add(value as usize * AUX_ENTRY_SIZE),
+                entry.as_mut_ptr(),
+                AUX_ENTRY_SIZE,
+            );
+        }
+        // SAFETY: `aux_dst` has reserved room for `self.written + count` entries.
+        let mut dst = unsafe { self.aux_dst.add(self.written * AUX_ENTRY_SIZE) };
+        let mut i = 0usize;
+        while i + 4 <= count {
+            // SAFETY: `dst` stays within reserved `aux_vec` capacity.
+            unsafe {
+                ptr::copy_nonoverlapping(entry.as_ptr(), dst, AUX_ENTRY_SIZE);
+                ptr::copy_nonoverlapping(entry.as_ptr(), dst.add(AUX_ENTRY_SIZE), AUX_ENTRY_SIZE);
+                ptr::copy_nonoverlapping(
+                    entry.as_ptr(),
+                    dst.add(2 * AUX_ENTRY_SIZE),
+                    AUX_ENTRY_SIZE,
+                );
+                ptr::copy_nonoverlapping(
+                    entry.as_ptr(),
+                    dst.add(3 * AUX_ENTRY_SIZE),
+                    AUX_ENTRY_SIZE,
+                );
+                dst = dst.add(4 * AUX_ENTRY_SIZE);
+            }
+            i += 4;
+        }
+        while i < count {
+            // SAFETY: as above.
+            unsafe {
+                ptr::copy_nonoverlapping(entry.as_ptr(), dst, AUX_ENTRY_SIZE);
+                dst = dst.add(AUX_ENTRY_SIZE);
+            }
+            i += 1;
+        }
+        self.written += count;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn consume_u8_slice(&mut self, indices: &[u8], check_bounds: bool) -> ParquetResult<()> {
+        if check_bounds {
+            if let Some(max_idx) = indices.iter().copied().max() {
+                if (max_idx as u32) >= self.dict_len {
+                    return Err(report_oob_u8(indices, self.dict_len));
+                }
+            }
+        }
+        self.gather_u8_unchecked(indices);
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn consume_u32_slice(&mut self, indices: &[u32], check_bounds: bool) -> ParquetResult<()> {
+        if check_bounds {
+            if let Some(max_idx) = indices.iter().copied().max() {
+                if max_idx >= self.dict_len {
+                    return Err(report_oob_u32(indices, self.dict_len));
+                }
+            }
+        }
+        self.gather_u32_unchecked(indices);
+        Ok(())
+    }
 }
 
 impl<'a> RleDictVarcharSliceDecoder<'a> {
     pub fn try_new(
-        mut buffer: &'a [u8],
+        buffer: &'a [u8],
         dict_page: &'a DictPage<'a>,
         buffers: &'a mut ColumnChunkBuffers,
         ascii: bool,
+    ) -> ParquetResult<Self> {
+        Self::build(buffer, dict_page, buffers, ascii, None)
+    }
+
+    #[cfg(test)]
+    fn try_new_with_tier(
+        buffer: &'a [u8],
+        dict_page: &'a DictPage<'a>,
+        buffers: &'a mut ColumnChunkBuffers,
+        ascii: bool,
+        tier: Tier,
+    ) -> ParquetResult<Self> {
+        Self::build(buffer, dict_page, buffers, ascii, Some(tier))
+    }
+
+    fn build(
+        buffer: &'a [u8],
+        dict_page: &'a DictPage<'a>,
+        buffers: &'a mut ColumnChunkBuffers,
+        ascii: bool,
+        tier_override: Option<crate::kernel::simd::Tier>,
     ) -> ParquetResult<Self> {
         let dict_decoder = BaseVarDictDecoder::try_new(dict_page)?;
 
@@ -61,332 +498,184 @@ impl<'a> RleDictVarcharSliceDecoder<'a> {
         let null_entry = [SLICE_NULL_HEADER as u64, 0u64];
         let dict_len = dict_decoder.dict_values.len() as u32;
 
-        let num_bits = *buffer
-            .first()
+        let (&num_bits, payload) = buffer
+            .split_first()
             .ok_or_else(|| fmt_err!(Layout, "empty RLE dictionary buffer"))?;
-        if num_bits > 0 {
-            buffer = &buffer[1..];
-            let hybrid_decoder = Decoder::new(buffer, num_bits as usize);
-            Ok(Self {
-                buffers,
-                dict_aux,
-                null_entry,
-                dict_len,
-                decoder: Some(hybrid_decoder),
-                data: RleIterator::Rle(RepeatN::new(0, 0)),
-            })
-        } else {
-            // Zero bit width: single dict entry, all indices are 0.
-            // We don't know row_count here, but we use usize::MAX as a
-            // practically infinite repeat count — the caller controls how
-            // many values are consumed via push/push_slice.
-            Ok(Self {
-                buffers,
-                dict_aux,
-                null_entry,
-                dict_len,
-                decoder: None,
-                data: RleIterator::Rle(RepeatN::new(0, usize::MAX)),
-            })
-        }
-    }
-
-    fn decode_next_run(&mut self) -> ParquetResult<()> {
-        let iter_err = || Err(fmt_err!(Layout, "Unexpected end of rle iterator"));
-
-        let Some(ref mut decoder) = self.decoder else {
-            return iter_err();
-        };
-
-        let Some(run) = decoder.next() else {
-            return iter_err();
-        };
-
-        let num_bits = decoder.num_bits();
-        match run? {
-            HybridEncoded::Bitpacked(values) => {
-                if num_bits == 8 {
-                    self.data = RleIterator::ByteIndices { data: values, pos: 0 };
-                } else {
-                    let count = values.len() * 8 / num_bits;
-                    let inner_decoder =
-                        bitpacked::Decoder::<u32>::try_new(values, num_bits, count)?;
-                    self.data = RleIterator::Bitpacked(inner_decoder);
-                }
+        // For num_bits == 0, the caller controls how many values are consumed
+        // via push/push_slice, so usize::MAX models an unbounded constant-0 run.
+        let stream = match tier_override {
+            Some(tier) => {
+                SimdRleStream::new_with_tier(payload, num_bits as usize, usize::MAX, dict_len, tier)
             }
-            HybridEncoded::Rle(pack, repeat) => {
-                let mut bytes = [0u8; std::mem::size_of::<u32>()];
-                pack.iter().zip(bytes.iter_mut()).for_each(|(src, dst)| {
-                    *dst = *src;
-                });
-                let value = u32::from_le_bytes(bytes);
-                self.data = RleIterator::Rle(RepeatN::new(value, repeat));
-            }
-        }
-        Ok(())
+            None => SimdRleStream::new(payload, num_bits as usize, usize::MAX, dict_len),
+        };
+        Ok(Self { buffers, dict_aux, null_entry, dict_len, stream })
     }
 
     #[inline(always)]
-    fn write_aux_entry(&self, aux_ptr: *mut u8, entry: &[u64; 2]) {
+    fn write_aux_entry(aux_ptr: *mut u8, entry: &[u64; 2]) {
+        // SAFETY: `entry` is 16 bytes, `aux_ptr` has room for 16 bytes, and
+        // `copy_nonoverlapping` on byte pointers has no alignment requirement.
         unsafe {
-            let addr = aux_ptr.cast::<u64>();
-            std::ptr::write_unaligned(addr, entry[0]);
-            std::ptr::write_unaligned(addr.add(1), entry[1]);
+            ptr::copy_nonoverlapping(entry.as_ptr().cast::<u8>(), aux_ptr, AUX_ENTRY_SIZE);
         }
     }
 }
 
 impl Pushable for RleDictVarcharSliceDecoder<'_> {
+    const SPREADS: bool = true;
+
     fn reserve(&mut self, count: usize) -> ParquetResult<()> {
         let reserve_bytes = count
             .checked_mul(AUX_ENTRY_SIZE)
             .ok_or_else(|| fmt_err!(Layout, "requested reserve size exceeds usize limits"))?;
-        self.buffers.aux_vec.reserve(reserve_bytes)?;
-        Ok(())
+        make_room(&mut self.buffers.aux_vec, reserve_bytes, 1)
     }
 
     #[inline]
     fn push(&mut self) -> ParquetResult<()> {
-        loop {
-            if let Some(idx) = self.data.next() {
-                return if idx < self.dict_len {
-                    let entry = self.dict_aux[idx as usize];
-                    let aux_ptr = unsafe {
-                        self.buffers
-                            .aux_vec
-                            .as_mut_ptr()
-                            .add(self.buffers.aux_vec.len())
-                    };
-                    self.write_aux_entry(aux_ptr, &entry);
-                    unsafe {
-                        self.buffers
-                            .aux_vec
-                            .set_len(self.buffers.aux_vec.len() + AUX_ENTRY_SIZE);
-                    }
-                    Ok(())
-                } else {
-                    Err(fmt_err!(
-                        Layout,
-                        "index {} is out of dict bounds {}",
-                        idx,
-                        self.dict_len
-                    ))
-                };
+        let idx = self.stream.next_index()?;
+        if idx < self.dict_len {
+            let base_len = self.buffers.aux_vec.len();
+            // SAFETY: `idx < dict_len == dict_aux.len()` and `reserve()` ensured capacity.
+            unsafe {
+                let src = self
+                    .dict_aux
+                    .as_ptr()
+                    .cast::<u8>()
+                    .add(idx as usize * AUX_ENTRY_SIZE);
+                let dst = self.buffers.aux_vec.as_mut_ptr().add(base_len);
+                ptr::copy_nonoverlapping(src, dst, AUX_ENTRY_SIZE);
+                self.buffers.aux_vec.set_len(base_len + AUX_ENTRY_SIZE);
             }
-            self.decode_next_run()?;
+            Ok(())
+        } else {
+            Err(fmt_err!(
+                Layout,
+                "index {} is out of dict bounds {}",
+                idx,
+                self.dict_len
+            ))
         }
     }
 
     #[inline]
     fn push_null(&mut self) -> ParquetResult<()> {
-        let aux_ptr = unsafe {
-            self.buffers
-                .aux_vec
-                .as_mut_ptr()
-                .add(self.buffers.aux_vec.len())
-        };
-        self.write_aux_entry(aux_ptr, &self.null_entry);
+        let base_len = self.buffers.aux_vec.len();
+        // SAFETY: `reserve()` ensured room for at least 16 bytes.
         unsafe {
-            self.buffers
-                .aux_vec
-                .set_len(self.buffers.aux_vec.len() + AUX_ENTRY_SIZE);
+            let aux_ptr = self.buffers.aux_vec.as_mut_ptr().add(base_len);
+            Self::write_aux_entry(aux_ptr, &self.null_entry);
+            self.buffers.aux_vec.set_len(base_len + AUX_ENTRY_SIZE);
         }
         Ok(())
     }
 
     #[inline(always)]
     fn push_nulls(&mut self, count: usize) -> ParquetResult<()> {
-        let aux_ptr = unsafe {
-            self.buffers
-                .aux_vec
-                .as_mut_ptr()
-                .add(self.buffers.aux_vec.len())
-        };
-        let null = self.null_entry;
-        for i in 0..count {
-            unsafe {
-                let addr = aux_ptr.add(i * AUX_ENTRY_SIZE).cast::<u64>();
-                std::ptr::write_unaligned(addr, null[0]);
-                std::ptr::write_unaligned(addr.add(1), null[1]);
-            }
+        if count == 0 {
+            return Ok(());
         }
+        let reserve_bytes = count
+            .checked_mul(AUX_ENTRY_SIZE)
+            .ok_or_else(|| fmt_err!(Layout, "requested reserve size exceeds usize limits"))?;
+        let base_len = self.buffers.aux_vec.len();
+        if self.buffers.aux_vec.capacity() - base_len < reserve_bytes {
+            self.buffers.aux_vec.reserve(reserve_bytes)?;
+        }
+        let null_bytes = self.null_entry.as_ptr().cast::<u8>();
+        // SAFETY: `aux_vec` has at least `reserve_bytes` spare capacity after `base_len`.
+        let mut dst = unsafe { self.buffers.aux_vec.as_mut_ptr().add(base_len) };
+        let mut i = 0usize;
+        while i + 4 <= count {
+            unsafe {
+                ptr::copy_nonoverlapping(null_bytes, dst, AUX_ENTRY_SIZE);
+                ptr::copy_nonoverlapping(null_bytes, dst.add(AUX_ENTRY_SIZE), AUX_ENTRY_SIZE);
+                ptr::copy_nonoverlapping(null_bytes, dst.add(2 * AUX_ENTRY_SIZE), AUX_ENTRY_SIZE);
+                ptr::copy_nonoverlapping(null_bytes, dst.add(3 * AUX_ENTRY_SIZE), AUX_ENTRY_SIZE);
+                dst = dst.add(4 * AUX_ENTRY_SIZE);
+            }
+            i += 4;
+        }
+        while i < count {
+            unsafe {
+                ptr::copy_nonoverlapping(null_bytes, dst, AUX_ENTRY_SIZE);
+                dst = dst.add(AUX_ENTRY_SIZE);
+            }
+            i += 1;
+        }
+        // SAFETY: `count * AUX_ENTRY_SIZE` bytes were written right after `base_len`.
         unsafe {
-            self.buffers
-                .aux_vec
-                .set_len(self.buffers.aux_vec.len() + count * AUX_ENTRY_SIZE);
+            self.buffers.aux_vec.set_len(base_len + reserve_bytes);
         }
         Ok(())
     }
 
     #[inline(always)]
     fn push_slice(&mut self, count: usize) -> ParquetResult<()> {
-        let mut remaining = count;
-        loop {
-            if remaining == 0 {
-                return Ok(());
-            }
+        self.push_values(Values::Next(count))
+    }
 
-            let consumed = match &mut self.data {
-                RleIterator::Rle(repeat) => {
-                    let n = remaining.min(repeat.remaining);
-                    if n == 0 {
-                        0
-                    } else {
-                        if repeat.value >= self.dict_len {
-                            return Err(fmt_err!(
-                                Layout,
-                                "index {} is out of dict bounds {}",
-                                repeat.value,
-                                self.dict_len
-                            ));
-                        }
-                        let entry = self.dict_aux[repeat.value as usize];
-                        let aux_ptr = unsafe {
-                            self.buffers
-                                .aux_vec
-                                .as_mut_ptr()
-                                .add(self.buffers.aux_vec.len())
-                        };
-                        for i in 0..n {
-                            unsafe {
-                                let addr = aux_ptr.add(i * AUX_ENTRY_SIZE).cast::<u64>();
-                                std::ptr::write_unaligned(addr, entry[0]);
-                                std::ptr::write_unaligned(addr.add(1), entry[1]);
-                            }
-                        }
-                        unsafe {
-                            self.buffers
-                                .aux_vec
-                                .set_len(self.buffers.aux_vec.len() + n * AUX_ENTRY_SIZE);
-                        }
-                        repeat.remaining -= n;
-                        n
-                    }
-                }
-                RleIterator::Bitpacked(bp) => {
-                    let dict_len = self.dict_len;
-                    let dict_aux = &self.dict_aux;
-                    let mut consumed = 0usize;
-                    let unpack_ptr = bp.unpacked.as_ref().as_ptr();
-
-                    while consumed < remaining && bp.remaining > 0 {
-                        let avail_in_pack = (32 - bp.current_pack_index).min(bp.remaining);
-                        let n = avail_in_pack.min(remaining - consumed);
-                        let start = bp.current_pack_index;
-
-                        let aux_ptr = unsafe {
-                            self.buffers
-                                .aux_vec
-                                .as_mut_ptr()
-                                .add(self.buffers.aux_vec.len())
-                        };
-
-                        for i in 0..n {
-                            let idx = unsafe { *unpack_ptr.add(start + i) };
-                            if idx >= dict_len {
-                                unsafe {
-                                    self.buffers.aux_vec.set_len(
-                                        self.buffers.aux_vec.len() + consumed * AUX_ENTRY_SIZE,
-                                    );
-                                }
-                                return Err(fmt_err!(
-                                    Layout,
-                                    "index {} is out of dict bounds {}",
-                                    idx,
-                                    dict_len
-                                ));
-                            }
-                            let entry = dict_aux[idx as usize];
-                            unsafe {
-                                let addr =
-                                    aux_ptr.add((consumed + i) * AUX_ENTRY_SIZE).cast::<u64>();
-                                std::ptr::write_unaligned(addr, entry[0]);
-                                std::ptr::write_unaligned(addr.add(1), entry[1]);
-                            }
-                        }
-
-                        bp.current_pack_index += n;
-                        bp.remaining -= n;
-                        consumed += n;
-
-                        if bp.current_pack_index == 32 {
-                            bp.decode_next_pack();
-                        }
-                    }
-
-                    unsafe {
-                        self.buffers
-                            .aux_vec
-                            .set_len(self.buffers.aux_vec.len() + consumed * AUX_ENTRY_SIZE);
-                    }
-                    consumed
-                }
-                RleIterator::ByteIndices { data, pos } => {
-                    let dict_len = self.dict_len;
-                    let dict_aux = &self.dict_aux;
-                    let avail = data.len() - *pos;
-                    let n = remaining.min(avail);
-                    let bytes = &data[*pos..];
-
-                    let aux_ptr = unsafe {
-                        self.buffers
-                            .aux_vec
-                            .as_mut_ptr()
-                            .add(self.buffers.aux_vec.len())
-                    };
-
-                    for i in 0..n {
-                        let idx = unsafe { *bytes.get_unchecked(i) } as u32;
-                        if idx >= dict_len {
-                            unsafe {
-                                self.buffers
-                                    .aux_vec
-                                    .set_len(self.buffers.aux_vec.len() + i * AUX_ENTRY_SIZE);
-                            }
-                            *pos += i;
-                            return Err(fmt_err!(
-                                Layout,
-                                "index {} is out of dict bounds {}",
-                                idx,
-                                dict_len
-                            ));
-                        }
-                        let entry = dict_aux[idx as usize];
-                        unsafe {
-                            let addr = aux_ptr.add(i * AUX_ENTRY_SIZE).cast::<u64>();
-                            std::ptr::write_unaligned(addr, entry[0]);
-                            std::ptr::write_unaligned(addr.add(1), entry[1]);
-                        }
-                    }
-
-                    *pos += n;
-                    unsafe {
-                        self.buffers
-                            .aux_vec
-                            .set_len(self.buffers.aux_vec.len() + n * AUX_ENTRY_SIZE);
-                    }
-                    n
-                }
-            };
-
-            remaining -= consumed;
-            if remaining > 0 {
-                self.decode_next_run()?;
-            }
+    fn push_values(&mut self, values: Values<'_>) -> ParquetResult<()> {
+        let reserve_bytes = values
+            .count()
+            .checked_mul(AUX_ENTRY_SIZE)
+            .ok_or_else(|| fmt_err!(Layout, "requested reserve size exceeds usize limits"))?;
+        let base_len = self.buffers.aux_vec.len();
+        if self.buffers.aux_vec.capacity() - base_len < reserve_bytes {
+            self.buffers.aux_vec.reserve(reserve_bytes)?;
         }
+        // SAFETY: `aux_vec` has at least `reserve_bytes` spare bytes after `base_len`.
+        let aux_dst = unsafe { self.buffers.aux_vec.as_mut_ptr().add(base_len) };
+        let mut gather = VarcharSliceGather {
+            dict_aux_ptr: self.dict_aux.as_ptr().cast::<u8>(),
+            dict_len: self.dict_len,
+            aux_dst,
+            written: 0,
+        };
+        let res = self.stream.consume(values, &mut gather);
+        // SAFETY: `gather.written` entries (16 bytes each), no more than there are values, were
+        // initialized.
+        unsafe {
+            self.buffers
+                .aux_vec
+                .set_len(base_len + gather.written * AUX_ENTRY_SIZE);
+        }
+        res
+    }
+
+    fn push_sparse(&mut self, rows: SparseRows<'_>, values: Values<'_>) -> ParquetResult<()> {
+        self.reserve(rows.len)?;
+        let base_len = self.buffers.aux_vec.len();
+        // SAFETY: `reserve()` ensured the memory of the rows, the last of which take the entries. Those
+        // of aux_vec are aligned as entries are, since it holds nothing else.
+        unsafe {
+            let out = self.buffers.aux_vec.as_mut_ptr().add(base_len);
+            let mut gather = VarcharSliceGather {
+                dict_aux_ptr: self.dict_aux.as_ptr().cast::<u8>(),
+                dict_len: self.dict_len,
+                aux_dst: out.add((rows.len - rows.values) * AUX_ENTRY_SIZE),
+                written: 0,
+            };
+            self.stream.consume(values, &mut gather)?;
+            spread(out.cast(), &rows, self.null_entry);
+            self.buffers
+                .aux_vec
+                .set_len(base_len + rows.len * AUX_ENTRY_SIZE);
+        }
+        Ok(())
     }
 
     fn skip(&mut self, count: usize) -> ParquetResult<()> {
-        let mut remaining = count;
-        while remaining > 0 {
-            let skipped = self.data.skip(remaining);
-            remaining -= skipped;
+        self.stream.skip(count)
+    }
 
-            if remaining > 0 {
-                self.decode_next_run()?;
-            }
-        }
-        Ok(())
+    fn position(&self, _read: usize) -> ValuePosition {
+        self.stream.position()
+    }
+
+    fn resume(&mut self, at: ValuePosition) -> ParquetResult<()> {
+        self.stream.resume(at)
     }
 }
 
@@ -2107,5 +2396,375 @@ mod tests {
         drop(decoder);
         drop(buffers);
         assert_eq!(tas.rss_mem_used(), 0, "decode error path leaked memory");
+    }
+
+    fn all_supported_tiers() -> Vec<crate::kernel::simd::Tier> {
+        crate::kernel::simd::Isa::ALL
+            .iter()
+            .filter_map(|&isa| crate::kernel::simd::Tier::new(isa).ok())
+            .collect()
+    }
+
+    fn encode_bitpacked_with_poison_tail(values: &[u32], num_bits: usize) -> Vec<u8> {
+        let mut out = vec![num_bits as u8];
+        if num_bits == 0 {
+            return out;
+        }
+        let groups = values.len().div_ceil(8).max(1);
+        let mut hdr = ((groups as u64) << 1) | 1;
+        while hdr >= 0x80 {
+            out.push((hdr as u8) | 0x80);
+            hdr >>= 7;
+        }
+        out.push(hdr as u8);
+        let start = out.len();
+        out.resize(start + groups * num_bits, 0);
+        let mask: u32 = if num_bits == 32 {
+            u32::MAX
+        } else {
+            (1u32 << num_bits) - 1
+        };
+        for i in 0..groups * 8 {
+            let v = values.get(i).copied().unwrap_or(mask);
+            for b in 0..num_bits {
+                if (v >> b) & 1 != 0 {
+                    let bit = i * num_bits + b;
+                    out[start + bit / 8] |= 1u8 << (bit % 8);
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn test_varchar_slice_all_widths_counts_and_tiers() {
+        let tas = TestAllocatorState::new();
+        let allocator = tas.allocator();
+        let tiers = all_supported_tiers();
+        let counts = [0usize, 1, 7, 8, 15, 16, 31, 32, 33, 63, 64, 65, 504, 1024];
+
+        // Reuse one dictionary buffer for wide widths to keep test fast.
+        let wide_strings: Vec<Vec<u8>> = (0..300)
+            .map(|i| format!("row_{i:04}_🦀").into_bytes())
+            .collect();
+        let wide_refs: Vec<&[u8]> = wide_strings.iter().map(|v| v.as_slice()).collect();
+        let wide_dict_buf = build_dict_page_buffer(&wide_refs);
+
+        for width in 0..=32usize {
+            let owned_strings: Vec<Vec<u8>>;
+            let dict_buf_owned: Vec<u8>;
+            let (dict_refs, dict_buf): (Vec<&[u8]>, &[u8]) = if width == 0 {
+                owned_strings = vec![b"only".to_vec()];
+                let refs: Vec<&[u8]> = owned_strings.iter().map(|v| v.as_slice()).collect();
+                dict_buf_owned = build_dict_page_buffer(&refs);
+                (refs, &dict_buf_owned)
+            } else if width <= 8 {
+                let dlen = if width % 2 == 0 {
+                    1usize << width
+                } else {
+                    (1usize << width) - 1
+                };
+                owned_strings = (0..dlen).map(|i| format!("s{i}").into_bytes()).collect();
+                let refs: Vec<&[u8]> = owned_strings.iter().map(|v| v.as_slice()).collect();
+                dict_buf_owned = build_dict_page_buffer(&refs);
+                (refs, &dict_buf_owned)
+            } else {
+                (wide_refs.clone(), &wide_dict_buf)
+            };
+            let dict_len = dict_refs.len();
+            let dict_page = make_dict_page(dict_buf, dict_len);
+
+            for &count in &counts {
+                let mut state = 0xD1B5_4A32_D192_ED03u64 ^ ((width as u64) << 12) ^ count as u64;
+                let indices: Vec<u32> = (0..count)
+                    .map(|_| {
+                        state = state
+                            .wrapping_mul(6_364_136_223_846_793_005)
+                            .wrapping_add(1_442_695_040_888_963_407);
+                        ((state >> 32) as usize % dict_len) as u32
+                    })
+                    .collect();
+                let encoded = encode_bitpacked_with_poison_tail(&indices, width);
+                let expected_headers: Vec<u64> = indices
+                    .iter()
+                    .map(|&idx| expected_header(dict_refs[idx as usize], false))
+                    .collect();
+
+                for &tier in &tiers {
+                    let mut buffers = create_test_buffers(&allocator);
+                    let mut dec = RleDictVarcharSliceDecoder::try_new_with_tier(
+                        &encoded,
+                        &dict_page,
+                        &mut buffers,
+                        false,
+                        tier,
+                    )
+                    .unwrap();
+                    dec.reserve(count).unwrap();
+                    dec.push_slice(count).unwrap();
+                    let entries = read_aux_entries(&buffers);
+                    assert_eq!(
+                        extract_headers(&entries),
+                        expected_headers,
+                        "tier={tier:?} width={width} count={count}"
+                    );
+                    // Verify pointers actually point to exact UTF-8 bytes in dict_buf.
+                    for (entry, &idx) in entries.iter().zip(&indices) {
+                        let expected_bytes = dict_refs[idx as usize];
+                        let len = (entry[0] >> 4) as usize;
+                        assert_eq!(len, expected_bytes.len());
+                        let actual =
+                            unsafe { std::slice::from_raw_parts(entry[1] as *const u8, len) };
+                        assert_eq!(actual, expected_bytes);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_varchar_slice_4byte_utf8_empty_null_and_power_of_two_bounds() {
+        let tas = TestAllocatorState::new();
+        let allocator = tas.allocator();
+        let tiers = all_supported_tiers();
+
+        // 4-byte UTF-8 (emoji, Gothic, CJK), empty string, ASCII, mixed in 255/256/257 dicts.
+        for dict_len in [255usize, 256, 257] {
+            let mut strings: Vec<Vec<u8>> = Vec::with_capacity(dict_len);
+            strings.push(b"".to_vec());
+            strings.push("🦀🚀𐍈".as_bytes().to_vec());
+            strings.push("日本語テスト".as_bytes().to_vec());
+            strings.push(b"plain_ascii".to_vec());
+            while strings.len() < dict_len {
+                let i = strings.len();
+                strings.push(format!("v{i}_🔥").into_bytes());
+            }
+            let refs: Vec<&[u8]> = strings.iter().map(|v| v.as_slice()).collect();
+            let dict_buf = build_dict_page_buffer(&refs);
+            let dict_page = make_dict_page(&dict_buf, dict_len);
+
+            let width = if dict_len <= 256 { 8 } else { 9 };
+            let indices: Vec<u32> = (0..130).map(|i| (i % dict_len) as u32).collect();
+            let encoded = encode_bitpacked_with_poison_tail(&indices, width);
+
+            for &tier in &tiers {
+                let mut buffers = create_test_buffers(&allocator);
+                let mut dec = RleDictVarcharSliceDecoder::try_new_with_tier(
+                    &encoded,
+                    &dict_page,
+                    &mut buffers,
+                    false,
+                    tier,
+                )
+                .unwrap();
+                dec.reserve(140).unwrap();
+                dec.push_slice(65).unwrap();
+                dec.push_nulls(5).unwrap();
+                dec.push_slice(65).unwrap();
+                dec.push_null().unwrap();
+
+                let entries = read_aux_entries(&buffers);
+                assert_eq!(entries.len(), 136);
+                // Entry 0 is empty string -> flags = 3
+                assert_eq!(entries[0][0], 3);
+                // Entry 1 is 4-byte UTF-8 "🦀🚀𐍈" (12 bytes) -> flags = 1
+                assert_eq!(entries[1][0], ((12u64) << 4) | 1);
+                let s1 = unsafe { std::slice::from_raw_parts(entries[1][1] as *const u8, 12) };
+                assert_eq!(s1, "🦀🚀𐍈".as_bytes());
+                // Nulls at 65..70 and 135
+                for &null_idx in &[65usize, 66, 67, 68, 69, 135] {
+                    assert_eq!(entries[null_idx], [NULL_HEADER, 0]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_varchar_slice_oob_positions_and_hostile_rle_when_guaranteed() {
+        let tas = TestAllocatorState::new();
+        let allocator = tas.allocator();
+        let tiers = all_supported_tiers();
+
+        // Power-of-2 bitpacked guaranteed (num_bits=4, dict_len=16), hostile RLE run value 200.
+        let dict_16: Vec<Vec<u8>> = (0..16).map(|i| format!("k{i}").into_bytes()).collect();
+        let refs_16: Vec<&[u8]> = dict_16.iter().map(|v| v.as_slice()).collect();
+        let buf_16 = build_dict_page_buffer(&refs_16);
+        let page_16 = make_dict_page(&buf_16, 16);
+        let hostile_rle = encode_rle_run(200, 10, 4);
+        for &tier in &tiers {
+            let mut buffers = create_test_buffers(&allocator);
+            let mut dec = RleDictVarcharSliceDecoder::try_new_with_tier(
+                &hostile_rle,
+                &page_16,
+                &mut buffers,
+                true,
+                tier,
+            )
+            .unwrap();
+            dec.reserve(10).unwrap();
+            let err = dec.push_slice(10).unwrap_err();
+            assert_eq!(err.to_string(), "index 200 is out of dict bounds 16");
+        }
+
+        // Exact first OOB reporting across positions 0, 31, 32, 63, 64, rem-1.
+        let dict_3: &[&[u8]] = &[b"a", b"b", b"c"];
+        let buf_3 = build_dict_page_buffer(dict_3);
+        let page_3 = make_dict_page(&buf_3, 3);
+        let count = 70usize;
+        for width in [2usize, 7, 8, 10, 16, 25, 32] {
+            for &bad_pos in &[0usize, 31, 32, 63, 64, count - 1] {
+                let mut indices = vec![1u32; count];
+                indices[bad_pos] = 3;
+                let encoded = encode_bitpacked_with_poison_tail(&indices, width);
+                for &tier in &tiers {
+                    let mut buffers = create_test_buffers(&allocator);
+                    let mut dec = RleDictVarcharSliceDecoder::try_new_with_tier(
+                        &encoded,
+                        &page_3,
+                        &mut buffers,
+                        true,
+                        tier,
+                    )
+                    .unwrap();
+                    dec.reserve(count).unwrap();
+                    let err = dec.push_slice(count).unwrap_err();
+                    assert_eq!(
+                        err.to_string(),
+                        "index 3 is out of dict bounds 3",
+                        "tier={tier:?} width={width} bad_pos={bad_pos}"
+                    );
+                }
+            }
+        }
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn test_varchar_slice_reserve_overflow_and_oom_fault_injection() {
+        use crate::parquet::error::ParquetErrorReason;
+
+        let dict_strings: &[&[u8]] = &[b"alpha", b"beta"];
+        let dict_buf = build_dict_page_buffer(dict_strings);
+        let dict_page = make_dict_page(&dict_buf, dict_strings.len());
+        let encoded = encode_bitpacked_with_poison_tail(&[0, 1, 0, 1], 1);
+
+        // Checked arithmetic overflow in reserve() and push_slice() must error cleanly.
+        {
+            let tas = TestAllocatorState::new();
+            let allocator = tas.allocator();
+            let mut buffers = create_test_buffers(&allocator);
+            let mut dec =
+                RleDictVarcharSliceDecoder::try_new(&encoded, &dict_page, &mut buffers, true)
+                    .unwrap();
+            let err = dec.reserve(usize::MAX).unwrap_err();
+            assert!(err.to_string().contains("exceeds usize limits"));
+            let err2 = dec.push_slice(usize::MAX).unwrap_err();
+            assert!(err2.to_string().contains("exceeds usize limits"));
+        }
+
+        // OOM fault injection via tight QdbAllocator limit: push_slice must surface OutOfMemory
+        // and leak zero bytes when dropped.
+        let tas = TestAllocatorState::new();
+        tas.set_mem_rss_limit(64);
+        let allocator = tas.allocator();
+        {
+            let mut buffers = create_test_buffers(&allocator);
+            let indices = vec![0u32; 128];
+            let enc = encode_bitpacked_with_poison_tail(&indices, 1);
+            let mut dec =
+                RleDictVarcharSliceDecoder::try_new(&enc, &dict_page, &mut buffers, true).unwrap();
+            let err = dec.push_slice(128).unwrap_err();
+            assert!(
+                matches!(err.reason(), ParquetErrorReason::OutOfMemory(_)),
+                "expected OutOfMemory, got: {err:?}"
+            );
+        }
+        assert_eq!(tas.rss_mem_used(), 0, "OOM error path leaked memory");
+    }
+
+    #[test]
+    fn test_varchar_slice_empty_dict_and_all_null_over_32_bitwidth() {
+        let tas = TestAllocatorState::new();
+        let allocator = tas.allocator();
+        let tiers = all_supported_tiers();
+        let empty_buf: Vec<u8> = Vec::new();
+        let empty_dict = make_dict_page(&empty_buf, 0);
+
+        for &tier in &tiers {
+            // Empty dictionary: push_nulls and push_slice(0) succeed, while any value read errors cleanly.
+            {
+                let mut buffers = create_test_buffers(&allocator);
+                let enc_zero = vec![0u8];
+                let mut dec = RleDictVarcharSliceDecoder::try_new_with_tier(
+                    &enc_zero,
+                    &empty_dict,
+                    &mut buffers,
+                    true,
+                    tier,
+                )
+                .unwrap();
+                dec.reserve(5).unwrap();
+                dec.push_slice(0).unwrap();
+                dec.push_nulls(5).unwrap();
+                let err = dec.push().unwrap_err();
+                assert_eq!(err.to_string(), "index 0 is out of dict bounds 0");
+                assert_eq!(read_aux_entries(&buffers), vec![[NULL_HEADER, 0]; 5]);
+            }
+
+            {
+                let mut buffers = create_test_buffers(&allocator);
+                let enc_bp = encode_bitpacked_with_poison_tail(&[0, 0, 0, 0], 1);
+                let mut dec = RleDictVarcharSliceDecoder::try_new_with_tier(
+                    &enc_bp,
+                    &empty_dict,
+                    &mut buffers,
+                    true,
+                    tier,
+                )
+                .unwrap();
+                dec.reserve(4).unwrap();
+                let err = dec.push_slice(4).unwrap_err();
+                assert_eq!(err.to_string(), "index 0 is out of dict bounds 0");
+            }
+
+            {
+                let mut buffers = create_test_buffers(&allocator);
+                let enc_rle = encode_rle_run(0, 4, 1);
+                let mut dec = RleDictVarcharSliceDecoder::try_new_with_tier(
+                    &enc_rle,
+                    &empty_dict,
+                    &mut buffers,
+                    true,
+                    tier,
+                )
+                .unwrap();
+                dec.reserve(4).unwrap();
+                let err = dec.push_slice(4).unwrap_err();
+                assert_eq!(err.to_string(), "index 0 is out of dict bounds 0");
+            }
+
+            // All-null page with num_bits > 32: construction and push_nulls succeed; value read errors.
+            {
+                let mut buffers = create_test_buffers(&allocator);
+                let bad_width_page = vec![40u8, 0, 0, 0];
+                let mut dec = RleDictVarcharSliceDecoder::try_new_with_tier(
+                    &bad_width_page,
+                    &empty_dict,
+                    &mut buffers,
+                    true,
+                    tier,
+                )
+                .unwrap();
+                dec.reserve(8).unwrap();
+                dec.push_nulls(8).unwrap();
+                let err = dec.push_slice(1).unwrap_err();
+                assert!(
+                    err.to_string().contains("exceeds"),
+                    "unexpected error: {err}"
+                );
+                assert_eq!(read_aux_entries(&buffers), vec![[NULL_HEADER, 0]; 8]);
+            }
+        }
+        assert_eq!(tas.rss_mem_used(), 0);
     }
 }

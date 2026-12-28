@@ -42,7 +42,7 @@ use crate::kernel::expr::array::{double, to_int, Array, Element, Int, Run, MAX_D
 use crate::kernel::expr::errors::{ErrorKind, Fault, RowError};
 use crate::kernel::expr::ops::kernels::{splat, LANES, V};
 use crate::kernel::expr::registry::{Args, Cx};
-use crate::kernel::expr::types::SqlType;
+use crate::kernel::expr::types::{tag, SqlType};
 use crate::kernel::expr::vector::{PerRow, Sel, Value, Vector};
 use crate::kernel::expr::view::View;
 use crate::kernel::simd::{dispatch, Simd as Isa, SimdTask};
@@ -61,6 +61,26 @@ impl<'a> Arrays<'a> {
             views: args.get(index)?.per_row(rows)?,
             ty: args.ty(index)?,
         })
+    }
+
+    /// Whether this operand's declared type is a concrete 1D DOUBLE array.
+    #[inline(always)]
+    pub fn is_1d_double(&self) -> bool {
+        self.ty.tag() == tag::ARRAY
+            && !self.ty.has_weak_dims()
+            && self.ty.array_dims() == 1
+            && self.ty.array_element() == tag::DOUBLE
+    }
+
+    /// Fast path for a non-derived 1D DOUBLE stored entry at `row`.
+    /// Returns `Some(None)` for NULL, `Some(Some(elements))` for a valid 1D entry,
+    /// or `None` if derived/malformed (fall back to [`Self::at`]).
+    #[inline(always)]
+    pub fn at_1d(&self, row: usize) -> Option<Option<&'a [Element]>> {
+        debug_assert!(self.is_1d_double());
+        // SAFETY: `self.is_1d_double()` guarantees declared type is `DOUBLE_1D`;
+        // as for `Self::at`, called only on selected rows of the current batch.
+        unsafe { Array::read_1d_entry(self.views.at(row)) }
     }
 
     /// The array of `row`, a row of the kernel's selection, or `None` for
@@ -234,6 +254,17 @@ impl Limit {
         Ok(Self { max, position })
     }
 
+    /// Fails a 1D array of `len` elements past the limit without constructing
+    /// a shape slice on the common in-bounds path.
+    #[inline(always)]
+    pub fn check_1d(self, len: usize, arena: &mut Arena) -> Result<(), Fault> {
+        if len > self.max {
+            let shape = [to_int(len)];
+            return Err(self.exceeded(&shape, arena));
+        }
+        Ok(())
+    }
+
     /// Fails an array of `len` elements and the lengths `shape` past the
     /// limit.
     #[inline(always)]
@@ -388,6 +419,62 @@ fn fill(out: &mut [f64], f: impl Fn(usize) -> V<f64>, tail: impl Fn(usize) -> V<
     if !rest.is_empty() {
         tail(count).store_select(rest, Mask::splat(true));
     }
+}
+
+/// Writes `f` of each element of contiguous `elements` to `out` (same length).
+#[inline(always)]
+pub fn map1_elems(elements: &[Element], out: &mut [f64], f: impl Fn(V<f64>) -> V<f64> + Copy) {
+    let (in_chunks, in_rest) = elements.as_chunks::<LANES>();
+    let (out_chunks, out_rest) = out.as_chunks_mut::<LANES>();
+    for (src, dst) in in_chunks.iter().zip(out_chunks) {
+        *dst = f(load(src)).to_array();
+    }
+    if !out_rest.is_empty() {
+        let vals = f(load_tail(in_rest)).to_array();
+        out_rest.copy_from_slice(&vals[..out_rest.len()]);
+    }
+}
+
+/// Writes `f` of each pair of contiguous `a` and `b` to `out` (all same length).
+#[inline(always)]
+pub fn map2_elems(
+    a: &[Element],
+    b: &[Element],
+    out: &mut [f64],
+    f: impl Fn(V<f64>, V<f64>) -> V<f64> + Copy,
+) {
+    let (a_chunks, a_rest) = a.as_chunks::<LANES>();
+    let (b_chunks, b_rest) = b.as_chunks::<LANES>();
+    let (out_chunks, out_rest) = out.as_chunks_mut::<LANES>();
+    for ((sa, sb), dst) in a_chunks.iter().zip(b_chunks).zip(out_chunks) {
+        *dst = f(load(sa), load(sb)).to_array();
+    }
+    if !out_rest.is_empty() {
+        let vals = f(load_tail(a_rest), load_tail(b_rest)).to_array();
+        out_rest.copy_from_slice(&vals[..out_rest.len()]);
+    }
+}
+
+/// Whether `test` holds for each pair of contiguous `a` and `b` (same length).
+#[inline(always)]
+pub fn all_lanes_elems(
+    a: &[Element],
+    b: &[Element],
+    test: impl Fn(V<f64>, V<f64>) -> Mask<i64, LANES> + Copy,
+) -> bool {
+    let (a_chunks, a_rest) = a.as_chunks::<LANES>();
+    let (b_chunks, b_rest) = b.as_chunks::<LANES>();
+    for (sa, sb) in a_chunks.iter().zip(b_chunks) {
+        if !test(load(sa), load(sb)).all() {
+            return false;
+        }
+    }
+    let rem = a_rest.len();
+    if rem == 0 {
+        return true;
+    }
+    let used = (1u64 << rem) - 1;
+    test(load_tail(a_rest), load_tail(b_rest)).to_bitmask() & used == used
 }
 
 /// Writes `f` of each element of `run` to `out`, which holds as many.

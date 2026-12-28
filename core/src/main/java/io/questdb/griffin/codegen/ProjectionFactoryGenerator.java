@@ -106,8 +106,14 @@ public final class ProjectionFactoryGenerator {
         return !LogicalPlans.isComputedProjection(project) && PlanToFactoryRules.hasPlannedColumnNames(project.getChild());
     }
 
-    private static RecordCursorFactory newSelected(GenericRecordMetadata metadata, IntList mapping, RecordCursorFactory base, LogicalPlan input) {
-        return CodegenSupport.select(metadata, mapping, base, input instanceof JoinPlan);
+    private static RecordCursorFactory newSelected(
+            GenericRecordMetadata metadata,
+            IntList mapping,
+            RecordCursorFactory base,
+            LogicalPlan input,
+            boolean hasTimestampDeclaration
+    ) {
+        return CodegenSupport.select(metadata, mapping, base, input instanceof JoinPlan, hasTimestampDeclaration);
     }
 
     private static boolean hasOutputReference(BoundExpression expression, OutputSchema output, OutputSchema input) {
@@ -509,7 +515,7 @@ public final class ProjectionFactoryGenerator {
             Misc.free(base, th);
             throw th;
         }
-        return newSelected(metadata, mapping, base, input);
+        return newSelected(metadata, mapping, base, input, project.hasTimestampDeclaration());
     }
 
     void setReferenceCounts(GenerationFrame frame, OutputSchema output, int count) {

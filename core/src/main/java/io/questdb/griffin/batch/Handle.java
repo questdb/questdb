@@ -26,16 +26,16 @@
 package io.questdb.griffin.batch;
 
 /**
- * Names an object of an execution that several descriptors of a plan share, such as the driver segment that a stage
- * over it reads. A plan holds handles and never the objects of an execution: the descriptor that builds the object puts
- * it in the scope of the execution under its handle, and the descriptors that read it take it from there, see
+ * Names an object of an execution that several physical nodes of a plan share, such as the driver segment that a stage
+ * over it reads. A plan holds handles and never the objects of an execution: the physical node that builds the object puts
+ * it in the scope of the execution under its handle, and the nodes that read it take it from there, see
  * {@link ExecutionScope}. Handles compare by identity.
  */
 public final class Handle<T> {
     private final String name;
 
     /**
-     * {@code name}: what the object is, which the failure of a descriptor that reads it before it exists names.
+     * {@code name}: what the object is, which the failure of a physical node that reads it before it exists names.
      */
     public Handle(String name) {
         this.name = name;

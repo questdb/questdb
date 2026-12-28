@@ -58,10 +58,13 @@
 //! here is vector code.
 
 use crate::allocator::{AcVec, QdbAllocator};
+use crate::kernel::dictionary::{Dictionary, Interner, NULL_KEY};
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::arena::Arena;
+use crate::kernel::expr::draws::{Numbers, Places};
 use crate::kernel::expr::errors::{ErrorKind, Fault, RowError};
 use crate::kernel::expr::ops::arith::DOUBLE_TOLERANCE;
+use crate::kernel::expr::ops::division::Divisor;
 use crate::kernel::expr::ops::kernels::{splat, LANES, V};
 use crate::kernel::expr::ops::text::kernels::compute;
 use crate::kernel::expr::ops::{convert_arg, vmath, Family};
@@ -69,10 +72,10 @@ use crate::kernel::expr::prepared::{
     PrepareFn, Prepared, PreparedKernel, Preparer, SetupArgs, SetupCx,
 };
 use crate::kernel::expr::program::{Context, RawInstr};
-use crate::kernel::expr::random::Rnd;
+use crate::kernel::expr::random::{Rnd, Sequence};
 use crate::kernel::expr::registry::{Args, Conversion, Cx, Mode, Op, Scope};
 use crate::kernel::expr::services::Services;
-use crate::kernel::expr::symbols::{Interner, Symbols};
+use crate::kernel::expr::symbols::Symbols;
 use crate::kernel::expr::types::{nulls, tag, SqlType};
 use crate::kernel::expr::vector::{Value, Vector};
 use crate::kernel::expr::view::{Encoding, Utf16, Utf8, View};
@@ -80,6 +83,7 @@ use std::array::from_fn;
 use std::cell::Cell;
 use std::io::Write;
 use std::marker::PhantomData;
+use std::sync::Arc;
 
 pub(super) const FAMILY: Family = Family::new(resolve);
 
@@ -140,7 +144,7 @@ fn resolve(
         ("RND_LIST", tag::STRING) => (Rest(&[], STRING), prepare_list::<Utf16>),
         ("RND_LIST", tag::VARCHAR) => (Rest(&[], SqlType::VARCHAR), prepare_list::<Utf8>),
         ("RND_LIST", tag::SYMBOL) => (Rest(&[], STRING), |cx, args| {
-            symbols(cx, args, 0, 1, |count| Ok(Uniform { count }))
+            symbols(cx, args, 0, 1, Choice::of)
         }),
         ("LIST", tag::SYMBOL) => (Rest(&[], STRING), prepare_turns),
         ("RND_WEIGHTED", tag::SYMBOL) => (Pairs, prepare_weighted),
@@ -171,12 +175,7 @@ fn resolve(
         Rest(types, _) => count > types.len() || raw.name == "RND_ARRAY" && count == types.len(),
         Pairs => count > 0 && count.is_multiple_of(2),
     };
-    let preparer = Preparer {
-        name: "RANDOM",
-        prepare,
-        setup: SetupArgs::from(0),
-        can_fail: true,
-    };
+    let preparer = Preparer::failing(prepare, SetupArgs::from(0));
     Ok(is_complete.then_some(if raw.name == "LIST" {
         // it counts its rows, and draws nothing
         Op::Prepared(preparer)
@@ -204,38 +203,111 @@ fn int(args: &Args, index: usize) -> KernelResult<i32> {
 /// The `ArithmeticException` of a remainder by 0.
 const BY_ZERO: RowError = RowError::new(ErrorKind::DivisionByZero, [0; 0]);
 
-fn rem_int(value: i32, range: i32) -> Result<i32, RowError> {
-    match range {
-        0 => Err(BY_ZERO),
-        _ => Ok(value.wrapping_rem(range)),
-    }
-}
-
-fn rem_long(value: i64, range: i64) -> Result<i64, RowError> {
-    match range {
-        0 => Err(BY_ZERO),
-        _ => Ok(value.wrapping_rem(range)),
-    }
-}
-
-/// How often a value is NULL.
+/// The remainder of a number by one that every row shares, as Java's `%`.
 #[derive(Copy, Clone)]
-struct NullRate(i32);
+struct Remainder {
+    by: i64,
+    /// The magnitude of `by`, as Java's remainder takes the sign of the dividend, or none
+    /// where a LONG has no such positive number.
+    divisor: Option<Divisor>,
+}
 
-impl NullRate {
-    fn of(args: &Args, index: usize) -> KernelResult<Self> {
-        Ok(Self(int(args, index)?.wrapping_add(1)))
+impl Remainder {
+    fn by(by: i64) -> Self {
+        Self { by, divisor: Divisor::new(by.wrapping_abs()) }
     }
 
     #[inline(always)]
-    fn is_null(self, rnd: &mut Rnd) -> Result<bool, RowError> {
-        Ok(rem_int(rnd.next_int(), self.0)? == 1)
+    fn of(self, value: i64) -> Result<i64, RowError> {
+        match self.divisor {
+            Some(divisor) => Ok(divisor.rem_one(value)),
+            None if self.by == 0 => Err(BY_ZERO),
+            None => Ok(value.wrapping_rem(self.by)),
+        }
+    }
+}
+
+/// One of some things, with equal odds.
+#[derive(Copy, Clone)]
+struct Choice(Divisor);
+
+impl Choice {
+    fn of(count: usize) -> KernelResult<Self> {
+        Divisor::new(count as i64)
+            .map(Self)
+            .ok_or_else(|| KernelError::invalid("a random function without values"))
+    }
+
+    fn count(self) -> usize {
+        self.0.value as usize
+    }
+
+    #[inline(always)]
+    fn next(self, rnd: &mut impl Sequence) -> usize {
+        self.0.rem_one(rnd.next_positive_int() as i64) as usize
+    }
+}
+
+/// How often a value is NULL, one time in one more than the rate of SQL: where the
+/// remainder is 1.
+#[derive(Copy, Clone)]
+struct NullRate(Remainder);
+
+impl NullRate {
+    /// The rate of the argument at `index`.
+    fn of(args: &Args, index: usize) -> KernelResult<Self> {
+        Ok(Self::new(int(args, index)?))
+    }
+
+    fn new(rate: i32) -> Self {
+        Self(Remainder::by(rate.wrapping_add(1) as i64))
+    }
+
+    /// Whether `number` makes a value NULL.
+    #[inline(always)]
+    fn holds(self, number: i64) -> Result<bool, RowError> {
+        Ok(self.0.of(number)? == 1)
+    }
+
+    #[inline(always)]
+    fn is_null(self, rnd: &mut impl Sequence) -> Result<bool, RowError> {
+        self.holds(rnd.next_int() as i64)
     }
 
     /// As [`NullRate::is_null`], for a factory that draws a positive number.
     #[inline(always)]
-    fn is_null_positive(self, rnd: &mut Rnd) -> Result<bool, RowError> {
-        Ok(rem_int(rnd.next_positive_int(), self.0)? == 1)
+    fn is_null_positive(self, rnd: &mut impl Sequence) -> Result<bool, RowError> {
+        self.holds(rnd.next_positive_int() as i64)
+    }
+
+    /// The numbers that tell whether a value is NULL, for a rate that leaves every value as
+    /// it is: another one ends the drawing where the value is NULL.
+    fn numbers(rate: Option<Self>) -> Option<u16> {
+        match rate {
+            None => Some(0),
+            Some(Self(Remainder { by: 1, .. })) => Some(1),
+            Some(_) => None,
+        }
+    }
+}
+
+/// How often a value is NULL, for a factory that takes one value in as many as the rate
+/// says, and none, without a draw, for 0.
+#[derive(Copy, Clone)]
+struct OneIn(Option<Choice>);
+
+impl OneIn {
+    fn of(rate: i32) -> Self {
+        Self(
+            usize::try_from(rate)
+                .ok()
+                .and_then(|rate| Choice::of(rate).ok()),
+        )
+    }
+
+    #[inline(always)]
+    fn is_null(self, rnd: &mut impl Sequence) -> bool {
+        self.0.is_some_and(|choice| choice.next(rnd) == 0)
     }
 }
 
@@ -247,10 +319,19 @@ fn sequence<'a>(services: &Services<'a>) -> KernelResult<&'a Cell<Rnd>> {
 }
 
 /// A function that draws a value of a fixed width.
-trait Draw: Send + Sync + 'static {
+///
+/// A loop over the rows draws with a copy of its own, whose fields stay in registers: no
+/// store of a value can change them. Its closures are inlined, as each stands in the loops
+/// of two kinds of selections, and a call for each row takes longer than most draws.
+trait Draw: Copy + Send + Sync + 'static {
     type Out: Value;
 
-    fn draw(&self, rnd: &mut Rnd) -> Result<Self::Out, RowError>;
+    /// See [`PreparedKernel::numbers`].
+    fn numbers(&self) -> Option<u16> {
+        None
+    }
+
+    fn draw(&self, rnd: &mut impl Sequence) -> Result<Self::Out, RowError>;
 }
 
 /// The kernel of a [`Draw`].
@@ -260,10 +341,50 @@ fn drawn(cx: &SetupCx, draw: impl Draw) -> Result<Prepared, Fault> {
     Ok(Prepared::new(Drawn(draw), cx.allocator)?)
 }
 
+/// The value that `draw`, which does not fail, makes of the `numbers` from `place` on.
+#[inline(always)]
+fn draw_at<D: Draw>(draw: D, numbers: &Numbers, place: usize) -> D::Out {
+    draw.draw(&mut numbers.made(place)).unwrap_or_default()
+}
+
 impl<D: Draw> PreparedKernel for Drawn<D> {
     type Scratch = ();
 
     fn scratch(&self, _allocator: &QdbAllocator) -> KernelResult<()> {
+        Ok(())
+    }
+
+    fn numbers(&self) -> Option<u16> {
+        self.0.numbers()
+    }
+
+    fn draw(
+        &self,
+        cx: &Cx,
+        numbers: &Numbers,
+        places: Places,
+        out: &mut Vector,
+    ) -> KernelResult<()> {
+        let out = out.dense::<D::Out>(cx.rows)?;
+        let call = self.0;
+        match places {
+            Places::Every { first, step } => {
+                for (row, out) in out.iter_mut().enumerate() {
+                    *out = draw_at(call, numbers, first + row * step);
+                }
+            }
+            Places::Each { places, stride } => {
+                let mut places = places.iter();
+                cx.sel.for_each(
+                    #[inline(always)]
+                    |row| {
+                        if let (Some(out), Some(&place)) = (out.get_mut(row), places.next()) {
+                            *out = draw_at(call, numbers, place as usize * stride);
+                        }
+                    },
+                );
+            }
+        }
         Ok(())
     }
 
@@ -272,15 +393,19 @@ impl<D: Draw> PreparedKernel for Drawn<D> {
         let mut rnd = sequence.get();
         let failures = &mut *cx.failures;
         let out = out.dense::<D::Out>(cx.rows)?;
-        cx.sel.try_for_each(|row| {
-            if let Some(out) = out.get_mut(row).filter(|_| !failures.is_failed(row)) {
-                match self.0.draw(&mut rnd) {
-                    Ok(value) => *out = value,
-                    Err(error) => failures.fail(row, error)?,
+        let call = self.0;
+        cx.sel.try_for_each(
+            #[inline(always)]
+            |row| {
+                if let Some(out) = out.get_mut(row).filter(|_| !failures.is_failed(row)) {
+                    match call.draw(&mut rnd) {
+                        Ok(value) => *out = value,
+                        Err(error) => failures.fail(row, error)?,
+                    }
                 }
-            }
-            Ok(())
-        })?;
+                Ok(())
+            },
+        )?;
         sequence.set(rnd);
         Ok(())
     }
@@ -309,29 +434,40 @@ macro_rules! narrow {
 
 narrow!(i8, i16, i32, i64);
 
+#[derive(Copy, Clone)]
 struct AnyBoolean;
 
 impl Draw for AnyBoolean {
     type Out = u8;
 
+    fn numbers(&self) -> Option<u16> {
+        Some(1)
+    }
+
     #[inline(always)]
-    fn draw(&self, rnd: &mut Rnd) -> Result<u8, RowError> {
+    fn draw(&self, rnd: &mut impl Sequence) -> Result<u8, RowError> {
         Ok(rnd.next_boolean() as u8)
     }
 }
 
+#[derive(Copy, Clone)]
 struct AnyChar;
 
 impl Draw for AnyChar {
     type Out = u16;
 
+    fn numbers(&self) -> Option<u16> {
+        Some(1)
+    }
+
     #[inline(always)]
-    fn draw(&self, rnd: &mut Rnd) -> Result<u16, RowError> {
+    fn draw(&self, rnd: &mut impl Sequence) -> Result<u16, RowError> {
         Ok(rnd.next_char())
     }
 }
 
 /// Any value of an integer.
+#[derive(Copy, Clone)]
 struct AnyNumber<T>(PhantomData<T>);
 
 impl<T> AnyNumber<T> {
@@ -341,12 +477,17 @@ impl<T> AnyNumber<T> {
 impl<T: Narrow> Draw for AnyNumber<T> {
     type Out = T;
 
+    fn numbers(&self) -> Option<u16> {
+        Some(1)
+    }
+
     #[inline(always)]
-    fn draw(&self, rnd: &mut Rnd) -> Result<T, RowError> {
+    fn draw(&self, rnd: &mut impl Sequence) -> Result<T, RowError> {
         Ok(T::narrow(rnd.next_long()))
     }
 }
 
+#[derive(Copy, Clone)]
 struct AnyGeohash<T> {
     bits: u32,
     value: PhantomData<T>,
@@ -364,20 +505,29 @@ fn prepare_geohash<T: Narrow>(cx: &SetupCx, _args: &Args) -> Result<Prepared, Fa
 impl<T: Narrow> Draw for AnyGeohash<T> {
     type Out = T;
 
+    fn numbers(&self) -> Option<u16> {
+        Some(4)
+    }
+
     #[inline(always)]
-    fn draw(&self, rnd: &mut Rnd) -> Result<T, RowError> {
+    fn draw(&self, rnd: &mut impl Sequence) -> Result<T, RowError> {
         Ok(T::narrow(rnd.next_geohash(self.bits)))
     }
 }
 
 /// `rnd_interval()`: microseconds of a start until 2033 and of a length of up
 /// to 6 years.
+#[derive(Copy, Clone)]
 struct AnyInterval;
 
 impl Draw for AnyInterval {
     type Out = [u64; 2];
 
-    fn draw(&self, rnd: &mut Rnd) -> Result<[u64; 2], RowError> {
+    fn numbers(&self) -> Option<u16> {
+        Some(2)
+    }
+
+    fn draw(&self, rnd: &mut impl Sequence) -> Result<[u64; 2], RowError> {
         let lo = rnd.next_positive_long() % 1_999_999_000_000_000;
         let range = rnd.next_positive_long() % 199_999_000_000_000;
         Ok([lo as u64, (lo + range) as u64])
@@ -386,9 +536,10 @@ impl Draw for AnyInterval {
 
 /// `rnd_byte(lo, hi)` and `rnd_short(lo, hi)`: the bounds and the size of the
 /// range wrap in the type.
+#[derive(Copy, Clone)]
 struct Small<T> {
     lo: i32,
-    range: i32,
+    range: Remainder,
     value: PhantomData<T>,
 }
 
@@ -397,45 +548,54 @@ fn prepare_small<T: Narrow + Into<i32>>(cx: &SetupCx, args: &Args) -> Result<Pre
     let (lo, hi) = (narrow(int(args, 0)?), narrow(int(args, 1)?));
     drawn(
         cx,
-        Small::<T> { lo, range: narrow(hi - lo + 1), value: PhantomData },
+        Small::<T> {
+            lo,
+            range: Remainder::by(narrow(hi - lo + 1) as i64),
+            value: PhantomData,
+        },
     )
 }
 
 impl<T: Narrow> Draw for Small<T> {
     type Out = T;
 
+    fn numbers(&self) -> Option<u16> {
+        (self.range.by != 0).then_some(1)
+    }
+
     #[inline(always)]
-    fn draw(&self, rnd: &mut Rnd) -> Result<T, RowError> {
-        let offset = rem_int(rnd.next_short() as i32, self.range)?.abs();
-        Ok(T::narrow((self.lo + offset) as i64))
+    fn draw(&self, rnd: &mut impl Sequence) -> Result<T, RowError> {
+        let offset = self.range.of(rnd.next_short() as i64)?.abs();
+        Ok(T::narrow(self.lo as i64 + offset))
     }
 }
 
 /// A number from a range, whose size wraps in the type.
+#[derive(Copy, Clone)]
 struct Range<T> {
-    lo: T,
-    range: T,
+    lo: i64,
+    range: Remainder,
     null: T,
     /// None for `rnd_date()`, which draws for no NULL.
     rate: Option<NullRate>,
 }
 
-trait RangeOf: Narrow {
-    /// Draws from the `range` numbers from `lo` on.
-    fn draw(lo: Self, range: Self, rnd: &mut Rnd) -> Result<Self, RowError>;
+trait RangeOf: Narrow + Into<i64> {
+    /// Draws a number from 0 to below the range.
+    fn draw(range: Remainder, rnd: &mut impl Sequence) -> Result<i64, RowError>;
 }
 
 impl RangeOf for i32 {
     #[inline(always)]
-    fn draw(lo: i32, range: i32, rnd: &mut Rnd) -> Result<i32, RowError> {
-        Ok(lo.wrapping_add(rem_int(rnd.next_positive_int(), range)?))
+    fn draw(range: Remainder, rnd: &mut impl Sequence) -> Result<i64, RowError> {
+        range.of(rnd.next_positive_int() as i64)
     }
 }
 
 impl RangeOf for i64 {
     #[inline(always)]
-    fn draw(lo: i64, range: i64, rnd: &mut Rnd) -> Result<i64, RowError> {
-        Ok(lo.wrapping_add(rem_long(rnd.next_positive_long(), range)?))
+    fn draw(range: Remainder, rnd: &mut impl Sequence) -> Result<i64, RowError> {
+        range.of(rnd.next_positive_long())
     }
 }
 
@@ -450,8 +610,8 @@ fn prepare_range<T: RangeOf>(cx: &SetupCx, args: &Args) -> Result<Prepared, Faul
     drawn(
         cx,
         Range::<T> {
-            lo: T::narrow(lo),
-            range: T::narrow(hi.wrapping_sub(lo).wrapping_add(1)),
+            lo,
+            range: Remainder::by(T::narrow(hi.wrapping_sub(lo).wrapping_add(1)).into()),
             null: if is_ipv4 { T::narrow(0) } else { T::MIN },
             rate,
         },
@@ -461,18 +621,24 @@ fn prepare_range<T: RangeOf>(cx: &SetupCx, args: &Args) -> Result<Prepared, Faul
 impl<T: RangeOf> Draw for Range<T> {
     type Out = T;
 
+    fn numbers(&self) -> Option<u16> {
+        let own = (self.range.by != 0).then_some(1)?;
+        Some(own + NullRate::numbers(self.rate)?)
+    }
+
     #[inline(always)]
-    fn draw(&self, rnd: &mut Rnd) -> Result<T, RowError> {
+    fn draw(&self, rnd: &mut impl Sequence) -> Result<T, RowError> {
         if let Some(rate) = self.rate {
             if rate.is_null(rnd)? {
                 return Ok(self.null);
             }
         }
-        T::draw(self.lo, self.range, rnd)
+        Ok(T::narrow(self.lo.wrapping_add(T::draw(self.range, rnd)?)))
     }
 }
 
 /// `rnd_float` and `rnd_double`.
+#[derive(Copy, Clone)]
 struct Floating<T> {
     rate: Option<NullRate>,
     value: PhantomData<T>,
@@ -480,24 +646,28 @@ struct Floating<T> {
 
 trait FloatingOf: Value + Send + Sync {
     const NULL: Self;
+    /// The numbers a value takes.
+    const NUMBERS: u16;
 
-    fn next(rnd: &mut Rnd) -> Self;
+    fn next(rnd: &mut impl Sequence) -> Self;
 }
 
 impl FloatingOf for f32 {
     const NULL: f32 = f32::from_bits(nulls::FLOAT_BITS);
+    const NUMBERS: u16 = 1;
 
     #[inline(always)]
-    fn next(rnd: &mut Rnd) -> f32 {
+    fn next(rnd: &mut impl Sequence) -> f32 {
         rnd.next_float()
     }
 }
 
 impl FloatingOf for f64 {
     const NULL: f64 = f64::from_bits(nulls::DOUBLE_BITS);
+    const NUMBERS: u16 = 2;
 
     #[inline(always)]
-    fn next(rnd: &mut Rnd) -> f64 {
+    fn next(rnd: &mut impl Sequence) -> f64 {
         rnd.next_double()
     }
 }
@@ -514,8 +684,12 @@ fn prepare_floating<T: FloatingOf>(cx: &SetupCx, args: &Args) -> Result<Prepared
 impl<T: FloatingOf> Draw for Floating<T> {
     type Out = T;
 
+    fn numbers(&self) -> Option<u16> {
+        Some(T::NUMBERS + NullRate::numbers(self.rate)?)
+    }
+
     #[inline(always)]
-    fn draw(&self, rnd: &mut Rnd) -> Result<T, RowError> {
+    fn draw(&self, rnd: &mut impl Sequence) -> Result<T, RowError> {
         if let Some(rate) = self.rate {
             if rate.is_null(rnd)? {
                 return Ok(T::NULL);
@@ -526,10 +700,11 @@ impl<T: FloatingOf> Draw for Floating<T> {
 }
 
 /// `rnd_decimal`, by the storage of the type.
+#[derive(Copy, Clone)]
 struct AnyDecimal<T> {
     /// For each word that draws from a range the size of it, 0 for a word that
     /// stays 0.
-    ranges: [i64; 2],
+    ranges: [Remainder; 2],
     rate: NullRate,
     value: PhantomData<T>,
 }
@@ -539,7 +714,7 @@ trait DecimalOf: Value + Send + Sync {
 
     fn ranges(precision: u32) -> [i64; 2];
 
-    fn next(ranges: [i64; 2], rnd: &mut Rnd) -> Result<Self, RowError>;
+    fn next(ranges: [Remainder; 2], rnd: &mut impl Sequence) -> Result<Self, RowError>;
 }
 
 /// `Numbers.getMaxValue`: the largest number of so many digits.
@@ -561,8 +736,8 @@ macro_rules! small_decimal {
             }
 
             #[inline(always)]
-            fn next(ranges: [i64; 2], rnd: &mut Rnd) -> Result<Self, RowError> {
-                Ok(rem_int(rnd.next_positive_int(), ranges[0] as i32)? as $ty)
+            fn next(ranges: [Remainder; 2], rnd: &mut impl Sequence) -> Result<Self, RowError> {
+                Ok(ranges[0].of(rnd.next_positive_int() as i64)? as $ty)
             }
         }
     )*};
@@ -578,8 +753,8 @@ impl DecimalOf for i64 {
     }
 
     #[inline(always)]
-    fn next(ranges: [i64; 2], rnd: &mut Rnd) -> Result<Self, RowError> {
-        rem_long(rnd.next_positive_long(), ranges[0])
+    fn next(ranges: [Remainder; 2], rnd: &mut impl Sequence) -> Result<Self, RowError> {
+        ranges[0].of(rnd.next_positive_long())
     }
 }
 
@@ -587,11 +762,11 @@ impl DecimalOf for i64 {
 const LONG_DIGITS: u32 = 19;
 
 #[inline(always)]
-fn leading_word(range: i64, rnd: &mut Rnd) -> u64 {
-    if range > 0 {
-        (rnd.next_positive_long() % range) as u64
+fn leading_word(range: Remainder, rnd: &mut impl Sequence) -> Result<u64, RowError> {
+    if range.by > 0 {
+        Ok(range.of(rnd.next_positive_long())? as u64)
     } else {
-        0
+        Ok(0)
     }
 }
 
@@ -602,8 +777,8 @@ impl DecimalOf for [u64; 2] {
         [max_value(precision.saturating_sub(LONG_DIGITS + 1)), 0]
     }
 
-    fn next(ranges: [i64; 2], rnd: &mut Rnd) -> Result<Self, RowError> {
-        Ok([leading_word(ranges[0], rnd), rnd.next_long() as u64])
+    fn next(ranges: [Remainder; 2], rnd: &mut impl Sequence) -> Result<Self, RowError> {
+        Ok([leading_word(ranges[0], rnd)?, rnd.next_long() as u64])
     }
 }
 
@@ -614,10 +789,10 @@ impl DecimalOf for [u64; 4] {
         [3, 2].map(|words| max_value(precision.saturating_sub(words * LONG_DIGITS + 1)))
     }
 
-    fn next(ranges: [i64; 2], rnd: &mut Rnd) -> Result<Self, RowError> {
+    fn next(ranges: [Remainder; 2], rnd: &mut impl Sequence) -> Result<Self, RowError> {
         Ok([
-            leading_word(ranges[0], rnd),
-            leading_word(ranges[1], rnd),
+            leading_word(ranges[0], rnd)?,
+            leading_word(ranges[1], rnd)?,
             rnd.next_long() as u64,
             rnd.next_long() as u64,
         ])
@@ -628,7 +803,7 @@ fn prepare_decimal<T: DecimalOf>(cx: &SetupCx, args: &Args) -> Result<Prepared, 
     drawn(
         cx,
         AnyDecimal::<T> {
-            ranges: T::ranges(cx.ty.decimal_precision()),
+            ranges: T::ranges(cx.ty.decimal_precision()).map(Remainder::by),
             rate: NullRate::of(args, 0)?,
             value: PhantomData,
         },
@@ -639,7 +814,7 @@ impl<T: DecimalOf> Draw for AnyDecimal<T> {
     type Out = T;
 
     #[inline(always)]
-    fn draw(&self, rnd: &mut Rnd) -> Result<T, RowError> {
+    fn draw(&self, rnd: &mut impl Sequence) -> Result<T, RowError> {
         if self.rate.is_null(rnd)? {
             Ok(T::NULL)
         } else {
@@ -649,6 +824,7 @@ impl<T: DecimalOf> Draw for AnyDecimal<T> {
 }
 
 /// `rnd_uuid4`: the low word draws first, and decides on NULL.
+#[derive(Copy, Clone)]
 struct AnyUuid {
     rate: Option<NullRate>,
 }
@@ -666,10 +842,10 @@ impl Draw for AnyUuid {
     type Out = [u64; 2];
 
     #[inline(always)]
-    fn draw(&self, rnd: &mut Rnd) -> Result<[u64; 2], RowError> {
+    fn draw(&self, rnd: &mut impl Sequence) -> Result<[u64; 2], RowError> {
         let lo = rnd.next_long();
-        if let Some(NullRate(rate)) = self.rate {
-            if rem_long(lo, rate as i64)? == 1 {
+        if let Some(rate) = self.rate {
+            if rate.holds(lo)? {
                 return Ok([nulls::LONG as u64; 2]);
             }
         }
@@ -680,25 +856,26 @@ impl Draw for AnyUuid {
     }
 }
 
+#[derive(Copy, Clone)]
 struct AnyLong256;
 
 impl Draw for AnyLong256 {
     type Out = [u64; 4];
 
     #[inline(always)]
-    fn draw(&self, rnd: &mut Rnd) -> Result<[u64; 4], RowError> {
+    fn draw(&self, rnd: &mut impl Sequence) -> Result<[u64; 4], RowError> {
         Ok(from_fn(|_| rnd.next_long() as u64))
     }
 }
 
 /// `rnd_long256(count)`: one of the values each execution draws when it opens.
 struct Long256Pool {
-    count: usize,
+    choice: Choice,
 }
 
 fn prepare_long256_pool(cx: &SetupCx, args: &Args) -> Result<Prepared, Fault> {
-    let count = positive(int(args, 0)?, "values")?;
-    Ok(Prepared::new(Long256Pool { count }, cx.allocator)?)
+    let choice = Choice::of(positive(int(args, 0)?, "values")?)?;
+    Ok(Prepared::new(Long256Pool { choice }, cx.allocator)?)
 }
 
 fn positive(count: i32, what: &str) -> KernelResult<usize> {
@@ -714,14 +891,17 @@ impl PreparedKernel for Long256Pool {
     type Scratch = AcVec<[u64; 4]>;
 
     fn scratch(&self, allocator: &QdbAllocator) -> KernelResult<AcVec<[u64; 4]>> {
-        Ok(AcVec::with_capacity_in(self.count, allocator.clone())?)
+        Ok(AcVec::with_capacity_in(
+            self.choice.count(),
+            allocator.clone(),
+        )?)
     }
 
     fn open(&self, pool: &mut AcVec<[u64; 4]>, services: &Services) -> KernelResult<()> {
         let sequence = sequence(services)?;
         let mut rnd = sequence.get();
         pool.clear();
-        for _ in 0..self.count {
+        for _ in 0..self.choice.count() {
             pool.push(from_fn(|_| rnd.next_long() as u64))?;
         }
         sequence.set(rnd);
@@ -740,7 +920,7 @@ impl PreparedKernel for Long256Pool {
         let out = out.dense::<[u64; 4]>(cx.rows)?;
         cx.sel.for_each(|row| {
             if let Some(out) = out.get_mut(row) {
-                *out = pool[rnd.next_positive_int() as usize % self.count];
+                *out = pool[self.choice.next(&mut rnd)];
             }
         });
         sequence.set(rnd);
@@ -805,7 +985,7 @@ impl Spelling for Characters {
 struct AnyText<S> {
     lo: i32,
     /// The number of lengths, or none for the length `lo`, which draws nothing.
-    range: Option<i32>,
+    range: Option<Remainder>,
     rate: NullRate,
     spelling: PhantomData<fn() -> S>,
 }
@@ -814,7 +994,7 @@ fn prepare_text<S: Spelling>(cx: &SetupCx, args: &Args) -> Result<Prepared, Faul
     let (lo, hi) = (int(args, 0)?, int(args, 1)?);
     let kernel = AnyText::<S> {
         lo,
-        range: (lo != hi).then(|| hi.wrapping_sub(lo).wrapping_add(1)),
+        range: (lo != hi).then(|| Remainder::by(hi.wrapping_sub(lo).wrapping_add(1) as i64)),
         rate: NullRate::of(args, 2)?,
         spelling: PhantomData,
     };
@@ -836,7 +1016,7 @@ impl<S: Spelling> PreparedKernel for AnyText<S> {
                 return Ok(View::NULL);
             }
             let len = match self.range {
-                Some(range) => self.lo + rem_int(rnd.next_positive_int(), range)?,
+                Some(range) => self.lo + range.of(rnd.next_positive_int() as i64)? as i32,
                 None => self.lo,
             };
             // a negative length spells the empty text, as Java's loop does
@@ -851,27 +1031,42 @@ impl<S: Spelling> PreparedKernel for AnyText<S> {
 /// `rnd_str(count, lo, hi, rate)` and `rnd_symbol(count, lo, hi, rate)`: one of
 /// the texts each execution draws when it opens.
 struct Pool {
-    count: usize,
+    choice: Choice,
     lo: i32,
     range: i32,
-    rate: i32,
+    /// How often a SYMBOL is NULL, and how often a STRING is.
+    symbol_rate: NullRate,
+    string_rate: OneIn,
 }
 
 /// The texts of a [`Pool`]: the key of each in a dictionary, which holds a text
 /// that came up twice once.
 struct PoolTexts {
-    dictionary: Interner,
+    dictionary: Arc<Dictionary, QdbAllocator>,
     keys: AcVec<i32>,
     text: Arena,
 }
 
+/// The key of `text`, which `interner` adds when it is new.
+///
+/// # Safety
+/// As for [`View::units`].
+unsafe fn key_of(interner: &mut Interner, text: View) -> KernelResult<i32> {
+    if text.is_null() {
+        return Ok(NULL_KEY);
+    }
+    // SAFETY: forwarded to the caller.
+    interner.intern(Utf16::bytes(unsafe { text.units::<Utf16>() }))
+}
+
 fn prepare_pool(cx: &SetupCx, args: &Args) -> Result<Prepared, Fault> {
-    let (lo, hi) = (int(args, 1)?, int(args, 2)?);
+    let (lo, hi, rate) = (int(args, 1)?, int(args, 2)?, int(args, 3)?);
     let kernel = Pool {
-        count: positive(int(args, 0)?, "texts")?,
+        choice: Choice::of(positive(int(args, 0)?, "texts")?)?,
         lo,
         range: hi.wrapping_sub(lo).wrapping_add(1),
-        rate: int(args, 3)?,
+        symbol_rate: NullRate::new(rate),
+        string_rate: OneIn::of(rate),
     };
     Ok(Prepared::new(kernel, cx.allocator)?)
 }
@@ -881,8 +1076,8 @@ impl PreparedKernel for Pool {
 
     fn scratch(&self, allocator: &QdbAllocator) -> KernelResult<PoolTexts> {
         Ok(PoolTexts {
-            dictionary: Interner::new(allocator)?,
-            keys: AcVec::with_capacity_in(self.count, allocator.clone())?,
+            dictionary: Dictionary::new(allocator)?,
+            keys: AcVec::with_capacity_in(self.choice.count(), allocator.clone())?,
             text: Arena::new(allocator.clone()),
         })
     }
@@ -891,9 +1086,10 @@ impl PreparedKernel for Pool {
         let sequence = sequence(services)?;
         let mut rnd = sequence.get();
         let PoolTexts { dictionary, keys, text } = texts;
-        dictionary.clear();
+        *dictionary = Dictionary::new(keys.allocator())?;
+        let mut interner = Interner::new(dictionary.clone());
         keys.clear();
-        for _ in 0..self.count {
+        for _ in 0..self.choice.count() {
             let len = match self.range {
                 1 => self.lo,
                 _ => self.lo + rnd.next_positive_int() % self.range.max(1),
@@ -901,7 +1097,7 @@ impl PreparedKernel for Pool {
             text.clear();
             let view = Letters::spell(&mut rnd, len.max(0) as usize, false, text)?;
             // SAFETY: the arena holds the text.
-            keys.push(unsafe { dictionary.intern(view) }?)?;
+            keys.push(unsafe { key_of(&mut interner, view) }?)?;
         }
         sequence.set(rnd);
         Ok(())
@@ -917,19 +1113,17 @@ impl PreparedKernel for Pool {
         let sequence = sequence(&cx.services)?;
         let mut rnd = sequence.get();
         let PoolTexts { dictionary, keys, .. } = texts;
-        let symbols = dictionary.symbols()?;
-        // the null rate of a STRING is one value in `rate`, and draws nothing
-        // when it is 0
+        let symbols = Symbols::of(dictionary);
         let key = |rnd: &mut Rnd, is_symbol: bool| -> Result<i32, RowError> {
             let is_null = if is_symbol {
-                NullRate(self.rate.wrapping_add(1)).is_null_positive(rnd)?
+                self.symbol_rate.is_null_positive(rnd)?
             } else {
-                self.rate > 0 && rnd.next_positive_int() % self.rate == 0
+                self.string_rate.is_null(rnd)
             };
             Ok(if is_null {
                 nulls::INT
             } else {
-                keys[rnd.next_positive_int() as usize % self.count]
+                keys[self.choice.next(rnd)]
             })
         };
         if cx.ty == SqlType::SYMBOL {
@@ -956,15 +1150,18 @@ fn draw_keys(
 ) -> KernelResult<()> {
     let failures = &mut *cx.failures;
     let keys = out.dense::<i32>(cx.rows)?;
-    cx.sel.try_for_each(|row| {
-        if let Some(key) = keys.get_mut(row).filter(|_| !failures.is_failed(row)) {
-            match next() {
-                Ok(next) => *key = next,
-                Err(error) => failures.fail(row, error)?,
+    cx.sel.try_for_each(
+        #[inline(always)]
+        |row| {
+            if let Some(key) = keys.get_mut(row).filter(|_| !failures.is_failed(row)) {
+                match next() {
+                    Ok(next) => *key = next,
+                    Err(error) => failures.fail(row, error)?,
+                }
             }
-        }
-        Ok(())
-    })?;
+            Ok(())
+        },
+    )?;
     out.set_symbols(Some(symbols));
     Ok(())
 }
@@ -972,6 +1169,7 @@ fn draw_keys(
 /// `rnd_str(V)` and `rnd_varchar(V)`: one of the texts of the list.
 struct TextList<E> {
     texts: AcVec<View>,
+    choice: Choice,
     /// What the views point at.
     _arena: Arena,
     encoding: PhantomData<fn() -> E>,
@@ -986,10 +1184,13 @@ fn prepare_list<E: Encoding>(cx: &SetupCx, args: &Args) -> Result<Prepared, Faul
             texts.push(unsafe { view.copy_to(E::TYPE, &mut arena) }?)?;
         }
     }
-    if texts.is_empty() {
-        return Err(KernelError::invalid("a random text of an empty list").into());
-    }
-    let kernel = TextList::<E> { texts, _arena: arena, encoding: PhantomData };
+    let choice = Choice::of(texts.len())?;
+    let kernel = TextList::<E> {
+        texts,
+        choice,
+        _arena: arena,
+        encoding: PhantomData,
+    };
     Ok(Prepared::new(kernel, cx.allocator)?)
 }
 
@@ -1004,7 +1205,7 @@ impl<E: Encoding> PreparedKernel for TextList<E> {
         let sequence = sequence(&cx.services)?;
         let mut rnd = sequence.get();
         compute(cx, false, out, |_, _| {
-            Ok(self.texts[rnd.next_positive_int() as usize % self.texts.len()])
+            Ok(self.texts[self.choice.next(&mut rnd)])
         })?;
         sequence.set(rnd);
         Ok(())
@@ -1016,15 +1217,10 @@ trait Pick: Send + Sync + 'static {
     fn pick(&self, rnd: &mut Rnd) -> usize;
 }
 
-/// With equal odds.
-struct Uniform {
-    count: usize,
-}
-
-impl Pick for Uniform {
+impl Pick for Choice {
     #[inline(always)]
     fn pick(&self, rnd: &mut Rnd) -> usize {
-        rnd.next_positive_int() as usize % self.count
+        self.next(rnd)
     }
 }
 
@@ -1083,7 +1279,7 @@ struct SymbolList<P> {
     /// The key of each symbol: a text listed twice has one key, and NULL its
     /// own.
     keys: AcVec<i32>,
-    dictionary: Interner,
+    dictionary: Arc<Dictionary, QdbAllocator>,
     pick: P,
 }
 
@@ -1109,13 +1305,14 @@ fn listed(
     args: &Args,
     first: usize,
     step: usize,
-) -> KernelResult<(AcVec<i32>, Interner)> {
+) -> KernelResult<(AcVec<i32>, Arc<Dictionary, QdbAllocator>)> {
     let mut keys = AcVec::new_in(cx.allocator.clone());
-    let mut dictionary = Interner::new(cx.allocator)?;
+    let dictionary = Dictionary::new(cx.allocator)?;
+    let mut interner = Interner::new(dictionary.clone());
     for index in (first..args.len()).step_by(step) {
         for &view in args.get(index)?.values::<View>()? {
             // SAFETY: the preparation evaluated the text.
-            keys.push(unsafe { dictionary.intern(view) }?)?;
+            keys.push(unsafe { key_of(&mut interner, view) }?)?;
         }
     }
     if keys.is_empty() {
@@ -1151,7 +1348,8 @@ fn prepare_zipf_count(cx: &SetupCx, args: &Args) -> Result<Prepared, Fault> {
     let alpha = args.get(0)?.first::<f64>()?;
     let count = positive(int(args, 1)?, "symbols")?;
     let mut keys = AcVec::with_capacity_in(count, cx.allocator.clone())?;
-    let mut dictionary = Interner::new(cx.allocator)?;
+    let dictionary = Dictionary::new(cx.allocator)?;
+    let mut interner = Interner::new(dictionary.clone());
     for symbol in 0..count {
         // "sym" and the ten digits of the largest INT
         let mut name = [0u8; 16];
@@ -1159,9 +1357,7 @@ fn prepare_zipf_count(cx: &SetupCx, args: &Args) -> Result<Prepared, Fault> {
         write!(rest, "sym{symbol}").map_err(|_| KernelError::invalid("a name past its room"))?;
         let len = 16 - rest.len();
         let units = name.map(|byte| [byte, 0]);
-        let view = View::text::<Utf16>(&units[..len], true)?;
-        // SAFETY: the view is of `units`.
-        keys.push(unsafe { dictionary.intern(view) }?)?;
+        keys.push(interner.intern(Utf16::bytes(&units[..len]))?)?;
     }
     let kernel = SymbolList {
         keys,
@@ -1181,7 +1377,7 @@ impl<P: Pick> PreparedKernel for SymbolList<P> {
     fn run(&self, cx: &mut Cx, _args: &Args, _: &mut (), out: &mut Vector) -> KernelResult<()> {
         let sequence = sequence(&cx.services)?;
         let mut rnd = sequence.get();
-        draw_keys(cx, self.dictionary.symbols()?, out, || {
+        draw_keys(cx, Symbols::of(&self.dictionary), out, || {
             Ok(self.keys[self.pick.pick(&mut rnd)])
         })?;
         sequence.set(rnd);
@@ -1192,7 +1388,7 @@ impl<P: Pick> PreparedKernel for SymbolList<P> {
 /// `list(V)`: the symbols in turns, from the first of each execution on.
 struct Turns {
     keys: AcVec<i32>,
-    dictionary: Interner,
+    dictionary: Arc<Dictionary, QdbAllocator>,
 }
 
 fn prepare_turns(cx: &SetupCx, args: &Args) -> Result<Prepared, Fault> {
@@ -1202,28 +1398,26 @@ fn prepare_turns(cx: &SetupCx, args: &Args) -> Result<Prepared, Fault> {
 
 impl PreparedKernel for Turns {
     /// The symbol of the next row.
-    type Scratch = usize;
+    type Scratch = i64;
 
-    fn scratch(&self, _allocator: &QdbAllocator) -> KernelResult<usize> {
+    fn scratch(&self, _allocator: &QdbAllocator) -> KernelResult<i64> {
         Ok(0)
     }
 
-    fn open(&self, next: &mut usize, _services: &Services) -> KernelResult<()> {
+    fn open(&self, next: &mut i64, _services: &Services) -> KernelResult<()> {
         *next = 0;
         Ok(())
     }
 
-    fn run(
-        &self,
-        cx: &mut Cx,
-        _args: &Args,
-        next: &mut usize,
-        out: &mut Vector,
-    ) -> KernelResult<()> {
-        draw_keys(cx, self.dictionary.symbols()?, out, || {
-            let key = self.keys[*next];
+    fn count<'a>(&self, next: &'a mut i64) -> Option<&'a mut i64> {
+        Some(next)
+    }
+
+    fn run(&self, cx: &mut Cx, _args: &Args, next: &mut i64, out: &mut Vector) -> KernelResult<()> {
+        draw_keys(cx, Symbols::of(&self.dictionary), out, || {
+            let key = self.keys[*next as usize];
             *next += 1;
-            if *next == self.keys.len() {
+            if *next as usize == self.keys.len() {
                 *next = 0;
             }
             Ok(key)
@@ -1235,7 +1429,7 @@ impl PreparedKernel for Turns {
 struct AnyBinary {
     lo: i64,
     /// The number of lengths, or none for the length `lo`, which draws nothing.
-    range: Option<i64>,
+    range: Option<Remainder>,
     rate: Option<NullRate>,
 }
 
@@ -1249,7 +1443,7 @@ fn prepare_binary(cx: &SetupCx, args: &Args) -> Result<Prepared, Fault> {
         let (lo, hi) = (args.get(0)?.first::<i64>()?, args.get(1)?.first::<i64>()?);
         AnyBinary {
             lo,
-            range: (lo < hi).then(|| hi - lo + 1),
+            range: (lo < hi).then(|| Remainder::by(hi - lo + 1)),
             rate: Some(NullRate::of(args, 2)?),
         }
     };
@@ -1273,7 +1467,7 @@ impl PreparedKernel for AnyBinary {
                 }
             }
             let size = match self.range {
-                Some(range) => self.lo + rnd.next_positive_long() % range,
+                Some(range) => self.lo + range.of(rnd.next_positive_long())?,
                 None => self.lo,
             } as usize;
             arena
@@ -1292,8 +1486,7 @@ const MAX_DIMS: usize = 32;
 
 /// `rnd_double_array`.
 struct AnyArray {
-    /// One value in as many is NaN, none for 0.
-    rate: i32,
+    rate: OneIn,
     /// The exclusive bound of a random length, less one.
     max_len: i32,
     /// The lengths, or none for random ones.
@@ -1319,7 +1512,7 @@ fn prepare_array(cx: &SetupCx, args: &Args) -> Result<Prepared, Fault> {
         .into());
     }
     let kernel = AnyArray {
-        rate: int(args, 0)?,
+        rate: OneIn::of(int(args, 0)?),
         max_len: int(args, 1)?,
         lengths,
         dims,
@@ -1386,7 +1579,7 @@ impl PreparedKernel for AnyArray {
                 .and_then(|size| size.checked_add(shape_size))
                 .filter(|&size| size <= i32::MAX as usize)
                 .ok_or_else(|| {
-                    KernelError::invalid(format!("a random array too large {lengths:?}"))
+                    KernelError::query(format!("a random array too large {lengths:?}"))
                 })?;
             let entry = arena.reserve(size, 8)?;
             let (shape, elements) = entry.split_at_mut(shape_size);
@@ -1395,8 +1588,7 @@ impl PreparedKernel for AnyArray {
                 *target = length.to_le_bytes();
             }
             for element in elements.as_chunks_mut::<8>().0 {
-                let is_null = self.rate > 0 && rnd.next_positive_int() % self.rate == 0;
-                let value = if is_null {
+                let value = if self.rate.is_null(&mut rnd) {
                     f64::from_bits(nulls::DOUBLE_BITS)
                 } else {
                     rnd.next_double()

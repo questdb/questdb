@@ -62,6 +62,13 @@ public interface PageFrameMemory {
     DirectLongList getAuxPageAddresses();
 
     /**
+     * Returns aux (index) vector size for a var-size column.
+     */
+    default long getAuxPageSize(int columnIndex) {
+        return getAuxPageSizes().get(getColumnOffset() + columnIndex);
+    }
+
+    /**
      * Returns flat list of aux page sizes for all frames.
      */
     DirectLongList getAuxPageSizes();
@@ -99,6 +106,14 @@ public interface PageFrameMemory {
      */
     default long getDecodeGeneration(int columnIndex) {
         return getFrameIndex();
+    }
+
+    /**
+     * Non-zero dictionary identifier when column {@code columnIndex} is decoded directly as dictionary codes
+     * ({@code LAYOUT_DICT}), or {@code 0} otherwise.
+     */
+    default long getDictId(int columnIndex) {
+        return 0;
     }
 
     /**

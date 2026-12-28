@@ -42,6 +42,7 @@ import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
+import io.questdb.std.Mutable;
 import io.questdb.std.QuietCloseable;
 import org.jetbrains.annotations.Nullable;
 
@@ -66,7 +67,7 @@ import java.util.concurrent.locks.ReentrantLock;
  * locking with acquire/release fences via {@link IntList#getVolatile(int)}
  * and {@link IntList#setOrdered(int, int)}.
  */
-public class ConcurrentTimeFrameState implements QuietCloseable {
+public class ConcurrentTimeFrameState implements Mutable, QuietCloseable {
     private final PageFrameAddressCache addressCache = new PageFrameAddressCache();
     private final IntList columnIndexes = new IntList();
     private final NativeFrameBoundaries frameBoundaries = new NativeFrameBoundaries();
@@ -102,6 +103,18 @@ public class ConcurrentTimeFrameState implements QuietCloseable {
             close();
             throw th;
         }
+    }
+
+    /**
+     * Drops the frames and what belongs to the query, but not the memory of the lists.
+     */
+    @Override
+    public void clear() {
+        waitContext = null;
+        addressCache.clear();
+        framePartitionIndexes.clear();
+        frameRowCounts.clear();
+        frameCursor = null;
     }
 
     @Override
@@ -213,6 +226,13 @@ public class ConcurrentTimeFrameState implements QuietCloseable {
      */
     public MemoryTracker getMemoryTracker() {
         return memoryTracker;
+    }
+
+    /**
+     * The bytes that {@link #setMetadataMemoryTracker} has a tracker pay for.
+     */
+    public long getMetadataBytes() {
+        return addressCache.getNativeBytes() + framePartitionIndexes.getCapacity() * Integer.BYTES + frameRowCounts.getCapacity() * Long.BYTES;
     }
 
     /**

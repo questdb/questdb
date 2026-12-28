@@ -25,6 +25,7 @@
 package io.questdb.griffin.engine.table.parquet;
 
 import io.questdb.cairo.Reopenable;
+import io.questdb.std.LongList;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Os;
 import io.questdb.std.QuietCloseable;
@@ -55,6 +56,7 @@ public class RowGroupBuffers implements QuietCloseable, Reopenable {
     private static final long CHUNK_AUX_SIZE_OFFSET;
     private static final long CHUNK_DATA_PTR_OFFSET;
     private static final long CHUNK_DATA_SIZE_OFFSET;
+    private static final long CHUNK_DICT_ID_OFFSET;
     private static final long CHUNK_PAGE_BUFFERS_SIZE_OFFSET;
     private static final long CHUNK_TOP_ROWS_COUNT_OFFSET;
     private static final long CHUNK_TOP_ROWS_PTR_OFFSET;
@@ -117,6 +119,10 @@ public class RowGroupBuffers implements QuietCloseable, Reopenable {
         this.memoryTracker = source.memoryTracker;
     }
 
+    public @Nullable MemoryTracker getMemoryTracker() {
+        return memoryTracker;
+    }
+
     public long getChunkAuxPtr(int columnIndex) {
         final long chunksPtr = Unsafe.getLong(ptr + CHUNKS_PTR_OFFSET);
         assert chunksPtr != 0;
@@ -139,6 +145,16 @@ public class RowGroupBuffers implements QuietCloseable, Reopenable {
         final long chunksPtr = Unsafe.getLong(ptr + CHUNKS_PTR_OFFSET);
         assert chunksPtr != 0;
         return Unsafe.getLong(chunksPtr + columnIndex * CHUNK_STRUCT_SIZE + CHUNK_DATA_SIZE_OFFSET);
+    }
+
+    /**
+     * Non-zero dictionary identifier when the decoded chunk holds dictionary-coded values
+     * ({@code LAYOUT_DICT}), or {@code 0} for standard decoded layouts.
+     */
+    public long getChunkDictId(int columnIndex) {
+        final long chunksPtr = Unsafe.getLong(ptr + CHUNKS_PTR_OFFSET);
+        assert chunksPtr != 0;
+        return Unsafe.getLong(chunksPtr + columnIndex * CHUNK_STRUCT_SIZE + CHUNK_DICT_ID_OFFSET);
     }
 
     /**
@@ -204,6 +220,9 @@ public class RowGroupBuffers implements QuietCloseable, Reopenable {
         return memoryTracker == null ? 0 : memoryTracker.nativeAddress();
     }
 
+    /**
+     * The memory that the buffers hold, with that of every one of their {@link #listSharedPages shared pages}.
+     */
     public long getRetainedCapacity(boolean includeDescriptors) {
         return ptr == 0 ? 0 : retainedCapacity(ptr, includeDescriptors);
     }
@@ -216,11 +235,41 @@ public class RowGroupBuffers implements QuietCloseable, Reopenable {
         return ptr == 0 ? 0 : rowBytes(ptr);
     }
 
+    /**
+     * Whether any column chunk in the last decode borrowed a zero-copy pointer
+     * directly from the underlying mapped file or explicit-read extents.
+     */
+    public boolean isMmapReferenced() {
+        return ptr != 0 && isMmapReferenced(ptr);
+    }
+
+    /**
+     * Adds to {@code pages} the address and the capacity of each decompressed page that the VARCHAR values of the last decode
+     * point into and that other buffers may hold as well, as one progress decoded both. A page stays at its address until the
+     * last of them lets go of it.
+     */
+    public void listSharedPages(LongList pages) {
+        for (int slot = 0, n = ptr != 0 ? sharedPageSlots(ptr) : 0; slot < n; slot++) {
+            long page;
+            for (int i = 0; (page = sharedPage(ptr, slot, i)) != 0; i++) {
+                pages.add(page, sharedPageCapacity(page));
+            }
+        }
+    }
+
+    private static native boolean isMmapReferenced(long ptr);
+
     private static native long retainedCapacity(long ptr, boolean includeDescriptors);
 
     private static native long rowBytes(long ptr);
 
     private static native void reset(long impl);
+
+    private static native long sharedPage(long ptr, int slot, int index);
+
+    private static native long sharedPageCapacity(long page);
+
+    private static native int sharedPageSlots(long ptr);
 
     public long ptr() {
         return ptr;
@@ -284,6 +333,8 @@ public class RowGroupBuffers implements QuietCloseable, Reopenable {
 
     private static native long chunkDataSizeOffset();
 
+    private static native long chunkDictIdOffset();
+
     private static native long chunkPageBuffersSizeOffset();
 
     private static native long chunkTopRowsCountOffset();
@@ -312,6 +363,7 @@ public class RowGroupBuffers implements QuietCloseable, Reopenable {
         CHUNK_STRUCT_SIZE = columnChunkBuffersSize();
         CHUNK_DATA_PTR_OFFSET = chunkDataPtrOffset();
         CHUNK_DATA_SIZE_OFFSET = chunkDataSizeOffset();
+        CHUNK_DICT_ID_OFFSET = chunkDictIdOffset();
         CHUNK_PAGE_BUFFERS_SIZE_OFFSET = chunkPageBuffersSizeOffset();
         CHUNK_AUX_PTR_OFFSET = chunkAuxPtrOffset();
         CHUNK_AUX_SIZE_OFFSET = chunkAuxSizeOffset();

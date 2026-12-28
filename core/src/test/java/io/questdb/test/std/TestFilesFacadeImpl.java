@@ -67,6 +67,16 @@ public class TestFilesFacadeImpl extends FilesFacadeImpl {
     }
 
     @Override
+    public boolean isMadviseHugePageSupported() {
+        return super.isMadviseHugePageSupported();
+    }
+
+    @Override
+    public void madviseHugePage(long address, long len) {
+        super.madviseHugePage(address, len);
+    }
+
+    @Override
     public long openAppend(LPSZ name) {
         long fd = super.openAppend(name);
         track(name, fd);

@@ -524,18 +524,12 @@ public class EqSymTimestampFunctionFactoryTest extends AbstractCairoTest {
                 try (RecordCursorFactory factory = select("SELECT stamp::SYMBOL = 1::" + timestamp + " AS matches FROM x")) {
                     new QueryAssertion(engine, factory).withContext(sqlExecutionContext).expectSize().returns("matches\ntrue\n");
                     execute("UPDATE x SET stamp = 'invalid'");
-                    final boolean batch = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH;
                     for (int i = 0; i < 2; i++) {
                         try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                            if (batch) {
-                                final ImplicitCastException ex = Assert.assertThrows(ImplicitCastException.class, cursor::hasNext);
+                            Assert.assertTrue(cursor.hasNext());
+                            for (int read = 0; read < 2; read++) {
+                                final ImplicitCastException ex = Assert.assertThrows(ImplicitCastException.class, () -> cursor.getRecord().getBool(0));
                                 TestUtils.assertContains(ex.getFlyweightMessage(), "inconvertible value: `invalid` [SYMBOL -> " + timestamp + "]");
-                            } else {
-                                Assert.assertTrue(cursor.hasNext());
-                                for (int read = 0; read < 2; read++) {
-                                    final ImplicitCastException ex = Assert.assertThrows(ImplicitCastException.class, () -> cursor.getRecord().getBool(0));
-                                    TestUtils.assertContains(ex.getFlyweightMessage(), "inconvertible value: `invalid` [SYMBOL -> " + timestamp + "]");
-                                }
                             }
                         }
                     }

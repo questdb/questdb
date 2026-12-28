@@ -66,11 +66,11 @@ fn resolve(
         }
         convert_arg(raw, cx, index, SqlType::DOUBLE, Mode::Implicit, conversions)?;
     }
-    let kernel = Kernel::new("PRICE", run, false);
+    let kernel = Kernel::new(run, false);
     Ok(Some(if raw.name == "L2PRICE" {
         Op::Staged {
             kernel,
-            staging: Staging { operand: level_operand, keep: keep_unfilled },
+            staging: &Staging { operand: level_operand, keep: keep_unfilled },
         }
     } else {
         Op::Kernel(kernel)

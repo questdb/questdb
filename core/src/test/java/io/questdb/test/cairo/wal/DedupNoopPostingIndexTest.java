@@ -96,6 +96,7 @@ public class DedupNoopPostingIndexTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .withPlanContaining("Index forward scan on: sym")
                     .expectSize()
+                    .withBatchPlanContaining("Frame Scan", "filter: sym = 'a'", "selectivity:")
                     .returns("""
                             sym\tcount\tsum
                             a\t15\t240
@@ -104,6 +105,7 @@ public class DedupNoopPostingIndexTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .withPlanContaining("Index forward scan on: sym")
                     .expectSize()
+                    .withBatchPlanContaining("Frame Scan", "filter: sym = 'b'", "selectivity:")
                     .returns("""
                             sym\tcount\tsum
                             b\t15\t225
@@ -112,6 +114,7 @@ public class DedupNoopPostingIndexTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .withPlanContaining("Index forward scan on: sym")
                     .expectSize()
+                    .withBatchPlanContaining("Frame Scan", "filter: sym = 'c'", "selectivity:")
                     .returns("""
                             sym\tcount\tsum
                             c\t15\t4620
@@ -140,6 +143,7 @@ public class DedupNoopPostingIndexTest extends AbstractCairoTest {
                     .withPlanContaining("Index forward scan on: sym")
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlanContaining("Index Scan", "keys: sym = 'k2'")
                     .returns("""
                             count\tmin\tmax
                             132\t2\t1312
@@ -179,6 +183,7 @@ public class DedupNoopPostingIndexTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .timestamp("ts")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .returns("""
                             ts\tv
                             2024-01-02T02:00:00.000000Z\t30
@@ -193,6 +198,7 @@ public class DedupNoopPostingIndexTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .timestamp("ts")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .returns("""
                             ts\tv
                             2024-01-02T02:00:00.000000Z\t30
@@ -204,6 +210,7 @@ public class DedupNoopPostingIndexTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .timestamp("ts")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .returns("""
                             ts\tv
                             2024-01-01T01:00:00.000000Z\t1
@@ -243,6 +250,7 @@ public class DedupNoopPostingIndexTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .timestamp("ts")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .returns("""
                             ts\tv
                             2024-01-01T01:00:00.000000Z\t1
@@ -294,6 +302,7 @@ public class DedupNoopPostingIndexTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .timestamp("ts")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .returns("""
                             ts\tv
                             2024-01-01T01:00:00.000000Z\t1
@@ -306,6 +315,7 @@ public class DedupNoopPostingIndexTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .withPlanContaining("Index forward scan on: tag")
                     .timestamp("ts")
+                    .withBatchPlanContaining("Frame Scan", "filter: tag = 'z'", "selectivity:")
                     .returns("""
                             ts\tsym\ttag\tv
                             2024-01-02T04:00:00.000000Z\ta\tz\t5
@@ -346,6 +356,7 @@ public class DedupNoopPostingIndexTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .timestamp("ts")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
                     .returns("""
                             ts\tv
                             2024-01-01T01:00:00.000000Z\t1
@@ -381,6 +392,7 @@ public class DedupNoopPostingIndexTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .withPlanContaining("Index forward scan on: sym")
                     .timestamp("ts")
+                    .withBatchPlanContaining("Frame Scan", "filter: sym = 'a'", "selectivity:")
                     .returns("""
                             ts\tsym\tv
                             2024-01-01T01:00:00.000000Z\ta\t1
@@ -415,6 +427,7 @@ public class DedupNoopPostingIndexTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .withPlanContaining("Index forward scan on: sym")
                     .timestamp("ts")
+                    .withBatchPlanContaining("Frame Scan", "filter: sym = 'a'", "selectivity:")
                     .returns("""
                             ts\tsym\tv
                             2024-01-01T01:00:00.000000Z\ta\t1
@@ -457,6 +470,7 @@ public class DedupNoopPostingIndexTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .withPlanContaining("Index forward scan on: sym")
                     .timestamp("ts")
+                    .withBatchPlanContaining("Frame Scan", "filter: sym = 'a'", "selectivity:")
                     .returns("""
                             ts\tsym\tv
                             2024-01-01T01:00:00.000000Z\ta\t1
@@ -468,6 +482,7 @@ public class DedupNoopPostingIndexTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .withPlanContaining("Index forward scan on: sym")
                     .timestamp("ts")
+                    .withBatchPlanContaining("Frame Scan", "filter: sym = 'b'", "selectivity:")
                     .returns("""
                             ts\tsym\tv
                             2024-01-02T02:00:00.000000Z\tb\t3
@@ -503,6 +518,7 @@ public class DedupNoopPostingIndexTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .withPlanContaining("Index forward scan on: sym")
                     .timestamp("ts")
+                    .withBatchPlanContaining("Frame Scan", "filter: sym = 'a'", "selectivity:")
                     .returns("""
                             ts\tsym\tv
                             2024-01-01T01:00:00.000000Z\ta\t1

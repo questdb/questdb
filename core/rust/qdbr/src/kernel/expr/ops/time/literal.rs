@@ -92,7 +92,7 @@ impl Bounds {
 
     /// The bounds in units of `unit` instants.
     #[inline(always)]
-    fn over(instant: i64, unit: i64) -> Self {
+    pub(super) fn over(instant: i64, unit: i64) -> Self {
         if instant == LONG_NULL {
             return Self::NULL;
         }

@@ -679,6 +679,23 @@ public class GenerateSeriesFunctionFactoryTest extends BaseFunctionFactoryTest {
                     .noLeakCheck()
                     .timestamp("generate_series")
                     .expectSize()
+                    .withBatchPlan("""
+                            ----------------------------------------------------
+                            | Id | Operation       | Table           | Workers |
+                            ----------------------------------------------------
+                            |  0 | Top K           |                 |       1 |
+                            |  1 | └─Function Scan | generate_series |       1 |
+                            ----------------------------------------------------
+
+                              0 - keys: [generate_series]
+                                  limit: 2
+                              1 - start: '2025-01-01'
+                                  end: '2025-01-05'
+                                  step: '-1d'
+
+                            Note
+                              - output ordered by generate_series
+                            """)
                     .withPlan("""
                             Encode sort lo: 2 partiallySorted: true
                               keys: [generate_series]
@@ -693,6 +710,25 @@ public class GenerateSeriesFunctionFactoryTest extends BaseFunctionFactoryTest {
                     .noLeakCheck()
                     .timestamp("ts")
                     .expectSize()
+                    .withBatchPlan("""
+                            ------------------------------------------------------
+                            | Id | Operation         | Table           | Workers |
+                            ------------------------------------------------------
+                            |  0 | Top K             |                 |       1 |
+                            |  1 | └─Projection      |                 |       1 |
+                            |  2 |   └─Function Scan | generate_series |       1 |
+                            ------------------------------------------------------
+
+                              0 - keys: [ts, x]
+                                  limit: 2
+                              1 - columns: [generate_series AS ts, 0 AS x]
+                              2 - start: '2025-01-01'
+                                  end: '2025-01-05'
+                                  step: '1d'
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .withPlan("""
                             Encode sort lo: 2 partiallySorted: true
                               keys: [ts, x]
@@ -714,6 +750,17 @@ public class GenerateSeriesFunctionFactoryTest extends BaseFunctionFactoryTest {
             assertQuery("generate_series(1, 5, 2) ORDER BY generate_series")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            --------------------------------------------------
+                            | Id | Operation     | Table           | Workers |
+                            --------------------------------------------------
+                            |  0 | Function Scan | generate_series |       1 |
+                            --------------------------------------------------
+
+                              0 - start: 1
+                                  end: 5
+                                  step: 2
+                            """)
                     .withPlan("generate_series start: 1 end: 5 step: 2\n")
                     .returns("""
                             generate_series
@@ -724,6 +771,17 @@ public class GenerateSeriesFunctionFactoryTest extends BaseFunctionFactoryTest {
             assertQuery("generate_series(1, 5, -2) ORDER BY generate_series DESC")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            --------------------------------------------------
+                            | Id | Operation     | Table           | Workers |
+                            --------------------------------------------------
+                            |  0 | Function Scan | generate_series |       1 |
+                            --------------------------------------------------
+
+                              0 - start: 1
+                                  end: 5
+                                  step: -2
+                            """)
                     .withPlan("generate_series start: 1 end: 5 step: -2\n")
                     .returns("""
                             generate_series
@@ -734,6 +792,19 @@ public class GenerateSeriesFunctionFactoryTest extends BaseFunctionFactoryTest {
             assertQuery("generate_series(1, 5, -2) ORDER BY generate_series")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            ----------------------------------------------------
+                            | Id | Operation       | Table           | Workers |
+                            ----------------------------------------------------
+                            |  0 | Sort            |                 |       1 |
+                            |  1 | └─Function Scan | generate_series |       1 |
+                            ----------------------------------------------------
+
+                              0 - keys: [generate_series]
+                              1 - start: 1
+                                  end: 5
+                                  step: -2
+                            """)
                     .withPlan("""
                             Encode sort light
                               keys: [generate_series]
@@ -748,6 +819,17 @@ public class GenerateSeriesFunctionFactoryTest extends BaseFunctionFactoryTest {
             assertQuery("generate_series(1.0, 2.0, 0.5) ORDER BY generate_series")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            --------------------------------------------------
+                            | Id | Operation     | Table           | Workers |
+                            --------------------------------------------------
+                            |  0 | Function Scan | generate_series |       1 |
+                            --------------------------------------------------
+
+                              0 - start: 1.0
+                                  end: 2.0
+                                  step: 0.5
+                            """)
                     .withPlan("generate_series start: 1.0 end: 2.0 step: 0.5\n")
                     .returns("""
                             generate_series
@@ -758,6 +840,17 @@ public class GenerateSeriesFunctionFactoryTest extends BaseFunctionFactoryTest {
             assertQuery("generate_series(1.0, 2.0, -0.5) ORDER BY generate_series DESC")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            --------------------------------------------------
+                            | Id | Operation     | Table           | Workers |
+                            --------------------------------------------------
+                            |  0 | Function Scan | generate_series |       1 |
+                            --------------------------------------------------
+
+                              0 - start: 1.0
+                                  end: 2.0
+                                  step: -0.5
+                            """)
                     .withPlan("generate_series start: 1.0 end: 2.0 step: -0.5\n")
                     .returns("""
                             generate_series
@@ -769,6 +862,20 @@ public class GenerateSeriesFunctionFactoryTest extends BaseFunctionFactoryTest {
                     .noLeakCheck()
                     .timestamp("generate_series")
                     .expectSize()
+                    .withBatchPlan("""
+                            --------------------------------------------------
+                            | Id | Operation     | Table           | Workers |
+                            --------------------------------------------------
+                            |  0 | Function Scan | generate_series |       1 |
+                            --------------------------------------------------
+
+                              0 - start: '2025-01-01'::timestamp
+                                  end: '2025-01-03'::timestamp
+                                  step: 86_400_000_000
+
+                            Note
+                              - output ordered by generate_series
+                            """)
                     .withPlan("generate_series start: 2025-01-01T00:00:00.000000Z end: 2025-01-03T00:00:00.000000Z step: 86400000000L\n")
                     .returns("""
                             generate_series
@@ -780,6 +887,20 @@ public class GenerateSeriesFunctionFactoryTest extends BaseFunctionFactoryTest {
                     .noLeakCheck()
                     .timestampDesc("generate_series")
                     .expectSize()
+                    .withBatchPlan("""
+                            --------------------------------------------------
+                            | Id | Operation     | Table           | Workers |
+                            --------------------------------------------------
+                            |  0 | Function Scan | generate_series |       1 |
+                            --------------------------------------------------
+
+                              0 - start: '2025-01-01'::timestamp
+                                  end: '2025-01-03'::timestamp
+                                  step: -86_400_000_000
+
+                            Note
+                              - output ordered by generate_series desc
+                            """)
                     .withPlan("generate_series start: 2025-01-01T00:00:00.000000Z end: 2025-01-03T00:00:00.000000Z step: -86400000000L\n")
                     .returns("""
                             generate_series
@@ -791,6 +912,20 @@ public class GenerateSeriesFunctionFactoryTest extends BaseFunctionFactoryTest {
                     .noLeakCheck()
                     .timestamp("generate_series")
                     .expectSize()
+                    .withBatchPlan("""
+                            --------------------------------------------------
+                            | Id | Operation     | Table           | Workers |
+                            --------------------------------------------------
+                            |  0 | Function Scan | generate_series |       1 |
+                            --------------------------------------------------
+
+                              0 - start: '2025-01-01'
+                                  end: '2025-01-03'
+                                  step: '1d'
+
+                            Note
+                              - output ordered by generate_series
+                            """)
                     .withPlan("generate_series start: 2025-01-01T00:00:00.000000Z end: 2025-01-03T00:00:00.000000Z step: '1d'\n")
                     .returns("""
                             generate_series
@@ -802,6 +937,20 @@ public class GenerateSeriesFunctionFactoryTest extends BaseFunctionFactoryTest {
                     .noLeakCheck()
                     .timestampDesc("generate_series")
                     .expectSize()
+                    .withBatchPlan("""
+                            --------------------------------------------------
+                            | Id | Operation     | Table           | Workers |
+                            --------------------------------------------------
+                            |  0 | Function Scan | generate_series |       1 |
+                            --------------------------------------------------
+
+                              0 - start: '2025-01-01'
+                                  end: '2025-01-03'
+                                  step: '-1d'
+
+                            Note
+                              - output ordered by generate_series desc
+                            """)
                     .withPlan("generate_series start: 2025-01-01T00:00:00.000000Z end: 2025-01-03T00:00:00.000000Z step: '-1d'\n")
                     .returns("""
                             generate_series
@@ -813,6 +962,19 @@ public class GenerateSeriesFunctionFactoryTest extends BaseFunctionFactoryTest {
             assertQuery("generate_series(1, 5, :step) ORDER BY generate_series")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            ----------------------------------------------------
+                            | Id | Operation       | Table           | Workers |
+                            ----------------------------------------------------
+                            |  0 | Sort            |                 |       1 |
+                            |  1 | └─Function Scan | generate_series |       1 |
+                            ----------------------------------------------------
+
+                              0 - keys: [generate_series]
+                              1 - start: 1
+                                  end: 5
+                                  step: :step
+                            """)
                     .withPlan("""
                             Encode sort light
                               keys: [generate_series]

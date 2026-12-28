@@ -45,7 +45,7 @@ import io.questdb.griffin.batch.BatchOpen;
 import io.questdb.griffin.batch.BatchSource;
 import io.questdb.griffin.batch.BatchSourceProvider;
 import io.questdb.griffin.batch.BatchView;
-import io.questdb.griffin.batch.ExplainNode;
+import io.questdb.griffin.batch.plan.ExplainNode;
 import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.griffin.model.QueryModel;
@@ -56,6 +56,7 @@ import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cairo.Overrides;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
@@ -109,6 +110,7 @@ public class TableSourceTest extends AbstractCairoTest {
 
     @Test
     public void testConstantFilterTransfersOrCopiesMetadata() throws Exception {
+        Overrides.assumeLegacyEngine("Tests legacy SqlCodeGenerator constant-filter metadata transfer and eager close");
         assertMemoryLeak(() -> {
             final TrackingFactory falseFactory = new TrackingFactory(null);
             final ConstantFilter falseFilter = new ConstantFilter(false, null, null);

@@ -75,20 +75,41 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * part of the execution, on the consumer or on a driver, and the legacy code it calls, read them here, at its open and
  * at every later one, a rewind, the resume of an open that waited and the replay of a copy included: the execution
  * charges its own query's tracker, registers its consumers with that query's budget, and stops at that query's
- * cancellation and timeout alone. Nested SQL uses the same query budget and protocol owner as the cursor.
+ * cancellation and timeout alone. Nested SQL uses the same query budget and protocol owner as the cursor. The context
+ * offers the execution the workers its plan runs on, not those of the consumer's context, see
+ * {@link #getSharedQueryWorkerCount()}.
  */
-final class CursorContext implements SqlExecutionContext {
+public final class CursorContext implements SqlExecutionContext {
+    private final @Nullable PlanAnalysis analysis;
+    private final int workerLimit;
     // binds a breaker to the query of each cursor the execution opens for, and keeps it across the execution's opens
     private SqlExecutionCircuitBreakerWrapper breakerBinding;
     // the breaker of the query: the binding's own copy of the consumer's, or the consumer's when it is thread-safe
     private SqlExecutionCircuitBreaker circuitBreaker;
     private SqlExecutionContext consumer;
+    private @Nullable ExecutionMemory executionMemory;
     private @Nullable SqlExecutionResources executionResources;
     private @Nullable MemoryTracker inheritedQueryMemoryTracker;
+    // whether a part of the execution read the random sequence of the consumer since the cursor opened, and where the
+    // sequence stood then, see #rewindRandom
+    private volatile boolean isRandomRead;
+    private boolean isRewinding;
+    private QueryEngine queryEngine = QueryEngine.BATCH;
     private long queryRegistryOwnerId = -1;
+    private long randomSeed0;
+    private long randomSeed1;
     // the binding's copy of a connection's breaker, which follows the timer of that breaker until the cursor closes
     private @Nullable NetworkSqlExecutionCircuitBreaker timerFollower;
     private @Nullable MemoryTracker tracker;
+
+    /**
+     * {@code workerLimit}: the workers that may help the execution. {@code analysis}: what the execution measures as
+     * EXPLAIN ANALYZE runs it, or null.
+     */
+    CursorContext(int workerLimit, @Nullable PlanAnalysis analysis) {
+        this.analysis = analysis;
+        this.workerLimit = workerLimit;
+    }
 
     @Override
     public boolean allowBareNoArgFunctionCalls() {
@@ -180,6 +201,13 @@ final class CursorContext implements SqlExecutionContext {
         final TaskWaitRegistration wait = consumer.createTaskWait(source);
         bindTaskWait(wait);
         return wait;
+    }
+
+    /**
+     * What the execution measures as EXPLAIN ANALYZE runs it, or null.
+     */
+    public @Nullable PlanAnalysis getAnalysis() {
+        return analysis;
     }
 
     @Override
@@ -345,7 +373,7 @@ final class CursorContext implements SqlExecutionContext {
 
     @Override
     public QueryEngine getQueryEngine() {
-        return consumer.getQueryEngine();
+        return queryEngine;
     }
 
     @Override
@@ -375,7 +403,17 @@ final class CursorContext implements SqlExecutionContext {
 
     @Override
     public Rnd getRandom() {
-        return consumer.getRandom();
+        final Rnd random = consumer.getRandom();
+        if (!isRandomRead) {
+            synchronized (this) {
+                if (!isRandomRead) {
+                    randomSeed0 = random.getSeed0();
+                    randomSeed1 = random.getSeed1();
+                    isRandomRead = true;
+                }
+            }
+        }
+        return random;
     }
 
     @Override
@@ -410,7 +448,7 @@ final class CursorContext implements SqlExecutionContext {
 
     @Override
     public int getSharedQueryWorkerCount() {
-        return consumer.getSharedQueryWorkerCount();
+        return Math.min(consumer.getSharedQueryWorkerCount(), workerLimit);
     }
 
     @Override
@@ -875,7 +913,7 @@ final class CursorContext implements SqlExecutionContext {
 
     @Override
     public void setQueryEngine(QueryEngine queryEngine) {
-        consumer.setQueryEngine(queryEngine);
+        this.queryEngine = queryEngine;
     }
 
     @Override
@@ -963,12 +1001,26 @@ final class CursorContext implements SqlExecutionContext {
      */
     void clear() {
         unfollowTimer();
+        if (breakerBinding != null) {
+            breakerBinding.clear();
+        }
         circuitBreaker = null;
         consumer = null;
         executionResources = null;
         inheritedQueryMemoryTracker = null;
+        isRandomRead = false;
+        isRewinding = false;
+        queryEngine = QueryEngine.BATCH;
         queryRegistryOwnerId = -1;
         tracker = null;
+    }
+
+    /**
+     * The memory of the open execution for objects that the next one goes on with, or null while none is open, see
+     * {@link ExecutionMemory#of}.
+     */
+    @Nullable ExecutionMemory getExecutionMemory() {
+        return executionMemory;
     }
 
     /**
@@ -976,10 +1028,19 @@ final class CursorContext implements SqlExecutionContext {
      * {@code consumer} holds now.
      */
     void of(SqlExecutionContext consumer) {
+        of(consumer, null);
+    }
+
+    /**
+     * Binds the context to the cursor that {@code consumer} opens, substituting {@code trackerOverride} when non-null
+     * (used by EXPLAIN ANALYZE when the caller has no attached memory tracker).
+     */
+    void of(SqlExecutionContext consumer, @Nullable MemoryTracker trackerOverride) {
         this.consumer = consumer;
+        queryEngine = QueryEngine.BATCH;
         executionResources = consumer.getExecutionResources();
         queryRegistryOwnerId = consumer.getQueryRegistryOwnerId();
-        inheritedQueryMemoryTracker = consumer.getMemoryTracker();
+        inheritedQueryMemoryTracker = trackerOverride != null ? trackerOverride : consumer.getMemoryTracker();
         tracker = inheritedQueryMemoryTracker;
         if (breakerBinding == null) {
             final CairoEngine engine = consumer.getCairoEngine();
@@ -989,10 +1050,37 @@ final class CursorContext implements SqlExecutionContext {
         unfollowTimer();
         breakerBinding.init(consumerBreaker);
         circuitBreaker = breakerBinding.getDelegate();
-        if (circuitBreaker != consumerBreaker && circuitBreaker instanceof NetworkSqlExecutionCircuitBreaker copy
-                && consumerBreaker instanceof NetworkSqlExecutionCircuitBreaker connection) {
-            copy.followTimer(connection);
-            timerFollower = copy;
+        if (circuitBreaker != consumerBreaker && circuitBreaker instanceof NetworkSqlExecutionCircuitBreaker copy) {
+            if (!consumerBreaker.isTimerSet()) {
+                copy.unsetTimer();
+            }
+            if (consumerBreaker instanceof NetworkSqlExecutionCircuitBreaker connection) {
+                copy.followTimer(connection);
+                timerFollower = copy;
+            }
+        }
+    }
+
+    void setExecutionMemory(@Nullable ExecutionMemory executionMemory) {
+        this.executionMemory = executionMemory;
+    }
+
+    @Override
+    public boolean isCursorRewind() {
+        return isRewinding || consumer != null && consumer.isCursorRewind();
+    }
+
+    void setRewinding(boolean rewinding) {
+        isRewinding = rewinding;
+    }
+
+    /**
+     * Puts the random sequence of the consumer back where it stood as the cursor opened, if the execution read it, so
+     * that the next execution under the cursor draws the same values.
+     */
+    void rewindRandom() {
+        if (isRandomRead) {
+            consumer.getRandom().reset(randomSeed0, randomSeed1);
         }
     }
 

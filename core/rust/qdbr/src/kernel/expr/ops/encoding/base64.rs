@@ -71,24 +71,19 @@ fn resolve(
             }
             convert_arg(raw, cx, 0, SqlType::BINARY, Mode::Implicit, conversions)?;
             convert_arg(raw, cx, 1, SqlType::INT, Mode::Implicit, conversions)?;
-            Ok(Some(Op::Prepared(Preparer {
-                name: "BASE64",
-                prepare: prepare_encoder,
-                setup: SetupArgs::at(1),
-                can_fail: false,
-            })))
+            Ok(Some(Op::Prepared(Preparer::new(
+                prepare_encoder,
+                SetupArgs::at(1),
+            ))))
         }
         ("FROM_BASE64", tag::BINARY, 1) => {
             // the alphabet is ASCII, so a VARCHAR needs no conversion
             if cx.arg_type(raw, 0)?.tag() == tag::VARCHAR {
-                let kernel = Kernel::new("FROM_BASE64_VARCHAR", decode_texts::<Utf8>, true);
+                let kernel = Kernel::new(decode_texts::<Utf8>, true);
                 return Ok(Some(Op::Kernel(kernel)));
             }
-            Ok(
-                text_arg(raw, cx, 0, SqlType::STRING, conversions)?.then_some(Op::Kernel(
-                    Kernel::new("FROM_BASE64", decode_texts::<Utf16>, true),
-                )),
-            )
+            Ok(text_arg(raw, cx, 0, SqlType::STRING, conversions)?
+                .then_some(Op::Kernel(Kernel::new(decode_texts::<Utf16>, true))))
         }
         _ => Ok(None),
     }

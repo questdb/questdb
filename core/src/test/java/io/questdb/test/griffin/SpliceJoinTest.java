@@ -39,6 +39,7 @@ import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.FunctionFactoryCache;
 import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.PlanSink;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -51,6 +52,7 @@ import io.questdb.std.Rnd;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.DefaultTestCairoConfiguration;
+import io.questdb.test.cairo.Overrides;
 import io.questdb.test.tools.TestUtils;
 import io.questdb.test.tools.TestUtils.CursorFunctionFactory;
 import org.junit.Assert;
@@ -61,6 +63,7 @@ public class SpliceJoinTest extends AbstractCairoTest {
 
     @Test
     public void testConstructorFailureConsumesBothInputsAndKeepsPrimary() throws Exception {
+        Overrides.assumeLegacyEngine("tests legacy SqlCodeGenerator small-map constructor failure cleanup");
         assertMemoryLeak(() -> {
             final RuntimeException failure = new RuntimeException("splice map preparation");
             final RuntimeException closeFailure = new RuntimeException("master close");
@@ -125,7 +128,13 @@ public class SpliceJoinTest extends AbstractCairoTest {
                             Assert.assertFalse(plan.getSink().toString().contains("condition:"));
                         } else {
                             final String keyName = key == 1 ? "k" : "ts";
-                            TestUtils.assertContains(plan.getSink(), "condition: s." + keyName + "=m." + keyName);
+                            // BATCH formats join equality conditions master-first with spaces around '='.
+                            TestUtils.assertContains(
+                                    plan.getSink(),
+                                    isBatchEngine()
+                                            ? "condition: m." + keyName + " = s." + keyName
+                                            : "condition: s." + keyName + "=m." + keyName
+                            );
                         }
                     }
                     Assert.assertEquals(1, master.closeCount);
@@ -502,17 +511,30 @@ public class SpliceJoinTest extends AbstractCairoTest {
                     );
                 }
                 // Residual filter and symbol pattern keep the covering index when parallel filtering supplies random access.
+                // BATCH Splice Join does not require random access, so covering index scans stay enabled in both modes.
                 final String residualSql = "SELECT * FROM (SELECT * FROM ci WHERE sym = 'A' AND price > 1.0) w SPLICE JOIN quotes q ON (w.sym = q.sym)";
                 final String patternSql = "SELECT * FROM (SELECT * FROM ci WHERE sym ~ '^A') w SPLICE JOIN quotes q ON (w.sym = q.sym)";
                 final String unfusedSql = "SELECT * FROM (SELECT * FROM (SELECT ts, sym, price FROM ci WHERE sym = 'A') WHERE rnd_double() < 2) w SPLICE JOIN quotes q ON (w.sym = q.sym)";
                 if (isParallel) {
-                    assertQuery(residualSql).noLeakCheck().assertsPlanContaining("Async Filter", "CoveringIndex on: sym");
-                    assertQuery(patternSql).noLeakCheck().assertsPlanContaining("Async Filter", "CoveringIndex on: sym");
-                    assertQuery(unfusedSql).noLeakCheck().assertsPlanContaining("Async Filter", "CoveringIndex on: sym");
+                    assertQuery(residualSql).noLeakCheck()
+                            .withBatchPlanContaining("Splice Join", "Index Scan", "covering index: sym", "filter: price > 1.0")
+                            .assertsPlanContaining("Async Filter", "CoveringIndex on: sym");
+                    assertQuery(patternSql).noLeakCheck()
+                            .withBatchPlanContaining("Splice Join", "Index Scan", "covering index: sym", "keys: sym ~ '^A'")
+                            .assertsPlanContaining("Async Filter", "CoveringIndex on: sym");
+                    assertQuery(unfusedSql).noLeakCheck()
+                            .withBatchPlanContaining("Splice Join", "Filter", "Index Scan", "covering index: sym")
+                            .assertsPlanContaining("Async Filter", "CoveringIndex on: sym");
                 } else {
-                    assertQuery(residualSql).noLeakCheck().assertsPlanNotContaining("CoveringIndex on: sym");
-                    assertQuery(patternSql).noLeakCheck().assertsPlanNotContaining("CoveringIndex on: sym");
-                    assertQuery(unfusedSql).noLeakCheck().assertsPlanNotContaining("CoveringIndex on: sym");
+                    assertQuery(residualSql).noLeakCheck()
+                            .withBatchPlanContaining("Splice Join", "Index Scan", "covering index: sym", "filter: price > 1.0")
+                            .assertsPlanNotContaining("CoveringIndex on: sym");
+                    assertQuery(patternSql).noLeakCheck()
+                            .withBatchPlanContaining("Splice Join", "Index Scan", "covering index: sym", "keys: sym ~ '^A'")
+                            .assertsPlanNotContaining("CoveringIndex on: sym");
+                    assertQuery(unfusedSql).noLeakCheck()
+                            .withBatchPlanContaining("Splice Join", "Filter", "Index Scan", "covering index: sym")
+                            .assertsPlanNotContaining("CoveringIndex on: sym");
                 }
             }
         });
@@ -555,9 +577,13 @@ public class SpliceJoinTest extends AbstractCairoTest {
                         "SELECT * FROM (SELECT * FROM plain WHERE sym = $1 AND price > 0) w SPLICE JOIN quotes q ON (w.sym = q.sym)"
                 );
                 if (isParallel) {
-                    assertQuery(forcedSql).noLeakCheck().assertsPlanContaining("Async Filter", "CoveringIndex on: sym");
+                    assertQuery(forcedSql).noLeakCheck()
+                            .withBatchPlanContaining("Splice Join", "Index Scan", "covering index: sym", "keys: sym = $1", "filter: price > 0")
+                            .assertsPlanContaining("Async Filter", "CoveringIndex on: sym");
                 } else {
-                    assertQuery(forcedSql).noLeakCheck().assertsPlanNotContaining("CoveringIndex on: sym");
+                    assertQuery(forcedSql).noLeakCheck()
+                            .withBatchPlanContaining("Splice Join", "Index Scan", "covering index: sym", "keys: sym = $1", "filter: price > 0")
+                            .assertsPlanNotContaining("CoveringIndex on: sym");
                 }
 
                 // Runtime-constant WHERE gate, fused and unfused.
@@ -707,6 +733,23 @@ public class SpliceJoinTest extends AbstractCairoTest {
                                         Row forward scan
                                         Frame forward scan on: tc
                             """)
+                    .withBatchPlan("""
+                            ----------------------------------------------------
+                            | Id | Operation                 | Table | Workers |
+                            ----------------------------------------------------
+                            |  0 | Projection                |       |       1 |
+                            |* 1 | └─Splice Join             |       |       1 |
+                            |* 2 |   ├─Nested Loop Left Join |       |       1 |
+                            |  3 |   │ ├─Table Scan          | ta    |       1 |
+                            |  4 |   │ └─Build               |       |       1 |
+                            |  5 |   │   └─Table Scan        | tb    |       1 |
+                            |  6 |   └─Table Scan            | tc    |       1 |
+                            ----------------------------------------------------
+
+                              0 - columns: [ta.x, ta.k, ta.ts, tb.y, tb.k AS kb, tb.ts AS tsb, tc.z, tc.k AS kc, tc.ts AS tsc]
+                              1 - condition: ta.k = tc.k
+                              2 - filter: tb.y > ta.x
+                            """)
                     .returns(expected);
 
             try (RecordCursorFactory factory = select(sql)) {
@@ -738,7 +781,20 @@ public class SpliceJoinTest extends AbstractCairoTest {
             createPrefixTables();
             // full-fat mode rejects SPLICE, so the master takes no copy and its missing random access is the first error
             String sql = "SELECT * FROM ta LEFT JOIN tb ON tb.y > ta.x SPLICE JOIN tc";
-            assertQuery(sql).noLeakCheck().fullFatJoins().fails(sql.indexOf("SPLICE"), "left side of splice join doesn't support random access");
+            if (!isBatchEngine()) {
+                assertQuery(sql).noLeakCheck().fullFatJoins().fails(sql.indexOf("SPLICE"), "left side of splice join doesn't support random access");
+            } else {
+                // the batch engine keeps the rows of the master itself, in either mode
+                final StringSink expected = new StringSink();
+                final QueryEngine previous = sqlExecutionContext.getQueryEngine();
+                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                try {
+                    printSql(sql, expected);
+                } finally {
+                    sqlExecutionContext.setQueryEngine(previous);
+                }
+                assertQuery(sql).noLeakCheck().fullFatJoins().withOrderQuery(sql).inferTimestamp().noRandomAccess().returns(expected);
+            }
             // RIGHT and FULL joins NULL-extend the master, whose timestamp they drop
             sql = "SELECT * FROM ta RIGHT JOIN tb ON ta.k = tb.k SPLICE JOIN tc";
             assertQuery(sql).noLeakCheck().fails(sql.indexOf("SPLICE"), "left side of time series join has no timestamp");
@@ -749,7 +805,18 @@ public class SpliceJoinTest extends AbstractCairoTest {
             assertQuery(sql).noLeakCheck().fails(sql.lastIndexOf("SPLICE"), "left side of time series join has no timestamp");
             // no copy holds a RECORD
             sql = "SELECT * FROM ta JOIN (SELECT k, ts, information_schema._pg_expandarray(ARRAY[1.0]) r FROM tb) b ON ta.k = b.k SPLICE JOIN tc";
-            assertQuery(sql).noLeakCheck().fails(sql.indexOf("SPLICE"), "left side of splice join doesn't support random access");
+            if (!isBatchEngine()) {
+                assertQuery(sql).noLeakCheck().fails(sql.indexOf("SPLICE"), "left side of splice join doesn't support random access");
+            } else {
+                // where the batch engine keeps it; this function returns no record, so no row of ta is left
+                assertQuery(sql).noLeakCheck().noRandomAccess().returns("""
+                        x\tk\tts\tk1\tts1\tr\tz\tk2\tts2
+                        null\tnull\t\tnull\t\t\t10\t1\t2024-01-01T00:00:02.000000Z
+                        null\tnull\t\tnull\t\t\t20\t2\t2024-01-01T00:00:03.000000Z
+                        null\tnull\t\tnull\t\t\t30\t1\t2024-01-01T00:00:05.000000Z
+                        null\tnull\t\tnull\t\t\t40\t3\t2024-01-01T00:00:06.000000Z
+                        """);
+            }
         });
     }
 
@@ -1031,8 +1098,12 @@ public class SpliceJoinTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .returns(keyed);
-            assertQuery("SELECT t.qty, q.bid FROM (SELECT * FROM trades ORDER BY ts DESC) t SPLICE JOIN quotes q")
-                    .fails(67, "left side of time series join doesn't have ASC timestamp order");
+            assertBatchSortsJoinSide(
+                    "SELECT t.qty, q.bid FROM (SELECT * FROM trades ORDER BY ts DESC) t SPLICE JOIN quotes q",
+                    67,
+                    "left side of time series join doesn't have ASC timestamp order",
+                    "SELECT t.qty, q.bid FROM trades t SPLICE JOIN quotes q"
+            );
             assertQuery("SELECT count(), sum(t.qty), sum(q.bid) FROM (SELECT * FROM trades ORDER BY qty DESC) t SPLICE JOIN quotes q")
                     .noRandomAccess()
                     .expectSize()
@@ -1081,6 +1152,26 @@ public class SpliceJoinTest extends AbstractCairoTest {
                                                         Row forward scan
                                                         Frame forward scan on: t
                             """)
+                    .withBatchPlan("""
+                            -------------------------------------------------
+                            | Id | Operation              | Table | Workers |
+                            -------------------------------------------------
+                            |  0 | Projection             |       |       1 |
+                            |  1 | └─Splice Join          |       |       1 |
+                            |  2 |   ├─Table Scan         | t     |       1 |
+                            |  3 |   └─Projection         |       |       1 |
+                            |  4 |     └─Projection       |       |       1 |
+                            |  5 |       └─Group By       |       |       1 |
+                            |  6 |         └─Limit        |       |       1 |
+                            |  7 |           └─Table Scan | t     |       1 |
+                            -------------------------------------------------
+
+                              0 - columns: [t.l, x.r, x.k]
+                              3 - columns: [r, k]
+                              4 - columns: [r, 42 AS k]
+                              5 - values: [min(ts) AS r]
+                              6 - limit: 1
+                            """)
                     .returns("""
                             l	r	k
                             1	2024-01-01T00:00:00.000000Z	42
@@ -1125,6 +1216,7 @@ public class SpliceJoinTest extends AbstractCairoTest {
 
     @Test
     public void testValidationOrderAndFailureOwnership() throws Exception {
+        Overrides.assumeLegacyEngine("tests legacy SqlCodeGenerator splice join validation order, random-access, and full-fat rejections");
         assertMemoryLeak(() -> {
             registerSources(engine.getFunctionFactoryCache());
             try {

@@ -53,6 +53,8 @@ public class ScalarSubqueryWhereClauseReentryTest extends AbstractCairoTest {
                     """)
                     .withPlanContaining("Index forward scan on: sym")
                     .withPlanNotContaining("Async Filter", "Async JIT Filter")
+                    .withBatchPlanContaining("Index Scan", "keys: sym = 'a'", "intervals: ts >= (subquery #2)")
+                    .withBatchPlanNotContaining("Frame Scan")
                     .timestamp("ts")
                     .returns(EXPECTED);
         });
@@ -71,6 +73,8 @@ public class ScalarSubqueryWhereClauseReentryTest extends AbstractCairoTest {
                     """)
                     .withPlanContaining("Index forward scan on: sym")
                     .withPlanNotContaining("Async Filter", "Async JIT Filter")
+                    .withBatchPlanContaining("Index Scan", "keys: sym = 'a'", "intervals: ts >= (subquery #1)")
+                    .withBatchPlanNotContaining("Frame Scan")
                     .timestamp("ts")
                     .returns(EXPECTED);
 
@@ -83,6 +87,8 @@ public class ScalarSubqueryWhereClauseReentryTest extends AbstractCairoTest {
                     """)
                     .withPlanContaining("Index forward scan on: sym")
                     .withPlanNotContaining("Async Filter", "Async JIT Filter")
+                    .withBatchPlanContaining("Index Scan", "keys: sym = 'a'", "intervals: ts >= (subquery #1)")
+                    .withBatchPlanNotContaining("Frame Scan")
                     .timestamp("ts")
                     .returns(EXPECTED);
         });

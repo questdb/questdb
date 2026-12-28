@@ -38,8 +38,8 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.batch.BatchOperator;
 import io.questdb.griffin.batch.LiveViewFrameScan;
 import io.questdb.griffin.batch.LiveViewInputProjection;
-import io.questdb.griffin.batch.LiveViewWindowKernels;
-import io.questdb.griffin.batch.WindowAccumulatorGroup;
+import io.questdb.griffin.batch.window.LiveViewWindowKernels;
+import io.questdb.griffin.batch.window.WindowAccumulatorGroup;
 import io.questdb.griffin.engine.functions.window.LiveViewWindowFunctionPlan;
 import io.questdb.griffin.engine.window.WindowFunction;
 import io.questdb.std.IntList;
@@ -157,7 +157,13 @@ public final class BatchLiveViewWindowFactory extends AbstractRecordCursorFactor
         if (opened) {
             CairoException.rethrowCleanupFailure(resetState(null));
         }
-        return getIncrementalCursor(openAppliedInput(LiveViewCompiledPlan.of(this, 0), context, Numbers.LONG_NULL, Long.MAX_VALUE), context);
+        window.setResetOnClose(this);
+        try {
+            return getIncrementalCursor(openAppliedInput(LiveViewCompiledPlan.of(this, 0), context, Numbers.LONG_NULL, Long.MAX_VALUE), context);
+        } catch (Throwable th) {
+            window.setResetOnClose(null);
+            throw th;
+        }
     }
 
     public RecordCursor openAppliedInput(LiveViewCompiledPlan plan, SqlExecutionContext context, long lo, long hi) throws SqlException {
@@ -357,11 +363,17 @@ public final class BatchLiveViewWindowFactory extends AbstractRecordCursorFactor
         }
     }
 
-    private @Nullable Throwable resetState(@Nullable Throwable failure) {
+    @Nullable Throwable resetState(@Nullable Throwable failure) {
         opened = false;
         for (int i = 0; i < functions.size(); i++) {
+            final WindowFunction function = functions.getQuick(i);
             try {
-                functions.getQuick(i).reset();
+                function.reset();
+            } catch (Throwable th) {
+                failure = Misc.foldCleanupFailure(failure, th);
+            }
+            try {
+                function.setMemoryTracker(null);
             } catch (Throwable th) {
                 failure = Misc.foldCleanupFailure(failure, th);
             }

@@ -30,12 +30,11 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.arr.DirectArray;
 import io.questdb.cairo.sql.Function;
-import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.batch.ColumnView;
-import io.questdb.griffin.batch.NativeProgramWriter;
+import io.questdb.griffin.batch.expr.NativeProgramWriter;
 import io.questdb.griffin.batch.ResultBatch;
 import io.questdb.griffin.batch.kernel.NativeExpressions;
 import io.questdb.griffin.engine.functions.PolicyTextFunctionFactory;
@@ -48,10 +47,8 @@ import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 import io.questdb.std.Unsafe;
-import io.questdb.std.bytes.DirectByteSink;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8String;
-import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.griffin.engine.TestBinarySequence;
 import io.questdb.test.tools.TestUtils;
@@ -272,6 +269,48 @@ public class NativeTextExpressionTest extends AbstractCairoTest {
             execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '1970-01-01'");
             for (String projection : PROJECTIONS) {
                 compare(projection);
+            }
+        });
+    }
+
+    /**
+     * A VARCHAR equals a STRING of the execution or of the row when its bytes spell the characters, UTF-8 or not, and a
+     * constant or an element of a list when it has the bytes of its UTF-8.
+     */
+    @Test
+    public void testEqualCharactersOfOtherBytes() throws Exception {
+        final byte[][] varchars = {
+                {'A'}, {(byte) 0xC1, (byte) 0x81}, {(byte) 0xE0, (byte) 0x81, (byte) 0x81}, {(byte) 0xED, (byte) 0xA0, (byte) 0x80},
+                {'?'}, {(byte) 0xFF}, {(byte) 0xC3, (byte) 0xA9}, {},
+                {(byte) 0xF0, (byte) 0x9F, (byte) 0x98, (byte) 0x80}, {(byte) 0xED, (byte) 0xA0, (byte) 0xBD, (byte) 0xED, (byte) 0xB8, (byte) 0x80},
+                {'a', ' ', 'l', 'o', 'n', 'g', 'e', 'r', ' ', 't', 'e', 'x', 't', ' ', (byte) 0xC1, (byte) 0x81},
+                {'a', ' ', 'l', 'o', 'n', 'g', 'e', 'r', ' ', 't', 'e', 'x', 't', ' ', 'A'}
+        };
+        final String[] strings = {"A", "\ud800", "?", "\u00e9", "", "\ud83d\ude00", "\ud83d", "a longer text A", null};
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (v VARCHAR, s STRING, y SYMBOL)");
+            try (TableWriter writer = getWriter("t")) {
+                for (int i = 0; i <= varchars.length; i++) {
+                    for (String string : strings) {
+                        final TableWriter.Row row = writer.newRow();
+                        row.putVarchar(0, i < varchars.length ? varcharOf(varchars[i]) : null);
+                        row.putStr(1, string);
+                        row.putSym(2, string);
+                        row.append();
+                    }
+                }
+                writer.commit();
+            }
+            compare("t", "v, s, y", "v = s, s <> v, v = 'A', v <> 'a longer text A', s = '?', v IN ('A', '\u00e9'), v = '\ud800', v <> '\ud800', s = '\ud800'");
+            for (String string : strings) {
+                bindVariableService.clear();
+                bindVariableService.setStr(0, string);
+                compare("t", "v, s, y", "v = $1, $1 <> v, v IN ($1, 'b'), CASE WHEN s = '?' THEN v ELSE 'x' END = $1");
+            }
+            for (byte[] varchar : varchars) {
+                bindVariableService.clear();
+                bindVariableService.setVarchar(0, varcharOf(varchar));
+                compare("t", "v, s, y", "s = $1, $1 <> s, v = $1, y = $1, $1 <> y");
             }
         });
     }
@@ -549,6 +588,7 @@ public class NativeTextExpressionTest extends AbstractCairoTest {
                 final long allocator = Unsafe.getNativeAllocator(MemoryTag.NATIVE_DEFAULT);
                 final long program = NativeExpressions.createProgram(allocator, writer.program(), writer.size());
                 long state = 0;
+                final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
                 sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
                 try (RecordCursorFactory factory = select("SELECT v FROM t");
                      RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
@@ -561,14 +601,15 @@ public class NativeTextExpressionTest extends AbstractCairoTest {
                     for (int i = 0; i < rows; i++) {
                         texts.add(NativeExpressionComparison.read(batch.peekRow(i), 0, ColumnType.VARCHAR));
                     }
-                    final long desc = Unsafe.malloc(NativeExpressions.COLUMN_DESC_SIZE, MemoryTag.NATIVE_DEFAULT);
+                    // the list is a prefix of the column, whose descriptor starts that of the slot
+                    final long desc = Unsafe.calloc(NativeExpressions.SLOT_DESC_SIZE, MemoryTag.NATIVE_DEFAULT);
                     try {
-                        // the list is a prefix of the column, which the state copies
                         for (int count : new int[]{0, 1, 40, rows}) {
                             final ColumnView view = batch.denseColumn(0);
                             Assert.assertNotNull(view);
                             NativeExpressionComparison.describe(desc, view, ColumnType.VARCHAR);
-                            NativeExpressions.setBindList(state, 0, desc, count);
+                            Unsafe.putLong(desc + NativeExpressions.SLOT_DESC_COUNT_OFFSET, count);
+                            NativeExpressions.bind(state, desc, 1);
                             NativeExpressions.open(state);
                             NativeExpressions.evaluate(state, desc, 1, rows);
                             final long data = Unsafe.getLong(NativeExpressions.outputs(state) + NativeExpressions.OUTPUT_DESC_DATA_OFFSET);
@@ -579,10 +620,10 @@ public class NativeTextExpressionTest extends AbstractCairoTest {
                             }
                         }
                     } finally {
-                        Unsafe.free(desc, NativeExpressions.COLUMN_DESC_SIZE, MemoryTag.NATIVE_DEFAULT);
+                        Unsafe.free(desc, NativeExpressions.SLOT_DESC_SIZE, MemoryTag.NATIVE_DEFAULT);
                     }
                 } finally {
-                    sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                    sqlExecutionContext.setQueryEngine(previousEngine);
                     NativeExpressions.destroyState(state);
                     NativeExpressions.destroyProgram(program);
                 }
@@ -604,12 +645,20 @@ public class NativeTextExpressionTest extends AbstractCairoTest {
                     final long allocator = Unsafe.getNativeAllocator(MemoryTag.NATIVE_DEFAULT);
                     final long program = NativeExpressions.createProgram(allocator, writer.program(), writer.size());
                     long state = 0;
-                    try (DirectByteSink field = new DirectByteSink(8, MemoryTag.NATIVE_DEFAULT)) {
+                    // the slot and its value
+                    final long slotSize = NativeExpressions.SLOT_DESC_SIZE + Integer.BYTES;
+                    final long slot = Unsafe.calloc(slotSize, MemoryTag.NATIVE_DEFAULT);
+                    final long field = slot + NativeExpressions.SLOT_DESC_SIZE;
+                    try {
+                        Unsafe.putInt(slot + NativeExpressions.COLUMN_DESC_LAYOUT_OFFSET, ColumnView.LAYOUT_FIXED);
+                        Unsafe.putInt(slot + NativeExpressions.COLUMN_DESC_TYPE_OFFSET, ColumnType.INT);
+                        Unsafe.putLong(slot + NativeExpressions.COLUMN_DESC_DATA_OFFSET, field);
+                        Unsafe.putLong(slot + NativeExpressions.COLUMN_DESC_DATA_SIZE_OFFSET, Integer.BYTES);
+                        Unsafe.putLong(slot + NativeExpressions.SLOT_DESC_COUNT_OFFSET, 1);
                         state = NativeExpressions.createState(program, allocator);
                         for (int value : new int[]{0, 1}) {
-                            field.clear();
-                            field.putInt(value);
-                            NativeExpressions.setBind(state, 0, field.ptr(), field.size());
+                            Unsafe.putInt(field, value);
+                            NativeExpressions.bind(state, slot, 1);
                             NativeExpressions.open(state);
                             Assert.assertEquals(value == 0 ? 1 : 0, NativeExpressions.errorCount(state));
                             if (value == 0) {
@@ -621,6 +670,7 @@ public class NativeTextExpressionTest extends AbstractCairoTest {
                     } finally {
                         NativeExpressions.destroyState(state);
                         NativeExpressions.destroyProgram(program);
+                        Unsafe.free(slot, slotSize, MemoryTag.NATIVE_DEFAULT);
                     }
                 }
             }
@@ -798,11 +848,145 @@ public class NativeTextExpressionTest extends AbstractCairoTest {
         row.append();
     }
 
+    @Test
+    public void testStartsWithAndDirectColumnTextEndToEnd() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE empty_txt (v VARCHAR, s STRING)");
+            execute("CREATE TABLE txt (ts TIMESTAMP, flag BOOLEAN, v VARCHAR, s STRING, b BINARY) TIMESTAMP(ts) PARTITION BY DAY");
+            try (TableWriter writer = getWriter("txt")) {
+                final String[] samples = {
+                        null, "", "a", "ab", "text", "text ", "text 9", "TEXT 9", "text 99999",
+                        "TEXT 99999", "text 89999", "caf\u00e9 long tail", "CAF\u00c9 LONG TAIL",
+                        "\ud83d\ude00text 9", "prefix_mid_suffix"
+                };
+                final TestBinarySequence bin = new TestBinarySequence();
+                for (int i = 0; i < samples.length * 4; i++) {
+                    final String text = samples[i % samples.length];
+                    final TableWriter.Row row = writer.newRow(i * 1_000_000L);
+                    row.putBool(1, i % 3 != 0);
+                    if (text != null) {
+                        row.putVarchar(2, new Utf8String(text));
+                        row.putStr(3, text);
+                        row.putBin(4, bin.of(text.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+                    }
+                    row.append();
+                }
+                writer.commit();
+            }
+
+            // 1. Direct-column LENGTH, STARTS_WITH, LIKE, ILIKE, GLOB over native VARCHAR, computed VARCHAR_SLICE,
+            //    STRING, and BINARY with WHERE filters and NULL rows.
+            final String[] queries = {
+                    "SELECT length(v), length_bytes(v), length(s), length(b) FROM txt WHERE flag",
+                    "SELECT starts_with(v, ''), starts_with(v, 'a'), starts_with(v, 'text'), starts_with(v, 'text '), starts_with(v, 'text 9'), starts_with(v, 'text 999'), starts_with(v, 'caf\u00e9') FROM txt WHERE flag",
+                    "SELECT starts_with(s, ''), starts_with(s, 'a'), starts_with(s, 'text'), starts_with(s, 'text 9'), starts_with(s, 'text 999'), starts_with(s, 'caf\u00e9') FROM txt",
+                    "SELECT v LIKE 'text 9%', v ILIKE 'text 9%', v ILIKE 'caf\u00e9%', glob(v, 'text 9*'), s LIKE 'text 9%', s ILIKE 'caf\u00e9%', glob(s, '*mid*') FROM txt WHERE flag",
+                    // Computed VARCHAR_SLICE from subquery projection feeding direct-column LENGTH/STARTS_WITH/LIKE/ILIKE/GLOB
+                    "SELECT length(v2), length_bytes(v2), starts_with(v2, 'TEXT 9'), v2 LIKE 'TEXT 9%', v2 ILIKE 'text 9%', glob(v2, 'TEXT 9*') FROM (SELECT flag, upper(v) v2 FROM txt) WHERE flag",
+            };
+            for (String sql : queries) {
+                final StringSink expected = new StringSink();
+                final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                TestUtils.printSql(engine, sqlExecutionContext, sql, expected);
+                sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+                try (RecordCursorFactory factory = select(sql)) {
+                    for (int run = 0; run < 2; run++) {
+                        final StringSink actual = new StringSink();
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            println(factory.getMetadata(), cursor, actual);
+                        }
+                        TestUtils.assertEquals(sql + " (run " + run + ")", expected, actual);
+                    }
+                } finally {
+                    sqlExecutionContext.setQueryEngine(previousEngine);
+                }
+            }
+
+            // 2. Bind variable STARTS_WITH (non-NULL, empty, NULL) reused across executions.
+            for (String sql : new String[]{"SELECT starts_with(v, $1) FROM txt WHERE flag", "SELECT starts_with(s, $1) FROM txt WHERE flag"}) {
+                for (String prefix : new String[]{"text 9", "", null, "caf\u00e9", "nomatch"}) {
+                    bindVariableService.clear();
+                    if (sql.contains("(v,")) {
+                        bindVariableService.setVarchar(0, prefix == null ? null : new Utf8String(prefix));
+                    } else {
+                        bindVariableService.setStr(0, prefix);
+                    }
+                    final StringSink expected = new StringSink();
+                    final QueryEngine previousEngine2 = sqlExecutionContext.getQueryEngine();
+                    sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                    TestUtils.printSql(engine, sqlExecutionContext, sql, expected);
+                    final StringSink actual = new StringSink();
+                    sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+                    try {
+                        TestUtils.printSql(engine, sqlExecutionContext, sql, actual);
+                    } finally {
+                        sqlExecutionContext.setQueryEngine(previousEngine2);
+                    }
+                    TestUtils.assertEquals(sql + " prefix=" + prefix, expected, actual);
+                }
+            }
+
+            // 3. H1: fallible execution-scoped arg 1 ($1::DECIMAL(18,2)::VARCHAR/STRING) on empty table,
+            //    WHERE false, CASE WHEN false, and arg-0-vs-arg-1 error precedence for VARCHAR and STRING.
+            bindVariableService.clear();
+            bindVariableService.setVarchar(0, new Utf8String("bad1"));
+            final String[] h1NoFailQueries = {
+                    "SELECT starts_with(v, ($1::DECIMAL(18, 2))::VARCHAR) FROM empty_txt",
+                    "SELECT starts_with(s, ($1::DECIMAL(18, 2))::STRING) FROM empty_txt",
+                    "SELECT starts_with(v, ($1::DECIMAL(18, 2))::VARCHAR) FROM txt WHERE false",
+                    "SELECT starts_with(s, ($1::DECIMAL(18, 2))::STRING) FROM txt WHERE false",
+                    "SELECT CASE WHEN false THEN starts_with(v, ($1::DECIMAL(18, 2))::VARCHAR) ELSE false END FROM txt",
+                    "SELECT CASE WHEN false THEN starts_with(s, ($1::DECIMAL(18, 2))::STRING) ELSE false END FROM txt",
+            };
+            for (String sql : h1NoFailQueries) {
+                final StringSink expected = new StringSink();
+                final QueryEngine previousEngine3 = sqlExecutionContext.getQueryEngine();
+                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                TestUtils.printSql(engine, sqlExecutionContext, sql, expected);
+                final StringSink actual = new StringSink();
+                sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+                try {
+                    TestUtils.printSql(engine, sqlExecutionContext, sql, actual);
+                } finally {
+                    sqlExecutionContext.setQueryEngine(previousEngine3);
+                }
+                TestUtils.assertEquals(sql, expected, actual);
+            }
+
+            for (String sql : new String[]{
+                    "SELECT starts_with((coalesce(v, '') || 'bad0')::DECIMAL(9, 2)::VARCHAR, ($1::DECIMAL(18, 2))::VARCHAR) FROM txt",
+                    "SELECT starts_with((coalesce(s, '') || 'bad0')::DECIMAL(9, 2)::STRING, ($1::DECIMAL(18, 2))::STRING) FROM txt",
+            }) {
+                final String legacyErr = runAndCaptureError(sql, QueryEngine.LEGACY);
+                final String batchErr = runAndCaptureError(sql, QueryEngine.BATCH);
+                Assert.assertNotNull(sql + " expected error", legacyErr);
+                Assert.assertTrue(sql + " expected arg-0 error, got " + legacyErr, legacyErr.contains("bad0"));
+                Assert.assertEquals(sql, legacyErr, batchErr);
+            }
+        });
+    }
+
+    private String runAndCaptureError(String sql, QueryEngine targetEngine) throws Exception {
+        final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+        sqlExecutionContext.setQueryEngine(targetEngine);
+        try (RecordCursorFactory factory = select(sql); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+            final StringSink sink = new StringSink();
+            println(factory.getMetadata(), cursor, sink);
+            return null;
+        } catch (Throwable th) {
+            return th.getClass().getName() + ": " + th.getMessage();
+        } finally {
+            sqlExecutionContext.setQueryEngine(previousEngine);
+        }
+    }
+
     /** Evaluates the program of {@code writer} over the first batch of {@code sql}, whose columns are its inputs. */
     private static void evaluateProgram(NativeProgramWriter writer, String sql, Evaluated evaluated) throws Exception {
         final long allocator = Unsafe.getNativeAllocator(MemoryTag.NATIVE_DEFAULT);
         final long program = NativeExpressions.createProgram(allocator, writer.program(), writer.size());
         long state = 0;
+        final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
         sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
         try (RecordCursorFactory factory = select(sql); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
             state = NativeExpressions.createState(program, allocator);
@@ -825,7 +1009,7 @@ public class NativeTextExpressionTest extends AbstractCairoTest {
                 Unsafe.free(descs, (long) columnCount * NativeExpressions.COLUMN_DESC_SIZE, MemoryTag.NATIVE_DEFAULT);
             }
         } finally {
-            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+            sqlExecutionContext.setQueryEngine(previousEngine);
             NativeExpressions.destroyState(state);
             NativeExpressions.destroyProgram(program);
         }
@@ -842,6 +1026,15 @@ public class NativeTextExpressionTest extends AbstractCairoTest {
             case ColumnType.DOUBLE -> Double.toString(value.getDouble(null));
             default -> throw new AssertionError(ColumnType.nameOf(type));
         };
+    }
+
+    /** The VARCHAR of {@code bytes}, which may be no UTF-8. */
+    private static Utf8String varcharOf(byte[] bytes) {
+        boolean isAscii = true;
+        for (byte b : bytes) {
+            isAscii &= b >= 0;
+        }
+        return new Utf8String(bytes, isAscii);
     }
 
     @FunctionalInterface

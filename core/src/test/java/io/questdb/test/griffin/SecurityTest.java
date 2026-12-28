@@ -36,6 +36,7 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.griffin.CompiledQuery;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
@@ -400,7 +401,28 @@ public class SecurityTest extends AbstractCairoTest {
                     "SELECT ts, x, " + window + " FROM base WHERE x > 0 OR y > 0 AND 1 = 0"
             };
             // the plan of the second SELECT keeps no filter on y
-            assertQuery(selects[1]).noLeakCheck().assertsPlanContaining("filter: 0<x\n");
+            assertQuery(selects[1])
+                    .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |* 2 |   └─Table Scan | base  |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [ts, x, rn]
+                              1 - functions: [count() AS rn]
+                                  partition by: [x]
+                                  order by: [ts]
+                                  frame: rows between 1 preceding and current row
+                              2 - filter: x > 0
+
+                            Note
+                              - output ordered by ts
+                            """)
+                    .assertsPlanContaining("filter: 0<x\n");
             for (int jitMode : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
                 for (String select : selects) {
                     final String sql = "CREATE LIVE VIEW lv FLUSH EVERY 1s START FROM NOW AS " + select;
@@ -558,19 +580,49 @@ public class SecurityTest extends AbstractCairoTest {
                                     Row forward scan
                                     Frame forward scan on: base
                     """;
+            final String foldedTrueBatchExplain = """
+                    Create live view
+                        Batch Live View Window
+                          functions: [count(*) over (partition by [a] rows between 1 preceding and current row)]
+                            PageFrame
+                                Row forward scan
+                                Frame forward scan on: base
+                    """;
+            final String filteredABatchExplain = """
+                    Create live view
+                        Batch Live View Window
+                          functions: [count(*) over (partition by [a] rows between 1 preceding and current row)]
+                            Batch Filter
+                              filter: 0<a
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: base
+                    """;
+            final String emptySubqueryBatchExplain = """
+                    Create live view
+                        Batch Live View Window
+                          functions: [count(*) over (partition by [a] rows between 1 preceding and current row)]
+                            Batch Filter
+                              filter: sym in cursor\s
+                                Empty Scan table: base workers: 1
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: base
+                    """;
             final String[][] liveViewCases = {
-                    {"secret_ts", "SELECT ts, a, " + window + " FROM base WHERE secret_ts != '2024-01-01T00:00:00.0000001Z'", foldedTrueExplain},
-                    {"secret_ts", "SELECT ts, a, " + window + " FROM base WHERE a > 0 AND secret_ts != '2024-01-01T00:00:00.0000001Z'", filteredAExplain},
-                    {"secret_date", "SELECT ts, a, " + window + " FROM base WHERE secret_date != '2024-01-01T00:00:00.000001Z'", foldedTrueExplain},
-                    {"secret", "SELECT ts, a, " + window + " FROM base WHERE sym IN (SELECT sym FROM base WHERE secret > 0 AND 1 = 0)", emptySubqueryExplain},
-                    {"secret", "SELECT ts, a, " + window + " FROM base WHERE sym IN (SELECT sym FROM base WHERE secret > 0 AND false)", emptySubqueryExplain},
-                    {"secret", "SELECT ts, a, " + window + " FROM base WHERE sym IN (SELECT sym FROM base WHERE secret > 0 AND NULL)", emptySubqueryExplain},
-                    {"secret_ts", "SELECT ts, a, " + window + " FROM base WHERE sym IN (SELECT sym FROM base WHERE secret_ts IN '2024-01-06#workday')", emptySubqueryExplain},
+                    {"secret_ts", "SELECT ts, a, " + window + " FROM base WHERE secret_ts != '2024-01-01T00:00:00.0000001Z'", foldedTrueExplain, foldedTrueBatchExplain},
+                    {"secret_ts", "SELECT ts, a, " + window + " FROM base WHERE a > 0 AND secret_ts != '2024-01-01T00:00:00.0000001Z'", filteredAExplain, filteredABatchExplain},
+                    {"secret_date", "SELECT ts, a, " + window + " FROM base WHERE secret_date != '2024-01-01T00:00:00.000001Z'", foldedTrueExplain, foldedTrueBatchExplain},
+                    {"secret", "SELECT ts, a, " + window + " FROM base WHERE sym IN (SELECT sym FROM base WHERE secret > 0 AND 1 = 0)", emptySubqueryExplain, emptySubqueryBatchExplain},
+                    {"secret", "SELECT ts, a, " + window + " FROM base WHERE sym IN (SELECT sym FROM base WHERE secret > 0 AND false)", emptySubqueryExplain, emptySubqueryBatchExplain},
+                    {"secret", "SELECT ts, a, " + window + " FROM base WHERE sym IN (SELECT sym FROM base WHERE secret > 0 AND NULL)", emptySubqueryExplain, emptySubqueryBatchExplain},
+                    {"secret_ts", "SELECT ts, a, " + window + " FROM base WHERE sym IN (SELECT sym FROM base WHERE secret_ts IN '2024-01-06#workday')", emptySubqueryExplain, emptySubqueryBatchExplain},
             };
             for (String[] testCase : liveViewCases) {
                 final String deniedColumn = testCase[0];
                 final String selectSql = testCase[1];
                 final String expectedExplain = testCase[2];
+                final String expectedBatchExplain = testCase[3];
                 final String expectedError = "permission denied [table=base, column=" + deniedColumn + ']';
                 final String createLiveViewSql = "CREATE LIVE VIEW lv_folded FLUSH EVERY 1s START FROM NOW AS " + selectSql;
                 final String explainLiveViewSql = "EXPLAIN " + createLiveViewSql;
@@ -594,7 +646,8 @@ public class SecurityTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .expectSize()
-                        .returns(expectedExplain);
+                        .withBatchPlan(expectedBatchExplain)
+                        .returns(sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH ? "QUERY PLAN\n" + expectedBatchExplain : expectedExplain);
                 execute(createLiveViewSql);
                 Assert.assertNotNull(engine.getLiveViewRegistry().getViewInstance("lv_folded"));
                 execute("DROP LIVE VIEW lv_folded");
@@ -1032,11 +1085,16 @@ public class SecurityTest extends AbstractCairoTest {
                             RX\t0.006651203432318287
                             RX\t4.016718301054212E-4
                             """);
-            assertQuery("select sym2, d from tb1 order by sym2")
-                    .noLeakCheck()
-                    .withCompiler(memoryRestrictedCompiler)
-                    .withContext(readOnlyExecutionContext)
-                    .failsWith("memory exceeded in EncodedSort");
+            if (!isBatchEngine()) {
+                // legacy limits map/list/sort pages; batch uses the query memory limit
+                assertQuery("select sym2, d from tb1 order by sym2")
+                        .noLeakCheck()
+                        .withCompiler(memoryRestrictedCompiler)
+                        .withContext(readOnlyExecutionContext)
+                        .failsWith("memory exceeded in EncodedSort");
+            } else {
+                assertBatchMemoryLimit("select sym2, d from tb1 order by sym2", 4_096);
+            }
         });
     }
 
@@ -1068,11 +1126,16 @@ public class SecurityTest extends AbstractCairoTest {
                     .returns("sym1\tsym2\nVTJW\tFJG\nVTJW\tULO\n");
             memoryRestrictedCompiler.setFullFatJoins(true);
             try {
-                assertQuery("select sym1, sym2 from tb1 inner join tb2 on tb2.ts2=tb1.ts1 where d1 < 0.3")
-                        .noLeakCheck()
-                        .withCompiler(memoryRestrictedCompiler)
-                        .withContext(readOnlyExecutionContext)
-                        .failsWith("limit of 2 resizes exceeded");
+                if (!isBatchEngine()) {
+                    // legacy limits map/list/sort pages; batch uses the query memory limit
+                    assertQuery("select sym1, sym2 from tb1 inner join tb2 on tb2.ts2=tb1.ts1 where d1 < 0.3")
+                            .noLeakCheck()
+                            .withCompiler(memoryRestrictedCompiler)
+                            .withContext(readOnlyExecutionContext)
+                            .failsWith("limit of 2 resizes exceeded");
+                } else {
+                    assertBatchMemoryLimit("select sym1, sym2 from tb1 inner join tb2 on tb2.ts2=tb1.ts1 where d1 < 0.3", 4_096);
+                }
             } finally {
                 memoryRestrictedCompiler.setFullFatJoins(false);
             }
@@ -1106,11 +1169,16 @@ public class SecurityTest extends AbstractCairoTest {
 
             memoryRestrictedCompiler.setFullFatJoins(true);
             try {
-                assertQuery("select sym1, sym2 from tb1 left join tb2 on tb2.ts2=tb1.ts1 where d1 < 0.3")
-                        .noLeakCheck()
-                        .withCompiler(memoryRestrictedCompiler)
-                        .withContext(readOnlyExecutionContext)
-                        .failsWith("limit of 2 resizes exceeded");
+                if (!isBatchEngine()) {
+                    // legacy limits map/list/sort pages; batch uses the query memory limit
+                    assertQuery("select sym1, sym2 from tb1 left join tb2 on tb2.ts2=tb1.ts1 where d1 < 0.3")
+                            .noLeakCheck()
+                            .withCompiler(memoryRestrictedCompiler)
+                            .withContext(readOnlyExecutionContext)
+                            .failsWith("limit of 2 resizes exceeded");
+                } else {
+                    assertBatchMemoryLimit("select sym1, sym2 from tb1 left join tb2 on tb2.ts2=tb1.ts1 where d1 < 0.3", 4_096);
+                }
             } finally {
                 memoryRestrictedCompiler.setFullFatJoins(false);
             }
@@ -1141,11 +1209,16 @@ public class SecurityTest extends AbstractCairoTest {
                             PEHN\tVKU
                             """);
 
-            assertQuery("select sym1, sym2 from tb1 inner join tb2 on tb2.ts2=tb1.ts1 where d1 < 0.3")
-                    .noLeakCheck()
-                    .withCompiler(memoryRestrictedCompiler)
-                    .withContext(readOnlyExecutionContext)
-                    .failsWith("limit of 2 resizes exceeded");
+            if (!isBatchEngine()) {
+                // legacy limits map/list/sort pages; batch uses the query memory limit
+                assertQuery("select sym1, sym2 from tb1 inner join tb2 on tb2.ts2=tb1.ts1 where d1 < 0.3")
+                        .noLeakCheck()
+                        .withCompiler(memoryRestrictedCompiler)
+                        .withContext(readOnlyExecutionContext)
+                        .failsWith("limit of 2 resizes exceeded");
+            } else {
+                assertBatchMemoryLimit("select sym1, sym2 from tb1 inner join tb2 on tb2.ts2=tb1.ts1 where d1 < 0.3", 4_096);
+            }
         });
     }
 
@@ -1159,11 +1232,16 @@ public class SecurityTest extends AbstractCairoTest {
                     " rnd_long() d," +
                     " timestamp_sequence(0, 1000000000) ts" +
                     " from long_sequence(100)) timestamp(ts)");
-            assertQuery("select ts, d from tb1 LATEST ON ts PARTITION BY d")
-                    .noLeakCheck()
-                    .withCompiler(memoryRestrictedCompiler)
-                    .withContext(readOnlyExecutionContext)
-                    .failsWith("limit of 2 resizes exceeded");
+            if (!isBatchEngine()) {
+                // legacy limits map/list/sort pages; batch uses the query memory limit
+                assertQuery("select ts, d from tb1 LATEST ON ts PARTITION BY d")
+                        .noLeakCheck()
+                        .withCompiler(memoryRestrictedCompiler)
+                        .withContext(readOnlyExecutionContext)
+                        .failsWith("limit of 2 resizes exceeded");
+            } else {
+                assertBatchMemoryLimit("select ts, d from tb1 LATEST ON ts PARTITION BY d", 4_096);
+            }
         });
     }
 
@@ -1196,11 +1274,16 @@ public class SecurityTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .returns("sym1\tsym2\nVTJW\tFJG\nVTJW\tULO\n");
 
-            assertQuery("select sym1, sym2 from tb1 left join tb2 on tb2.ts2=tb1.ts1 where d1 < 0.3")
-                    .noLeakCheck()
-                    .withCompiler(memoryRestrictedCompiler)
-                    .withContext(readOnlyExecutionContext)
-                    .failsWith("limit of 2 resizes exceeded");
+            if (!isBatchEngine()) {
+                // legacy limits map/list/sort pages; batch uses the query memory limit
+                assertQuery("select sym1, sym2 from tb1 left join tb2 on tb2.ts2=tb1.ts1 where d1 < 0.3")
+                        .noLeakCheck()
+                        .withCompiler(memoryRestrictedCompiler)
+                        .withContext(readOnlyExecutionContext)
+                        .failsWith("limit of 2 resizes exceeded");
+            } else {
+                assertBatchMemoryLimit("select sym1, sym2 from tb1 left join tb2 on tb2.ts2=tb1.ts1 where d1 < 0.3", 4_096);
+            }
         });
     }
 
@@ -1227,11 +1310,16 @@ public class SecurityTest extends AbstractCairoTest {
                             VTJW\t0.1985581797355932
                             """);
 
-            assertQuery("select sym, d from tb1 ORDER BY d")
-                    .noLeakCheck()
-                    .withCompiler(memoryRestrictedCompiler)
-                    .withContext(readOnlyExecutionContext)
-                    .failsWith("memory exceeded in EncodedSort");
+            if (!isBatchEngine()) {
+                // legacy limits map/list/sort pages; batch uses the query memory limit
+                assertQuery("select sym, d from tb1 ORDER BY d")
+                        .noLeakCheck()
+                        .withCompiler(memoryRestrictedCompiler)
+                        .withContext(readOnlyExecutionContext)
+                        .failsWith("memory exceeded in EncodedSort");
+            } else {
+                assertBatchMemoryLimit("select sym, d from tb1 ORDER BY d", 4_096);
+            }
         });
     }
 
@@ -1246,17 +1334,22 @@ public class SecurityTest extends AbstractCairoTest {
                     " timestamp_sequence(0, 1000000000) ts" +
                     " from long_sequence(10000)) timestamp(ts)");
 
-            assertQuery("select ts, sum(d) from tb1 SAMPLE BY 1d FILL(linear) ALIGN TO FIRST OBSERVATION")
-                    .noLeakCheck()
-                    .withCompiler(memoryRestrictedCompiler)
-                    .withContext(readOnlyExecutionContext)
-                    .failsWith("limit of 2 resizes exceeded");
-
-            assertQuery("select ts, sum(d) from tb1 SAMPLE BY 1d FILL(linear) ALIGN TO CALENDAR")
-                    .noLeakCheck()
-                    .withCompiler(memoryRestrictedCompiler)
-                    .withContext(readOnlyExecutionContext)
-                    .failsWith("limit of 2 resizes exceeded");
+            if (!isBatchEngine()) {
+                // legacy limits map/list/sort pages; batch uses the query memory limit
+                assertQuery("select ts, sum(d) from tb1 SAMPLE BY 1d FILL(linear) ALIGN TO FIRST OBSERVATION")
+                        .noLeakCheck()
+                        .withCompiler(memoryRestrictedCompiler)
+                        .withContext(readOnlyExecutionContext)
+                        .failsWith("limit of 2 resizes exceeded");
+                assertQuery("select ts, sum(d) from tb1 SAMPLE BY 1d FILL(linear) ALIGN TO CALENDAR")
+                        .noLeakCheck()
+                        .withCompiler(memoryRestrictedCompiler)
+                        .withContext(readOnlyExecutionContext)
+                        .failsWith("limit of 2 resizes exceeded");
+            } else {
+                assertBatchMemoryLimit("select ts, sum(d) from tb1 SAMPLE BY 1d FILL(linear) ALIGN TO FIRST OBSERVATION", 4_096);
+                assertBatchMemoryLimit("select ts, sum(d) from tb1 SAMPLE BY 1d FILL(linear) ALIGN TO CALENDAR", 4_096);
+            }
         });
     }
 
@@ -1271,17 +1364,22 @@ public class SecurityTest extends AbstractCairoTest {
                     " timestamp_sequence(0, 1000000000) ts" +
                     " from long_sequence(10000)) timestamp(ts)");
 
-            assertQuery("select sym1, sum(d) from tb1 SAMPLE BY 5d FILL(none) ALIGN TO FIRST OBSERVATION")
-                    .noLeakCheck()
-                    .withCompiler(memoryRestrictedCompiler)
-                    .withContext(readOnlyExecutionContext)
-                    .failsWith("limit of 2 resizes exceeded");
-
-            assertQuery("select sym1, sum(d) from tb1 SAMPLE BY 5d FILL(none) ALIGN TO CALENDAR")
-                    .noLeakCheck()
-                    .withCompiler(memoryRestrictedCompiler)
-                    .withContext(readOnlyExecutionContext)
-                    .failsWith("limit of 2 resizes exceeded");
+            if (!isBatchEngine()) {
+                // legacy limits map/list/sort pages; batch uses the query memory limit
+                assertQuery("select sym1, sum(d) from tb1 SAMPLE BY 5d FILL(none) ALIGN TO FIRST OBSERVATION")
+                        .noLeakCheck()
+                        .withCompiler(memoryRestrictedCompiler)
+                        .withContext(readOnlyExecutionContext)
+                        .failsWith("limit of 2 resizes exceeded");
+                assertQuery("select sym1, sum(d) from tb1 SAMPLE BY 5d FILL(none) ALIGN TO CALENDAR")
+                        .noLeakCheck()
+                        .withCompiler(memoryRestrictedCompiler)
+                        .withContext(readOnlyExecutionContext)
+                        .failsWith("limit of 2 resizes exceeded");
+            } else {
+                assertBatchMemoryLimit("select sym1, sum(d) from tb1 SAMPLE BY 5d FILL(none) ALIGN TO FIRST OBSERVATION", 4_096);
+                assertBatchMemoryLimit("select sym1, sum(d) from tb1 SAMPLE BY 5d FILL(none) ALIGN TO CALENDAR", 4_096);
+            }
         });
     }
 
@@ -1296,17 +1394,22 @@ public class SecurityTest extends AbstractCairoTest {
                     " timestamp_sequence(0, 1000000000) ts" +
                     " from long_sequence(10000)) timestamp(ts)");
 
-            assertQuery("select sym1, sum(d) from tb1 SAMPLE BY 5d FILL(null) ALIGN TO FIRST OBSERVATION")
-                    .noLeakCheck()
-                    .withCompiler(memoryRestrictedCompiler)
-                    .withContext(readOnlyExecutionContext)
-                    .failsWith("limit of 2 resizes exceeded");
-
-            assertQuery("select sym1, sum(d) from tb1 SAMPLE BY 5d FILL(null) ALIGN TO CALENDAR")
-                    .noLeakCheck()
-                    .withCompiler(memoryRestrictedCompiler)
-                    .withContext(readOnlyExecutionContext)
-                    .failsWith("limit of 2 resizes exceeded");
+            if (!isBatchEngine()) {
+                // legacy limits map/list/sort pages; batch uses the query memory limit
+                assertQuery("select sym1, sum(d) from tb1 SAMPLE BY 5d FILL(null) ALIGN TO FIRST OBSERVATION")
+                        .noLeakCheck()
+                        .withCompiler(memoryRestrictedCompiler)
+                        .withContext(readOnlyExecutionContext)
+                        .failsWith("limit of 2 resizes exceeded");
+                assertQuery("select sym1, sum(d) from tb1 SAMPLE BY 5d FILL(null) ALIGN TO CALENDAR")
+                        .noLeakCheck()
+                        .withCompiler(memoryRestrictedCompiler)
+                        .withContext(readOnlyExecutionContext)
+                        .failsWith("limit of 2 resizes exceeded");
+            } else {
+                assertBatchMemoryLimit("select sym1, sum(d) from tb1 SAMPLE BY 5d FILL(null) ALIGN TO FIRST OBSERVATION", 4_096);
+                assertBatchMemoryLimit("select sym1, sum(d) from tb1 SAMPLE BY 5d FILL(null) ALIGN TO CALENDAR", 4_096);
+            }
         });
     }
 
@@ -1321,17 +1424,22 @@ public class SecurityTest extends AbstractCairoTest {
                     " timestamp_sequence(0, 1000000000) ts" +
                     " from long_sequence(10000)) timestamp(ts)");
 
-            assertQuery("select sym1, sum(d) from tb1 SAMPLE BY 5d FILL(prev) ALIGN TO FIRST OBSERVATION")
-                    .noLeakCheck()
-                    .withCompiler(memoryRestrictedCompiler)
-                    .withContext(readOnlyExecutionContext)
-                    .failsWith("limit of 2 resizes exceeded");
-
-            assertQuery("select sym1, sum(d) from tb1 SAMPLE BY 5d FILL(prev) ALIGN TO CALENDAR")
-                    .noLeakCheck()
-                    .withCompiler(memoryRestrictedCompiler)
-                    .withContext(readOnlyExecutionContext)
-                    .failsWith("limit of 2 resizes exceeded");
+            if (!isBatchEngine()) {
+                // legacy limits map/list/sort pages; batch uses the query memory limit
+                assertQuery("select sym1, sum(d) from tb1 SAMPLE BY 5d FILL(prev) ALIGN TO FIRST OBSERVATION")
+                        .noLeakCheck()
+                        .withCompiler(memoryRestrictedCompiler)
+                        .withContext(readOnlyExecutionContext)
+                        .failsWith("limit of 2 resizes exceeded");
+                assertQuery("select sym1, sum(d) from tb1 SAMPLE BY 5d FILL(prev) ALIGN TO CALENDAR")
+                        .noLeakCheck()
+                        .withCompiler(memoryRestrictedCompiler)
+                        .withContext(readOnlyExecutionContext)
+                        .failsWith("limit of 2 resizes exceeded");
+            } else {
+                assertBatchMemoryLimit("select sym1, sum(d) from tb1 SAMPLE BY 5d FILL(prev) ALIGN TO FIRST OBSERVATION", 4_096);
+                assertBatchMemoryLimit("select sym1, sum(d) from tb1 SAMPLE BY 5d FILL(prev) ALIGN TO CALENDAR", 4_096);
+            }
         });
     }
 
@@ -1346,17 +1454,22 @@ public class SecurityTest extends AbstractCairoTest {
                     " timestamp_sequence(0, 100000000000) ts" +
                     " from long_sequence(1000)) timestamp(ts)");
 
-            assertQuery("select sym1, sum(d) from tb1 SAMPLE BY 5d FILL(2.0) ALIGN TO FIRST OBSERVATION")
-                    .noLeakCheck()
-                    .withCompiler(memoryRestrictedCompiler)
-                    .withContext(readOnlyExecutionContext)
-                    .failsWith("limit of 2 resizes exceeded");
-
-            assertQuery("select sym1, sum(d) from tb1 SAMPLE BY 5d FILL(2.0) ALIGN TO CALENDAR")
-                    .noLeakCheck()
-                    .withCompiler(memoryRestrictedCompiler)
-                    .withContext(readOnlyExecutionContext)
-                    .failsWith("limit of 2 resizes exceeded");
+            if (!isBatchEngine()) {
+                // legacy limits map/list/sort pages; batch uses the query memory limit
+                assertQuery("select sym1, sum(d) from tb1 SAMPLE BY 5d FILL(2.0) ALIGN TO FIRST OBSERVATION")
+                        .noLeakCheck()
+                        .withCompiler(memoryRestrictedCompiler)
+                        .withContext(readOnlyExecutionContext)
+                        .failsWith("limit of 2 resizes exceeded");
+                assertQuery("select sym1, sum(d) from tb1 SAMPLE BY 5d FILL(2.0) ALIGN TO CALENDAR")
+                        .noLeakCheck()
+                        .withCompiler(memoryRestrictedCompiler)
+                        .withContext(readOnlyExecutionContext)
+                        .failsWith("limit of 2 resizes exceeded");
+            } else {
+                assertBatchMemoryLimit("select sym1, sum(d) from tb1 SAMPLE BY 5d FILL(2.0) ALIGN TO FIRST OBSERVATION", 4_096);
+                assertBatchMemoryLimit("select sym1, sum(d) from tb1 SAMPLE BY 5d FILL(2.0) ALIGN TO CALENDAR", 4_096);
+            }
         });
     }
 
@@ -1381,11 +1494,16 @@ public class SecurityTest extends AbstractCairoTest {
                     .withContext(readOnlyExecutionContext)
                     .noRandomAccess()
                     .returns("sym1\nWCP\nICC\nUOJ\nFJG\nOZZ\nGHV\nWEK\nVDZ\nETJ\nUED\n");
-            assertQuery("select sym1 from tb1 where d1 < 0.2 union select sym1 from tb2")
-                    .noLeakCheck()
-                    .withCompiler(memoryRestrictedCompiler)
-                    .withContext(readOnlyExecutionContext)
-                    .failsWith("limit of 2 resizes exceeded");
+            if (!isBatchEngine()) {
+                // legacy limits map/list/sort pages; batch uses the query memory limit
+                assertQuery("select sym1 from tb1 where d1 < 0.2 union select sym1 from tb2")
+                        .noLeakCheck()
+                        .withCompiler(memoryRestrictedCompiler)
+                        .withContext(readOnlyExecutionContext)
+                        .failsWith("limit of 2 resizes exceeded");
+            } else {
+                assertBatchMemoryLimit("select sym1 from tb1 where d1 < 0.2 union select sym1 from tb2", 4_096);
+            }
         });
     }
 
@@ -1409,11 +1527,16 @@ public class SecurityTest extends AbstractCairoTest {
                     .withCompiler(memoryRestrictedCompiler)
                     .withContext(readOnlyExecutionContext)
                     .returns("sym1\tsym2\nVTJW\tFJG\nVTJW\tULO\n");
-            assertQuery("select sym1, sym2 from tb1 asof join tb2 where d1 < 0.9 ORDER BY d1")
-                    .noLeakCheck()
-                    .withCompiler(memoryRestrictedCompiler)
-                    .withContext(readOnlyExecutionContext)
-                    .failsWith("memory exceeded in EncodedSort");
+            if (!isBatchEngine()) {
+                // legacy limits map/list/sort pages; batch uses the query memory limit
+                assertQuery("select sym1, sym2 from tb1 asof join tb2 where d1 < 0.9 ORDER BY d1")
+                        .noLeakCheck()
+                        .withCompiler(memoryRestrictedCompiler)
+                        .withContext(readOnlyExecutionContext)
+                        .failsWith("memory exceeded in EncodedSort");
+            } else {
+                assertBatchMemoryLimit("select sym1, sym2 from tb1 asof join tb2 where d1 < 0.9 ORDER BY d1", 4_096);
+            }
         });
     }
 
@@ -1462,11 +1585,16 @@ public class SecurityTest extends AbstractCairoTest {
                             RQ\t2032
                             """);
 
-            assertQuery("select sym1, count() from tb1 order by sym1, count()")
-                    .noLeakCheck()
-                    .withCompiler(memoryRestrictedCompiler)
-                    .withContext(readOnlyExecutionContext)
-                    .failsWith("memory exceeded in EncodedSort");
+            if (!isBatchEngine()) {
+                // legacy limits map/list/sort pages; batch uses the query memory limit
+                assertQuery("select sym1, count() from tb1 order by sym1, count()")
+                        .noLeakCheck()
+                        .withCompiler(memoryRestrictedCompiler)
+                        .withContext(readOnlyExecutionContext)
+                        .failsWith("memory exceeded in EncodedSort");
+            } else {
+                assertBatchMemoryLimit("select sym1, count() from tb1 order by sym1, count()", 4_096);
+            }
         });
     }
 
@@ -1510,11 +1638,16 @@ public class SecurityTest extends AbstractCairoTest {
                     .returns("sym1\tsym2\nVTJW\tFJG\nVTJW\tULO\n");
             memoryRestrictedCompiler.setFullFatJoins(fullFat);
             try {
-                assertQuery("select sym1, sym2 from tb1 left join tb2 on tb2.ts2=tb1.ts1 and tb2.ts2::long > 0  where d1 < 0.3")
-                        .noLeakCheck()
-                        .withCompiler(memoryRestrictedCompiler)
-                        .withContext(readOnlyExecutionContext)
-                        .failsWith("limit of 2 resizes exceeded");
+                if (!isBatchEngine()) {
+                    // legacy limits map/list/sort pages; batch uses the query memory limit
+                    assertQuery("select sym1, sym2 from tb1 left join tb2 on tb2.ts2=tb1.ts1 and tb2.ts2::long > 0  where d1 < 0.3")
+                            .noLeakCheck()
+                            .withCompiler(memoryRestrictedCompiler)
+                            .withContext(readOnlyExecutionContext)
+                            .failsWith("limit of 2 resizes exceeded");
+                } else {
+                    assertBatchMemoryLimit("select sym1, sym2 from tb1 left join tb2 on tb2.ts2=tb1.ts1 and tb2.ts2::long > 0  where d1 < 0.3", 4_096);
+                }
             } finally {
                 memoryRestrictedCompiler.setFullFatJoins(false);
             }

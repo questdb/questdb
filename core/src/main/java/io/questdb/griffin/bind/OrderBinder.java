@@ -25,6 +25,7 @@
 package io.questdb.griffin.bind;
 
 import io.questdb.cairo.ColumnType;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlUtil;
@@ -448,7 +449,8 @@ final class OrderBinder implements Mutable {
 
     LogicalPlan bindLimit(LogicalPlan input, QueryModel model, SqlExecutionContext executionContext) throws SqlException {
         if (model.getLimitLo() == null && model.getLimitHi() == null) {
-            if (LogicalPlans.skipProjects(input) instanceof SortPlan sort) {
+            // a sort of the batch engine keeps the rows of a LIMIT of an outer query too
+            if (executionContext.getQueryEngine() != QueryEngine.BATCH && LogicalPlans.skipProjects(input) instanceof SortPlan sort) {
                 sort.markUnlimited();
             }
             return input;

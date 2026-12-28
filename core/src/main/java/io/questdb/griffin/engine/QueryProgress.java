@@ -59,7 +59,7 @@ import io.questdb.griffin.SqlExecutionResources;
 import io.questdb.griffin.SqlParser;
 import io.questdb.griffin.batch.BatchExecutionPool;
 import io.questdb.griffin.batch.ResultBatch;
-import io.questdb.griffin.batch.TableScan;
+import io.questdb.griffin.batch.scan.TableScan;
 import io.questdb.griffin.engine.table.ConcurrentTimeFrameCursor;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
@@ -403,6 +403,10 @@ public class QueryProgress extends AbstractRecordCursorFactory {
         return base;
     }
 
+    public QueryEngine getQueryEngine() {
+        return queryEngine;
+    }
+
     @Override
     public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
         if (isClosed()) {
@@ -460,6 +464,11 @@ public class QueryProgress extends AbstractRecordCursorFactory {
     @Override
     public TimeFrameCursor getTimeFrameCursor(SqlExecutionContext executionContext) throws SqlException {
         return base.getTimeFrameCursor(executionContext);
+    }
+
+    @Override
+    public boolean hasNonNullTimestamp() {
+        return base.hasNonNullTimestamp();
     }
 
     @Override
@@ -710,7 +719,9 @@ public class QueryProgress extends AbstractRecordCursorFactory {
                 // same limitation as before this change -- because fetch can interleave across
                 // PGWire portals, which a single context supervisor slot cannot model.
                 final ResourcePoolSupervisor<TableReader> prevSupervisor = executionContext.getReaderPoolSupervisor();
+                final QueryEngine prevEngine = executionContext.getQueryEngine();
                 executionContext.setReaderPoolSupervisor(this);
+                executionContext.setQueryEngine(queryEngine);
                 try {
                     if (executions != null && cursor.wasOpened) {
                         cursor = new RegisteredRecordCursor();
@@ -721,6 +732,7 @@ public class QueryProgress extends AbstractRecordCursorFactory {
                     cursor.closeFailed(th);
                     throw th;
                 } finally {
+                    executionContext.setQueryEngine(prevEngine);
                     executionContext.setReaderPoolSupervisor(prevSupervisor);
                 }
             }
@@ -744,7 +756,9 @@ public class QueryProgress extends AbstractRecordCursorFactory {
                 // See getCursor: supervise only the synchronous cursor-open window, on the
                 // context so it survives a cont park/resume, and restore on return.
                 final ResourcePoolSupervisor<TableReader> prevSupervisor = executionContext.getReaderPoolSupervisor();
+                final QueryEngine prevEngine = executionContext.getQueryEngine();
                 executionContext.setReaderPoolSupervisor(this);
+                executionContext.setQueryEngine(queryEngine);
                 try {
                     final PageFrameCursor baseCursor = pageFrameCursorFactory.getPageFrameCursor(executionContext, order);
                     pageFrameCursor.of(baseCursor);
@@ -752,6 +766,7 @@ public class QueryProgress extends AbstractRecordCursorFactory {
                     pageFrameCursor.close0(th);
                     throw th;
                 } finally {
+                    executionContext.setQueryEngine(prevEngine);
                     executionContext.setReaderPoolSupervisor(prevSupervisor);
                 }
             }
@@ -804,7 +819,7 @@ public class QueryProgress extends AbstractRecordCursorFactory {
                     final TableReader reader = readers.popLast();
                     if (reader instanceof ReaderPool.R pooled) {
                         try {
-                            pooled.closeAndExpel();
+                            pooled.closeAndExpel(this);
                         } catch (Throwable closeFailure) {
                             cleanup = Misc.foldCleanupFailure(cleanup, closeFailure);
                         }
@@ -1010,10 +1025,10 @@ public class QueryProgress extends AbstractRecordCursorFactory {
             private boolean isOpen = false;
 
             @Override
-            public ResultBatch.Status pollResult(ResultBatch sink, @Nullable TaskWait.Sink waitSink) {
+            public ResultBatch.Status pollResult(ResultBatch sink, long rows, @Nullable TaskWait.Sink waitSink) {
                 final ResultBatch.Status status;
                 try {
-                    status = ((ResultBatch.Source) base()).pollResult(sink, waitSink);
+                    status = ((ResultBatch.Source) base()).pollResult(sink, rows, waitSink);
                 } catch (Throwable th) {
                     onFailure(th);
                     throw th;
@@ -1298,7 +1313,7 @@ public class QueryProgress extends AbstractRecordCursorFactory {
                         }
                     }
                 }
-                Throwable failure = th != null ? th : executionFailure.hasError() ? executionFailure.buildException() : null;
+                Throwable failure = th != null ? th : executionFailure.hasError() ? executionFailure.buildThrowable() : null;
                 if (cleanup != null) {
                     failure = Misc.foldCleanupFailure(failure, cleanup);
                 }

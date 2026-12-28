@@ -28,11 +28,15 @@
 
 use super::layouts::{read, utf16, Bytes, Column};
 use super::*;
+use crate::kernel::dictionary::{self, Interner};
 use crate::kernel::expr::output::Values;
 use crate::kernel::expr::state::Options;
-use crate::kernel::expr::symbols::{Symbols, SymbolsDesc, FLAG_UNIQUE, NO_GENERATION};
+use crate::kernel::expr::symbols::{LookupDesc, Symbols, SymbolsDesc, FLAG_UNIQUE, NO_GENERATION};
 use crate::kernel::expr::view::{Encoding, Utf16, View};
 use crate::kernel::simd::Isa;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::thread;
 
 fn tiers() -> Vec<Tier> {
     Isa::ALL
@@ -86,7 +90,7 @@ impl Dictionary {
 }
 
 /// Distinct texts of every length up to 12 units and beyond.
-fn distinct(count: usize) -> Vec<String> {
+pub(super) fn distinct(count: usize) -> Vec<String> {
     (0..count)
         .map(|key| match key {
             0 => String::new(),
@@ -283,8 +287,8 @@ fn a_state_computes_once_per_key_when_the_rows_outnumber_the_keys() {
         .map(|text| text.encode_utf16().count() as i32)
         .collect();
     let mut dictionary = Dictionary::new(&texts[..99], 1);
-    let mut s = state(&probe(), &tas);
-    s.set_bind(0, Some(&1i32.to_le_bytes())).unwrap();
+    let mut s = slotted(&probe(), &tas);
+    s.bind_value(0, Some(&1i32.to_le_bytes()));
     s.open().unwrap();
     // the runs each row shows, over 40 rows from key `from` on
     let runs = |s: &mut State, dictionary: &Dictionary, from: i32| -> Vec<i32> {
@@ -336,7 +340,7 @@ fn a_state_computes_once_per_key_when_the_rows_outnumber_the_keys() {
     // another execution, whose values the tree reads, starts anew
     s.open().unwrap();
     assert_eq!(runs(&mut s, &small, 0), [13]);
-    s.set_bind(0, Some(&(-1i32).to_le_bytes())).unwrap();
+    s.bind_value(0, Some(&(-1i32).to_le_bytes()));
     s.open().unwrap();
     let keys = [3, INT_NULL];
     assert_eq!(
@@ -432,8 +436,8 @@ fn a_key_that_fails_shows_its_own_text() {
 #[test]
 fn an_error_of_a_cell_and_a_constant_column_read_no_table() {
     let tas = TestAllocatorState::new();
-    let mut s = state(&probe(), &tas);
-    s.set_bind(0, Some(&1i32.to_le_bytes())).unwrap();
+    let mut s = slotted(&probe(), &tas);
+    s.bind_value(0, Some(&1i32.to_le_bytes()));
     s.open().unwrap();
     let dictionary = Dictionary::new(&distinct(3), 1);
     let keys = [1, 2, 0, 1];
@@ -924,4 +928,471 @@ fn a_reader_of_a_type_without_a_getter_is_unsupported() {
     let root = w.call("READ", SqlType::LONG, &[a]);
     w.root(root);
     parse_error(&w, &tas);
+}
+
+/// The keys that Java looked up for the comparisons of a program, by the number of
+/// the comparison.
+struct Lookups {
+    keys: Vec<Vec<i32>>,
+    descs: Vec<LookupDesc>,
+}
+
+impl Lookups {
+    /// The keys of `values`, whose NULL is None, in the dictionary of `texts`.
+    fn of(texts: &[String], values: &[Vec<Option<String>>]) -> Self {
+        let find = |value: &Option<String>| match value {
+            Some(value) => texts
+                .iter()
+                .position(|text| text == value)
+                .map(|key| key as i32),
+            None => Some(INT_NULL),
+        };
+        Self::new(
+            values
+                .iter()
+                .map(|values| values.iter().filter_map(find).collect())
+                .collect(),
+        )
+    }
+
+    fn new(keys: Vec<Vec<i32>>) -> Self {
+        let descs = keys
+            .iter()
+            .enumerate()
+            .map(|(id, keys)| LookupDesc {
+                id: id as i64,
+                keys: keys.as_ptr() as u64,
+                count: keys.len() as i64,
+            })
+            .collect();
+        Self { keys, descs }
+    }
+
+    fn describe(&self, dictionary: &mut Dictionary) {
+        assert_eq!(self.keys.len(), self.descs.len());
+        dictionary.desc.lookups = self.descs.as_ptr() as u64;
+        dictionary.desc.lookup_count = self.descs.len() as i64;
+    }
+}
+
+impl Writer {
+    /// `sym IN (values)`, or `sym = value` for one, of the SYMBOL column 0. With
+    /// `lookup` Java looks the keys of the values up.
+    fn listed(&mut self, values: &[Option<String>], flags: u16, lookup: Option<usize>) -> u16 {
+        let column = self.column(0, SqlType::SYMBOL);
+        let value = match values {
+            [Some(value)] => self.constant(SqlType::STRING, &utf16(value)),
+            [None] => self.null(SqlType::STRING),
+            _ => {
+                let mut bytes = Vec::new();
+                for value in values {
+                    let text = value.as_deref().map(utf16);
+                    let length = text.as_ref().map_or(-1, |text| text.len() as i32 / 2);
+                    bytes.extend(length.to_le_bytes());
+                    bytes.extend(text.unwrap_or_default());
+                }
+                self.constant_list(SqlType::STRING, &bytes, values.len())
+            }
+        };
+        let args = [column, value];
+        let mut imms: Vec<i64> = args
+            .iter()
+            .map(|&arg| self.types[arg as usize].code() as i64)
+            .collect();
+        imms.extend(lookup.map(|id| id as i64));
+        let is_in = values.len() != 1;
+        let name = if is_in { "IN_SYMBOL" } else { "EQ_SYMBOL_STR" };
+        let negated = if is_in { 0 } else { flags & flags::NEGATED };
+        let looked_up = if lookup.is_some() {
+            flags::LOOKED_UP
+        } else {
+            0
+        };
+        let found = self.instr(name, negated | looked_up, SqlType::BOOLEAN, &args, &imms);
+        if is_in && flags & flags::NEGATED != 0 {
+            self.call("NOT", SqlType::BOOLEAN, &[found])
+        } else {
+            found
+        }
+    }
+}
+
+/// Lists of values around the numbers of keys that compare one by one, some of them
+/// absent from every dictionary, one twice, and with NULL.
+fn lists() -> Vec<Vec<Option<String>>> {
+    let text = |text: &str| Some(text.to_string());
+    let mut lists = vec![
+        vec![],
+        vec![text("a")],
+        vec![text("")],
+        vec![text("no key")],
+        vec![None],
+        vec![text("a"), text("no key")],
+        vec![text("a"), None],
+        vec![text("no key"), text("none either")],
+    ];
+    for count in [3, 4, 5, 8, 9, 16, 17, 200] {
+        let mut values: Vec<_> = distinct(3 * count)
+            .into_iter()
+            .step_by(3)
+            .map(Some)
+            .collect();
+        lists.push(values.clone());
+        values[count / 2] = None;
+        values[count - 1] = values[0].clone();
+        lists.push(values);
+    }
+    lists
+}
+
+#[test]
+fn keys_that_java_looks_up_select_what_their_texts_do() {
+    let tas = TestAllocatorState::new();
+    let lists = lists();
+    let mut w = Writer::default();
+    for is_looked_up in [false, true] {
+        for (at, values) in lists.iter().enumerate() {
+            let lookup = is_looked_up.then_some(at);
+            for flags in [0, flags::NEGATED] {
+                let root = w.listed(values, flags, lookup);
+                w.root(root);
+            }
+            // on the rows of a selection, and beside another column
+            let flag = w.column(1, SqlType::BOOLEAN);
+            let listed = w.listed(values, 0, lookup);
+            let number = w.column(2, SqlType::INT);
+            let otherwise = w.int(-1);
+            let both = w.call("AND", SqlType::BOOLEAN, &[flag, listed]);
+            let root = w.call("CASE", SqlType::INT, &[both, number, otherwise]);
+            w.root(root);
+            // in a tree of the symbol alone, which has a table itself
+            let first = w.listed(values, 0, lookup);
+            let one = w.int(1);
+            let second = w.listed(&lists[1], flags::NEGATED, is_looked_up.then_some(1));
+            let two = w.int(2);
+            let root = w.call("CASE", SqlType::INT, &[first, one, second, two]);
+            w.root(root);
+        }
+    }
+    let half = w.roots.len() / 2;
+    for tier in tiers() {
+        let program = parse(&w, &tas).unwrap_or_else(|e| panic!("{e}"));
+        let mut s = State::new(shared(program, &tas), tier, tas.allocator()).unwrap();
+        for size in [0, 1, 2, 3, 8, 64, 300, 9_000] {
+            let texts = distinct(size);
+            // a dictionary that grows, by a key alone at last
+            for count in [size / 2, size.saturating_sub(1), size] {
+                let mut dictionary = Dictionary::new(&texts[..count], size as i64);
+                let lookups = Lookups::of(&texts[..count], &lists);
+                lookups.describe(&mut dictionary);
+                for rows in [1, 7, 500, 0, 2_048] {
+                    let keys: Vec<i32> = (0..rows)
+                        .map(|row| match row * 7 % (count + 4) {
+                            key if key < count => key as i32,
+                            key => [INT_NULL, -1, count as i32, i32::MAX][key - count],
+                        })
+                        .collect();
+                    let selected: Vec<u8> = (0..rows).map(|row| (row % 9 == 0) as u8).collect();
+                    let numbers: Vec<i32> = (0..rows as i32).collect();
+                    let columns = [
+                        dictionary.column(&keys),
+                        fixed(SqlType::BOOLEAN, &selected),
+                        fixed(SqlType::INT, &numbers),
+                    ];
+                    // SAFETY: the columns outlive the evaluation.
+                    unsafe { s.evaluate(&columns, rows) }.unwrap();
+                    let outputs = s.outputs();
+                    // no row has a value to compare
+                    let half = if rows == 0 { 0 } else { half };
+                    for root in 0..half {
+                        let case = format!("{tier:?} {count} keys, {rows} rows, root {root}");
+                        let [texts, keys] = [root, root + half].map(|at| &outputs[at]);
+                        if root % 4 < 2 {
+                            assert_eq!(
+                                values::<u8>(keys, rows),
+                                values::<u8>(texts, rows),
+                                "{case}"
+                            );
+                        } else {
+                            assert_eq!(
+                                values::<i32>(keys, rows),
+                                values::<i32>(texts, rows),
+                                "{case}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The rows compare the keys that Java found, whatever the texts are, from the first
+/// batch on, and take new ones with each dictionary, more keys or another generation.
+#[test]
+fn a_comparison_reads_no_text_once_java_looked_its_keys_up() {
+    let tas = TestAllocatorState::new();
+    let value = [Some("k5".to_string())];
+    let mut w = Writer::default();
+    let root = w.listed(&value, 0, Some(0));
+    w.root(root);
+    let condition = w.listed(&value, flags::NEGATED, Some(0));
+    let (one, number) = (w.int(1), w.column(1, SqlType::INT));
+    let root = w.call("CASE", SqlType::INT, &[condition, one, number]);
+    w.root(root);
+    let mut s = state(&w, &tas);
+    let texts = distinct(100);
+    let numbers = [2; 200];
+    let mut dictionary = Dictionary::new(&texts[..50], 1);
+    // a few rows, and more than keys
+    let mut found_in = |dictionary: &Dictionary, expected: i32| {
+        for rows in [3, 200] {
+            let keys: Vec<i32> = (0..rows).map(|row| (row + expected) % 60).collect();
+            let columns = [dictionary.column(&keys), fixed(SqlType::INT, &numbers)];
+            // SAFETY: the columns outlive the evaluation.
+            unsafe { s.evaluate(&columns, keys.len()) }.unwrap();
+            let is_found = |&key: &i32| key == expected;
+            let holds: Vec<u8> = keys.iter().map(|key| is_found(key) as u8).collect();
+            let cases: Vec<i32> = keys.iter().map(|key| 1 + is_found(key) as i32).collect();
+            assert_eq!(values::<u8>(&s.outputs()[0], keys.len()), holds, "{rows}");
+            assert_eq!(values::<i32>(&s.outputs()[1], keys.len()), cases, "{rows}");
+        }
+    };
+    // without a lookup the text tells
+    found_in(&dictionary, 5);
+    let lookups = [7, 9, 11, 13, 15].map(|key| Lookups::new(vec![vec![key]]));
+    lookups[0].describe(&mut dictionary);
+    found_in(&dictionary, 7);
+    // the keys of the same dictionary stay
+    lookups[1].describe(&mut dictionary);
+    found_in(&dictionary, 7);
+    dictionary.add(&texts[50..51]);
+    found_in(&dictionary, 9);
+    dictionary.desc.generation = 1;
+    lookups[2].describe(&mut dictionary);
+    found_in(&dictionary, 11);
+    dictionary.desc.id = 2;
+    lookups[3].describe(&mut dictionary);
+    found_in(&dictionary, 13);
+    // each batch of a dictionary that may change
+    dictionary.desc.generation = NO_GENERATION;
+    lookups[4].describe(&mut dictionary);
+    found_in(&dictionary, 15);
+    lookups[0].describe(&mut dictionary);
+    found_in(&dictionary, 7);
+    // that of another comparison
+    dictionary.desc.generation = 3;
+    let other = [LookupDesc { id: 4, ..lookups[0].descs[0] }];
+    dictionary.desc.lookups = other.as_ptr() as u64;
+    found_in(&dictionary, 5);
+}
+
+/// Another thread adds texts to a dictionary while a state brings a table up to it, whose
+/// tree holds a comparison for which Java looks nothing up, as in a shared dictionary: every
+/// value is that of the text of its row, and stays so in the batches that follow.
+#[test]
+fn a_tree_follows_a_dictionary_that_another_thread_fills() {
+    const BATCHES: usize = 200;
+    // the state computes the values of so many keys at once, as the rows are more
+    const TEXTS: usize = 1_500;
+    const ROWS: usize = 2_048;
+    let text = |at: usize| match at {
+        0 => "k17".to_string(),
+        _ => format!("text {at}"),
+    };
+    let tas = TestAllocatorState::new();
+    let mut w = Writer::default();
+    // a key without a value in the table of the comparison would read as NULL, which it holds
+    let listed = w.listed(&[Some(text(0)), None], 0, Some(0));
+    let column = w.column(0, SqlType::SYMBOL);
+    let (one, length) = (w.int(1), w.call("LENGTH_SYMBOL", SqlType::INT, &[column]));
+    let root = w.call("CASE", SqlType::INT, &[listed, one, length]);
+    w.root(root);
+    let mut s = state(&w, &tas);
+    let shared = dictionary::Dictionary::new(&tas.allocator()).unwrap();
+    let desc = SymbolsDesc::of(&shared);
+    let mut interner = Interner::new(Arc::clone(&shared));
+    interner.intern(&utf16(&text(0))).unwrap();
+    // the texts that have a key, and those that the other thread may add
+    let (added, wanted) = (AtomicUsize::new(1), AtomicUsize::new(0));
+    let mut wrong = Vec::new();
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut other = Interner::new(Arc::clone(&shared));
+            for at in 1..BATCHES * TEXTS {
+                while at >= wanted.load(Ordering::Acquire) {
+                    thread::yield_now();
+                }
+                other.intern(&utf16(&text(at))).unwrap();
+                added.store(at + 1, Ordering::Release);
+            }
+        });
+        for batch in 1..=BATCHES {
+            wanted.store(batch * TEXTS, Ordering::Release);
+            let added = added.load(Ordering::Acquire);
+            // from the last texts on, as they are those of the newest keys, all over again
+            let mut rows: Vec<usize> = (0..ROWS).map(|row| added - 1 - row * 7 % added).collect();
+            rows[ROWS - 1] = 0;
+            let mut keys: Vec<i32> = rows
+                .iter()
+                .map(|&at| interner.intern(&utf16(&text(at))).unwrap())
+                .collect();
+            keys[0] = INT_NULL;
+            let column = ColumnDesc {
+                symbols: &raw const desc as u64,
+                ..fixed(SqlType::SYMBOL, &keys)
+            };
+            let out = evaluate::<i32>(&mut s, &[column], ROWS).remove(0);
+            for (row, (&at, value)) in rows.iter().zip(out).enumerate() {
+                let expected = match (row, at) {
+                    (0, _) | (_, 0) => 1,
+                    _ => text(at).len() as i32,
+                };
+                if value != expected {
+                    wrong.push((batch, row, at, value));
+                }
+            }
+        }
+    });
+    assert_eq!(wrong, []);
+}
+
+#[test]
+fn a_lookup_without_its_keys_fails() {
+    let tas = TestAllocatorState::new();
+    let mut w = Writer::default();
+    let root = w.listed(&[Some("a".to_string())], 0, Some(0));
+    w.root(root);
+    let mut s = state(&w, &tas);
+    let keys = [0i32];
+    for (address, count) in [(0, 1), (8, -1), (6, 1)] {
+        let mut dictionary = Dictionary::new(&distinct(3), 1);
+        let lookups = [LookupDesc { id: 0, keys: address, count }];
+        dictionary.desc.lookups = lookups.as_ptr() as u64;
+        dictionary.desc.lookup_count = 1;
+        // SAFETY: the evaluation reads no key.
+        let failure = unsafe { s.evaluate(&[dictionary.column(&keys)], 1) }.unwrap_err();
+        assert!(
+            failure
+                .to_string()
+                .contains(&format!("no {count} values at {address}")),
+            "{failure}"
+        );
+    }
+}
+
+#[test]
+fn dict_layout_symbol_does_not_dereference_dict_id_in_keyed() {
+    use crate::kernel::expr::input::layout;
+
+    let tas = TestAllocatorState::new();
+    let mut w = Writer::default();
+    // Build a `Keyed` site on SYMBOL column 0 (LENGTH_SYMBOL(col0)).
+    let sym = w.column(0, SqlType::SYMBOL);
+    let len = w.call("LENGTH_SYMBOL", SqlType::INT, &[sym]);
+    w.root(len);
+    let program = parse(&w, &tas).unwrap();
+    assert!(!program.sites().is_empty(), "expected a Keyed site");
+    let mut s = State::new(shared(program, &tas), Tier::detect(), tas.allocator()).unwrap();
+
+    // Hostile `layout::DICT` descriptor with `ty == SYMBOL` and non-pointer `dict_id` in `symbols`.
+    let codes = [0i32, -1, 0];
+    let dict_vals = [0i32];
+    let hostile = ColumnDesc {
+        layout: layout::DICT,
+        ty: SqlType::SYMBOL.code(),
+        data: codes.as_ptr() as u64,
+        data_size: std::mem::size_of_val(&codes) as u64,
+        aux: dict_vals.as_ptr() as u64,
+        aux_size: std::mem::size_of_val(&dict_vals) as u64,
+        identity_step: 1,
+        symbols: 0xDEAD_BEEF,
+        ..ColumnDesc::default()
+    };
+    // SAFETY: `codes` and `dict_vals` are valid; `symbols` must NOT be dereferenced.
+    let err = unsafe { s.evaluate(&[hostile], 3) }.unwrap_err();
+    assert!(
+        err.to_string().contains("layout"),
+        "expected layout rejection error, got: {err}"
+    );
+    drop(s);
+    assert_eq!(tas.rss_mem_used(), 0);
+}
+
+#[test]
+fn can_fail_row_distinguishes_pure_interning_from_fallible_ops() {
+    use crate::kernel::expr::ffi::{
+        qdb_expr_can_fail, qdb_expr_can_fail_row, qdb_expr_create_program,
+        qdb_expr_destroy_program, ProgramHandle,
+    };
+
+    let tas = TestAllocatorState::new();
+    let alloc = tas.allocator();
+
+    let check = |w: &Writer, expected_can_fail: bool, expected_can_fail_row: bool| {
+        let bytes = w.bytes();
+        let program = Program::parse(&bytes, alloc.clone()).unwrap();
+        assert_eq!(program.can_fail(), expected_can_fail);
+        assert_eq!(program.can_fail_row(), expected_can_fail_row);
+
+        let handle = qdb_expr_create_program(&alloc, bytes.as_ptr(), bytes.len() as i32);
+        assert!(handle > 0, "failed to create FFI program: {handle}");
+        let ptr = handle as *const ProgramHandle;
+        assert_eq!(qdb_expr_can_fail(ptr), i64::from(expected_can_fail));
+        assert_eq!(qdb_expr_can_fail_row(ptr), i64::from(expected_can_fail_row));
+        qdb_expr_destroy_program(ptr as *mut ProgramHandle);
+    };
+
+    // 1) Pure STRING -> SYMBOL interning: can_fail == true, can_fail_row == false
+    let mut pure_intern = Writer::default();
+    let col = pure_intern.column(0, SqlType::STRING);
+    let sym = pure_intern.call("CAST", SqlType::SYMBOL, &[col]);
+    pure_intern.root(sym);
+    check(&pure_intern, true, false);
+
+    // 2) Pure VARCHAR -> SYMBOL interning (through STRING): can_fail == true, can_fail_row == false
+    let mut varchar_intern = Writer::default();
+    let vc = varchar_intern.column(0, SqlType::VARCHAR);
+    let vsym = varchar_intern.call("CAST", SqlType::SYMBOL, &[vc]);
+    varchar_intern.root(vsym);
+    check(&varchar_intern, true, false);
+
+    // 3) Stage combining pure INTERN on root 0 with a genuinely fallible sibling on root 1
+    let mut mixed = Writer::default();
+    let s0 = mixed.column(0, SqlType::STRING);
+    let s1 = mixed.column(1, SqlType::VARCHAR);
+    let root_sym = mixed.call("CAST", SqlType::SYMBOL, &[s0]);
+    let root_bad = mixed.call("READ", SqlType::INT, &[s1]);
+    mixed.root(root_sym);
+    mixed.root(root_bad);
+    check(&mixed, true, true);
+
+    // 3b) Pure INTERN + CAST(TIMESTAMP_MICRO -> TIMESTAMP_NANO) sibling also reports can_fail_row == true
+    let mut mixed_cast = Writer::default();
+    let c0 = mixed_cast.column(0, SqlType::STRING);
+    let c1 = mixed_cast.column(1, SqlType::TIMESTAMP_MICRO);
+    let r_sym = mixed_cast.call("CAST", SqlType::SYMBOL, &[c0]);
+    let r_ns = mixed_cast.call("CAST", SqlType::TIMESTAMP_NANO, &[c1]);
+    mixed_cast.root(r_sym);
+    mixed_cast.root(r_ns);
+    check(&mixed_cast, true, true);
+
+    // 4) INTERN wrapping a fallible child expression propagates can_fail_row == true
+    let mut nested = Writer::default();
+    let ts = nested.column(0, SqlType::TIMESTAMP_MICRO);
+    let ns = nested.call("CAST", SqlType::TIMESTAMP_NANO, &[ts]);
+    let nested_sym = nested.call("CAST", SqlType::SYMBOL, &[ns]);
+    nested.root(nested_sym);
+    check(&nested, true, true);
+
+    // 5) Infallible expression: both false
+    let mut safe = Writer::default();
+    let a = safe.column(0, SqlType::LONG);
+    let b = safe.column(1, SqlType::LONG);
+    let sum = safe.call("ADD_LONG", SqlType::LONG, &[a, b]);
+    safe.root(sum);
+    check(&safe, false, false);
+
+    // 6) Hostile null handle rejected by FFI
+    assert!(qdb_expr_can_fail_row(std::ptr::null()) < 0);
 }

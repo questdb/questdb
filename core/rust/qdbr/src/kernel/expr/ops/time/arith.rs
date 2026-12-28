@@ -437,7 +437,7 @@ fn resolve(
             let is_nano = timestamp_arg(raw, cx, 2, conversions)?.is_timestamp_nano();
             if is_constant(raw, cx, 0)? {
                 let run = add_unit_kernel(constant_unit(raw, cx)?, is_nano);
-                return Ok(run.map(|run| Op::Kernel(Kernel::new("DATEADD", run, false))));
+                return Ok(run.map(|run| Op::Kernel(Kernel::new(run, false))));
             }
             if raw.imms.len() < 4 {
                 // no position for the error of a NULL stride
@@ -448,7 +448,7 @@ fn resolve(
             } else {
                 add_any::<Micros>
             };
-            Ok(Some(Op::Kernel(Kernel::new("DATEADD", run, true))))
+            Ok(Some(Op::Kernel(Kernel::new(run, true))))
         }
         "DATEDIFF" => {
             let is_constant = is_constant(raw, cx, 0)?;
@@ -459,7 +459,7 @@ fn resolve(
             };
             if is_constant && between_unit_kernel(unit, false).is_none() {
                 // Java reads no instant for a character that is no unit
-                return Ok(null_bytes(raw.ty).map(|value| Op::Fixed { value }));
+                return null_bytes(raw.ty).map(|value| cx.fixed(value)).transpose();
             }
             let sources = [cx.arg_type(raw, 1)?, cx.arg_type(raw, 2)?];
             convert_arg(raw, cx, 0, SqlType::CHAR, Mode::Implicit, conversions)?;
@@ -473,7 +473,7 @@ fn resolve(
                 Some(run) if !can_fail => run,
                 _ => between_kernel(is_nano, is_micro[0], is_micro[1], is_constant),
             };
-            Ok(Some(Op::Kernel(Kernel::new("DATEDIFF", run, can_fail))))
+            Ok(Some(Op::Kernel(Kernel::new(run, can_fail))))
         }
         _ => Ok(None),
     }

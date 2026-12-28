@@ -3369,6 +3369,7 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
                     .timestamp("ts")
                     .expectSize(hours.isEmpty())
                     .withPlanContaining("Frame forward scan on: mv")
+                    .withBatchPlanContaining("Table Scan", "mv")
                     .returns("ts\tsym\n" + printAlterAsFuzzKeys(aggregateRows.getQuick(0)));
         } catch (AssertionError e) {
             throw new AssertionError("buckets outside the hours with base rows after ALTER ... AS " + context, e);
@@ -3429,6 +3430,7 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
                         .noLeakCheck()
                         .timestamp("ts")
                         .withPlanContaining("Frame forward scan on: mv")
+                    .withBatchPlanContaining("Table Scan", "mv")
                         .returns(printAlterAsFuzzHours(expectedSql, hours, true));
             } catch (AssertionError e) {
                 throw new AssertionError(context, e);

@@ -932,7 +932,10 @@ public final class ScanFactoryGenerator {
             Misc.free(base, th);
             throw th;
         }
-        return CodegenSupport.select(metadata, mapping, base, false);
+        final int tsIdx = metadata.getTimestampIndex();
+        final boolean hasDeclaredTimestamp = tsIdx >= 0
+                && mapping.getQuick(tsIdx) != base.getMetadata().getTimestampIndex();
+        return CodegenSupport.select(metadata, mapping, base, false, hasDeclaredTimestamp);
     }
 
     RecordCursorFactory generateLatestBy(GenerationFrame frame, LatestByPlan latest, ScanPlan scan, SqlExecutionContext executionContext) throws SqlException {

@@ -24,29 +24,36 @@
 
 package io.questdb.griffin.optimiser;
 
-import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionRequirements;
 import io.questdb.griffin.plan.logical.AggregatePlan;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.FilterPlan;
+import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.FunctionSourcePlan;
 import io.questdb.griffin.plan.logical.JoinInput;
 import io.questdb.griffin.plan.logical.JoinKey;
 import io.questdb.griffin.plan.logical.JoinKind;
 import io.questdb.griffin.plan.logical.JoinPlan;
+import io.questdb.griffin.plan.logical.LimitPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
+import io.questdb.griffin.plan.logical.PlanExpressionVisitor;
 import io.questdb.griffin.plan.logical.PlanNodePools;
 import io.questdb.griffin.plan.logical.PlanRewriter;
 import io.questdb.griffin.plan.logical.PlanVisitor;
 import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
+import io.questdb.griffin.plan.logical.SetOperationPlan;
+import io.questdb.griffin.plan.logical.SortPlan;
 import io.questdb.griffin.plan.logical.SourceReadPlan;
+import io.questdb.griffin.plan.logical.StorageOrderProof;
 import io.questdb.griffin.plan.logical.TreeWalk;
-import io.questdb.std.IntIntHashMap;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Semi-join reduction, the magic sets of a GROUP BY a join reads: restricts the rows the GROUP BY aggregates to those
@@ -70,15 +77,20 @@ import io.questdb.std.ObjList;
  * domain does: the generator computes the input once for both, or builds it again where it may. That pays when the
  * GROUP BY reads more rows than the input keeps, as when it aggregates a fact table for a filtered dimension, so the
  * pass leaves alone a GROUP BY over a table that holds fewer rows than the table the input filters, see
- * {@link #keyRowBound}; a runtime filter of the join's build would serve the GROUP BY without a read of its own. Only
- * the batch engine runs SEMI steps, so the pass rewrites only its plans.
+ * {@link #keyRowBound}, and one whose rows all have the same key, see {@link #onlyValue}: a SEMI step would read another
+ * input to drop all of these rows or none. A runtime filter of the join's build would serve the GROUP BY without a read of
+ * its own. Only the batch engine runs SEMI steps, so the pass rewrites only its plans.
  */
 final class SemiJoinReduction implements OptimiserPass {
     // the alias of the step over a read of a source that binds none
     private static final String READ_ALIAS = "reduced";
     private final IntList classColumns = new IntList();
-    private final IntIntHashMap classParents = new IntIntHashMap();
     private final OptimiserContext context;
+    /**
+     * The columns that hold equal values in every row of the join's result.
+     */
+    private final EqualColumns equalColumns = new EqualColumns();
+    private final ObservedFinder observedFinder = new ObservedFinder();
     private final PlanNodePools planNodes;
     private final ObjList<JoinInput> readSources = new ObjList<>();
     private final PlanRewriter reductions = this::reduce;
@@ -93,7 +105,7 @@ final class SemiJoinReduction implements OptimiserPass {
 
     @Override
     public LogicalPlan apply(LogicalPlan plan) throws SqlException {
-        if (context.getExecutionContext().getQueryEngine() != QueryEngine.BATCH) {
+        if (!context.isBatch()) {
             return plan;
         }
         try {
@@ -110,7 +122,7 @@ final class SemiJoinReduction implements OptimiserPass {
     public void clear() {
         aggregate = null;
         classColumns.clear();
-        classParents.clear();
+        equalColumns.clear();
         readSources.clear();
     }
 
@@ -123,12 +135,20 @@ final class SemiJoinReduction implements OptimiserPass {
      * Whether the plan filters the rows of a table, or of a table function, under projections: an input that keeps
      * fewer rows than its source, whose values the SEMI step reads, see {@link #restrict}.
      */
-    private static boolean isFilteredSource(LogicalPlan plan) {
+    private boolean isFilteredSource(LogicalPlan plan) {
         boolean isFiltered = false;
         while (true) {
             switch (plan) {
-                case ProjectPlan project -> plan = project.getChild();
+                case ProjectPlan project -> {
+                    if (observedFinder.hasObservedNode(project)) {
+                        return false;
+                    }
+                    plan = project.getChild();
+                }
                 case FilterPlan filter -> {
+                    if (SqlExecutionRequirements.isObserved(filter.getPredicate())) {
+                        return false;
+                    }
                     isFiltered = true;
                     plan = filter.getChild();
                 }
@@ -179,6 +199,72 @@ final class SemiJoinReduction implements OptimiserPass {
     }
 
     /**
+     * The value that filters leave as the only one of the column in the rows of the plan, which each branch of a set
+     * operation has to agree on; null when there may be others, such as the NULL of a row that an outer join extends.
+     */
+    private static @Nullable BoundExpression onlyValue(LogicalPlan plan, int columnId) {
+        while (true) {
+            switch (plan) {
+                case ProjectPlan project -> {
+                    final ColumnExpression column = LogicalPlans.passedColumn(project, columnId);
+                    if (column == null || !column.isDirectReference()) {
+                        return null;
+                    }
+                    columnId = column.getColumnId();
+                    plan = project.getChild();
+                }
+                case FilterPlan filter -> {
+                    final BoundExpression value = pinnedValue(filter.getPredicate(), columnId);
+                    if (value != null) {
+                        return value;
+                    }
+                    plan = filter.getChild();
+                }
+                case LimitPlan limit -> plan = limit.getChild();
+                case SortPlan sort -> plan = sort.getChild();
+                case JoinPlan join -> {
+                    final int source = LogicalPlans.joinColumnSource(join, columnId);
+                    if (!LogicalPlans.canPushJoinFilter(join, source, join.getOrderedInputs().size() - 1)) {
+                        return null;
+                    }
+                    plan = join.getInputs().getQuick(source).getInput();
+                }
+                case SetOperationPlan operation -> {
+                    final int index = operation.getOutput().getColumnIndexById(columnId);
+                    final BoundExpression value = onlyValue(operation.getLeft(), operation.getLeft().getOutput().getColumnId(index));
+                    if (value == null) {
+                        return null;
+                    }
+                    final BoundExpression other = onlyValue(operation.getRight(), operation.getRight().getOutput().getColumnId(index));
+                    return other != null && LogicalPlans.isSameExpression(value, other) ? value : null;
+                }
+                default -> {
+                    return null;
+                }
+            }
+        }
+    }
+
+    /**
+     * The value that a conjunct of the predicate holds the column to, see {@link StorageOrderProof#pinnedColumn}; null
+     * when none does.
+     */
+    private static @Nullable BoundExpression pinnedValue(BoundExpression predicate, int columnId) {
+        if (!(predicate instanceof FunctionExpression call)) {
+            return null;
+        }
+        if (call.isAnd()) {
+            final BoundExpression value = pinnedValue(call.argumentAt(0), columnId);
+            return value != null ? value : pinnedValue(call.argumentAt(1), columnId);
+        }
+        final ColumnExpression column = StorageOrderProof.pinnedColumn(call);
+        if (column == null || column.getColumnId() != columnId) {
+            return null;
+        }
+        return call.argumentAt(call.argumentAt(0) == column ? 1 : 0);
+    }
+
+    /**
      * Whether the step matches the rows of its input by its keys alone, so that a row of its input that no key value of
      * the result's rows equals changes no row of the result: an INNER, LEFT, SEMI or ANTI step whose input reads no
      * column of the inputs before it and that no source read reads, see {@link SourceReadPlan}.
@@ -204,7 +290,7 @@ final class SemiJoinReduction implements OptimiserPass {
      */
     private void collectClasses(JoinPlan join) {
         classColumns.clear();
-        classParents.clear();
+        equalColumns.clear();
         final ObjList<JoinInput> steps = join.getOrderedInputs();
         for (int i = 1, n = steps.size(); i < n; i++) {
             final JoinInput step = steps.getQuick(i);
@@ -213,24 +299,12 @@ final class SemiJoinReduction implements OptimiserPass {
                 final ObjList<JoinKey> keys = step.getKeys();
                 for (int k = 0, m = keys.size(); k < m; k++) {
                     final JoinKey key = keys.getQuick(k);
-                    final int master = findClass(key.getMasterColumnId());
-                    final int slave = findClass(key.getSlaveColumnId());
-                    if (master != slave) {
-                        classParents.put(master, slave);
-                    }
+                    equalColumns.equate(key.getMasterColumnId(), key.getSlaveColumnId());
                     classColumns.add(key.getMasterColumnId());
                     classColumns.add(key.getSlaveColumnId());
                 }
             }
         }
-    }
-
-    private int findClass(int columnId) {
-        int root = columnId;
-        for (int parent = classParents.get(root); parent != -1; parent = classParents.get(root)) {
-            root = parent;
-        }
-        return root;
     }
 
     /**
@@ -243,9 +317,8 @@ final class SemiJoinReduction implements OptimiserPass {
         while (true) {
             switch (plan) {
                 case ProjectPlan project -> {
-                    final int index = project.getOutput().getColumnIndexById(columnId);
-                    if (index < 0 || !(project.getExpressions().getQuick(index) instanceof ColumnExpression column)
-                            || !column.isDirectReference()) {
+                    final ColumnExpression column = LogicalPlans.passedColumn(project, columnId);
+                    if (column == null || !column.isDirectReference()) {
                         return -1;
                     }
                     columnId = column.getColumnId();
@@ -290,41 +363,59 @@ final class SemiJoinReduction implements OptimiserPass {
     /**
      * Restricts the GROUP BY under the step to the rows whose grouping key, the key's slave column, equals the key's
      * master column in some row of the join's result: to the values of a filtered input of the join in the class of
-     * that column, see {@link #collectClasses}, that does not filter a table of more rows than the GROUP BY reads.
+     * that column, see {@link #collectClasses}, that does not filter a table of more rows than the GROUP BY reads. The
+     * join that the GROUP BY reads, also through projections that pass the key on, drops the other rows right after the
+     * input that defines the key, which no later step changes, see {@link #isReducible}; any other input of the GROUP
+     * BY gets a join of its own.
      */
     private void reduceKey(JoinPlan join, JoinInput step, JoinKey key) {
         final int keyColumnId = groupingKey(step.getInput(), key.getSlaveColumnId());
-        if (keyColumnId < 0) {
+        if (keyColumnId < 0 || onlyValue(aggregate.getChild(), keyColumnId) != null || observedFinder.hasObserved(step.getInput())) {
             return;
         }
         final AggregatePlan grouping = aggregate;
-        final OutputSchema groupingInput = grouping.getChild().getOutput();
-        final int keyType = groupingInput.getColumnType(groupingInput.getColumnIndexById(keyColumnId));
+        LogicalPlan input = grouping.getChild();
+        int inputKeyId = keyColumnId;
+        while (input instanceof ProjectPlan project && LogicalPlans.passedColumn(project, inputKeyId) instanceof ColumnExpression column
+                && column.isDirectReference()) {
+            input = project.getChild();
+            inputKeyId = column.getColumnId();
+        }
+        final int keyType = input.getOutput().getColumnType(input.getOutput().getColumnIndexById(inputKeyId));
         final int masterColumnId = key.getMasterColumnId();
-        final int masterClass = findClass(masterColumnId);
-        final long keyRows = keyRowBound(grouping.getChild(), keyColumnId);
+        final long keyRows = keyRowBound(input, inputKeyId);
         JoinInput source = null;
         int sourceColumnId = -1;
         int sourceOrder = Integer.MAX_VALUE;
         // the master column itself, then the columns of its class
         for (int i = -1, n = classColumns.size(); i < n; i++) {
             final int columnId = i < 0 ? masterColumnId : classColumns.getQuick(i);
-            if (i > -1 && findClass(columnId) != masterClass) {
+            if (!equalColumns.isEqual(columnId, masterColumnId)) {
                 continue;
             }
-            final JoinInput input = join.getInputs().getQuick(LogicalPlans.joinColumnSource(join, columnId));
-            final OutputSchema output = input.getSourceOutput();
-            final int order = join.getOrderedInputs().indexOf(input);
-            if (input != step && order < sourceOrder && isFilteringSource(join, input) && isFilteredSource(input.getInput())
+            final JoinInput candidate = join.getInputs().getQuick(LogicalPlans.joinColumnSource(join, columnId));
+            final OutputSchema output = candidate.getSourceOutput();
+            final int order = join.getOrderedInputs().indexOf(candidate);
+            if (candidate != step && order < sourceOrder && isFilteringSource(join, candidate) && isFilteredSource(candidate.getInput())
                     && output.getColumnType(output.getColumnIndexById(columnId)) == keyType
-                    && (keyRows < 0 || tableRowBound(input.getInput()) <= keyRows)) {
-                source = input;
+                    && (keyRows < 0 || tableRowBound(candidate.getInput()) <= keyRows)) {
+                source = candidate;
                 sourceColumnId = columnId;
                 sourceOrder = order;
             }
         }
-        if (source != null) {
-            restrict(grouping, keyColumnId, source, sourceColumnId, step.getPosition());
+        if (source == null) {
+            return;
+        }
+        if (input instanceof JoinPlan inputJoin && isReducible(inputJoin)) {
+            final JoinInput keySource = inputJoin.getInputs().getQuick(LogicalPlans.joinColumnSource(inputJoin, inputKeyId));
+            restrict(inputJoin, inputJoin.getOrderedInputs().indexOf(keySource) + 1, inputKeyId, source, sourceColumnId, step.getPosition());
+        } else {
+            final JoinPlan inputJoin = context.joinOf(grouping.getChild(), step.getPosition());
+            inputJoin.setRuntimeFilterHint(join.getRuntimeFilterHint());
+            grouping.replaceInput(0, inputJoin);
+            restrict(inputJoin, 1, keyColumnId, source, sourceColumnId, step.getPosition());
+            inputJoin.getOutput().setTimestampColumnId(LogicalPlans.joinTimestampColumnId(inputJoin, 2));
         }
     }
 
@@ -347,30 +438,16 @@ final class SemiJoinReduction implements OptimiserPass {
     }
 
     /**
-     * Keeps the rows of the GROUP BY's input whose column {@code keyColumnId} equals column {@code sourceColumnId} of
-     * some row of the input {@code source}, by a SEMI step over a read of the source's rows, see {@link SourceReadPlan}:
-     * the generator computes the source once for the join and the read where it cannot build it again, and source read
-     * inlining replaces the read with a copy of the source where it can. The step joins the join the GROUP BY reads,
-     * after the input that defines the column, which no later step changes, see {@link #isReducible}, or any other
-     * input of the GROUP BY in a join of its own.
+     * Keeps the rows of the join whose column {@code keyColumnId} equals column {@code sourceColumnId} of some row of the
+     * input {@code source}, by a SEMI step at {@code stepOrder} over a read of the source's rows, see
+     * {@link SourceReadPlan}: the generator computes the source once for the join and the read where it cannot build it
+     * again, and source read inlining replaces the read with a copy of the source where it can.
      */
-    private void restrict(AggregatePlan grouping, int keyColumnId, JoinInput source, int sourceColumnId, int position) {
+    private void restrict(JoinPlan join, int stepOrder, int keyColumnId, JoinInput source, int sourceColumnId, int position) {
         final SourceReadPlan read = context.nextSourceRead(source, position);
         read.addColumn(context.newColumnId(), source.getInput().getOutput().getColumnIndexById(sourceColumnId), true);
-        context.uniqueSourceReadNames(read);
+        context.uniqueReadNames(read);
         final OutputSchema readOutput = read.getOutput();
-        final LogicalPlan input = grouping.getChild();
-        final JoinPlan join;
-        final int stepOrder;
-        if (input instanceof JoinPlan inputJoin && isReducible(inputJoin)) {
-            join = inputJoin;
-            final JoinInput keySource = join.getInputs().getQuick(LogicalPlans.joinColumnSource(join, keyColumnId));
-            stepOrder = join.getOrderedInputs().indexOf(keySource) + 1;
-        } else {
-            join = context.joinOf(input, position);
-            grouping.replaceInput(0, join);
-            stepOrder = 1;
-        }
         // the join qualifies the read's columns by the step's alias, which another of its inputs may bind already, as
         // the source of a self join does
         final CharSequence sourceAlias = source.getBindingAlias();
@@ -384,9 +461,6 @@ final class SemiJoinReduction implements OptimiserPass {
         join.getInputs().add(step);
         join.getOrderedInputs().insert(stepOrder, 1, step);
         join.addMissingInputColumns();
-        if (join != input) {
-            output.setTimestampColumnId(LogicalPlans.joinTimestampColumnId(join, 2));
-        }
     }
 
     /**
@@ -399,5 +473,40 @@ final class SemiJoinReduction implements OptimiserPass {
             plan = plan.inputAt(0);
         }
         return plan instanceof ScanPlan scan ? context.tableRowBound(scan) : -1;
+    }
+
+    private static final class ObservedFinder implements PlanExpressionVisitor, PlanVisitor {
+        private boolean hasObserved;
+
+        @Override
+        public TreeWalk visit(LogicalPlan plan) {
+            plan.visitReads(this);
+            return hasObserved ? TreeWalk.STOP : TreeWalk.CONTINUE;
+        }
+
+        @Override
+        public int visitColumnId(int columnId, int position) {
+            return columnId;
+        }
+
+        @Override
+        public BoundExpression visitExpression(BoundExpression expression) {
+            if (!hasObserved && SqlExecutionRequirements.isObserved(expression)) {
+                hasObserved = true;
+            }
+            return expression;
+        }
+
+        private boolean hasObserved(LogicalPlan plan) {
+            hasObserved = false;
+            plan.walkTopDown(this);
+            return hasObserved;
+        }
+
+        private boolean hasObservedNode(LogicalPlan plan) {
+            hasObserved = false;
+            plan.visitReads(this);
+            return hasObserved;
+        }
     }
 }

@@ -31,38 +31,42 @@
 
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::errors::{ErrorKind, RowError};
-use crate::kernel::expr::ops::blocks::{self, Lanes64, Words};
-use crate::kernel::expr::ops::cast::{d2l, l2d};
-use crate::kernel::expr::ops::kernels::{per_lane1, splat, ALL_LANES, V};
+use crate::kernel::expr::ops::blocks::{Cell, Lanes64, Words};
+use crate::kernel::expr::ops::cast::d2l;
+use crate::kernel::expr::ops::division::to_long;
+use crate::kernel::expr::ops::kernels::{splat, LANES, V};
 use crate::kernel::expr::ops::Family;
 use crate::kernel::expr::registry::{Args, Conversion, Cx, Kernel, Mode, Op};
 use crate::kernel::expr::types::{nulls, tag, SqlType};
 use crate::kernel::expr::vector::Vector;
 use std::simd::cmp::{SimdPartialEq, SimdPartialOrd};
-use std::simd::num::{SimdFloat, SimdInt, SimdUint};
+use std::simd::num::{SimdFloat, SimdInt};
 use std::simd::{Select, StdFloat};
 
 use super::arith::{error, Message};
 use super::float::{
-    double_of, double_to_decimal, float_of, float_to_decimal, EXACT_INTEGER, EXACT_POWER,
-    HALF_FLOAT, HALF_FLOAT_MASK, POW10_F64,
+    double_of, double_to_decimal, float_of, float_to_decimal, EXACT_INTEGER, HALF_FLOAT,
+    HALF_FLOAT_MASK, POW10_F64,
 };
 use super::operand::{
-    digits_of, lanes1, reading, rows, storing, Cells, Class, Formula, Operand, Read, Stored,
-    DIGITS_64, NULL,
+    digits_of, form, in_class, lanes_of, Class, Form, Lanes, Longs, Operand, Stored, DIGITS_128,
+    DIGITS_64,
 };
-use super::vectors::{self, all_small, run_known, small, Small, Vectors};
+use super::strips::{compute, compute_all, compute_rows, convert};
+use super::vectors::{self, Pairs, PowerOfTen, Small};
+use super::weighed;
 use super::wide::{div_pow10_u128, div_pow10_u64, pow10, pow10_u64, I256, MAX_DIGITS};
 
 pub(in crate::kernel::expr::ops) const FAMILY: Family = Family::of_conversions(conversion);
 
-/// A decimal casts but never converts implicitly: an operation that takes one
-/// reads it at its own scale.
+/// A decimal casts, and converts implicitly to another decimal alone: an
+/// operation that takes one reads it at its own scale.
 fn conversion(source: SqlType, conversion: Conversion) -> Option<Op> {
     let is_cast = match conversion.mode {
         Mode::Cast => true,
         Mode::Candidate => conversion.target.is_decimal(),
-        Mode::Implicit | Mode::Compare | Mode::CompareOnce => false,
+        Mode::Implicit => source.is_decimal() && conversion.target.is_decimal(),
+        Mode::Compare | Mode::CompareOnce | Mode::Encoded => false,
     };
     if !is_cast {
         return None;
@@ -75,32 +79,40 @@ fn conversion(source: SqlType, conversion: Conversion) -> Option<Op> {
 fn cast(source: SqlType, target: SqlType) -> Option<Kernel> {
     if target.is_decimal() {
         return Some(match source.tag() {
-            tag::DOUBLE => Kernel::new("DECIMAL_OF_DOUBLE", of_double, true),
-            tag::FLOAT => Kernel::new("DECIMAL_OF_FLOAT", of_float, true),
-            _ => Kernel::new(
-                "DECIMAL_OF_DECIMAL",
-                of_decimal,
-                !Rescale::of(source, target)?.is_exact,
-            ),
+            tag::DOUBLE => Kernel::new(of_double, true),
+            tag::FLOAT => Kernel::new(of_float, true),
+            _ => {
+                let can_fail = !Rescale::of(source, target)?.is_exact;
+                let widest = source.fixed_width().max(target.fixed_width());
+                weighed(Kernel::new(of_decimal, can_fail).taking_compact(), widest)
+            }
         });
     }
     if !source.is_decimal() {
         return None;
     }
-    let digits =
-        source.decimal_precision() - source.decimal_scale().min(source.decimal_precision());
-    // the integer digits every value of which the target holds
+    Some(match target.tag() {
+        tag::DOUBLE => Kernel::new(to_double, false),
+        tag::FLOAT => Kernel::new(to_float, false),
+        tag::BYTE | tag::SHORT | tag::INT | tag::LONG => {
+            let can_fail = !holds_every(target, source);
+            Kernel::new(to_integer, can_fail)
+        }
+        _ => return None,
+    })
+}
+
+/// Whether the integer type `target` holds every decimal of the type `source`,
+/// truncated.
+fn holds_every(target: SqlType, source: SqlType) -> bool {
     let capacity = match target.tag() {
-        tag::DOUBLE => return Some(Kernel::new("DOUBLE_OF_DECIMAL", to_double, false)),
-        tag::FLOAT => return Some(Kernel::new("FLOAT_OF_DECIMAL", to_float, false)),
         tag::BYTE => 2,
         tag::SHORT => 4,
         tag::INT => 9,
-        tag::LONG => 18,
-        _ => return None,
+        _ => DIGITS_64,
     };
-    let can_fail = digits > capacity || source.decimal_scale() >= MAX_DIGITS;
-    Some(Kernel::new("INTEGER_OF_DECIMAL", to_integer, can_fail))
+    let scale = source.decimal_scale();
+    scale < MAX_DIGITS && source.decimal_precision().saturating_sub(scale) <= capacity
 }
 
 /// The digits and the scale of a value that a conversion to a decimal
@@ -153,18 +165,29 @@ impl Rescale {
 
 /// An integer that rescales a decimal.
 trait Rescaled: Class {
+    /// Digits that every value has room in.
+    const DIGITS: u32;
+
     /// `self`, not NULL, rescaled, or `None` when it has a digit to remove
     /// that is not zero, or too many digits.
     fn rescaled(self, by: Rescale) -> Option<Self>;
 }
 
 impl Rescaled for i64 {
+    const DIGITS: u32 = 19;
+
     #[inline(always)]
     fn rescaled(self, by: Rescale) -> Option<Self> {
+        if self == 0 {
+            return Some(0);
+        }
         let magnitude = self.unsigned_abs();
         if by.down == 0 {
             return (magnitude < pow10_u64(by.digits))
                 .then(|| self.wrapping_mul(pow10_u64(by.up) as i64));
+        }
+        if by.down > DIGITS_64 {
+            return None;
         }
         let quotient = div_pow10_u64(magnitude, by.down);
         let is_exact = quotient.wrapping_mul(pow10_u64(by.down)) == magnitude;
@@ -177,6 +200,8 @@ impl Rescaled for i64 {
 }
 
 impl Rescaled for i128 {
+    const DIGITS: u32 = DIGITS_128;
+
     #[inline(always)]
     fn rescaled(self, by: Rescale) -> Option<Self> {
         let magnitude = self.unsigned_abs();
@@ -195,6 +220,8 @@ impl Rescaled for i128 {
 }
 
 impl Rescaled for I256 {
+    const DIGITS: u32 = MAX_DIGITS;
+
     #[inline(always)]
     fn rescaled(self, by: Rescale) -> Option<Self> {
         if self.is_zero() {
@@ -259,50 +286,6 @@ fn types(from: SqlType, to: SqlType) -> i64 {
     from.code() as u32 as i64 | (to.code() as i64) << 32
 }
 
-/// A rescale of the 64-bit class by appending zeros.
-#[derive(Copy, Clone)]
-struct Raise<const IS_SCALED: bool> {
-    power: i64,
-    /// The largest magnitude that fits the target.
-    limit: i64,
-    route: Route,
-}
-
-impl<const IS_SCALED: bool> Formula<1> for Raise<IS_SCALED> {
-    type R = i64;
-
-    #[inline(always)]
-    fn apply(self, [a]: [V<i64>; 1]) -> (V<i64>, u64) {
-        let is_null = a.simd_eq(splat(NULL));
-        // the magnitude of NULL wraps to NULL, below any limit
-        let fits = a.abs().simd_le(splat(self.limit));
-        let value = if IS_SCALED {
-            is_null.select(a, a * splat(self.power))
-        } else {
-            a
-        };
-        (value, fits.to_bitmask())
-    }
-
-    fn error(self, [a]: [i64; 1]) -> RowError {
-        self.route.error(I256::of(a as i128))
-    }
-}
-
-/// The formula of a rescale of small decimals.
-#[inline(always)]
-fn rescale_small<S: Stored>(by: Rescale) -> impl Fn([Small; 1]) -> (S::Lanes, u64) + Copy {
-    let (up, down) = (vectors::power(by.up), vectors::power(by.down));
-    let limit = limit_of(by.digits);
-    #[inline(always)]
-    move |[a]| {
-        let value = a.value / splat(down);
-        let is_known =
-            a.is_known & value.trunc().simd_eq(value) & value.abs().simd_lt(splat(limit));
-        vectors::stored::<S>(value * splat(up), is_known, a.is_null)
-    }
-}
-
 /// `10^digits` for a comparison with an integer below [`EXACT_INTEGER`], which
 /// is less than any power that is no DOUBLE.
 fn limit_of(digits: u32) -> f64 {
@@ -310,32 +293,6 @@ fn limit_of(digits: u32) -> f64 {
         .get(digits as usize)
         .copied()
         .unwrap_or(f64::INFINITY)
-}
-
-/// A rescale of the 64-bit class by removing digits.
-#[derive(Copy, Clone)]
-struct Lower {
-    by: Rescale,
-    route: Route,
-}
-
-impl Formula<1> for Lower {
-    type R = i64;
-
-    #[inline(always)]
-    fn apply(self, [a]: [V<i64>; 1]) -> (V<i64>, u64) {
-        if let Some(value) = all_small(a, rescale_small::<i64>(self.by)) {
-            return (value, ALL_LANES);
-        }
-        let is_null = a.simd_eq(splat(NULL));
-        let value = per_lane1(a, |a: i64| a.rescaled(self.by).unwrap_or(NULL));
-        let ok = is_null | value.simd_ne(splat(NULL));
-        (is_null.select(a, value), ok.to_bitmask())
-    }
-
-    fn error(self, [a]: [i64; 1]) -> RowError {
-        self.route.error(I256::of(a as i128))
-    }
 }
 
 /// The cast of a decimal or an integer to a decimal.
@@ -350,112 +307,255 @@ fn of_decimal(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
         .unwrap_or(Mode::Cast);
     let by = Rescale::of(from, to)
         .ok_or_else(|| KernelError::invalid(format!("no cast of {from} to {to}")))?;
-    let route = Route { from, to, is_candidate: mode == Mode::Candidate };
+    if by.up == 0 && by.is_exact {
+        if from.is_decimal() && args.get(0)?.width() <= size_of::<i64>() {
+            out.try_compact();
+        }
+        return convert(cx, a, out);
+    }
+    let route = Route {
+        from: cx.source_type()?,
+        to,
+        is_candidate: mode == Mode::Candidate,
+    };
     let from_width = args.get(0)?.width();
-    let width = from_width.max(out.width());
-    let can_fail = !by.is_exact;
     // whether 64 bits hold every value that fits, at the scale of the target
-    let is_long = width <= 8
+    let is_long = out.width() <= 8
         || by.up == 0
         || digits_of_source(from).is_some_and(|(digits, _)| digits + by.up <= DIGITS_64);
-    if from_width <= 8 && is_long {
-        // 19 digits hold every LONG
-        let by = Rescale { digits: by.digits.min(19), ..by };
-        if by.down > 0 {
-            return lanes1(cx, a, out, can_fail, Lower { by, route });
-        }
-        let limit = if by.digits < 19 {
-            pow10_u64(by.digits) as i64 - 1
-        } else {
-            i64::MAX
-        };
-        let power = pow10_u64(by.up) as i64;
+    if from_width <= 8 && by.down == 0 && is_long {
         return if by.up > 0 {
-            lanes1(cx, a, out, can_fail, Raise::<true> { power, limit, route })
+            raise::<true>(cx, a, out, by, route)
         } else {
-            lanes1(cx, a, out, can_fail, Raise::<false> { power, limit, route })
+            raise::<false>(cx, a, out, by, route)
         };
     }
-    let is_scalar = a.is_scalar();
     if from_width <= 8 && by.down == 0 && by.up <= DIGITS_64 {
-        // 128 bits hold the product of two longs
-        let power = pow10_u64(by.up) as i64;
-        let limit = pow10_u64(by.digits.min(19));
-        return storing!(out.width(), S => reading!(a, i64, [W64], |a| {
-            rows::<S>(cx, out, is_scalar, |row| {
-                let a: i64 = a.read(row);
-                if a.is_null() {
-                    return Ok(S::of(a));
-                }
-                if a.unsigned_abs() >= limit {
-                    return Err(route.error(a.i256()));
-                }
-                Ok(S::of(a as i128 * power as i128))
-            })
-        }));
+        return raise_wide(cx, a, out, by, route);
     }
-    /// The value `a` rescaled, as the target stores it.
-    #[inline(always)]
-    fn rescaled<T: Rescaled, S: Stored>(a: T, by: Rescale, route: Route) -> Result<S, RowError> {
-        if a.is_null() {
-            return Ok(S::of(a));
-        }
-        match a.rescaled(by) {
-            Some(value) => Ok(S::of(value)),
-            None => Err(route.error(a.i256())),
-        }
-    }
-    macro_rules! wide {
-        ($t:ty, $w:literal, [$($cells:ident),*]) => {
-            storing!(out.width(), S => {
-                let by_row = |row: usize| rescaled::<$t, S>(a.cells.at(row), by, route);
-                let is_done = if by.up | by.down > 0 {
-                    small::<S, 1>(cx, [a], out, rescale_small::<S>(by), by_row)?
-                } else {
-                    let limit = Vectors::<Words<$w>>::same(I256::pow10(by.digits));
-                    run_known::<_, S, 1>(
-                        cx,
-                        [Vectors::<Words<$w>>::of(&a)?],
-                        out,
-                        #[inline(always)]
-                        |[a]| {
-                            let (fits, _) = vectors::compare(vectors::magnitude(a), limit);
-                            (S::of_words(a), fits.to_bitmask())
-                        },
-                        by_row,
-                    )?
-                };
-                if is_done {
-                    return Ok(());
-                }
-                reading!(a, $t, [$($cells),*], |a| {
-                    rows(cx, out, is_scalar, |row| rescaled::<$t, S>(a.read(row), by, route))
-                })
-            })
-        };
-    }
-    if width == 16 {
-        wide!(i128, 2, [W64, W128])
+    let width = if by.up > 0 {
+        from_width.max(out.width())
     } else {
-        wide!(I256, 4, [W128, W256])
+        from_width
+    };
+    match (width, by.up | by.down) {
+        (16, 0) => in_class!(out.width(), R => limit::<i128, R, 2>(cx, a, out, by.digits, route)),
+        (32, 0) => in_class!(out.width(), R => limit::<I256, R, 4>(cx, a, out, by.digits, route)),
+        _ => in_class!(width, T => rescale::<T>(cx, a, out, by, route)),
     }
 }
 
-/// The range of an integer type, and its NULL.
-fn range_of(ty: SqlType) -> KernelResult<(i64, i64, i64)> {
+/// The largest magnitude of the 64-bit class that is below `10^digits`.
+fn long_limit(digits: u32) -> i64 {
+    // 19 digits hold every LONG
+    if digits < 19 {
+        pow10_u64(digits) as i64 - 1
+    } else {
+        i64::MAX
+    }
+}
+
+/// A rescale in the 64-bit class that appends zeros, or none.
+fn raise<const IS_SCALED: bool>(
+    cx: &mut Cx,
+    a: Operand,
+    out: &mut Vector,
+    by: Rescale,
+    route: Route,
+) -> KernelResult<()> {
+    let power = pow10_u64(by.up) as i64;
+    let raised = {
+        #[inline(always)]
+        move |a: Longs| {
+            if IS_SCALED {
+                Longs { value: a.value * splat(power), ..a }.or_null()
+            } else {
+                a.or_null()
+            }
+        }
+    };
+    if by.is_exact {
+        return compute_all::<i64, i64, 1>(
+            cx,
+            [a],
+            out,
+            #[inline(always)]
+            move |[a]| raised(form::<i64, _>(a)),
+        );
+    }
+    let limit = long_limit(by.digits);
+    compute::<i64, i64, 1>(
+        cx,
+        [a],
+        out,
+        #[inline(always)]
+        move |[a]| {
+            let a: Longs = form::<i64, _>(a);
+            let fits = a.value.abs().simd_le(splat(limit)) | a.is_null;
+            (raised(a), fits.to_bitmask())
+        },
+        move |[a]| {
+            if a.is_null() {
+                return Ok(a);
+            }
+            if a.unsigned_abs() > limit as u64 {
+                return Err(route.error(a.i256()));
+            }
+            Ok(a.times_pow10(power))
+        },
+    )
+}
+
+/// A rescale of the 64-bit class that appends zeros in 128 bits, which hold the
+/// product of two longs.
+fn raise_wide(
+    cx: &mut Cx,
+    a: Operand,
+    out: &mut Vector,
+    by: Rescale,
+    route: Route,
+) -> KernelResult<()> {
+    let power = pow10_u64(by.up) as i64;
+    let limit = long_limit(by.digits);
+    let by_row = {
+        #[inline(always)]
+        move |[a]: [i64; 1]| {
+            if a.is_null() {
+                return Ok(i128::NULL);
+            }
+            if a.unsigned_abs() > limit as u64 {
+                return Err(route.error(a.i256()));
+            }
+            Ok(a as i128 * power as i128)
+        }
+    };
+    if !vectors::multiplies(cx.tier) {
+        return compute_rows::<i64, i128, 1>(cx, [a], out, by_row);
+    }
+    compute::<i64, i128, 1>(
+        cx,
+        [a],
+        out,
+        #[inline(always)]
+        move |[a]| {
+            let a: Longs = form::<i64, _>(a);
+            let fits = a.value.abs().simd_le(splat(limit)) | a.is_null;
+            let power = Longs {
+                value: splat(power),
+                is_null: Lanes64::splat(false),
+            };
+            (vectors::product(a, power), fits.to_bitmask())
+        },
+        by_row,
+    )
+}
+
+/// A rescale in the class `T`.
+fn rescale<T: Rescaled>(
+    cx: &mut Cx,
+    a: Operand,
+    out: &mut Vector,
+    by: Rescale,
+    route: Route,
+) -> KernelResult<()> {
+    let limit = limit_of(by.digits);
+    let (up, down) = (vectors::power(by.up), PowerOfTen::new(by.down));
+    let by = Rescale { digits: by.digits.min(T::DIGITS), ..by };
+    let by_row = {
+        #[inline(always)]
+        move |[a]: [T; 1]| {
+            let is_null = a.is_null();
+            if is_null && !T::IS_LONG {
+                return Ok(a);
+            }
+            let value = a.rescaled(by);
+            let value = if is_null { Some(a) } else { value };
+            value.ok_or_else(|| route.error(a.i256()))
+        }
+    };
+    if up.is_nan() || down.value.is_nan() {
+        return compute_rows::<T, T, 1>(cx, [a], out, by_row);
+    }
+    if by.down > 0 {
+        return compute::<T, T, 1>(
+            cx,
+            [a],
+            out,
+            #[inline(always)]
+            move |[a]| {
+                let a: Small = form::<T, _>(a);
+                let value = down.truncated(a.value);
+                // a quotient that is no integer fails
+                let is_exact = (value * splat(down.value)).simd_eq(a.value);
+                let fits = is_exact & value.abs().simd_lt(splat(limit));
+                vectors::stored::<T>(value, a.is_known & fits, a.is_null)
+            },
+            by_row,
+        );
+    }
+    // the values that fit the target and whose product is exact
+    let limit = limit.min(vectors::LIMIT / up);
+    compute::<T, T, 1>(
+        cx,
+        [a],
+        out,
+        #[inline(always)]
+        move |[a]| {
+            let a: Small = form::<T, _>(a);
+            let fits = a.value.abs().simd_lt(splat(limit));
+            vectors::stored::<T>(a.value * splat(up), a.is_known & fits, a.is_null)
+        },
+        by_row,
+    )
+}
+
+/// A cast of a wide decimal to fewer digits at its own scale, in the class `R`
+/// of the target.
+fn limit<T: Class<Cell: Cell<Lanes = Words<W>>>, R: Class, const W: usize>(
+    cx: &mut Cx,
+    a: Operand,
+    out: &mut Vector,
+    digits: u32,
+    route: Route,
+) -> KernelResult<()> {
+    let power = I256::pow10(digits);
+    let limit = T::Cell::load(&[Stored::of(power); LANES]);
+    compute::<T, R, 1>(
+        cx,
+        [a],
+        out,
+        #[inline(always)]
+        move |[a]| {
+            // NULL, its own magnitude, is less than any limit
+            let (fits, _) = vectors::compare(vectors::magnitude(a), limit);
+            (R::Cell::lanes_of(Form::of_words(a)), fits.to_bitmask())
+        },
+        move |[a]| {
+            let value = a.i256();
+            if a.is_null() || value.magnitude() < power.magnitude() {
+                Ok(R::of_i256(value))
+            } else {
+                Err(route.error(value))
+            }
+        },
+    )
+}
+
+/// The range of an integer type, and whether it has a NULL other than 0.
+fn range_of(ty: SqlType) -> KernelResult<(i64, i64, bool)> {
     Ok(match ty.tag() {
-        tag::BYTE => (i8::MIN as i64, i8::MAX as i64, 0),
-        tag::SHORT => (i16::MIN as i64, i16::MAX as i64, 0),
-        tag::INT => (i32::MIN as i64, i32::MAX as i64, nulls::INT as i64),
-        tag::LONG => (i64::MIN, i64::MAX, nulls::LONG),
+        tag::BYTE => (i8::MIN as i64, i8::MAX as i64, false),
+        tag::SHORT => (i16::MIN as i64, i16::MAX as i64, false),
+        tag::INT => (i32::MIN as i64, i32::MAX as i64, true),
+        tag::LONG => (i64::MIN, i64::MAX, true),
         _ => return Err(KernelError::invalid(format!("{ty} is no integer"))),
     })
 }
 
 /// An integer that truncates a decimal.
 trait Truncated: Class {
-    /// `self`, not NULL, without its `scale` last digits, or `None` past the
-    /// 64 bits of any integer.
+    /// `self` without its `scale` last digits, or `None` past the 64 bits of any
+    /// integer; any number for a NULL where [`Class::IS_LONG`].
     fn truncated(self, scale: u32) -> Result<Option<i64>, RowError>;
 }
 
@@ -463,7 +563,12 @@ impl Truncated for i64 {
     #[inline(always)]
     fn truncated(self, scale: u32) -> Result<Option<i64>, RowError> {
         let quotient = div_pow10_u64(self.unsigned_abs(), scale) as i64;
-        Ok(Some(if self < 0 { -quotient } else { quotient }))
+        // the magnitude of NULL, at the scale 0, is no LONG
+        Ok(Some(if self < 0 {
+            quotient.wrapping_neg()
+        } else {
+            quotient
+        }))
     }
 }
 
@@ -490,155 +595,51 @@ impl Truncated for I256 {
     }
 }
 
-/// The cast of a decimal to an integer type.
-#[derive(Copy, Clone)]
-struct ToInteger {
-    scale: u32,
-    /// The range of the type, and its NULL.
-    min: i64,
-    max: i64,
-    null: i64,
-    from: SqlType,
-    to: SqlType,
-}
-
-impl ToInteger {
-    #[inline(always)]
-    fn of<T: Truncated>(self, a: T) -> Result<i64, RowError> {
-        if a.is_null() {
-            return Ok(self.null);
-        }
-        match a.truncated(self.scale)? {
-            Some(value) if value >= self.min && value <= self.max => Ok(value),
-            _ => Err(inconvertible(a.i256(), self.from, self.to)),
-        }
-    }
-
-    /// The formula of the cast of small decimals to an INT or a LONG, whose
-    /// NULLs are those of decimals.
-    #[inline(always)]
-    fn small<S: Stored>(self) -> impl Fn([Small; 1]) -> (S::Lanes, u64) + Copy {
-        let power = vectors::power(self.scale);
-        let (min, max) = (self.min as f64, self.max as f64);
-        #[inline(always)]
-        move |[a]| {
-            let value = (a.value / splat(power)).trunc();
-            let fits = value.simd_ge(splat(min)) & value.simd_le(splat(max));
-            vectors::stored::<S>(value, a.is_known & fits, a.is_null)
-        }
-    }
-}
-
-/// The cast of the 64-bit class to an INT or a LONG.
-impl Formula<1> for ToInteger {
-    type R = i64;
-
-    #[inline(always)]
-    fn apply(self, [a]: [V<i64>; 1]) -> (V<i64>, u64) {
-        if let Some(value) = all_small(a, self.small::<i64>()) {
-            return (value, ALL_LANES);
-        }
-        let is_null = a.simd_eq(splat(NULL));
-        let value = per_lane1(a, |a: i64| {
-            let quotient = div_pow10_u64(a.unsigned_abs(), self.scale) as i64;
-            // NULL without a scale stays the smallest value
-            if a < 0 {
-                quotient.wrapping_neg()
-            } else {
-                quotient
-            }
-        });
-        let fits = value.simd_ge(splat(self.min)) & value.simd_le(splat(self.max));
-        (is_null.select(a, value), (fits | is_null).to_bitmask())
-    }
-
-    fn error(self, [a]: [i64; 1]) -> RowError {
-        inconvertible(I256::of(a as i128), self.from, self.to)
-    }
-}
-
 /// The cast of a decimal to BYTE, SHORT, INT or LONG.
 fn to_integer(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
     let a = Operand::of(cx, args, 0)?;
-    let (from, to) = (args.ty(0)?, cx.ty);
-    let (min, max, null) = range_of(to)?;
-    let cast = ToInteger { scale: a.scale, min, max, null, from, to };
-    let is_scalar = a.is_scalar();
-    if matches!(to.tag(), tag::INT | tag::LONG) {
-        if from.fixed_width() <= Some(8) {
-            return lanes1(cx, a, out, true, cast);
-        }
-        let is_done = storing!(out.width(), S => {
-            small::<S, 1>(cx, [a], out, cast.small::<S>(), |row| {
-                Ok(S::of(cast.of::<I256>(a.cells.at(row))?))
-            })
-        })?;
-        if is_done {
-            return Ok(());
-        }
-    }
-    macro_rules! by_row {
-        ($t:ty, [$cells:ident]) => {{
-            macro_rules! into {
-                ($s:ty) => {
-                    reading!(a, $t, [$cells], |a| rows::<$s>(cx, out, is_scalar, |row| {
-                        Ok(cast.of::<$t>(a.read(row))? as $s)
-                    }))
-                };
+    let (min, max, has_null) = range_of(cx.ty)?;
+    // the store of the 64-bit class makes its NULL that of an INT
+    let null = if has_null { i64::NULL } else { 0 };
+    let (from, to, scale) = (cx.source_type()?, cx.ty, a.scale);
+    let power = PowerOfTen::new(scale);
+    let is_held = holds_every(to, args.ty(0)?);
+    in_class!(args.get(0)?.width(), T => {
+        let by_row = {
+            #[inline(always)]
+            move |[a]: [T; 1]| {
+                let is_null = a.is_null();
+                if is_null && !T::IS_LONG {
+                    return Ok(null);
+                }
+                match a.truncated(scale)? {
+                    Some(value) if is_held || is_null || value >= min && value <= max => {
+                        Ok(if is_null { null } else { value })
+                    }
+                    _ => Err(inconvertible(a.i256(), from, to)),
+                }
             }
-            match to.tag() {
-                tag::BYTE => into!(i8),
-                tag::SHORT => into!(i16),
-                tag::INT => into!(i32),
-                _ => into!(i64),
-            }
-        }};
-    }
-    match from.tag() {
-        tag::DECIMAL256 => by_row!(I256, [W256]),
-        tag::DECIMAL128 => by_row!(i128, [W128]),
-        _ => by_row!(i64, [W64]),
-    }
-}
-
-/// The bits of a DOUBLE whose decimal the 64-bit class holds.
-#[derive(Copy, Clone)]
-struct OfDouble {
-    /// `10^scale`, exactly.
-    power: f64,
-    scale: u32,
-    /// The values below it fit the target.
-    limit: i64,
-    to: SqlType,
-}
-
-impl Formula<1> for OfDouble {
-    type R = i64;
-
-    #[inline(always)]
-    fn apply(self, [bits]: [V<i64>; 1]) -> (V<i64>, u64) {
-        let value = V::<f64>::from_bits(bits.cast::<u64>());
-        let is_finite = value.is_finite();
-        let (decimal, known) = shortest_of_doubles(value, self.power);
-        // the lanes past 2^53 are unknown
-        let mut decimal = d2l(decimal);
-        let is_unknown = is_finite & !known;
-        if is_unknown.any() {
-            let slow = per_lane1(value, |value: f64| {
-                double_to_decimal(value, self.scale)
-                    .and_then(|decimal| decimal.narrow())
-                    .and_then(|decimal| i64::try_from(decimal).ok())
-                    .unwrap_or(i64::MAX)
-            });
-            decimal = is_unknown.select(slow, decimal);
+        };
+        if power.value.is_nan() {
+            return compute_rows::<T, i64, 1>(cx, [a], out, by_row);
         }
-        let fits = decimal.abs().simd_lt(splat(self.limit)) | !is_finite;
-        (is_finite.select(decimal, splat(NULL)), fits.to_bitmask())
-    }
-
-    fn error(self, [bits]: [i64; 1]) -> RowError {
-        inconvertible_double(bits, self.to)
-    }
+        compute::<T, i64, 1>(
+            cx,
+            [a],
+            out,
+            #[inline(always)]
+            move |[a]| {
+                let a: Small = form::<T, _>(a);
+                let value = power.truncated(a.value);
+                let fits = value.simd_ge(splat(min as f64)) & value.simd_le(splat(max as f64));
+                (
+                    a.is_null.select(splat(null), to_long(value)),
+                    (a.is_known & fits | a.is_null).to_bitmask(),
+                )
+            },
+            by_row,
+        )
+    })
 }
 
 /// The shortest decimals of floating-point numbers at the scale of the target,
@@ -679,237 +680,230 @@ fn shortest_of_doubles(value: V<f64>, power: f64) -> (V<f64>, Lanes64) {
     shortest_decimals(
         value * splat(power),
         #[inline(always)]
-        |nearest| (nearest / splat(power)).simd_eq(value),
+        move |nearest| (nearest / splat(power)).simd_eq(value),
         DOUBLE_DIGITS,
     )
 }
 
-/// The decimals `value` as `S` stores them, NULL where the number `is_null`,
-/// and the bits of the lanes that are known and below `limit`.
+/// The decimals `value` in the class `T`, NULL where the number `is_null`, and
+/// the bits of the lanes that are known and below `limit`.
 #[inline(always)]
-fn stored_below<S: Stored>(
+fn stored_below<T: Class>(
     (value, is_known): (V<f64>, Lanes64),
     limit: f64,
     is_null: Lanes64,
-) -> (S::Lanes, u64) {
+) -> (Lanes<T>, u64) {
     let fits = is_known & value.abs().simd_lt(splat(limit)) | is_null;
-    let values = is_null.select(splat(NULL), d2l(value));
-    (S::of_longs(values), fits.to_bitmask())
-}
-
-#[cold]
-fn inconvertible_double(bits: i64, to: SqlType) -> RowError {
-    RowError::new(
-        ErrorKind::InconvertibleDouble,
-        [bits, SqlType::DOUBLE.code() as i64, to.code() as i64],
-    )
+    let values = Longs { value: d2l(value), is_null };
+    (lanes_of::<T>(values), fits.to_bitmask())
 }
 
 /// The cast of a DOUBLE to a decimal.
 fn of_double(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
     let to = cx.ty;
-    let vector = args.get(0)?;
-    let is_scalar = vector.is_scalar();
     let (precision, scale) = (to.decimal_precision(), to.decimal_scale());
-    if out.width() <= 8 && scale <= EXACT_POWER {
-        let cells = if is_scalar {
-            Cells::Same(I256::of(vector.first::<i64>()? as i128))
-        } else {
-            Cells::W64(vector.values()?)
-        };
-        let formula = OfDouble {
-            power: POW10_F64[scale as usize % POW10_F64.len()],
-            scale,
-            limit: pow10_u64(precision) as i64,
-            to,
-        };
-        return lanes1(cx, Operand { cells, scale: 0 }, out, true, formula);
-    }
-    let values = vector.values::<f64>()?;
     let (power, limit) = (vectors::power(scale), limit_of(precision));
-    let doubles = [blocks::Operand::<f64>::of(vector, cx.rows)?];
-    storing!(out.width(), S => {
-        let by_row = |row: usize| {
-            let value = values.get(row).copied().unwrap_or(f64::NAN);
+    let bits = Operand::of_bits(cx, args.get(0)?)?;
+    in_class!(out.width(), T => compute::<i64, T, 1>(
+        cx,
+        [bits],
+        out,
+        #[inline(always)]
+        move |[bits]: [V<i64>; 1]| {
+            let value = V::<f64>::from_bits(bits.cast::<u64>());
+            let decimals = shortest_of_doubles(value, power);
+            stored_below::<T>(decimals, limit, !value.is_finite())
+        },
+        move |[bits]| {
+            let value = f64::from_bits(bits as u64);
             if !value.is_finite() {
-                return Ok(S::of(I256::NULL));
+                return Ok(T::NULL);
             }
             match double_to_decimal(value, scale) {
-                Some(decimal) if decimal.magnitude() < pow10(precision) => Ok(S::of(decimal)),
-                _ => Err(inconvertible_double(value.to_bits() as i64, to)),
+                Some(decimal) if decimal.magnitude() < pow10(precision) => {
+                    Ok(T::of_i256(decimal))
+                }
+                _ => Err(RowError::new(
+                    ErrorKind::InconvertibleDouble,
+                    [bits, SqlType::DOUBLE.code() as i64, to.code() as i64],
+                )),
             }
-        };
-        let is_done = run_known::<_, S, 1>(
-            cx,
-            doubles,
-            out,
-            #[inline(always)]
-            |[value]| {
-                let decimals = shortest_of_doubles(value, power);
-                stored_below::<S>(decimals, limit, !value.is_finite())
-            },
-            by_row,
-        )?;
-        if is_done {
-            return Ok(());
-        }
-        rows(cx, out, is_scalar, by_row)
-    })
+        },
+    ))
 }
 
 /// The cast of a FLOAT to a decimal.
 fn of_float(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
     let to = cx.ty;
-    let vector = args.get(0)?;
-    let is_scalar = vector.is_scalar();
     let (precision, scale) = (to.decimal_precision(), to.decimal_scale());
-    let values = vector.values::<f32>()?;
     // 10^10 is the largest power of ten that is exactly a FLOAT
     let power = vectors::power(if scale <= 10 { scale } else { u32::MAX });
     let limit = limit_of(precision);
-    let floats = [blocks::Operand::<f32>::of(vector, cx.rows)?];
-    storing!(out.width(), S => {
-        let by_row = |row: usize| {
-            let value = values.get(row).copied().unwrap_or(f32::NAN);
+    let bits = Operand::of_bits(cx, args.get(0)?)?;
+    in_class!(out.width(), T => compute::<i32, T, 1>(
+        cx,
+        [bits],
+        out,
+        #[inline(always)]
+        move |[bits]: [V<i32>; 1]| {
+            let value = V::<f32>::from_bits(bits.cast::<u32>());
+            let decimals = shortest_decimals(
+                value.cast::<f64>() * splat(power),
+                #[inline(always)]
+                move |nearest| {
+                    let quotient = nearest.cast::<f32>() / splat(power as f32);
+                    quotient.simd_eq(value).cast()
+                },
+                FLOAT_DIGITS,
+            );
+            stored_below::<T>(decimals, limit, !value.is_finite().cast())
+        },
+        move |[bits]| {
+            let value = f32::from_bits(bits as u32);
             if !value.is_finite() {
-                return Ok(S::of(I256::NULL));
+                return Ok(T::NULL);
             }
             match float_to_decimal(value, scale) {
-                Some(decimal) if decimal.magnitude() < pow10(precision) => Ok(S::of(decimal)),
+                Some(decimal) if decimal.magnitude() < pow10(precision) => {
+                    Ok(T::of_i256(decimal))
+                }
                 _ => Err(RowError::new(
                     ErrorKind::InconvertibleFloat,
-                    [
-                        value.to_bits() as i32 as i64,
-                        SqlType::FLOAT.code() as i64,
-                        to.code() as i64,
-                    ],
+                    [bits as i64, SqlType::FLOAT.code() as i64, to.code() as i64],
                 )),
             }
-        };
-        let is_done = run_known::<_, S, 1>(
-            cx,
-            floats,
-            out,
-            #[inline(always)]
-            |[value]| {
-                let decimals = shortest_decimals(
-                    value.cast::<f64>() * splat(power),
-                    #[inline(always)]
-                    |nearest| {
-                        let quotient = nearest.cast::<f32>() / splat(power as f32);
-                        quotient.simd_eq(value).cast()
-                    },
-                    FLOAT_DIGITS,
-                );
-                stored_below::<S>(decimals, limit, !value.is_finite().cast())
-            },
-            by_row,
-        )?;
-        if is_done {
-            return Ok(());
-        }
-        rows(cx, out, is_scalar, by_row)
-    })
+        },
+    ))
 }
 
-/// The bits of the DOUBLE closest to a decimal of the 64-bit class, whose
-/// scale has an exact power of ten.
-#[derive(Copy, Clone)]
-struct ToDouble {
-    power: f64,
-    scale: u32,
-}
-
-impl Formula<1> for ToDouble {
-    type R = i64;
-
-    #[inline(always)]
-    fn apply(self, [a]: [V<i64>; 1]) -> (V<i64>, u64) {
-        let is_null = a.simd_eq(splat(NULL));
-        // the quotient of two exact doubles rounds once
-        let is_exact = a.abs().simd_le(splat(EXACT_INTEGER as i64)) & !is_null;
-        let mut value = l2d(a) / splat(self.power);
-        let is_unknown = !is_exact & !is_null;
-        if is_unknown.any() {
-            let slow = per_lane1(a, |a: i64| double_of(I256::of(a as i128), self.scale));
-            value = is_unknown.select(slow, value);
-        }
-        let value = is_null.select(splat(f64::from_bits(nulls::DOUBLE_BITS)), value);
-        (value.to_bits().cast::<i64>(), ALL_LANES)
+/// The doubles closest to the quotients of `values`, of up to 18 digits, by
+/// `power`, one of up to 10^18.
+///
+/// A value past 2^53 is the sum of two doubles, and so is its quotient: the
+/// second is that of the exact remainder of the first and of the rest of the
+/// value. It rounds twice, by less than `2^-52` of itself, which is less than
+/// `2^-51` units of the first. Their sum rounds as the quotient does: that is
+/// half way between two doubles, and the second one exact, or lies `2^-43`
+/// units or more away from there.
+#[inline(always)]
+fn closest_doubles(values: V<i64>, power: V<f64>) -> V<f64> {
+    let Pairs { high, low } =
+        Pairs::of_longs(Longs { value: values, is_null: Lanes64::splat(false) });
+    let quotient = high / power;
+    let is_exact = (values + splat(EXACT_INTEGER as i64))
+        .cast::<u64>()
+        .simd_le(splat(2 * EXACT_INTEGER as u64));
+    if (is_exact | values.simd_eq(splat(i64::NULL))).all() {
+        return quotient;
     }
+    let rest = quotient.mul_add(-power, high) + low;
+    quotient + rest / power
+}
+
+/// The doubles closest to the quotients of decimals of any size by `power`, and
+/// the lanes where they are known and where the decimals are NULL.
+#[inline(always)]
+fn quotients<T: Class>(values: Lanes<T>, power: f64, fuses: bool) -> (V<f64>, Lanes64, Lanes64) {
+    let power = splat(power);
+    let Small { value, is_known, is_null } = form::<T, _>(values);
+    if !fuses || (is_known | is_null).all() {
+        // the quotient of two exact doubles rounds once
+        return (value / power, is_known, is_null);
+    }
+    let (quotient, is_known) = form::<T, Pairs>(values).quotient(power);
+    (quotient, is_known, is_null)
 }
 
 /// The cast of a decimal to a DOUBLE.
 fn to_double(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
     let a = Operand::of(cx, args, 0)?;
-    let (is_scalar, scale) = (a.is_scalar(), a.scale);
-    if args.get(0)?.width() <= 8 && scale <= EXACT_POWER {
-        let power = POW10_F64[scale as usize % POW10_F64.len()];
-        return lanes1(cx, a, out, false, ToDouble { power, scale });
-    }
-    let by_row = |row: usize| {
-        let a: I256 = a.cells.at(row);
-        Ok(if a.is_null() {
-            f64::from_bits(nulls::DOUBLE_BITS)
-        } else {
-            double_of(a, scale)
-        })
-    };
+    let scale = a.scale;
     let power = vectors::power(scale);
-    let is_done = small::<f64, 1>(
-        cx,
-        [a],
-        out,
-        #[inline(always)]
-        |[a]| {
-            // the quotient of two exact doubles rounds once
-            let value = a.value / splat(power);
-            let is_known = a.is_known & vectors::is_exact(value) | a.is_null;
-            let null = splat(f64::from_bits(nulls::DOUBLE_BITS));
-            (a.is_null.select(null, value), is_known.to_bitmask())
-        },
-        by_row,
-    )?;
-    if is_done {
-        return Ok(());
-    }
-    rows::<f64>(cx, out, is_scalar, by_row)
+    let null = f64::from_bits(nulls::DOUBLE_BITS);
+    let fuses = vectors::fuses(cx.tier);
+    in_class!(args.get(0)?.width(), T => {
+        let by_row = {
+            #[inline(always)]
+            move |[a]: [T; 1]| {
+                Ok(if a.is_null() {
+                    null
+                } else {
+                    double_of(a.i256(), scale)
+                })
+            }
+        };
+        if power.is_nan() {
+            return compute_rows::<T, f64, 1>(cx, [a], out, by_row);
+        }
+        if a.width() <= 8 && fuses {
+            return compute_all::<i64, f64, 1>(
+                cx,
+                [a],
+                out,
+                #[inline(always)]
+                move |[a]| {
+                    let quotient = closest_doubles(a, splat(power));
+                    a.simd_eq(splat(i64::NULL)).select(splat(null), quotient)
+                },
+            );
+        }
+        compute::<T, f64, 1>(
+            cx,
+            [a],
+            out,
+            #[inline(always)]
+            move |[a]| {
+                let (quotient, is_known, is_null) = quotients::<T>(a, power, fuses);
+                (
+                    is_null.select(splat(null), quotient),
+                    (is_known | is_null).to_bitmask(),
+                )
+            },
+            by_row,
+        )
+    })
 }
 
 /// The cast of a decimal to a FLOAT.
 fn to_float(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
     let a = Operand::of(cx, args, 0)?;
-    let (is_scalar, scale) = (a.is_scalar(), a.scale);
-    let by_row = |row: usize| {
-        let a: I256 = a.cells.at(row);
-        Ok(if a.is_null() {
-            f32::from_bits(nulls::FLOAT_BITS)
-        } else {
-            float_of(a, scale)
-        })
-    };
+    let scale = a.scale;
     let power = vectors::power(scale);
-    let is_done = small::<f32, 1>(
-        cx,
-        [a],
-        out,
-        #[inline(always)]
-        |[a]| {
-            let value = a.value / splat(power);
-            // a DOUBLE half way between two floats can hide on which side of
-            // the half the decimal lies
-            let is_half = (value.to_bits() & splat(HALF_FLOAT_MASK)).simd_eq(splat(HALF_FLOAT));
-            let is_known = a.is_known & vectors::is_exact(value) & !is_half | a.is_null;
-            let null = splat(f32::from_bits(nulls::FLOAT_BITS));
-            (
-                a.is_null.cast::<i32>().select(null, value.cast()),
-                is_known.to_bitmask(),
-            )
-        },
-        by_row,
-    )?;
-    if is_done {
-        return Ok(());
-    }
-    rows::<f32>(cx, out, is_scalar, by_row)
+    let null = f32::from_bits(nulls::FLOAT_BITS);
+    let fuses = vectors::fuses(cx.tier);
+    in_class!(args.get(0)?.width(), T => {
+        let by_row = {
+            #[inline(always)]
+            move |[a]: [T; 1]| {
+                Ok(if a.is_null() {
+                    null
+                } else {
+                    float_of(a.i256(), scale)
+                })
+            }
+        };
+        if power.is_nan() {
+            return compute_rows::<T, f32, 1>(cx, [a], out, by_row);
+        }
+        compute::<T, f32, 1>(
+            cx,
+            [a],
+            out,
+            #[inline(always)]
+            move |[a]| {
+                let (value, is_known, is_null) = quotients::<T>(a, power, fuses);
+                // a DOUBLE half way between two floats can hide on which side
+                // of the half the decimal lies
+                let is_half =
+                    (value.to_bits() & splat(HALF_FLOAT_MASK)).simd_eq(splat(HALF_FLOAT));
+                // a decimal past the largest FLOAT is NULL
+                let is_float = value.abs().simd_lt(splat(f32::MAX as f64));
+                (
+                    <f32 as Cell>::select(is_null, splat(null), value.cast()),
+                    (is_known & is_float & !is_half | is_null).to_bitmask(),
+                )
+            },
+            by_row,
+        )
+    })
 }

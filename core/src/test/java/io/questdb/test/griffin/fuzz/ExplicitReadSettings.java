@@ -25,7 +25,6 @@
 package io.questdb.test.griffin.fuzz;
 
 import io.questdb.PropertyKey;
-import io.questdb.griffin.batch.BatchTestHooks;
 import io.questdb.cairo.read.ColumnReadMode;
 import io.questdb.std.Hash;
 import io.questdb.std.Rnd;
@@ -49,16 +48,11 @@ import org.jetbrains.annotations.Nullable;
  * window, see {@link io.questdb.cairo.CairoConfiguration#getBatchReadLateFractionLimit()}; and whether those reads
  * span the gaps between rows up to the default gap or read each row apart.
  * <p>
- * A run also picks how the row stores of hash builds and of the latest rows of joins keep the rows of the scans they
- * read: pinning the windows of the rows up to their shares of the query's limit, which the fuzz queries run without, or
- * keeping every row of a window by locator from its first append, which the publishes then read back, see
- * {@link io.questdb.griffin.batch.BatchTestHooks#setPinShare}.
- * <p>
  * The seed picks every setting without drawing from it, as it picks the hash join build mode, so a seed replays the
  * same tables and queries whatever it picks: the draws come from a generator of its own, seeded from the run's.
  */
 public record ExplicitReadSettings(boolean isExplicitRead, int readWorkerCount, boolean isDirectIo, long windowByteLimit, double lateFractionLimit,
-                                   long lateGapBytes, boolean isPinning) {
+                                   long lateGapBytes) {
     // the default fraction of the scans, and none, which reads every window late
     private static final double[] LATE_FRACTION_LIMITS = {0.5, Double.POSITIVE_INFINITY};
     // the default gap, and none: a read for each row
@@ -84,17 +78,8 @@ public record ExplicitReadSettings(boolean isExplicitRead, int readWorkerCount, 
                 picks.nextBoolean(),
                 WINDOW_BYTE_LIMITS[picks.nextInt(WINDOW_BYTE_LIMITS.length)],
                 LATE_FRACTION_LIMITS[picks.nextInt(LATE_FRACTION_LIMITS.length)],
-                LATE_GAP_BYTES[picks.nextInt(LATE_GAP_BYTES.length)],
-                picks.nextBoolean()
+                LATE_GAP_BYTES[picks.nextInt(LATE_GAP_BYTES.length)]
         );
-    }
-
-    /**
-     * Sets how the row stores of the engine's hash builds and latest rows keep the rows of a scan: pinning their windows
-     * within their shares, or by locator, see {@link #isPinning()}.
-     */
-    public void apply(BatchTestHooks hooks) {
-        hooks.setPinShare(isExplicitRead && !isPinning ? 0 : -1);
     }
 
     /**

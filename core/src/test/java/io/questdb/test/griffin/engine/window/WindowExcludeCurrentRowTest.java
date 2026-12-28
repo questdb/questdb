@@ -178,6 +178,7 @@ public class WindowExcludeCurrentRowTest extends AbstractCairoTest {
                     .expectSize()
                     .timestamp("ts")
                     .withPlanContaining("range between 2000000 preceding and 1 preceding")
+                    .withBatchPlanContaining("Window", "frame: range between 2s preceding and current row exclude current row")
                     .returns("""
                             ts\tx\ts\tc\tfv\tlv
                             2024-01-01T00:00:00.000000Z\t1\tnull\t0\tnull\tnull
@@ -206,6 +207,7 @@ public class WindowExcludeCurrentRowTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("range between 1 preceding and 1 preceding")
+                    .withBatchPlanContaining("Window", "frame: range between 1u preceding and current row exclude current row")
                     .returns("""
                             x\ts
                             1\tnull
@@ -224,6 +226,7 @@ public class WindowExcludeCurrentRowTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("range between 1000 preceding and 1 preceding")
+                    .withBatchPlanContaining("Window", "frame: range between 1u preceding and current row exclude current row")
                     .returns("""
                             x\ts
                             1\tnull
@@ -285,6 +288,7 @@ public class WindowExcludeCurrentRowTest extends AbstractCairoTest {
                     .expectSize()
                     .timestamp("ts")
                     .withPlanContaining("rows between 2 preceding and 1 preceding")
+                    .withBatchPlanContaining("Window", "frame: rows between 2 preceding and current row exclude current row")
                     .returns("""
                             ts\tx\ts\tc\tfv\tlv
                             2024-01-01T00:00:00.000000Z\t1\tnull\t0\tnull\tnull

@@ -27,6 +27,7 @@ package io.questdb.test.griffin.engine.table.parquet;
 import io.questdb.cairo.ParquetMetaFileWriter;
 import io.questdb.griffin.engine.table.parquet.ParquetPartitionDecoder;
 import io.questdb.std.DirectLongList;
+import io.questdb.std.FilesFacadeImpl;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Os;
 import io.questdb.std.str.DirectUtf8Sink;
@@ -157,11 +158,51 @@ public class ParquetPartitionDecoderTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testIsSamePageFrameBindingAndDecodeProgressSupport() throws Exception {
+        assertMemoryLeak(() -> {
+            try (
+                    ParquetMetaTestFile file1 = buildFile(1, 100);
+                    ParquetMetaTestFile file2 = buildFile(1, 100, PARQUET_FOOTER_OFFSET + 64, PARQUET_FOOTER_LENGTH)
+            ) {
+                try (
+                        ParquetPartitionDecoder decA = new ParquetPartitionDecoder();
+                        ParquetPartitionDecoder decB = new ParquetPartitionDecoder()
+                ) {
+                    // M5-H2: Same _pm buffer but differing parquetAddr -> NOT same binding.
+                    decA.of(file1.dataPtr, file1.dataLen, 0x1000L, file1.parquetSize, MemoryTag.NATIVE_DEFAULT);
+                    decB.of(file1.dataPtr, file1.dataLen, 0x2000L, file1.parquetSize, MemoryTag.NATIVE_DEFAULT);
+                    Assert.assertFalse("differing parquetAddr must not match", decA.isSamePageFrameBinding(decB));
+
+                    // M5-H3: mmap backing supports DecodeProgress.
+                    Assert.assertTrue("mmap decoder must support DecodeProgress", decA.isDecodeProgressSupported());
+
+                    // Exact match -> true.
+                    decB.of(file1.dataPtr, file1.dataLen, 0x1000L, file1.parquetSize, MemoryTag.NATIVE_DEFAULT);
+                    Assert.assertTrue("identical binding must match", decA.isSamePageFrameBinding(decB));
+
+                    // Differing resolvedFileSize / parquetSize -> NOT same binding.
+                    decB.of(file2.dataPtr, file2.dataLen, 0x1000L, file2.parquetSize, MemoryTag.NATIVE_DEFAULT);
+                    Assert.assertFalse("differing parquetSize/resolvedFileSize must not match", decA.isSamePageFrameBinding(decB));
+
+                    // M5-H3: local explicit-IO file decoder does NOT support DecodeProgress (prevents O(W) re-reads).
+                    decB.ofLocalFile(file1.dataPtr, file1.dataLen, FilesFacadeImpl.INSTANCE, "/nonexistent.parquet", file1.parquetSize, false, MemoryTag.NATIVE_DEFAULT);
+                    Assert.assertFalse("ofLocalFile decoder must not support DecodeProgress", decB.isDecodeProgressSupported());
+                    Assert.assertFalse("mmap vs ofLocalFile must not match binding", decA.isSamePageFrameBinding(decB));
+                }
+            }
+        });
+    }
+
     /**
      * Builds a `_pm` byte buffer with the given column count and a single
      * row group of size {@code numRows}, then wraps it in a {@link ParquetMetaTestFile}.
      */
     private static ParquetMetaTestFile buildFile(int columnCount, long numRows) {
+        return buildFile(columnCount, numRows, PARQUET_FOOTER_OFFSET, PARQUET_FOOTER_LENGTH);
+    }
+
+    private static ParquetMetaTestFile buildFile(int columnCount, long numRows, long footerOffset, int footerLength) {
         long writerPtr = ParquetMetaFileWriter.create();
         try {
             ParquetMetaFileWriter.setDesignatedTimestamp(writerPtr, -1);
@@ -172,9 +213,9 @@ public class ParquetPartitionDecoderTest extends AbstractCairoTest {
                 }
             }
             ParquetMetaFileWriter.addRowGroup(writerPtr, numRows);
-            ParquetMetaFileWriter.setParquetFooter(writerPtr, PARQUET_FOOTER_OFFSET, PARQUET_FOOTER_LENGTH);
+            ParquetMetaFileWriter.setParquetFooter(writerPtr, footerOffset, footerLength);
             long resultPtr = ParquetMetaFileWriter.finish(writerPtr);
-            return new ParquetMetaTestFile(resultPtr);
+            return new ParquetMetaTestFile(resultPtr, footerOffset + footerLength + PARQUET_TRAILER_SIZE);
         } finally {
             ParquetMetaFileWriter.destroyWriter(writerPtr);
         }
@@ -186,11 +227,11 @@ public class ParquetPartitionDecoderTest extends AbstractCairoTest {
         final long parquetSize;
         final long resultPtr;
 
-        ParquetMetaTestFile(long resultPtr) {
+        ParquetMetaTestFile(long resultPtr, long parquetSize) {
             this.resultPtr = resultPtr;
             this.dataPtr = ParquetMetaFileWriter.resultDataPtr(resultPtr);
             this.dataLen = ParquetMetaFileWriter.resultDataLen(resultPtr);
-            this.parquetSize = PARQUET_FOOTER_OFFSET + PARQUET_FOOTER_LENGTH + PARQUET_TRAILER_SIZE;
+            this.parquetSize = parquetSize;
         }
 
         @Override

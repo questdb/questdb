@@ -123,13 +123,13 @@ public final class LiveViewWalInput implements QuietCloseable {
         openPipeline(context);
     }
 
-    void release() {
+    public void release() {
         scan = null;
         CairoException.rethrowCleanupFailure(pipeline.release(null, retainFixedColumns));
     }
 
     /** Reuses fixed-column scratch between WAL input blocks processed by the same operator. */
-    interface ScratchRetaining {
-        @Nullable Throwable releaseScratch(@Nullable Throwable failure, boolean retainScratch);
+    public interface ScratchRetaining {
+        public @Nullable Throwable releaseScratch(@Nullable Throwable failure, boolean retainScratch);
     }
 }

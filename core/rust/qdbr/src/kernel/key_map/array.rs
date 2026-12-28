@@ -1,0 +1,437 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+
+//! The numbers of integer keys of a small range: an array.
+
+use crate::allocator::QdbAllocator;
+use crate::kernel::error::KernelResult;
+use crate::kernel::key_columns::{with_word, KeyForm, StoredWord};
+use crate::kernel::key_map::{Chunk, Open, NO_NUMBER};
+use crate::kernel::lists::Excess;
+use crate::kernel::row_store::{Block, RowArray};
+use crate::kernel::simd::{KeyRange, Simd, SimdTask, CHUNK};
+use std::hint::select_unpredictable;
+
+/// The entries of the first array.
+const MIN_LEN: u64 = 1 << 6;
+/// The most entries: 4 MiB, of which a kernel touches the pages of its keys alone.
+const MAX_LEN: u64 = 1 << 20;
+/// An array takes at most this part of the memory limit of the query, which counts the
+/// pages without keys too.
+const LIMIT_SHARE: usize = 64;
+/// The entries that a row which looks for its key pays for. Each takes about 0.2 ns: to clear it, to
+/// copy it when the array grows and to give its page back. In an array a row takes about 2 ns less
+/// than in lines when its key is known, and 9 ns less when it is new.
+const ROW_LEN: u64 = 32;
+
+/// A ticket for each integer from a first one on: the number of its key plus 1, or 0. Two
+/// more entries follow: one that is always 0, for every word outside the array, and that of
+/// the sentinel, which may lie far from the other keys. Before the first key there is none.
+pub(super) struct Array {
+    tickets: Block,
+    first: i64,
+    /// The number of integers, a power of 2, or 0 before the first key.
+    len: u64,
+    sentinel: i64,
+    /// The arrays that share [`LIMIT_SHARE`].
+    count: usize,
+}
+
+impl Array {
+    pub fn new(sentinel: i64, allocator: &QdbAllocator) -> Self {
+        Self {
+            tickets: Block::empty(allocator),
+            first: 0,
+            len: 0,
+            sentinel,
+            count: 1,
+        }
+    }
+
+    /// Has the array be one of `count` that share the memory of the query.
+    pub fn share_limit(&mut self, count: usize) {
+        self.count = count.max(1);
+    }
+
+    pub fn sentinel(&self) -> i64 {
+        self.sentinel
+    }
+
+    /// The distance of two integers beyond which [`Array::cover`] fails.
+    pub fn most(&self, allocator: &QdbAllocator) -> u64 {
+        max_len(self.count, allocator).max(self.len)
+    }
+
+    /// Makes the integers of the array those of `range` and, unless it `is_empty`, those
+    /// it has, when enough of `rows`, all that looked for a key yet, share its cost. Otherwise
+    /// returns the number of rows that would be enough, or [`usize::MAX`] when the integers lie too
+    /// far apart for any.
+    pub fn cover(
+        &mut self,
+        range: KeyRange,
+        is_empty: bool,
+        rows: usize,
+        allocator: &QdbAllocator,
+    ) -> KernelResult<Option<usize>> {
+        if range.is_empty() || self.holds(range) {
+            if self.tickets.size() == 0 {
+                self.tickets = tickets(0, allocator)?;
+            }
+            return Ok(None);
+        }
+        let own = KeyRange {
+            min: self.first,
+            max: self.first.wrapping_add(self.len as i64 - 1),
+            has_sentinel: false,
+        };
+        let has_integers = !is_empty && self.len > 0;
+        let all = if has_integers {
+            own.merge(range)
+        } else {
+            range
+        };
+        let distance = all.distance();
+        if distance >= max_len(self.count, allocator) {
+            return Ok(Some(usize::MAX));
+        }
+        if is_empty && distance < self.len {
+            // every entry is 0
+            self.first = first_of(range.min, self.len);
+            return Ok(None);
+        }
+        let len = (distance + 1).next_power_of_two().max(MIN_LEN);
+        if len > MIN_LEN && len > rows as u64 * ROW_LEN {
+            return Ok(Some((len / ROW_LEN) as usize));
+        }
+        // the free entries go to the side on which the range grew
+        let first = if has_integers && range.min < self.first {
+            all.max.saturating_sub(len as i64 - 1)
+        } else {
+            first_of(all.min, len)
+        };
+        let grown = tickets(len, allocator)?;
+        // SAFETY: the integers of the old array are among those of the new one, and each
+        // array has the entry of the sentinel after its integers.
+        unsafe {
+            let (old, new) = (self.tickets.ptr() as *const u32, grown.ptr() as *mut u32);
+            if has_integers {
+                let from = self.first.wrapping_sub(first) as usize;
+                old.copy_to_nonoverlapping(new.add(from), self.len as usize);
+            }
+            if self.tickets.size() > 0 {
+                let sentinel = *old.add(self.len as usize + 1);
+                new.add(len as usize + 1).write(sentinel);
+            }
+        }
+        (self.tickets, self.first, self.len) = (grown, first, len);
+        Ok(None)
+    }
+
+    /// Whether the integers of `range`, which has some, are all among those of the array.
+    fn holds(&self, range: KeyRange) -> bool {
+        self.has(range.min) && self.has(range.max)
+    }
+
+    /// Whether `integer` is among those of the array.
+    fn has(&self, integer: i64) -> bool {
+        (integer.wrapping_sub(self.first) as u64) < self.len
+    }
+
+    /// The position of the entry of `word`.
+    #[inline(always)]
+    fn place(&self, word: u64) -> u32 {
+        let at = word.wrapping_sub(self.first as u64);
+        let at = if at < self.len { at } else { self.len };
+        let is_sentinel = word == self.sentinel as u64;
+        (if is_sentinel { self.len + 1 } else { at }) as u32
+    }
+
+    /// The entry of `word`.
+    #[inline(always)]
+    fn entry(&self, word: u64) -> *mut u32 {
+        // SAFETY: the array holds `len + 2` entries.
+        unsafe { (self.tickets.ptr() as *mut u32).add(self.place(word) as usize) }
+    }
+
+    /// The number of the key `word`, or `None`.
+    fn number(&self, word: u64) -> Option<u32> {
+        // SAFETY: the entry lies in the array.
+        unsafe { *self.entry(word) }.checked_sub(1)
+    }
+
+    /// Finds or adds the keys of the `open` rows of a chunk, and puts those with a new key
+    /// into `new`. The array covers them, and `next` is the number of the next new key.
+    pub fn add(&mut self, chunk: &mut Chunk, open: &Open, mut next: u32, new: &mut Open) {
+        for &row in open.rows() {
+            let word = chunk.word(row);
+            let known = self.number(word);
+            let number = known.unwrap_or(next);
+            self.put(word, number);
+            chunk.set(row, number);
+            new.put(row, known.is_none());
+            next += known.is_none() as u32;
+        }
+    }
+
+    /// Gives the key `word`, which the array covers, a number.
+    fn put(&mut self, word: u64, number: u32) {
+        // SAFETY: the entry lies in the array, which is borrowed for this call alone.
+        unsafe { *self.entry(word) = number + 1 };
+    }
+
+    /// Gives the keys of `rows` the numbers of their rows, each of which starts with its
+    /// word. The array has no key yet, and covered all of these. It moves to have as much
+    /// room below them as above: a map that drops old keys of a rising sequence would
+    /// otherwise grow with all that it ever had.
+    pub fn put_all(&mut self, form: KeyForm, rows: &RowArray) {
+        let range = self.range_of(form, rows);
+        if !range.is_empty() {
+            let free = self.len - 1 - range.distance();
+            self.first = first_of(range.min.saturating_sub((free / 2) as i64), self.len);
+        }
+        with_word!(form, W => {
+            for number in 0..rows.len() {
+                // SAFETY: the row starts with its word.
+                self.put(unsafe { W::read(rows.row(number)) }.word(), number as u32);
+            }
+        });
+    }
+
+    /// The range of the keys that `rows` start with.
+    pub fn range_of(&self, form: KeyForm, rows: &RowArray) -> KeyRange {
+        with_word!(form, W => {
+            // SAFETY: the row starts with its word.
+            let words = (0..rows.len()).map(|number| unsafe { W::read(rows.row(number)) }.word());
+            words.fold(KeyRange::EMPTY, |range, word| match word as i64 {
+                word if word == self.sentinel => KeyRange { has_sentinel: true, ..range },
+                word => KeyRange { min: range.min.min(word), max: range.max.max(word), ..range },
+            })
+        })
+    }
+
+    /// Forgets the keys of `rows`, which are all it has.
+    pub fn forget(&mut self, form: KeyForm, rows: &RowArray) {
+        with_word!(form, W => {
+            for number in 0..rows.len() {
+                // SAFETY: the row starts with its word, whose entry lies in the array.
+                unsafe { *self.entry(W::read(rows.row(number)).word()) = 0 };
+            }
+        });
+    }
+
+    /// Forgets all keys, for those of another execution.
+    pub fn renew(&mut self, excess: &mut Excess) {
+        if excess.takes(self.tickets.size()) {
+            self.tickets.free();
+            self.len = 0;
+        } else {
+            self.reset();
+        }
+    }
+
+    /// Forgets all keys, whatever they are.
+    pub fn reset(&mut self) {
+        // SAFETY: the block has this size.
+        unsafe { self.tickets.ptr().write_bytes(0, self.tickets.size()) };
+    }
+}
+
+/// The first integer of an array of `len` that starts at `min`, or before it where the
+/// integers end.
+fn first_of(min: i64, len: u64) -> i64 {
+    min.min(i64::MAX - (len as i64 - 1))
+}
+
+/// The most entries of each of `count` arrays in the query of `allocator`, a power of 2 so
+/// `cover` never allocates beyond the shared part of the limit.
+fn max_len(count: usize, allocator: &QdbAllocator) -> u64 {
+    let share = |limit| (limit / LIMIT_SHARE / count.max(1) / size_of::<u32>()) as u64;
+    let len = allocator.query_limit().map_or(MAX_LEN, share);
+    1u64 << len.clamp(MIN_LEN, MAX_LEN).ilog2()
+}
+
+/// `len` entries and the two after them, all 0.
+fn tickets(len: u64, allocator: &QdbAllocator) -> KernelResult<Block> {
+    Block::zeroed((len as usize + 2) * size_of::<u32>(), allocator)
+}
+
+/// What a search in an array need not ask of the words of a batch.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) enum Reach {
+    /// All are integers of the array, and none is the sentinel.
+    Inside,
+    /// All are integers of the array or the sentinel.
+    InsideOrNull,
+    Anywhere,
+}
+
+/// Tells the [`Reach`] of a batch of words.
+pub(super) struct FindReach<'a> {
+    pub array: &'a Array,
+    pub words: &'a [u64],
+}
+
+impl SimdTask for FindReach<'_> {
+    type Output = Reach;
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) -> Reach {
+        let Self { array, words } = self;
+        let (first, sentinel) = (array.first as u64, array.sentinel as u64);
+        // the length is a power of 2: a place outside has a bit that no place inside has
+        let mut places = 0;
+        for word in words {
+            places |= word.wrapping_sub(first);
+        }
+        if places < array.len && !array.has(array.sentinel) {
+            return Reach::Inside;
+        }
+        // few batches have a NULL, so the others do not pay for the question
+        let mut places = 0;
+        for &word in words {
+            let place = word.wrapping_sub(first);
+            places |= if word == sentinel { 0 } else { place };
+        }
+        if places < array.len {
+            Reach::InsideOrNull
+        } else {
+            Reach::Anywhere
+        }
+    }
+}
+
+/// Finds the tickets of a chunk of keys. Leaves the rows without one open.
+pub(super) struct FindInArray<'a, 'b> {
+    pub array: &'a Array,
+    pub reach: Reach,
+    pub chunk: &'a mut Chunk<'b>,
+    pub open: &'a mut Open,
+}
+
+impl SimdTask for FindInArray<'_, '_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run<S: Simd>(self, simd: S) {
+        let Self { array, reach, chunk, open } = self;
+        let entries = array.tickets.ptr() as *const u32;
+        // the entry of the integer 0, if the array had it
+        let zero = entries.wrapping_sub(array.first as usize);
+        let words = chunk.tickets.iter_mut().zip(chunk.words);
+        match reach {
+            Reach::Inside => {
+                for (ticket, &word) in words {
+                    // SAFETY: the integers of the array are `first` and those after it.
+                    *ticket = unsafe { *zero.wrapping_add(word as usize) };
+                }
+            }
+            Reach::InsideOrNull => {
+                let sentinel = array.sentinel as u64;
+                // the integer that has the place of the sentinel
+                let null = (array.first as u64).wrapping_add(array.len + 1);
+                for (ticket, &word) in words {
+                    let word = select_unpredictable(word == sentinel, null, word);
+                    // SAFETY: as above.
+                    *ticket = unsafe { *zero.wrapping_add(word as usize) };
+                }
+            }
+            Reach::Anywhere => {
+                // two loops, as the first one runs on vectors
+                let mut places = [0; CHUNK];
+                for (place, &word) in places.iter_mut().zip(chunk.words) {
+                    *place = array.place(word);
+                }
+                for (ticket, &place) in chunk.tickets.iter_mut().zip(&places) {
+                    // SAFETY: the array has this entry.
+                    *ticket = unsafe { *entries.add(place as usize) };
+                }
+            }
+        }
+        open.list(simd, chunk.tickets);
+    }
+}
+
+/// Finds the numbers of the integers of a whole batch, see [`KeyMap::find_integers`], and returns
+/// whether all have one.
+///
+/// [`KeyMap::find_integers`]: super::KeyMap::find_integers
+pub(super) struct FindIntegers<'a> {
+    pub array: &'a Array,
+    pub integers: &'a [i32],
+    pub numbers: &'a mut [u32],
+}
+
+impl SimdTask for FindIntegers<'_> {
+    type Output = bool;
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) -> bool {
+        let Self { array, integers, numbers } = self;
+        if array.len == 0 || integers.len() != numbers.len() {
+            return false;
+        }
+        // The places wrap around at 32 bits. An integer that gets the place of one that has more
+        // bits finds no number there, as no key is that one.
+        let first = array.first as i32;
+        let entries = array.tickets.ptr() as *const u32;
+        let mut places = 0u32;
+        for &integer in integers {
+            places |= integer.wrapping_sub(first) as u32;
+        }
+        let sentinel = i32::try_from(array.sentinel).ok();
+        let has_sentinel_in_range =
+            sentinel.is_some_and(|s| (s.wrapping_sub(first) as u32 as u64) < array.len);
+        if (places as u64) < array.len && !has_sentinel_in_range {
+            for (number, &integer) in numbers.iter_mut().zip(integers) {
+                let place = integer.wrapping_sub(first) as u32;
+                // SAFETY: the length is a power of 2, and no place has a bit from there on.
+                *number = unsafe { *entries.add(place as usize) }.wrapping_sub(1);
+            }
+        } else {
+            let Some(sentinel) = sentinel else {
+                return false;
+            };
+            let mut places = 0u32;
+            for &integer in integers {
+                let place = integer.wrapping_sub(first) as u32;
+                places |= select_unpredictable(integer == sentinel, 0, place);
+            }
+            if places as u64 >= array.len {
+                return false;
+            }
+            let null = array.len as u32 + 1;
+            for (number, &integer) in numbers.iter_mut().zip(integers) {
+                let place = integer.wrapping_sub(first) as u32;
+                let place = select_unpredictable(integer == sentinel, null, place);
+                // SAFETY: as above, and the array has the entry of the sentinel.
+                *number = unsafe { *entries.add(place as usize) }.wrapping_sub(1);
+            }
+        }
+        let mut is_missing = false;
+        for &number in numbers.iter() {
+            is_missing |= number == NO_NUMBER;
+        }
+        !is_missing
+    }
+}

@@ -29,6 +29,7 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.window.CachedWindowLightRecordCursorFactory;
@@ -47,6 +48,7 @@ import io.questdb.std.Unsafe;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
+import org.junit.After;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -144,6 +146,28 @@ public class CachedWindowMapFusionTest extends AbstractCairoTest {
     private static final String TWO_FRAMES = " from t "
             + "window w as (partition by k order by ts desc rows between unbounded preceding and current row), "
             + "p as (partition by k order by ts desc rows between unbounded preceding and unbounded following)";
+    private QueryEngine previousQueryEngine;
+
+    @Override
+    public void setUp() {
+        super.setUp();
+        // White-box unit test of LEGACY CachedWindowMapGroups and cached window cursor internals.
+        previousQueryEngine = sqlExecutionContext.getQueryEngine();
+        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+    }
+
+    @Override
+    @After
+    public void tearDown() throws Exception {
+        try {
+            super.tearDown();
+        } finally {
+            if (previousQueryEngine != null) {
+                sqlExecutionContext.setQueryEngine(previousQueryEngine);
+                previousQueryEngine = null;
+            }
+        }
+    }
 
     @Test
     public void testABoundedRangeSumAnswersTheSameOnBothCursors() throws Exception {

@@ -6,7 +6,9 @@
 use num_traits::AsPrimitive;
 
 use crate::parquet::error::{fmt_err, ParquetResult};
-use crate::parquet_read::column_sink::Pushable;
+use crate::parquet_read::column_sink::{Pushable, SparseRows, Values};
+use crate::parquet_read::decode::make_room;
+use crate::parquet_read::decoders::spread::{can_spread, spread};
 use crate::parquet_read::decoders::{Converter, PrimitiveConverter};
 use crate::parquet_read::ColumnChunkBuffers;
 use std::any::TypeId;
@@ -33,6 +35,9 @@ pub(crate) const BOOLEAN_BITMAP_LUT: [[u8; 8]; 256] = {
     }
     lut
 };
+
+/// The numbers of values that are looked at together for whether they follow each other.
+const NUMBERS: usize = 64;
 
 /// A decoder for primitive types with plain encoding
 /// T is the source type
@@ -150,6 +155,8 @@ where
     U: Copy + 'static,
     V: Converter<T, U>,
 {
+    const SPREADS: bool = can_spread::<U>();
+
     fn push(&mut self) -> ParquetResult<()> {
         if self.values_offset >= self.values_len {
             return Err(fmt_err!(
@@ -233,11 +240,63 @@ where
         Ok(())
     }
 
+    fn push_values(&mut self, values: Values<'_>) -> ParquetResult<()> {
+        let (numbers, next) = match values {
+            Values::Next(count) => return self.push_slice(count),
+            Values::Numbers { numbers, next } => (numbers, next),
+        };
+        let Some(&last) = numbers.last() else {
+            return Ok(());
+        };
+        let first = self.values_offset;
+        let end = first + (last - next) as usize + 1;
+        if end > self.values_len {
+            return Err(fmt_err!(
+                Layout,
+                "not enough plain values: {} of {} needed",
+                end,
+                self.values_len
+            ));
+        }
+        for numbers in numbers.chunks(NUMBERS) {
+            let start = first + (numbers[0] - next) as usize;
+            if numbers[numbers.len() - 1] - numbers[0] == numbers.len() as i64 - 1 {
+                self.values_offset = start;
+                self.push_slice(numbers.len())?;
+                continue;
+            }
+            // SAFETY: the numbers ascend, so the values lie before `end`, and `reserve()` made room
+            // for the rows.
+            unsafe {
+                let values = self.values.wrapping_offset(first as isize - next as isize);
+                let out = self.buffers_ptr.add(self.buffers_offset);
+                for (i, &number) in numbers.iter().enumerate() {
+                    let value = values.wrapping_offset(number as isize).read_unaligned();
+                    *out.add(i) = self.converter.convert(value);
+                }
+            }
+            self.buffers_offset += numbers.len();
+        }
+        self.values_offset = end;
+        Ok(())
+    }
+
+    fn push_sparse(&mut self, rows: SparseRows<'_>, values: Values<'_>) -> ParquetResult<()> {
+        // SAFETY: `reserve()` made room for the rows, and the pushes write the last of them.
+        unsafe {
+            let out = self.buffers_ptr.add(self.buffers_offset);
+            self.buffers_offset += rows.len - rows.values;
+            self.push_values(values)?;
+            spread(out, &rows, self.null_value);
+        }
+        Ok(())
+    }
+
     fn reserve(&mut self, count: usize) -> ParquetResult<()> {
         let needed = (self.buffers_offset + count) * std::mem::size_of::<U>();
         if self.buffers.data_vec.len() < needed {
             let additional = needed - self.buffers.data_vec.len();
-            self.buffers.data_vec.reserve(additional)?;
+            make_room(&mut self.buffers.data_vec, additional, 1)?;
             // SAFETY: `needed <= capacity` after reserve; we only expose initialized bytes
             // after writes in push/push_slice paths.
             unsafe {
@@ -354,7 +413,7 @@ impl Pushable for PlainBooleanDecoder<'_> {
         let needed = self.buffers_offset + count;
         if self.buffers.data_vec.len() < needed {
             let additional = needed - self.buffers.data_vec.len();
-            self.buffers.data_vec.reserve(additional)?;
+            make_room(&mut self.buffers.data_vec, additional, 1)?;
             unsafe {
                 self.buffers.data_vec.set_len(needed);
             }
@@ -373,12 +432,41 @@ impl Pushable for PlainBooleanDecoder<'_> {
 #[cfg(test)]
 mod tests {
     use crate::allocator::TestAllocatorState;
-    use crate::parquet_read::column_sink::Pushable;
-    use crate::parquet_read::decoders::plain::PlainBooleanDecoder;
+    use crate::parquet_read::column_sink::{Pushable, Values};
+    use crate::parquet_read::decoders::plain::{PlainBooleanDecoder, PlainPrimitiveDecoder};
     use crate::parquet_read::ColumnChunkBuffers;
 
     fn create_buffers(allocator: &crate::allocator::QdbAllocator) -> ColumnChunkBuffers {
         ColumnChunkBuffers::new(allocator.clone())
+    }
+
+    #[test]
+    fn numbered_values_lie_within_the_page() {
+        let values: Vec<u8> = (10i64..18).flat_map(i64::to_le_bytes).collect();
+        let tas = TestAllocatorState::new();
+        // some values after those that were read, up to the last one and behind it
+        for (numbers, expected) in [
+            (&[3i64, 5, 9][..], Ok(vec![11, 13, 17])),
+            (&[3, 5, 10], Err("not enough plain values: 9 of 8 needed")),
+            (&[8, 9, 10], Err("not enough plain values: 9 of 8 needed")),
+        ] {
+            let mut bufs = ColumnChunkBuffers::new(tas.allocator());
+            let mut decoder = PlainPrimitiveDecoder::<i64, i64>::new(&values, &mut bufs, i64::MIN);
+            decoder.reserve(numbers.len()).unwrap();
+            let result = decoder.push_values(Values::Numbers { numbers, next: 2 });
+            match expected {
+                Ok(expected) => {
+                    result.unwrap();
+                    let (rows, _) = bufs.data_vec.as_chunks::<8>();
+                    let rows: Vec<i64> = rows.iter().map(|row| i64::from_le_bytes(*row)).collect();
+                    assert_eq!(expected, rows);
+                }
+                Err(message) => {
+                    let error = result.unwrap_err().to_string();
+                    assert!(error.contains(message), "{numbers:?}: {error}");
+                }
+            }
+        }
     }
 
     #[test]

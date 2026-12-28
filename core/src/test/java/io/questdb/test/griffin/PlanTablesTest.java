@@ -40,6 +40,7 @@ import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFlags;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
@@ -82,6 +83,10 @@ public class PlanTablesTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (s SYMBOL INDEX, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("INSERT INTO t VALUES ('a', '2024-01-01T00:00:00.000000Z'), ('b', '2024-01-01T00:00:01.000000Z')");
+            // FilterOnExcludedValues compile-time symbol-count invalidation is LEGACY-specific;
+            // BATCH picks Index Scan vs Frame Scan per selectivity and is verified below.
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
             try (
                     SqlCompiler compiler = engine.getSqlCompiler();
                     RecordCursorFactory factory = select(compiler, "SELECT * FROM t WHERE s != 'a'", sqlExecutionContext)
@@ -99,9 +104,13 @@ public class PlanTablesTest extends AbstractCairoTest {
                     Assert.fail("the cached index plan must be rejected once the symbol count passes the limit");
                 } catch (TableReferenceOutOfDateException ignored) {
                 }
+            } finally {
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
             assertQuery("SELECT * FROM t WHERE s != 'a'")
                     .noLeakCheck()
+                    .withBatchPlanNotContaining("Index Scan")
+                    .withBatchPlanContaining("Table Scan | t", "filter: s != 'a'")
                     .withPlanNotContaining("FilterOnExcludedValues")
                     .timestamp("ts")
                     .returns("""
@@ -162,6 +171,10 @@ public class PlanTablesTest extends AbstractCairoTest {
                     """;
             execute("INSERT INTO wde (ts, s, a, b) " + rows);
             execute("INSERT INTO nrw (ts, s, a, b) " + rows);
+            // QueryPlanner detaches planTables and planNodePools into PreparedBatchPlan on BATCH,
+            // so PlanTables pool-reuse allocation budgets apply to LEGACY compilation.
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
             try (
                     TestUtils.ThreadMetricsScope<com.sun.management.ThreadMXBean> scope = TestUtils.threadAllocationScope();
                     SqlCompiler compiler = engine.getSqlCompiler()
@@ -170,6 +183,8 @@ public class PlanTablesTest extends AbstractCairoTest {
                 final long wideBytes = compileAllocatedBytes(scope.getBean(), compiler, "SELECT ts, a FROM wde WHERE b > 0 AND s = 'x'");
                 // the frame factory keeps a reference to the name of every column, 8 bytes at most
                 Assert.assertTrue("unused columns add allocation to a compile", wideBytes - narrowBytes <= 16L * unusedColumnCount);
+            } finally {
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
             assertQuery("SELECT ts, a FROM wde WHERE b > 0 AND s = 'x'")
                     .noLeakCheck()
@@ -231,6 +246,10 @@ public class PlanTablesTest extends AbstractCairoTest {
             }
             final String fewKeys = bindSymbolInQuery(10);
             final String manyKeys = bindSymbolInQuery(10 + extraKeyCount);
+            // QueryPlanner detaches planTables and planNodePools into PreparedBatchPlan on BATCH,
+            // so per-bind-key pool-reuse allocation budgets apply to LEGACY compilation.
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
             try (
                     TestUtils.ThreadMetricsScope<com.sun.management.ThreadMXBean> scope = TestUtils.threadAllocationScope();
                     SqlCompiler compiler = engine.getSqlCompiler()
@@ -240,6 +259,8 @@ public class PlanTablesTest extends AbstractCairoTest {
                 // the bind variable key function and the row cursor factory that reads its key, without the
                 // row cursor only a read from a row id needs
                 Assert.assertTrue("an indexed symbol bind key allocates more than its key", manyKeysBytes - fewKeysBytes <= 132L * extraKeyCount);
+            } finally {
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
             assertQuery(manyKeys)
                     .noLeakCheck()
@@ -265,6 +286,10 @@ public class PlanTablesTest extends AbstractCairoTest {
             final int extraLiteralCount = 200;
             final String fewLiterals = timestampInQuery(10);
             final String manyLiterals = timestampInQuery(10 + extraLiteralCount);
+            // QueryPlanner detaches planTables and planNodePools into PreparedBatchPlan on BATCH,
+            // so per-literal pool-reuse allocation budgets apply to LEGACY compilation.
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
             try (
                     TestUtils.ThreadMetricsScope<com.sun.management.ThreadMXBean> scope = TestUtils.threadAllocationScope();
                     SqlCompiler compiler = engine.getSqlCompiler()
@@ -274,6 +299,8 @@ public class PlanTablesTest extends AbstractCairoTest {
                 // the text constant the literal binds to, which reads as VARCHAR nowhere, and the point interval of the
                 // scan, about 120 bytes together
                 Assert.assertTrue("a timestamp IN literal allocates more than its text and its interval", manyLiteralsBytes - fewLiteralsBytes <= 136L * extraLiteralCount);
+            } finally {
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
             assertQuery(manyLiterals)
                     .noLeakCheck()
@@ -501,6 +528,22 @@ public class PlanTablesTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .timestamp("ts")
                     .expectSize()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Latest By    |       |       1 |
+                            |* 1 | └─Table Scan | t     |       1 |
+                            ---------------------------------------
+
+                              0 - keys: [s]
+                                  timestamp: ts
+                              1 - filter: k = 'x' AND v > 0
+                                  order: ts desc
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .withPlanContaining("jit: true")
                     .returns("""
                             s\tk\tv\tts
@@ -580,7 +623,10 @@ public class PlanTablesTest extends AbstractCairoTest {
                 Assert.assertTrue(isAltered.get());
                 Assert.assertEquals(0, acquisitionsAfterAlter.get());
                 Assert.assertEquals(0, engine.getBusyReaderCount());
-                Assert.assertTrue(factory.usesCompiledFilter());
+                // BATCH does not expose LEGACY's usesCompiledFilter() flag on BatchRecordCursorFactory.
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    Assert.assertTrue(factory.usesCompiledFilter());
+                }
                 Assert.assertEquals(4, factory.getMetadata().getColumnCount());
                 try (RecordCursor ignored = factory.getCursor(sqlExecutionContext)) {
                     Assert.fail("the cursor must report the table out of date");
@@ -744,8 +790,16 @@ public class PlanTablesTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (s SYMBOL INDEX, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("INSERT INTO t VALUES ('a', '2024-01-01T00:00:00.000000Z')");
-            final String sql = "SELECT * FROM t x SPLICE JOIN t y WHERE x.s = 'a'";
-            assertCompileFailureReleasesReaders(sql, sql.indexOf("SPLICE"), "splice join doesn't support full fat mode", true);
+            // JoinOperatorPlanning.validateSplice skips the full-fat rejection on BATCH because BATCH
+            // buffers each side once, so trigger the full-fat generation error on LEGACY.
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+            try {
+                final String sql = "SELECT * FROM t x SPLICE JOIN t y WHERE x.s = 'a'";
+                assertCompileFailureReleasesReaders(sql, sql.indexOf("SPLICE"), "splice join doesn't support full fat mode", true);
+            } finally {
+                sqlExecutionContext.setQueryEngine(previousEngine);
+            }
         });
     }
 

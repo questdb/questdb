@@ -51,7 +51,6 @@ public class ColumnAliasListTest extends AbstractCairoTest {
     @Test
     public void testAliasWithoutList() throws Exception {
         assertQuery("WITH c AS (SELECT 1 a) SELECT * FROM c y")
-                .onBothEngines()
                 .expectSize()
                 .returns("""
                         a
@@ -63,7 +62,6 @@ public class ColumnAliasListTest extends AbstractCairoTest {
     @Test
     public void testCaseOfAliasIsKept() throws Exception {
         assertQuery("SELECT * FROM (SELECT 1 a) x (Big)")
-                .onBothEngines()
                 .expectSize()
                 .returns("""
                         Big
@@ -74,7 +72,6 @@ public class ColumnAliasListTest extends AbstractCairoTest {
     @Test
     public void testCte() throws Exception {
         assertQuery("WITH c (p, q) AS (SELECT 1 a, 2 b) SELECT q, p FROM c")
-                .onBothEngines()
                 .expectSize()
                 .returns("""
                         q\tp
@@ -86,7 +83,6 @@ public class ColumnAliasListTest extends AbstractCairoTest {
     public void testCteReferenceRenamesAgain() throws Exception {
         // the list of the reference renames the first name of the CTE's list, the other reference keeps both
         assertQuery("WITH c (p, q) AS (SELECT 1 a, 2 b) SELECT x.r, x.q, c.p FROM c x (r) CROSS JOIN c")
-                .onBothEngines()
                 .noRandomAccess()
                 .expectSize()
                 .returns("""
@@ -113,7 +109,6 @@ public class ColumnAliasListTest extends AbstractCairoTest {
                 FROM (SELECT k, count(v) FROM c GROUP BY k) AS x (key, cnt)
                 GROUP BY cnt
                 ORDER BY n DESC, cnt DESC""")
-                .onBothEngines()
                 .ddl("CREATE TABLE c (k INT, v INT)", "INSERT INTO c VALUES (1, 10), (1, 20), (2, 30), (3, NULL), (4, 40), (5, NULL)")
                 .expectSize()
                 .returns("""
@@ -127,7 +122,6 @@ public class ColumnAliasListTest extends AbstractCairoTest {
     @Test
     public void testDesignatedTimestampKeepsItsDesignation() throws Exception {
         assertQuery("SELECT * FROM t x (a, b, c)")
-                .onBothEngines()
                 .ddl(TABLE)
                 .timestamp("c")
                 .expectSize()
@@ -159,7 +153,6 @@ public class ColumnAliasListTest extends AbstractCairoTest {
     @Test
     public void testFewerAliasesThanColumns() throws Exception {
         assertQuery("SELECT * FROM (SELECT 1 a, 2 b, 3 c) x (p, q)")
-                .onBothEngines()
                 .expectSize()
                 .returns("""
                         p\tq\tc
@@ -170,7 +163,6 @@ public class ColumnAliasListTest extends AbstractCairoTest {
     @Test
     public void testFilterOnRenamedTableColumn() throws Exception {
         assertQuery("SELECT b FROM t x (a, b) WHERE a > 1")
-                .onBothEngines()
                 .ddl(TABLE)
                 .returns("""
                         b
@@ -182,7 +174,6 @@ public class ColumnAliasListTest extends AbstractCairoTest {
     @Test
     public void testFunctionSource() throws Exception {
         assertQuery("SELECT n * 2 d FROM long_sequence(3) s (n)")
-                .onBothEngines()
                 .expectSize()
                 .returns("""
                         d
@@ -199,7 +190,6 @@ public class ColumnAliasListTest extends AbstractCairoTest {
                 FROM t x
                 JOIN (SELECT k, sum(v) FROM t GROUP BY k) y (key, total) ON x.k = y.key
                 ORDER BY x.k""")
-                .onBothEngines()
                 .ddl(TABLE)
                 .returns("""
                         k\ttotal
@@ -217,7 +207,6 @@ public class ColumnAliasListTest extends AbstractCairoTest {
                 "table and column names that are SQL keywords have to be enclosed in double quotes, such as \"select\""
         );
         assertQuery("SELECT \"select\" FROM (SELECT 1 a) x (\"select\")")
-                .onBothEngines()
                 .expectSize()
                 .returns("""
                         select
@@ -245,7 +234,6 @@ public class ColumnAliasListTest extends AbstractCairoTest {
     public void testOrderedSubqueryKeepsItsOrder() throws Exception {
         // the sub-query sorts by a column it does not select
         assertQuery("SELECT * FROM (SELECT k FROM t ORDER BY v DESC) x (p)")
-                .onBothEngines()
                 .ddl(TABLE)
                 .expectSize()
                 .returns("""
@@ -260,7 +248,6 @@ public class ColumnAliasListTest extends AbstractCairoTest {
     public void testSampleByOverRenamedSubquery() throws Exception {
         // the sub-query keeps the designated timestamp it does not select, and the renaming keeps it too
         assertQuery("SELECT count() c, sum(a) s FROM (SELECT v FROM t WHERE k > 1) x (a) SAMPLE BY 1h")
-                .onBothEngines()
                 .ddl(TABLE)
                 .noRandomAccess()
                 .returns("""
@@ -275,7 +262,6 @@ public class ColumnAliasListTest extends AbstractCairoTest {
         // the fill of grouping sets keeps a hidden key column the list skips: each hour, the total, then each key,
         // the key of the hour counting its row and the others filled with 0
         assertQuery("SELECT * FROM (SELECT ts, k, count() c FROM t SAMPLE BY 1h GROUPING SETS ((k), ()) FILL(0)) x (a, b, n) ORDER BY a, b")
-                .onBothEngines()
                 .ddl(TABLE)
                 .timestamp("a")
                 .returns("""
@@ -298,7 +284,6 @@ public class ColumnAliasListTest extends AbstractCairoTest {
     @Test
     public void testPivot() throws Exception {
         assertQuery("SELECT * FROM t PIVOT (sum(v) FOR k IN ('x', 'y') GROUP BY grp) p (g, xs, ys) ORDER BY g")
-                .onBothEngines()
                 .ddl("CREATE TABLE t (grp SYMBOL, k SYMBOL, v INT)", "INSERT INTO t VALUES ('g1', 'x', 1), ('g1', 'y', 2), ('g2', 'x', 3)")
                 .expectSize()
                 .returns("""
@@ -312,7 +297,6 @@ public class ColumnAliasListTest extends AbstractCairoTest {
     public void testJoinWildcardSubquery() throws Exception {
         // the wildcard over a join names the second input's columns apart, so the list renames one column of six
         assertQuery("SELECT * FROM (SELECT * FROM t x JOIN t y ON x.k = y.k) z (a)")
-                .onBothEngines()
                 .ddl(TABLE)
                 .noRandomAccess()
                 .returns("""
@@ -326,7 +310,6 @@ public class ColumnAliasListTest extends AbstractCairoTest {
     @Test
     public void testQualifiedReference() throws Exception {
         assertQuery("SELECT x.q, x.p FROM (SELECT 1 a, 2 b) x (p, q)")
-                .onBothEngines()
                 .expectSize()
                 .returns("""
                         q\tp
@@ -337,7 +320,6 @@ public class ColumnAliasListTest extends AbstractCairoTest {
     @Test
     public void testTimestampClauseNamesAlias() throws Exception {
         assertQuery("SELECT * FROM (SELECT ts, v FROM t) x (t2, v2) TIMESTAMP(t2)")
-                .onBothEngines()
                 .ddl(TABLE)
                 .timestamp("t2")
                 .expectSize()
@@ -358,7 +340,6 @@ public class ColumnAliasListTest extends AbstractCairoTest {
     public void testView() throws Exception {
         // a view stores its text and parses it again on every read
         assertQuery("SELECT * FROM v")
-                .onBothEngines()
                 .ddl("CREATE VIEW v AS (SELECT * FROM (SELECT 1 a, 2 b) x (p, q))")
                 .expectSize()
                 .returns("""

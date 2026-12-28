@@ -29,8 +29,8 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 
 /** The results a scalar comparison or IN predicate reads from its already-open cursor argument. */
-abstract class SubqueryRows {
-    static SubqueryRows of(RecordCursor cursor) {
+public abstract class SubqueryRows {
+    public static SubqueryRows of(RecordCursor cursor) {
         final ResultBatch batch = ResultBatch.of(cursor);
         if (batch != null) {
             return batch;
@@ -41,7 +41,7 @@ abstract class SubqueryRows {
             private boolean ready;
 
             @Override
-            boolean ensureRows() {
+            public boolean ensureRows() {
                 if (!ready) {
                     ready = cursor.hasNext();
                 }
@@ -49,7 +49,7 @@ abstract class SubqueryRows {
             }
 
             @Override
-            Record nextRow() {
+            public Record nextRow() {
                 assert ready;
                 final Record record = cursor.getRecord();
                 ready = false;
@@ -59,7 +59,7 @@ abstract class SubqueryRows {
     }
 
     /** The getter that reads a value of {@code type}, a type of text, as UTF-16. */
-    static Record.CharSequenceFunction textGetter(int type) {
+    public static Record.CharSequenceFunction textGetter(int type) {
         return switch (ColumnType.tagOf(type)) {
             case ColumnType.STRING -> Record.GET_STR;
             case ColumnType.SYMBOL -> Record.GET_SYM;
@@ -68,7 +68,7 @@ abstract class SubqueryRows {
         };
     }
 
-    abstract boolean ensureRows();
+    public abstract boolean ensureRows();
 
-    abstract Record nextRow();
+    public abstract Record nextRow();
 }

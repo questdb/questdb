@@ -133,6 +133,26 @@ public final class MmapCache {
     }
 
     /**
+     * Atomically marks the cached mapping at {@code address} as having received a
+     * {@code MADV_HUGEPAGE} hint if it has not been advised yet.
+     *
+     * @return the full cached mapping length ({@code > 0}) when the caller should issue the
+     *         hint, {@code 0} when the cached mapping was already advised, or {@code -1} when
+     *         {@code address} is not tracked in the cache
+     */
+    public synchronized long tryAcquireHugePageHint(long address) {
+        final MmapCacheRecord record = mmapAddrCache.get(address);
+        if (record == null) {
+            return -1;
+        }
+        if (record.isHugePageAdvised) {
+            return 0;
+        }
+        record.isHugePageAdvised = true;
+        return record.length;
+    }
+
+    /**
      * Resizes existing memory mapping, reusing or creating new mapping as needed.
      */
     public long mremap(int fd, long mmapCacheKey, long address, long previousSize, long newSize, long offset, int flags, int memoryTag) {
@@ -522,6 +542,7 @@ public final class MmapCache {
             mmapFileCache.removeAt(fdIndex);
         }
         record.address = 0;
+        record.isHugePageAdvised = false;
         if (recordPool.size() < MAX_RECORD_POOL_CAPACITY) {
             recordPool.push(record);
         }
@@ -567,6 +588,7 @@ public final class MmapCache {
         int count;
         int fd;
         long fileCacheKey;
+        boolean isHugePageAdvised;
         long length;
         int memoryTag;
 
@@ -577,6 +599,7 @@ public final class MmapCache {
             this.address = address;
             this.count = count;
             this.memoryTag = memoryTag;
+            this.isHugePageAdvised = false;
         }
 
         public void of(int fd, long fileCacheKey, long len, long address, int count, int memoryTag) {
@@ -586,6 +609,7 @@ public final class MmapCache {
             this.address = address;
             this.count = count;
             this.memoryTag = memoryTag;
+            this.isHugePageAdvised = false;
         }
     }
 

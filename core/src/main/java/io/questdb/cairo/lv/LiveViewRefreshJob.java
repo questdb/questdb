@@ -2361,7 +2361,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
     }
 
     private RecordCursor openWalRows(LiveViewCompiledPlan plan, RecordMetadata metadata) throws SqlException {
-        if (executionContext.getQueryEngine() == QueryEngine.BATCH) {
+        if (plan.isBatch()) {
             final LiveViewWalScan scan = batchWalScan(metadata);
             scan.ofWal(walFrameCursor, plan.getWalInput(), executionContext);
             return scan;
@@ -2440,7 +2440,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
 
     private RecordCursor openBaseRange(LiveViewCompiledPlan compiledPlan, long lo, long hi, long rowBudget, boolean project) throws SqlException {
         final PageFrameRecordCursorFactory factory = compiledPlan.getPageFrameFactory();
-        if (executionContext.getQueryEngine() == QueryEngine.BATCH) {
+        if (compiledPlan.isBatch()) {
             batchFrameScan.ofAppliedRange(compiledPlan.getBatchInputProjection(), factory.getPageFramesInTimestampRange(executionContext, lo, hi),
                     project, rowBudget, executionContext);
             return batchFrameScan;
@@ -3529,7 +3529,8 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                 // columnSizeShifts strides would be an OOB native read (narrowing /
                 // fixed<->var) or wrong values (widening). Let it propagate to the
                 // refresh worker's recompile-and-recover path (recoverFromBaseMetadataDrift).
-                final boolean batchRefresh = executionContext.getQueryEngine() == QueryEngine.BATCH;
+                final LiveViewCompiledPlan compiledPlan = instance.getCompiledPlan();
+                final boolean batchRefresh = compiledPlan.isBatch();
                 belowLowerBoundSkipped += walFrameCursor.ofOrderedRange(
                         baseToken,
                         walNameSink,
@@ -3544,7 +3545,6 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                         batchRefresh && dataInfo.getMinTimestamp() < viewLowerBoundTimestamp ? viewLowerBoundTimestamp : Long.MIN_VALUE,
                         batchRefresh && dataInfo.getMaxTimestamp() > viewUpperBoundTimestamp ? viewUpperBoundTimestamp : Long.MAX_VALUE
                 );
-                final LiveViewCompiledPlan compiledPlan = instance.getCompiledPlan();
                 try (RecordCursor walRows = openWalRows(compiledPlan, baseMetadata)) {
                     RecordCursor source = qualifyRows(walRows, filter, baseTimestampIndex, viewLowerBoundTimestamp, viewUpperBoundTimestamp);
                     LiveViewWindow anchorWindow = instance.getAnchorWindow();
@@ -5985,7 +5985,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
      */
     private static int keyedScanColumnIndex(LiveViewInstance instance, LiveViewCompiledPlan compiledPlan) {
         if (instance.getKeyedScanGate() != LiveViewSegmentRepairEnvelope.GATE_AVAILABLE
-                || compiledPlan.getWindowFactory() instanceof BatchLiveViewWindowFactory) {
+                || compiledPlan.isBatch()) {
             return -1;
         }
         final LiveViewCheckpointKeyProjector projector = compiledPlan.getWindowFactory().getCheckpointKeyProjector();
@@ -7815,7 +7815,10 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
 
     private void recordRefreshSuccess(LiveViewInstance instance) {
         instance.recordRefreshSuccess();
-        final QueryEngine queryEngine = executionContext.getQueryEngine();
+        final LiveViewCompiledPlan plan = instance.getCompiledPlan();
+        final QueryEngine queryEngine = plan != null
+                ? (plan.isBatch() ? QueryEngine.BATCH : QueryEngine.LEGACY)
+                : executionContext.getQueryEngine();
         engine.getMetrics().markLiveViewRefresh(queryEngine);
         LiveViewEvent.REFRESHED.debug(LOG).$("live view refreshed [view=").$(instance.getLiveViewToken())
                 .$(", engine=").$(queryEngine.getName()).I$();
@@ -13168,8 +13171,9 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         }
         final long sweepSeqTxn = instance.getSeedSweepSeqTxn();
 
-        final long turnMaxRows = engine.getConfiguration().getLiveViewCheckpointRows();
         final long turnMaxDurationUs = engine.getConfiguration().getLiveViewRefreshTurnMaxDurationMicros();
+        // A zero-duration turn must make progress, then yield after the first row.
+        final long turnMaxRows = turnMaxDurationUs == 0 ? 1 : engine.getConfiguration().getLiveViewCheckpointRows();
 
         // A resume settles what it owes the pinned snapshot before the sweep feeds a row there.
         final LiveViewSeedResumePlan resumePlan = instance.getSeedResumePlan();
@@ -13363,11 +13367,16 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                             }
                             lvRows++;
                             processedThisTurn++;
-                            if ((processedThisTurn >= turnMaxRows
-                                    || engine.getConfiguration().getMicrosecondClock().getTicks() - turnStartUs >= turnMaxDurationUs)
-                                    && BatchLiveViewWindow.isFoldBoundary(windowCursor)) {
-                                yielded = true;
-                                break;
+                            if (BatchLiveViewWindow.isFoldBoundary(windowCursor)) {
+                                if (processedThisTurn >= turnMaxRows
+                                        || engine.getConfiguration().getMicrosecondClock().getTicks() - turnStartUs >= turnMaxDurationUs) {
+                                    yielded = true;
+                                    break;
+                                }
+                                // A filter or frame boundary can leave less than a full batch in this turn.
+                                if (windowCursor instanceof BatchLiveViewWindow window) {
+                                    window.limitFoldRows(turnMaxRows - processedThisTurn);
+                                }
                             }
                         }
                         // Capture the base-cursor advance BEFORE the cursor

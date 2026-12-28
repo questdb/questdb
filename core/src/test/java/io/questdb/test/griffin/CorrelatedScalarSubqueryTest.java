@@ -134,21 +134,18 @@ public class CorrelatedScalarSubqueryTest extends AbstractCairoTest {
                     3
                     """);
             assertQuery("SELECT * FROM (SELECT id FROM t WHERE id * 5 < (SELECT max(b) FROM u WHERE u.a = t.a)) ORDER BY id DESC LIMIT 1")
-                    .onBothEngines()
                     .expectSize()
                     .returns("""
                             id
                             3
                             """);
             assertQuery("SELECT id FROM t WHERE id * 5 < (SELECT max(b) FROM u WHERE u.a = t.a) ORDER BY id LIMIT -1")
-                    .onBothEngines()
                     .expectSize()
                     .returns("""
                             id
                             3
                             """);
             assertQuery("SELECT count() FROM t WHERE id * 5 < (SELECT max(b) FROM u WHERE u.a = t.a)")
-                    .onBothEngines()
                     .noRandomAccess()
                     .expectSize()
                     .returns("""
@@ -168,7 +165,6 @@ public class CorrelatedScalarSubqueryTest extends AbstractCairoTest {
                     104
                     """);
             assertQuery("SELECT id, row_number() OVER (ORDER BY id DESC) rn FROM t WHERE id * 5 < (SELECT max(b) FROM u WHERE u.a = t.a) ORDER BY id")
-                    .onBothEngines()
                     .expectSize()
                     .returns("""
                             id\trn
@@ -176,7 +172,6 @@ public class CorrelatedScalarSubqueryTest extends AbstractCairoTest {
                             3\t1
                             """);
             assertQuery("SELECT ts, count() FROM t WHERE id * 5 < (SELECT max(b) FROM u WHERE u.a = t.a) SAMPLE BY 1d")
-                    .onBothEngines()
                     .noRandomAccess()
                     .timestamp("ts")
                     .returns("""
@@ -250,23 +245,24 @@ public class CorrelatedScalarSubqueryTest extends AbstractCairoTest {
                     """);
             assertPlan("SELECT id FROM t WHERE id * 5 < (SELECT max(b) FROM u WHERE u.a = t.a)", """
                     QUERY PLAN
-                    -----------------------------------------------
-                    | Id | Operation            | Table | Workers |
-                    -----------------------------------------------
-                    |  0 | Projection           |       |       1 |
-                    |* 1 | └─Filter             |       |       1 |
-                    |* 2 |   └─Hash Join        |       |       1 |
-                    |  3 |     ├─Table Scan     | t     |       1 |
-                    |  4 |     └─Projection     |       |       1 |
-                    |  5 |       └─Group By     |       |       1 |
-                    |  6 |         └─Table Scan | u     |       1 |
-                    -----------------------------------------------
+                    -------------------------------------------------
+                    | Id | Operation              | Table | Workers |
+                    -------------------------------------------------
+                    |  0 | Projection             |       |       1 |
+                    |* 1 | └─Filter               |       |       1 |
+                    |* 2 |   └─Hash Join          |       |       1 |
+                    |  3 |     ├─Table Scan       | t     |       1 |
+                    |  4 |     └─Hash Build       |       |       1 |
+                    |  5 |       └─Projection     |       |       1 |
+                    |  6 |         └─Group By     |       |       1 |
+                    |  7 |           └─Table Scan | u     |       1 |
+                    -------------------------------------------------
 
                       0 - columns: [t.id]
                       1 - filter: t.id * 5 < _xQdbA1.max
                       2 - condition: t.a = _xQdbA1.__qdb_outer_ref__0_a
-                      4 - columns: [max, __qdb_outer_ref__0_a]
-                      5 - keys: [a AS __qdb_outer_ref__0_a]
+                      5 - columns: [max, __qdb_outer_ref__0_a]
+                      6 - keys: [a AS __qdb_outer_ref__0_a]
                           values: [max(b)]
                     """);
         });
@@ -298,6 +294,7 @@ public class CorrelatedScalarSubqueryTest extends AbstractCairoTest {
     public void testErrors() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
+            final QueryEngine previous = sqlExecutionContext.getQueryEngine();
             for (QueryEngine engine : QueryEngine.values()) {
                 sqlExecutionContext.setQueryEngine(engine);
                 try {
@@ -328,7 +325,7 @@ public class CorrelatedScalarSubqueryTest extends AbstractCairoTest {
                             "scalar sub-query returned more than one row"
                     );
                 } finally {
-                    sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                    sqlExecutionContext.setQueryEngine(previous);
                 }
             }
             // the tables still serve queries after the errors
@@ -402,6 +399,7 @@ public class CorrelatedScalarSubqueryTest extends AbstractCairoTest {
         // DuckDB keeps 1, 3, 5 for both, as its NULL key matches no row
         assertMemoryLeak(() -> {
             createTables();
+            final QueryEngine previous = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             try {
                 assertQuery("SELECT id FROM t WHERE a IN (SELECT a FROM u WHERE b >= (SELECT max(b) FROM u u2 WHERE u2.a = u.a)) ORDER BY id")
@@ -423,7 +421,7 @@ public class CorrelatedScalarSubqueryTest extends AbstractCairoTest {
                                 5
                                 """);
             } finally {
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                sqlExecutionContext.setQueryEngine(previous);
             }
         });
     }
@@ -437,23 +435,27 @@ public class CorrelatedScalarSubqueryTest extends AbstractCairoTest {
             engine.execute("CREATE TABLE pt AS (SELECT x id, (x % 1_000)::INT k, timestamp_sequence('2024-01-01', 60_000_000) ts "
                     + "FROM long_sequence(50_000)) TIMESTAMP(ts) PARTITION BY DAY", context);
             engine.execute("CREATE TABLE pu AS (SELECT (x % 700)::INT k, x b FROM long_sequence(3_000))", context);
-            for (QueryEngine queryEngine : QueryEngine.values()) {
-                context.setQueryEngine(queryEngine);
-                TestUtils.assertSqlCursors(compiler, context,
-                        "SELECT id FROM pt LEFT JOIN LATERAL (SELECT max(b) m FROM pu WHERE pu.k = pt.k) s ON true WHERE id % 4_000 < s.m ORDER BY id",
-                        "SELECT id FROM pt WHERE id % 4_000 < (SELECT max(b) FROM pu WHERE pu.k = pt.k) ORDER BY id", LOG);
-                TestUtils.assertSqlCursors(compiler, context,
-                        "SELECT pt.id FROM pt JOIN (SELECT k, max(b) m FROM pu GROUP BY k) g ON pt.k = g.k WHERE pt.id % 4_000 < g.m ORDER BY pt.id",
-                        "SELECT id FROM pt WHERE id % 4_000 < (SELECT max(b) FROM pu WHERE pu.k = pt.k) ORDER BY id", LOG);
-                // the keys of pt from 700 on have no rows in pu, and count them as 0
-                TestUtils.assertSqlCursors(compiler, context,
-                        "SELECT id FROM pt WHERE k >= 700 ORDER BY id",
-                        "SELECT id FROM pt WHERE (SELECT count() FROM pu WHERE pu.k = pt.k) = 0 ORDER BY id", LOG);
+            final QueryEngine previous = context.getQueryEngine();
+            try {
+                for (QueryEngine queryEngine : QueryEngine.values()) {
+                    context.setQueryEngine(queryEngine);
+                    TestUtils.assertSqlCursors(compiler, context,
+                            "SELECT id FROM pt LEFT JOIN LATERAL (SELECT max(b) m FROM pu WHERE pu.k = pt.k) s ON true WHERE id % 4_000 < s.m ORDER BY id",
+                            "SELECT id FROM pt WHERE id % 4_000 < (SELECT max(b) FROM pu WHERE pu.k = pt.k) ORDER BY id", LOG);
+                    TestUtils.assertSqlCursors(compiler, context,
+                            "SELECT pt.id FROM pt JOIN (SELECT k, max(b) m FROM pu GROUP BY k) g ON pt.k = g.k WHERE pt.id % 4_000 < g.m ORDER BY pt.id",
+                            "SELECT id FROM pt WHERE id % 4_000 < (SELECT max(b) FROM pu WHERE pu.k = pt.k) ORDER BY id", LOG);
+                    // the keys of pt from 700 on have no rows in pu, and count them as 0
+                    TestUtils.assertSqlCursors(compiler, context,
+                            "SELECT id FROM pt WHERE k >= 700 ORDER BY id",
+                            "SELECT id FROM pt WHERE (SELECT count() FROM pu WHERE pu.k = pt.k) = 0 ORDER BY id", LOG);
+                }
+                context.setQueryEngine(QueryEngine.BATCH);
+                TestUtils.assertContains(explain(compiler, context, "SELECT id FROM pt WHERE id % 4_000 < (SELECT max(b) FROM pu WHERE pu.k = pt.k)"),
+                        "Hash Join");
+            } finally {
+                context.setQueryEngine(previous);
             }
-            context.setQueryEngine(QueryEngine.BATCH);
-            TestUtils.assertContains(explain(compiler, context, "SELECT id FROM pt WHERE id % 4_000 < (SELECT max(b) FROM pu WHERE pu.k = pt.k)"),
-                    "Hash Join");
-            context.setQueryEngine(QueryEngine.LEGACY);
         }, configuration, LOG));
     }
 
@@ -526,6 +528,7 @@ public class CorrelatedScalarSubqueryTest extends AbstractCairoTest {
                     3
                     4
                     """);
+            final QueryEngine previous = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             try {
                 assertPlan("SELECT id FROM t WHERE id < (SELECT max(b) FROM u)", """
@@ -543,7 +546,7 @@ public class CorrelatedScalarSubqueryTest extends AbstractCairoTest {
                           2 - values: [max(b)]
                         """);
             } finally {
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                sqlExecutionContext.setQueryEngine(previous);
             }
         });
     }
@@ -578,6 +581,6 @@ public class CorrelatedScalarSubqueryTest extends AbstractCairoTest {
     }
 
     private void assertRows(String sql, String expected) throws Exception {
-        assertQuery(sql).onBothEngines().returns(expected);
+        assertQuery(sql).returns(expected);
     }
 }

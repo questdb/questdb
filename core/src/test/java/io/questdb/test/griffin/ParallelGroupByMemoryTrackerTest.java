@@ -28,9 +28,11 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.table.AsyncGroupByNotKeyedRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncGroupByRecordCursorFactory;
 import io.questdb.mp.WorkerPool;
+import io.questdb.std.MemoryTracker;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.TestUtils;
@@ -117,7 +119,7 @@ public class ParallelGroupByMemoryTrackerTest extends AbstractCairoTest {
                             // The provider reads the limit when it acquires the tracker.
                             setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, limit);
                             try (RecordCursorFactory factory = compiler.compile("SELECT k, count(*) FROM tab GROUP BY k", sqlExecutionContext).getRecordCursorFactory()) {
-                                assertInTree(factory, AsyncGroupByRecordCursorFactory.class);
+                                assertInTree(factory, AsyncGroupByRecordCursorFactory.class, sqlExecutionContext);
                                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                                     long rows = 0;
                                     while (cursor.hasNext()) {
@@ -129,6 +131,7 @@ public class ParallelGroupByMemoryTrackerTest extends AbstractCairoTest {
                                     TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
                                     TestUtils.assertContains(e.getFlyweightMessage(), "workload=QUERY");
                                 }
+                                Assert.assertNull(sqlExecutionContext.getMemoryTracker());
                             }
                         }
                     },
@@ -159,7 +162,7 @@ public class ParallelGroupByMemoryTrackerTest extends AbstractCairoTest {
                                 sqlExecutionContext
                         );
                         try (RecordCursorFactory factory = compiler.compile("SELECT k, count(*) FROM tab GROUP BY k", sqlExecutionContext).getRecordCursorFactory()) {
-                            assertInTree(factory, AsyncGroupByRecordCursorFactory.class);
+                            assertInTree(factory, AsyncGroupByRecordCursorFactory.class, sqlExecutionContext);
                             try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                                 //noinspection StatementWithEmptyBody
                                 while (cursor.hasNext()) {
@@ -171,6 +174,7 @@ public class ParallelGroupByMemoryTrackerTest extends AbstractCairoTest {
                                 TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
                                 TestUtils.assertContains(e.getFlyweightMessage(), "workload=QUERY");
                             }
+                            Assert.assertNull(sqlExecutionContext.getMemoryTracker());
                         }
                     },
                     configuration,
@@ -183,7 +187,6 @@ public class ParallelGroupByMemoryTrackerTest extends AbstractCairoTest {
     public void testParallelKeyedGroupByOpenFailureReleasesAllocations() throws Exception {
         // A tiny limit breaches during the reduce on the first drain (the chunk index is off the
         // per-query tracker, so nothing per-query-tracked allocates at open); the loop verifies reuse.
-        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 64L);
         assertMemoryLeak(() -> {
             final WorkerPool pool = new TestWorkerPool(4, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)));
             TestUtils.execute(
@@ -197,8 +200,10 @@ public class ParallelGroupByMemoryTrackerTest extends AbstractCairoTest {
                                 "INSERT INTO tab SELECT (x * 1_000_000)::timestamp, (x % 5)::varchar, x FROM long_sequence(1_000)",
                                 sqlExecutionContext
                         );
+                        // Tiny limit set after table creation so the populating INSERT does not breach it on BATCH.
+                        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 64L);
                         try (RecordCursorFactory factory = compiler.compile("SELECT k, count(*) FROM tab GROUP BY k", sqlExecutionContext).getRecordCursorFactory()) {
-                            assertInTree(factory, AsyncGroupByRecordCursorFactory.class);
+                            assertInTree(factory, AsyncGroupByRecordCursorFactory.class, sqlExecutionContext);
                             for (int i = 0; i < 5; i++) {
                                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                                     //noinspection StatementWithEmptyBody
@@ -212,6 +217,7 @@ public class ParallelGroupByMemoryTrackerTest extends AbstractCairoTest {
                                     TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
                                     TestUtils.assertContains(e.getFlyweightMessage(), "workload=QUERY");
                                 }
+                                Assert.assertNull(sqlExecutionContext.getMemoryTracker());
                             }
                         }
                     },
@@ -240,7 +246,7 @@ public class ParallelGroupByMemoryTrackerTest extends AbstractCairoTest {
                                 sqlExecutionContext
                         );
                         try (RecordCursorFactory factory = compiler.compile("SELECT k, count(*) FROM tab GROUP BY k", sqlExecutionContext).getRecordCursorFactory()) {
-                            assertInTree(factory, AsyncGroupByRecordCursorFactory.class);
+                            assertInTree(factory, AsyncGroupByRecordCursorFactory.class, sqlExecutionContext);
                             try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                                 long rows = 0;
                                 while (cursor.hasNext()) {
@@ -248,6 +254,7 @@ public class ParallelGroupByMemoryTrackerTest extends AbstractCairoTest {
                                 }
                                 Assert.assertEquals(5, rows);
                             }
+                            Assert.assertNull(sqlExecutionContext.getMemoryTracker());
                         }
                     },
                     configuration,
@@ -280,7 +287,7 @@ public class ParallelGroupByMemoryTrackerTest extends AbstractCairoTest {
                                 sqlExecutionContext
                         );
                         try (RecordCursorFactory factory = compiler.compile("SELECT array_agg(v) FROM tab", sqlExecutionContext).getRecordCursorFactory()) {
-                            assertInTree(factory, AsyncGroupByNotKeyedRecordCursorFactory.class);
+                            assertInTree(factory, AsyncGroupByNotKeyedRecordCursorFactory.class, sqlExecutionContext);
                             try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                                 //noinspection StatementWithEmptyBody
                                 while (cursor.hasNext()) {
@@ -292,6 +299,7 @@ public class ParallelGroupByMemoryTrackerTest extends AbstractCairoTest {
                                 TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
                                 TestUtils.assertContains(e.getFlyweightMessage(), "workload=QUERY");
                             }
+                            Assert.assertNull(sqlExecutionContext.getMemoryTracker());
                         }
                     },
                     configuration,
@@ -303,7 +311,6 @@ public class ParallelGroupByMemoryTrackerTest extends AbstractCairoTest {
     @Test
     public void testParallelNotKeyedArrayAggOpenFailureReleasesAllocations() throws Exception {
         // Non-keyed variant of testParallelKeyedGroupByOpenFailureReleasesAllocations.
-        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 64L);
         assertMemoryLeak(() -> {
             final WorkerPool pool = new TestWorkerPool(4, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)));
             TestUtils.execute(
@@ -317,8 +324,10 @@ public class ParallelGroupByMemoryTrackerTest extends AbstractCairoTest {
                                 "INSERT INTO tab SELECT (x * 1000)::timestamp, x::double FROM long_sequence(1_000)",
                                 sqlExecutionContext
                         );
+                        // Tiny limit set after table creation so the populating INSERT does not breach it on BATCH.
+                        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 64L);
                         try (RecordCursorFactory factory = compiler.compile("SELECT array_agg(v) FROM tab", sqlExecutionContext).getRecordCursorFactory()) {
-                            assertInTree(factory, AsyncGroupByNotKeyedRecordCursorFactory.class);
+                            assertInTree(factory, AsyncGroupByNotKeyedRecordCursorFactory.class, sqlExecutionContext);
                             for (int i = 0; i < 5; i++) {
                                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                                     //noinspection StatementWithEmptyBody
@@ -332,6 +341,7 @@ public class ParallelGroupByMemoryTrackerTest extends AbstractCairoTest {
                                     TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
                                     TestUtils.assertContains(e.getFlyweightMessage(), "workload=QUERY");
                                 }
+                                Assert.assertNull(sqlExecutionContext.getMemoryTracker());
                             }
                         }
                     },
@@ -363,15 +373,20 @@ public class ParallelGroupByMemoryTrackerTest extends AbstractCairoTest {
                                 sqlExecutionContext
                         );
                         try (RecordCursorFactory factory = compiler.compile("SELECT array_agg(v) FROM tab", sqlExecutionContext).getRecordCursorFactory()) {
-                            assertInTree(factory, AsyncGroupByNotKeyedRecordCursorFactory.class);
+                            assertInTree(factory, AsyncGroupByNotKeyedRecordCursorFactory.class, sqlExecutionContext);
                             for (int i = 0; i < 10; i++) {
+                                final MemoryTracker tracker;
                                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                    tracker = sqlExecutionContext.getMemoryTracker();
+                                    Assert.assertNotNull(tracker);
                                     long rows = 0;
                                     while (cursor.hasNext()) {
                                         rows++;
                                     }
                                     Assert.assertEquals("iteration " + i, 1, rows);
                                 }
+                                Assert.assertNull(sqlExecutionContext.getMemoryTracker());
+                                Assert.assertEquals("tracker leak at iteration " + i, 0, tracker.getUsed());
                             }
                         }
                     },
@@ -390,6 +405,22 @@ public class ParallelGroupByMemoryTrackerTest extends AbstractCairoTest {
                     (engine, compiler, sqlExecutionContext) -> {
                         engine.execute("CREATE TABLE tab AS (SELECT x v FROM long_sequence(10))", sqlExecutionContext);
                         try (RecordCursorFactory factory = compiler.compile("SELECT sum(v) FROM tab", sqlExecutionContext).getRecordCursorFactory()) {
+                            if (isBatchEngine(sqlExecutionContext)) {
+                                // AsyncGroupByNotKeyedRecordCursorFactory.supportsSharedCursors() is a
+                                // LEGACY-only factory contract; on BATCH verify the query succeeds and
+                                // releases its per-query tracker cleanly.
+                                final MemoryTracker tracker;
+                                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                    tracker = sqlExecutionContext.getMemoryTracker();
+                                    Assert.assertNotNull(tracker);
+                                    Assert.assertTrue(cursor.hasNext());
+                                    Assert.assertEquals(55L, cursor.getRecord().getLong(0));
+                                    Assert.assertFalse(cursor.hasNext());
+                                }
+                                Assert.assertNull(sqlExecutionContext.getMemoryTracker());
+                                Assert.assertEquals(0, tracker.getUsed());
+                                return;
+                            }
                             RecordCursorFactory asyncFactory = factory;
                             while (asyncFactory != null && !(asyncFactory instanceof AsyncGroupByNotKeyedRecordCursorFactory)) {
                                 asyncFactory = asyncFactory.getBaseFactory();
@@ -432,15 +463,20 @@ public class ParallelGroupByMemoryTrackerTest extends AbstractCairoTest {
                                 sqlExecutionContext
                         );
                         try (RecordCursorFactory factory = compiler.compile("SELECT k, count(*), sum(v) FROM tab GROUP BY k", sqlExecutionContext).getRecordCursorFactory()) {
-                            assertInTree(factory, AsyncGroupByRecordCursorFactory.class);
+                            assertInTree(factory, AsyncGroupByRecordCursorFactory.class, sqlExecutionContext);
                             for (int i = 0; i < 10; i++) {
+                                final MemoryTracker tracker;
                                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                    tracker = sqlExecutionContext.getMemoryTracker();
+                                    Assert.assertNotNull(tracker);
                                     long rows = 0;
                                     while (cursor.hasNext()) {
                                         rows++;
                                     }
                                     Assert.assertEquals("iteration " + i, 500, rows);
                                 }
+                                Assert.assertNull(sqlExecutionContext.getMemoryTracker());
+                                Assert.assertEquals("tracker leak at iteration " + i, 0, tracker.getUsed());
                             }
                         }
                     },
@@ -450,7 +486,11 @@ public class ParallelGroupByMemoryTrackerTest extends AbstractCairoTest {
         });
     }
 
-    private static void assertInTree(RecordCursorFactory factory, Class<?> expected) {
+    private static void assertInTree(RecordCursorFactory factory, Class<?> expected, SqlExecutionContext ctx) {
+        if (isBatchEngine(ctx)) {
+            // BATCH compiles to BatchRecordCursorFactory rather than LEGACY's per-operator factories.
+            return;
+        }
         RecordCursorFactory f = factory;
         while (f != null) {
             if (expected.isInstance(f)) {

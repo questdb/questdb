@@ -310,10 +310,12 @@ public class EmptyArrayCastTest extends AbstractCairoTest {
             try {
                 // legacy memoizes the value v[1] reads, and prints the typed empty array as a constant
                 sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
-                assertQuery(sql).withPlanContaining("memoize(case([n%2=0,ARRAY[],n<0,rnd_double_array(1,0,ignored,3),a]))")
+                assertQuery(sql)
+                        .withBatchPlanContaining("case(n % 2 = 0, array(), n < 0, rnd_double_array(1, 0, 0, 3), a) AS v")
+                        .withPlanContaining("memoize(case([n%2=0,ARRAY[],n<0,rnd_double_array(1,0,ignored,3),a]))")
                         .noRandomAccess().expectSize().returns(expected);
                 sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
-                assertQuery(sql).withPlanContaining("case(n % 2 = 0, array(), n < 0, rnd_double_array(1, 0, 0, 3), a) AS v")
+                assertQuery(sql).withBatchPlanContaining("case(n % 2 = 0, array(), n < 0, rnd_double_array(1, 0, 0, 3), a) AS v")
                         .noRandomAccess().sizeMayVary().returns(expected);
             } finally {
                 sqlExecutionContext.setQueryEngine(previous);

@@ -24,48 +24,60 @@
 
 package io.questdb.griffin.batch;
 
+
+import io.questdb.griffin.batch.agg.FirstObservation;
+import io.questdb.griffin.batch.expr.NativeRun;
+import io.questdb.griffin.batch.join.FrameReader;
+import io.questdb.griffin.batch.scan.DictionaryConjuncts;
+import io.questdb.griffin.batch.scan.IndexScan;
+import io.questdb.griffin.batch.scan.MorselScan;
 /**
  * What an execution's ordered gathers cost: the head morsels the consumer waited for while later output was ready, the
- * time spent waiting for and holding the queue's lock, the most owner capacity the queued and borrowed batches held at
- * once, and the producers that a release of capacity of the query by another exchange or a driver woke; what its scans
- * decoded: the windows of Parquet frames, the pages they decompressed, the bytes packed windows copied out of their
- * pages or out of the columns a latest read's candidates decoded, the columns they converted to their current type, the
- * storages they decoded into without the memory of an earlier decode and those they built rather than reused, the
- * windows that waited for the pages of other drivers and the most pages a window reserved, and the bytes their explicit
- * reads asked the column files for against the bytes of the files their windows needed; the Parquet frames its sorts
- * decoded again to fetch the rows they emit; the batch buffers of its drivers: those a batch or a view still holds, the
- * capacity of those back in their pool, and of the reads a driver sized the most rows one took and the most bytes a
- * batch took; the key caches of its frame lookups: the most keys one held, the most bytes its maps held and the fewest
- * keys one may hold; the frames its lookups decoded, the runs of their searches that started over, and the frames its
- * drivers kept between morsels that the query took back; the latest rows of its joins: those that keep the scan row ids
- * of their rows and those that keep locators and copies of the rows they appended; the bytes the copies and locators of
- * the rows its sorts, windows and hash builds keep hold, and of the sorts the most storage their rows held in place and
- * the times they copied rows out of it; of the hash builds and the latest rows of joins the most storage their rows
- * held in place within their shares and the rows they moved past them to their locators; what the read-backs of the
- * rows consumers keep by locator over explicit reads read, against what those rows needed, the rows they read back and
- * the partitions they opened; how the scans of mapped frames address them: the frame memory pools and Parquet decoders
- * they built and the most frames, and native bytes, of frame addresses each held; the hash builds that overlapped; the
- * morsels its drivers completed, the producers that a release of capacity woke and the capacity then refused again, and
- * the most drivers one of its driver segments built; and the sorts that stopped reading their input before it ended.
- * An execution's gathers, scans, segments, drivers, sorts and joins add their own into one evidence.
+ * time spent holding the queue's lock, the most owner capacity the queued and borrowed batches held at once, and the
+ * producers that a release of capacity of the query by another exchange or a driver woke; what its scans decoded: the
+ * windows of Parquet frames, the pages they decompressed, the bytes packed windows copied out of their pages or out of
+ * the columns a latest read's candidates decoded, the columns they converted to their current type, the storages they
+ * decoded into without the memory of an earlier decode and those they built rather than reused, the windows that waited
+ * for the pages of other drivers and the most pages a window reserved, the morsels whose filter the dictionaries of a
+ * Parquet file decided and those that read only the rows they left, the rows they dropped and the pages their tests
+ * decompressed, and the bytes their explicit reads asked the column files for against the bytes of the files their
+ * windows needed; the Parquet frames its sorts decoded again to fetch the rows they emit; the batch buffers of its
+ * drivers: those a batch or a view still holds, the capacity of those back in their pool, and of the reads a stage
+ * sized the most rows one took and the most bytes it wrote; the frames its lookups decoded and the runs of their
+ * searches that started over; the latest rows it keeps: those that keep the scan row ids of their rows and those that
+ * keep copies of columns; what the read-backs of the rows consumers keep by locator over explicit reads read, against
+ * what those rows needed, the rows they read back and the partitions they opened; how the scans of mapped frames
+ * address them: the frame memory pools and Parquet decoders they built and the most frames, and native bytes, of frame
+ * addresses each held; the hash builds that overlapped; the morsels its drivers completed and the batches their
+ * local sinks took, the producers that a release
+ * of capacity woke and the capacity then refused again, and the most drivers one of its driver segments built and ran;
+ * and the sorts that stopped reading their input before it ended. An execution's gathers, scans, segments, drivers,
+ * sorts and joins add their own into one evidence.
  */
 public final class ExchangeEvidence {
+    private int activeDrivers;
     private long aheadWakes;
-    private long blockJoinCopiedRows;
-    private long blockJoinRangeCopies;
     private long builtStorages;
+    private long collectedLeases;
     private long convertedColumns;
     private long copiedLatestRows;
     private long decodeWindows;
     private long decompressedPages;
+    private long dictEncodedColumns;
+    private long dictionaryDecidedMorsels;
+    private long dictionaryDroppedRows;
+    private long dictionaryListedMorsels;
+    private long dictionaryPages;
     private int drivers;
     private long earlyStoppedSorts;
     private long emittedBatchBytes;
     private long fetchDecodes;
+    private long firstObservationOpens;
+    private long firstObservationPeeks;
+    private long firstObservationWaits;
     private long frameBytes;
     private long frameDecoders;
     private long frameDecodes;
-    private long frameReclaims;
     private long frameLatestRows;
     private long framePageBytes;
     private long framePools;
@@ -77,65 +89,66 @@ public final class ExchangeEvidence {
     private long futileWakes;
     private long headWaits;
     private long heldBuffers;
+    private long heldClaims;
     // how many buffers the most that the views and batches of the execution held at once of each kind exceeded the
     // spent ones of the kind by
     private long heldPeakExcess;
-    private long keyCacheBytes;
-    private long keyCacheKeyLimit = Long.MAX_VALUE;
-    private long keyCacheKeys;
-    private long keyCacheReclaims;
+    private long indexMatchCounts;
     private long lateWindows;
-    private long latestOwnerCompactions;
     private long lockHoldNanos;
-    private long lockWaitNanos;
-    private long lookupBackwardRows;
-    private long lookupRewinds;
     private long morsels;
+    private long nativeRunBatches;
+    private long nativeRunOutputs;
     private long neededReadBytes;
-    private long overlappedBuilds;
+    private long overlappedPreparations;
     private long packedCopiedBytes;
     private long pageWaits;
     private long payloadWindows;
     private long peakRetainedBytes;
     private long pooledBufferBytes;
     private long readBytes;
-    private long reclaimedBufferBytes;
     private long refetchBytes;
     private long refetchNeededBytes;
     private long refetchPartitionOpens;
     private long refetchedRows;
+    private long releasedStorages;
     private long reservedPageBytes;
-    private long rowStoreBytes;
-    private long rowStoreDemotedRows;
-    private long rowStoreOwnerCompactions;
-    private long rowStorePinnedBytes;
-    private long rowStoreSharePinnedBytes;
+    private long retainedBytes;
+    private long searchedRows;
+    private int segmentCount;
+    private long sinkBatches;
     private long sizedBatchBytes;
     private long sizedReadRows;
     // the spent column buffers and mappings the buffer pools held when the execution opened
     private long spentBuffers;
     private long storedFrameBytes;
     private long storedFrames;
+    private long windowCopiedBytes;
+
+    /**
+     * The number of driver segments registered on the open execution.
+     */
+    public int getSegmentCount() {
+        return segmentCount;
+    }
+
+    /**
+     * The most drivers that a driver segment of the execution ran.
+     */
+    public int getActiveDrivers() {
+        return activeDrivers;
+    }
 
     public long getAheadWakes() {
         return aheadWakes;
     }
 
-    /**
-     * The rows that block joins wrote to the buffers of their outputs for the columns of their copies, see
-     * {@link BatchBlockJoin}: a row for each row of the copy, or NULL-extended rows, a batch that spans ranges of the copy
-     * reads from a range that batches can reference, and one for each of its pairs otherwise.
-     */
-    public long getBlockJoinCopiedRows() {
-        return blockJoinCopiedRows;
+    public long getCollectedLeases() {
+        return collectedLeases;
     }
 
-    /**
-     * The copies of rows of one range of the copy that block joins made into the buffers of their outputs, see
-     * {@link #getBlockJoinCopiedRows()}.
-     */
-    public long getBlockJoinRangeCopies() {
-        return blockJoinRangeCopies;
+    public long getReleasedStorages() {
+        return releasedStorages;
     }
 
     /**
@@ -153,8 +166,8 @@ public final class ExchangeEvidence {
     }
 
     /**
-     * The latest rows of joins and LATEST ON that keep the locators and copies of the rows they appended, see
-     * {@link LatestRows}.
+     * The latest-on executions that keep the locators and copies of the rows they appended, see
+     * {@code LatestOn}.
      */
     public long getCopiedLatestRows() {
         return copiedLatestRows;
@@ -169,6 +182,42 @@ public final class ExchangeEvidence {
     }
 
     /**
+     * The Parquet VARCHAR column batches published directly as dictionary codes ({@link ColumnView#LAYOUT_DICT}).
+     */
+    public long getDictEncodedColumns() {
+        return dictEncodedColumns;
+    }
+
+    /**
+     * The morsels for which the dictionaries of a Parquet file decided the whole filter, see {@link DictionaryConjuncts}.
+     */
+    public long getDictionaryDecidedMorsels() {
+        return dictionaryDecidedMorsels;
+    }
+
+    /**
+     * The rows that filters dropped by the dictionaries of a Parquet file, which none evaluated by row.
+     */
+    public long getDictionaryDroppedRows() {
+        return dictionaryDroppedRows;
+    }
+
+    /**
+     * The morsels that read only the rows which the dictionaries of a Parquet file left, as those formed few runs.
+     */
+    public long getDictionaryListedMorsels() {
+        return dictionaryListedMorsels;
+    }
+
+    /**
+     * The dictionaries and data pages that filters decompressed to test the rows of a Parquet file on its dictionaries,
+     * beside the {@link #getDecompressedPages() pages} the windows decompressed.
+     */
+    public long getDictionaryPages() {
+        return dictionaryPages;
+    }
+
+    /**
      * The most drivers that a driver segment of the execution built.
      */
     public int getDrivers() {
@@ -177,7 +226,7 @@ public final class ExchangeEvidence {
 
     /**
      * The sorts with a LIMIT over the order of their first key that stopped reading their input before it ended, once
-     * a row past their LIMIT started a new value of that key, see {@link BatchSort}.
+     * a row past their LIMIT started a new value of that key, see {@code BatchSort}.
      */
     public long getEarlyStoppedSorts() {
         return earlyStoppedSorts;
@@ -210,13 +259,6 @@ public final class ExchangeEvidence {
     }
 
     /**
-     * The times the query took back the frames a driver kept between morsels, see {@code BatchDriver.reclaim}.
-     */
-    public long getFrameReclaims() {
-        return frameReclaims;
-    }
-
-    /**
      * The most decode pages a driver reserved for the decoded frames of its frame lookups, see
      * {@code BatchDriver.admitFrames}.
      */
@@ -244,8 +286,30 @@ public final class ExchangeEvidence {
     }
 
     /**
-     * The latest rows of joins and LATEST ON that keep the scan row ids of their rows over the frames of a table, see
-     * {@link LatestRows}.
+     * The {@link FirstObservation} coordinators that opened for multi-driver ALIGN TO FIRST OBSERVATION executions.
+     */
+    public long getFirstObservationOpens() {
+        return firstObservationOpens;
+    }
+
+    /**
+     * The {@link FirstObservation} coordinators seeded directly from {@link MorselScan#peekFirstTimestamp()} without
+     * scanning rows.
+     */
+    public long getFirstObservationPeeks() {
+        return firstObservationPeeks;
+    }
+
+    /**
+     * The times a driver parked in {@link FirstObservation#find} waiting for an earlier morsel's first observation.
+     */
+    public long getFirstObservationWaits() {
+        return firstObservationWaits;
+    }
+
+    /**
+     * The latest-on executions that keep the scan row ids of their rows over the frames of a table, see
+     * {@code LatestOn}.
      */
     public long getFrameLatestRows() {
         return frameLatestRows;
@@ -288,6 +352,14 @@ public final class ExchangeEvidence {
     }
 
     /**
+     * The claims that a driver held outside the lock of the scheduler, as the source had to open or read something, see
+     * {@link MorselScheduler}.
+     */
+    public long getHeldClaims() {
+        return heldClaims;
+    }
+
+    /**
      * How many buffers the most that the views and batches of the execution held at once of each kind exceeded the
      * spent buffers of that kind by, see {@link #getSpentBuffers()}: a pool makes a buffer only when none of its kind
      * is back in the pool or spent, so the buffers it made, see {@link #getFreshColumns()} and
@@ -298,50 +370,18 @@ public final class ExchangeEvidence {
     }
 
     /**
-     * The most bytes the maps of a key cache of a frame lookup of a driver held, their slots and their key memory, see
-     * {@code HorizonJoinTimeFrameHelper.getKeyBytePeak}.
+     * The per-key match-count probes an {@link IndexScan} made across its open and frame reads.
      */
-    public long getKeyCacheBytes() {
-        return keyCacheBytes;
+    public long getIndexMatchCounts() {
+        return indexMatchCounts;
     }
 
     /**
-     * The fewest keys a key cache of a frame lookup of a driver could hold at the end of the execution, its share of the
-     * limit or what it grew to, Long.MAX_VALUE when no cache is bounded.
-     */
-    public long getKeyCacheKeyLimit() {
-        return keyCacheKeyLimit;
-    }
-
-    /**
-     * The most keys the key cache of a frame lookup of a driver held.
-     */
-    public long getKeyCacheKeys() {
-        return keyCacheKeys;
-    }
-
-    /**
-     * The times the key caches of the frame lookups of the drivers gave back their growth to the rest of the query.
-     */
-    public long getKeyCacheReclaims() {
-        return keyCacheReclaims;
-    }
-
-    /**
-     * The windows of the explicit reads of the scans that read the columns of their filter first, and the other columns
-     * for the rows the filter kept.
+     * The windows of explicit reads and of Parquet decodes that read the columns of their filter first, and the other
+     * columns for the rows the filter kept.
      */
     public long getLateWindows() {
         return lateWindows;
-    }
-
-    /**
-     * The times the latest rows that keep copies of their rows moved the rows they read in the storage of their input
-     * batches to their copy, as that storage held far more than copies of the rows would take, see
-     * {@code BatchPageRows}.
-     */
-    public long getLatestOwnerCompactions() {
-        return latestOwnerCompactions;
     }
 
     /**
@@ -350,30 +390,6 @@ public final class ExchangeEvidence {
      */
     public long getLockHoldNanos() {
         return lockHoldNanos;
-    }
-
-    /**
-     * The time the producers and the consumer waited for the locks of the ordered gathers, measured as
-     * {@link #getLockHoldNanos()} is.
-     */
-    public long getLockWaitNanos() {
-        return lockWaitNanos;
-    }
-
-    /**
-     * The slave rows the backward scans of the frame lookups of the execution read since the lookups bound their frames,
-     * see {@code HorizonJoinTimeFrameHelper.getBackwardScanRows}.
-     */
-    public long getLookupBackwardRows() {
-        return lookupBackwardRows;
-    }
-
-    /**
-     * The runs of searches of the frame lookups of the execution that started over at the start of the table, see
-     * {@code HorizonJoinTimeFrameHelper.beginRun}.
-     */
-    public long getLookupRewinds() {
-        return lookupRewinds;
     }
 
     /**
@@ -392,10 +408,24 @@ public final class ExchangeEvidence {
     }
 
     /**
-     * The hash builds that started while a build before them, in build order, had not completed.
+     * The batches that the Rust engine took through neighbouring stages in one call, see {@link NativeRun}.
      */
-    public long getOverlappedBuilds() {
-        return overlappedBuilds;
+    public long getNativeRunBatches() {
+        return nativeRunBatches;
+    }
+
+    /**
+     * The batches with rows that came out of those stages.
+     */
+    public long getNativeRunOutputs() {
+        return nativeRunOutputs;
+    }
+
+    /**
+     * The builds and inputs of segments that started while one before them had not completed, see {@link SegmentScheduler}.
+     */
+    public long getOverlappedPreparations() {
+        return overlappedPreparations;
     }
 
     public long getPackedCopiedBytes() {
@@ -430,14 +460,6 @@ public final class ExchangeEvidence {
      */
     public long getReadBytes() {
         return readBytes;
-    }
-
-    /**
-     * The capacity of the buffers that the pools of the execution kept for reuse and gave back as the rest of the query
-     * needed the memory.
-     */
-    public long getReclaimedBufferBytes() {
-        return reclaimedBufferBytes;
     }
 
     /**
@@ -478,57 +500,36 @@ public final class ExchangeEvidence {
     }
 
     /**
-     * The bytes that the copies and the locators of the rows the sorts, materialized windows and hash builds of the
-     * execution keep hold once the execution delivered its rows: the capacity of the copies' buffers and of the
-     * locators' lists, see {@code BatchPageRows}.
+     * The capacity of the storage that the batches of the ordered gathers keep at the moment, see {@link OwnerTally}.
      */
-    public long getRowStoreBytes() {
-        return rowStoreBytes;
+    public long getRetainedBytes() {
+        return retainedBytes;
     }
 
     /**
-     * The rows the hash builds and the latest rows of the joins of the execution moved from the storage of their input
-     * batches to the locators of their rows, past their shares of the query's limit, see {@code BatchPageRows}.
+     * The rows of tables that joins by time read to find their matches, see {@link FrameReader}.
      */
-    public long getRowStoreDemotedRows() {
-        return rowStoreDemotedRows;
+    public long getSearchedRows() {
+        return searchedRows;
     }
 
     /**
-     * The times the rows the sorts of the execution kept moved to their copies from storage that held far more than
-     * them, see {@code BatchPageRows}.
+     * The batches that the local sinks of the segments took from their drivers, see {@link PipelineSink}.
      */
-    public long getRowStoreOwnerCompactions() {
-        return rowStoreOwnerCompactions;
+    public long getSinkBatches() {
+        return sinkBatches;
     }
 
     /**
-     * The most capacity of the storage of their input batches that the rows of each sort of the execution held in
-     * place at once, summed over the sorts, see {@code BatchPageRows}.
-     */
-    public long getRowStorePinnedBytes() {
-        return rowStorePinnedBytes;
-    }
-
-    /**
-     * The most capacity of the storage of their input batches that the rows of each hash build and latest rows of a
-     * join of the execution held in place between appends, summed over them, which their shares of the query's limit
-     * bound, see {@code BatchPageRows}.
-     */
-    public long getRowStoreSharePinnedBytes() {
-        return rowStoreSharePinnedBytes;
-    }
-
-    /**
-     * The most bytes the operators of a driver wrote into the pooled buffers of a batch whose rows the driver read at a
-     * size it chose from what earlier batches took, see {@code BatchDriver.sizeBatches}.
+     * The most bytes a stage wrote at once for rows it read at a size it chose from what it wrote before, see
+     * {@code SlicedInput}.
      */
     public long getSizedBatchBytes() {
         return sizedBatchBytes;
     }
 
     /**
-     * The most rows a driver read at a size it chose from what earlier batches took, see {@code BatchDriver.sizeBatches}.
+     * The most rows a stage read at a size it chose from what it wrote before, see {@code SlicedInput}.
      */
     public long getSizedReadRows() {
         return sizedReadRows;
@@ -543,8 +544,7 @@ public final class ExchangeEvidence {
     }
 
     /**
-     * The most native bytes of frame addresses the scan of mapped frames of a driver held at once, summed over the
-     * drivers.
+     * The most bytes of frame addresses the scan of mapped frames of a driver held at once, summed over the drivers.
      */
     public long getStoredFrameBytes() {
         return storedFrameBytes;
@@ -557,23 +557,37 @@ public final class ExchangeEvidence {
         return storedFrames;
     }
 
+    /**
+     * The bytes copied out of pooled windows by {@link WindowCopier} at {@link BatchLease#accept}.
+     */
+    public long getWindowCopiedBytes() {
+        return windowCopiedBytes;
+    }
+
     void add(ExchangeEvidence that) {
+        activeDrivers = Math.max(activeDrivers, that.activeDrivers);
         aheadWakes += that.aheadWakes;
-        blockJoinCopiedRows += that.blockJoinCopiedRows;
-        blockJoinRangeCopies += that.blockJoinRangeCopies;
         builtStorages += that.builtStorages;
+        collectedLeases += that.collectedLeases;
         convertedColumns += that.convertedColumns;
         copiedLatestRows += that.copiedLatestRows;
         decodeWindows += that.decodeWindows;
         decompressedPages += that.decompressedPages;
+        dictEncodedColumns += that.dictEncodedColumns;
+        dictionaryDecidedMorsels += that.dictionaryDecidedMorsels;
+        dictionaryDroppedRows += that.dictionaryDroppedRows;
+        dictionaryListedMorsels += that.dictionaryListedMorsels;
+        dictionaryPages += that.dictionaryPages;
         drivers = Math.max(drivers, that.drivers);
         earlyStoppedSorts += that.earlyStoppedSorts;
         emittedBatchBytes = Math.max(emittedBatchBytes, that.emittedBatchBytes);
         fetchDecodes += that.fetchDecodes;
+        firstObservationOpens += that.firstObservationOpens;
+        firstObservationPeeks += that.firstObservationPeeks;
+        firstObservationWaits += that.firstObservationWaits;
         frameBytes = Math.max(frameBytes, that.frameBytes);
         frameDecoders += that.frameDecoders;
         frameDecodes += that.frameDecodes;
-        frameReclaims += that.frameReclaims;
         frameLatestRows += that.frameLatestRows;
         framePageBytes = Math.max(framePageBytes, that.framePageBytes);
         framePools += that.framePools;
@@ -583,80 +597,82 @@ public final class ExchangeEvidence {
         futileWakes += that.futileWakes;
         headWaits += that.headWaits;
         heldBuffers += that.heldBuffers;
+        heldClaims += that.heldClaims;
         heldPeakExcess += that.heldPeakExcess;
-        keyCacheBytes = Math.max(keyCacheBytes, that.keyCacheBytes);
-        keyCacheKeyLimit = Math.min(keyCacheKeyLimit, that.keyCacheKeyLimit);
-        keyCacheKeys = Math.max(keyCacheKeys, that.keyCacheKeys);
-        keyCacheReclaims += that.keyCacheReclaims;
+        indexMatchCounts += that.indexMatchCounts;
         lateWindows += that.lateWindows;
-        latestOwnerCompactions += that.latestOwnerCompactions;
         lockHoldNanos += that.lockHoldNanos;
-        lockWaitNanos += that.lockWaitNanos;
-        lookupBackwardRows += that.lookupBackwardRows;
-        lookupRewinds += that.lookupRewinds;
         morsels += that.morsels;
+        sinkBatches += that.sinkBatches;
+        nativeRunBatches += that.nativeRunBatches;
+        nativeRunOutputs += that.nativeRunOutputs;
         neededReadBytes += that.neededReadBytes;
-        overlappedBuilds += that.overlappedBuilds;
+        overlappedPreparations += that.overlappedPreparations;
         packedCopiedBytes += that.packedCopiedBytes;
         pageWaits += that.pageWaits;
         payloadWindows += that.payloadWindows;
         peakRetainedBytes += that.peakRetainedBytes;
         pooledBufferBytes += that.pooledBufferBytes;
         readBytes += that.readBytes;
-        reclaimedBufferBytes += that.reclaimedBufferBytes;
         refetchBytes += that.refetchBytes;
         refetchNeededBytes += that.refetchNeededBytes;
         refetchPartitionOpens += that.refetchPartitionOpens;
         refetchedRows += that.refetchedRows;
+        releasedStorages += that.releasedStorages;
         reservedPageBytes = Math.max(reservedPageBytes, that.reservedPageBytes);
-        rowStoreBytes += that.rowStoreBytes;
-        rowStoreDemotedRows += that.rowStoreDemotedRows;
-        rowStoreOwnerCompactions += that.rowStoreOwnerCompactions;
-        rowStorePinnedBytes += that.rowStorePinnedBytes;
-        rowStoreSharePinnedBytes += that.rowStoreSharePinnedBytes;
+        retainedBytes += that.retainedBytes;
+        searchedRows += that.searchedRows;
+        segmentCount += that.segmentCount;
         sizedBatchBytes = Math.max(sizedBatchBytes, that.sizedBatchBytes);
         sizedReadRows = Math.max(sizedReadRows, that.sizedReadRows);
         spentBuffers += that.spentBuffers;
         storedFrameBytes += that.storedFrameBytes;
         storedFrames += that.storedFrames;
+        windowCopiedBytes += that.windowCopiedBytes;
     }
 
     void addAheadWake() {
         aheadWakes++;
     }
 
-    void addBlockJoinCopies(long rangeCopies, long copiedRows) {
-        blockJoinRangeCopies += rangeCopies;
-        blockJoinCopiedRows += copiedRows;
-    }
-
-    void addBuffers(long held, long pooledBytes, long reclaimedBytes, long freshColumns, long freshMappings, long spent, long peakExcess) {
+    void addBuffers(long held, long pooledBytes, long freshColumns, long freshMappings, long spent, long peakExcess) {
         heldBuffers += held;
         pooledBufferBytes += pooledBytes;
-        reclaimedBufferBytes += reclaimedBytes;
         this.freshColumns += freshColumns;
         this.freshMappings += freshMappings;
         spentBuffers += spent;
         heldPeakExcess += peakExcess;
     }
 
-    void addConvertedColumns(long columns) {
+    public void addConvertedColumns(long columns) {
         convertedColumns += columns;
     }
 
-    void addDecode(long windows, long pages, long packedCopied, long fresh, long built) {
+    public void addDictEncodedColumns(long columns) {
+        dictEncodedColumns += columns;
+    }
+
+    public void addDecode(long windows, long late, long pages, long packedCopied, long fresh, long built) {
         decodeWindows += windows;
+        lateWindows += late;
         decompressedPages += pages;
         packedCopiedBytes += packedCopied;
         freshStorages += fresh;
         builtStorages += built;
     }
 
-    void addEarlyStoppedSort() {
+    public void addDictionaryFilter(long pages, long droppedRows, long decidedMorsels, long listedMorsels) {
+        dictionaryPages += pages;
+        dictionaryDroppedRows += droppedRows;
+        dictionaryDecidedMorsels += decidedMorsels;
+        dictionaryListedMorsels += listedMorsels;
+    }
+
+    public void addEarlyStoppedSort() {
         earlyStoppedSorts++;
     }
 
-    void addEmittedBatch(long bytes) {
+    public void addEmittedBatch(long bytes) {
         emittedBatchBytes = Math.max(emittedBatchBytes, bytes);
     }
 
@@ -664,25 +680,39 @@ public final class ExchangeEvidence {
         futileWakes++;
     }
 
-    void addFetchDecodes(long decodes) {
+    public void addFetchDecodes(long decodes) {
         fetchDecodes += decodes;
     }
 
-    void addFrameStore(long pools, long decoders, long frames, long frameBytes) {
+    public void addFirstObservation(long opens, long peeks, long waits) {
+        firstObservationOpens += opens;
+        firstObservationPeeks += peeks;
+        firstObservationWaits += waits;
+    }
+
+    public void addFrameStore(long pools, long decoders, long frames, long frameBytes) {
         framePools += pools;
         frameDecoders += decoders;
         storedFrames += frames;
         storedFrameBytes += frameBytes;
     }
 
-    void addFrames(long bytes, long pageBytes, long reclaims) {
+    void addFrames(long bytes, long pageBytes) {
         frameBytes = Math.max(frameBytes, bytes);
         framePageBytes = Math.max(framePageBytes, pageBytes);
-        frameReclaims += reclaims;
     }
 
-    void addMorsels(long completed) {
+    void addHeldClaims(long claims) {
+        heldClaims += claims;
+    }
+
+    public void addIndexMatchCounts(long counts) {
+        indexMatchCounts += counts;
+    }
+
+    void addMorsels(long completed, long sinkBatches) {
         morsels += completed;
+        this.sinkBatches += sinkBatches;
     }
 
     void addPages(long waits, long reservedBytes) {
@@ -690,58 +720,47 @@ public final class ExchangeEvidence {
         reservedPageBytes = Math.max(reservedPageBytes, reservedBytes);
     }
 
-    void addReads(long bytes, long neededBytes, long lateWindows, long payloadWindows) {
+    public void addNativeRun(long batches, long outputs) {
+        nativeRunBatches += batches;
+        nativeRunOutputs += outputs;
+    }
+
+    public void addReads(long bytes, long neededBytes, long lateWindows, long payloadWindows) {
         readBytes += bytes;
         neededReadBytes += neededBytes;
         this.lateWindows += lateWindows;
         this.payloadWindows += payloadWindows;
     }
 
-    void addRefetch(long bytes, long neededBytes, long rows, long partitionOpens) {
+    public void addRefetch(long bytes, long neededBytes, long rows, long partitionOpens) {
         refetchBytes += bytes;
         refetchNeededBytes += neededBytes;
         refetchedRows += rows;
         refetchPartitionOpens += partitionOpens;
     }
 
-    void addRowStore(long bytes) {
-        rowStoreBytes += bytes;
+    public void addRelease(long leases, long storages) {
+        collectedLeases += leases;
+        releasedStorages += storages;
     }
 
-    void addRowStorePins(long peakPinnedBytes, long ownerCompactions) {
-        rowStorePinnedBytes += peakPinnedBytes;
-        rowStoreOwnerCompactions += ownerCompactions;
-    }
-
-    void addRowStoreShare(long peakPinnedBytes, long demotedRows) {
-        rowStoreSharePinnedBytes += peakPinnedBytes;
-        rowStoreDemotedRows += demotedRows;
-    }
-
-    void addKeyCache(long keys, long bytes, long keyLimit, long reclaims) {
-        keyCacheKeys = Math.max(keyCacheKeys, keys);
-        keyCacheBytes = Math.max(keyCacheBytes, bytes);
-        keyCacheKeyLimit = Math.min(keyCacheKeyLimit, keyLimit);
-        keyCacheReclaims += reclaims;
-    }
-
-    void addLookup(long decodes, long rewinds, long backwardRows) {
+    public void addSearch(long decodes, long rows) {
         frameDecodes += decodes;
-        lookupRewinds += rewinds;
-        lookupBackwardRows += backwardRows;
+        searchedRows += rows;
     }
 
-    void addLatestRows(boolean isFrameRows, long ownerCompactions) {
+    public void addLatestRows(boolean isFrameRows) {
         if (isFrameRows) {
             frameLatestRows++;
         } else {
             copiedLatestRows++;
         }
-        latestOwnerCompactions += ownerCompactions;
     }
 
-    void addSegment(int driverCount) {
+    void addSegment(int driverCount, int activeDriverCount) {
+        segmentCount++;
         drivers = Math.max(drivers, driverCount);
+        activeDrivers = Math.max(activeDrivers, activeDriverCount);
     }
 
     void addSizedReads(long batchBytes, long readRows) {
@@ -757,32 +776,39 @@ public final class ExchangeEvidence {
         lockHoldNanos += nanos;
     }
 
-    void addLockWait(long nanos) {
-        lockWaitNanos += nanos;
+    void addOverlappedPreparations(long preparations) {
+        overlappedPreparations += preparations;
     }
 
-    void addOverlappedBuilds(long builds) {
-        overlappedBuilds += builds;
+    void addWindowCopiedBytes(long bytes) {
+        windowCopiedBytes += bytes;
     }
 
     void clear() {
         aheadWakes = 0;
-        blockJoinCopiedRows = 0;
-        blockJoinRangeCopies = 0;
         builtStorages = 0;
+        collectedLeases = 0;
         convertedColumns = 0;
         copiedLatestRows = 0;
         decodeWindows = 0;
         decompressedPages = 0;
+        dictEncodedColumns = 0;
+        dictionaryDecidedMorsels = 0;
+        dictionaryDroppedRows = 0;
+        dictionaryListedMorsels = 0;
+        dictionaryPages = 0;
+        activeDrivers = 0;
         drivers = 0;
+        earlyStoppedSorts = 0;
         emittedBatchBytes = 0;
         fetchDecodes = 0;
+        firstObservationOpens = 0;
+        firstObservationPeeks = 0;
+        firstObservationWaits = 0;
         frameBytes = 0;
         frameDecoders = 0;
         frameDecodes = 0;
-        frameReclaims = 0;
         frameLatestRows = 0;
-        latestOwnerCompactions = 0;
         framePageBytes = 0;
         framePools = 0;
         freshColumns = 0;
@@ -791,44 +817,42 @@ public final class ExchangeEvidence {
         futileWakes = 0;
         headWaits = 0;
         heldBuffers = 0;
+        heldClaims = 0;
         heldPeakExcess = 0;
-        keyCacheBytes = 0;
-        keyCacheKeyLimit = Long.MAX_VALUE;
-        keyCacheKeys = 0;
-        keyCacheReclaims = 0;
+        indexMatchCounts = 0;
         lateWindows = 0;
         lockHoldNanos = 0;
-        lockWaitNanos = 0;
-        lookupBackwardRows = 0;
-        lookupRewinds = 0;
         morsels = 0;
+        sinkBatches = 0;
+        nativeRunBatches = 0;
+        nativeRunOutputs = 0;
         neededReadBytes = 0;
-        overlappedBuilds = 0;
+        overlappedPreparations = 0;
         packedCopiedBytes = 0;
         pageWaits = 0;
         payloadWindows = 0;
         peakRetainedBytes = 0;
         pooledBufferBytes = 0;
         readBytes = 0;
-        reclaimedBufferBytes = 0;
         refetchBytes = 0;
         refetchNeededBytes = 0;
         refetchPartitionOpens = 0;
         refetchedRows = 0;
+        releasedStorages = 0;
         reservedPageBytes = 0;
-        rowStoreBytes = 0;
-        rowStoreDemotedRows = 0;
-        rowStoreOwnerCompactions = 0;
-        rowStorePinnedBytes = 0;
-        rowStoreSharePinnedBytes = 0;
+        retainedBytes = 0;
+        searchedRows = 0;
+        segmentCount = 0;
         sizedBatchBytes = 0;
         sizedReadRows = 0;
         spentBuffers = 0;
         storedFrameBytes = 0;
         storedFrames = 0;
+        windowCopiedBytes = 0;
     }
 
     void observeRetained(long bytes) {
+        retainedBytes = bytes;
         peakRetainedBytes = Math.max(peakRetainedBytes, bytes);
     }
 }

@@ -273,8 +273,18 @@ public class LatestByOverPolicyEquivalenceTest extends AbstractCairoTest {
                 final Outcome subQuery = run(sql, false);
                 Assert.assertNull("does not compile, so it pins no guard: " + sql + "\n  " + subQuery.error, subQuery.error);
                 Assert.assertNull("the direct read broke a query: " + sql + "\n  " + direct.error, direct.error);
-                Assert.assertEquals("a shape that must not read directly did: " + sql,
-                        subQuery.plan, direct.plan);
+                if (isBatchEngine()) {
+                    // BATCH EXPLAIN prints synthetic subquery aliases (_xQdbA<N>.) vs base table names (et.) in
+                    // expression details even when the operator tree is identical (no direct-read rewrite).
+                    Assert.assertEquals("a shape that must not read directly did: " + sql,
+                            batchOperatorTree(subQuery.plan), batchOperatorTree(direct.plan));
+                    Assert.assertEquals("projection changed: " + sql, subQuery.columns, direct.columns);
+                    Assert.assertEquals("rows changed: " + sql, subQuery.rows.toString(), direct.rows.toString());
+                    assertTimestampSurvives(sql, subQuery, direct);
+                } else {
+                    Assert.assertEquals("a shape that must not read directly did: " + sql,
+                            subQuery.plan, direct.plan);
+                }
             }
 
             for (String query : DIRECT_READ_ONLY_SHAPES) {
@@ -330,6 +340,7 @@ public class LatestByOverPolicyEquivalenceTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .expectSize()
                     .withPlanContaining("filter: (not (v<2.0) and 0<v)")
+                    .withBatchPlanContaining("Latest By", "filter: NOT v < 2.0 AND v > 0", "order: ts desc")
                     .returns("""
                             k\tv\tts
                             A\t3.0\t2024-01-01T00:00:00.000000Z
@@ -340,6 +351,7 @@ public class LatestByOverPolicyEquivalenceTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .expectSize()
                     .withPlanContaining("filter: not (v<2.0)")
+                    .withBatchPlanContaining("Latest By", "filter: k NOT IN ('Z')", "filter: NOT v < 2.0", "order: ts desc")
                     .returns("""
                             k\tv\tts
                             A\t3.0\t2024-01-01T00:00:00.000000Z
@@ -369,6 +381,7 @@ public class LatestByOverPolicyEquivalenceTest extends AbstractCairoTest {
                 assertQuery("SELECT * FROM " + view + " LATEST ON ts PARTITION BY k")
                         .noLeakCheck().timestamp("ts").expectSize()
                         .withPlanContaining("LatestByAllFiltered")
+                        .withBatchPlanContaining("Latest By", "filter: NOT v <= 990", "order: ts desc", "output ordered by ts")
                         .returns("k\tv\tts\n"
                                 + "1\t1000.0\t2024-01-01T00:00:00.000000" + suffix + "\n"
                                 + "null\t1002.0\t2024-01-03T00:00:00.000000" + suffix + "\n"
@@ -407,6 +420,7 @@ public class LatestByOverPolicyEquivalenceTest extends AbstractCairoTest {
                                     .withPlanContaining("LatestBy light")
                                     .withPlanContaining(jitMode == SqlJitMode.JIT_MODE_ENABLED && JitUtil.isJitSupported()
                                             ? "Async JIT Filter" : "Async Filter")
+                                    .withBatchPlanContaining("Latest By", "filter: v > 990.0")
                                     .returns("""
                                             k\tv
                                             null\t1002.0
@@ -442,6 +456,7 @@ public class LatestByOverPolicyEquivalenceTest extends AbstractCairoTest {
             Assert.assertEquals("ts", enabled.tsColumn);
             assertQuery(sql).noLeakCheck().timestamp("ts").expectSize()
                     .withPlanContaining("Interval backward scan")
+                    .withBatchPlanContaining("Latest By", "Interval Scan", "intervals: ts in [1970-01-03, +inf)", "order: ts desc")
                     .returns("""
                             sym\tv\tts
                             BB\t30.0\t1970-01-03T00:00:00.000000Z
@@ -526,6 +541,11 @@ public class LatestByOverPolicyEquivalenceTest extends AbstractCairoTest {
         execute("CREATE TABLE j (jsym SYMBOL, w DOUBLE)");
         execute("INSERT INTO j VALUES ('BB', 20.0), ('CC', 40.0)");
         drainWalAndMatViewQueues();
+    }
+
+    private static String batchOperatorTree(String plan) {
+        final int sep = plan.indexOf("\n\n");
+        return sep < 0 ? plan : plan.substring(0, sep);
     }
 
     private static String expirySql(String sql) {

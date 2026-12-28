@@ -328,10 +328,18 @@ public class LateralJoinSubQueryOnClauseTest extends AbstractCairoTest {
                         1\t31\t4
                         4\t34\t2
                         """,
-                "Filter filter: l.cy<o.k2",
-                "Hash Join Light",
-                "condition: l.__qdb_outer_ref__0_k=o.k",
-                "filter: 30<id"
+                new String[]{
+                        "Filter filter: l.cy<o.k2",
+                        "Hash Join Light",
+                        "condition: l.__qdb_outer_ref__0_k=o.k",
+                        "filter: 30<id"
+                },
+                new String[]{
+                        "filter: l.cy < o.k2",
+                        "Hash Join",
+                        "condition: o.k = l.__qdb_outer_ref__0_k",
+                        "filter: id > 30"
+                }
         );
     }
 
@@ -491,9 +499,16 @@ public class LateralJoinSubQueryOnClauseTest extends AbstractCairoTest {
                 true,
                 "SELECT o.id, l.aid, l.did, l.cid FROM o JOIN LATERAL (SELECT a.id aid, d.id did, c.id cid FROM a RIGHT JOIN d ON d.x = a.x JOIN (SELECT * FROM c WHERE x = o.k) c ON c.y < o.k2) l ORDER BY 1, 2, 3, 4",
                 RIGHT_JOIN_ROWS,
-                "Filter filter: c.y<__qdb_outer_ref__0.__qdb_outer_ref__0_k2",
-                "Hash Join Light",
-                "condition: __qdb_outer_ref__0_k=__qdb_outer_ref__0_k"
+                new String[]{
+                        "Filter filter: c.y<__qdb_outer_ref__0.__qdb_outer_ref__0_k2",
+                        "Hash Join Light",
+                        "condition: __qdb_outer_ref__0_k=__qdb_outer_ref__0_k"
+                },
+                new String[]{
+                        "filter: c.y < __qdb_outer_ref__0.__qdb_outer_ref__0_k2",
+                        "Hash Join",
+                        "condition: __qdb_outer_ref__0.__qdb_outer_ref__0_k = c.__qdb_outer_ref__0_k"
+                }
         );
     }
 
@@ -776,12 +791,21 @@ public class LateralJoinSubQueryOnClauseTest extends AbstractCairoTest {
                         2\t1\t31
                         2\t1\t32
                         """,
-                """
-                                            Hash Right Outer Join
-                                              condition: s.x=c.x
-                        """,
-                "filter: x<3",
-                "(Shared)"
+                new String[]{
+                        """
+                                                    Hash Right Outer Join
+                                                      condition: s.x=c.x
+                                """,
+                        "filter: x<3",
+                        "(Shared)"
+                },
+                new String[]{
+                        "Hash Right Join",
+                        "condition: c.x = s.x",
+                        "filter: d.x < 3",
+                        "Shared Result #1",
+                        "Shared Read #1"
+                }
         );
     }
 
@@ -891,13 +915,14 @@ public class LateralJoinSubQueryOnClauseTest extends AbstractCairoTest {
         });
     }
 
-    private void assertRowsAndPlan(boolean expectSize, String sql, String expected, CharSequence... planFragments) throws Exception {
+    private void assertRowsAndPlan(boolean expectSize, String sql, String expected, CharSequence[] planFragments, CharSequence[] batchPlanFragments) throws Exception {
         assertMemoryLeak(() -> {
             createTables();
             assertQuery(sql)
                     .noLeakCheck()
                     .expectSize(expectSize)
                     .withPlanContaining(planFragments)
+                    .withBatchPlanContaining(batchPlanFragments)
                     .returns(expected);
         });
     }

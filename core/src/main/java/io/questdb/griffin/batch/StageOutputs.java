@@ -37,25 +37,27 @@ import org.jetbrains.annotations.Nullable;
  * others.
  */
 final class StageOutputs implements QuietCloseable {
+    private final BufferPool.LocalCache localCache = new BufferPool.LocalCache();
     private final ObjList<BatchView> views;
 
     StageOutputs(BufferPool pool, ObjList<BatchOperator> operators) {
         views = new ObjList<>(operators.size());
         for (int i = 0, n = operators.size(); i < n; i++) {
-            views.add(new BatchView(operators.getQuick(i).getColumnCount(), BatchRuntime.BATCH_ROW_COUNT, pool));
+            views.add(new BatchView(operators.getQuick(i).getColumnCount(), BatchRuntime.BATCH_ROW_COUNT, pool, localCache));
         }
     }
 
     @Override
     public void close() {
-        final Throwable failure = Misc.freeObjListBestEffort(null, views);
+        Throwable failure = localCache.flush(null);
+        failure = Misc.freeObjListBestEffort(failure, views);
         views.clear();
         CairoException.rethrowCleanupFailure(failure);
     }
 
     /**
      * Ends the publication of a batch. With no stage left to resume, the views give up their buffers: the published
-     * batch keeps those it reads until it is released, and the pool takes the others.
+     * batch keeps those it reads until it is released, and the pool (or this driver's local cache) takes the others.
      */
     void finishPublish(boolean canDiscard) {
         if (canDiscard) {
@@ -67,11 +69,16 @@ final class StageOutputs implements QuietCloseable {
         }
     }
 
+    @Nullable Throwable flushLocalCache(@Nullable Throwable failure) {
+        return localCache.flush(failure);
+    }
+
     ObjList<BatchView> getViews() {
         return views;
     }
 
     void open(@Nullable MemoryTracker memoryTracker) {
+        localCache.open(memoryTracker);
         for (int i = 0, n = views.size(); i < n; i++) {
             views.getQuick(i).open(memoryTracker);
         }
@@ -81,16 +88,6 @@ final class StageOutputs implements QuietCloseable {
         for (int i = 0, n = views.size(); i < n; i++) {
             failure = views.getQuick(i).release(failure);
         }
-        return failure;
-    }
-
-    /**
-     * Sets the rows that a buffer the views take from the pool first has room for: the rows of the batches the driver
-     * reads.
-     */
-    void setBufferRows(int rows) {
-        for (int i = 0, n = views.size(); i < n; i++) {
-            views.getQuick(i).limitPooledRows(rows);
-        }
+        return localCache.flush(failure);
     }
 }

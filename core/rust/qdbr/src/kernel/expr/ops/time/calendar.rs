@@ -43,13 +43,17 @@
 //! included: divisions round down. The smallest LONG is NULL, which the
 //! callers handle; here it is an instant as any other.
 
-use std::simd::cmp::{SimdPartialEq, SimdPartialOrd};
+use std::simd::cmp::{SimdOrd, SimdPartialEq, SimdPartialOrd};
 use std::simd::num::{SimdFloat, SimdInt, SimdUint};
 use std::simd::{Mask, Select};
 
+use crate::kernel::error::KernelResult;
 use crate::kernel::expr::ops::division::{div_small, IntDivisor};
-use crate::kernel::expr::ops::kernels::{splat, LANES, V};
+use crate::kernel::expr::ops::kernels::{dense_values, splat, LANES, V};
+use crate::kernel::expr::registry::Cx;
 use crate::kernel::expr::types::{nulls, SqlType};
+use crate::kernel::expr::vector::{Sel, Vector};
+use crate::kernel::simd::{dispatch, Simd as Isa, SimdTask, Tier};
 
 pub const LONG_NULL: i64 = nulls::LONG;
 pub const INT_NULL: i32 = nulls::INT;
@@ -76,6 +80,12 @@ pub trait Unit: Copy + Send + Sync + 'static {
     const DAY_ODD: i64 = Self::DAY >> Self::DAY_SHIFT;
     /// The day of the smallest instant, only the end of which is an instant.
     const MIN_DAY: i32 = i64::MIN.div_euclid(Self::DAY) as i32;
+    /// The smallest time within [`Self::MIN_DAY`] that is a non-NULL instant.
+    const MIN_DAY_TIME: i64 = (i64::MIN + 1).rem_euclid(Self::DAY);
+    /// The day of the largest instant.
+    const MAX_DAY: i32 = i64::MAX.div_euclid(Self::DAY) as i32;
+    /// The largest time within [`Self::MAX_DAY`] that is an instant.
+    const MAX_DAY_TIME: i64 = i64::MAX.rem_euclid(Self::DAY);
     /// The year of the smallest instant.
     const MIN_YEAR: i32;
 }
@@ -323,14 +333,23 @@ pub fn year_start<U: Unit>(year: V<i32>, is_leap: Mask<i32, LANES>) -> V<i64> {
     is_first.select(wrapped, bounded_year_start::<U>(year, is_leap))
 }
 
-/// The first instant of each day, or NULL for a day that starts before the
-/// instants. The caller passes no day after them.
+/// The instant at `time` (in `0..U::DAY`) of each `day`, or NULL when that
+/// lies outside the representable range of instants.
 #[inline(always)]
-pub fn day_start_or_null<U: Unit>(day: V<i32>) -> V<i64> {
-    // the smallest instant lies in the day MIN_DAY, which starts before it
-    day.simd_le(splat(U::MIN_DAY))
-        .cast::<i64>()
-        .select(splat(LONG_NULL), day_start::<U>(day))
+pub fn day_time_or_null<U: Unit>(day: V<i32>, time: i64) -> V<i64> {
+    let min_day = if time < U::MIN_DAY_TIME {
+        U::MIN_DAY + 1
+    } else {
+        U::MIN_DAY
+    };
+    let max_day = if time > U::MAX_DAY_TIME {
+        U::MAX_DAY - 1
+    } else {
+        U::MAX_DAY
+    };
+    let is_out = (day.simd_lt(splat(min_day)) | day.simd_gt(splat(max_day))).cast::<i64>();
+    let instant = day.cast::<i64>() * splat(U::DAY) + splat(time);
+    is_out.select(splat(LONG_NULL), instant)
 }
 
 /// `CommonUtils.floorWithRemainder`: `value - remainder`, or NULL when that
@@ -360,6 +379,148 @@ pub fn shift_within_range(value: V<i64>, shift: V<i64>) -> V<i64> {
         .simd_lt(splat(0))
         .select(splat(LONG_NULL), splat(i64::MAX));
     is_beyond.select(bound, sum)
+}
+
+/// Scalar [`shift_within_range`], for a non-NULL `value`.
+#[inline(always)]
+pub fn shift_within_range_scalar(value: i64, shift: i64) -> i64 {
+    match value.checked_add(shift) {
+        Some(sum) => sum,
+        None if shift < 0 => LONG_NULL,
+        None => i64::MAX,
+    }
+}
+
+/// Minimum and maximum of a dense `i64` slice using two unrolled SIMD accumulators.
+struct MinMaxAll<'a> {
+    values: &'a [i64],
+}
+
+impl SimdTask for MinMaxAll<'_> {
+    type Output = (i64, i64);
+
+    #[inline(always)]
+    fn run<S: Isa>(self, _: S) -> (i64, i64) {
+        let values = self.values;
+        let first = values[0];
+        let mut vmin0 = V::<i64>::splat(first);
+        let mut vmax0 = vmin0;
+        let mut vmin1 = vmin0;
+        let mut vmax1 = vmin0;
+        let (pairs, tail_all) = values.as_chunks::<16>();
+        for pair in pairs {
+            let a = V::<i64>::from_slice(&pair[..LANES]);
+            let b = V::<i64>::from_slice(&pair[LANES..]);
+            vmin0 = vmin0.simd_min(a);
+            vmax0 = vmax0.simd_max(a);
+            vmin1 = vmin1.simd_min(b);
+            vmax1 = vmax1.simd_max(b);
+        }
+        let mut vmin = vmin0.simd_min(vmin1);
+        let mut vmax = vmax0.simd_max(vmax1);
+        let (chunks, rest) = tail_all.as_chunks::<LANES>();
+        for chunk in chunks {
+            let v = V::<i64>::from_array(*chunk);
+            vmin = vmin.simd_min(v);
+            vmax = vmax.simd_max(v);
+        }
+        let mut min = vmin.reduce_min();
+        let mut max = vmax.reduce_max();
+        for &v in rest {
+            min = min.min(v);
+            max = max.max(v);
+        }
+        (min, max)
+    }
+}
+
+#[inline(never)]
+fn min_max_all(tier: Tier, values: &[i64]) -> (i64, i64) {
+    dispatch(tier, MinMaxAll { values })
+}
+
+/// If every selected instant in `a` is non-NULL and `same_interval(min, max)` holds,
+/// returns `Some((min, max))`. Checks the first and last selected rows before scanning
+/// so unsorted data rejects in two reads and falls through to the vector loop.
+///
+/// `LONG_NULL == i64::MIN` naturally forces `min == LONG_NULL` whenever any selected
+/// row is NULL, preventing any NULL batch from taking the constant-output fast path.
+#[inline]
+pub fn batch_span(
+    cx: &Cx,
+    a: &Vector,
+    same_interval: impl Fn(i64, i64) -> bool,
+) -> KernelResult<Option<(i64, i64)>> {
+    if a.is_scalar() || cx.rows < 4 {
+        return Ok(None);
+    }
+    let values = dense_values::<i64>(cx, a)?;
+    match cx.sel {
+        Sel::All(_) => {
+            let first = values[0];
+            let last = values[values.len() - 1];
+            if first == LONG_NULL || last == LONG_NULL {
+                return Ok(None);
+            }
+            let (lo, hi) = if first <= last {
+                (first, last)
+            } else {
+                (last, first)
+            };
+            if !same_interval(lo, hi) {
+                return Ok(None);
+            }
+            let (min, max) = min_max_all(cx.tier, values);
+            if min == lo && max == hi {
+                return Ok(Some((min, max)));
+            }
+            if min == LONG_NULL || !same_interval(min, max) {
+                return Ok(None);
+            }
+            Ok(Some((min, max)))
+        }
+        Sel::Rows(rows) => {
+            if rows.len() < 4 {
+                return Ok(None);
+            }
+            let Some(&first) = values.get(rows[0] as usize) else {
+                return Ok(None);
+            };
+            let Some(&last) = values.get(rows[rows.len() - 1] as usize) else {
+                return Ok(None);
+            };
+            if first == LONG_NULL || last == LONG_NULL {
+                return Ok(None);
+            }
+            let (lo, hi) = if first <= last {
+                (first, last)
+            } else {
+                (last, first)
+            };
+            if !same_interval(lo, hi) {
+                return Ok(None);
+            }
+            let mut min = lo;
+            let mut max = hi;
+            for &r in &rows[1..rows.len() - 1] {
+                let Some(&v) = values.get(r as usize) else {
+                    return Ok(None);
+                };
+                if v < min {
+                    min = v;
+                } else if v > max {
+                    max = v;
+                }
+            }
+            if min == lo && max == hi {
+                return Ok(Some((min, max)));
+            }
+            if min == LONG_NULL || !same_interval(min, max) {
+                return Ok(None);
+            }
+            Ok(Some((min, max)))
+        }
+    }
 }
 
 #[cfg(test)]

@@ -239,17 +239,23 @@ public class OrderByWithFilterTest extends AbstractCairoTest {
                     .timestampDesc("ts")
                     .expectSize()
                     .withPlanContaining("Frame forward scan on: trips")
+                    .withBatchPlanContaining("Limit", "Index Scan", "order: ts desc")
+                    .withBatchPlanNotContaining("Sort", "Top K")
                     .returns(lastRows);
             assertQuery("SELECT t.l, t.s, t.ts FROM (trips WHERE s IN (SELECT s FROM u)) t CROSS JOIN long_sequence(1) ORDER BY t.ts DESC LIMIT 3")
                     .noLeakCheck()
                     .timestampDesc("ts")
                     .expectSize()
                     .withPlanContaining("Frame forward scan on: trips")
+                    .withBatchPlanContaining("Limit", "Cross Join", "Index Scan", "order: ts desc")
+                    .withBatchPlanNotContaining("Sort", "Top K")
                     .returns(lastRows);
             assertQuery("SELECT l, s, ts FROM trips WHERE s IN (SELECT s FROM u) ORDER BY ts DESC")
                     .noLeakCheck()
                     .timestampDesc("ts")
                     .withPlanContaining("Frame forward scan on: trips")
+                    .withBatchPlanContaining("Index Scan", "order: ts desc")
+                    .withBatchPlanNotContaining("Sort", "Top K")
                     .returns("""
                             l\ts\tts
                             9\tA\t2022-01-05T00:00:00.000000Z
@@ -389,6 +395,8 @@ public class OrderByWithFilterTest extends AbstractCairoTest {
                     assertQuery("SELECT * FROM a WHERE s != 'a' ORDER BY s")
                             .noLeakCheck()
                             .withPlanContaining("FilterOnExcludedValues symbolOrder: asc")
+                            .withBatchPlanContaining("Index Scan", "keys: s != 'a'", "order: s")
+                            .withBatchPlanNotContaining("Sort")
                             .returns("""
                                     s
                                     
@@ -398,6 +406,8 @@ public class OrderByWithFilterTest extends AbstractCairoTest {
                     assertQuery("SELECT * FROM a WHERE s != 'a' ORDER BY s DESC")
                             .noLeakCheck()
                             .withPlanContaining("FilterOnExcludedValues symbolOrder: desc")
+                            .withBatchPlanContaining("Index Scan", "keys: s != 'a'", "order: s desc")
+                            .withBatchPlanNotContaining("Sort")
                             .returns("""
                                     s
                                     w
@@ -447,6 +457,24 @@ public class OrderByWithFilterTest extends AbstractCairoTest {
                                                 Row forward scan
                                                 Frame forward scan on: tab
                             """)
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |  1 | └─Projection     |       |       1 |
+                            |  2 |   └─Sort         |       |       1 |
+                            |* 3 |     └─Table Scan | tab   |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [month, uid]
+                              1 - columns: [timestamp_floor('m', ts) AS month, concat(address, workspace) AS uid, address]
+                              2 - keys: [address]
+                              3 - filter: workspace = 'a' AND method_id = 'd'
+
+                            Note
+                              - operation 1 computes the rows the sort below it emits
+                            """)
                     .returns("""
                             month\tuid
                             1970-01-01T00:05:00.000000Z\tA5a
@@ -492,6 +520,21 @@ public class OrderByWithFilterTest extends AbstractCairoTest {
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: tab
+                            """)
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |  1 | └─Sort           |       |       1 |
+                            |  2 |   └─Projection   |       |       1 |
+                            |* 3 |     └─Table Scan | tab   |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [month, uid]
+                              1 - keys: [ts, month, method_id]
+                              2 - columns: [timestamp_floor('m', ts) AS month, concat(address, workspace) AS uid, ts, method_id]
+                              3 - filter: workspace = 'a' AND method_id = 'd'
                             """)
                     .returns("""
                             month\tuid
@@ -548,6 +591,26 @@ public class OrderByWithFilterTest extends AbstractCairoTest {
                                                         Row forward scan
                                                         Frame forward scan on: tab
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation            | Table | Workers |
+                            -----------------------------------------------
+                            |  0 | Projection           |       |       1 |
+                            |  1 | └─Sort               |       |       1 |
+                            |  2 |   └─Projection       |       |       1 |
+                            |* 3 |     └─Hash Join      |       |       1 |
+                            |* 4 |       ├─Table Scan   | tab   |       1 |
+                            |  5 |       └─Hash Build   |       |       1 |
+                            |* 6 |         └─Table Scan | tab   |       1 |
+                            -----------------------------------------------
+
+                              0 - columns: [month, ts1, uid]
+                              1 - keys: [ts desc]
+                              2 - columns: [timestamp_floor('m', t2.ts) AS month, t1.ts AS ts1, concat(t1.address, t2.workspace) AS uid, t2.ts]
+                              3 - condition: t1.workspace = t2.workspace AND t1.method_id = t2.method_id
+                              4 - filter: t1.workspace = 'a' AND t1.method_id = 'd'
+                              6 - filter: t2.workspace = 'a' AND t2.method_id = 'd'
+                            """)
                     .returns("""
                             month\tts1\tuid
                             1970-01-01T00:05:00.000000Z\t1970-01-01T00:03:00.000001Z\tA3a
@@ -595,6 +658,22 @@ public class OrderByWithFilterTest extends AbstractCairoTest {
                                                 Row forward scan
                                                 Interval forward scan on: trips
                                                   intervals: [("2019-06-30T00:00:00.000000Z","MAX")]
+                            """)
+                    .withBatchPlan("""
+                            ----------------------------------------------
+                            | Id | Operation           | Table | Workers |
+                            ----------------------------------------------
+                            |  0 | Projection          |       |       1 |
+                            |  1 | └─Sort              |       |       1 |
+                            |  2 |   └─Projection      |       |       1 |
+                            |* 3 |     └─Interval Scan | trips |       1 |
+                            ----------------------------------------------
+
+                              0 - columns: [vendor_id]
+                              1 - keys: [mta_tax]
+                              2 - columns: [vendor_id, mta_tax]
+                              3 - intervals: pickup_datetime in [2019-06-30, +inf)
+                                  filter: vendor_id IN ('A1', 'A2')
                             """)
                     .returns("""
                             vendor_id
@@ -653,6 +732,26 @@ public class OrderByWithFilterTest extends AbstractCairoTest {
                                                         Row forward scan
                                                         Frame forward scan on: t2
                             """)
+                    .withBatchPlan("""
+                            ------------------------------------------------
+                            | Id | Operation             | Table | Workers |
+                            ------------------------------------------------
+                            |  0 | Projection            |       |       1 |
+                            |  1 | └─Sort                |       |       1 |
+                            |  2 |   └─Projection        |       |       1 |
+                            |* 3 |     └─Hash Join       |       |       1 |
+                            |* 4 |       ├─Interval Scan | t1    |       1 |
+                            |  5 |       └─Hash Build    |       |       1 |
+                            |* 6 |         └─Table Scan  | t2    |       1 |
+                            ------------------------------------------------
+
+                              0 - columns: [vendor_id]
+                              1 - keys: [mta_tax]
+                              2 - columns: [a.vendor_id, b.mta_tax]
+                              3 - condition: a.vendor_id = b.vendor_id
+                              4 - intervals: pickup_datetime in [2019-06-30, +inf)
+                              6 - filter: b.vendor_id IN ('A1', 'A2')
+                            """)
                     .returns("""
                             vendor_id
                             A2
@@ -677,6 +776,20 @@ public class OrderByWithFilterTest extends AbstractCairoTest {
                     "ORDER BY ts, key " +
                     "LIMIT 10")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Top K        |       |       1 |
+                            |* 2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [key]
+                              1 - keys: [ts, key]
+                                  limit: 10
+                              2 - filter: key IS NOT NULL
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Encode sort light lo: 10 partiallySorted: true
@@ -1142,10 +1255,19 @@ public class OrderByWithFilterTest extends AbstractCairoTest {
                             "symbolOrder: " + (isAscending ? "asc" : "desc"),
                             "Interval forward scan on: sorted_symbols"
                     };
+                    final String[] batchPlan = isLegacyPlanner
+                            ? plan
+                            : new String[]{
+                            "Index Scan",
+                            "sorted_symbols",
+                            "intervals: ts in [1970-01-01, 1970-01-02)",
+                            "order: s" + (isAscending ? "" : " desc") + ", ts"
+                    };
                     assertQuery("SELECT s, id FROM sorted_symbols WHERE ts IN '1970-01-01' ORDER BY s "
                             + (isAscending ? "ASC" : "DESC") + ", ts ASC")
                             .noLeakCheck()
                             .withPlanContaining(plan)
+                            .withBatchPlanContaining(batchPlan)
                             .mutateWith("INSERT INTO sorted_symbols VALUES ('ab', 11, 10), ('', 12, 11)")
                             .returns(
                                     isAscending ? prefix + suffix : descendingPrefix + descendingSuffix + "\t3\n",

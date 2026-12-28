@@ -32,11 +32,15 @@
 //! block states.
 
 use super::{
-    copy_tail, dst8, KeyRange, RowMask, Simd, SimdTask, Words, CHUNK, COMPRESS8, TUPLE_PADDING,
+    booleans, build_expand, number_beside, KeyRange, Simd, SimdTask, Words, CHUNK, COMPRESS8,
 };
 use crate::kernel::hash::{WORD_M0, WORD_M1, WORD_M2, WORD_M3, WORD_S0, WORD_S1};
 use std::arch::x86_64::*;
-use std::simd::u8x16;
+use std::mem::{transmute, transmute_copy};
+use std::simd::{
+    f32x16, f64x8, i16x16, i16x32, i32x16, i32x8, i64x8, mask32x16, mask64x8, u8x16, u8x32, u8x64,
+    Mask, MaskElement,
+};
 
 #[derive(Clone, Copy)]
 pub struct Avx2(());
@@ -45,15 +49,52 @@ pub struct Avx2(());
 ///
 /// # Safety
 ///
-/// The CPU supports AVX2, FMA and POPCNT.
-#[target_feature(enable = "avx2,fma,popcnt")]
+/// The CPU supports AVX2, FMA, POPCNT, BMI1 and BMI2 (or, in macOS tests forcing AVX2 under
+/// Rosetta 2, AVX2, FMA and POPCNT).
+#[cfg(not(all(test, target_os = "macos")))]
+#[target_feature(enable = "avx2,fma,popcnt,bmi1,bmi2")]
 pub unsafe fn run<T: SimdTask>(task: T) -> T::Output {
     task.run(Avx2(()))
 }
 
+/// Runs `task` with AVX2 code on macOS tests.
+///
+/// Rosetta 2 translates AVX2, FMA and POPCNT when forced via `QDB_KERNEL_TEST_FORCE_ISA=avx2`,
+/// but traps with SIGILL on VEX-encoded BMI1/BMI2 instructions (`andn`, `blsr`, `bzhi`, `shrx`,
+/// `mulx`). Real Intel Macs advertise BMI1 and BMI2 in CPUID and execute the full `run_bmi`
+/// path; Rosetta 2 hides them and executes `run_no_bmi`.
+///
+/// # Safety
+///
+/// The CPU supports AVX2, FMA and POPCNT (and BMI1/BMI2 when CPUID reports them).
+#[cfg(all(test, target_os = "macos"))]
+pub unsafe fn run<T: SimdTask>(task: T) -> T::Output {
+    #[target_feature(enable = "avx2,fma,popcnt,bmi1,bmi2")]
+    unsafe fn run_bmi<T: SimdTask>(task: T) -> T::Output {
+        task.run(Avx2(()))
+    }
+
+    #[target_feature(enable = "avx2,fma,popcnt")]
+    unsafe fn run_no_bmi<T: SimdTask>(task: T) -> T::Output {
+        task.run(Avx2(()))
+    }
+
+    // SAFETY: forwarded to the caller; CPUID proves BMI1 and BMI2 before calling `run_bmi`.
+    unsafe {
+        if is_x86_feature_detected!("bmi1") && is_x86_feature_detected!("bmi2") {
+            run_bmi(task)
+        } else {
+            run_no_bmi(task)
+        }
+    }
+}
+
 impl Simd for Avx2 {
-    const U64_WINDOW: usize = 32;
-    const U32_WINDOW: usize = 32;
+    const REGISTER_BYTES: usize = 16 * 32;
+    const HAS_FMA: bool = true;
+    const COMPARES_WORDS: bool = true;
+    const HAS_I64_ORDER: bool = true;
+    const HAS_SHUFFLE: bool = true;
 
     #[inline(always)]
     fn hash_words(self, words: &Words, hashes: &mut [u64; CHUNK], len: usize) {
@@ -115,25 +156,49 @@ impl Simd for Avx2 {
     }
 
     #[inline(always)]
-    fn first_u64(self, window: &[u8; TUPLE_PADDING], key: u64) -> usize {
-        // SAFETY: `window` holds 32 bytes.
-        let hits = unsafe {
-            let v = _mm256_loadu_si256(window.as_ptr() as *const __m256i);
-            let equal = _mm256_cmpeq_epi64(v, _mm256_set1_epi64x(key as i64));
-            _mm256_movemask_pd(_mm256_castsi256_pd(equal))
+    fn number_of_u64(self, line: &[u32; 16], word: u64) -> u32 {
+        // SAFETY: `line` holds 64 bytes.
+        let equal = unsafe {
+            let p = line.as_ptr() as *const __m256i;
+            let wanted = _mm256_set1_epi64x(word as i64);
+            let equal = |at: usize| {
+                let equal = _mm256_cmpeq_epi64(_mm256_loadu_si256(p.add(at)), wanted);
+                _mm256_movemask_pd(_mm256_castsi256_pd(equal)) as u32
+            };
+            equal(0) | equal(1) << 4
         };
-        (hits | 1 << 4).trailing_zeros() as usize
+        // the lanes from 5 on hold numbers
+        let at = 10 + (equal | 1 << 5).trailing_zeros() as usize;
+        // SAFETY: a line has 16 numbers and words of 4 bytes, and `at` is at most 15.
+        unsafe { *line.get_unchecked(at) }
     }
 
     #[inline(always)]
-    fn first_u32(self, window: &[u8; TUPLE_PADDING], key: u32) -> usize {
-        // SAFETY: `window` holds 32 bytes.
-        let hits = unsafe {
-            let v = _mm256_loadu_si256(window.as_ptr() as *const __m256i);
-            let equal = _mm256_cmpeq_epi32(v, _mm256_set1_epi32(key as i32));
-            _mm256_movemask_ps(_mm256_castsi256_ps(equal))
+    fn number_of_u32(self, line: &[u32; 16], word: u32) -> u32 {
+        // SAFETY: `line` holds 32 bytes and more.
+        let equal = unsafe {
+            let v = _mm256_loadu_si256(line.as_ptr() as *const __m256i);
+            let equal = _mm256_cmpeq_epi32(v, _mm256_set1_epi32(word as i32));
+            _mm256_movemask_ps(_mm256_castsi256_ps(equal)) as u32
         };
-        (hits | 1 << 8).trailing_zeros() as usize
+        let at = 8 + (equal | 1 << 7).trailing_zeros() as usize;
+        // SAFETY: a line has 16 numbers and words of 4 bytes, and `at` is at most 15.
+        unsafe { *line.get_unchecked(at) }
+    }
+
+    #[inline(always)]
+    fn number_of_pair(self, line: &[u32; 16], pair: [u64; 2]) -> u32 {
+        // SAFETY: `line` holds 64 bytes and `pair` 16.
+        let equal = unsafe {
+            let p = line.as_ptr() as *const __m256i;
+            let wanted = _mm_loadu_si128(pair.as_ptr() as *const __m128i);
+            let wanted = _mm256_broadcastsi128_si256(wanted);
+            let equal = |at: usize| _mm256_cmpeq_epi64(_mm256_loadu_si256(p.add(at)), wanted);
+            // the pack takes the lower halves of both first
+            let equal = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(equal(0), equal(1)));
+            _mm256_movemask_ps(_mm256_castsi256_ps(equal)) as u32
+        };
+        number_beside(line, equal)
     }
 
     #[inline(always)]
@@ -143,33 +208,372 @@ impl Simd for Avx2 {
     }
 
     #[inline(always)]
-    fn compress(self, mask: &RowMask, base: usize, out: &mut [i32], mut written: usize) -> usize {
-        for (w, &bits) in mask.iter().enumerate() {
-            if bits == 0 {
-                continue;
+    unsafe fn expand_u64(
+        self,
+        values: *const u64,
+        mask: u8,
+        null: [u64; 2],
+        out: *mut u64,
+    ) -> *const u64 {
+        /// Writes 4 of the words.
+        #[inline(always)]
+        unsafe fn half(values: *const u64, mask: u8, null: [u64; 2], out: *mut u64) {
+            // SAFETY: the table row holds 32 bytes, and the rest is forwarded to the caller.
+            unsafe {
+                let null = _mm256_broadcastsi128_si256(_mm_loadu_si128(null.as_ptr() as _));
+                let null = _mm256_castsi256_ps(null);
+                let places = EXPAND4_U64[mask as usize].as_ptr() as *const __m256i;
+                let halves = _mm256_loadu_si256(places);
+                let taken = _mm256_permutevar8x32_ps(_mm256_loadu_ps(values as *const f32), halves);
+                // the sign of a half tells that its lane takes no value
+                let lanes = _mm256_blendv_ps(taken, null, _mm256_castsi256_ps(halves));
+                _mm256_storeu_ps(out as *mut f32, lanes);
             }
-            for (b, byte) in bits.to_le_bytes().into_iter().enumerate() {
-                let first = (base + w * 64 + b * 8) as i32;
-                let count = byte.count_ones() as usize;
-                // SAFETY: the table row holds 8 bytes; `dst` and `buffer`
-                // hold 8 indexes.
-                unsafe {
-                    let offsets = _mm256_cvtepu8_epi32(_mm_loadl_epi64(
-                        COMPRESS8[byte as usize].as_ptr() as *const __m128i,
-                    ));
-                    let rows = _mm256_add_epi32(offsets, _mm256_set1_epi32(first));
-                    match dst8(out, written) {
-                        Some(dst) => _mm256_storeu_si256(dst.as_mut_ptr() as *mut __m256i, rows),
-                        None => {
-                            let mut buffer = [0i32; 8];
-                            _mm256_storeu_si256(buffer.as_mut_ptr() as *mut __m256i, rows);
-                            copy_tail(out, written, &buffer, count);
-                        }
-                    }
+        }
+        let (low, high) = (mask & 15, mask >> 4);
+        // SAFETY: 4 words of the 8 at `out` each, and 4 at `values`, behind at most the 4 that the
+        // first half takes.
+        unsafe {
+            half(values, low, null, out);
+            half(
+                values.add(low.count_ones() as usize),
+                high,
+                null,
+                out.add(4),
+            );
+            values.add(mask.count_ones() as usize)
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn expand_u32(
+        self,
+        values: *const u32,
+        mask: u8,
+        null: u32,
+        out: *mut u32,
+    ) -> *const u32 {
+        // SAFETY: 8 words at `values` and at `out`; the table row holds 8 bytes. As above, the sign
+        // of a lane tells that it takes no value.
+        unsafe {
+            let null = _mm256_castsi256_ps(_mm256_set1_epi32(null as i32));
+            let places = EXPAND8[mask as usize].as_ptr() as *const __m128i;
+            let lanes = _mm256_cvtepi8_epi32(_mm_loadl_epi64(places));
+            let taken = _mm256_permutevar8x32_ps(_mm256_loadu_ps(values as *const f32), lanes);
+            let lanes = _mm256_blendv_ps(taken, null, _mm256_castsi256_ps(lanes));
+            _mm256_storeu_ps(out as *mut f32, lanes);
+            values.add(mask.count_ones() as usize)
+        }
+    }
+
+    #[inline(always)]
+    fn shuffle_lanes(self, tables: u8x64, indexes: u8x64) -> u8x64 {
+        // SAFETY: register-only arithmetic, over the halves of 64 bytes.
+        unsafe {
+            let tables: [__m256i; 2] = transmute(tables);
+            let indexes: [__m256i; 2] = transmute(indexes);
+            transmute([
+                _mm256_shuffle_epi8(tables[0], indexes[0]),
+                _mm256_shuffle_epi8(tables[1], indexes[1]),
+            ])
+        }
+    }
+
+    #[inline(always)]
+    fn add_pairs(self, sums: i32x16, values: i16x32) -> i32x16 {
+        let mut pairs = [0; 16];
+        let (targets, _) = pairs.as_chunks_mut::<8>();
+        let (sources, _) = values.as_array().as_chunks::<16>();
+        for (target, source) in targets.iter_mut().zip(sources) {
+            // SAFETY: register-only arithmetic.
+            let added = unsafe {
+                _mm256_madd_epi16(i16x16::from_array(*source).into(), _mm256_set1_epi16(1))
+            };
+            *target = i32x8::from(added).to_array();
+        }
+        sums + i32x16::from_array(pairs)
+    }
+
+    #[inline(always)]
+    fn is_nonfinite_f32(self, values: f32x16) -> mask32x16 {
+        // SAFETY: register-only AVX2 arithmetic; `|x| >= +inf` (unordered or not-less-than)
+        // stays in the FP domain and yields all-ones for +/-inf and NaNs, 0 for finite values.
+        unsafe {
+            let v: [__m256; 2] = transmute(values);
+            let abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFF_FFFF));
+            let inf = _mm256_set1_ps(f32::INFINITY);
+            let m0 = _mm256_castps_si256(_mm256_cmp_ps::<_CMP_NLT_UQ>(
+                _mm256_and_ps(v[0], abs_mask),
+                inf,
+            ));
+            let m1 = _mm256_castps_si256(_mm256_cmp_ps::<_CMP_NLT_UQ>(
+                _mm256_and_ps(v[1], abs_mask),
+                inf,
+            ));
+            Mask::from_simd_unchecked(transmute::<[__m256i; 2], i32x16>([m0, m1]))
+        }
+    }
+
+    #[inline(always)]
+    fn is_nonfinite_f64(self, values: f64x8) -> mask64x8 {
+        // SAFETY: register-only AVX2 arithmetic; `|x| >= +inf` (unordered or not-less-than)
+        // stays in the FP domain and yields all-ones for +/-inf and NaNs, 0 for finite values.
+        unsafe {
+            let v: [__m256d; 2] = transmute(values);
+            let abs_mask = _mm256_castsi256_pd(_mm256_set1_epi64x(0x7FFF_FFFF_FFFF_FFFFu64 as i64));
+            let inf = _mm256_set1_pd(f64::INFINITY);
+            let m0 = _mm256_castpd_si256(_mm256_cmp_pd::<_CMP_NLT_UQ>(
+                _mm256_and_pd(v[0], abs_mask),
+                inf,
+            ));
+            let m1 = _mm256_castpd_si256(_mm256_cmp_pd::<_CMP_NLT_UQ>(
+                _mm256_and_pd(v[1], abs_mask),
+                inf,
+            ));
+            Mask::from_simd_unchecked(transmute::<[__m256i; 2], i64x8>([m0, m1]))
+        }
+    }
+
+    #[inline(always)]
+    fn is_finite_f32(self, values: f32x16) -> mask32x16 {
+        // SAFETY: register-only AVX2 arithmetic; `|x| < +inf` (ordered less-than) is true iff
+        // `x` is finite.
+        unsafe {
+            let v: [__m256; 2] = transmute(values);
+            let abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFF_FFFF));
+            let inf = _mm256_set1_ps(f32::INFINITY);
+            let m0 = _mm256_castps_si256(_mm256_cmp_ps::<_CMP_LT_OQ>(
+                _mm256_and_ps(v[0], abs_mask),
+                inf,
+            ));
+            let m1 = _mm256_castps_si256(_mm256_cmp_ps::<_CMP_LT_OQ>(
+                _mm256_and_ps(v[1], abs_mask),
+                inf,
+            ));
+            Mask::from_simd_unchecked(transmute::<[__m256i; 2], i32x16>([m0, m1]))
+        }
+    }
+
+    #[inline(always)]
+    fn is_finite_f64(self, values: f64x8) -> mask64x8 {
+        // SAFETY: register-only AVX2 arithmetic; `|x| < +inf` (ordered less-than) is true iff
+        // `x` is finite.
+        unsafe {
+            let v: [__m256d; 2] = transmute(values);
+            let abs_mask = _mm256_castsi256_pd(_mm256_set1_epi64x(0x7FFF_FFFF_FFFF_FFFFu64 as i64));
+            let inf = _mm256_set1_pd(f64::INFINITY);
+            let m0 = _mm256_castpd_si256(_mm256_cmp_pd::<_CMP_LT_OQ>(
+                _mm256_and_pd(v[0], abs_mask),
+                inf,
+            ));
+            let m1 = _mm256_castpd_si256(_mm256_cmp_pd::<_CMP_LT_OQ>(
+                _mm256_and_pd(v[1], abs_mask),
+                inf,
+            ));
+            Mask::from_simd_unchecked(transmute::<[__m256i; 2], i64x8>([m0, m1]))
+        }
+    }
+
+    #[inline(always)]
+    fn non_null_mask_f32_64(self, values: &[f32; 64]) -> u64 {
+        // SAFETY: `values` holds 64 `f32`s (8 x 8 lanes).
+        unsafe {
+            let p = values.as_ptr();
+            let abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFF_FFFF));
+            let inf = _mm256_set1_ps(f32::INFINITY);
+            let mut mask = 0u64;
+            for i in 0..8 {
+                let v = _mm256_and_ps(_mm256_loadu_ps(p.add(i * 8)), abs_mask);
+                let finite = _mm256_cmp_ps::<_CMP_LT_OQ>(v, inf);
+                mask |= (_mm256_movemask_ps(finite) as u32 as u64) << (i * 8);
+            }
+            mask
+        }
+    }
+
+    #[inline(always)]
+    fn non_null_mask_f64_64(self, values: &[f64; 64]) -> u64 {
+        // SAFETY: `values` holds 64 `f64`s (16 x 4 lanes).
+        unsafe {
+            let p = values.as_ptr();
+            let abs_mask = _mm256_castsi256_pd(_mm256_set1_epi64x(0x7FFF_FFFF_FFFF_FFFFu64 as i64));
+            let inf = _mm256_set1_pd(f64::INFINITY);
+            let mut mask = 0u64;
+            for i in 0..16 {
+                let v = _mm256_and_pd(_mm256_loadu_pd(p.add(i * 4)), abs_mask);
+                let finite = _mm256_cmp_pd::<_CMP_LT_OQ>(v, inf);
+                mask |= (_mm256_movemask_pd(finite) as u32 as u64) << (i * 4);
+            }
+            mask
+        }
+    }
+
+    #[inline(always)]
+    fn ne_mask_u64_64(self, values: &[u64; 64], null: u64) -> u64 {
+        // SAFETY: `values` holds 64 `u64`s (16 x 4 lanes).
+        unsafe {
+            let p = values.as_ptr() as *const __m256i;
+            let null = _mm256_set1_epi64x(null as i64);
+            let mut mask = 0u64;
+            for i in 0..16 {
+                let eq = _mm256_cmpeq_epi64(_mm256_loadu_si256(p.add(i)), null);
+                mask |= (_mm256_movemask_pd(_mm256_castsi256_pd(eq)) as u32 as u64) << (i * 4);
+            }
+            !mask
+        }
+    }
+
+    #[inline(always)]
+    fn ne_mask_u32_64(self, values: &[u32; 64], null: u32) -> u64 {
+        // SAFETY: `values` holds 64 `u32`s (8 x 8 lanes).
+        unsafe {
+            let p = values.as_ptr() as *const __m256i;
+            let null = _mm256_set1_epi32(null as i32);
+            let mut mask = 0u64;
+            for i in 0..8 {
+                let eq = _mm256_cmpeq_epi32(_mm256_loadu_si256(p.add(i)), null);
+                mask |= (_mm256_movemask_ps(_mm256_castsi256_ps(eq)) as u32 as u64) << (i * 8);
+            }
+            !mask
+        }
+    }
+
+    #[inline(always)]
+    fn ne_mask_u16_64(self, values: &[u16; 64], null: u16) -> u64 {
+        // SAFETY: `values` holds 64 `u16`s (4 x 16 lanes).
+        unsafe {
+            let p = values.as_ptr() as *const __m256i;
+            let null = _mm256_set1_epi16(null as i16);
+            let e0 = _mm256_cmpeq_epi16(_mm256_loadu_si256(p), null);
+            let e1 = _mm256_cmpeq_epi16(_mm256_loadu_si256(p.add(1)), null);
+            let e2 = _mm256_cmpeq_epi16(_mm256_loadu_si256(p.add(2)), null);
+            let e3 = _mm256_cmpeq_epi16(_mm256_loadu_si256(p.add(3)), null);
+            // `_mm256_packs_epi16` interleaves 128-bit lanes; `0xD8` restores 0..32 order.
+            let lo = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi16(e0, e1));
+            let hi = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi16(e2, e3));
+            let m0 = _mm256_movemask_epi8(lo) as u32 as u64;
+            let m1 = _mm256_movemask_epi8(hi) as u32 as u64;
+            !(m0 | (m1 << 32))
+        }
+    }
+
+    #[inline(always)]
+    fn ne_mask_u8_64(self, values: &[u8; 64], null: u8) -> u64 {
+        // SAFETY: `values` holds 64 `u8`s (2 x 32 lanes).
+        unsafe {
+            let p = values.as_ptr() as *const __m256i;
+            let null = _mm256_set1_epi8(null as i8);
+            let e0 = _mm256_cmpeq_epi8(_mm256_loadu_si256(p), null);
+            let e1 = _mm256_cmpeq_epi8(_mm256_loadu_si256(p.add(1)), null);
+            let m0 = _mm256_movemask_epi8(e0) as u32 as u64;
+            let m1 = _mm256_movemask_epi8(e1) as u32 as u64;
+            !(m0 | (m1 << 32))
+        }
+    }
+
+    /// The packs of the compiler cross the lanes of 128 bits at every step, where one
+    /// permutation after the last does.
+    #[inline(always)]
+    fn booleans<M: MaskElement>(self, mask: Mask<M, 32>) -> u8x32 {
+        // SAFETY: the vectors of a mask have 32 bytes for each byte of its elements.
+        unsafe {
+            let mask = mask.to_simd();
+            let words: [__m256i; 2] = match size_of::<M>() {
+                2 => transmute_copy(&mask),
+                4 => pack(transmute_copy(&mask)),
+                8 => {
+                    let [a, b, c, d, e, f, g, h] = transmute_copy(&mask);
+                    let [ab, cd] = pack([a, b, c, d]);
+                    let [ef, gh] = pack([e, f, g, h]);
+                    pack([ab, cd, ef, gh])
                 }
-                written += count;
+                _ => return booleans(Mask::from_simd_unchecked(mask)),
+            };
+            let bytes = _mm256_packs_epi16(words[0], words[1]);
+            // each lane of the packs holds a half of every vector: 8, 4 or 2 bytes
+            let bytes = match size_of::<M>() {
+                2 => _mm256_permute4x64_epi64::<0b11_01_10_00>(bytes),
+                4 => {
+                    let order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+                    _mm256_permutevar8x32_epi32(bytes, order)
+                }
+                _ => {
+                    let order = _mm_setr_epi8(0, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14, 15);
+                    let bytes = _mm256_permute4x64_epi64::<0b11_01_10_00>(bytes);
+                    _mm256_shuffle_epi8(bytes, _mm256_broadcastsi128_si256(order))
+                }
+            };
+            _mm256_and_si256(bytes, _mm256_set1_epi8(1)).into()
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn write_rows(self, rows: u64, first: u32, out: *mut u32) -> usize {
+        let mut written = 0;
+        // SAFETY: the table row holds 8 bytes, and `out` has room for 8 rows from each count
+        // on, which grows by 8 at most.
+        unsafe {
+            let mut first = _mm256_set1_epi32(first as i32);
+            for byte in rows.to_le_bytes() {
+                let rows = _mm256_add_epi32(positions(byte), first);
+                _mm256_storeu_si256(out.add(written) as *mut __m256i, rows);
+                written += byte.count_ones() as usize;
+                first = _mm256_add_epi32(first, _mm256_set1_epi32(8));
             }
         }
         written
     }
+
+    #[inline(always)]
+    unsafe fn write_kept(self, rows: &[u32; 8], kept: u8, out: *mut u32) -> usize {
+        // SAFETY: `out` has room for 8 rows.
+        unsafe {
+            let rows = _mm256_loadu_si256(rows.as_ptr() as *const __m256i);
+            let rows = _mm256_permutevar8x32_epi32(rows, positions(kept));
+            _mm256_storeu_si256(out as *mut __m256i, rows);
+        }
+        kept.count_ones() as usize
+    }
 }
+
+/// The lanes of 32 bits of 4 vectors as 16 bits each, in the order of the instruction.
+///
+/// # Safety
+/// The CPU supports AVX2.
+#[inline(always)]
+unsafe fn pack([a, b, c, d]: [__m256i; 4]) -> [__m256i; 2] {
+    // SAFETY: as the caller ensures.
+    unsafe { [_mm256_packs_epi32(a, b), _mm256_packs_epi32(c, d)] }
+}
+
+/// The lanes whose bits `mask` has, in order, then zeros.
+///
+/// # Safety
+/// The CPU has AVX2.
+#[inline(always)]
+unsafe fn positions(mask: u8) -> __m256i {
+    // SAFETY: the table row holds 8 bytes.
+    unsafe {
+        let lanes = COMPRESS8[mask as usize].as_ptr() as *const __m128i;
+        _mm256_cvtepu8_epi32(_mm_loadl_epi64(lanes))
+    }
+}
+
+/// The place that each lane takes, see [`build_expand`].
+static EXPAND8: [[u8; 8]; 256] = build_expand();
+
+/// [`EXPAND8`] for 4 lanes of 64 bits, as the places of their halves of 32 bits.
+static EXPAND4_U64: [[i32; 8]; 16] = {
+    let lanes = build_expand::<4, 16>();
+    let mut table = [[i32::MIN; 8]; 16];
+    let mut at = 0;
+    while at < 16 * 8 {
+        let (mask, half) = (at / 8, at % 8);
+        let place = lanes[mask][half / 2];
+        if place < 128 {
+            table[mask][half] = place as i32 * 2 + half as i32 % 2;
+        }
+        at += 1;
+    }
+    table
+};

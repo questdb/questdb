@@ -29,8 +29,9 @@
 
 use crate::allocator::AcVec;
 use crate::kernel::error::{KernelError, KernelResult};
-use crate::kernel::expr::ops::blocks::{Lanes64, Words};
-use crate::kernel::expr::ops::kernels::{boolean, splat, ALL_LANES, LANES, V};
+use crate::kernel::expr::ops::blocks::{Cell, Lanes64, Words};
+use crate::kernel::expr::ops::kernels::{boolean, splat, Lane, V};
+use crate::kernel::expr::ops::ranges::{self, Integers, Test};
 use crate::kernel::expr::ops::Family;
 use crate::kernel::expr::program::{flags, Context, RawInstr};
 use crate::kernel::expr::registry::{Args, Conversion, Cx, Kernel, KernelFn, Op};
@@ -39,15 +40,14 @@ use crate::kernel::expr::vector::Vector;
 use std::cmp::Ordering;
 use std::simd::cmp::{SimdOrd, SimdPartialEq, SimdPartialOrd};
 use std::simd::num::SimdFloat;
-use std::simd::{Mask, Select};
 
 use super::operand::{
-    digits_of, lanes2, lanes3, reading, rows, unscaled, width_at, Class, Formula, Operand, Read,
-    Width, NULL,
+    digits_of, form, unscaled, width_at, Cells, Class, Lanes, Longs, Operand, Width,
 };
-use super::vectors::{self, small, wide};
+use super::strips::{compute, compute_all, compute_pairs};
+use super::vectors::{self, Small};
 use super::wide::{pow10, I256, MAX_DIGITS};
-use super::{decimal_arg, guarded};
+use super::{decimal_arg, guarded, weighed, widest};
 
 pub(in crate::kernel::expr::ops) const FAMILY: Family = Family::new(resolve);
 
@@ -57,12 +57,12 @@ fn resolve(
     conversions: &mut AcVec<Option<Conversion>>,
 ) -> KernelResult<Option<Op>> {
     let is_negated = raw.flags & flags::NEGATED != 0;
-    let (name, run): (_, KernelFn) = match (raw.name, raw.args.len()) {
-        ("EQ_DECIMAL", 2) if is_negated => ("NE_DECIMAL", compare::<NE>),
-        ("EQ_DECIMAL", 2) => ("EQ_DECIMAL", compare::<EQ>),
-        ("LT_DECIMAL", 2) if is_negated => ("GE_DECIMAL", compare::<GE>),
-        ("LT_DECIMAL", 2) => ("LT_DECIMAL", compare::<LT>),
-        ("BETWEEN_DECIMAL", 3) if !is_negated => ("BETWEEN_DECIMAL", between),
+    let run: KernelFn = match (raw.name, raw.args.len()) {
+        ("EQ_DECIMAL", 2) if is_negated => compare::<NE>,
+        ("EQ_DECIMAL", 2) => compare::<EQ>,
+        ("LT_DECIMAL", 2) if is_negated => compare::<GE>,
+        ("LT_DECIMAL", 2) => compare::<LT>,
+        ("BETWEEN_DECIMAL", 3) if !is_negated => between,
         _ => return Ok(None),
     };
     if raw.ty.tag() != tag::BOOLEAN {
@@ -73,7 +73,7 @@ fn resolve(
             return Ok(None);
         }
     }
-    let kernel = Kernel::new(name, run, false);
+    let kernel = weighed(Kernel::new(run, false), widest(raw, cx)?).taking_compact();
     Ok(Some(if raw.args.len() == 3 {
         // a NULL value is between no bounds, which it leaves unread
         guarded(kernel, cx.arg_type(raw, 0)?)?
@@ -100,36 +100,48 @@ fn selects<const OP: u8, T: Class>(a: T, b: T) -> bool {
     }
 }
 
-/// [`selects`] of the 64-bit class, whose operands multiply by powers of ten
-/// first.
-#[derive(Copy, Clone)]
-struct Compare<const OP: u8, const IS_SCALED: bool>(i64, i64);
-
-/// The values of `a` at the scale of a comparison, NULL apart.
-#[inline(always)]
-pub fn scaled(a: V<i64>, power: i64) -> V<i64> {
-    a.simd_eq(splat(NULL)).select(splat(NULL), a * splat(power))
+/// A class of one lane a value.
+trait Narrow: Class<Cell = Self> + Cell<Lanes = V<Self>> + Lane {
+    /// [`selects`] of vectors.
+    fn compare<const OP: u8>(a: V<Self>, b: V<Self>) -> V<u8>;
+    /// The lanes whose value is between `a` and `b`, in either order and
+    /// included, none of the three NULL.
+    fn between(value: V<Self>, a: V<Self>, b: V<Self>) -> V<u8>;
 }
 
-impl<const OP: u8, const IS_SCALED: bool> Formula<2> for Compare<OP, IS_SCALED> {
-    type R = u8;
+macro_rules! narrow {
+    ($($t:ty),*) => {$(
+        impl Narrow for $t {
+            #[inline(always)]
+            fn compare<const OP: u8>(a: V<$t>, b: V<$t>) -> V<u8> {
+                let null = splat(<$t>::MIN);
+                boolean(match OP {
+                    EQ => a.simd_eq(b),
+                    NE => a.simd_ne(b),
+                    LT => a.simd_lt(b) & a.simd_ne(null),
+                    _ => a.simd_ge(b) & (b.simd_ne(null) | a.simd_eq(null)),
+                })
+            }
 
-    #[inline(always)]
-    fn apply(self, [a, b]: [V<i64>; 2]) -> (V<u8>, u64) {
-        let (a, b) = if IS_SCALED {
-            (scaled(a, self.0), scaled(b, self.1))
-        } else {
-            (a, b)
-        };
-        let null = splat(NULL);
-        let selected: Mask<i64, LANES> = match OP {
-            EQ => a.simd_eq(b),
-            NE => a.simd_ne(b),
-            LT => a.simd_lt(b) & a.simd_ne(null),
-            _ => a.simd_ge(b) & (b.simd_ne(null) | a.simd_eq(null)),
-        };
-        (boolean(selected), ALL_LANES)
-    }
+            #[inline(always)]
+            fn between(value: V<$t>, a: V<$t>, b: V<$t>) -> V<u8> {
+                // NULL is the smallest value: a NULL bound is the lower one, and
+                // no value lies below the bound it raises
+                let low = a.simd_min(b);
+                let is_between = value.simd_ge(low) & value.simd_le(a.simd_max(b));
+                boolean(is_between & low.simd_ne(splat(<$t>::MIN)))
+            }
+        }
+    )*};
+}
+
+narrow!(i32, i64);
+
+/// The values of `a` at the scale of a comparison, NULL among them.
+#[inline(always)]
+fn raised(a: V<i64>, power: i64) -> V<i64> {
+    let Longs { value, is_null } = form::<i64, _>(a);
+    Longs { value: value * splat(power), is_null }.or_null()
 }
 
 /// [`selects`] of a vector of values, `is_less` where `a` is the smaller one.
@@ -173,16 +185,6 @@ pub fn compare_at(a: I256, up_a: u32, b: I256, up_b: u32) -> Ordering {
     }
 }
 
-/// `value` at a scale `up` digits larger, where the class holds it.
-#[inline(always)]
-fn raised<T: Class>(value: T, power: T) -> T {
-    if value.is_null() {
-        value
-    } else {
-        value.times_pow10(power)
-    }
-}
-
 /// The digits of the type of argument `index`.
 pub fn digits(args: &Args, index: usize) -> KernelResult<u32> {
     let ty = args.ty(index)?;
@@ -191,72 +193,162 @@ pub fn digits(args: &Args, index: usize) -> KernelResult<u32> {
         .ok_or_else(|| KernelError::invalid(format!("{ty} is no decimal operand")))
 }
 
+#[expect(
+    clippy::redundant_closure,
+    reason = "a function might not be inlined into the loop, see `kernels`"
+)]
 fn compare<const OP: u8>(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
-    let (a, b) = (Operand::of(cx, args, 0)?, Operand::of(cx, args, 1)?);
-    let is_scalar = a.is_scalar() && b.is_scalar();
+    let operands = [Operand::of(cx, args, 0)?, Operand::of(cx, args, 1)?];
+    let [a, b] = operands;
     let scale = a.scale.max(b.scale);
     let width = width_at(&[(a, digits(args, 0)?), (b, digits(args, 1)?)], scale);
-    if width > Width::W64 && compare_vectors::<OP>(cx, [a, b], scale, width, out)? {
-        return Ok(());
+    let (up_a, up_b) = (scale - a.scale, scale - b.scale);
+    let unscaled = unscaled(operands, scale);
+    let column = a.is_scalar() as usize;
+    if let Some((integers, [value])) = unscaled.and_then(|x| stored(x[column], [x[1 - column]])) {
+        let test = Test::of(OP >= LT, OP == NE || OP == GE, column);
+        return ranges::compare(cx, args.get(column)?, integers, test, value, out);
     }
-    match width {
-        Width::W64 => {
+    match (width, unscaled) {
+        (Width::W32, Some(operands)) => compute_all::<i32, u8, 2>(
+            cx,
+            operands,
+            out,
+            #[inline(always)]
+            |[a, b]| i32::compare::<OP>(a, b),
+        ),
+        (Width::W64, Some(operands)) => compute_all::<i64, u8, 2>(
+            cx,
+            operands,
+            out,
+            #[inline(always)]
+            |[a, b]| i64::compare::<OP>(a, b),
+        ),
+        (Width::W128, Some(operands)) => compute_pairs::<i128, u8>(
+            cx,
+            operands,
+            out,
+            #[inline(always)]
+            |a, b| select_words::<OP, 2>(a, b),
+        ),
+        (Width::W256, Some(operands)) => compute_pairs::<I256, u8>(
+            cx,
+            operands,
+            out,
+            #[inline(always)]
+            |a, b| select_words::<OP, 4>(a, b),
+        ),
+        (Width::W32 | Width::W64, None) => {
             let ((a, up_a), (b, up_b)) = (a.at_scale(scale), b.at_scale(scale));
-            if up_a | up_b == 0 {
-                return lanes2(cx, a, b, out, false, Compare::<OP, false>(1, 1));
-            }
-            let formula = Compare::<OP, true>(i64::pow10(up_a), i64::pow10(up_b));
-            lanes2(cx, a, b, out, false, formula)
+            let (power_a, power_b) = (i64::pow10(up_a), i64::pow10(up_b));
+            compute_pairs::<i64, u8>(
+                cx,
+                [a, b],
+                out,
+                #[inline(always)]
+                move |a, b| i64::compare::<OP>(raised(a, power_a), raised(b, power_b)),
+            )
         }
-        Width::W128 => {
-            let ((a, up_a), (b, up_b)) = (a.at_scale(scale), b.at_scale(scale));
-            if up_a | up_b == 0 {
-                return reading!(a, i128, [W64, W128], |a| reading!(
-                    b,
-                    i128,
-                    [W64, W128],
-                    |b| {
-                        rows::<u8>(cx, out, is_scalar, |row| {
-                            let (a, b): (i128, i128) = (a.read(row), b.read(row));
-                            Ok(selects::<OP, _>(a, b) as u8)
-                        })
-                    }
-                ));
-            }
+        (Width::W128, None) => {
             let (power_a, power_b) = (i128::pow10(up_a), i128::pow10(up_b));
-            reading!(a, i128, [W64, W128], |a| reading!(
-                b,
-                i128,
-                [W64, W128],
-                |b| {
-                    rows::<u8>(cx, out, is_scalar, |row| {
-                        let (a, b): (i128, i128) = (a.read(row), b.read(row));
-                        Ok(selects::<OP, _>(raised(a, power_a), raised(b, power_b)) as u8)
-                    })
-                }
-            ))
+            select_scaled::<i128, OP>(
+                cx,
+                operands,
+                out,
+                [up_a, up_b],
+                #[inline(always)]
+                move |a, b| {
+                    let raised = |value: i128, power| {
+                        if value.is_null() {
+                            value
+                        } else {
+                            value.times_pow10(power)
+                        }
+                    };
+                    selects::<OP, _>(raised(a, power_a), raised(b, power_b))
+                },
+            )
         }
-        Width::W256 => {
-            let (up_a, up_b) = (scale - a.scale, scale - b.scale);
-            reading!(a, I256, [W128, W256], |a| reading!(
-                b,
-                I256,
-                [W128, W256],
-                |b| {
-                    rows::<u8>(cx, out, is_scalar, |row| {
-                        Ok(selects_at::<OP>(a.read(row), up_a, b.read(row), up_b) as u8)
-                    })
-                }
-            ))
-        }
+        (Width::W256, None) => select_scaled::<I256, OP>(
+            cx,
+            operands,
+            out,
+            [up_a, up_b],
+            #[inline(always)]
+            move |a, b| selects_at::<OP>(a, up_a, b, up_b),
+        ),
     }
+}
+
+/// How the values of `column` are stored, when they have 64 bits or fewer, and each of
+/// `shared`, or `None` for NULL, when every row shares it. The operands are at one scale.
+fn stored<const N: usize>(
+    column: Operand,
+    shared: [Operand; N],
+) -> Option<(Integers, [Option<i128>; N])> {
+    let integers = match column.cells {
+        Cells::Byte(_) => Integers::Byte { has_null: false },
+        Cells::W8(_) => Integers::Byte { has_null: true },
+        Cells::Short(_) => Integers::Short { has_null: false },
+        Cells::W16(_) => Integers::Short { has_null: true },
+        Cells::W32(_) => Integers::Int,
+        Cells::W64(_) => Integers::Long,
+        _ => return None,
+    };
+    // no integer of 64 bits is past these
+    let (first, last) = (I256::of(-1 << 64), I256::of(1 << 64));
+    let mut values = [None; N];
+    for (value, operand) in values.iter_mut().zip(shared) {
+        let Cells::Same(same) = operand.cells else {
+            return None;
+        };
+        *value = (!same.is_null()).then(|| same.clamp(first, last).i128());
+    }
+    Some((integers, values))
+}
+
+/// [`selects`] of wide decimals at one scale.
+#[inline(always)]
+fn select_words<const OP: u8, const W: usize>(a: Words<W>, b: Words<W>) -> V<u8> {
+    let is_null = (vectors::is_null(a), vectors::is_null(b));
+    selected::<OP>(vectors::compare(a, b), is_null)
+}
+
+/// [`selects`] of wide decimals, one of which multiplies by a power of ten.
+#[inline(always)]
+fn select_scaled<T: Class, const OP: u8>(
+    cx: &mut Cx,
+    operands: [Operand; 2],
+    out: &mut Vector,
+    [up_a, up_b]: [u32; 2],
+    selects: impl Fn(T, T) -> bool + Copy,
+) -> KernelResult<()> {
+    let (power_a, power_b) = (vectors::power(up_a), vectors::power(up_b));
+    compute::<T, u8, 2>(
+        cx,
+        operands,
+        out,
+        #[inline(always)]
+        move |[a, b]| {
+            let (a, b): (Small, Small) = (form::<T, _>(a), form::<T, _>(b));
+            let (a, b) = (a.times(power_a), b.times(power_b));
+            let order = (a.value.simd_lt(b.value), a.value.simd_eq(b.value));
+            let is_known = (a.is_known | a.is_null) & (b.is_known | b.is_null);
+            (
+                selected::<OP>(order, (a.is_null, b.is_null)),
+                is_known.to_bitmask(),
+            )
+        },
+        #[inline(always)]
+        move |[a, b]| Ok(selects(a, b) as u8),
+    )
 }
 
 /// [`selects`] of `a` times `10^up_a` and `b` times `10^up_b`, one of which is
 /// 1.
 #[inline(always)]
 fn selects_at<const OP: u8>(a: I256, up_a: u32, b: I256, up_b: u32) -> bool {
-    if a.is_null() || b.is_null() {
+    if a.has_null(b) {
         return selects::<OP, _>(a, b);
     }
     let order = compare_at(a, up_a, b, up_b);
@@ -268,134 +360,180 @@ fn selects_at<const OP: u8>(a: I256, up_a: u32, b: I256, up_b: u32) -> bool {
     }
 }
 
-/// Compares wide operands in vectors, if that pays: by their words, or as small
-/// decimals when one multiplies by a power of ten.
-fn compare_vectors<const OP: u8>(
-    cx: &mut Cx,
-    [a, b]: [Operand; 2],
-    scale: u32,
-    width: Width,
-    out: &mut Vector,
-) -> KernelResult<bool> {
-    #[inline(always)]
-    fn formula<const OP: u8, const W: usize>([a, b]: [Words<W>; 2]) -> V<u8> {
-        let is_null = (vectors::is_null(a), vectors::is_null(b));
-        selected::<OP>(vectors::compare(a, b), is_null)
-    }
-    match unscaled([a, b], scale) {
-        Some(operands) if width == Width::W128 => {
-            wide::<u8, 2, 2>(cx, operands, out, formula::<OP, 2>)
-        }
-        Some(operands) => wide::<u8, 4, 2>(cx, operands, out, formula::<OP, 4>),
-        None => {
-            let (up_a, up_b) = (scale - a.scale, scale - b.scale);
-            let (power_a, power_b) = (vectors::power(up_a), vectors::power(up_b));
-            small::<u8, 2>(
-                cx,
-                [a, b],
-                out,
-                #[inline(always)]
-                |[a, b]| {
-                    let (a, b) = (a.times(power_a), b.times(power_b));
-                    let order = (a.value.simd_lt(b.value), a.value.simd_eq(b.value));
-                    let is_read = (a.is_known | a.is_null) & (b.is_known | b.is_null);
-                    (
-                        selected::<OP>(order, (a.is_null, b.is_null)),
-                        is_read.to_bitmask(),
-                    )
-                },
-                |row| Ok(selects_at::<OP>(a.cells.at(row), up_a, b.cells.at(row), up_b) as u8),
-            )
-        }
-    }
-}
-
-/// BETWEEN of the 64-bit class: the bounds in either order, both included,
-/// and no NULL.
-#[derive(Copy, Clone)]
-struct Between<const IS_SCALED: bool>(i64, i64, i64);
-
-impl<const IS_SCALED: bool> Formula<3> for Between<IS_SCALED> {
-    type R = u8;
-
-    #[inline(always)]
-    fn apply(self, [value, a, b]: [V<i64>; 3]) -> (V<u8>, u64) {
-        let (value, a, b) = if IS_SCALED {
-            (scaled(value, self.0), scaled(a, self.1), scaled(b, self.2))
-        } else {
-            (value, a, b)
-        };
-        // NULL is the smallest value: a NULL bound is the lower one, and no
-        // value lies below the bound it raises
-        let low = a.simd_min(b);
-        let is_between = value.simd_ge(low) & value.simd_le(a.simd_max(b));
-        (boolean(is_between & low.simd_ne(splat(NULL))), ALL_LANES)
-    }
-}
-
+#[expect(
+    clippy::redundant_closure,
+    reason = "a function might not be inlined into the loop, see `kernels`"
+)]
 fn between(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
     let operands = [
         Operand::of(cx, args, 0)?,
         Operand::of(cx, args, 1)?,
         Operand::of(cx, args, 2)?,
     ];
-    let [value, a, b] = operands;
-    let is_scalar = operands.iter().all(Operand::is_scalar);
-    let scale = value.scale.max(a.scale).max(b.scale);
-    let width = width_at(
-        &[
-            (value, digits(args, 0)?),
-            (a, digits(args, 1)?),
-            (b, digits(args, 2)?),
-        ],
-        scale,
-    );
-    if width > Width::W64 && between_vectors(cx, operands, scale, width, out)? {
-        return Ok(());
+    let scales = operands.map(|operand| operand.scale);
+    let scale = scales.into_iter().fold(0, u32::max);
+    let mut sized = operands.map(|operand| (operand, 0));
+    for (index, (_, own)) in sized.iter_mut().enumerate() {
+        *own = digits(args, index)?;
     }
-    if width == Width::W256 {
-        let scales = [value.scale, a.scale, b.scale];
-        return reading!(value, I256, [W128, W256], |value| {
-            rows::<u8>(cx, out, is_scalar, |row| {
-                let values = [value.read(row), a.cells.at(row), b.cells.at(row)];
-                Ok(is_between(values, scales) as u8)
-            })
-        });
-    }
-    let ((value, up), (a, up_a), (b, up_b)) =
-        (value.at_scale(scale), a.at_scale(scale), b.at_scale(scale));
-    let is_scaled = up | up_a | up_b != 0;
-    if width == Width::W64 {
-        let operands = [value, a, b];
-        return if is_scaled {
-            let formula = Between::<true>(i64::pow10(up), i64::pow10(up_a), i64::pow10(up_b));
-            lanes3(cx, operands, out, false, formula)
-        } else {
-            lanes3(cx, operands, out, false, Between::<false>(1, 1, 1))
+    let width = width_at(&sized, scale);
+    let unscaled = unscaled(operands, scale);
+    if let Some((integers, bounds)) = unscaled.and_then(|[value, a, b]| stored(value, [a, b])) {
+        let [Some(a), Some(b)] = bounds else {
+            return out.set_scalar(false as u8);
         };
+        let range = [a.min(b), a.max(b)];
+        return ranges::is_between(cx, args.get(0)?, integers, range, out);
     }
-    let (power, power_a, power_b) = (i128::pow10(up), i128::pow10(up_a), i128::pow10(up_b));
-    reading!(value, i128, [W64, W128], |value| {
-        rows::<u8>(cx, out, is_scalar, |row| {
-            let value: i128 = value.read(row);
-            let (a, b): (i128, i128) = (a.cells.at(row), b.cells.at(row));
-            if value.is_null() || a.is_null() || b.is_null() {
-                return Ok(0);
-            }
-            let (value, a, b) = (
-                value.times_pow10(power),
-                a.times_pow10(power_a),
-                b.times_pow10(power_b),
-            );
-            Ok((value >= a.min(b) && value <= a.max(b)) as u8)
-        })
-    })
+    match (width, unscaled) {
+        (Width::W32, Some(operands)) => compute_all::<i32, u8, 3>(
+            cx,
+            operands,
+            out,
+            #[inline(always)]
+            |[value, a, b]| i32::between(value, a, b),
+        ),
+        (Width::W64, Some(operands)) => compute_all::<i64, u8, 3>(
+            cx,
+            operands,
+            out,
+            #[inline(always)]
+            |[value, a, b]| i64::between(value, a, b),
+        ),
+        (Width::W128, Some(operands)) => between_all::<i128>(
+            cx,
+            operands,
+            out,
+            #[inline(always)]
+            |value, a, b| between_words::<2>(value, a, b),
+        ),
+        (Width::W256, Some(operands)) => between_all::<I256>(
+            cx,
+            operands,
+            out,
+            #[inline(always)]
+            |value, a, b| between_words::<4>(value, a, b),
+        ),
+        (Width::W32 | Width::W64, None) => {
+            let powers = operands.map(|operand| i64::pow10(operand.at_scale(scale).1));
+            let operands = operands.map(|operand| operand.at_scale(scale).0);
+            between_all::<i64>(
+                cx,
+                operands,
+                out,
+                #[inline(always)]
+                move |value, a, b| {
+                    let [power, power_a, power_b] = powers;
+                    i64::between(raised(value, power), raised(a, power_a), raised(b, power_b))
+                },
+            )
+        }
+        (Width::W128, None) => {
+            let powers = scales.map(|own| i128::pow10(scale - own));
+            between_scaled::<i128>(
+                cx,
+                operands,
+                out,
+                scale,
+                #[inline(always)]
+                move |values| {
+                    if values.iter().any(|value| value.is_null()) {
+                        return false;
+                    }
+                    let [value, a, b] = values;
+                    let [power, power_a, power_b] = powers;
+                    let value = value.times_pow10(power);
+                    let (a, b) = (a.times_pow10(power_a), b.times_pow10(power_b));
+                    value >= a.min(b) && value <= a.max(b)
+                },
+            )
+        }
+        (Width::W256, None) => between_scaled::<I256>(
+            cx,
+            operands,
+            out,
+            scale,
+            #[inline(always)]
+            move |values| is_between(values, scales),
+        ),
+    }
+}
+
+/// BETWEEN that computes every row, with a loop of its own for bounds that serve
+/// all of them.
+#[inline(always)]
+fn between_all<T: Class>(
+    cx: &mut Cx,
+    operands: [Operand; 3],
+    out: &mut Vector,
+    between: impl Fn(Lanes<T>, Lanes<T>, Lanes<T>) -> V<u8> + Copy,
+) -> KernelResult<()> {
+    let [value, a, b] = operands;
+    match (a.same::<T>(), b.same::<T>()) {
+        (Some(a), Some(b)) => compute_all::<T, u8, 1>(
+            cx,
+            [value],
+            out,
+            #[inline(always)]
+            move |[value]| between(value, a, b),
+        ),
+        _ => compute_all::<T, u8, 3>(
+            cx,
+            operands,
+            out,
+            #[inline(always)]
+            move |[value, a, b]| between(value, a, b),
+        ),
+    }
+}
+
+/// BETWEEN of wide decimals at one scale.
+#[inline(always)]
+fn between_words<const W: usize>(value: Words<W>, a: Words<W>, b: Words<W>) -> V<u8> {
+    let is_null = vectors::is_null(value) | vectors::is_null(a) | vectors::is_null(b);
+    let (is_below_a, is_a) = vectors::compare(value, a);
+    let (is_below_b, is_b) = vectors::compare(value, b);
+    // the value is a bound, or the bounds are on its two sides
+    boolean((is_a | is_b | is_below_a ^ is_below_b) & !is_null)
+}
+
+/// BETWEEN of wide decimals that multiply by powers of ten to `scale`.
+fn between_scaled<T: Class>(
+    cx: &mut Cx,
+    operands: [Operand; 3],
+    out: &mut Vector,
+    scale: u32,
+    is_between: impl Fn([T; 3]) -> bool + Copy,
+) -> KernelResult<()> {
+    let scales = operands.map(|operand| operand.scale);
+    let [power, power_a, power_b] = scales.map(|own| vectors::power(scale - own));
+    compute::<T, u8, 3>(
+        cx,
+        operands,
+        out,
+        #[inline(always)]
+        move |[value, a, b]| {
+            let (value, a, b): (Small, Small, Small) =
+                (form::<T, _>(value), form::<T, _>(a), form::<T, _>(b));
+            let (value, a, b) = (value.times(power), a.times(power_a), b.times(power_b));
+            let is_null = value.is_null | a.is_null | b.is_null;
+            let is_known = value.is_known & a.is_known & b.is_known;
+            let is_between = value.value.simd_ge(a.value.simd_min(b.value))
+                & value.value.simd_le(a.value.simd_max(b.value));
+            (
+                boolean(is_between & !is_null),
+                (is_known | is_null).to_bitmask(),
+            )
+        },
+        #[inline(always)]
+        move |values| Ok(is_between(values) as u8),
+    )
 }
 
 /// Whether the first value, at the first of `scales`, is between the others.
 #[inline(always)]
 fn is_between([value, a, b]: [I256; 3], [value_scale, a_scale, b_scale]: [u32; 3]) -> bool {
-    if value.is_null() || a.is_null() || b.is_null() {
+    if value.is_null() || a.has_null(b) {
         return false;
     }
     let order_to = |bound: I256, bound_scale: u32| {
@@ -405,51 +543,4 @@ fn is_between([value, a, b]: [I256; 3], [value_scale, a_scale, b_scale]: [u32; 3
     let (to_a, to_b) = (order_to(a, a_scale), order_to(b, b_scale));
     // the value is a bound, or the bounds are on its two sides
     to_a.is_eq() || to_b.is_eq() || to_a != to_b
-}
-
-/// [`compare_vectors`] for [`between`].
-fn between_vectors(
-    cx: &mut Cx,
-    operands: [Operand; 3],
-    scale: u32,
-    width: Width,
-    out: &mut Vector,
-) -> KernelResult<bool> {
-    #[inline(always)]
-    fn formula<const W: usize>([value, a, b]: [Words<W>; 3]) -> V<u8> {
-        let is_null = vectors::is_null(value) | vectors::is_null(a) | vectors::is_null(b);
-        let (is_below_a, is_a) = vectors::compare(value, a);
-        let (is_below_b, is_b) = vectors::compare(value, b);
-        // the value is a bound, or the bounds are on its two sides
-        boolean((is_a | is_b | is_below_a ^ is_below_b) & !is_null)
-    }
-    match unscaled(operands, scale) {
-        Some(operands) if width == Width::W128 => wide::<u8, 2, 3>(cx, operands, out, formula::<2>),
-        Some(operands) => wide::<u8, 4, 3>(cx, operands, out, formula::<4>),
-        None => {
-            let scales = operands.map(|operand| operand.scale);
-            let [power, power_a, power_b] = scales.map(|own| vectors::power(scale - own));
-            small::<u8, 3>(
-                cx,
-                operands,
-                out,
-                #[inline(always)]
-                |[value, a, b]| {
-                    let (value, a, b) = (value.times(power), a.times(power_a), b.times(power_b));
-                    let is_null = value.is_null | a.is_null | b.is_null;
-                    let is_known = value.is_known & a.is_known & b.is_known;
-                    let is_between = value.value.simd_ge(a.value.simd_min(b.value))
-                        & value.value.simd_le(a.value.simd_max(b.value));
-                    (
-                        boolean(is_between & !is_null),
-                        (is_known | is_null).to_bitmask(),
-                    )
-                },
-                |row| {
-                    let values = operands.map(|operand| operand.cells.at(row));
-                    Ok(is_between(values, scales) as u8)
-                },
-            )
-        }
-    }
 }

@@ -61,7 +61,7 @@ public final class TableReaderSnapshot implements QuietCloseable {
             }
             reader.sharedPartitions = null;
             failure = Misc.freeBestEffort(failure, reader);
-            if (detachedFrom != null) {
+            if (detachedFrom != null && anchor.isOpen()) {
                 try {
                     detachedFrom.attachReader(anchor);
                 } catch (Throwable th) {

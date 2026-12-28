@@ -24,15 +24,23 @@
 
 package io.questdb.griffin.batch;
 
+import io.questdb.griffin.batch.plan.BatchExplain;
+import io.questdb.griffin.batch.plan.BatchJsonExplain;
+import io.questdb.griffin.batch.plan.ExplainNode;
+import io.questdb.griffin.batch.plan.PhysicalPlan;
+import io.questdb.griffin.batch.plan.SubqueryPlan;
+import io.questdb.griffin.batch.scan.BatchScanProvider;
+import io.questdb.griffin.batch.scan.ScanInput;
+import io.questdb.griffin.batch.scan.TableScan;
 import io.questdb.cairo.AbstractPartitionFrameCursorFactory;
 import io.questdb.cairo.AbstractRecordCursorFactory;
+import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
-import io.questdb.griffin.JsonPlanSink;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.PreparedBatchPlan;
 import io.questdb.griffin.SqlException;
@@ -42,6 +50,8 @@ import io.questdb.griffin.engine.functions.table.WaitWalFunction;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.std.IntList;
+import io.questdb.std.MemoryTracker;
+import io.questdb.std.MemoryTrackerWorkload;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
@@ -50,26 +60,27 @@ import org.jetbrains.annotations.TestOnly;
 import java.io.Closeable;
 
 /**
- * A batch plan: what all its executions share, its descriptors, metadata, explain tree and the facts of its result.
+ * A batch plan: what all its executions share, its physical plan, metadata, explain tree and the facts of its result.
  * Each cursor, each open of its frames and each EXPLAIN that samples indexes takes a {@link BatchExecution}. A plan that
- * is not prepared serves the one execution its generation built; a prepared plan takes its executions from its pool,
- * whose first execution is that one, and which builds each other execution from the plan's descriptors, see
- * {@link BatchPlan}.
+ * is not prepared serves the one execution its compilation built; a prepared plan takes its executions from its pool,
+ * whose first execution is that one, and which builds each other execution from the {@link PhysicalPlan}.
  */
 public final class BatchRecordCursorFactory extends AbstractRecordCursorFactory {
-    // the execution the generation of the plan built
-    final BatchExecution firstExecution;
-    private final ExplainNode explainRoot;
-    private final boolean hasCompiledFilter;
+    // the execution the compilation of the plan built
+    public final BatchExecution firstExecution;
+    // the tree EXPLAIN shows of a factory without a physical plan, or null, see #getExplainRoot
+    private final @Nullable ExplainNode explainRoot;
     private final boolean hasExternalDataSource;
     private final boolean hasFrameRows;
+    private final boolean hasNonNullTimestamp;
+    private final boolean hasTableScanTimestamp;
     // the factory closes the plan; the plan of a sub-query belongs to its parent's plan, see SubqueryPlan
     private final boolean isPlanOwned;
     private final ObjList<String> notes;
     // the frame column of each output column, when the pipeline's output is a projection of the frames of a scan
     private final @Nullable IntList projectionColumns;
-    // the descriptors of the plan, null for a factory over a source that no generation describes
-    private final @Nullable BatchPlan plan;
+    // the physical plan, null for a factory over a source without a physical plan
+    private final @Nullable PhysicalPlan plan;
     private final int scanDirection;
     private final @Nullable TableToken updateTable;
     private @Nullable BatchExecutionPool<BatchExecution> executions;
@@ -82,21 +93,20 @@ public final class BatchRecordCursorFactory extends AbstractRecordCursorFactory 
      * The factory of {@code plan}, which takes the plan and {@code firstExecution}, the execution of the plan that the
      * session compiling it instantiated.
      */
-    BatchRecordCursorFactory(RecordMetadata metadata, BatchPlan plan, BatchExecution firstExecution, ObjList<String> notes, int scanDirection,
-                             @Nullable TableToken updateTable, boolean hasExternalDataSource, boolean hasCompiledFilter) {
-        this(metadata, plan, firstExecution, plan.getExplainRoot(), notes, scanDirection, updateTable, hasExternalDataSource, hasCompiledFilter, true);
+    public BatchRecordCursorFactory(RecordMetadata metadata, PhysicalPlan plan, BatchExecution firstExecution, ObjList<String> notes, int scanDirection,
+                             @Nullable TableToken updateTable, boolean hasExternalDataSource, boolean hasTableScanTimestamp, boolean hasNonNullTimestamp) {
+        this(metadata, plan, firstExecution, null, notes, scanDirection, updateTable, hasExternalDataSource, hasTableScanTimestamp, hasNonNullTimestamp, true);
     }
 
     /**
-     * A factory that serves the one execution of {@code pipeline}, the pipeline of a source that no generation describes.
+     * A factory that serves the one execution of {@code pipeline}, the pipeline of a source without a physical plan.
      * {@code frameScan}: the scan of the pipeline whose page frames hold the rows of the factory, as a legacy factory that
      * serves page frames holds them, or null.
      */
-    BatchRecordCursorFactory(RecordMetadata metadata, BatchPipeline pipeline, ExplainNode explainRoot, int scanDirection, @Nullable TableScan frameScan,
-                             boolean hasExternalDataSource) {
-        this(metadata, null, new BatchExecution(pipeline, 1, frameScan, new SelectOutput(pipeline),
-                        new ExplainSampling(explainRoot, new ObjList<>(), new ObjList<>(), new ObjList<>(), new ObjList<>())), explainRoot,
-                new ObjList<>(), scanDirection, null, hasExternalDataSource, false, false);
+    public BatchRecordCursorFactory(RecordMetadata metadata, BatchPipeline pipeline, ExplainNode explainRoot, int scanDirection, @Nullable TableScan frameScan,
+                             boolean hasExternalDataSource, boolean hasTableScanTimestamp, boolean hasNonNullTimestamp) {
+        this(metadata, null, new BatchExecution(pipeline, 1, frameScan, new SelectOutput(pipeline), null, null, null, new ExecutionMemory(null)), explainRoot,
+                new ObjList<>(), scanDirection, null, hasExternalDataSource, hasTableScanTimestamp, hasNonNullTimestamp, false);
         assert frameScan == null || frameScan == pipeline.getFrameScan();
     }
 
@@ -104,34 +114,34 @@ public final class BatchRecordCursorFactory extends AbstractRecordCursorFactory 
      * The factory of a sub-query over {@code execution}, an execution of {@code plan}, which belongs to the plan of the
      * sub-query's parent, see {@link SubqueryPlan#instantiate}. Takes the execution, also on failure.
      */
-    static BatchRecordCursorFactory ofSubquery(RecordMetadata metadata, BatchPlan plan, BatchExecution execution, ObjList<String> notes,
-                                               int scanDirection, boolean hasExternalDataSource, boolean hasCompiledFilter) {
+    public static BatchRecordCursorFactory ofSubquery(RecordMetadata metadata, PhysicalPlan plan, BatchExecution execution, ObjList<String> notes,
+                                               int scanDirection, boolean hasExternalDataSource, boolean hasTableScanTimestamp, boolean hasNonNullTimestamp) {
         try {
-            return new BatchRecordCursorFactory(metadata, plan, execution, plan.getExplainRoot(), notes, scanDirection, null, hasExternalDataSource,
-                    hasCompiledFilter, false);
+            return new BatchRecordCursorFactory(metadata, plan, execution, null, notes, scanDirection, null, hasExternalDataSource, hasTableScanTimestamp, hasNonNullTimestamp, false);
         } catch (Throwable th) {
             Misc.free(execution, th);
             throw th;
         }
     }
 
-    private BatchRecordCursorFactory(RecordMetadata metadata, @Nullable BatchPlan plan, BatchExecution firstExecution, ExplainNode explainRoot,
+    private BatchRecordCursorFactory(RecordMetadata metadata, @Nullable PhysicalPlan plan, BatchExecution firstExecution, @Nullable ExplainNode explainRoot,
                                      ObjList<String> notes, int scanDirection, @Nullable TableToken updateTable, boolean hasExternalDataSource,
-                                     boolean hasCompiledFilter, boolean isPlanOwned) {
+                                     boolean hasTableScanTimestamp, boolean hasNonNullTimestamp, boolean isPlanOwned) {
         super(metadata);
         this.isPlanOwned = isPlanOwned;
         final BatchPipeline pipeline = firstExecution.getPipeline();
         this.plan = plan;
         this.firstExecution = firstExecution;
         this.explainRoot = explainRoot;
-        this.hasCompiledFilter = hasCompiledFilter;
         this.hasExternalDataSource = hasExternalDataSource;
         this.hasFrameRows = firstExecution.hasFrameRows();
+        this.hasNonNullTimestamp = hasNonNullTimestamp;
+        this.hasTableScanTimestamp = hasTableScanTimestamp;
         this.notes = notes;
         this.scanDirection = scanDirection == SCAN_DIRECTION_OTHER ? pipeline.getScanDirection() : scanDirection;
         this.updateTable = updateTable;
         this.openedExecution = firstExecution;
-        if (pipeline.getFrameScan() != null) {
+        if (updateTable == null && pipeline.getFrameScan() != null) {
             final int n = metadata.getColumnCount();
             projectionColumns = new IntList(n);
             for (int i = 0; i < n; i++) {
@@ -144,22 +154,25 @@ public final class BatchRecordCursorFactory extends AbstractRecordCursorFactory 
 
     @TestOnly
     public void explain(BatchExplain output, SqlExecutionContext context) throws SqlException {
-        explain(output, null, null, context);
+        explain(output, null, null, false, context);
     }
 
     /**
      * Renders the plan under {@code statement}, the operation of the statement on {@code table} that consumes the plan's
-     * rows, see {@link BatchExplain#statement}, or alone when {@code statement} is null.
+     * rows, see {@link BatchExplain#statement}, or alone when {@code statement} is null. {@code isAnalyze}: runs the plan
+     * and renders what the run measured, see {@link PlanAnalysis}.
      */
-    public void explain(BatchExplain output, @Nullable String statement, @Nullable String table, SqlExecutionContext context) throws SqlException {
-        output.render(explain(statement, table, context), notes);
+    public void explain(BatchExplain output, @Nullable String statement, @Nullable String table, boolean isAnalyze, SqlExecutionContext context)
+            throws SqlException {
+        output.render(explain(statement, table, isAnalyze, context), notes);
     }
 
     /**
-     * Prints the plan in JSON as {@link #explain(BatchExplain, String, String, SqlExecutionContext)} renders it.
+     * Renders the plan as structured JSON for {@code EXPLAIN (FORMAT JSON)} and {@code EXPLAIN (ANALYZE, FORMAT JSON)}.
      */
-    public void explain(JsonPlanSink output, @Nullable String statement, @Nullable String table, SqlExecutionContext context) throws SqlException {
-        output.of(this, explain(statement, table, context), context);
+    public void explain(BatchJsonExplain output, @Nullable String statement, @Nullable String table, boolean isAnalyze, SqlExecutionContext context)
+            throws SqlException {
+        output.render(explain(statement, table, isAnalyze, context), notes);
     }
 
     /**
@@ -177,6 +190,8 @@ public final class BatchRecordCursorFactory extends AbstractRecordCursorFactory 
             final RecordMetadata metadata = CursorBatchSource.metadataOf(factory, context);
             final int direction = factory.getScanDirection();
             final boolean external = factory.usesExternalDataSource();
+            final boolean hasTableScanTimestamp = factory.hasTableScanTimestamp();
+            final boolean hasNonNullTimestamp = factory.hasNonNullTimestamp();
             final BatchSource source;
             final TableScan scan;
             if (factory instanceof BatchScanProvider provider) {
@@ -184,8 +199,9 @@ public final class BatchRecordCursorFactory extends AbstractRecordCursorFactory 
                 owned = scan;
                 final ObjList<ObjList<BatchOperator>> stages = new ObjList<>(1);
                 stages.add(new ObjList<>());
-                source = new DriverSegment(context.getCairoEngine().getConfiguration(), scan, metadata, stages, ChainTraits.ofOperators(stages.getQuick(0), 0),
-                        null, BatchRuntime.BATCH_ROW_COUNT, BatchDelivery.RESULT, false, new SegmentSpec());
+                final CairoConfiguration configuration = context.getCairoEngine().getConfiguration();
+                source = new DriverSegment(configuration, new SegmentRows(new ScanInput(configuration, scan), stages,
+                        ChainTraits.ofOperators(stages.getQuick(0), 0), new SegmentSpec(), null), metadata, BatchDelivery.RESULT, false);
             } else {
                 final IntList indexes = new IntList(metadata.getColumnCount());
                 for (int i = 0; i < metadata.getColumnCount(); i++) {
@@ -195,10 +211,10 @@ public final class BatchRecordCursorFactory extends AbstractRecordCursorFactory 
                 source = CursorBatchSource.of(factory, indexes);
             }
             owned = source;
-            final BatchPipeline pipeline = BatchPipeline.of(source, new ObjList<>());
+            final BatchPipeline pipeline = BatchPipeline.of(source, new ObjList<>(), null);
             owned = pipeline;
             final BatchRecordCursorFactory batch = new BatchRecordCursorFactory(metadata, pipeline, new ExplainNode(call.getName()).output(metadata),
-                    direction, scan, external);
+                    direction, scan, external, hasTableScanTimestamp, hasNonNullTimestamp);
             cursor.swapRecordCursorFactory(batch);
             return cursor;
         } catch (Throwable th) {
@@ -220,7 +236,17 @@ public final class BatchRecordCursorFactory extends AbstractRecordCursorFactory 
     }
 
     public ExplainNode getExplainRoot() {
-        return explainRoot;
+        return plan != null ? plan.getExplainRoot() : explainRoot;
+    }
+
+    @TestOnly
+    public BatchExecution getOpenedExecutionForTesting() {
+        return openedExecution;
+    }
+
+    @TestOnly
+    public @Nullable PhysicalPlan getPlan() {
+        return plan;
     }
 
     public ObjList<String> getNotes() {
@@ -237,6 +263,12 @@ public final class BatchRecordCursorFactory extends AbstractRecordCursorFactory 
 
     @Override
     public int getScanDirection() {
+        if (scanDirection == SCAN_DIRECTION_OTHER) {
+            final BatchExecution execution = openedExecution;
+            if (execution != null && !execution.isIdle()) {
+                return execution.getPipeline().getScanDirection();
+            }
+        }
         return scanDirection;
     }
 
@@ -245,6 +277,16 @@ public final class BatchRecordCursorFactory extends AbstractRecordCursorFactory 
      */
     public boolean hasFrameRows() {
         return hasFrameRows;
+    }
+
+    @Override
+    public boolean hasNonNullTimestamp() {
+        return hasNonNullTimestamp;
+    }
+
+    @Override
+    public boolean hasTableScanTimestamp() {
+        return hasTableScanTimestamp;
     }
 
     /**
@@ -288,7 +330,7 @@ public final class BatchRecordCursorFactory extends AbstractRecordCursorFactory 
     public void setPreparedPlan(PreparedBatchPlan prepared) {
         assert executions == null && plan != null;
         preparedPlan = prepared;
-        final BatchPlan descriptors = plan;
+        final PhysicalPlan physicalPlan = plan;
         final BatchExecutionPool<BatchExecution> pool = new BatchExecutionPool<>(firstExecution) {
             @Override
             protected void discard(BatchExecution execution) {
@@ -297,13 +339,14 @@ public final class BatchRecordCursorFactory extends AbstractRecordCursorFactory 
 
             @Override
             protected boolean isFit(BatchExecution execution, SqlExecutionContext context) {
-                return execution.getDriverCount() == BatchRuntime.executionDriverCount(context);
+                return execution.getDriverCount() == BatchRuntime.executionDriverCount(context, physicalPlan.getWorkerLimit())
+                        && execution.isSystemClock() == context.isSystemClock();
             }
 
             @Override
             protected BatchExecution newExecution(SqlExecutionContext context) throws SqlException {
-                final BatchExecution execution = prepared.newExecution(descriptors, context);
-                // the descriptors chose how each scan reads as the plan was described, for every execution
+                final BatchExecution execution = prepared.newExecution(physicalPlan, context, null);
+                // the physical plan chose how each scan reads as it was planned, for every execution
                 assert execution.hasFrameRows() == hasFrameRows : "execution reads the table other than the plan's first";
                 execution.setPool(this);
                 return execution;
@@ -325,12 +368,7 @@ public final class BatchRecordCursorFactory extends AbstractRecordCursorFactory 
 
     @Override
     public void toPlan(PlanSink sink) {
-        explainRoot.toPlan(sink);
-    }
-
-    @Override
-    public boolean usesCompiledFilter() {
-        return hasCompiledFilter;
+        getExplainRoot().toPlan(sink);
     }
 
     @Override
@@ -358,11 +396,10 @@ public final class BatchRecordCursorFactory extends AbstractRecordCursorFactory 
         } catch (Throwable th) {
             failure = th;
         }
-        failure = Misc.freeBestEffort(failure, preparedPlan);
         CairoException.rethrowCleanupFailure(isPlanOwned ? Misc.freeBestEffort(failure, plan) : failure);
     }
 
-    void setWalTargets(ObjList<WaitWalFunction.Target> targets) {
+    public void setWalTargets(ObjList<WaitWalFunction.Target> targets) {
         firstExecution.setWalTargets(targets);
     }
 
@@ -370,7 +407,7 @@ public final class BatchRecordCursorFactory extends AbstractRecordCursorFactory 
      * {@code scans}: the scans of the generation, whose tables and versions the plan checks, and whose tables its first
      * execution reads under shared snapshots.
      */
-    void shareTableSnapshots(ObjList<AbstractPartitionFrameCursorFactory> scans) {
+    public void shareTableSnapshots(ObjList<AbstractPartitionFrameCursorFactory> scans) {
         tableReferences = scans;
         firstExecution.shareTableSnapshots(scans);
     }
@@ -380,7 +417,7 @@ public final class BatchRecordCursorFactory extends AbstractRecordCursorFactory 
      * does.
      */
     private static void returnFailedOpen(BatchExecution execution, Throwable th) {
-        final Throwable cleanup = execution.returnToPlan(false, null);
+        final Throwable cleanup = execution.returnToPlan(execution.hasFailed() || DriverSegment.isDefect(th), null);
         if (cleanup != null) {
             Misc.foldCleanupFailure(th, cleanup);
         }
@@ -392,31 +429,80 @@ public final class BatchRecordCursorFactory extends AbstractRecordCursorFactory 
      */
     private BatchExecution acquire(SqlExecutionContext executionContext) throws SqlException {
         if (executions == null) {
+            if (!firstExecution.isIdle()) {
+                throw new IllegalStateException("the execution is open");
+            }
             return firstExecution;
         }
         preparedPlan.validateParameters(executionContext);
         return executions.acquire(executionContext);
     }
 
-    private ExplainNode explain(@Nullable String statement, @Nullable String table, SqlExecutionContext context) throws SqlException {
-        final ExplainNode plan = explain(context);
+    /**
+     * Runs the plan in an execution of its own, which measures the run, and returns a copy of the explain tree with what
+     * it measured.
+     */
+    private ExplainNode analyze(SqlExecutionContext context) throws SqlException {
+        assert plan != null;
+        validateTableReferences(context);
+        preparedPlan.validateParameters(context);
+        final PlanAnalysis analysis = new PlanAnalysis(plan.getExplainRoot());
+        final MemoryTracker ownedTracker = context.getMemoryTracker() == null
+                ? context.getCairoEngine().getMemoryTrackerProvider().acquire(context.getSecurityContext(), 0, MemoryTrackerWorkload.QUERY)
+                : null;
+        Throwable failure = null;
+        try {
+            final BatchExecution execution = preparedPlan.newExecution(plan, context, analysis);
+            try {
+                execution.analyze(analysis, getMetadata(), context, ownedTracker);
+            } catch (Throwable th) {
+                failure = th;
+                throw th;
+            } finally {
+                final Throwable cleanup = Misc.freeBestEffort(failure, execution);
+                if (failure == null) {
+                    CairoException.rethrowCleanupFailure(cleanup);
+                }
+            }
+            analysis.awaitStopped();
+            final ExplainNode measured = plan.getExplainRoot().copyForAnalysis(analysis);
+            analysis.writeTo(measured);
+            return measured;
+        } catch (Throwable th) {
+            if (failure == null) {
+                failure = th;
+            }
+            throw th;
+        } finally {
+            analysis.awaitStopped();
+            analysis.clearMemoryTracker();
+            final Throwable trackerCleanup = Misc.freeBestEffort(failure, ownedTracker);
+            if (failure == null) {
+                CairoException.rethrowCleanupFailure(trackerCleanup);
+            }
+        }
+    }
+
+    private ExplainNode explain(@Nullable String statement, @Nullable String table, boolean isAnalyze, SqlExecutionContext context) throws SqlException {
+        final ExplainNode plan = isAnalyze ? analyze(context) : explain(context);
         return statement != null ? new ExplainNode(statement).table(table).child(plan) : plan;
     }
 
     private ExplainNode explain(SqlExecutionContext context) throws SqlException {
         validateTableReferences(context);
-        if (!explainRoot.hasAdaptiveIndex()) {
-            return explainRoot;
+        final ExplainNode root = getExplainRoot();
+        if (!root.hasAdaptiveIndex()) {
+            return root;
         }
         final BatchExecution execution = acquire(context);
         Throwable failure = null;
         try {
-            return execution.getExplainSampling().sampleIndexes(context);
+            return root.sampleIndexes(context, execution.getExplainSampling());
         } catch (Throwable th) {
             failure = th;
             throw th;
         } finally {
-            final Throwable cleanup = execution.returnToPlan(false, execution.releaseSnapshots(failure));
+            final Throwable cleanup = execution.returnToPlan(execution.hasFailed(), execution.releaseSnapshots(failure));
             if (failure == null) {
                 CairoException.rethrowCleanupFailure(cleanup);
             }

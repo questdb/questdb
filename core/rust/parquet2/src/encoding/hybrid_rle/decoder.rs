@@ -21,6 +21,12 @@ impl<'a> Decoder<'a> {
     pub fn num_bits(&self) -> usize {
         self.num_bits
     }
+
+    /// The bytes from the header of the next run on.
+    #[inline]
+    pub fn rest(&self) -> &'a [u8] {
+        self.values
+    }
 }
 
 impl<'a> Iterator for Decoder<'a> {

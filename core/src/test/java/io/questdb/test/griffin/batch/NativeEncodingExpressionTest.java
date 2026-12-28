@@ -24,10 +24,7 @@
 
 package io.questdb.test.griffin.batch;
 
-import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TableWriter;
-import io.questdb.griffin.batch.NativeProgramWriter;
-import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;

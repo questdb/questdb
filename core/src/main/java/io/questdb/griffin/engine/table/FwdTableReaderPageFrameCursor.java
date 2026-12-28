@@ -46,16 +46,14 @@ import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
-import io.questdb.cairo.vm.MemoryCARWImpl;
 import io.questdb.cairo.vm.NullMemoryCMR;
 import io.questdb.cairo.vm.api.MemoryR;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.table.parquet.ParquetPartitionDecoder;
-import io.questdb.std.DirectLongList;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
-import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rows;
@@ -72,16 +70,16 @@ public class FwdTableReaderPageFrameCursor implements TablePageFrameCursor {
     private final IntList dedupKeyColumns = new IntList();
     private final LongList dedupKeyPages = new LongList();
     private final IntList columnSizeShifts;
-    private final DirectLongList filterList;
-    private final MemoryCARWImpl filterValues;
+    private final ParquetFilterState filterState;
     private final TableReaderPageFrame frame = new TableReaderPageFrame();
+    // the workers that the frames of a native partition are cut for
+    private final int nativeFrameWorkerCount;
     private final LongList pageSizes = new LongList();
-    private final @Nullable ObjList<PushdownFilterCondition> pushdownFilterConditions;
     private final int sharedQueryWorkerCount;
     private long cachedBaseRowStart;
     private int cachedRowGroupIndex;
     private long cachedRowGroupStartRow;
-    private long filterBufEnd = -1;
+    private boolean isBatchEngine;
     // When true, cap the leading Parquet row group's first frame to the remaining rampFirstFrameRowCount
     // prefix budget so lazy local-prefix reads do not serialize an entire large row group on one thread.
     private boolean isParquetPrefixCapped;
@@ -89,7 +87,12 @@ public class FwdTableReaderPageFrameCursor implements TablePageFrameCursor {
     private int lowestOpenPartitionIndex = 0;
     private int pageFrameMaxRows;
     private int pageFrameMinRows;
+    private int parquetPageIndexMinSliceRows = ParquetMetaFileReader.DEFAULT_MIN_SLICE_ROWS;
     private PartitionFrameCursor partitionFrameCursor;
+    private long pendingSlicePartitionHi;
+    private int pendingSliceRg = -1;
+    private long pendingSliceRgEnd;
+    private long pendingSliceRgStart;
     private int preparedNativeBaseWindow = -1;
     // The rows of the first frame of a ramp-up, 0 when every frame takes its regular size.
     private int rampFirstFrameRowCount;
@@ -117,26 +120,26 @@ public class FwdTableReaderPageFrameCursor implements TablePageFrameCursor {
             @Nullable ObjList<PushdownFilterCondition> pushdownFilterConditions,
             int sharedQueryWorkerCount
     ) {
+        this(columnIndexes, columnSizeShifts, pushdownFilterConditions, sharedQueryWorkerCount, sharedQueryWorkerCount);
+    }
+
+    /**
+     * As above, with the frames of a native partition cut for {@code nativeFrameWorkerCount} workers: one, when the workers
+     * share the rows of a frame.
+     */
+    public FwdTableReaderPageFrameCursor(
+            IntList columnIndexes,
+            IntList columnSizeShifts,
+            @Nullable ObjList<PushdownFilterCondition> pushdownFilterConditions,
+            int sharedQueryWorkerCount,
+            int nativeFrameWorkerCount
+    ) {
         this.columnIndexes = columnIndexes;
         this.columnSizeShifts = columnSizeShifts;
         this.columnCount = columnIndexes.size();
         this.sharedQueryWorkerCount = sharedQueryWorkerCount;
-        this.pushdownFilterConditions = pushdownFilterConditions;
-        if (pushdownFilterConditions != null && pushdownFilterConditions.size() > 0) {
-            this.filterList = new DirectLongList(
-                    (long) pushdownFilterConditions.size() * ParquetRowGroupFilter.LONGS_PER_FILTER,
-                    MemoryTag.NATIVE_PARQUET_PARTITION_DECODER,
-                    true
-            );
-            this.filterValues = new MemoryCARWImpl(
-                    ParquetRowGroupFilter.FILTER_BUFFER_PAGE_SIZE,
-                    ParquetRowGroupFilter.FILTER_BUFFER_MAX_PAGES,
-                    MemoryTag.NATIVE_PARQUET_PARTITION_DECODER
-            );
-        } else {
-            this.filterList = null;
-            this.filterValues = null;
-        }
+        this.nativeFrameWorkerCount = nativeFrameWorkerCount;
+        this.filterState = new ParquetFilterState(pushdownFilterConditions);
     }
 
     @Override
@@ -152,8 +155,8 @@ public class FwdTableReaderPageFrameCursor implements TablePageFrameCursor {
     @Override
     public void close() {
         partitionFrameCursor = Misc.free(partitionFrameCursor);
-        Misc.free(filterList);
-        Misc.free(filterValues);
+        Misc.free(filterState);
+        pendingSliceRg = -1;
     }
 
     @Override
@@ -172,6 +175,11 @@ public class FwdTableReaderPageFrameCursor implements TablePageFrameCursor {
     }
 
     @Override
+    public long getSkippedRowGroups() {
+        return filterState.getSkippedRowGroups();
+    }
+
+    @Override
     public StaticSymbolTable getSymbolTable(int columnIndex) {
         return reader.getSymbolTable(columnIndexes.getQuick(columnIndex));
     }
@@ -183,7 +191,7 @@ public class FwdTableReaderPageFrameCursor implements TablePageFrameCursor {
 
     @Override
     public boolean hasActivePushdownFilter() {
-        return pushdownFilterConditions != null && pushdownFilterConditions.size() > 0;
+        return filterState.hasActiveFilter();
     }
 
     @Override
@@ -270,13 +278,11 @@ public class FwdTableReaderPageFrameCursor implements TablePageFrameCursor {
         dedupKeyPages.clear();
         this.pageFrameMinRows = executionContext.getPageFrameMinRows();
         this.pageFrameMaxRows = executionContext.getPageFrameMaxRows();
+        this.parquetPageIndexMinSliceRows = reader.getConfiguration().getParquetPageIndexMinSliceRows();
+        this.isBatchEngine = executionContext.getQueryEngine() == QueryEngine.BATCH;
         this.rampFirstFrameRowCount = 0;
         this.isParquetPrefixCapped = false;
-        if (pushdownFilterConditions != null) {
-            for (int i = 0, n = pushdownFilterConditions.size(); i < n; i++) {
-                pushdownFilterConditions.getQuick(i).init(executionContext);
-            }
-        }
+        filterState.initStaticConditions(executionContext);
         toTop();
         return this;
     }
@@ -307,8 +313,34 @@ public class FwdTableReaderPageFrameCursor implements TablePageFrameCursor {
     }
 
     @Override
+    public void setDynamicPageFilters(
+            @Nullable IntList writerIndexes,
+            @Nullable IntList columnTypes,
+            @Nullable LongList rfHandles,
+            @Nullable DynamicPageStatsListener listener
+    ) {
+        filterState.setDynamicPageFilters(writerIndexes, columnTypes, rfHandles, listener, false);
+    }
+
+    @Override
+    public void setDynamicPushdownConditions(
+            @Nullable ObjList<PushdownFilterCondition> conditions,
+            @Nullable DynamicRowGroupListener listener
+    ) {
+        filterState.setDynamicPushdownConditions(conditions, listener);
+    }
+
+    @Override
     public void setPageFrameMaxRows(int maxRows) {
         pageFrameMaxRows = maxRows;
+    }
+
+    @Override
+    public PartitionFrameCursor swapPartitionFrameCursor(PartitionFrameCursor replacement) {
+        final PartitionFrameCursor previous = this.partitionFrameCursor;
+        this.partitionFrameCursor = replacement;
+        toTop();
+        return previous;
     }
 
     @Override
@@ -326,6 +358,7 @@ public class FwdTableReaderPageFrameCursor implements TablePageFrameCursor {
         reenterPartitionLo = lo;
         cachedRowGroupIndex = cache.getParquetRowGroup(frameIndex);
         cachedRowGroupStartRow = lo - cache.getParquetRowGroupLo(frameIndex);
+        clearPendingSlices();
         remainingRowsInInterval = reenterPartitionHi - lo;
         return true;
     }
@@ -355,6 +388,7 @@ public class FwdTableReaderPageFrameCursor implements TablePageFrameCursor {
         partitionFrameCursor.toPartition(targetPartitionIndex);
         reenterPartitionFrame = false;
         reenterParquetDecoder = null;
+        clearPendingSlices();
         clearReenterPartitionFrameState();
         clearAddresses();
     }
@@ -365,14 +399,14 @@ public class FwdTableReaderPageFrameCursor implements TablePageFrameCursor {
         rampRowCount = 0;
         reenterPartitionFrame = false;
         reenterParquetDecoder = null;
+        clearPendingSlices();
         clearReenterPartitionFrameState();
         lowestOpenPartitionIndex = 0;
         remainingRowsInInterval = 0;
         cachedRowGroupIndex = 0;
         cachedBaseRowStart = 0;
         cachedRowGroupStartRow = 0;
-        filterBufEnd = -1;
-        remainingRowsInInterval = 0;
+        filterState.resetIteration(true);
         clearAddresses();
     }
 
@@ -406,6 +440,11 @@ public class FwdTableReaderPageFrameCursor implements TablePageFrameCursor {
                 dedupKeyPages.setQuick(offset + cell, 0);
             }
         }
+    }
+
+    private void clearPendingSlices() {
+        filterState.clearPendingSlices();
+        pendingSliceRg = -1;
     }
 
     private void clearReenterPartitionFrameState() {
@@ -638,6 +677,9 @@ public class FwdTableReaderPageFrameCursor implements TablePageFrameCursor {
 
     private @Nullable TableReaderPageFrame computeParquetFrame(long partitionLo, long partitionHi) {
         final ParquetMetaFileReader metadata = reenterParquetDecoder.metadata();
+        if (filterState.hasPendingSlices()) {
+            return emitPendingParquetSlice(metadata);
+        }
         final int rowGroupCount = reenterPartitionFrameState == 0
                 ? metadata.getRowGroupCount()
                 : PartitionFrameState.getWindowCount(reenterPartitionFrameState);
@@ -660,12 +702,27 @@ public class FwdTableReaderPageFrameCursor implements TablePageFrameCursor {
 
             if (partitionLo < rowGroupEndRow) {
                 if ((reenterPartitionFrameState == 0 || !PartitionFrameState.requiresMaterialization(reenterPartitionFrameState, i))
-                        && filterBufEnd != -1 && ParquetRowGroupFilter.canSkipRowGroup(
-                        i,
-                        metadata,
-                        filterList,
-                        filterBufEnd
-                )) {
+                        && filterState.canSkipRowGroup(reenterPartitionIndex, i, metadata)) {
+                    partitionLo = rowGroupEndRow;
+                    if (partitionLo >= partitionHi) {
+                        reenterPartitionFrame = false;
+                        return null;
+                    }
+                    rowGroupStartRow = rowGroupEndRow;
+                    continue;
+                }
+
+                if (isBatchEngine && reenterPartitionFrameState == 0) {
+                    final long rgLocalLo = partitionLo - rowGroupStartRow;
+                    final long rgLocalHi = Math.min(partitionHi, rowGroupEndRow) - rowGroupStartRow;
+                    if (filterState.prepareMmapBatchSlices(reenterParquetDecoder, metadata, reader, i, rgLocalLo, rgLocalHi,
+                            reenterPageFrameRowLimit, parquetPageIndexMinSliceRows, sharedQueryWorkerCount, hasIntervalFilter(), false, false)) {
+                        pendingSliceRg = i;
+                        pendingSliceRgStart = rowGroupStartRow;
+                        pendingSliceRgEnd = rowGroupEndRow;
+                        pendingSlicePartitionHi = partitionHi;
+                        return emitPendingParquetSlice(metadata);
+                    }
                     partitionLo = rowGroupEndRow;
                     if (partitionLo >= partitionHi) {
                         reenterPartitionFrame = false;
@@ -745,6 +802,58 @@ public class FwdTableReaderPageFrameCursor implements TablePageFrameCursor {
         return null;
     }
 
+    private TableReaderPageFrame emitPendingParquetSlice(ParquetMetaFileReader metadata) {
+        final long sLo = filterState.nextSliceLo();
+        long sHi = filterState.nextSliceHi();
+        filterState.advanceSlice();
+        if (isParquetPrefixCapped && rampFirstFrameRowCount > 0 && rampRowCount < rampFirstFrameRowCount) {
+            final long localBudget = rampFirstFrameRowCount - rampRowCount;
+            if (sHi - sLo > localBudget * 2L) {
+                final long cut = sLo + localBudget;
+                filterState.rewindAndTrimSliceLo(cut);
+                sHi = cut;
+            }
+        }
+        final int rg = pendingSliceRg;
+        final long rgStart = pendingSliceRgStart;
+        final long rgEnd = pendingSliceRgEnd;
+        final long pHi = pendingSlicePartitionHi;
+        final long frameLo = rgStart + sLo;
+        final long frameHi = rgStart + sHi;
+        if (filterState.hasPendingSlices()) {
+            reenterPartitionLo = frameHi;
+            reenterPartitionHi = pHi;
+            reenterPartitionFrame = true;
+            cachedRowGroupIndex = rg;
+            cachedRowGroupStartRow = rgStart;
+        } else {
+            clearPendingSlices();
+            if (rgEnd < pHi) {
+                reenterPartitionLo = rgEnd;
+                reenterPartitionHi = pHi;
+                reenterPartitionFrame = true;
+            } else {
+                reenterPartitionFrame = false;
+            }
+            cachedRowGroupIndex = rg + 1;
+            cachedRowGroupStartRow = rgEnd;
+        }
+        remainingRowsInInterval = pHi - frameHi;
+        rampRowCount += sHi - sLo;
+        frame.parquetMetaDecoder = reenterParquetDecoder;
+        setFramePartitionFrameState(false);
+        frame.partitionLo = frameLo;
+        frame.partitionHi = frameHi;
+        frame.pieceShift = metadata.getRowGroupIndexRowLo(rg, rgStart) - rgStart;
+        frame.skipSkeleton = false;
+        frame.format = PartitionFormat.PARQUET;
+        frame.rowGroupIndex = rg;
+        frame.rowGroupLo = (int) sLo;
+        frame.rowGroupHi = (int) sHi;
+        frame.partitionIndex = reenterPartitionIndex;
+        return frame;
+    }
+
     private void fillNativeAddresses(int base, long physicalLo, long physicalHi) {
         for (int i = 0; i < columnCount; i++) {
             final int columnIndex = columnIndexes.getQuick(i);
@@ -811,6 +920,7 @@ public class FwdTableReaderPageFrameCursor implements TablePageFrameCursor {
         final byte format = partitionFrame.getPartitionFormat();
         if (format == PartitionFormat.PARQUET) {
             clearAddresses();
+            clearPendingSlices();
             reenterParquetDecoder = partitionFrame.getParquetMetaDecoder();
             setReenterPartitionFrameState(partitionFrame);
             reenterPartitionFormat = PartitionFormat.PARQUET;
@@ -820,18 +930,10 @@ public class FwdTableReaderPageFrameCursor implements TablePageFrameCursor {
             cachedRowGroupIndex = 0;
             cachedRowGroupStartRow = 0;
             assert reenterParquetDecoder != null;
-            filterBufEnd = -1;
-            if (filterList != null && ParquetRowGroupFilter.prepareFilterList(
-                    reenterParquetDecoder.metadata(),
-                    pushdownFilterConditions,
-                    filterList,
-                    filterValues,
-                    // native-table partitions: resolve the Parquet column by stable id so a
-                    // renamed column maps correctly despite the frozen Parquet name.
-                    true
-            )) {
-                filterBufEnd = filterValues.getAddress() + filterValues.getAppendOffset();
+            if (isBatchEngine && reenterPartitionFrameState == 0) {
+                filterState.prepareMmapSlicing(reenterParquetDecoder, reader.getMetadata(), columnIndexes);
             }
+            filterState.prepareForPartition(reenterParquetDecoder.metadata(), false);
             return computeParquetFrame(lo, hi);
         }
 
@@ -839,7 +941,7 @@ public class FwdTableReaderPageFrameCursor implements TablePageFrameCursor {
         reenterParquetDecoder = null;
         setReenterPartitionFrameState(partitionFrame);
         reenterPartitionFormat = PartitionFormat.NATIVE;
-        reenterPageFrameRowLimit = NativeFrameBoundaries.calculatePageFrameRowLimit(lo, hi, pageFrameMinRows, pageFrameMaxRows, sharedQueryWorkerCount);
+        reenterPageFrameRowLimit = NativeFrameBoundaries.calculatePageFrameRowLimit(lo, hi, pageFrameMinRows, pageFrameMaxRows, nativeFrameWorkerCount);
         if (reenterPartitionFrameState != 0) {
             cachedBaseRowStart = 0;
             cachedRowGroupIndex = 0;

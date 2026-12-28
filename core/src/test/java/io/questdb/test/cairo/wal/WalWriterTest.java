@@ -3033,6 +3033,7 @@ public class WalWriterTest extends AbstractCairoTest {
             assertQuery("SELECT count() FROM pidx WHERE new_col IN ('K1','K2','K3')")
                     .noLeakCheck().noRandomAccess().expectSize()
                     .withPlanContaining("Index forward scan on: new_col")
+                    .withBatchPlanContaining("Group By", "Frame Scan", "filter: new_col IN ('K1', 'K2', 'K3')")
                     .returns("count\n68\n");
         });
     }
@@ -8217,7 +8218,10 @@ public class WalWriterTest extends AbstractCairoTest {
     // on: <col>" text is the stable contract across both BITMAP and POSTING index types and over both
     // native and parquet partitions; the exact plan also embeds the integer symbol key, which is brittle.
     private void assertIndexScan(String sql, String column) throws Exception {
-        assertQuery(sql).noLeakCheck().assertsPlanContaining("Index forward scan on: " + column);
+        assertQuery(sql)
+                .noLeakCheck()
+                .withBatchPlanContaining("Frame Scan", "filter: " + column + " =")
+                .assertsPlanContaining("Index forward scan on: " + column);
     }
 
     private void assertIsDropped(TableTransactionLogFile log, Path path, String dir) {

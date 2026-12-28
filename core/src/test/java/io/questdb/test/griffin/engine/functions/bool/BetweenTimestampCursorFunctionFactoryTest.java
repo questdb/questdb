@@ -144,6 +144,8 @@ public class BetweenTimestampCursorFunctionFactoryTest extends AbstractCairoTest
             assertQuery("SELECT x FROM t WHERE ts BETWEEN (SELECT lo FROM b) AND (SELECT hi FROM b)")
                     .withPlanContaining("Interval forward scan")
                     .withPlanNotContaining("between")
+                    .withBatchPlanContaining("Interval Scan", "intervals: ts BETWEEN (subquery #1) AND (subquery #2)")
+                    .withBatchPlanNotContaining("filter:")
                     .returns("""
                             x
                             1
@@ -272,6 +274,7 @@ public class BetweenTimestampCursorFunctionFactoryTest extends AbstractCairoTest
             createBaseTables();
             assertQuery("SELECT x FROM t WHERE ts2 BETWEEN (SELECT lo FROM b) AND (SELECT hi FROM b)")
                     .withPlanContaining("between")
+                    .withBatchPlanContaining("Table Scan", "filter: ts2 BETWEEN (subquery #1) AND (subquery #2)")
                     .returns("""
                             x
                             1
@@ -386,6 +389,8 @@ public class BetweenTimestampCursorFunctionFactoryTest extends AbstractCairoTest
             assertQuery("SELECT x FROM t WHERE ts BETWEEN (SELECT lo FROM b) AND (SELECT hi FROM b) OR x = 0")
                     .withPlanContaining("between")
                     .withPlanNotContaining("Interval forward scan")
+                    .withBatchPlanContaining("Table Scan", "filter: ts BETWEEN (subquery #1) AND (subquery #2) OR x = 0")
+                    .withBatchPlanNotContaining("Interval Scan")
                     .returns("""
                             x
                             0

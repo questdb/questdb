@@ -33,23 +33,25 @@
 use crate::allocator::AcVec;
 use crate::kernel::error::KernelResult;
 use crate::kernel::expr::ops::division::{
-    div_int, div_long, rem_double, rem_int, rem_long, Divisor,
+    div_int, div_long, div_power_of_two, rem_double, rem_int, rem_long, Divisor,
 };
 use crate::kernel::expr::ops::kernels::{
-    boolean, is_true, kernel1, kernel2, map1, splat, LANES, V,
+    kernel1, kernel2, map1, run_map2_simd, splat, BinarySimd, LANES, V,
 };
+use crate::kernel::expr::ops::mixed::with_narrow;
+use crate::kernel::expr::ops::ranges::with_shared;
 use crate::kernel::expr::ops::vmath;
 use crate::kernel::expr::ops::{convert_arg, Family};
 use std::simd::cmp::{SimdPartialEq, SimdPartialOrd};
 use std::simd::num::{SimdFloat, SimdInt, SimdUint};
-use std::simd::{Mask, Select, StdFloat};
+use std::simd::{Mask, Select, Simd, StdFloat};
 
 use crate::kernel::expr::program::{Context, RawInstr};
-use crate::kernel::expr::registry::{Args, Conversion, Cx, Kernel, Mode, Op};
+use crate::kernel::expr::registry::{Args, Conversion, Cx, Kernel, Mode, Op, Role};
 use crate::kernel::expr::rows;
 use crate::kernel::expr::types::{nulls, SqlType};
 use crate::kernel::expr::vector::{Sel, Vector};
-use crate::kernel::simd::Tier;
+use crate::kernel::simd::{Simd as IsaSimd, Tier};
 
 const INT_NULL: i32 = nulls::INT;
 const LONG_NULL: i64 = nulls::LONG;
@@ -151,7 +153,7 @@ pub const DEGREES_TO_RADIANS: f64 = 0.017_453_292_519_943_295;
 
 /// The lanes where `a` or `b` is the INT NULL.
 #[inline(always)]
-fn int_nulls(a: V<i32>, b: V<i32>) -> Mask<i32, LANES> {
+fn int_nulls<const N: usize>(a: Simd<i32, N>, b: Simd<i32, N>) -> Mask<i32, N> {
     a.simd_eq(splat(INT_NULL)) | b.simd_eq(splat(INT_NULL))
 }
 
@@ -161,39 +163,76 @@ fn long_nulls(a: V<i64>, b: V<i64>) -> Mask<i64, LANES> {
     a.simd_eq(splat(LONG_NULL)) | b.simd_eq(splat(LONG_NULL))
 }
 
+/// [`double_equals`] of each pair of lanes, using the tier's FP-domain non-finite test
+/// (`vfpclasspd` on AVX-512, `vandpd + vcmpnlt_uqpd` on AVX2, `vcagtq_f64` on NEON).
+#[inline(always)]
+fn v_double_equals_simd<S: IsaSimd>(simd: S, l: V<f64>, r: V<f64>) -> Mask<i64, LANES> {
+    let both_nonfinite = simd.is_nonfinite_f64(l) & simd.is_nonfinite_f64(r);
+    both_nonfinite | (l - r).abs().simd_le(splat(DOUBLE_TOLERANCE))
+}
+
+/// [`less_than_double`] of each pair of lanes, using the tier's FP-domain non-finite test.
+#[inline(always)]
+fn v_less_than_double_simd<S: IsaSimd>(
+    simd: S,
+    a: V<f64>,
+    b: V<f64>,
+    negated: bool,
+) -> Mask<i64, LANES> {
+    let both_nonfinite = simd.is_nonfinite_f64(a) & simd.is_nonfinite_f64(b);
+    if negated {
+        both_nonfinite | (a - b).simd_ge(splat(-DOUBLE_TOLERANCE))
+    } else {
+        !both_nonfinite & (b - a).simd_gt(splat(DOUBLE_TOLERANCE))
+    }
+}
+
 /// [`double_equals`] of each pair of lanes.
 #[inline(always)]
-pub fn v_double_equals(l: V<f64>, r: V<f64>) -> Mask<i64, LANES> {
-    (!l.is_finite() & !r.is_finite()) | (l - r).abs().simd_le(splat(DOUBLE_TOLERANCE))
+pub fn v_double_equals<const N: usize>(l: Simd<f64, N>, r: Simd<f64, N>) -> Mask<i64, N> {
+    !(l.is_finite() | r.is_finite()) | (l - r).abs().simd_le(Simd::splat(DOUBLE_TOLERANCE))
 }
 
 /// [`less_than_double`] of each pair of lanes.
+#[cfg(test)]
 #[inline(always)]
-fn v_less_than_double(a: V<f64>, b: V<f64>, negated: bool) -> Mask<i64, LANES> {
+fn v_less_than_double<const N: usize>(
+    a: Simd<f64, N>,
+    b: Simd<f64, N>,
+    negated: bool,
+) -> Mask<i64, N> {
     // the difference tells the order too, unless both are NULL: that of
     // -Infinity and Infinity is infinite
     let has_value = a.is_finite() | b.is_finite();
     if negated {
-        !has_value | (a - b).simd_ge(splat(-DOUBLE_TOLERANCE))
+        !has_value | (a - b).simd_ge(Simd::splat(-DOUBLE_TOLERANCE))
     } else {
-        has_value & (b - a).simd_gt(splat(DOUBLE_TOLERANCE))
+        has_value & (b - a).simd_gt(Simd::splat(DOUBLE_TOLERANCE))
     }
 }
 
 /// [`less_than_long`] of each pair of lanes.
 #[inline(always)]
-pub fn v_less_than_long(a: V<i64>, b: V<i64>, negated: bool) -> Mask<i64, LANES> {
+pub fn v_less_than_long<const N: usize>(
+    a: Simd<i64, N>,
+    b: Simd<i64, N>,
+    negated: bool,
+) -> Mask<i64, N> {
     // NULL is the smallest value, which none is less than
     if negated {
-        a.simd_eq(b) | (b.simd_ne(splat(LONG_NULL)) & a.simd_gt(b))
+        a.simd_eq(b) | (b.simd_ne(Simd::splat(LONG_NULL)) & a.simd_gt(b))
     } else {
-        a.simd_ne(splat(LONG_NULL)) & a.simd_lt(b)
+        a.simd_ne(Simd::splat(LONG_NULL)) & a.simd_lt(b)
     }
 }
 
 /// [`less_than_int`] of each pair of lanes.
 #[inline(always)]
-fn v_less_than_int(a: V<i32>, b: V<i32>, negated: bool) -> Mask<i32, LANES> {
+fn v_less_than_int<const N: usize>(
+    a: Simd<i32, N>,
+    b: Simd<i32, N>,
+    negated: bool,
+) -> Mask<i32, N> {
     // as in `v_less_than_long`
     if negated {
         a.simd_eq(b) | (b.simd_ne(splat(INT_NULL)) & a.simd_gt(b))
@@ -205,25 +244,25 @@ fn v_less_than_int(a: V<i32>, b: V<i32>, negated: bool) -> Mask<i32, LANES> {
 /// The generator's `finite` of each lane: a value that is not finite is
 /// NULL.
 #[inline(always)]
-fn v_finite(value: V<f64>) -> V<f64> {
+pub fn v_finite(value: V<f64>) -> V<f64> {
     value.is_finite().select(value, splat(f64::NAN))
 }
 
 /// The generator's `finite` of a float, which Java widens to test.
 #[inline(always)]
-fn v_finite_float(value: V<f32>) -> V<f32> {
+fn v_finite_float<const N: usize>(value: Simd<f32, N>) -> Simd<f32, N> {
     value.is_finite().select(value, splat(f32::NAN))
 }
 
 macro_rules! integral {
     (
         $add:ident, $sub:ident, $mul:ident, $div:ident, $rem:ident, $t:ty,
-        $nulls:ident, $null:expr, $quotient:ident, $remainder:ident
+        $nulls:ident, $null:expr, $quotient:ident, $remainder:ident $(, $narrow:ident)?
     ) => {
         // vector arithmetic on integers wraps, as Java's does
-        kernel2!($add: $t, $t => $t, |a, b| $nulls(a, b).select(splat($null), a + b));
-        kernel2!($sub: $t, $t => $t, |a, b| $nulls(a, b).select(splat($null), a - b));
-        kernel2!($mul: $t, $t => $t, |a, b| $nulls(a, b).select(splat($null), a * b));
+        kernel2!($($narrow)? $add: $t, $t => $t, |a, b| $nulls(a, b).select(splat($null), a + b));
+        kernel2!($($narrow)? $sub: $t, $t => $t, |a, b| $nulls(a, b).select(splat($null), a - b));
+        kernel2!($($narrow)? $mul: $t, $t => $t, |a, b| $nulls(a, b).select(splat($null), a * b));
         kernel2!($div: $t, $t => $t, |a, b| {
             $quotient(a, b, $nulls(a, b) | b.simd_eq(splat(0)), $null)
         });
@@ -233,7 +272,9 @@ macro_rules! integral {
     };
 }
 
-integral!(ADD_INT, SUB_INT, MUL_INT, DIV_INT, REM_INT, i32, int_nulls, INT_NULL, div_int, rem_int);
+integral!(
+    ADD_INT, SUB_INT, MUL_INT, DIV_INT, REM_INT, i32, int_nulls, INT_NULL, div_int, rem_int, narrow
+);
 integral!(
     ADD_LONG,
     SUB_LONG,
@@ -248,9 +289,25 @@ integral!(
 );
 
 const DIV_LONG: Kernel = Kernel {
-    name: "DIV_LONG",
     run: |cx, args, out| match shared_divisor(args)? {
         // a quotient by a negative divisor is minus that by its magnitude
+        Some((divisor, is_negative)) if (divisor.value as u64).is_power_of_two() => {
+            let bits = divisor.value.trailing_zeros();
+            by_shared(
+                cx,
+                args,
+                out,
+                #[inline(always)]
+                |a| {
+                    let quotient = div_power_of_two(a, bits);
+                    if is_negative {
+                        -quotient
+                    } else {
+                        quotient
+                    }
+                },
+            )
+        }
         Some((divisor, true)) => by_shared(
             cx,
             args,
@@ -271,7 +328,6 @@ const DIV_LONG: Kernel = Kernel {
 };
 
 const REM_LONG: Kernel = Kernel {
-    name: "REM_LONG",
     run: |cx, args, out| match shared_divisor(args)? {
         Some((divisor, _)) => by_shared(
             cx,
@@ -314,10 +370,10 @@ fn by_shared(
     )
 }
 
-kernel2!(ADD_FLOAT: f32, f32 => f32, |a, b| a + b);
-kernel2!(SUB_FLOAT: f32, f32 => f32, |a, b| a - b);
-kernel2!(MUL_FLOAT: f32, f32 => f32, |a, b| a * b);
-kernel2!(DIV_FLOAT: f32, f32 => f32, |a, b| v_finite_float(a / b));
+kernel2!(narrow ADD_FLOAT: f32, f32 => f32, |a, b| a + b);
+kernel2!(narrow SUB_FLOAT: f32, f32 => f32, |a, b| a - b);
+kernel2!(narrow MUL_FLOAT: f32, f32 => f32, |a, b| a * b);
+kernel2!(narrow DIV_FLOAT: f32, f32 => f32, |a, b| v_finite_float(a / b));
 kernel2!(ADD_DOUBLE: f64, f64 => f64, |a, b| a + b);
 kernel2!(SUB_DOUBLE: f64, f64 => f64, |a, b| a - b);
 kernel2!(MUL_DOUBLE: f64, f64 => f64, |a, b| a * b);
@@ -325,23 +381,23 @@ kernel2!(DIV_DOUBLE: f64, f64 => f64, |a, b| v_finite(a / b));
 
 kernel1!(NEG_BYTE: i8 => i8, |a| splat(0) - a);
 kernel1!(NEG_SHORT: i16 => i16, |a| splat(0) - a);
-kernel1!(NEG_INT: i32 => i32, |a| splat(0) - a);
+kernel1!(narrow NEG_INT: i32 => i32, |a| splat(0) - a);
 kernel1!(NEG_LONG: i64 => i64, |a| splat(0) - a);
-kernel1!(NEG_FLOAT: f32 => f32, |a| -a);
+kernel1!(narrow NEG_FLOAT: f32 => f32, |a| -a);
 kernel1!(NEG_DOUBLE: f64 => f64, |a| -a);
 
 // Math.abs: the smallest value is its own absolute value, so NULL stays NULL
 kernel1!(ABS_SHORT: i16 => i16, |a| a.abs());
-kernel1!(ABS_INT: i32 => i32, |a| a.abs());
+kernel1!(narrow ABS_INT: i32 => i32, |a| a.abs());
 kernel1!(ABS_LONG: i64 => i64, |a| a.abs());
 kernel1!(ABS_DOUBLE: f64 => f64, |a| a.abs());
 
 kernel1!(SIGN_BYTE: i8 => i8, |a| a.signum());
 kernel1!(SIGN_SHORT: i16 => i16, |a| a.signum());
-kernel1!(SIGN_INT: i32 => i32, |a| a.simd_eq(splat(INT_NULL)).select(a, a.signum()));
+kernel1!(narrow SIGN_INT: i32 => i32, |a| a.simd_eq(splat(INT_NULL)).select(a, a.signum()));
 kernel1!(SIGN_LONG: i64 => i64, |a| a.simd_eq(splat(LONG_NULL)).select(a, a.signum()));
 // Math.signum: zero and NaN are their own sign
-kernel1!(SIGN_FLOAT: f32 => f32, |a| (a.simd_eq(splat(0.0)) | a.is_nan()).select(a, splat(1.0f32).copysign(a)));
+kernel1!(narrow SIGN_FLOAT: f32 => f32, |a| (a.simd_eq(splat(0.0)) | a.is_nan()).select(a, splat(1.0f32).copysign(a)));
 // the generated SIGN_DOUBLE reads a zero as positive zero
 kernel1!(SIGN_DOUBLE: f64 => f64, |a| a.simd_eq(splat(0.0)).select(
     splat(0.0),
@@ -352,17 +408,17 @@ kernel1!(SIGN_DOUBLE: f64 => f64, |a| a.simd_eq(splat(0.0)).select(
 kernel2!(REM_FLOAT: f32, f32 => f32, |a, b| rem_double(a.cast(), b.cast()).cast());
 kernel2!(REM_DOUBLE: f64, f64 => f64, |a, b| rem_double(a, b));
 
-kernel1!(BITWISE_NOT_INT: i32 => i32, |a| a.simd_eq(splat(INT_NULL)).select(a, !a));
+kernel1!(narrow BITWISE_NOT_INT: i32 => i32, |a| a.simd_eq(splat(INT_NULL)).select(a, !a));
 kernel1!(BITWISE_NOT_LONG: i64 => i64, |a| a.simd_eq(splat(LONG_NULL)).select(a, !a));
-kernel2!(BITWISE_AND_INT: i32, i32 => i32, |a, b| int_nulls(a, b).select(splat(INT_NULL), a & b));
-kernel2!(BITWISE_OR_INT: i32, i32 => i32, |a, b| int_nulls(a, b).select(splat(INT_NULL), a | b));
-kernel2!(BITWISE_XOR_INT: i32, i32 => i32, |a, b| int_nulls(a, b).select(splat(INT_NULL), a ^ b));
+kernel2!(narrow BITWISE_AND_INT: i32, i32 => i32, |a, b| int_nulls(a, b).select(splat(INT_NULL), a & b));
+kernel2!(narrow BITWISE_OR_INT: i32, i32 => i32, |a, b| int_nulls(a, b).select(splat(INT_NULL), a | b));
+kernel2!(narrow BITWISE_XOR_INT: i32, i32 => i32, |a, b| int_nulls(a, b).select(splat(INT_NULL), a ^ b));
 kernel2!(BITWISE_AND_LONG: i64, i64 => i64, |a, b| long_nulls(a, b).select(splat(LONG_NULL), a & b));
 kernel2!(BITWISE_OR_LONG: i64, i64 => i64, |a, b| long_nulls(a, b).select(splat(LONG_NULL), a | b));
 kernel2!(BITWISE_XOR_LONG: i64, i64 => i64, |a, b| long_nulls(a, b).select(splat(LONG_NULL), a ^ b));
 
-kernel1!(CEIL_FLOAT: f32 => f32, |a| a.cast::<f64>().ceil().cast::<f32>());
-kernel1!(FLOOR_FLOAT: f32 => f32, |a| a.cast::<f64>().floor().cast::<f32>());
+kernel1!(narrow CEIL_FLOAT: f32 => f32, |a| a.ceil());
+kernel1!(narrow FLOOR_FLOAT: f32 => f32, |a| a.floor());
 kernel1!(CEIL_DOUBLE: f64 => f64, |a| a.ceil());
 kernel1!(FLOOR_DOUBLE: f64 => f64, |a| a.floor());
 
@@ -387,27 +443,28 @@ kernel1!(RADIANS: f64 => f64, |a| a * splat(DEGREES_TO_RADIANS));
 kernel1!(ROUND_DOUBLE_ZERO_SCALE: f64 => f64, |a| a.is_finite()
     .select(v_java_round(a), splat(f64::NAN)));
 
-kernel2!(BITWISE_AND_IPV4: i32, i32 => i32, |a, b| ipv4_nulls(a, b).select(splat(IPV4_NULL), a & b));
-kernel2!(BITWISE_OR_IPV4: i32, i32 => i32, |a, b| ipv4_nulls(a, b).select(splat(IPV4_NULL), a | b));
-kernel1!(BITWISE_NOT_IPV4: i32 => i32, |a| a.simd_eq(splat(IPV4_NULL)).select(a, !a));
+kernel2!(narrow BITWISE_AND_IPV4: i32, i32 => i32, |a, b| ipv4_nulls(a, b).select(splat(IPV4_NULL), a & b));
+kernel2!(narrow BITWISE_OR_IPV4: i32, i32 => i32, |a, b| ipv4_nulls(a, b).select(splat(IPV4_NULL), a | b));
+kernel1!(narrow BITWISE_NOT_IPV4: i32 => i32, |a| a.simd_eq(splat(IPV4_NULL)).select(a, !a));
 kernel2!(IPV4_MINUS_IPV4: i32, i32 => i64, |a, b| ipv4_nulls(a, b)
     .cast::<i64>()
     .select(splat(LONG_NULL), v_ipv4_to_long(a) - v_ipv4_to_long(b)));
-kernel2!(IPV4_MINUS_INT: i32, i32 => i32, |a, b| (b.simd_eq(splat(INT_NULL))
+kernel2!(narrow IPV4_MINUS_INT: i32, i32 => i32, |a, b| (b.simd_eq(splat(INT_NULL))
     | a.cast::<u32>().simd_le(b.cast::<u32>()))
 .select(splat(IPV4_NULL), a - b));
 // the sum leaves the addresses where it is below 0 or above 2^32 - 1
-kernel2!(IPV4_PLUS_INT: i32, i32 => i32, |a, b| {
-    let sum = v_ipv4_to_long(a) + b.cast::<i64>();
-    let outside = (sum.simd_lt(splat(0)) | sum.simd_gt(splat(u32::MAX as i64))).cast::<i32>();
+kernel2!(narrow IPV4_PLUS_INT: i32, i32 => i32, |a, b| {
+    // it wraps then, and a wrapped sum is on the other side of the address
+    let is_below = (a + b).cast::<u32>().simd_lt(a.cast::<u32>());
+    let outside = is_below ^ b.simd_lt(splat(0));
     (a.simd_eq(splat(IPV4_NULL)) | b.simd_eq(splat(INT_NULL)) | outside).select(splat(IPV4_NULL), a + b)
 });
-kernel2!(INT_PLUS_IPV4: i32, i32 => i32, |a, b| (a.simd_eq(splat(INT_NULL)) | b.simd_eq(splat(IPV4_NULL)))
+kernel2!(narrow INT_PLUS_IPV4: i32, i32 => i32, |a, b| (a.simd_eq(splat(INT_NULL)) | b.simd_eq(splat(IPV4_NULL)))
     .select(splat(IPV4_NULL), a + b));
 
 /// The lanes where `a` or `b` is the IPv4 NULL.
 #[inline(always)]
-fn ipv4_nulls(a: V<i32>, b: V<i32>) -> Mask<i32, LANES> {
+fn ipv4_nulls<const N: usize>(a: Simd<i32, N>, b: Simd<i32, N>) -> Mask<i32, N> {
     a.simd_eq(splat(IPV4_NULL)) | b.simd_eq(splat(IPV4_NULL))
 }
 
@@ -417,20 +474,77 @@ fn v_ipv4_to_long(value: V<i32>) -> V<i64> {
     value.cast::<u32>().cast::<i64>()
 }
 
-kernel2!(EQ_INT: i32, i32 => u8, |a, b| boolean(a.simd_eq(b)));
-kernel2!(NE_INT: i32, i32 => u8, |a, b| boolean(a.simd_ne(b)));
-kernel2!(LT_INT: i32, i32 => u8, |a, b| boolean(v_less_than_int(a, b, false)));
-kernel2!(GE_INT: i32, i32 => u8, |a, b| boolean(v_less_than_int(a, b, true)));
-kernel2!(EQ_LONG: i64, i64 => u8, |a, b| boolean(a.simd_eq(b)));
-kernel2!(NE_LONG: i64, i64 => u8, |a, b| boolean(a.simd_ne(b)));
-kernel2!(LT_LONG: i64, i64 => u8, |a, b| boolean(v_less_than_long(a, b, false)));
-kernel2!(GE_LONG: i64, i64 => u8, |a, b| boolean(v_less_than_long(a, b, true)));
-kernel2!(EQ_DOUBLE: f64, f64 => u8, |a, b| boolean(v_double_equals(a, b)));
-kernel2!(NE_DOUBLE: f64, f64 => u8, |a, b| boolean(!v_double_equals(a, b)));
-kernel2!(LT_DOUBLE: f64, f64 => u8, |a, b| boolean(v_less_than_double(a, b, false)));
-kernel2!(GE_DOUBLE: f64, f64 => u8, |a, b| boolean(v_less_than_double(a, b, true)));
+kernel2!(narrow EQ_INT: i32, i32 => u8, |a, b| a.simd_eq(b));
+kernel2!(narrow NE_INT: i32, i32 => u8, |a, b| a.simd_ne(b));
+kernel2!(narrow LT_INT: i32, i32 => u8, |a, b| v_less_than_int(a, b, false));
+kernel2!(narrow GE_INT: i32, i32 => u8, |a, b| v_less_than_int(a, b, true));
+kernel2!(EQ_LONG: i64, i64 => u8, |a, b| a.simd_eq(b));
+kernel2!(NE_LONG: i64, i64 => u8, |a, b| a.simd_ne(b));
+kernel2!(halves LT_LONG: i64, |a, b| v_less_than_long(a, b, false));
+kernel2!(halves GE_LONG: i64, |a, b| v_less_than_long(a, b, true));
+#[derive(Copy, Clone)]
+struct DoubleEq<const NEGATED: bool>;
 
-kernel1!(NOT: u8 => u8, |a| boolean(!is_true(a)));
+impl<const NEGATED: bool> BinarySimd<f64, f64> for DoubleEq<NEGATED> {
+    type Output = Mask<i64, LANES>;
+
+    #[inline(always)]
+    fn apply<S: IsaSimd>(self, simd: S, a: V<f64>, b: V<f64>) -> Mask<i64, LANES> {
+        let eq = v_double_equals_simd(simd, a, b);
+        if NEGATED {
+            !eq
+        } else {
+            eq
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+struct DoubleLt<const NEGATED: bool>;
+
+impl<const NEGATED: bool> BinarySimd<f64, f64> for DoubleLt<NEGATED> {
+    type Output = Mask<i64, LANES>;
+
+    #[inline(always)]
+    fn apply<S: IsaSimd>(self, simd: S, a: V<f64>, b: V<f64>) -> Mask<i64, LANES> {
+        v_less_than_double_simd(simd, a, b, NEGATED)
+    }
+}
+
+const EQ_DOUBLE: Kernel = Kernel {
+    can_fail: false,
+    work: 1,
+    role: Role::Any,
+    takes_compact: false,
+    run: |cx, args, out| {
+        run_map2_simd::<f64, f64, _, true>(cx, args.get(0)?, args.get(1)?, out, DoubleEq::<false>)
+    },
+};
+const NE_DOUBLE: Kernel = Kernel {
+    run: |cx, args, out| {
+        run_map2_simd::<f64, f64, _, true>(cx, args.get(0)?, args.get(1)?, out, DoubleEq::<true>)
+    },
+    ..EQ_DOUBLE
+};
+const LT_DOUBLE: Kernel = Kernel {
+    run: |cx, args, out| {
+        run_map2_simd::<f64, f64, _, true>(cx, args.get(0)?, args.get(1)?, out, DoubleLt::<false>)
+    },
+    ..EQ_DOUBLE
+};
+const GE_DOUBLE: Kernel = Kernel {
+    run: |cx, args, out| {
+        run_map2_simd::<f64, f64, _, true>(cx, args.get(0)?, args.get(1)?, out, DoubleLt::<true>)
+    },
+    ..EQ_DOUBLE
+};
+
+kernel1!(bytes NOT: |a| (a != 1) as u8);
+
+/// Whether `op` is the NOT of a BOOLEAN.
+pub fn negates(op: &Op) -> bool {
+    matches!(op, Op::Kernel(kernel) if kernel.role == Role::Negation)
+}
 
 /// The kernel of a generated operation of one operand, and the type it reads
 /// the operand in.
@@ -474,7 +588,7 @@ fn unary(name: &str) -> Option<(Kernel, SqlType)> {
         "DEGREES" => (DEGREES, T::DOUBLE),
         "RADIANS" => (RADIANS, T::DOUBLE),
         "ROUND_DOUBLE_ZERO_SCALE" => (ROUND_DOUBLE_ZERO_SCALE, T::DOUBLE),
-        "NOT" => (NOT, T::BOOLEAN),
+        "NOT" => (NOT.of_role(Role::Negation), T::BOOLEAN),
         _ => return None,
     })
 }
@@ -539,7 +653,9 @@ fn long_divisor(
         tier,
         first,
         sel,
-        |b: V<i64>| (b.simd_ne(splat(0)) & b.simd_ne(splat(LONG_NULL))).to_bitmask(),
+        rows::by_lanes(|b: V<i64>| {
+            (b.simd_ne(splat(0)) & b.simd_ne(splat(LONG_NULL))).to_bitmask()
+        }),
         rows,
         None,
     )
@@ -587,12 +703,18 @@ fn resolve(
         convert_arg(raw, cx, 0, operand, Mode::Implicit, conversions)?;
         return Ok(Some(Op::Kernel(kernel)));
     }
-    if let Some((kernel, left, right)) = binary(raw.name, negated) {
+    if let Some((mut kernel, left, right)) = binary(raw.name, negated) {
         if raw.args.len() != 2 {
             return Ok(None);
         }
         convert_arg(raw, cx, 0, left, Mode::Implicit, conversions)?;
         convert_arg(raw, cx, 1, right, Mode::Implicit, conversions)?;
+        if let "EQ_INT" | "EQ_LONG" | "EQ_DOUBLE" | "LT_INT" | "LT_LONG" | "LT_DOUBLE" = raw.name {
+            let is_less = raw.name.starts_with("LT");
+            kernel = with_shared(kernel, raw, cx, left, is_less, conversions)?;
+        } else {
+            kernel = with_narrow(kernel, raw, cx, left, conversions)?;
+        }
         return Ok(Some(Op::Kernel(kernel)));
     }
     Ok(None)
@@ -748,6 +870,299 @@ mod tests {
         let lanes = v_ipv4_to_long(a).to_array();
         for lane in 0..LANES {
             assert_eq!(lanes[lane], ipv4_to_long(a[lane]));
+        }
+    }
+
+    #[test]
+    fn double_comparisons_and_not_match_scalar_across_tiers() {
+        use crate::allocator::TestAllocatorState;
+        use crate::kernel::expr::errors::Failures;
+        use crate::kernel::expr::program::Program;
+        use crate::kernel::expr::services::Services;
+        use crate::kernel::expr::tests::Writer;
+        use crate::kernel::expr::vector::OwnedVector;
+        use crate::kernel::simd::Isa;
+
+        assert!(negates(&Op::Kernel(NOT.of_role(Role::Negation))));
+        assert!(!negates(&Op::Kernel(NOT)));
+        let (not_kernel, not_ty) = unary("NOT").unwrap();
+        assert_eq!(not_ty, SqlType::BOOLEAN);
+        assert!(negates(&Op::Kernel(not_kernel)));
+
+        let tas = TestAllocatorState::new();
+        let mut w = Writer::default();
+        let col_idx = w.column(0, SqlType::BOOLEAN);
+        let not_idx = w.call("NOT", SqlType::BOOLEAN, &[col_idx]);
+        w.root(not_idx);
+        let not_program = Program::parse(&w.bytes(), tas.allocator()).unwrap();
+        let not_arg_instr = not_program.instr(0).unwrap();
+
+        let all_pairs: Vec<(f64, f64)> = DOUBLES
+            .iter()
+            .flat_map(|&a| DOUBLES.iter().map(move |&b| (a, b)))
+            .collect();
+        let rows = all_pairs.len();
+        let mut a_vec = OwnedVector::new(8, tas.allocator());
+        let mut b_vec = OwnedVector::new(8, tas.allocator());
+        for (i, &(x, y)) in all_pairs.iter().enumerate() {
+            a_vec.dense::<f64>(rows).unwrap()[i] = x;
+            b_vec.dense::<f64>(rows).unwrap()[i] = y;
+        }
+        let sparse: Vec<u32> = (0..rows as u32).filter(|r| r % 5 != 2).collect();
+
+        for tier in Isa::ALL.iter().filter_map(|&isa| Tier::new(isa).ok()) {
+            for sel in [Sel::All(rows), Sel::Rows(&sparse)] {
+                let mut failures = Failures::new(tas.allocator());
+                let cx = Cx {
+                    tier,
+                    rows,
+                    sel,
+                    failures: &mut failures,
+                    ty: SqlType::BOOLEAN,
+                    imms: &[],
+                    services: Services::NONE,
+                    texts: None,
+                };
+                let mut out = OwnedVector::new(1, tas.allocator());
+                run_map2_simd::<f64, f64, _, true>(
+                    &cx,
+                    &a_vec,
+                    &b_vec,
+                    out.with_room(rows.max(1)).unwrap(),
+                    DoubleEq::<false>,
+                )
+                .unwrap();
+                let res = out.values::<u8>().unwrap();
+                for idx in 0..sel.len() {
+                    let r = sel.row(idx);
+                    assert_eq!(
+                        res[r],
+                        double_equals(all_pairs[r].0, all_pairs[r].1) as u8,
+                        "{}: eq r={r}",
+                        tier.isa().name()
+                    );
+                }
+                run_map2_simd::<f64, f64, _, true>(
+                    &cx,
+                    &a_vec,
+                    &b_vec,
+                    out.with_room(rows.max(1)).unwrap(),
+                    DoubleEq::<true>,
+                )
+                .unwrap();
+                let res = out.values::<u8>().unwrap();
+                for idx in 0..sel.len() {
+                    let r = sel.row(idx);
+                    assert_eq!(
+                        res[r],
+                        !double_equals(all_pairs[r].0, all_pairs[r].1) as u8,
+                        "{}: ne r={r}",
+                        tier.isa().name()
+                    );
+                }
+                run_map2_simd::<f64, f64, _, true>(
+                    &cx,
+                    &a_vec,
+                    &b_vec,
+                    out.with_room(rows.max(1)).unwrap(),
+                    DoubleLt::<false>,
+                )
+                .unwrap();
+                let res = out.values::<u8>().unwrap();
+                for idx in 0..sel.len() {
+                    let r = sel.row(idx);
+                    assert_eq!(
+                        res[r],
+                        less_than_double(all_pairs[r].0, all_pairs[r].1, false) as u8,
+                        "{}: lt r={r}",
+                        tier.isa().name()
+                    );
+                }
+                run_map2_simd::<f64, f64, _, true>(
+                    &cx,
+                    &a_vec,
+                    &b_vec,
+                    out.with_room(rows.max(1)).unwrap(),
+                    DoubleLt::<true>,
+                )
+                .unwrap();
+                let res = out.values::<u8>().unwrap();
+                for idx in 0..sel.len() {
+                    let r = sel.row(idx);
+                    assert_eq!(
+                        res[r],
+                        less_than_double(all_pairs[r].0, all_pairs[r].1, true) as u8,
+                        "{}: ge r={r}",
+                        tier.isa().name()
+                    );
+                }
+            }
+
+            // Scalar-left, scalar-right, and scalar-scalar cases for DoubleEq and DoubleLt
+            let scalar_pool = [
+                f64::NAN,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                -0.0,
+                0.0,
+                1.0,
+                1.0 + DOUBLE_TOLERANCE,
+            ];
+            let dense_len = DOUBLES.len();
+            let mut dense_vec = OwnedVector::new(8, tas.allocator());
+            dense_vec
+                .dense::<f64>(dense_len)
+                .unwrap()
+                .copy_from_slice(&DOUBLES);
+            for &sv in &scalar_pool {
+                let mut s_vec = OwnedVector::new(8, tas.allocator());
+                s_vec.set_scalar(sv).unwrap();
+                let mut failures = Failures::new(tas.allocator());
+                let cx = Cx {
+                    tier,
+                    rows: dense_len,
+                    sel: Sel::All(dense_len),
+                    failures: &mut failures,
+                    ty: SqlType::BOOLEAN,
+                    imms: &[],
+                    services: Services::NONE,
+                    texts: None,
+                };
+                let mut out = OwnedVector::new(1, tas.allocator());
+                // Scalar-left, dense-right
+                run_map2_simd::<f64, f64, _, true>(
+                    &cx,
+                    &s_vec,
+                    &dense_vec,
+                    out.with_room(dense_len).unwrap(),
+                    DoubleEq::<false>,
+                )
+                .unwrap();
+                for (i, &dv) in DOUBLES.iter().enumerate() {
+                    assert_eq!(out.values::<u8>().unwrap()[i], double_equals(sv, dv) as u8);
+                }
+                run_map2_simd::<f64, f64, _, true>(
+                    &cx,
+                    &s_vec,
+                    &dense_vec,
+                    out.with_room(dense_len).unwrap(),
+                    DoubleLt::<false>,
+                )
+                .unwrap();
+                for (i, &dv) in DOUBLES.iter().enumerate() {
+                    assert_eq!(
+                        out.values::<u8>().unwrap()[i],
+                        less_than_double(sv, dv, false) as u8
+                    );
+                }
+                // Dense-left, scalar-right
+                run_map2_simd::<f64, f64, _, true>(
+                    &cx,
+                    &dense_vec,
+                    &s_vec,
+                    out.with_room(dense_len).unwrap(),
+                    DoubleEq::<true>,
+                )
+                .unwrap();
+                for (i, &dv) in DOUBLES.iter().enumerate() {
+                    assert_eq!(out.values::<u8>().unwrap()[i], !double_equals(dv, sv) as u8);
+                }
+                run_map2_simd::<f64, f64, _, true>(
+                    &cx,
+                    &dense_vec,
+                    &s_vec,
+                    out.with_room(dense_len).unwrap(),
+                    DoubleLt::<true>,
+                )
+                .unwrap();
+                for (i, &dv) in DOUBLES.iter().enumerate() {
+                    assert_eq!(
+                        out.values::<u8>().unwrap()[i],
+                        less_than_double(dv, sv, true) as u8
+                    );
+                }
+                // Scalar-scalar
+                for &sv2 in &scalar_pool {
+                    let mut s2_vec = OwnedVector::new(8, tas.allocator());
+                    s2_vec.set_scalar(sv2).unwrap();
+                    run_map2_simd::<f64, f64, _, true>(
+                        &cx,
+                        &s_vec,
+                        &s2_vec,
+                        out.with_room(dense_len).unwrap(),
+                        DoubleEq::<false>,
+                    )
+                    .unwrap();
+                    assert!(out.is_scalar());
+                    assert_eq!(out.first::<u8>().unwrap(), double_equals(sv, sv2) as u8);
+                    run_map2_simd::<f64, f64, _, true>(
+                        &cx,
+                        &s_vec,
+                        &s2_vec,
+                        out.with_room(dense_len).unwrap(),
+                        DoubleLt::<false>,
+                    )
+                    .unwrap();
+                    assert!(out.is_scalar());
+                    assert_eq!(
+                        out.first::<u8>().unwrap(),
+                        less_than_double(sv, sv2, false) as u8
+                    );
+                }
+            }
+
+            // Actual `NOT` Kernel across sizes 0..=131 and scalar inputs
+            let pat = [0u8, 1, 2, 127, 128, 255];
+            for len in [0, 1, 7, 8, 15, 16, 31, 32, 33, 63, 64, 65, 127, 128, 131] {
+                let mut src = OwnedVector::new(1, tas.allocator());
+                for (i, slot) in src.dense::<u8>(len).unwrap().iter_mut().enumerate() {
+                    *slot = pat[i % pat.len()];
+                }
+                let mut failures = Failures::new(tas.allocator());
+                let mut cx = Cx {
+                    tier,
+                    rows: len,
+                    sel: Sel::All(len),
+                    failures: &mut failures,
+                    ty: SqlType::BOOLEAN,
+                    imms: &[],
+                    services: Services::NONE,
+                    texts: None,
+                };
+                let mut out = OwnedVector::new(1, tas.allocator());
+                let args = Args::one(&src, not_arg_instr);
+                (not_kernel.run)(&mut cx, &args, out.with_room(len.max(1)).unwrap()).unwrap();
+                let res = out.values::<u8>().unwrap();
+                assert_eq!(res.len(), len);
+                for (i, &v) in res.iter().enumerate() {
+                    assert_eq!(
+                        v,
+                        (pat[i % pat.len()] != 1) as u8,
+                        "{}: NOT len={len} i={i}",
+                        tier.isa().name()
+                    );
+                }
+            }
+            for &val in &pat {
+                let mut src = OwnedVector::new(1, tas.allocator());
+                src.set_scalar(val).unwrap();
+                let mut failures = Failures::new(tas.allocator());
+                let mut cx = Cx {
+                    tier,
+                    rows: 73,
+                    sel: Sel::All(73),
+                    failures: &mut failures,
+                    ty: SqlType::BOOLEAN,
+                    imms: &[],
+                    services: Services::NONE,
+                    texts: None,
+                };
+                let mut out = OwnedVector::new(1, tas.allocator());
+                let args = Args::one(&src, not_arg_instr);
+                (not_kernel.run)(&mut cx, &args, out.with_room(73).unwrap()).unwrap();
+                assert!(out.is_scalar());
+                assert_eq!(out.first::<u8>().unwrap(), (val != 1) as u8);
+            }
         }
     }
 }

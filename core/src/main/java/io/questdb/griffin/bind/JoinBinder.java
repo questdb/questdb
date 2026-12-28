@@ -29,6 +29,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.griffin.CharacterStoreEntry;
 import io.questdb.griffin.CompilerTemporaries;
+import io.questdb.griffin.HintArguments;
 import io.questdb.griffin.OperatorExpression;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -82,9 +83,21 @@ final class JoinBinder implements Mutable {
     private final IntList filteredTemporalSteps;
     private final IntHashSet forwardLeftJoinInputs = new IntHashSet();
     /**
-     * The inputs of the join whose join_order hint {@link #resolveOrderHint} resolves, by binding alias.
+     * The inputs of the join whose plan hints {@link #resolvePlanHints} resolves, by the name of the sub-query they join.
      */
-    private final LowerCaseCharSequenceIntHashMap hintAliases = new LowerCaseCharSequenceIntHashMap();
+    private final LowerCaseCharSequenceIntHashMap hintBlocks = new LowerCaseCharSequenceIntHashMap();
+    /**
+     * Per open parenthesis of the leading hint being resolved, how many operands the group has so far.
+     */
+    private final IntList hintGroups;
+    /**
+     * The inputs of the join whose plan hints {@link #resolvePlanHints} resolves, by binding alias.
+     */
+    private final LowerCaseCharSequenceIntHashMap hintInputs = new LowerCaseCharSequenceIntHashMap();
+    /**
+     * The inputs that the hint being resolved has named so far.
+     */
+    private final IntHashSet hintedInputs = new IntHashSet();
     private final IntList inputModels;
     private final JoinGraphBuilder joinGraphBuilder;
     private final LateralBinder lateralBinder;
@@ -142,6 +155,7 @@ final class JoinBinder implements Mutable {
         this.lateralBinder = lateralBinder;
         this.joinGraphBuilder = joinGraphBuilder;
         this.filteredTemporalSteps = temporaries.newIntList();
+        this.hintGroups = temporaries.newIntList();
         this.inputModels = temporaries.newIntList();
         this.latestConjuncts = temporaries.newIntList();
         this.latestOnInputs = temporaries.newIntList();
@@ -251,6 +265,18 @@ final class JoinBinder implements Mutable {
             column = findUnnestColumn(node.operandAt(i), position);
         }
         return column;
+    }
+
+    /**
+     * The index of the first visible column of the output, -1 when it has none.
+     */
+    private static int firstVisibleColumnIndex(OutputSchema output) {
+        for (int i = 0, n = output.getColumnCount(); i < n; i++) {
+            if (output.isVisible(i)) {
+                return i;
+            }
+        }
+        return -1;
     }
 
     private static SqlException forwardJoinReference(ExpressionNode reference) {
@@ -697,7 +723,7 @@ final class JoinBinder implements Mutable {
                     ctx.stopTimestampIntrinsics(inputs.getQuick(i).getSourceOutput());
                 }
             }
-            resolveOrderHint(inputs, graph);
+            resolvePlanHints(join, source, modelBase, graph);
             join.setGraph(graph);
         } finally {
             filteredTemporalSteps.setPos(filteredTemporalBase);
@@ -748,7 +774,7 @@ final class JoinBinder implements Mutable {
                 final JoinDependency dependency = graph.getDependencies().getQuick(i);
                 final int masterTimestampId = step.getJoinType().isTemporal() && isMasterTimestampDropped(join, graph, i) ? -1 : timestampId;
                 if (step.getJoinType().isTemporal()) {
-                    validateTimeSeriesTimestamps(step.getPosition(), masterTimestampId, step.getInput());
+                    validateTimeSeriesTimestamps(step.getPosition(), masterTimestampId, step.getInput(), executionContext);
                 }
                 JoinKeyRules.validateJoinKeys(ctx, join, dependency);
                 validateTemporalKeys(step, dependency, masterTimestampId);
@@ -970,7 +996,7 @@ final class JoinBinder implements Mutable {
                 throw spliceResidualError(onFilter, join);
             } else if (joinType == JoinKind.ASOF || joinType == JoinKind.LT) {
                 if (hasPrecedingMasterNullingJoin(join, slave)) {
-                    throw SqlException.$(slave.getPosition(), "left side of time series join has no timestamp");
+                    throw LogicalPlans.missingTimestamp("left", slave.getPosition(), executionContext.getQueryEngine());
                 }
                 final ExpressionNode unsupported = appendNonOuterKeys(null, onFilter, join, slave);
                 if (unsupported != null) {
@@ -1269,7 +1295,7 @@ final class JoinBinder implements Mutable {
             query = lateralBinder.bindSubqueryPredicate(model, join, index, executionContext);
             addLateralDependencies(join, index, outerColumnBase);
         }
-        if (joinedSubqueries.getInValue(predicate) != null && visibleColumnIndex(query.getOutput()) < 0) {
+        if (joinedSubqueries.getInValue(predicate) != null && firstVisibleColumnIndex(query.getOutput()) < 0) {
             throw SqlException.$(joinedSubqueries.getQueryNode(predicate).position, "select must provide exactly one column");
         }
         final JoinKind kind = joinedSubqueries.isAnti(predicate) ? JoinKind.ANTI : JoinKind.SEMI;
@@ -1287,8 +1313,8 @@ final class JoinBinder implements Mutable {
     }
 
     /**
-     * Adds the equality of the value of the IN predicate at {@code predicate} with the column of its query to the ON
-     * residual of its step, unless the step keys on it, see {@link #isPredicateKey}.
+     * Adds the equality of the value of the IN predicate at {@code predicate} with the first visible column of its query to
+     * the ON residual of its step, unless the step keys on it, see {@link #isPredicateKey}.
      */
     private void bindPredicateResidual(JoinPlan join, int input, int predicate, SqlExecutionContext executionContext) throws SqlException {
         final BoundExpression value = joinedSubqueries.isValue(predicate) ? null : joinedSubqueries.getBoundInValue(predicate);
@@ -1297,7 +1323,7 @@ final class JoinBinder implements Mutable {
         }
         final JoinInput step = join.getInputs().getQuick(input);
         final OutputSchema queryOutput = step.getSourceOutput();
-        final int queryIndex = visibleColumnIndex(queryOutput);
+        final int queryIndex = firstVisibleColumnIndex(queryOutput);
         if (isPredicateKey(join.getOutput(), value, queryOutput, queryIndex)) {
             return;
         }
@@ -1726,7 +1752,7 @@ final class JoinBinder implements Mutable {
     /**
      * Collects the condition of the step of the sub-query predicate at {@code input}. An EXISTS step states none: the
      * WHERE of its query correlates it. An IN step keys on the equality of the value it looks up, which reads the inputs
-     * before the step as WHERE does, with the visible column of its query, see {@link #isPredicateKey}; otherwise its ON
+     * before the step as WHERE does, with the first visible column of its query, see {@link #isPredicateKey}; otherwise its ON
      * residual evaluates the equality, see {@link #bindPredicateResidual}. The step joins after every input its condition
      * or its query reads, and after the first input when it reads none.
      */
@@ -1736,7 +1762,7 @@ final class JoinBinder implements Mutable {
         if (value != null) {
             final OutputSchema output = join.getOutput();
             final OutputSchema queryOutput = join.getInputs().getQuick(input).getSourceOutput();
-            final int queryIndex = visibleColumnIndex(queryOutput);
+            final int queryIndex = firstVisibleColumnIndex(queryOutput);
             if (isPredicateKey(output, value, queryOutput, queryIndex)) {
                 final int columnId = ((ColumnExpression) value).getColumnId();
                 final int index = output.getColumnIndexById(columnId);
@@ -2180,47 +2206,164 @@ final class JoinBinder implements Mutable {
     }
 
     /**
-     * Resolves the names of the join_order hint, see {@link SqlHints#JOIN_ORDER_HINT}, to the join inputs whose
-     * binding aliases they spell, ignoring case, into the graph's hinted order, see {@link JoinGraph#getOrderHint}.
-     * The hint applies to the join only when each name spells one of its inputs and no two names spell the same one;
-     * otherwise the graph holds no hinted order, as QuestDB ignores a hint it cannot apply.
+     * The model of the sub-query that the input joins, of FROM or of WHERE, null for an input that joins anything else.
      */
-    private void resolveOrderHint(ObjList<JoinInput> inputs, JoinGraph graph) {
+    private @Nullable QueryModel hintBlock(JoinPlan join, QueryModel source, int modelBase, int input) {
+        if (isJoinedSubqueryInput(modelBase, input)) {
+            return joinedSubqueries.getQuery(joinedSubqueryIndex(modelBase, input));
+        }
+        // a nested group of inputs has no alias
+        return join.getInputs().getQuick(input).getBindingAlias() != null ? joinModel(source, modelBase, input).getNestedModel() : null;
+    }
+
+    /**
+     * The input of the join that the name last read from the arguments of a plan hint spells: the input of its alias, or
+     * for a name with a sub-query the input that joins the sub-query of that name, when the sub-query reads the table;
+     * -1 for none.
+     */
+    private int hintedInput(JoinPlan join, QueryModel source, int modelBase, HintArguments name) {
+        if (!name.hasBlock()) {
+            return hintInputs.valueAt(hintInputs.keyIndex(name.getTableSource(), name.getTableLo(), name.getTableHi()));
+        }
+        final int input = hintBlocks.valueAt(hintBlocks.keyIndex(name.getBlockSource(), name.getBlockLo(), name.getBlockHi()));
+        if (input < 0 || name.getTableLo() == name.getTableHi()) {
+            return input;
+        }
+        final QueryModel from = hintBlock(join, source, modelBase, input).getNestedModel();
+        if (from != null) {
+            final ObjList<QueryModel> tables = from.getJoinModels();
+            for (int i = 0, n = tables.size(); i < n; i++) {
+                final QueryModel table = tables.getQuick(i);
+                if (name.isTable(table.getName())) {
+                    return input;
+                }
+            }
+        }
+        return -1;
+    }
+
+    /**
+     * Resolves the names of the leading hint into {@code shape}, see {@link JoinGraph#getLeadingHint}. The hint applies
+     * to the join only when each name spells one of its inputs and no two names spell the same one; returns whether it
+     * does, and leaves the shape empty otherwise.
+     */
+    private boolean resolveLeadingHint(JoinPlan join, QueryModel source, int modelBase, CharSequence hint, IntList shape) {
+        final HintArguments names = ctx.hintArguments.of(hint);
+        final IntList groups = hintGroups;
+        final int groupBase = groups.size();
+        hintedInputs.clear();
+        groups.add(0);
+        try {
+            while (true) {
+                final HintArguments.Token token = names.next();
+                switch (token) {
+                    case OPEN -> {
+                        groups.add(0);
+                        continue;
+                    }
+                    case CLOSE -> groups.setPos(groups.size() - 1);
+                    case NAME -> {
+                        final int input = hintedInput(join, source, modelBase, names);
+                        if (input < 0 || !hintedInputs.add(input)) {
+                            shape.clear();
+                            return false;
+                        }
+                        shape.add(input);
+                    }
+                    case END -> {
+                        return shape.size() > 0;
+                    }
+                }
+                // a name or a group joins the operands before it in its own group
+                final int group = groups.size() - 1;
+                if (groups.getQuick(group) > 0) {
+                    shape.add(JoinGraph.LEADING_JOIN);
+                }
+                groups.increment(group);
+            }
+        } finally {
+            groups.setPos(groupBase);
+        }
+    }
+
+    /**
+     * Resolves the names of the plan hints, see {@link SqlHints#isPlanHint}, to the inputs of the join: those of the
+     * leading and the place_group_by hint into the graph, and marks the inputs that join a sub-query the use_window
+     * hint names. A hint whose names the join has no inputs for does not apply to it, as QuestDB ignores a hint it
+     * cannot apply.
+     */
+    private void resolvePlanHints(JoinPlan join, QueryModel source, int modelBase, JoinGraph graph) {
         final LowerCaseCharSequenceObjHashMap<CharSequence> hints = ctx.scope().currentHints;
-        final CharSequence names = hints != null ? hints.get(SqlHints.JOIN_ORDER_HINT) : null;
-        if (names == null) {
+        if (hints == null) {
             return;
         }
-        final LowerCaseCharSequenceIntHashMap aliases = hintAliases;
-        aliases.clear();
+        final CharSequence leading = hints.get(SqlHints.LEADING_HINT);
+        final CharSequence groupBy = hints.get(SqlHints.PLACE_GROUP_BY_HINT);
+        final CharSequence window = hints.get(SqlHints.USE_WINDOW_HINT);
+        final CharSequence runtimeFilter = hints.get(SqlHints.RUNTIME_FILTER_HINT);
+        if (runtimeFilter != null) {
+            join.setRuntimeFilterHint(runtimeFilter);
+        }
+        if ((leading == null || leading.isEmpty()) && (groupBy == null || groupBy.isEmpty())
+                && (window == null || window.isEmpty()) && (runtimeFilter == null || runtimeFilter.isEmpty())) {
+            return;
+        }
+        final ObjList<JoinInput> inputs = join.getInputs();
         for (int i = 0, n = inputs.size(); i < n; i++) {
-            // a nested group of inputs has no alias, so no name spells it
             final CharSequence alias = inputs.getQuick(i).getBindingAlias();
             if (alias != null) {
-                aliases.putImmutableAt(aliases.keyIndex(alias), alias, i);
+                hintInputs.putImmutableAt(hintInputs.keyIndex(alias), alias, i);
+            }
+            final QueryModel block = hintBlock(join, source, modelBase, i);
+            final CharSequence name = block != null ? block.getHints().get(SqlHints.QB_NAME_HINT) : null;
+            if (name != null) {
+                final HintArguments blockName = ctx.hintArguments.of(name);
+                blockName.next();
+                final CharacterStoreEntry entry = ctx.characterStore.newEntry();
+                entry.put(blockName.getTableSource(), blockName.getTableLo(), blockName.getTableHi());
+                inputs.getQuick(i).setQbName(entry.toImmutable());
+                hintBlocks.put(blockName.getTableSource(), i, blockName.getTableLo(), blockName.getTableHi());
             }
         }
-        final IntList order = graph.getOrderHint();
-        for (int lo = 0, n = names.length(); lo <= n; ) {
-            int hi = Chars.indexOf(names, lo, n, SqlHints.HINTS_PARAMS_DELIMITER);
-            if (hi < 0) {
-                hi = n;
+        try {
+            if (leading != null && resolveLeadingHint(join, source, modelBase, leading, graph.getLeadingHint())) {
+                ctx.planHints.match(SqlHints.LEADING_HINT, leading, leading, join);
             }
-            final int index = aliases.keyIndex(names, lo, hi);
-            final int input = aliases.valueAt(index);
-            if (input < 0) {
-                order.clear();
-                break;
+            if (groupBy != null && resolvePlacedGroupBy(join, source, modelBase, groupBy, graph.getPlacedGroupBy())) {
+                ctx.planHints.match(SqlHints.PLACE_GROUP_BY_HINT, groupBy, groupBy, join);
             }
-            order.add(input);
-            // the name spells no input a second time
-            aliases.putAt(index, names, -1);
-            lo = hi + 1;
+            if (window != null) {
+                final HintArguments names = ctx.hintArguments.of(window);
+                while (names.next() != HintArguments.Token.END) {
+                    final int input = hintedInput(join, source, modelBase, names);
+                    if (input > -1) {
+                        inputs.getQuick(input).setWindowHinted(true);
+                        ctx.planHints.match(SqlHints.USE_WINDOW_HINT, window, names.getName(), inputs.getQuick(input));
+                    }
+                }
+            }
+        } finally {
+            hintBlocks.clear();
+            hintInputs.clear();
         }
-        aliases.clear();
-        if (order.size() > 0) {
-            ctx.joinOrderHints.match(names, graph);
+    }
+
+    /**
+     * Resolves the names of the place_group_by hint into {@code named}, see {@link JoinGraph#getPlacedGroupBy}, as
+     * {@link #resolveLeadingHint} resolves those of a leading hint.
+     */
+    private boolean resolvePlacedGroupBy(JoinPlan join, QueryModel source, int modelBase, CharSequence hint, IntList named) {
+        final HintArguments names = ctx.hintArguments.of(hint);
+        hintedInputs.clear();
+        while (names.next() != HintArguments.Token.END) {
+            final int input = hintedInput(join, source, modelBase, names);
+            if (input < 0 || !hintedInputs.add(input)) {
+                named.clear();
+                return false;
+            }
+            named.add(input);
         }
+        return named.size() > 0;
     }
 
     private int resolveJoinHints(QueryModel master, QueryModel slave) {
@@ -2433,13 +2576,11 @@ final class JoinBinder implements Mutable {
                 && expression.lhs.type == ExpressionNode.LITERAL && expression.rhs.type == ExpressionNode.LITERAL;
     }
 
-    static void validateTimeSeriesTimestamps(int position, int masterTimestampId, LogicalPlan slave) throws SqlException {
+    static void validateTimeSeriesTimestamps(int position, int masterTimestampId, LogicalPlan slave, SqlExecutionContext executionContext)
+            throws SqlException {
         validateProvidedTimestamp(slave);
-        if (masterTimestampId < 0) {
-            throw SqlException.$(position, "left side of time series join has no timestamp");
-        }
-        if (slave.getOutput().getTimestampIndex() < 0) {
-            throw SqlException.$(position, "right side of time series join has no timestamp");
+        if (masterTimestampId < 0 || slave.getOutput().getTimestampIndex() < 0) {
+            throw LogicalPlans.missingTimestamp(masterTimestampId < 0 ? "left" : "right", position, executionContext.getQueryEngine());
         }
     }
 

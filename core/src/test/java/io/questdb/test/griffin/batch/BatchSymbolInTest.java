@@ -27,6 +27,7 @@ package io.questdb.test.griffin.batch;
 import io.questdb.cairo.AbstractRecordCursorFactory;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.IndexType;
 import io.questdb.cairo.TableColumnMetadata;
@@ -43,14 +44,17 @@ import io.questdb.griffin.batch.BatchSource;
 import io.questdb.griffin.batch.BatchSourceProvider;
 import io.questdb.griffin.batch.BatchView;
 import io.questdb.griffin.batch.ColumnBuffer;
-import io.questdb.griffin.batch.ExplainNode;
+import io.questdb.griffin.batch.plan.ExplainNode;
 import io.questdb.griffin.batch.ResultBatch;
 import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.griffin.engine.functions.constants.IntConstant;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import io.questdb.std.str.StringSink;
+import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.TestUtils;
 import io.questdb.test.tools.TestUtils.CursorFunctionFactory;
 import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
@@ -73,6 +77,107 @@ public class BatchSymbolInTest extends AbstractCairoTest {
     private static final boolean[] CHANGING_LATE = {false, false, true, true, false, true, false, false, true};
 
     @Test
+    public void testLookupsAreOncePerDictionary() throws Exception {
+        // wherever a query compares a SYMBOL column with values that no row changes, it asks the dictionary for the key of
+        // each once: three batches bring one dictionary and a fourth adds a value to it. NULL needs no lookup, and neither
+        // does a list of more values than the comparisons of all keys take
+        assertMemoryLeak(() -> {
+            final DictionaryStep same = dictionary -> dictionary.values = new String[]{"first", "late"};
+            final DictionaryStep[] steps = {same, same, same, dictionary -> dictionary.values = new String[]{"first", "late", "third"}};
+            final StringBuilder longList = new StringBuilder("'late'");
+            for (int i = 0; i < 99; i++) {
+                longList.append(", 'none").append(i).append('\'');
+            }
+            final Object[][] cases = {
+                    // the query, the number it returns, the lookups in each of the two dictionaries
+                    {"SELECT count() FROM changing_symbols() WHERE sym = 'late'", 4, 1},
+                    {"SELECT count() FROM changing_symbols() WHERE 'late' <> sym", 5, 1},
+                    {"SELECT count() FROM changing_symbols() WHERE sym = 'none'", 0, 1},
+                    {"SELECT count() FROM changing_symbols() WHERE sym <> 'none'", 9, 1},
+                    {"SELECT count() FROM changing_symbols() WHERE sym = 'f'", 0, 1},
+                    {"SELECT count() FROM changing_symbols() WHERE sym = 'late'::VARCHAR", 4, 1},
+                    {"SELECT count() FROM changing_symbols() WHERE sym = NULL", 0, 0},
+                    {"SELECT count() FROM changing_symbols() WHERE sym IN ('late', 'third', 'none')", 5, 3},
+                    {"SELECT count() FROM changing_symbols() WHERE sym NOT IN ('late', NULL)", 5, 1},
+                    {"SELECT count() FROM changing_symbols() WHERE sym = 'late' OR sym = 'third'", 5, 2},
+                    {"SELECT count() FROM changing_symbols() WHERE sym = $1 OR sym = $2", 5, 2},
+                    {"SELECT count() FROM changing_symbols() WHERE sym IN ($1, 'first')", 8, 2},
+                    {"SELECT count() FROM changing_symbols() WHERE sym IN (SELECT 'third'::SYMBOL FROM long_sequence(1))", 1, 1},
+                    {"SELECT count() FROM changing_symbols() WHERE sym = (SELECT 'third' FROM long_sequence(1))", 1, 1},
+                    {"SELECT sum(CASE WHEN sym = 'late' THEN 1 WHEN sym IN ('third', 'none') THEN 10 ELSE 100 END) FROM changing_symbols()", 414, 3},
+                    {"SELECT count() FILTER (WHERE sym IN ('first', 'third')) FROM changing_symbols()", 5, 2},
+                    {"SELECT count() FROM changing_symbols() WHERE sym IN (" + longList + ")", 4, 0},
+                    {"SELECT count() FROM changing_symbols() WHERE sym NOT IN (" + longList + ")", 5, 0},
+            };
+            final Dictionary dictionary = new Dictionary();
+            withChangingSymbols(dictionary, steps, () -> {
+                bindVariableService.clear();
+                bindVariableService.setStr(0, "late");
+                bindVariableService.setVarchar(1, new Utf8String("third"));
+                for (Object[] row : cases) {
+                    final String sql = (String) row[0];
+                    dictionary.lookups = 0;
+                    TestUtils.assertEquals(sql, row[1] + "\n", rows(sql));
+                    Assert.assertEquals(sql, 2 * (int) row[2], dictionary.lookups);
+                }
+                bindVariableService.clear();
+            });
+        });
+    }
+
+    @Test
+    public void testLookupsFollowTheSymbolsOfATable() throws Exception {
+        // a factory that runs again finds the symbols that a WAL transaction added, a truncated table under new keys, and
+        // each branch of a UNION with the keys of its own table
+        assertMemoryLeak(() -> {
+            for (String wal : new String[]{"WAL", "BYPASS WAL"}) {
+                execute("CREATE TABLE t (id LONG, s SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY " + wal);
+                execute("CREATE TABLE u (id LONG, s SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY " + wal);
+                execute("INSERT INTO t SELECT x, CASE x % 4 WHEN 0 THEN NULL WHEN 1 THEN 'one' ELSE 'two' END, (x * 60_000_000)::TIMESTAMP FROM long_sequence(3_000)");
+                execute("INSERT INTO u SELECT x, CASE x % 3 WHEN 0 THEN 'two' WHEN 1 THEN 'new' ELSE 'one' END, (x * 60_000_000)::TIMESTAMP FROM long_sequence(3_000)");
+                drainWalQueue();
+                final String both = "(SELECT id, s FROM t UNION ALL SELECT id + 10_000 id, s FROM u)";
+                final ObjList<String> queries = new ObjList<>();
+                for (String condition : new String[]{"s = 'new'", "s <> 'new'", "s IN ('new', 'two')", "s NOT IN ('new', 'two', NULL)", "s = NULL", "s IN ($1, 'x')", "s <> $1"}) {
+                    queries.add("SELECT id, s FROM t WHERE " + condition + " ORDER BY id");
+                    queries.add("SELECT id, s FROM " + both + " WHERE " + condition + " ORDER BY id");
+                    queries.add("SELECT id % 7 k, sum(CASE WHEN " + condition + " THEN id END) a, count() FILTER (WHERE " + condition + ") b FROM " + both + " ORDER BY k");
+                }
+                bindVariableService.clear();
+                bindVariableService.setStr(0, "new");
+                final ObjList<RecordCursorFactory> factories = new ObjList<>();
+                final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+                try {
+                    sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+                    for (int i = 0, n = queries.size(); i < n; i++) {
+                        factories.add(select(queries.getQuick(i)));
+                    }
+                    assertLegacyRows(queries, factories);
+                    execute("INSERT INTO t SELECT x + 3_000, CASE x % 3 WHEN 0 THEN NULL WHEN 1 THEN 'new' ELSE 'two' END, ((x + 3_000) * 60_000_000)::TIMESTAMP FROM long_sequence(3_000)");
+                    drainWalQueue();
+                    assertLegacyRows(queries, factories);
+                    bindVariableService.setStr(0, "one");
+                    assertLegacyRows(queries, factories);
+                    bindVariableService.setStr(0, null);
+                    assertLegacyRows(queries, factories);
+                    bindVariableService.setStr(0, "new");
+                    execute("TRUNCATE TABLE t");
+                    execute("INSERT INTO t SELECT x, CASE x % 3 WHEN 0 THEN 'new' WHEN 1 THEN 'two' ELSE 'one' END, (x * 60_000_000)::TIMESTAMP FROM long_sequence(3_000)");
+                    drainWalQueue();
+                    assertLegacyRows(queries, factories);
+                } finally {
+                    sqlExecutionContext.setQueryEngine(previousEngine);
+                    bindVariableService.clear();
+                    Misc.freeObjList(factories);
+                }
+                execute("DROP TABLE t");
+                execute("DROP TABLE u");
+                drainWalQueue();
+            }
+        });
+    }
+
+    @Test
     public void testMutableDictionaryKeepsMembershipByValue() throws Exception {
         assertMemoryLeak(() -> {
             final GenericRecordMetadata metadata = new GenericRecordMetadata();
@@ -90,6 +195,7 @@ public class BatchSymbolInTest extends AbstractCairoTest {
                     return new CursorFunction(new ChangingSymbols(metadata, new Dictionary(), CHANGING_STEPS));
                 }
             })));
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             try (var factory = select("select sym in ('late', 'other') from changing_symbols()");
                  var cursor = factory.getCursor(sqlExecutionContext)) {
@@ -102,7 +208,7 @@ public class BatchSymbolInTest extends AbstractCairoTest {
                 Assert.assertFalse(result.ensureRows());
             } finally {
                 factories.remove("changing_symbols");
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
         });
     }
@@ -191,6 +297,36 @@ public class BatchSymbolInTest extends AbstractCairoTest {
         }
     }
 
+    /** Expects the rows of legacy from each of {@code factories}, whose queries are {@code queries}. */
+    private static void assertLegacyRows(ObjList<String> queries, ObjList<RecordCursorFactory> factories) throws Exception {
+        for (int i = 0, n = queries.size(); i < n; i++) {
+            final String sql = queries.getQuick(i);
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+            final String expected;
+            try {
+                expected = rows(sql);
+            } finally {
+                sqlExecutionContext.setQueryEngine(previousEngine);
+            }
+            TestUtils.assertEquals(sql, expected, rows(factories.getQuick(i)));
+        }
+    }
+
+    private static String rows(String sql) throws Exception {
+        try (RecordCursorFactory factory = select(sql)) {
+            return rows(factory);
+        }
+    }
+
+    private static String rows(RecordCursorFactory factory) throws Exception {
+        final StringSink rows = new StringSink();
+        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+            CursorPrinter.println(cursor, factory.getMetadata(), rows, false, false);
+        }
+        return rows.toString();
+    }
+
     private static void withChangingSymbols(Dictionary dictionary, DictionaryStep[] steps, ChangingSymbolsUse use) throws Exception {
         final GenericRecordMetadata metadata = new GenericRecordMetadata();
         metadata.add(new TableColumnMetadata("sym", ColumnType.SYMBOL, IndexType.NONE, 0, true, null));
@@ -207,12 +343,13 @@ public class BatchSymbolInTest extends AbstractCairoTest {
                 return new CursorFunction(new ChangingSymbols(metadata, dictionary, steps));
             }
         })));
+        final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
         sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
         try {
             use.run();
         } finally {
             factories.remove("changing_symbols");
-            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+            sqlExecutionContext.setQueryEngine(previousEngine);
         }
     }
 

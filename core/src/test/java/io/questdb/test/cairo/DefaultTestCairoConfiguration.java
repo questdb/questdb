@@ -28,6 +28,7 @@ import io.questdb.Metrics;
 import io.questdb.cairo.CommitMode;
 import io.questdb.cairo.read.ColumnReadMode;
 import io.questdb.cairo.DefaultCairoConfiguration;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.std.FilesFacade;
 import io.questdb.test.std.TestFilesFacadeImpl;
 import org.jetbrains.annotations.NotNull;
@@ -49,6 +50,11 @@ public class DefaultTestCairoConfiguration extends DefaultCairoConfiguration {
     @Override
     public int getCommitMode() {
         return CommitMode.fromString(Overrides.getTestCommitMode());
+    }
+
+    @Override
+    public QueryEngine getSqlQueryEngine() {
+        return Overrides.getTestQueryEngine();
     }
 
     private final Metrics metrics = Metrics.ENABLED;

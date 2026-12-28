@@ -1,0 +1,676 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+
+//! The texts among the columns of a key: their part in its hash, and their comparison.
+//!
+//! # Hash
+//!
+//! A text becomes two words, and these one of the words of its key, see [`crate::kernel::hash`]:
+//! `first ^ fold_word(0, second)`. A text of up to 4 bytes lies in its view, so that no loop
+//! follows its address. The head of the view, its length and its first 4 bytes, tells it from
+//! all others, NULL included:
+//!
+//! ```text
+//! bytes    first                                       second
+//! 0..=4    head                                        0
+//! 5..=8    head ^ the last 4 bytes * M2                0
+//! 9..=16   head ^ the bytes 4..8 * M2                  the last 8 bytes
+//! 17..=32  head ^ word 0 ^ the folded product          the last 8 bytes
+//!          of word 1 and of head ^ word n-2
+//! 33..     head ^ one half of 4 lanes of 64 bits       the other half
+//! ```
+//!
+//! Without `M2`, 1 in 25 of the round numbers up to 65,535,000 shares its hash with another one, as
+//! their lengths and their last digits differ in the same bits. A lane of a longer text takes
+//! every fourth word of it, from stripes of 32 bytes, of which the last one overlaps the one
+//! before.
+//!
+//! The loops write the two words of all texts of a chunk, and vectors join them. The heads give
+//! the shortest and the longest text of the chunk, and these the loop: up to 16 bytes without a
+//! branch, and beyond that with one for each class of lengths that the chunk has. A text has one
+//! hash, whichever loop takes it. Instructions for a text, listed for x86-64 and retired on an Apple
+//! M4 with its cycles, after those of the loops with rapidhash that went before:
+//!
+//! | bytes | AVX2 | M4 | M4 before | cycles | before |
+//! |---|---|---|---|---|---|
+//! | up to 4 | 4.9 | 8.6 | 12.0 | 1.6 | 2.0 |
+//! | 8 | 13.6 | 18.4 | 31.3 | 2.8 | 5.1 |
+//! | 12 | 14.6 | 22.4 | 31.3 | 3.9 | 5.1 |
+//! | 1 to 16 | 27.6 | 32.9 | 43.3 | 5.0 | 7.0 |
+//! | 16 to 25 | 29 | 33.9 | 37.3 | 5.4 | 5.8 |
+//! | 36 | 32.6 | 47.9 | 61.3 | 8.5 | 9.7 |
+//! | 100 | 63 | 87.9 | 135 | 14.9 | 18.4 |
+//! | URLs, 33 to 200 | | 60.8 | 94.0 | 10.6 | 15.4 |
+//!
+//! # Comparison
+//!
+//! Two keys with one hash nearly always are equal, so that the loop runs to the end of a text
+//! without a wrong guess but for its length. With AVX2 a text of 33 to 64 bytes takes 27
+//! instructions, 13 of them for the bytes.
+
+use crate::kernel::expr::equal_bytes;
+use crate::kernel::expr::types::SqlType;
+use crate::kernel::expr::view::{View, KEY_MASK, LEN_MASK};
+use crate::kernel::hash::{fold_mul, fold_word, fold_words, WORD_M0, WORD_M1, WORD_M2};
+use crate::kernel::simd::{dispatch, Simd, SimdTask, Tier, CHUNK};
+use std::hint::select_unpredictable;
+use std::simd::cmp::SimdOrd;
+use std::simd::num::SimdUint;
+use std::simd::{simd_swizzle, u32x8, u64x2, u64x4, u64x8};
+use std::slice;
+
+/// The bytes that a view has of its text.
+const PREFIX_BYTES: usize = 4;
+
+/// What the lanes of a text start with, so that the same words in two of them differ: the digits
+/// of pi after those [`crate::kernel::hash`] uses.
+const LANES: u64x4 = u64x4::from_array([
+    0x082E_FA98_EC4E_6C89,
+    0x4528_21E6_38D0_1377,
+    0xBE54_66CF_34E9_0C6C,
+    0xC0AC_29B7_C97C_50DD,
+]);
+
+/// What a factor of the folded product starts with: `M2` with its sign, which an instruction of
+/// x86-64 holds.
+const FACTOR: u64 = WORD_M2 as i32 as u64;
+
+/// What a loop reads in place of a word that a text is too short for.
+static ZERO: u64 = 0;
+
+/// Adds texts of type `ty` to the hashes of their rows.
+///
+/// # Safety
+/// The views are readable.
+#[inline(always)]
+pub unsafe fn fold(ty: SqlType, words: &mut [u64], values: &[View]) {
+    // SAFETY: forwarded to the caller, in both calls.
+    unsafe {
+        if ty == SqlType::STRING {
+            fold_texts::<1>(words, values);
+        } else {
+            fold_texts::<0>(words, values);
+        }
+    }
+}
+
+/// The word that [`fold`] folds for a VARCHAR.
+///
+/// # Safety
+/// The view is readable.
+#[inline(always)]
+pub unsafe fn word_of(value: &View) -> u64 {
+    // SAFETY: forwarded to the caller.
+    let [first, second] = unsafe { split::<0, 0, { usize::MAX }>(value, value.head() & KEY_MASK) };
+    first ^ fold_word(0, second)
+}
+
+/// [`fold`] for texts of `1 << UNIT` bytes per unit.
+///
+/// # Safety
+/// As for [`fold`].
+#[inline(always)]
+unsafe fn fold_texts<const UNIT: u32>(words: &mut [u64], values: &[View]) {
+    let (mut firsts, mut seconds) = ([0; CHUNK], [0; CHUNK]);
+    for (words, values) in words.chunks_mut(CHUNK).zip(values.chunks(CHUNK)) {
+        let (shortest, longest) = read_heads(values, &mut firsts);
+        let (shortest, longest) = (shortest << UNIT, longest << UNIT);
+        macro_rules! split_from {
+            ($min:literal, $max:expr) => {
+                // SAFETY: the texts have `$min` to `$max` bytes; the rest is forwarded to the
+                // caller.
+                unsafe { split_all::<UNIT, $min, { $max }>(values, &mut firsts, &mut seconds) }
+            };
+        }
+        match (shortest, longest) {
+            (_, ..=4) => (),
+            (5.., ..=8) => split_from!(5, 8),
+            (_, ..=8) => split_from!(0, 8),
+            (9.., ..=16) => split_from!(9, 16),
+            (5.., ..=16) => split_from!(5, 16),
+            (_, ..=16) => split_from!(0, 16),
+            (17.., ..=32) => split_from!(17, 32),
+            (9.., ..=32) => split_from!(9, 32),
+            (33.., ..=64) => split_from!(33, 64),
+            _ => split_from!(0, usize::MAX),
+        }
+        let has_seconds = longest > 8;
+        let (lanes, rest) = words.as_chunks_mut::<8>();
+        let whole = 8 * lanes.len();
+        let texts = lanes.iter_mut().zip(firsts.as_chunks::<8>().0);
+        if has_seconds {
+            for ((words, first), second) in texts.zip(seconds.as_chunks::<8>().0) {
+                let second = fold_words(u64x8::splat(0), u64x8::from_array(*second));
+                let text = u64x8::from_array(*first) ^ second;
+                *words = fold_words(u64x8::from_array(*words), text).to_array();
+            }
+        } else {
+            for (words, first) in texts {
+                let text = u64x8::from_array(*first);
+                *words = fold_words(u64x8::from_array(*words), text).to_array();
+            }
+        }
+        let texts = firsts.iter().zip(&seconds).skip(whole);
+        for (word, (first, &second)) in rest.iter_mut().zip(texts) {
+            let second = if has_seconds { fold_word(0, second) } else { 0 };
+            *word = fold_word(*word, first ^ second);
+        }
+    }
+}
+
+/// Writes what the head of each of at most [`CHUNK`] views says of its key to `heads`, and
+/// returns the units of the shortest and of the longest text.
+#[inline(always)]
+fn read_heads(values: &[View], heads: &mut [u64; CHUNK]) -> (usize, usize) {
+    let (mut shortest, mut longest) = (u32x8::splat(u32::MAX), u32x8::splat(0));
+    let (whole, rest) = values.as_chunks::<8>();
+    let (lanes, _) = heads.as_chunks_mut::<8>();
+    for (values, heads) in whole.iter().zip(lanes) {
+        const { assert!(size_of::<[View; 8]>() == size_of::<[u64x8; 2]>()) };
+        // SAFETY: a view is a head and an address, two words.
+        let [low, high] = unsafe { (&raw const *values).cast::<[u64x8; 2]>().read_unaligned() };
+        let (head, _) = low.deinterleave(high);
+        *heads = (head & u64x8::splat(KEY_MASK)).to_array();
+        // SSE2 and AVX2 lack the smaller of two words of 64 bits
+        let len = (head & u64x8::splat(LEN_MASK)).cast();
+        shortest = shortest.simd_min(len);
+        longest = longest.simd_max(len);
+    }
+    let (mut shortest, mut longest) = (shortest.reduce_min(), longest.reduce_max());
+    let heads = heads.get_mut(whole.len() * 8..).unwrap_or_default();
+    for (value, head) in rest.iter().zip(heads) {
+        *head = value.head() & KEY_MASK;
+        shortest = shortest.min(value.len() as u32);
+        longest = longest.max(value.len() as u32);
+    }
+    (shortest as usize, longest as usize)
+}
+
+/// Writes the two words of texts of `MIN` to `MAX` bytes. `firsts` has their heads, and no one
+/// reads `seconds` of texts of up to 8 bytes.
+///
+/// # Safety
+/// As for [`split`].
+#[inline(always)]
+unsafe fn split_all<const UNIT: u32, const MIN: usize, const MAX: usize>(
+    values: &[View],
+    firsts: &mut [u64; CHUNK],
+    seconds: &mut [u64; CHUNK],
+) {
+    for ((value, first), second) in values.iter().zip(firsts).zip(seconds) {
+        // SAFETY: forwarded to the caller.
+        let words = unsafe { split::<UNIT, MIN, MAX>(value, *first) };
+        *first = words[0];
+        if MAX > 8 {
+            *second = words[1];
+        }
+    }
+}
+
+/// The two words of a text of `1 << UNIT` bytes per unit whose view has `head`.
+///
+/// # Safety
+/// The view is readable, and the text has `MIN` to `MAX` bytes.
+#[inline(always)]
+unsafe fn split<const UNIT: u32, const MIN: usize, const MAX: usize>(
+    value: &View,
+    head: u64,
+) -> [u64; 2] {
+    let len = ((head & LEN_MASK) as usize) << UNIT;
+    let text = value.address() as *const u8;
+    // SAFETY: each read is one of `size_of::<T>()` bytes inside of a text that has them.
+    let word = |at: usize| unsafe { text.add(at).cast::<u64>().read_unaligned() };
+    let stripe = |at: usize| unsafe { text.add(at).cast::<u64x4>().read_unaligned() };
+    let spread = |half: *const u8| {
+        // SAFETY: as above, or `half` is that of a zero.
+        let half = unsafe { half.cast::<u32>().read_unaligned() };
+        half.wrapping_mul(WORD_M2) as u64
+    };
+    if MAX <= 16 {
+        // no branch: a shorter text reads zeros
+        let zero = (&raw const ZERO).cast::<u8>();
+        let at = if MIN > 8 {
+            4
+        } else {
+            select_unpredictable(len > 8, 4, len.wrapping_sub(4))
+        };
+        let mut half = text.wrapping_add(at);
+        if MIN <= PREFIX_BYTES {
+            half = select_unpredictable(len > PREFIX_BYTES, half, zero);
+        }
+        let mut last = text.wrapping_add(len).wrapping_sub(8);
+        if MIN <= 8 {
+            last = select_unpredictable(len > 8, last, zero);
+        }
+        // SAFETY: the last 8 bytes of a text that has them, or the zero.
+        let last = unsafe { last.cast::<u64>().read_unaligned() };
+        return [head ^ spread(half), last];
+    }
+    if MIN <= 16 && len <= 16 {
+        return if MIN <= PREFIX_BYTES && len <= PREFIX_BYTES {
+            [head, 0]
+        } else if MIN <= 8 && len <= 8 {
+            [head ^ spread(text.wrapping_add(len - 4)), 0]
+        } else {
+            [head ^ spread(text.wrapping_add(4)), word(len - 8)]
+        };
+    }
+    if MAX <= 32 || MIN <= 32 && len <= 32 {
+        // a factor of 0 would hide the other one: no valid text has these words
+        let middle = fold_mul(word(8) ^ FACTOR, word(len - 16) ^ head);
+        return [head ^ word(0) ^ middle, word(len - 8)];
+    }
+    let mut lanes = mix(LANES ^ stripe(0));
+    if MAX > 64 {
+        let mut at = 32;
+        while at < len - 32 {
+            lanes = mix(lanes ^ stripe(at));
+            at += 32;
+        }
+    }
+    lanes = mix(lanes ^ stripe(len - 32));
+    let low = simd_swizzle!(lanes, [0, 1]);
+    // turned, as the lanes of a text that changes in two places could cancel each other out
+    let high = simd_swizzle!(lanes, [2, 3]);
+    let half = u64x2::splat(32);
+    let [first, second] = (low ^ (high << half | high >> half)).to_array();
+    [head ^ first, second]
+}
+
+/// A round of the hash of a long text. The product of the high half of a lane goes to another
+/// one, which costs no more than to turn it, and an addition where the other needs two steps on
+/// ARM.
+#[inline(always)]
+fn mix(lanes: u64x4) -> u64x4 {
+    let low = (lanes & u64x4::splat(u32::MAX as u64)) * u64x4::splat(WORD_M0 as u64);
+    let high = (lanes >> u64x4::splat(32)) * u64x4::splat(WORD_M1 as u64);
+    low + simd_swizzle!(high, [2, 3, 0, 1])
+}
+
+/// Clears `is_equal` for each of `values`, views of type `ty`, whose text is not the one in the
+/// view at `offset` of the row at the same place of `rows`; NULL equals NULL.
+///
+/// # Safety
+/// The views and their texts are readable.
+pub unsafe fn compare(
+    tier: Tier,
+    ty: SqlType,
+    values: impl Iterator<Item = *const View>,
+    rows: &[u64],
+    offset: usize,
+    is_equal: &mut [bool],
+) {
+    if ty == SqlType::STRING {
+        dispatch(tier, Compare::<_, 1> { values, rows, offset, is_equal });
+    } else {
+        dispatch(tier, Compare::<_, 0> { values, rows, offset, is_equal });
+    }
+}
+
+/// [`compare`] for texts of `1 << UNIT` bytes per unit.
+struct Compare<'a, V, const UNIT: u32> {
+    values: V,
+    rows: &'a [u64],
+    offset: usize,
+    is_equal: &'a mut [bool],
+}
+
+impl<V: Iterator<Item = *const View>, const UNIT: u32> SimdTask for Compare<'_, V, UNIT> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) {
+        let Self { values, rows, offset, is_equal } = self;
+        for ((value, &row), is_equal) in values.zip(rows).zip(is_equal) {
+            let other = (row as usize + offset) as *const View;
+            // SAFETY: the caller of `compare` vouches for the views,
+            let (value, other) = unsafe { (value.read_unaligned(), other.read_unaligned()) };
+            let has_same_head = (value.head() ^ other.head()) & KEY_MASK == 0;
+            let len = value.len() << UNIT;
+            let is_same = has_same_head && {
+                len <= PREFIX_BYTES || {
+                    let bytes = |view: View| {
+                        // SAFETY: and for their texts, which have one length.
+                        unsafe { slice::from_raw_parts(view.address() as *const u8, len) }
+                    };
+                    equal_bytes(bytes(value), bytes(other))
+                }
+            };
+            if !is_same {
+                *is_equal = false;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernel::expr::view::{Encoding, Utf16, Utf8};
+    use crate::kernel::hash::{finish_columns, COLUMNS_SEED};
+    use crate::kernel::simd::Isa;
+    use crate::kernel::test_seed;
+    use crate::kernel::text_words::tests::assert_texts_spread;
+    use rand::rngs::StdRng;
+    use rand::{RngExt, SeedableRng};
+    use std::collections::HashSet;
+    use std::mem::offset_of;
+    use std::ops::RangeInclusive;
+
+    fn tiers() -> impl Iterator<Item = Tier> {
+        let tiers = Isa::ALL.iter().filter(|isa| isa.is_supported());
+        tiers.map(|&isa| Tier::new(isa).unwrap())
+    }
+
+    struct Fold<'a>(SqlType, &'a mut [u64], &'a [View]);
+
+    impl SimdTask for Fold<'_> {
+        type Output = ();
+
+        #[inline(always)]
+        fn run<S: Simd>(self, _simd: S) {
+            // SAFETY: the texts live to the end of the test.
+            unsafe { fold(self.0, self.1, self.2) }
+        }
+    }
+
+    /// A row with a key behind a word.
+    #[repr(C)]
+    struct Row(u64, View);
+
+    /// Texts of units that `unit` makes of a number, in memory of their own.
+    struct Texts<E: Encoding>(Vec<Option<Vec<E::Unit>>>);
+
+    impl<E: Encoding> Texts<E> {
+        /// As many texts as a loop of whole chunks and a rest need, of `lens` units, or of
+        /// fewer or more one time in 400. Many are equal, or nearly.
+        fn random(rng: &mut StdRng, lens: RangeInclusive<usize>, unit: fn(u8) -> E::Unit) -> Self {
+            let mut texts: Vec<Option<Vec<E::Unit>>> = vec![None, Some(vec![])];
+            while texts.len() < 2 * CHUNK + 9 {
+                let lens = if rng.random_range(0..400) == 0 {
+                    0..=80
+                } else {
+                    lens.clone()
+                };
+                let len = rng.random_range(lens);
+                let mut text: Vec<_> = (0..len as u8).map(unit).collect();
+                if let Some(at) = rng.random_range(0..2 * len + 1).checked_sub(len + 1) {
+                    text[at] = unit(b'x'.wrapping_add(at as u8));
+                }
+                texts.push(Some(text));
+            }
+            texts.rotate_left(rng.random_range(0..2));
+            Self(texts)
+        }
+
+        fn views(&self, rng: &mut StdRng) -> Vec<View> {
+            let view = |text: &Option<Vec<E::Unit>>| match text {
+                None => View::NULL,
+                // a text need not know that it is ASCII
+                Some(text) => {
+                    let is_ascii = E::is_ascii(text) && rng.random();
+                    View::text::<E>(text, is_ascii).unwrap()
+                }
+            };
+            self.0.iter().map(view).collect()
+        }
+    }
+
+    fn check<E: Encoding>(unit: fn(u8) -> E::Unit) {
+        let mut rng = StdRng::seed_from_u64(test_seed());
+        for lens in [
+            0..=2,
+            0..=4,
+            1..=8,
+            4..=8,
+            8..=16,
+            3..=16,
+            8..=32,
+            16..=64,
+            17..=32,
+            33..=64,
+            5..=20,
+            1..=70,
+            60..=250,
+        ] {
+            let texts = Texts::<E>::random(&mut rng, lens.clone(), unit);
+            let views = texts.views(&mut rng);
+            for tier in tiers() {
+                let hash = |views: &[View]| {
+                    let mut words = vec![COLUMNS_SEED; views.len()];
+                    dispatch(tier, Fold(E::TYPE, &mut words, views));
+                    words
+                };
+                let together = hash(&views);
+                for (row, view) in views.iter().enumerate() {
+                    let alone = hash(&[*view])[0];
+                    assert_eq!(together[row], alone, "{} {lens:?} {row}", tier.isa().name());
+                    if E::TYPE == SqlType::VARCHAR {
+                        // SAFETY: the text lives.
+                        let word = unsafe { word_of(view) };
+                        assert_eq!(alone, fold_word(COLUMNS_SEED, word), "{lens:?} {row}");
+                    }
+                }
+                // NULL is another key than the empty text
+                let found = |text: &Option<Vec<E::Unit>>| {
+                    together[texts.0.iter().position(|it| it == text).unwrap()]
+                };
+                assert_ne!(found(&None), found(&Some(vec![])));
+            }
+
+            // each row against one of the others, most of the time an equal one
+            let others = Texts::<E>(texts.0.clone());
+            let stored: Vec<_> = others
+                .views(&mut rng)
+                .into_iter()
+                .map(|view| Row(7, view))
+                .collect();
+            let at: Vec<u32> = (0..views.len() as u32)
+                .filter(|_| rng.random_range(0..9) > 0)
+                .collect();
+            let picked: Vec<usize> = at
+                .iter()
+                .map(|&at| match rng.random_range(0..3) {
+                    0 => rng.random_range(0..stored.len()),
+                    _ => at as usize,
+                })
+                .collect();
+            let rows: Vec<_> = picked
+                .iter()
+                .map(|&row| &raw const stored[row] as u64)
+                .collect();
+            let mut is_equal: Vec<bool> = at.iter().map(|_| rng.random_range(0..9) > 0).collect();
+            let expected: Vec<bool> = at
+                .iter()
+                .zip(&picked)
+                .zip(&is_equal)
+                .map(|((&at, &row), &is_equal)| is_equal && texts.0[at as usize] == others.0[row])
+                .collect();
+            let before = is_equal.clone();
+            for tier in tiers() {
+                is_equal.copy_from_slice(&before);
+                let values = at.iter().map(|&at| &raw const views[at as usize]);
+                // SAFETY: the views lie behind a word in each row, and the texts live.
+                unsafe {
+                    compare(
+                        tier,
+                        E::TYPE,
+                        values,
+                        &rows,
+                        offset_of!(Row, 1),
+                        &mut is_equal,
+                    )
+                };
+                assert_eq!(is_equal, expected, "{} {lens:?}", tier.isa().name());
+            }
+        }
+    }
+
+    #[test]
+    fn a_text_is_the_same_key_whatever_texts_lie_around_it() {
+        check::<Utf8>(|at| b'a' + at % 26);
+        check::<Utf16>(|at| [b'a' + at % 26, at / 50]);
+    }
+
+    /// What [`compare`] says of `text` and each of `others`, the same in every tier.
+    fn equals<E: Encoding>(text: &[E::Unit], others: &[Option<Vec<E::Unit>>]) -> Vec<bool> {
+        let views = vec![View::text::<E>(text, true).unwrap(); others.len()];
+        let row = |other: &Option<Vec<E::Unit>>| {
+            let view = other.as_ref().map(|it| View::text::<E>(it, false));
+            Row(1, view.map_or(View::NULL, Result::unwrap))
+        };
+        let stored: Vec<_> = others.iter().map(row).collect();
+        let rows: Vec<_> = stored.iter().map(|row| &raw const *row as u64).collect();
+        let answers: Vec<_> = tiers()
+            .map(|tier| {
+                let mut is_equal = vec![true; others.len()];
+                let values = views.iter().map(|view| &raw const *view);
+                // SAFETY: the views lie behind a word in each row, and the texts live.
+                unsafe {
+                    compare(
+                        tier,
+                        E::TYPE,
+                        values,
+                        &rows,
+                        offset_of!(Row, 1),
+                        &mut is_equal,
+                    )
+                };
+                is_equal
+            })
+            .collect();
+        assert!(answers.iter().all(|it| *it == answers[0]));
+        answers[0].clone()
+    }
+
+    fn check_differences<E: Encoding>(unit: fn(u8) -> E::Unit, flip: fn(E::Unit, u8) -> E::Unit) {
+        for len in (0..=140).chain([255]) {
+            let text: Vec<_> = (0..len as u8).map(unit).collect();
+            let mut others = vec![Some(text.clone())];
+            for at in 0..len {
+                for bit in 0..8 * size_of::<E::Unit>() as u8 {
+                    if at < 20 || at + 20 > len || bit == at as u8 % 8 {
+                        let mut other = text.clone();
+                        other[at] = flip(other[at], bit);
+                        others.push(Some(other));
+                    }
+                }
+            }
+            others.push(None);
+            let mut longer = text.clone();
+            longer.push(unit(0));
+            others.push(Some(longer));
+            for shorter in [0, 1, 2, 4, len.saturating_sub(1)] {
+                if shorter < len {
+                    others.push(Some(text[..shorter].to_vec()));
+                }
+            }
+            let is_equal = equals::<E>(&text, &others);
+            let expected: Vec<_> = (0..others.len()).map(|at| at == 0).collect();
+            assert_eq!(is_equal, expected, "{len}");
+        }
+    }
+
+    #[test]
+    fn a_text_equals_none_that_differs_in_one_bit_or_in_length() {
+        check_differences::<Utf8>(|at| b'a' + at % 26, |unit, bit| unit ^ 1 << bit);
+        check_differences::<Utf16>(
+            |at| [b'a' + at % 26, at / 50],
+            |[low, high], bit| match bit {
+                0..8 => [low ^ 1 << bit, high],
+                _ => [low, high ^ 1 << (bit - 8)],
+            },
+        );
+    }
+
+    #[test]
+    fn compare_reads_no_further_than_the_shortest_list() {
+        let texts = ["abcdefghij", "abcdefghiX"];
+        let view = |at: usize| View::text::<Utf8>(texts[at % 2].as_bytes(), true).unwrap();
+        let stored: Vec<_> = (0..20).map(|at| Row(3, view(at))).collect();
+        let rows: Vec<_> = stored.iter().map(|row| &raw const *row as u64).collect();
+        let value = view(0);
+        for (values, rows_len, len) in [(20, 13, 20), (20, 20, 12), (14, 20, 20), (15, 0, 15)] {
+            let mut is_equal = vec![true; len];
+            let values_of = std::iter::repeat_n(&raw const value, values);
+            let (rows, offset) = (&rows[..rows_len], offset_of!(Row, 1));
+            // SAFETY: the views lie behind a word in each row, and the texts live.
+            unsafe {
+                compare(
+                    Tier::detect(),
+                    Utf8::TYPE,
+                    values_of,
+                    rows,
+                    offset,
+                    &mut is_equal,
+                )
+            };
+            let compared = values.min(rows_len).min(len);
+            for (at, &is_equal) in is_equal.iter().enumerate() {
+                assert_eq!(is_equal, at >= compared || at % 2 == 0, "{at}");
+            }
+        }
+    }
+
+    /// The hash of a key of one text, whose bytes `text` holds, of units of `unit` bytes.
+    fn hash_of(text: &[u8], unit: usize) -> u64 {
+        let mut words = [COLUMNS_SEED];
+        let view = if unit == 1 {
+            View::text::<Utf8>(text, false)
+        } else {
+            View::text::<Utf16>(text.as_chunks().0, false)
+        };
+        let ty = if unit == 1 { Utf8::TYPE } else { Utf16::TYPE };
+        // SAFETY: the text lives.
+        unsafe { fold(ty, &mut words, &[view.unwrap()]) };
+        finish_columns(words[0])
+    }
+
+    #[test]
+    fn like_texts_spread() {
+        assert_texts_spread(hash_of);
+    }
+
+    #[test]
+    fn every_bit_and_the_length_count() {
+        for (unit, letters) in [(1, vec![b'a']), (2, vec![b'a', 0])] {
+            let mut hashes = HashSet::new();
+            let mut count = 0;
+            for len in (0..=140).step_by(unit) {
+                let mut text: Vec<_> = (0..len).map(|at| letters[at % unit]).collect();
+                for bit in 0..=8 * len {
+                    if let Some(byte) = text.get_mut(bit / 8) {
+                        *byte ^= 1 << (bit % 8);
+                    }
+                    hashes.insert(hash_of(&text, unit));
+                    count += 1;
+                    if let Some(byte) = text.get_mut(bit / 8) {
+                        *byte ^= 1 << (bit % 8);
+                    }
+                }
+            }
+            assert_eq!(hashes.len(), count, "{unit}");
+        }
+    }
+}

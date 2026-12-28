@@ -24,8 +24,9 @@
 
 package io.questdb.griffin.batch;
 
-import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.griffin.batch.scan.RowFetch;
 import io.questdb.std.MemoryTracker;
+import io.questdb.std.Numbers;
 import org.jetbrains.annotations.Nullable;
 
 /**
@@ -33,70 +34,81 @@ import org.jetbrains.annotations.Nullable;
  * query's memory limit: the share of a batch of the query's drivers, or an eighth of the limit where no driver writes
  * batches, see {@link QueryBudget#getBatchByteLimit}. A batch takes the bytes of the values its output holds and the
  * memory the read-back that published them keeps for the batches after it, see {@link RowFetch#getHeldBytes}; the next
- * batch takes the rows that fit the share at the bytes a row of the last one took. Without a limit, or without a
- * tracker, every batch takes the plan's batch row count.
+ * batch takes the rows that fit the share at the bytes a row of the last one took, or an eighth of the memory that is
+ * left where that is less, as the consumer holds some batches while the operator, which works in memory as well, writes
+ * the next. Without a limit, or without a tracker, every batch takes the plan's batch row count.
  */
-final class EmittedBatches {
+public final class EmittedBatches {
+    // the rows of the batch at hand, or 0 before it began
+    private int batchRows;
     private long peakBytes;
+    // the bytes of a row, 0 while nothing tells
+    private long rowBytes;
     private int rows = BatchRuntime.BATCH_ROW_COUNT;
     // charges the memory of the open execution, or null
     private @Nullable MemoryTracker tracker;
 
     /**
-     * The bytes the values of the {@code rowCount} rows of {@code view} take in the columns from {@code offset} on, of the
-     * types {@code metadata} gives, that {@code retained} locates, every one where it is null, but for the native pages a
-     * column maps, see {@link BatchCopier#copyBytes}.
-     */
-    static long valueBytes(BatchView view, int offset, RecordMetadata metadata, int rowCount, @Nullable RetainedRows retained) {
-        long bytes = 0;
-        for (int c = 0, n = metadata.getColumnCount(); c < n; c++) {
-            final ColumnView column = view.getColumn(offset + c);
-            if ((retained == null || retained.isLocated(c)) && !column.isNativePage()) {
-                bytes += BatchCopier.copyBytes(column, metadata.getColumnType(c), 0, rowCount);
-            }
-        }
-        return bytes;
-    }
-
-    /**
      * The most bytes a batch of the execution took, with the memory its read-back kept.
      */
-    long getPeakBytes() {
+    public long getPeakBytes() {
         return peakBytes;
     }
 
     /**
-     * The rows of the next batch.
+     * Caps the batch size to {@code maxRows} after an out-of-memory retry with a smaller slice.
      */
-    int getRows() {
-        return rows;
+    public void capRows(int maxRows) {
+        final int capped = Math.max(1, maxRows);
+        rows = Math.min(rows, capped);
+        batchRows = capped;
     }
 
     /**
-     * Records the batch of {@code rowCount} rows the operator emitted last, whose values took {@code valueBytes} and
-     * whose read-back keeps {@code heldBytes}, see {@link RowFetch#getHeldBytes}: the next batch takes the rows that fit
-     * the share at the bytes a row of it took.
+     * The rows of the next batch, the same ones until {@link #measure} records it: an operator whose read-back waits comes
+     * back for the batch it began, whatever memory the reads took since.
      */
-    void measure(int rowCount, long valueBytes, long heldBytes) {
+    public int getRows() {
+        if (batchRows == 0) {
+            batchRows = tracker == null ? rows
+                    : Math.min(rows, DriverSegment.batchRows(Math.max(tracker.getAvailableBytes(), 0) / 8, rowBytes));
+        }
+        return batchRows;
+    }
+
+    /**
+     * Records the batch of {@code rowCount} rows the operator emitted last, whose values took {@code valueBytes}. The next
+     * batch takes the rows that fit the share at the bytes a row of it took, with what {@code fetch}, which read its values
+     * or is null, keeps, see {@link RowFetch#getHeldBytes}, and at those of a copy where it told them, see
+     * {@link RowFetch#getRowBytes}.
+     */
+    public void measure(int rowCount, long valueBytes, @Nullable RowFetch fetch) {
         assert rowCount > 0;
-        final long bytes = valueBytes + heldBytes;
+        batchRows = 0;
+        final long bytes = valueBytes + (fetch != null ? fetch.getHeldBytes() : 0);
         peakBytes = Math.max(peakBytes, bytes);
         final long byteLimit = byteLimit();
         if (byteLimit > 0) {
-            rows = DriverSegment.batchRows(byteLimit, (bytes + rowCount - 1) / rowCount);
+            rowBytes = Math.max(Numbers.ceilDiv(bytes, rowCount), fetch != null ? fetch.getRowBytes() : 0);
+            rows = DriverSegment.batchRows(byteLimit, rowBytes);
         }
     }
 
     /**
      * Binds an execution whose memory {@code tracker} charges, or none: its first batch takes the rows that fit the share
-     * at {@code rowBytes} a row, or, where the operator cannot tell the width of its rows, -1, a few rows, which tell it.
+     * at {@code rowBytes} a row, and what {@code fetch}, which reads their values or is null, takes besides, or, where the
+     * operator cannot tell the width of its rows, -1, a few rows, which tell it.
      */
-    void open(@Nullable MemoryTracker tracker, long rowBytes) {
+    public void open(@Nullable MemoryTracker tracker, long rowBytes, @Nullable RowFetch fetch) {
         this.tracker = tracker;
+        if (rowBytes >= 0 && fetch != null) {
+            rowBytes += fetch.getListBytes();
+        }
         final long byteLimit = byteLimit();
+        batchRows = 0;
         peakBytes = 0;
-        rows = byteLimit <= 0 ? BatchRuntime.BATCH_ROW_COUNT
-                : rowBytes >= 0 ? DriverSegment.batchRows(byteLimit, rowBytes) : DriverSegment.FIRST_BATCH_ROWS;
+        this.rowBytes = Math.max(rowBytes, 0);
+        rows = byteLimit <= 0 ? BatchRuntime.BATCH_ROW_COUNT : DriverSegment.firstBatchRows(byteLimit, rowBytes);
     }
 
     /**

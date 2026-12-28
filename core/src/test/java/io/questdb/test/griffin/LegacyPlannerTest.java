@@ -101,6 +101,10 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
+/**
+ * Tests {@code cairo.sql.legacy.planner.enabled=true} fallback and LEGACY planner invariants.
+ * Intentionally LEGACY-only: every test exercises the legacy planner path and its exact legacy plans.
+ */
 public class LegacyPlannerTest extends AbstractCairoTest {
     private static final String LEGACY_PLAN = """
             QUERY PLAN
@@ -133,6 +137,8 @@ public class LegacyPlannerTest extends AbstractCairoTest {
     //   deterministic, so the legacy planner neither streams over them nor accepts them in a materialized view.
     // - IN on SYMBOL, geo_distance_meters and json_extract propagate their arguments' determinism and within-execution
     //   stability.
+    // - today(), tomorrow() and yesterday() report themselves stable within an execution, as today(tz) and now() do on
+    //   master: they read the day of the timestamp that the statement began with.
     // - sleep() reports itself non-deterministic, where master reported it deterministic; the legacy FunctionParser
     //   wraps its CursorFunction in a LegacyCursorFunction, which keeps master's answer.
     private static final String SHARED_FUNCTION_STABILITY = """
@@ -210,6 +216,8 @@ public class LegacyPlannerTest extends AbstractCairoTest {
             griffin.engine.functions.catalogue.SimulateCrashFunctionFactory$SimulateCrashFunction.isNonDeterministic: return true;
             griffin.engine.functions.catalogue.TxIDCurrentFunctionFactory$TxIDCurrentFunction.isNonDeterministic: return true;
             griffin.engine.functions.date.AbstractDayIntervalFunction.isNonDeterministic: return true;
+            griffin.engine.functions.date.AbstractDayIntervalFunction.isStableWithinExecution: return true;
+            griffin.engine.functions.date.AbstractDayIntervalWithTimezoneFunction.isStableWithinExecution: return UnaryFunction.super.isStableWithinExecution();
             griffin.engine.functions.date.NowFunctionFactory$Func.isNonDeterministic: return true;
             griffin.engine.functions.date.NowFunctionFactory$Func.isStableWithinExecution: return true;
             griffin.engine.functions.date.NowNanoFunctionFactory$Func.isNonDeterministic: return true;
@@ -812,6 +820,30 @@ public class LegacyPlannerTest extends AbstractCairoTest {
                             5
                             6
                             """);
+        });
+    }
+
+    @Test
+    public void testDayOfAnotherZoneAtEachReadIsUnstable() throws Exception {
+        assertMemoryLeak(() -> {
+            bindVariableService.setStr("tz", "Asia/Tokyo");
+            try (io.questdb.legacy.griffin.SqlCompiler compiler = LegacyPlannerImpl.getSqlCompiler(engine)) {
+                final FunctionParser parser = new FunctionParser(configuration, engine.getFunctionFactoryCache());
+                for (String day : new String[]{"today", "tomorrow", "yesterday"}) {
+                    for (String zone : new String[]{"'UTC'", ":tz", "rnd_str('UTC', 'Asia/Tokyo')"}) {
+                        final String call = day + '(' + zone + ')';
+                        try (
+                                Function function = parser.parseFunction(
+                                        compiler.testParseExpression(call, QueryModel.FACTORY.newInstance()),
+                                        EmptyRecordMetadata.INSTANCE,
+                                        sqlExecutionContext
+                                )
+                        ) {
+                            Assert.assertEquals(call, !zone.startsWith("rnd_str"), function.isStableWithinExecution());
+                        }
+                    }
+                }
+            }
         });
     }
 

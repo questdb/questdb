@@ -153,6 +153,15 @@ public class ShowCreateTableTest extends AbstractCairoTest {
             execute("create table foo ( ts timestamp, s symbol ) timestamp(ts) partition by year bypass wal;");
             assertQuery("show create table foo")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------------
+                            | Id | Operation     | Table             | Workers |
+                            ----------------------------------------------------
+                            |  0 | Function Scan | show_create_table |       1 |
+                            ----------------------------------------------------
+
+                              0 - of: foo
+                            """)
                     .assertsPlan("show_create_table of: foo\n");
         });
     }

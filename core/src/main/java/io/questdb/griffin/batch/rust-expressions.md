@@ -15,9 +15,8 @@ passes by address. Rust never panics and allocates nothing per row.
   batch evaluates it fails the compilation of the query, see Server functions.
 - **Rust never calls Java.** Java hands it what it needs before a call, and acts
   on what the call returns.
-- **Four things stay outside.** A filter that asmjit compiles for the query runs
-  there; every other filter runs in Rust. An expression that calls a function of
-  the server runs in Java, see Server functions. An expression that a consumer reads
+- **Three things stay outside.** An expression that calls a function of the server
+  runs in Java, see Server functions. An expression that a consumer reads
   row by row, such as a column of a lazy projection or the argument of a window
   function without a batch kernel, is a tree of plain `Function`s, as in the
   LEGACY engine: vectors of one row gain nothing. And so is an expression that
@@ -53,8 +52,8 @@ program bytes              a flat, typed instruction list, see Program
    v
 Program (Rust)             validated, with its compiled state: patterns,
    |                       zone rules, formats, constant sets
-   |  createState per driver; setBind, setBindList and open per execution,
-   |  which renewState ends; a large state goes with its execution
+   |  createState per driver; bind and open per execution, which
+   |  renewState ends; a large state goes with its execution
    v
 State (Rust)               the runtime values of one execution: bind
    |                       variables, now(), the random sequence,
@@ -88,6 +87,7 @@ names  : the operations the instructions name, as length u8 and ASCII
 instrs : name u16      index of the operation in names
          flags u16     the expression's function flags, and NEGATED
          type i32      the type code of the result
+         position i32  where the expression starts in the statement
          arg count u16, immediate count u16
          args u16[]    indexes of earlier instructions
          imms i64[]    the operation's parameters
@@ -172,7 +172,43 @@ value its readers need, as an ascending list of rows or the whole batch:
   and a few light kernels compute them (`BLENDED_WORK` in `eval.rs`), they evaluate
   on every row of the instruction, and each arm replaces the values at its rows by
   mask (`ops/blend.rs`). To list the rows of each arm and to write its values back
-  row by row costs more.
+  row by row costs more. A kernel over decimals of 64 bits counts as light, one over
+  decimals of 128 bits as four, and a value that holds for the execution as nothing.
+
+### Filters
+
+`filter.rs` evaluates the conjuncts of a BOOLEAN root for the rows that those before
+them kept, and appends the rows that pass to a list. It evaluates the instructions
+of the program, so a filter reads the values and raises the errors that its root does.
+
+**The order of the conjuncts** (`adaptive.rs`) starts as the query writes it. Each
+driver times one conjunct of a batch now and then, works out from the times which two
+neighbours would take less in the other order, and has them change places. They change
+back when they do no better. A conjunct that can fail or that draws random values keeps
+its place among the others and lets none pass it, so no other row fails and every row
+draws the same values. Once no change promises a gain the clock rests, longer each
+time.
+
+**Conjuncts on Parquet dictionaries** (`parquet_read/dictionary_filter.rs`). Before a
+driver decodes a Parquet morsel, it tests the conjuncts that read one column, and whose
+column has a dictionary in the row group, once per entry of the dictionary:
+- *Rows.* A vector loop looks the encoded indexes of the rows up in the set of the
+  entries that pass, without a value of the column. A page whose rows no entry can
+  keep does not decompress.
+- *What stays for the evaluation by row:* the rows of the pages of the chunk that hold
+  values instead of indexes, a conjunct that reads several columns or draws random
+  values, and a dictionary with more entries than there are rows to read.
+- *NULL* is no entry; the conjunct evaluates for it once.
+- *Errors.* An entry that fails is an error only for a row that uses it and that every
+  earlier conjunct lets through. The test leaves such a row to the evaluation by row,
+  which raises the error.
+- *The decode* (`RangeSelection`) then reads the rows that are left: those alone when
+  they are at most three quarters of the rows and form few runs of neighbours. When
+  the dictionaries decided the whole filter of a morsel, it leaves out the columns
+  that only the filter reads.
+
+EXPLAIN lists the conjuncts that a dictionary can decide as `dictionary filter` on the
+scan. Whether a row group has the dictionary shows only at run time.
 
 ### Memory of a batch
 
@@ -289,8 +325,9 @@ The setup operands are ordinary expressions. The preparation evaluates them
 over one row, and no batch evaluates them again.
 
 `ops/sets.rs` holds the sets and maps that kernels prepare, over words, wide
-values, doubles and texts. Up to 16 elements compare with every key; more are an
-open-addressing table. Both look up a vector of keys at a time. Doubles equal
+values, doubles and texts. Up to 16 elements compare with every key, integers in
+the width of the key; more are an open-addressing table. Both look up a vector of
+keys at a time. Doubles equal
 within the tolerance of `=`, so a set of them is sorted, and the map of a SWITCH
 finds the first WHEN value that equals the key, as Java compares them in order.
 
@@ -311,10 +348,12 @@ only a vector with a failed lane takes the cold path that records failures.
 A state picks the instruction set of the CPU once (`kernel::simd::Tier`), and
 every loop runs through `kernel::simd::dispatch`, compiled for that set with
 the formula inlined: AVX-512 or AVX2 on x86-64, NEON on AArch64. Only formulas
-with no vector instructions compute lane by lane inside the vector loop:
-integer division and remainder and the roundings to a scale. The `StrictMath`
-functions are vector code, apart from the lanes of rare arguments, which the
-scalar fdlibm functions (`ops/fdlibm.rs`) compute. The splits of the
+with no vector instructions compute lane by lane inside the vector loop: the
+quotients and remainders of LONGs of more than 51 bits, on AArch64 of all LONGs,
+which its scalar registers divide as fast. The `StrictMath` functions and the
+roundings to a scale are vector code, apart from the lanes of rare arguments,
+which scalar functions compute. A formula of a few instructions with a BOOLEAN
+result writes 32 rows at a step, whose masks fill whole registers. The splits of the
 selections, the merges of CASE and COALESCE, and AND and OR are vector code too
 (`rows.rs`): a split writes each row to the next slot of both outputs and
 advances only the one its test names, with no branch per row.
@@ -322,7 +361,13 @@ advances only the one its test names, with no branch per row.
 The formulas over texts work on the heads of 8 views (see Vectors), which
 decide a comparison, a set test or a length for most rows, and settle the lanes
 they leave open one at a time (`ops/text/kernels.rs`). The entries of a native
-VARCHAR column become views 8 at a time as well.
+VARCHAR column become views 8 at a time as well. LOWER, UPPER and the casts
+between VARCHAR and STRING hold a text of up to 16 ASCII characters in one register
+and store it without a loop over its length (`Short` in `ops/text/units.rs`).
+
+One loop per instruction, and no loop that fuses several: the values between two
+loops stay in the first cache, so `a * b + c` over doubles would gain 0.06 ns a row,
+and `price * (1 - discount)` over decimals nothing.
 
 ### Texts and numbers
 
@@ -335,7 +380,8 @@ A family writes a text in one of three ways:
 - CONCAT works a column at a time. Its first pass adds up the most room each
   row can need, one reservation takes the room of the batch, each operand
   appends to the end of every row in a loop of its own type, and the last pass
-  makes the views.
+  makes the views. Each row has room for 16 units more, so that a text of up to 16
+  ASCII characters writes a vector of them and needs no loop.
 
 The length of a computed text needs no text where Java computes it from the
 operands: SUBSTRING_LENGTH, PAD_LENGTH and TO_CHAR_BINARY_LENGTH take the lengths of
@@ -368,21 +414,41 @@ in Java. POLICY_TEXT (`PolicyTextFunctionFactory.convert`) reads a text as
 
 ### Decimals
 
-A decimal kernel (`ops/decimal/`) reads each operand in the storage of its own
-type, BYTE to LONG included, and rescales it itself, so no conversion copies
-an operand to a common type first. The types of the operands and of the result
-bound the digits a row can need, and the bound picks the narrowest integer the
-kernel computes in, when the program resolves:
-- up to 18 digits, vectors of 64-bit integers;
-- up to 38 digits, 128-bit integers;
-- above, 256-bit integers (`wide.rs`), which hold their words in place and
-  allocate nothing.
+**Narrow types.** SQL gives a product of decimals the type DECIMAL(76, s), whose
+values take 256 bits. The digits of the operands say how many a value really
+has: 18 for a product of two DECIMAL(9, 2). When a program resolves,
+`ops/decimal/digits.rs` gives each value the narrowest type that holds its
+digits at its scale, from the columns up through sums, products, choices, casts
+and roundings, and the kernels compute in that type. An instruction keeps the
+type SQL declares beside it. The checks of the binder's types and the errors
+read the declared one, and a root converts to it, so no result, no NULL and no
+failure differs. A kernel that writes any storage (`Kernel.has_any_storage`)
+writes that of its reader, which saves the conversion.
+
+**Classes.** A decimal kernel (`ops/decimal/`) computes in one of four integers,
+the narrowest that holds the digits of its operands and its result:
+- up to 9 digits, 32 bits, two of which multiply into 64 bits in one instruction;
+- up to 18 digits, 64 bits;
+- up to 38 digits, 128 bits;
+- above, 256 bits (`wide.rs`), which hold their words in place and allocate
+  nothing.
+
+Its formula compiles once in each class. It takes its operands in the storage of
+the class, where they lie, and writes its result there. An operand of another
+storage, a type of BYTE to LONG included, a result of another storage, and the
+rows of a selection go through a strip of 4 KB in the first cache
+(`strips.rs`), so a pair of storages needs no loop of its own. One value for
+every row rescales once.
 
 No instruction set divides integers in vectors or computes with 128 bits. So a
 kernel that divides, rounds or computes with wide integers first tries a vector
 of its rows as doubles (`vectors.rs`), which are exact up to 2^51 and hold nearly
 every decimal of a real column; the rows with a larger number take the integers
-above. A batch that starts with large numbers skips the attempt.
+above. A strip that starts with large numbers skips the attempt. Where the CPU
+multiplies and adds with one rounding, on every tier but SSE2, a second double
+holds what the first lacks: a quotient then needs only operands and a result
+below the bound, not the scaled dividend, and a cast to a DOUBLE or a FLOAT takes
+decimals of any size, all but those next to the middle of two doubles.
 
 The same bound tells whether a row can fail at all. A kernel that cannot fail
 carries no check of its results; one that can compares each result with the
@@ -454,8 +520,8 @@ order and names a literal of other arrays ARRAY_STACK, an operation of the
 program alone.
 
 **Dimensions a type does not tell.** The type of an array bind variable may leave
-the dimensions open. The bytes of such a slot are a LONG, the type code of the
-value, then its data entry. The checks of Java that need the dimensions fail the
+the dimensions open. The value of such a slot has the type code in its aux entry,
+as a column of such arrays does. The checks of Java that need the dimensions fail the
 query as it opens, also over a table without rows. They are part of the functions
 of the call, so `NativeArrayLowering` adds a slot that opens those functions and
 holds no value (`NativeSlot.check`). A call that reads a sub-query has no such slot,
@@ -475,7 +541,8 @@ into its day and the time since midnight with a floor division, which
 multiplies by a precomputed reciprocal, and the day into a civil date with the
 arithmetic of Neri and Schneider, exact for every day of the 64 bits. The parts,
 the sums, the differences and the floors to months and years work on that date;
-a floor to a unit of fixed length needs only the reciprocal of its length.
+a floor to a unit of fixed length needs only the reciprocal of its length, as a
+DOUBLE where the instants without the zeros they share with it fit one.
 Instants wrap where Java's do.
 
 **Zones** come from Java, never from a time-zone database of Rust's own.
@@ -744,20 +811,20 @@ the query with a `SqlException` at the position of the value.
 ## Runtime values
 
 A program declares a **slot** for each value one execution fixes, with the
-type of the BIND or BIND_LIST that reads it (`slots.rs`). Java sets them
-through `setBind` and `setBindList`, which copy the value in its type: the
-bytes of a fixed-width value, of a text, of a BINARY or of an array's entry,
-NULL, or a list of values, passed as a column. Then it calls `open`, which
-prepares the kernels that depend on slots, and evaluates. Setting a slot
-discards those kernels, so an evaluation without a new `open` is an error, not
-a stale result.
+type of the BIND or BIND_LIST that reads it (`slots.rs`). The values of a slot
+are a column: a list its rows, a single value the one row that every row of a
+batch reads. Java holds the column of a slot once for each execution, and
+`bind` gives a state the address of the descriptors of all slots of its program:
+the states of all drivers read the same values, and none copies them. Then Java calls `open`, which
+prepares the kernels that depend on slots, and evaluates. `bind` discards those
+kernels, so an evaluation without a new `open` is an error, not a stale result.
 
 Every other value an execution fixes is a slot to Rust, whatever computed it. In
 Java a `NativeSlot` names the value, by the bound expressions it reads and a
 reader that turns them into a column of the slot's type; `NativeBindings`
 collects the slots of a program while the lowering writes it, and
-`NativeExecutionValues` reads them all when an execution opens and hands them to
-each state. The slots hold:
+`NativeExecutionValues` gives them to each state as an execution opens.
+The slots hold:
 - bind variables, in their types;
 - `now()` per precision, the principal;
 - the values of the sub-queries the expression reads, and the texts of an
@@ -765,6 +832,24 @@ each state. The slots hold:
 - the elements of an IN that are not all constants, as one list;
 - the runtime-constant arguments that Java folds at open, and the guard of a
   guarded filter.
+
+**One value for all programs.** Programs of any stages whose slots are equal, by
+the same reading of the same expressions, share one `SlotValue`, which
+`ExpressionShares` holds for the execution, so a sub-query that a filter, an
+aggregate and a join condition compare with runs once, and a large bind value lies
+in memory once. The first program that opens a value computes it. When it waits,
+`SharedWork` suspends it, and any other program that needs the value waits for it
+too; when it ends without the value, another one takes the work over. The values
+live until the execution ends. The bounds of the intervals of a scan and of the grid
+of a SAMPLE BY, which Java evaluates, read the same values through a
+`SlotTimestampFunction`. The stages of a live view have no common end, so each of
+their programs keeps values of its own.
+
+A statement often states one sub-query several times, by a DECLARE variable or a
+WITH clause. The optimiser pass `SubqueryMerge` has their expressions read one of
+them, unless the sub-query may return other rows each time it runs or waits for WAL
+progress. A slot has one type, so a sub-query that is compared as a LONG and as a
+DOUBLE is still read once for each.
 
 **Waits.** `wait_wal_table` waits until the server applied what was committed to a
 table, and only a row that reads it waits: a query whose LIMIT ends before such a
@@ -819,32 +904,54 @@ it from any thread.
 offset per key, and at the offset the text in the layout of STRING. This is the
 layout of the files of a table's symbol map, so the keys of a table read the
 mapped files.
-- *Who owns it.* Java owns the dictionary of an input column. `NativeDictionary`
-  describes it with every batch: the addresses of the mapped files, or, for a
-  dictionary that a cast, a union or an aggregate computes, a copy of its texts
-  that only grows by the keys the execution met. A value the program casts to
-  SYMBOL gets its keys from an `Interner` of the state.
-- *Threads.* No evaluation writes a dictionary it reads. The drivers of a scan
-  read the same files, and whatever a state derives from them it keeps to
-  itself. A writer only appends past the count of keys the description states.
+- *Who owns it.* A table owns the dictionary of its column, and
+  `NativeDictionary` describes the mapped files with every batch. A value the
+  program casts to SYMBOL gets its key from a dictionary of the execution
+  (`SharedDictionaries`, `kernel/dictionary.rs`), which has one key for a text
+  whichever driver casts it, so the drivers of a step group, join and partition
+  its rows as they do those of a table's SYMBOL. The branches of a UNION cast
+  their SYMBOL columns to one dictionary that they share. The next step reads it
+  in place, through its address. Java still copies the texts that its own
+  dictionaries hold, those of live views and of cursors.
+- *Keys.* A computed key says nothing but which text it is: keys come in the
+  order the drivers ask for them, in blocks, so that some between 0 and the
+  count stay without a text, and another execution gives other keys. Whatever
+  has a slot per key takes such a slot as empty. Results show texts, and an
+  order comes from the ranks of the texts (`Symbols::ranks`).
+- *Threads.* No operation waits for a lock: a lookup reads, an insert ends with
+  one compare-and-swap, and the table grows while the drivers go on. The module
+  shows why no text gets two keys. Whatever a state derives from a dictionary it
+  keeps to itself. The writer of a table only appends past the count of keys the
+  description states.
+- *Two dictionaries.* `t.s = r.sym` compares keys when both sides share a
+  dictionary. A state translates those of two dictionaries into a third one,
+  each key once, as soon as enough rows came by to make up for it, and then
+  compares keys; until then, or when a dictionary is too large for a state, it
+  compares texts.
 - *Changes.* A description carries an identity and a generation, that of
   `StaticSymbolTable.getSymbolTableGeneration`. New keys extend what a state
   derived; another identity or generation discards it; and a dictionary that
   promises no generation gets a new identity with every batch.
-- *Once per key.* No operation over symbols has a kernel of its own for this.
+- *Once per key.* No operation over one SYMBOL has a kernel of its own for this.
   The program finds the largest trees that read one SYMBOL column and nothing
   else that varies (`keyed.rs`), and the state evaluates such a tree over the
   dictionary as if its keys were rows, once it met as many rows as the
   dictionary has keys. A row then reads the value of its key;
-  a BOOLEAN is a bitmap over the keys, or a comparison with one key. A
+  a BOOLEAN is a bitmap over the keys, or a comparison with a few of them. A
   dictionary with a key whose value fails has no table, nor has one whose values
-  pass the share of the scratch.
-  `sym = 'a'`, `sym IN (...)`, `length(sym)` and `upper(sym) LIKE 'A%'` are the
+  pass the share of the scratch. `length(sym)` and `upper(sym) LIKE 'A%'` are the
   same case. Below that number the tree computes per row, over texts it reads
   without a copy.
+- *Keys of values.* `sym = 'a'`, `sym <> $1` and `sym IN (...)` compare keys from
+  the first row on. The lowering names the values (`SymbolLookup`), and Java asks
+  the dictionary for their keys once per driver and dictionary, and again once it
+  grew (`SymbolLookups`). The description of the dictionary carries the keys. The
+  comparison of texts stays in the program as its definition, and runs where the
+  description has no such keys: over a dictionary that is not Java's, or for a list
+  too long to look up.
 - *Outputs.* An output of type SYMBOL carries the description of its
-  dictionary, which `NativeSymbolTable` reads. The interned keys of two states
-  differ, so a consumer that merges their outputs compares texts.
+  dictionary, which `NativeSymbolTable` reads. The random functions keep the
+  dictionary of their list in the state, as they run on one driver.
 
 **Server functions.** A few functions act on objects of the server:
 `cancel_query`, `dump_memory_usage`, `dump_thread_stacks`, `flush_query_cache`,
@@ -855,6 +962,10 @@ an extension's. They have nothing for Rust to compute, so Java computes them.
   as in the LEGACY engine. `ServerColumns` evaluates it row by row over a batch before
   the program runs, and the program reads the result as one more column of its input,
   after those of the input. The other expressions of the projection stay in Rust.
+- *Runtime constants.* A call whose value the execution fixes
+  (`Constness.RUNTIME_CONSTANT`, over arguments that no row changes) is a slot instead: Java
+  computes it once as the execution opens, for all drivers of a filter, and the
+  expression around it stays in Rust.
 - *Order.* The rows run in order, and the expressions of a row from left to right,
   so a row that a CASE or an AND does not select makes no call. Beside a server call,
   the expressions that draw random values run in Java too (`NativeBindings.findServerExpressions`),
@@ -974,13 +1085,13 @@ contradicts another one of Java's; then the case joins this list with its reason
 - The lowering of the sets, the random functions and the values of an execution
   are classes of their own, `NativeSetLowering`, `NativeRandomLowering` and
   `NativeExecutionLowering`, which share `NativeLoweringScope`.
-- `NativeBindings`, `NativeExecutionValues`, `NativeDictionary` and
-  `NativeSymbolTable` carry slots and dictionaries, and `ServerColumns` the values Java
-  computes, see Runtime values.
+- `NativeBindings`, `NativeExecutionValues`, `NativeSlotValues`, `NativeDictionary` and
+  `NativeSymbolTable` carry slots and dictionaries, `ExpressionShares` what the programs of an
+  execution share of them, and `ServerColumns` the values Java computes, see Runtime values.
 - `NativeExpression` is the plan-scoped artifact: the Rust `Program`, created
   once per plan build by `ExecutionScope.planProgram` and kept in the
   `ExpressionPlanData` of the node. The node and each state hold it, and the last
-  of them destroys it, as JIT code goes: the stages of a live view outlive the
+  of them destroys it: the stages of a live view outlive the
   node they were built from. Equal expressions of a node share one program where
   no row of it can fail: an error names the position of the expression it comes
   from.
@@ -992,8 +1103,7 @@ contradicts another one of Java's; then the case joins this list with its reason
   opening to the next (`ScratchRetaining`), unless a SYMBOL or a value of varying
   size takes part, whose memory grows with the data.
 - A projection, an argument and a residual hold a state. A filter is a
-  `NativePredicate`, which turns the BOOLEAN output into the list of the rows that
-  pass.
+  `NativePredicate`, which has the state list the rows that pass, see Filters.
 
 ## Testing
 
@@ -1043,6 +1153,12 @@ contradicts another one of Java's; then the case joins this list with its reason
   around each change of its offset, the patterns and the names of several
   locales, texts of every form that spells a time or fails to, and generated
   tick expressions with keys around the ends of their ranges.
+- **Filters.** `FilterConjunctOrderTest` runs the conjuncts of a filter in every order,
+  among them one that fails and one that draws random values, and
+  `ParquetDictionaryFilterTest` filters on dictionaries of every type, over files with
+  pages of indexes, of values and of both. Both compare with the LEGACY engine, the
+  second also with the dictionaries turned off. `expr/tests/adaptive.rs` feeds the
+  policy of the order with times.
 - **Registry test.** It goes over every registration of
   `BuiltinFunctionLowerings` and every CAST pair the lowering accepts. Rust must
   implement all of them.
@@ -1130,7 +1246,7 @@ Tests to add:
 3. The differential harness in Java: the operation names in
    `NativeExpressionTest.REQUIRED` when every argument has a fixed width, or
    projections in the test of the family, such as `NativeTextExpressionTest`.
-4. A case of a benchmark such as `qdbr/benches/expr_text.rs` for an operation
+4. A case of a benchmark such as `qdbr/benches/expr_ops.rs` for an operation
    meant to be fast, and one of a JMH benchmark such as `BatchExpressionBenchmark`
    against the LEGACY engine, with the machine's load noted.
 

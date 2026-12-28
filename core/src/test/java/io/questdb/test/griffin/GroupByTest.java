@@ -157,6 +157,7 @@ public class GroupByTest extends AbstractCairoTest {
                     {"SELECT sum(x) FILTER (WHERE x > 0 AND rank() OVER (ORDER BY ts) > 1) FROM af", "rank", "window functions are not allowed in FILTER"},
                     {"SELECT corr(x, x) FILTER (WHERE row_number() OVER () > 1) FROM af", "row_number", "window functions are not allowed in FILTER"}
             };
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             for (QueryEngine queryEngine : QueryEngine.values()) {
                 sqlExecutionContext.setQueryEngine(queryEngine);
                 try {
@@ -176,7 +177,7 @@ public class GroupByTest extends AbstractCairoTest {
                             .sizeMayVary()
                             .returns("k\ts\na\t-2\nb\tnull\nc\t-5\n");
                 } finally {
-                    sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                    sqlExecutionContext.setQueryEngine(previousEngine);
                 }
             }
         });
@@ -226,6 +227,7 @@ public class GroupByTest extends AbstractCairoTest {
                     2024-01-04T00:00:00.000000Z\t0.0\t2.0
                     2024-01-05T00:00:00.000000Z\tnull\tnull
                     """;
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             for (QueryEngine queryEngine : QueryEngine.values()) {
                 sqlExecutionContext.setQueryEngine(queryEngine);
                 try {
@@ -261,7 +263,7 @@ public class GroupByTest extends AbstractCairoTest {
                     }
                 } finally {
                     sqlExecutionContext.setParallelGroupByEnabled(configuration.isSqlParallelGroupByEnabled());
-                    sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                    sqlExecutionContext.setQueryEngine(previousEngine);
                 }
             }
         });
@@ -287,6 +289,7 @@ public class GroupByTest extends AbstractCairoTest {
             final StringSink nullValue = new StringSink();
             final TreeSet<String> unknown = new TreeSet<>();
             final TreeSet<String> unsupported = new TreeSet<>();
+            final TreeSet<String> batchNoKernel = new TreeSet<>();
             for (FunctionFactory factory : new FunctionFactoryCacheBuilder().scan(null).build()) {
                 if (!factory.isGroupBy()) {
                     continue;
@@ -309,6 +312,12 @@ public class GroupByTest extends AbstractCairoTest {
                     try (RecordCursorFactory cursorFactory = select(sql)) {
                         type = cursorFactory.getMetadata().getColumnType(0);
                     } catch (SqlException | CairoException | ImplicitCastException retry) {
+                        if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH
+                                && retry.getFlyweightMessage().toString().contains("the batch engine has no kernel for the aggregate function")) {
+                            // Test-only LEGACY Java aggregate factories have no BATCH kernel; verify below that no production aggregate is missing one.
+                            batchNoKernel.add(factory.getSignature());
+                            continue;
+                        }
                         throw new AssertionError(sql, retry);
                     }
                 }
@@ -335,6 +344,10 @@ public class GroupByTest extends AbstractCairoTest {
                     unknown.toString()
             );
             Assert.assertEquals("[grouping(V), grouping_id(V)]", unsupported.toString());
+            if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                // Only the test-only sum_t(S) aggregate lacks a BATCH kernel; all production aggregates have one.
+                Assert.assertEquals("[sum_t(S)]", batchNoKernel.toString());
+            }
         });
     }
 
@@ -364,6 +377,9 @@ public class GroupByTest extends AbstractCairoTest {
                     """);
             final StringSink failures = new StringSink();
             final TreeSet<String> unbuilt = new TreeSet<>();
+            // ArgumentReads probes Java GroupByFunction implementations using a LEGACY random-access cursor over e.
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
             try (
                     SqlCompiler compiler = engine.getSqlCompiler();
                     RecordCursorFactory table = select("e");
@@ -386,6 +402,7 @@ public class GroupByTest extends AbstractCairoTest {
                 }
                 reads.restartFailures(failures);
             } finally {
+                sqlExecutionContext.setQueryEngine(previousEngine);
                 TestLatchedCounterFunctionFactory.reset(null);
             }
             TestUtils.assertEquals("", failures);
@@ -478,6 +495,17 @@ public class GroupByTest extends AbstractCairoTest {
             String query1 = "select l, s from t group by l,s";
             assertQuery(query1)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |  1 | └─Table Scan | t     |       1 |
+                            ---------------------------------------
+
+                              0 - keys: [l, s]
+                                  values: []
+                            """)
                     .assertsPlan("""
                             Async Group By workers: 1
                               keys: [l,s]
@@ -495,6 +523,19 @@ public class GroupByTest extends AbstractCairoTest {
             // virtual model must be used here to change aliases
             assertQuery(query2)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Group By     |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [l AS l1, s AS s1]
+                              1 - keys: [l, s]
+                                  values: []
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Async Group By workers: 1
@@ -679,6 +720,17 @@ public class GroupByTest extends AbstractCairoTest {
 
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |  1 | └─Table Scan | t     |       1 |
+                            ---------------------------------------
+
+                              0 - keys: [x + 1 AS column]
+                                  values: [count()]
+                            """)
                     .assertsPlan("""
                             Async Group By workers: 1
                               keys: [column]
@@ -715,6 +767,17 @@ public class GroupByTest extends AbstractCairoTest {
 
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |  1 | └─Table Scan | t     |       1 |
+                            ---------------------------------------
+
+                              0 - keys: [case(x < 0, -1, x = 0, 0, 1)]
+                                  values: [count()]
+                            """)
                     .assertsPlan("""
                             Async Group By workers: 1
                               keys: [case]
@@ -751,6 +814,19 @@ public class GroupByTest extends AbstractCairoTest {
 
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Group By     |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [case(column < 0, -1, column = 0, 0, 1), count]
+                              1 - keys: [x + 1 AS column]
+                                  values: [count()]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [case([column<0,-1,column=0,0,1]),count]
@@ -786,6 +862,19 @@ public class GroupByTest extends AbstractCairoTest {
 
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Group By     |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [x, avg, avg + min AS column, x + 10 AS column1, avg1, avg1 + 10 AS column2]
+                              1 - keys: [x]
+                                  values: [avg(y), min(y), avg(x) AS avg1]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [x,avg,avg+min,x+10,avg1,avg1+10]
@@ -824,6 +913,19 @@ public class GroupByTest extends AbstractCairoTest {
 
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Group By     |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [x, avg, :bv AS :bv]
+                              1 - keys: [x]
+                                  values: [avg(y)]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [x,avg,:bv::string]
@@ -856,6 +958,19 @@ public class GroupByTest extends AbstractCairoTest {
             String query = "select x*10, x+avg(y), min(y) from t group by x ";
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Group By     |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [x * 10 AS column, x + avg AS column1, min]
+                              1 - keys: [x]
+                                  values: [avg(y), min(y)]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [x*10,x+avg,min]
@@ -888,6 +1003,19 @@ public class GroupByTest extends AbstractCairoTest {
             String query = "select x*10, x+avg(y), min(y) from t";
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Group By     |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [column, x + avg AS column1, min]
+                              1 - keys: [x * 10 AS column, x]
+                                  values: [avg(y), min(y)]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [column,x+avg,min]
@@ -946,6 +1074,22 @@ public class GroupByTest extends AbstractCairoTest {
 
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Group By     |       |       1 |
+                            |  2 |   └─Table Scan | dat   |       1 |
+                            -----------------------------------------
+
+                              0 - keys: [date_report]
+                              1 - keys: [date_report]
+                                  values: [count()]
+
+                            Note
+                              - output ordered by date_report
+                            """)
                     .assertsPlan("""
                             Encode sort light
                               keys: [date_report]
@@ -983,6 +1127,22 @@ public class GroupByTest extends AbstractCairoTest {
                     "order by ordr.date_report";
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Group By     |       |       1 |
+                            |  2 |   └─Table Scan | dat   |       1 |
+                            -----------------------------------------
+
+                              0 - keys: [date_report]
+                              1 - keys: [date_report]
+                                  values: [count()]
+
+                            Note
+                              - output ordered by date_report
+                            """)
                     .assertsPlan("""
                             Encode sort light
                               keys: [date_report]
@@ -1021,6 +1181,22 @@ public class GroupByTest extends AbstractCairoTest {
 
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Group By     |       |       1 |
+                            |  2 |   └─Table Scan | dat   |       1 |
+                            -----------------------------------------
+
+                              0 - keys: [date_report]
+                              1 - keys: [date_report]
+                                  values: [count()]
+
+                            Note
+                              - output ordered by date_report
+                            """)
                     .assertsPlan("""
                             Encode sort light
                               keys: [date_report]
@@ -1059,6 +1235,24 @@ public class GroupByTest extends AbstractCairoTest {
 
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Sort             |       |       1 |
+                            |  1 | └─Projection     |       |       1 |
+                            |  2 |   └─Group By     |       |       1 |
+                            |  3 |     └─Table Scan | dat   |       1 |
+                            -------------------------------------------
+
+                              0 - keys: [date_report1]
+                              1 - columns: [date_report, date_report AS date_report1, count]
+                              2 - keys: [date_report]
+                                  values: [count()]
+
+                            Note
+                              - output ordered by date_report1
+                            """)
                     .assertsPlan("""
                             Encode sort light
                               keys: [date_report1]
@@ -1100,6 +1294,24 @@ public class GroupByTest extends AbstractCairoTest {
 
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Sort             |       |       1 |
+                            |  1 | └─Projection     |       |       1 |
+                            |  2 |   └─Group By     |       |       1 |
+                            |  3 |     └─Table Scan | dat   |       1 |
+                            -------------------------------------------
+
+                              0 - keys: [date_report]
+                              1 - columns: [date_report, dateadd AS minusday, dateadd('d', 1, date_report) AS plusday, concat('1', date_report, '3'), count]
+                              2 - keys: [dateadd('d', -1, date_report), date_report]
+                                  values: [count()]
+
+                            Note
+                              - output ordered by date_report
+                            """)
                     .assertsPlan("""
                             Encode sort light
                               keys: [date_report]
@@ -1144,6 +1356,24 @@ public class GroupByTest extends AbstractCairoTest {
 
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Sort             |       |       1 |
+                            |  1 | └─Projection     |       |       1 |
+                            |  2 |   └─Group By     |       |       1 |
+                            |  3 |     └─Table Scan | dat   |       1 |
+                            -------------------------------------------
+
+                              0 - keys: [date_report]
+                              1 - columns: [date_report, to_str(date_report, 'dd.MM.yyyy') AS dt, dateadd('d', 1, date_report) AS plusday, dateadd('d', -1, date_report) AS minusday, count]
+                              2 - keys: [date_report]
+                                  values: [count()]
+
+                            Note
+                              - output ordered by date_report
+                            """)
                     .assertsPlan("""
                             Encode sort light
                               keys: [date_report]
@@ -1193,6 +1423,28 @@ public class GroupByTest extends AbstractCairoTest {
 
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation            | Table | Workers |
+                            -----------------------------------------------
+                            |  0 | Sort                 |       |       1 |
+                            |  1 | └─Projection         |       |       1 |
+                            |  2 |   └─Group By         |       |       1 |
+                            |* 3 |     └─Hash Join      |       |       1 |
+                            |  4 |       ├─Table Scan   | ord   |       1 |
+                            |  5 |       └─Hash Build   |       |       1 |
+                            |  6 |         └─Table Scan | det   |       1 |
+                            -----------------------------------------------
+
+                              0 - keys: [date_report]
+                              1 - columns: [date_report, to_str(date_report, 'dd.MM.yyyy') AS dt, dateadd('d', 1, date_report) AS plusday, min, count, minminusday]
+                              2 - keys: [details.date_report]
+                                  values: [min(details.x), count(), min(dateadd('d', -1, ordr.date_report)) AS minminusday]
+                              3 - condition: ordr.x = details.x
+
+                            Note
+                              - output ordered by date_report
+                            """)
                     .assertsPlan("""
                             Encode sort light
                               keys: [date_report]
@@ -2314,6 +2566,7 @@ public class GroupByTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining(vectorized)
+                    .withBatchPlanContaining("Group By", "Interval Scan", "Subquery #2", "Subquery #1")
                     .returns("""
                             v\tc
                             10\t1
@@ -2324,6 +2577,7 @@ public class GroupByTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining(vectorized)
+                    .withBatchPlanContaining("Group By", "Interval Scan", "Subquery #2", "Subquery #1")
                     .returns("""
                             c\tsv
                             2\t30
@@ -2333,6 +2587,7 @@ public class GroupByTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining(vectorized)
+                    .withBatchPlanContaining("Group By", "Interval Scan", "Subquery #2", "Subquery #1")
                     .returns("""
                             s\tc
                             10\t1
@@ -2342,6 +2597,7 @@ public class GroupByTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining(vectorized)
+                    .withBatchPlanContaining("Group By", "Interval Scan", "Subquery #2", "Subquery #1")
                     .returns("""
                             h\tc
                             0\t1
@@ -2362,6 +2618,7 @@ public class GroupByTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining(vectorized)
+                    .withBatchPlanContaining("Group By", "Subquery #2", "Subquery #1")
                     .returns("""
                             k\tc\tsv
                             false\t2\t17
@@ -2371,6 +2628,7 @@ public class GroupByTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining(vectorized)
+                    .withBatchPlanContaining("Group By", "Subquery #2", "Subquery #1")
                     .returns("""
                             v\tn
                             7\t0
@@ -2510,6 +2768,19 @@ public class GroupByTest extends AbstractCairoTest {
             String query = "select l, s, l+1 from t group by l+1,s, l, l+2";
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Group By     |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [l, s, column]
+                              1 - keys: [l + 1 AS column, s, l, l + 2 AS column1]
+                                  values: []
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Async Group By workers: 1
@@ -2738,6 +3009,7 @@ public class GroupByTest extends AbstractCairoTest {
             assertQuery("SELECT CASE WHEN x > 1 THEN NULL END AS k, x + 1 AS b, count() c FROM t GROUP BY 1, 2 ORDER BY 2")
                     .noLeakCheck()
                     .withPlanContaining("keys: [k,b]")
+                    .withBatchPlanContaining("keys: [null AS k, x + 1 AS b]")
                     .expectSize()
                     .returns("""
                             k\tb\tc
@@ -2748,6 +3020,7 @@ public class GroupByTest extends AbstractCairoTest {
             assertQuery("SELECT x * 2 AS d, CASE WHEN x > 1 THEN NULL END AS k, concat(s, '!') AS b, count() c FROM t GROUP BY 1, 2, 3 ORDER BY 1")
                     .noLeakCheck()
                     .withPlanContaining("keys: [d,k,b]")
+                    .withBatchPlanContaining("keys: [x * 2 AS d, null AS k, concat(s, '!') AS b]")
                     .expectSize()
                     .returns("""
                             d\tk\tb\tc
@@ -2804,6 +3077,7 @@ public class GroupByTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .withPlanContaining("GroupBy vectorized: false")
+                    .withBatchPlanContaining("Group By", "keys: [null AS e0]", "values: [count_distinct(cnt) AS a0]")
                     .expectSize()
                     .returns("""
                             e0\ta0
@@ -2812,6 +3086,7 @@ public class GroupByTest extends AbstractCairoTest {
             assertQuery("SELECT null AS e0, avg(v) AS a0 FROM null_key_t GROUP BY 1")
                     .noLeakCheck()
                     .withPlanContaining("Async Group By")
+                    .withBatchPlanContaining("Group By", "keys: [null AS e0]", "values: [avg(v) AS a0]")
                     .expectSize()
                     .returns("""
                             e0\ta0
@@ -2970,6 +3245,23 @@ public class GroupByTest extends AbstractCairoTest {
             // the sort still reads the hidden key
             assertQuery(queries[0][0])
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------
+                            | Id | Operation          | Table  | Workers |
+                            ----------------------------------------------
+                            |  0 | Projection         |        |       1 |
+                            |  1 | └─Sort             |        |       1 |
+                            |  2 |   └─Projection     |        |       1 |
+                            |  3 |     └─Group By     |        |       1 |
+                            |  4 |       └─Table Scan | trades |       1 |
+                            ----------------------------------------------
+
+                              0 - columns: [sym, a]
+                              1 - keys: [column1, sym]
+                              2 - columns: [sym, avg + 1 AS a, column AS column1]
+                              3 - keys: [sym, price * 2 AS column]
+                                  values: [avg(price)]
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Encode sort light
@@ -3242,6 +3534,21 @@ public class GroupByTest extends AbstractCairoTest {
             assertQuery("SELECT a, a + 1, -a, count() FROM t GROUP BY a, a + 1, -a ORDER BY a")
                     .expectSize()
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Sort             |       |       1 |
+                            |  1 | └─Projection     |       |       1 |
+                            |  2 |   └─Group By     |       |       1 |
+                            |  3 |     └─Table Scan | t     |       1 |
+                            -------------------------------------------
+
+                              0 - keys: [a]
+                              1 - columns: [a, a + 1 AS column, column1, count]
+                              2 - keys: [a, -a AS column1]
+                                  values: [count()]
+                            """)
                     .withPlan("""
                             Encode sort light
                               keys: [a]
@@ -3272,6 +3579,21 @@ public class GroupByTest extends AbstractCairoTest {
             assertQuery("SELECT a, a + 1, count()::LONG c FROM t ORDER BY a")
                     .expectSize()
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Sort             |       |       1 |
+                            |  1 | └─Projection     |       |       1 |
+                            |  2 |   └─Group By     |       |       1 |
+                            |  3 |     └─Table Scan | t     |       1 |
+                            -------------------------------------------
+
+                              0 - keys: [a]
+                              1 - columns: [a, a + 1 AS column, count AS c]
+                              2 - keys: [a]
+                                  values: [count()]
+                            """)
                     .withPlan("""
                             Encode sort light
                               keys: [a]
@@ -3358,7 +3680,10 @@ public class GroupByTest extends AbstractCairoTest {
                 Assert.assertEquals(before, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_ROSTI));
                 final StringSink sink = new StringSink();
                 try (RecordCursor cursor = factory.getCursor(context)) {
-                    Assert.assertEquals(4 * tableSize, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_ROSTI) - before);
+                    // NATIVE_ROSTI per-worker table allocation is specific to LEGACY vectorized Rosti GROUP BY.
+                    if (context.getQueryEngine() != QueryEngine.BATCH) {
+                        Assert.assertEquals(4 * tableSize, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_ROSTI) - before);
+                    }
                     println(factory.getMetadata(), cursor, sink);
                 }
                 TestUtils.assertEquals("""
@@ -3388,6 +3713,19 @@ public class GroupByTest extends AbstractCairoTest {
             String query = "select s, max, max(l) from t group by s, max order by s, max";
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Group By     |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+
+                              0 - keys: [s, max]
+                              1 - keys: [s, max]
+                                  values: [max(l) AS max1]
+                            """)
                     .assertsPlan("""
                             Encode sort light
                               keys: [s, max]
@@ -3454,6 +3792,27 @@ public class GroupByTest extends AbstractCairoTest {
 
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------------
+                            | Id | Operation              | Table | Workers |
+                            -------------------------------------------------
+                            |  0 | Projection             |       |       1 |
+                            |  1 | └─Sort                 |       |       1 |
+                            |  2 |   └─Projection         |       |       1 |
+                            |  3 |     └─Group By         |       |       1 |
+                            |* 4 |       └─Hash Join      |       |       1 |
+                            |  5 |         ├─Table Scan   | t1    |       1 |
+                            |  6 |         └─Hash Build   |       |       1 |
+                            |  7 |           └─Table Scan | t2    |       1 |
+                            -------------------------------------------------
+
+                              0 - columns: [x, max, case]
+                              1 - keys: [x, x1]
+                              2 - columns: [x, max, case(x > 1, 100 * x, 10 * x1), x1]
+                              3 - keys: [t1.x, t2.x AS x1]
+                                  values: [max(t2.y)]
+                              4 - condition: t1.y = t2.y
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Encode sort light
@@ -3506,6 +3865,23 @@ public class GroupByTest extends AbstractCairoTest {
 
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection         |       |       1 |
+                            |  1 | └─Group By         |       |       1 |
+                            |* 2 |   └─Hash Join      |       |       1 |
+                            |  3 |     ├─Table Scan   | t1    |       1 |
+                            |  4 |     └─Hash Build   |       |       1 |
+                            |  5 |       └─Table Scan | t2    |       1 |
+                            ---------------------------------------------
+
+                              0 - columns: [x, max, case]
+                              1 - keys: [t1.x, t2.x AS x1, case(t1.x > 1, 30 * t1.x, 20 * t2.x)]
+                                  values: [max(t2.y)]
+                              2 - condition: t1.y = t2.y
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Async Hash Join Group By workers: 1
@@ -3556,6 +3932,25 @@ public class GroupByTest extends AbstractCairoTest {
 
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation            | Table | Workers |
+                            -----------------------------------------------
+                            |  0 | Sort                 |       |       1 |
+                            |  1 | └─Projection         |       |       1 |
+                            |  2 |   └─Group By         |       |       1 |
+                            |* 3 |     └─Hash Join      |       |       1 |
+                            |  4 |       ├─Table Scan   | t1    |       1 |
+                            |  5 |       └─Hash Build   |       |       1 |
+                            |  6 |         └─Table Scan | t2    |       1 |
+                            -----------------------------------------------
+
+                              0 - keys: [x]
+                              1 - columns: [x, max, dateadd::LONG + x1 AS column]
+                              2 - keys: [t1.x, t2.x AS x1, dateadd('d', t1.x, '2023-03-01T00:00:00'::TIMESTAMP)]
+                                  values: [max(t2.y)]
+                              3 - condition: t1.y = t2.y
+                            """)
                     .assertsPlan("""
                             Encode sort light
                               keys: [x]
@@ -3609,6 +4004,25 @@ public class GroupByTest extends AbstractCairoTest {
 
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation            | Table | Workers |
+                            -----------------------------------------------
+                            |  0 | Sort                 |       |       1 |
+                            |  1 | └─Projection         |       |       1 |
+                            |  2 |   └─Group By         |       |       1 |
+                            |* 3 |     └─Hash Join      |       |       1 |
+                            |  4 |       ├─Table Scan   | t1    |       1 |
+                            |  5 |       └─Hash Build   |       |       1 |
+                            |  6 |         └─Table Scan | t2    |       1 |
+                            -----------------------------------------------
+
+                              0 - keys: [x, max, dateadd]
+                              1 - columns: [x, max, dateadd('s', max::INT, dateadd)]
+                              2 - keys: [t1.x, t2.x AS x1, dateadd('d', t1.x, '2023-03-01T00:00:00'::TIMESTAMP)]
+                                  values: [max(t2.y)]
+                              3 - condition: t1.y = t2.y
+                            """)
                     .assertsPlan("""
                             Encode sort light
                               keys: [x, max, dateadd]
@@ -3694,6 +4108,128 @@ public class GroupByTest extends AbstractCairoTest {
             // With GROUP BY clause
             // This query is generated by Cube.js
             for (String joinType : joinTypes) {
+                final String batchJoinNoProj = switch (joinType) {
+                    case "Left" -> """
+                            ---------------------------------------------------------
+                            | Id | Operation          | Table             | Workers |
+                            ---------------------------------------------------------
+                            |  0 | Top K              |                   |       1 |
+                            |  1 | └─Group By         |                   |       1 |
+                            |* 2 |   └─Hash Left Join |                   |       1 |
+                            |  3 |     ├─Table Scan   | fact_table        |       1 |
+                            |  4 |     └─Hash Build   |                   |       1 |
+                            |  5 |       └─Table Scan | dim_apTemperature |       1 |
+                            ---------------------------------------------------------
+
+                              0 - keys: [fact_table__avg_radiation desc]
+                                  limit: 10000
+                              1 - keys: [dim_ap_temperature.category AS dim_ap_temperature__category, timestamp_floor('d', to_timezone(fact_table.date_time, 'UTC')) AS fact_table__date_time_day]
+                                  values: [avg(fact_table.radiation) AS fact_table__avg_radiation, avg(fact_table.energy_power) AS fact_table__energy_power]
+                              2 - condition: fact_table.id_aparent_temperature = dim_ap_temperature.id
+                            """;
+                    case "Right" -> """
+                            ----------------------------------------------------------
+                            | Id | Operation           | Table             | Workers |
+                            ----------------------------------------------------------
+                            |  0 | Top K               |                   |       1 |
+                            |  1 | └─Group By          |                   |       1 |
+                            |* 2 |   └─Hash Right Join |                   |       1 |
+                            |  3 |     ├─Table Scan    | fact_table        |       1 |
+                            |  4 |     └─Hash Build    |                   |       1 |
+                            |  5 |       └─Table Scan  | dim_apTemperature |       1 |
+                            ----------------------------------------------------------
+
+                              0 - keys: [fact_table__avg_radiation desc]
+                                  limit: 10000
+                              1 - keys: [dim_ap_temperature.category AS dim_ap_temperature__category, timestamp_floor('d', to_timezone(fact_table.date_time, 'UTC')) AS fact_table__date_time_day]
+                                  values: [avg(fact_table.radiation) AS fact_table__avg_radiation, avg(fact_table.energy_power) AS fact_table__energy_power]
+                              2 - condition: fact_table.id_aparent_temperature = dim_ap_temperature.id
+                            """;
+                    default -> """
+                            ---------------------------------------------------------
+                            | Id | Operation          | Table             | Workers |
+                            ---------------------------------------------------------
+                            |  0 | Top K              |                   |       1 |
+                            |  1 | └─Group By         |                   |       1 |
+                            |* 2 |   └─Hash Full Join |                   |       1 |
+                            |  3 |     ├─Table Scan   | fact_table        |       1 |
+                            |  4 |     └─Table Scan   | dim_apTemperature |       1 |
+                            ---------------------------------------------------------
+
+                              0 - keys: [fact_table__avg_radiation desc]
+                                  limit: 10000
+                              1 - keys: [dim_ap_temperature.category AS dim_ap_temperature__category, timestamp_floor('d', to_timezone(fact_table.date_time, 'UTC')) AS fact_table__date_time_day]
+                                  values: [avg(fact_table.radiation) AS fact_table__avg_radiation, avg(fact_table.energy_power) AS fact_table__energy_power]
+                              2 - condition: fact_table.id_aparent_temperature = dim_ap_temperature.id
+
+                            Note
+                              - operation 2 builds the input that reports fewer rows when it executes and probes the other
+                            """;
+                };
+                final String batchJoinWithProj = switch (joinType) {
+                    case "Left" -> """
+                            -----------------------------------------------------------
+                            | Id | Operation            | Table             | Workers |
+                            -----------------------------------------------------------
+                            |  0 | Top K                |                   |       1 |
+                            |  1 | └─Projection         |                   |       1 |
+                            |  2 |   └─Group By         |                   |       1 |
+                            |* 3 |     └─Hash Left Join |                   |       1 |
+                            |  4 |       ├─Table Scan   | fact_table        |       1 |
+                            |  5 |       └─Hash Build   |                   |       1 |
+                            |  6 |         └─Table Scan | dim_apTemperature |       1 |
+                            -----------------------------------------------------------
+
+                              0 - keys: [fact_table__avg_radiation desc]
+                                  limit: 10000
+                              1 - columns: [category AS dim_ap_temperature__category, timestamp_floor AS fact_table__date_time_day, fact_table__avg_radiation, fact_table__energy_power]
+                              2 - keys: [dim_ap_temperature.category, timestamp_floor('d', to_timezone(fact_table.date_time, 'UTC'))]
+                                  values: [avg(fact_table.radiation) AS fact_table__avg_radiation, avg(fact_table.energy_power) AS fact_table__energy_power]
+                              3 - condition: fact_table.id_aparent_temperature = dim_ap_temperature.id
+                            """;
+                    case "Right" -> """
+                            ------------------------------------------------------------
+                            | Id | Operation             | Table             | Workers |
+                            ------------------------------------------------------------
+                            |  0 | Top K                 |                   |       1 |
+                            |  1 | └─Projection          |                   |       1 |
+                            |  2 |   └─Group By          |                   |       1 |
+                            |* 3 |     └─Hash Right Join |                   |       1 |
+                            |  4 |       ├─Table Scan    | fact_table        |       1 |
+                            |  5 |       └─Hash Build    |                   |       1 |
+                            |  6 |         └─Table Scan  | dim_apTemperature |       1 |
+                            ------------------------------------------------------------
+
+                              0 - keys: [fact_table__avg_radiation desc]
+                                  limit: 10000
+                              1 - columns: [category AS dim_ap_temperature__category, timestamp_floor AS fact_table__date_time_day, fact_table__avg_radiation, fact_table__energy_power]
+                              2 - keys: [dim_ap_temperature.category, timestamp_floor('d', to_timezone(fact_table.date_time, 'UTC'))]
+                                  values: [avg(fact_table.radiation) AS fact_table__avg_radiation, avg(fact_table.energy_power) AS fact_table__energy_power]
+                              3 - condition: fact_table.id_aparent_temperature = dim_ap_temperature.id
+                            """;
+                    default -> """
+                            -----------------------------------------------------------
+                            | Id | Operation            | Table             | Workers |
+                            -----------------------------------------------------------
+                            |  0 | Top K                |                   |       1 |
+                            |  1 | └─Projection         |                   |       1 |
+                            |  2 |   └─Group By         |                   |       1 |
+                            |* 3 |     └─Hash Full Join |                   |       1 |
+                            |  4 |       ├─Table Scan   | fact_table        |       1 |
+                            |  5 |       └─Table Scan   | dim_apTemperature |       1 |
+                            -----------------------------------------------------------
+
+                              0 - keys: [fact_table__avg_radiation desc]
+                                  limit: 10000
+                              1 - columns: [category AS dim_ap_temperature__category, timestamp_floor AS fact_table__date_time_day, fact_table__avg_radiation, fact_table__energy_power]
+                              2 - keys: [dim_ap_temperature.category, timestamp_floor('d', to_timezone(fact_table.date_time, 'UTC'))]
+                                  values: [avg(fact_table.radiation) AS fact_table__avg_radiation, avg(fact_table.energy_power) AS fact_table__energy_power]
+                              3 - condition: fact_table.id_aparent_temperature = dim_ap_temperature.id
+
+                            Note
+                              - operation 3 builds the input that reports fewer rows when it executes and probes the other
+                            """;
+                };
                 final String query1 = "SELECT\n" +
                         "  \"dim_ap_temperature\".category \"dim_ap_temperature__category\",\n" +
                         "  timestamp_floor('d', to_timezone(\"fact_table\".date_time, 'UTC')) \"fact_table__date_time_day\",\n" +
@@ -3715,6 +4251,7 @@ public class GroupByTest extends AbstractCairoTest {
                         .returns(expectedResult);
                 assertQuery(query1)
                         .noLeakCheck()
+                        .withBatchPlan(batchJoinNoProj)
                         .assertsPlan("Encode sort light lo: 10000\n" +
                                 "  keys: [fact_table__avg_radiation desc]\n" +
                                 "    GroupBy vectorized: false\n" +
@@ -3752,6 +4289,7 @@ public class GroupByTest extends AbstractCairoTest {
                         .returns(expectedResult);
                 assertQuery(query2)
                         .noLeakCheck()
+                        .withBatchPlan(batchJoinWithProj)
                         .assertsPlan("Encode sort light lo: 10000\n" +
                                 "  keys: [fact_table__avg_radiation desc]\n" +
                                 "    SelectedRecord\n" +
@@ -3790,6 +4328,7 @@ public class GroupByTest extends AbstractCairoTest {
                         .returns(expectedResult);
                 assertQuery(query3)
                         .noLeakCheck()
+                        .withBatchPlan(batchJoinWithProj)
                         .assertsPlan("Encode sort light lo: 10000\n" +
                                 "  keys: [fact_table__avg_radiation desc]\n" +
                                 "    SelectedRecord\n" +
@@ -3825,6 +4364,7 @@ public class GroupByTest extends AbstractCairoTest {
                         .returns(expectedResult);
                 assertQuery(query4)
                         .noLeakCheck()
+                        .withBatchPlan(batchJoinNoProj)
                         .assertsPlan("Encode sort light lo: 10000\n" +
                                 "  keys: [fact_table__avg_radiation desc]\n" +
                                 "    GroupBy vectorized: false\n" +
@@ -3857,6 +4397,19 @@ public class GroupByTest extends AbstractCairoTest {
             String query = "select l,s,rnd_int(0,1,0)/10 from t group by l,s";
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Group By     |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [l, s, rnd_int(0, 1, 0) / 10 AS column]
+                              1 - keys: [l, s]
+                                  values: []
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [l,s,memoize(rnd_int(0,1,0)/10)]
@@ -3926,6 +4479,7 @@ public class GroupByTest extends AbstractCairoTest {
                         (2, 'b', -1, '2024-01-01T00:00:05'),
                         (3, 'c', NULL, '2024-01-01T00:00:06')
                     """);
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             for (int i = 0; i < 3; i++) {
                 final boolean isBatch = i < 2;
                 sqlExecutionContext.setQueryEngine(isBatch ? QueryEngine.BATCH : QueryEngine.LEGACY);
@@ -3956,7 +4510,7 @@ public class GroupByTest extends AbstractCairoTest {
                     }
                 } finally {
                     sqlExecutionContext.setParallelGroupByEnabled(configuration.isSqlParallelGroupByEnabled());
-                    sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                    sqlExecutionContext.setQueryEngine(previousEngine);
                 }
             }
         });
@@ -3990,6 +4544,7 @@ public class GroupByTest extends AbstractCairoTest {
             }
             // one partition, whose rows a plan reads as one frame
             execute("CREATE TABLE u AS (SELECT * FROM t)");
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             for (QueryEngine queryEngine : QueryEngine.values()) {
                 sqlExecutionContext.setQueryEngine(queryEngine);
                 try {
@@ -4027,7 +4582,7 @@ public class GroupByTest extends AbstractCairoTest {
                     }
                 } finally {
                     sqlExecutionContext.setParallelGroupByEnabled(configuration.isSqlParallelGroupByEnabled());
-                    sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                    sqlExecutionContext.setQueryEngine(previousEngine);
                 }
             }
         });
@@ -4043,20 +4598,23 @@ public class GroupByTest extends AbstractCairoTest {
             for (int i = 0, n = ddl.size(); i < n; i++) {
                 execute(ddl.getQuick(i));
             }
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             for (QueryEngine queryEngine : QueryEngine.values()) {
                 sqlExecutionContext.setQueryEngine(queryEngine);
                 try {
                     for (int i = 0, n = queries.size(); i < n; i++) {
                         final String query = queries.getQuick(i);
+                        assertQuery(query).noLeakCheck()
+                                .withBatchPlanContaining("Group By")
+                                .assertsPlanContaining("GroupBy vectorized: true");
                         if (queryEngine == QueryEngine.LEGACY) {
-                            assertQuery(query).noLeakCheck().assertsPlanContaining("GroupBy vectorized: true");
                             assertQuery(query).noLeakCheck().expectSize().inferRandomAccess().returns(expected.getQuick(i));
                         } else {
                             assertQuery(query).noLeakCheck().inferRandomAccess().returns(expected.getQuick(i));
                         }
                     }
                 } finally {
-                    sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                    sqlExecutionContext.setQueryEngine(previousEngine);
                 }
             }
         });
@@ -4079,8 +4637,11 @@ public class GroupByTest extends AbstractCairoTest {
                 final StringSink sink = new StringSink();
                 for (int i = 0, n = queries.size(); i < n; i++) {
                     final String query = queries.getQuick(i);
-                    TestUtils.assertContains(TestUtils.printSqlToString(db, context, "EXPLAIN " + query, sink),
-                            "GroupBy vectorized: true workers: 4");
+                    final String expectedPlan = context.getQueryEngine() == QueryEngine.BATCH
+                            // 1-arg TestWorkerPool uses WorkerPoolMode.LEGACY without a fiber host, so BATCH plans a 1-worker Group By.
+                            ? "Group By"
+                            : "GroupBy vectorized: true workers: 4";
+                    TestUtils.assertContains(TestUtils.printSqlToString(db, context, "EXPLAIN " + query, sink), expectedPlan);
                     TestUtils.assertEquals(query, expected.getQuick(i), TestUtils.printSqlToString(db, context, query, sink));
                 }
             }
@@ -4205,12 +4766,15 @@ public class GroupByTest extends AbstractCairoTest {
                         execute("ALTER TABLE " + table + " CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
                     }
                 }
+                final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
                 for (QueryEngine queryEngine : QueryEngine.values()) {
                     sqlExecutionContext.setQueryEngine(queryEngine);
                     try {
                         for (String[] query : queries) {
+                            assertQuery(query[0]).noLeakCheck()
+                                    .withBatchPlanContaining("Group By")
+                                    .assertsPlanContaining("GroupBy vectorized: true");
                             if (queryEngine == QueryEngine.LEGACY) {
-                                assertQuery(query[0]).noLeakCheck().assertsPlanContaining("GroupBy vectorized: true");
                                 // the vectorized group by knows its rows once it aggregated every frame
                                 assertQuery(query[0]).noLeakCheck().expectSize().inferRandomAccess().returns(query[1]);
                             } else {
@@ -4218,7 +4782,7 @@ public class GroupByTest extends AbstractCairoTest {
                             }
                         }
                     } finally {
-                        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                        sqlExecutionContext.setQueryEngine(previousEngine);
                     }
                 }
             }
@@ -4241,8 +4805,11 @@ public class GroupByTest extends AbstractCairoTest {
                     context.changePageFrameSizes(Math.min(frameRows, 10_000), frameRows);
                     for (String key : new String[]{"k", "hour(ts)"}) {
                         final String query = "SELECT " + key + " key, sum(v) s, avg(v) a, min(v) mn, max(v) mx FROM t ORDER BY key";
-                        TestUtils.assertContains(TestUtils.printSqlToString(db, context, "EXPLAIN " + query, new StringSink()),
-                                "GroupBy vectorized: true workers: 4");
+                        final String expectedPlan = context.getQueryEngine() == QueryEngine.BATCH
+                                // 1-arg TestWorkerPool uses WorkerPoolMode.LEGACY without a fiber host, so BATCH plans a 1-worker Group By.
+                                ? "Group By"
+                                : "GroupBy vectorized: true workers: 4";
+                        TestUtils.assertContains(TestUtils.printSqlToString(db, context, "EXPLAIN " + query, new StringSink()), expectedPlan);
                         // the INT values of v take the row-by-row group by, which reads the column tops as SHORT does
                         TestUtils.assertSqlCursors(compiler, context,
                                 "SELECT " + key + " key, sum(v::INT) s, avg(v::INT) a, min(v::INT) mn, max(v::INT) mx FROM t ORDER BY key", query, LOG);
@@ -4357,6 +4924,23 @@ public class GroupByTest extends AbstractCairoTest {
             final String united = "SELECT s, count() c FROM (SELECT s FROM gt UNION ALL SELECT s FROM gu)";
             assertQuery(joined + " ORDER BY s")
                     .expectSize()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Sort               |       |       1 |
+                            |  1 | └─Group By         |       |       1 |
+                            |* 2 |   └─Hash Join      |       |       1 |
+                            |  3 |     ├─Table Scan   | gu    |       1 |
+                            |  4 |     └─Hash Build   |       |       1 |
+                            |  5 |       └─Table Scan | gt    |       1 |
+                            ---------------------------------------------
+
+                              0 - keys: [s]
+                              1 - keys: [t.s]
+                                  values: [count() AS c]
+                              2 - condition: t.k = u.k
+                            """)
                     .withPlan("""
                             Encode sort light
                               keys: [s]
@@ -4385,6 +4969,25 @@ public class GroupByTest extends AbstractCairoTest {
                             """);
             assertQuery(united + " ORDER BY s")
                     .expectSize()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Sort               |       |       1 |
+                            |  1 | └─Group By         |       |       1 |
+                            |  2 |   └─Union All      |       |       1 |
+                            |  3 |     ├─Projection   |       |       1 |
+                            |  4 |     │ └─Table Scan | gt    |       1 |
+                            |  5 |     └─Projection   |       |       1 |
+                            |  6 |       └─Table Scan | gu    |       1 |
+                            ---------------------------------------------
+
+                              0 - keys: [s]
+                              1 - keys: [s]
+                                  values: [count() AS c]
+                              3 - columns: [s::SYMBOL]
+                              5 - columns: [s::SYMBOL]
+                            """)
                     .withPlan("""
                             Encode sort light
                               keys: [s]
@@ -4657,6 +5260,22 @@ public class GroupByTest extends AbstractCairoTest {
             String query = "select s2, sum(l) from t where s2 in ('c') latest on ts partition by s1";
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Group By       |       |       1 |
+                            |  1 | └─Latest By    |       |       1 |
+                            |* 2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+
+                              0 - keys: [s2]
+                                  values: [sum(l)]
+                              1 - keys: [s1]
+                                  timestamp: ts
+                              2 - filter: s2 IN ('c')
+                                  order: ts desc
+                            """)
                     .assertsPlan("""
                             GroupBy vectorized: false
                               keys: [s2]
@@ -4693,6 +5312,24 @@ public class GroupByTest extends AbstractCairoTest {
             String query = "select s2, sum(l) from t where s2 in ('c', 'd') latest on ts partition by s1 order by s2";
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Sort             |       |       1 |
+                            |  1 | └─Group By       |       |       1 |
+                            |  2 |   └─Latest By    |       |       1 |
+                            |* 3 |     └─Table Scan | t     |       1 |
+                            -------------------------------------------
+
+                              0 - keys: [s2]
+                              1 - keys: [s2]
+                                  values: [sum(l)]
+                              2 - keys: [s1]
+                                  timestamp: ts
+                              3 - filter: s2 IN ('c', 'd')
+                                  order: ts desc
+                            """)
                     .assertsPlan("""
                             Encode sort light
                               keys: [s2]
@@ -4732,6 +5369,22 @@ public class GroupByTest extends AbstractCairoTest {
             String query = "select concat('_', s2, '_'), sum(l) from t where s2 in ('d') latest on ts partition by s1";
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Group By       |       |       1 |
+                            |  1 | └─Latest By    |       |       1 |
+                            |* 2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+
+                              0 - keys: [concat('_', s2, '_')]
+                                  values: [sum(l)]
+                              1 - keys: [s1]
+                                  timestamp: ts
+                              2 - filter: s2 IN ('d')
+                                  order: ts desc
+                            """)
                     .assertsPlan("""
                             GroupBy vectorized: false
                               keys: [concat]
@@ -4769,6 +5422,18 @@ public class GroupByTest extends AbstractCairoTest {
                             """;
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |* 1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+
+                              0 - keys: [a, b, c AS z]
+                                  values: [count() AS views]
+                              1 - filter: a = 1
+                            """)
                     .assertsPlan("""
                             Async JIT Group By workers: 1
                               keys: [a,b,z]
@@ -4841,6 +5506,32 @@ public class GroupByTest extends AbstractCairoTest {
 
             assertQuery(query1)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------------------
+                            | Id | Operation                  | Table | Workers |
+                            -----------------------------------------------------
+                            |  0 | Projection                 |       |       1 |
+                            |  1 | └─Stream Group By          |       |       1 |
+                            |  2 |   └─Sort                   |       |       1 |
+                            |  3 |     └─Projection           |       |       1 |
+                            |* 4 |       └─Filter             |       |       1 |
+                            |* 5 |         └─Hash Join        |       |       1 |
+                            |  6 |           ├─Table Scan     | tab   |       1 |
+                            |  7 |           └─Hash Build     |       |       1 |
+                            |  8 |             └─Group By     |       |       1 |
+                            |  9 |               └─Table Scan | tab   |       1 |
+                            -----------------------------------------------------
+
+                              0 - columns: [ts, i, avg, sum, first_value]
+                              1 - keys: [i]
+                                  values: [max(ts) AS ts, avg(j), sum(j::DOUBLE), first(j::DOUBLE) AS first_value]
+                              2 - keys: [i, ts]
+                              3 - columns: [data.ts, data.i, data.j]
+                              4 - filter: data.ts >= cnt.max - 80000
+                              5 - condition: cnt.i = data.i
+                              8 - keys: [i]
+                                  values: [max(ts)]
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Stream Group By
@@ -4910,6 +5601,30 @@ public class GroupByTest extends AbstractCairoTest {
 
             assertQuery(query2)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------------
+                            | Id | Operation              | Table | Workers |
+                            -------------------------------------------------
+                            |  0 | Sort                   |       |       1 |
+                            |  1 | └─Projection           |       |       1 |
+                            |  2 |   └─Group By           |       |       1 |
+                            |  3 |     └─Limit            |       |       1 |
+                            |  4 |       └─Projection     |       |       1 |
+                            |  5 |         └─Window       |       |       1 |
+                            |  6 |           └─Table Scan | tab   |       1 |
+                            -------------------------------------------------
+
+                              0 - keys: [i]
+                              1 - columns: [ts, i, avg, sum, first_value]
+                              2 - keys: [i]
+                                  values: [last(ts) AS ts, last(avg) AS avg, last(sum) AS sum, last(first_value) AS first_value]
+                              3 - limit: -100
+                              4 - columns: [ts, i, avg, sum, first_value]
+                              5 - functions: [avg(j), sum(j), first_value(j)]
+                                  partition by: [i]
+                                  order by: [ts]
+                                  frame: range between 80000 preceding and current row
+                            """)
                     .assertsPlan("""
                             Encode sort light
                               keys: [i]
@@ -4943,6 +5658,18 @@ public class GroupByTest extends AbstractCairoTest {
                             """;
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |* 1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+
+                              0 - keys: [a, b, c AS z]
+                                  values: [count() AS views]
+                              1 - filter: a = 1
+                            """)
                     .assertsPlan("""
                             Async JIT Group By workers: 1
                               keys: [a,b,z]
@@ -4978,6 +5705,18 @@ public class GroupByTest extends AbstractCairoTest {
                             """;
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |* 1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+
+                              0 - keys: [a, b AS B, c AS z]
+                                  values: [count() AS views]
+                              1 - filter: a = 1
+                            """)
                     .assertsPlan("""
                             Async JIT Group By workers: 1
                               keys: [a,B,z]
@@ -5015,6 +5754,20 @@ public class GroupByTest extends AbstractCairoTest {
                             """;
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Group By     |       |       1 |
+                            |* 2 |   └─Table Scan | x     |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [a, b, c AS z, views]
+                              1 - keys: [a, b, c]
+                                  values: [count() AS views]
+                              2 - filter: a = 1
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Async JIT Group By workers: 1
@@ -5053,6 +5806,18 @@ public class GroupByTest extends AbstractCairoTest {
                             """;
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |* 1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+
+                              0 - keys: [a, b, c]
+                                  values: [count() AS views]
+                              1 - filter: a = 1
+                            """)
                     .assertsPlan("""
                             Async JIT Group By workers: 1
                               keys: [a,b,c]
@@ -5193,6 +5958,21 @@ public class GroupByTest extends AbstractCairoTest {
 
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation       | Table  | Workers |
+                            -------------------------------------------
+                            |  0 | Stream Group By |        |       1 |
+                            |* 1 | └─Table Scan    | trades |       1 |
+                            -------------------------------------------
+
+                              0 - keys: [delivery_start_utc AS y_utc_15m]
+                                  values: [sum(case(seller = 'sf', -1.0 * volume_mw, buyer = 'sf', 1.0 * volume_mw, 0.0)) AS y_sf_position_mw]
+                              1 - filter: seller = 'sf' OR buyer = 'sf'
+
+                            Note
+                              - output ordered by y_utc_15m
+                            """)
                     .assertsPlan("""
                             Async JIT Stream Group By workers: 1
                               keys: [y_utc_15m]
@@ -5222,6 +6002,22 @@ public class GroupByTest extends AbstractCairoTest {
                     """;
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |  1 | └─Sort           |       |       1 |
+                            |  2 |   └─Group By     |       |       1 |
+                            |* 3 |     └─Table Scan | x     |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [a, sum, z, views]
+                              1 - keys: [a, b, z]
+                              2 - keys: [a, b, c AS z]
+                                  values: [sum(b), count() AS views]
+                              3 - filter: a = 1
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Encode sort light
@@ -5272,6 +6068,22 @@ public class GroupByTest extends AbstractCairoTest {
                             LIMIT 1000, 1010;""";
             assertQuery(query1)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Top K             |       |       1 |
+                            |  1 | └─Group By        |       |       1 |
+                            |* 2 |   └─Interval Scan | hits  |       1 |
+                            --------------------------------------------
+
+                              0 - keys: [PageViews desc]
+                                  limit: 1000, 1010
+                              1 - keys: [TraficSourceID, SearchEngineID, AdvEngineID, case(SearchEngineID = 0 AND AdvEngineID = 0, Referer, '') AS Src, URL AS Dst]
+                                  values: [count() AS PageViews]
+                              2 - intervals: EventTime in [2013-07-01, 2013-07-31T23:59:59.000001Z)
+                                  filter: CounterID = 62 AND IsRefresh = 0
+                            """)
                     .assertsPlan("""
                             Encode sort light lo: 1000 hi: 1010
                               keys: [PageViews desc]
@@ -5295,6 +6107,22 @@ public class GroupByTest extends AbstractCairoTest {
                             LIMIT 1000, 1010;""";
             assertQuery(query2)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Top K             |       |       1 |
+                            |  1 | └─Group By        |       |       1 |
+                            |* 2 |   └─Interval Scan | hits  |       1 |
+                            --------------------------------------------
+
+                              0 - keys: [PageViews desc]
+                                  limit: 1000, 1010
+                              1 - keys: [TraficSourceID, SearchEngineID, AdvEngineID, case(SearchEngineID = 0 AND AdvEngineID = 0, Referer, '') AS Src, URL]
+                                  values: [count() AS PageViews]
+                              2 - intervals: EventTime in [2013-07-01, 2013-07-31T23:59:59.000001Z)
+                                  filter: CounterID = 62 AND IsRefresh = 0
+                            """)
                     .assertsPlan("""
                             Encode sort light lo: 1000 hi: 1010
                               keys: [PageViews desc]
@@ -5317,6 +6145,24 @@ public class GroupByTest extends AbstractCairoTest {
                     LIMIT 1000, 1010;""";
             assertQuery(query3)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------
+                            | Id | Operation           | Table | Workers |
+                            ----------------------------------------------
+                            |  0 | Top K               |       |       1 |
+                            |  1 | └─Projection        |       |       1 |
+                            |  2 |   └─Group By        |       |       1 |
+                            |* 3 |     └─Interval Scan | hits  |       1 |
+                            ----------------------------------------------
+
+                              0 - keys: [PageViews desc]
+                                  limit: 1000, 1010
+                              1 - columns: [TraficSourceID, SearchEngineID, AdvEngineID, Src, URL, PageViews, cat]
+                              2 - keys: [TraficSourceID, SearchEngineID, AdvEngineID, case(SearchEngineID = 0 AND AdvEngineID = 0, Referer, '') AS Src, URL, concat(lpad(TraficSourceID::STRING, 10, '0'), lpad(Referer, 32, '0')) AS cat]
+                                  values: [count() AS PageViews]
+                              3 - intervals: EventTime in [2013-07-01, 2013-07-31T23:59:59.000001Z)
+                                  filter: CounterID = 62 AND IsRefresh = 0
+                            """)
                     .assertsPlan("""
                             Encode sort light lo: 1000 hi: 1010
                               keys: [PageViews desc]
@@ -5352,6 +6198,21 @@ public class GroupByTest extends AbstractCairoTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Sort             |       |       1 |
+                            |  1 | └─Projection     |       |       1 |
+                            |  2 |   └─Group By     |       |       1 |
+                            |  3 |     └─Table Scan | t     |       1 |
+                            -------------------------------------------
+
+                              0 - keys: [k1, key2]
+                              1 - columns: [k1, key2, key2 AS key21, count]
+                              2 - keys: [key2, key1 AS k1]
+                                  values: [count()]
+                            """)
                     .assertsPlan("""
                             Encode sort light
                               keys: [k1, key2]
@@ -5383,6 +6244,21 @@ public class GroupByTest extends AbstractCairoTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Sort             |       |       1 |
+                            |  1 | └─Projection     |       |       1 |
+                            |  2 |   └─Group By     |       |       1 |
+                            |  3 |     └─Table Scan | t     |       1 |
+                            -------------------------------------------
+
+                              0 - keys: [column, key, key1 desc]
+                              1 - columns: [key + 1 AS column, key, key AS key1, count]
+                              2 - keys: [key]
+                                  values: [count()]
+                            """)
                     .assertsPlan("""
                             Encode sort light
                               keys: [column, key, key1 desc]
@@ -5414,6 +6290,25 @@ public class GroupByTest extends AbstractCairoTest {
 
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation            | Table | Workers |
+                            -----------------------------------------------
+                            |  0 | Sort                 |       |       1 |
+                            |  1 | └─Projection         |       |       1 |
+                            |  2 |   └─Group By         |       |       1 |
+                            |* 3 |     └─Hash Join      |       |       1 |
+                            |  4 |       ├─Table Scan   | t1    |       1 |
+                            |  5 |       └─Hash Build   |       |       1 |
+                            |  6 |         └─Table Scan | t2    |       1 |
+                            -----------------------------------------------
+
+                              0 - keys: [x, max, dateadd]
+                              1 - columns: [x, max, dateadd('s', max::INT, dateadd)]
+                              2 - keys: [t1.x, t2.x AS x1, dateadd('d', t1.x, '2023-03-01T00:00:00'::TIMESTAMP)]
+                                  values: [max(t2.y)]
+                              3 - condition: t1.y = t2.y
+                            """)
                     .assertsPlan("""
                             Encode sort light
                               keys: [x, max, dateadd]
@@ -5759,6 +6654,16 @@ public class GroupByTest extends AbstractCairoTest {
             String query = "SELECT sum(v), min(v), max(v), count(*), avg(v), first(v), last(v) FROM t";
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |  1 | └─Table Scan | t     |       1 |
+                            ---------------------------------------
+
+                              0 - values: [sum(v), min(v), max(v), count(), avg(v), first(v), last(v)]
+                            """)
                     .assertsPlan("""
                             Async Group By workers: 1
                               vectorized: true
@@ -5863,6 +6768,16 @@ public class GroupByTest extends AbstractCairoTest {
             String query = "SELECT first(v), last(v), first_not_null(v), last_not_null(v) FROM t";
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |  1 | └─Table Scan | t     |       1 |
+                            ---------------------------------------
+
+                              0 - values: [first(v), last(v), first_not_null(v), last_not_null(v)]
+                            """)
                     .assertsPlan("""
                             Async Group By workers: 1
                               vectorized: true
@@ -5899,6 +6814,16 @@ public class GroupByTest extends AbstractCairoTest {
             String query = "SELECT first(v), last(v + 1) FROM t";
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |  1 | └─Table Scan | t     |       1 |
+                            ---------------------------------------
+
+                              0 - values: [first(v), last(v + 1)]
+                            """)
                     .assertsPlan("""
                             Async Group By workers: 1
                               vectorized: true
@@ -5963,6 +6888,16 @@ public class GroupByTest extends AbstractCairoTest {
             String query = "SELECT first(v * 2), last(v + 1) FROM t";
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |  1 | └─Table Scan | t     |       1 |
+                            ---------------------------------------
+
+                              0 - values: [first(v * 2), last(v + 1)]
+                            """)
                     .assertsPlan("""
                             Async Group By workers: 1
                               vectorized: false
@@ -6000,6 +6935,17 @@ public class GroupByTest extends AbstractCairoTest {
             String query = "SELECT sum(v), count(*), first(v) FROM t WHERE v > 15";
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |* 1 | └─Table Scan | t     |       1 |
+                            ---------------------------------------
+
+                              0 - values: [sum(v), count(), first(v)]
+                              1 - filter: v > 15
+                            """)
                     .assertsPlan("""
                             Async JIT Group By workers: 1
                               vectorized: false
@@ -6117,6 +7063,23 @@ public class GroupByTest extends AbstractCairoTest {
 
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Projection        |       |       1 |
+                            |  1 | └─Stream Group By |       |       1 |
+                            |* 2 |   └─Table Scan    | tab   |       1 |
+                            --------------------------------------------
+
+                              0 - columns: [created AS ref0]
+                              1 - keys: [created]
+                                  values: []
+                              2 - filter: created IS NOT NULL
+
+                            Note
+                              - output ordered by ref0
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Async JIT Stream Group By workers: 1
@@ -6158,6 +7121,26 @@ public class GroupByTest extends AbstractCairoTest {
 
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------
+                            | Id | Operation           | Table | Workers |
+                            ----------------------------------------------
+                            |  0 | Stream Group By     |       |       1 |
+                            |  1 | └─Projection        |       |       1 |
+                            |  2 |   └─Stream Group By |       |       1 |
+                            |* 3 |     └─Table Scan    | tab   |       1 |
+                            ----------------------------------------------
+
+                              0 - keys: [ref0]
+                                  values: []
+                              1 - columns: [dateadd('h', 1, created) AS ref0]
+                              2 - keys: [created]
+                                  values: []
+                              3 - filter: created IS NOT NULL
+
+                            Note
+                              - output ordered by ref0
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Distinct
@@ -6204,6 +7187,21 @@ public class GroupByTest extends AbstractCairoTest {
 
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Stream Group By |       |       1 |
+                            |* 1 | └─Table Scan    | tab   |       1 |
+                            ------------------------------------------
+
+                              0 - keys: [created]
+                                  values: []
+                              1 - filter: created IS NOT NULL
+
+                            Note
+                              - output ordered by created
+                            """)
                     .assertsPlan("""
                             Async JIT Stream Group By workers: 1
                               keys: [created]
@@ -6244,6 +7242,21 @@ public class GroupByTest extends AbstractCairoTest {
             String query = "select sym, hour(ts), avg(bid) avgBid from x group by hour(ts), sym order by hour(ts), sym";
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Sort             |       |       1 |
+                            |  1 | └─Projection     |       |       1 |
+                            |  2 |   └─Group By     |       |       1 |
+                            |  3 |     └─Table Scan | x     |       1 |
+                            -------------------------------------------
+
+                              0 - keys: [hour, sym]
+                              1 - columns: [sym, hour, avgBid]
+                              2 - keys: [hour(ts), sym]
+                                  values: [avg(bid) AS avgBid]
+                            """)
                     .assertsPlan("""
                             Encode sort light
                               keys: [hour, sym]
@@ -6306,6 +7319,21 @@ public class GroupByTest extends AbstractCairoTest {
 
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Sort             |       |       1 |
+                            |  1 | └─Projection     |       |       1 |
+                            |  2 |   └─Group By     |       |       1 |
+                            |  3 |     └─Table Scan | avg   |       1 |
+                            -------------------------------------------
+
+                              0 - keys: [category]
+                              1 - columns: [sum, sum1, category]
+                              2 - keys: [category]
+                                  values: [sum(sum), sum(count) AS sum1]
+                            """)
                     .assertsPlan("""
                             Encode sort light
                               keys: [category]

@@ -334,33 +334,39 @@ public class HashJoinGroupByHorizonTest extends AbstractCairoTest {
                         {
                                 "SELECT h.offset / 1_000_000 sec, sum(CASE WHEN t.qty * 50 > " + FUSED_SUBQUERY + " THEN p.price ELSE 0.0 END) c,"
                                         + " avg(p.price) px FROM trades t HORIZON JOIN prices p ON (t.sym = p.sym) LIST (0, 60s) AS h ORDER BY 1",
-                                "p.price,0.0])),avg(p.price)]"
+                                "p.price,0.0])),avg(p.price)]",
+                                "p.price, 0.0)) AS c, avg(p.price) AS px]"
                         },
                         {
                                 "SELECT h.offset / 1_000_000 sec, sum(CASE WHEN t.qty * 50 > " + FUSED_SUBQUERY + " THEN p.price ELSE 0.0 END) c,"
                                         + " avg(q.price) qx FROM trades t HORIZON JOIN prices p ON (t.sym = p.sym) HORIZON JOIN prices q ON (t.v = q.v)"
                                         + " LIST (0, 60s) AS h ORDER BY 1",
-                                "p.price,0.0])),avg(q.price)]"
+                                "p.price,0.0])),avg(q.price)]",
+                                "p.price, 0.0)) AS c, avg(q.price) AS qx]"
                         },
                         {
                                 "SELECT t.sym, sum(CASE WHEN t.qty * 50 > " + FUSED_SUBQUERY + " THEN r.w ELSE 0.0 END) a, sum(r.w) b"
                                         + " FROM trades t JOIN refs r ON t.k = r.k ORDER BY 1",
-                                "r.w,0.0])),sum(r.w)]"
+                                "r.w,0.0])),sum(r.w)]",
+                                "r.w, 0.0)) AS a, sum(r.w) AS b]"
                         },
                         {
                                 "SELECT sym, t.qty * 50 > " + FUSED_SUBQUERY + " big, sum(CASE WHEN qty * 50 > " + FUSED_SUBQUERY
                                         + " THEN qty ELSE 0.0 END) q FROM trades t ORDER BY 1, 2",
-                                "qty,0.0]))]"
+                                "qty,0.0]))]",
+                                "qty, 0.0)) AS q]"
                         },
                         {
                                 "SELECT ts, sum(CASE WHEN qty * 50 > " + FUSED_SUBQUERY + " THEN qty ELSE 0.0 END) q, count() n FROM trades SAMPLE BY 1m",
-                                "qty,0.0])),count(*)]"
+                                "qty,0.0])),count(*)]",
+                                "qty, 0.0)) AS q, count() AS n]"
                         }
                 };
                 for (String[] c : cases) {
                     assertQuery(c[0])
                             .withContext(context)
                             .noLeakCheck()
+                            .withBatchPlanContaining("Subquery #1", "Group By", "Hash Join", c[2])
                             .assertsPlanContaining("Async Hash Join Group By", c[1]);
                 }
             }
@@ -636,9 +642,12 @@ public class HashJoinGroupByHorizonTest extends AbstractCairoTest {
                         .withContext(context)
                         .noLeakCheck());
                 if (isEnabled && isFused) {
-                    assertion.withPlanContaining("Async Hash Join Group By");
+                    assertion.withPlanContaining("Async Hash Join Group By")
+                            // BATCH pipelines Group By directly over Hash Join instead of a separate fused operator.
+                            .withBatchPlanContaining("Group By", "Hash ");
                 } else {
-                    assertion.withPlanNotContaining("Hash Join Group By");
+                    assertion.withPlanNotContaining("Hash Join Group By")
+                            .withBatchPlanContaining("Group By");
                 }
                 assertion.returns(expected);
             } finally {
@@ -724,7 +733,14 @@ public class HashJoinGroupByHorizonTest extends AbstractCairoTest {
     // The sub-query on its own fuses under the context, so the outer queries compile it fused.
     private static void assertSubqueryFuses(SqlExecutionContextImpl context) throws Exception {
         try (RecordCursorFactory factory = context.getCairoEngine().select(FUSED_SUBQUERY, context)) {
-            Assert.assertTrue(plan(factory, context).contains("Async Hash Join Group By"));
+            final String p = plan(factory, context);
+            if (isBatchEngine()) {
+                // BATCH executes fused hash-join aggregation as Group By over Hash Join rather
+                // than LEGACY's Async Hash Join Group By operator.
+                Assert.assertTrue(p, p.contains("Group By") && p.contains("Hash Join"));
+            } else {
+                Assert.assertTrue(p, p.contains("Async Hash Join Group By"));
+            }
         }
     }
 

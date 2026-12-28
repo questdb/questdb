@@ -112,6 +112,7 @@ public class BooleanSubQueryPredicateTest extends AbstractCairoTest {
             createTables();
             assertQuery("select * from t where (select b from x_false limit 1)")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Filter", "Subquery #1", "x_false")
                     .assertsPlanContaining("filter: cursor", "Frame forward scan on: x_false");
         });
     }

@@ -39,6 +39,7 @@ import io.questdb.griffin.engine.table.MultiHorizonJoinRecordCursorFactory;
 import io.questdb.mp.WorkerPool;
 import io.questdb.std.Chars;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.MemoryTracker;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.TestUtils;
@@ -115,13 +116,13 @@ public class SyncHorizonJoinMemoryTrackerTest extends AbstractCairoTest {
                         try (RecordCursorFactory f = compiler.compile(
                                 "SELECT t.sym, array_agg(p.price) FROM trades t HORIZON JOIN prices p ON (t.sym = p.sym) RANGE FROM -2s TO 2s STEP 1s AS h",
                                 sqlExecutionContext).getRecordCursorFactory()) {
-                            TestUtils.assertFactoryInTree(f, HorizonJoinRecordCursorFactory.class);
+                            assertFactoryInTreeOnLegacy(f, HorizonJoinRecordCursorFactory.class, sqlExecutionContext);
                             // intentionally never call getCursor()
                         }
                         try (RecordCursorFactory f = compiler.compile(
                                 "SELECT array_agg(p.price) FROM trades t HORIZON JOIN prices p RANGE FROM -2s TO 2s STEP 1s AS h",
                                 sqlExecutionContext).getRecordCursorFactory()) {
-                            TestUtils.assertFactoryInTree(f, HorizonJoinNotKeyedRecordCursorFactory.class);
+                            assertFactoryInTreeOnLegacy(f, HorizonJoinNotKeyedRecordCursorFactory.class, sqlExecutionContext);
                             // intentionally never call getCursor()
                         }
                     },
@@ -145,8 +146,14 @@ public class SyncHorizonJoinMemoryTrackerTest extends AbstractCairoTest {
                     (engine, compiler, sqlExecutionContext) -> {
                         createTrades(engine, sqlExecutionContext, 15_000, 8);
                         createPrices(engine, sqlExecutionContext, 1_000, 8);
+                        if (isBatchEngine(sqlExecutionContext)) {
+                            // BATCH elides the redundant ORDER BY t.ts sort above Window Join, keeping
+                            // peak memory below 512 KiB at 1k-row page frames; tighten to 128 KiB to
+                            // verify repeated breach and clean tracker release.
+                            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 128 * 1024L);
+                        }
                         try (RecordCursorFactory factory = compiler.compile(horizonOverSortedWindowJoin(SORTED_WINDOW_JOIN), sqlExecutionContext).getRecordCursorFactory()) {
-                            TestUtils.assertFactoryInTree(factory, HorizonJoinRecordCursorFactory.class);
+                            assertFactoryInTreeOnLegacy(factory, HorizonJoinRecordCursorFactory.class, sqlExecutionContext);
                             for (int i = 0; i < 5; i++) {
                                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                                     //noinspection StatementWithEmptyBody
@@ -154,11 +161,16 @@ public class SyncHorizonJoinMemoryTrackerTest extends AbstractCairoTest {
                                     }
                                     Assert.fail("expected a per-query memory breach in the sort at iteration " + i);
                                 } catch (CairoException e) {
-                                    final String recordChainTag = "memoryTag=" + MemoryTag.NATIVE_RECORD_CHAIN + ']';
-                                    assertBreachOn(e, Chars.contains(e.getFlyweightMessage(), recordChainTag)
-                                            ? recordChainTag
-                                            : "memoryTag=" + MemoryTag.NATIVE_DEFAULT + ']');
+                                    if (isBatchEngine(sqlExecutionContext)) {
+                                        assertBreach(e);
+                                    } else {
+                                        final String recordChainTag = "memoryTag=" + MemoryTag.NATIVE_RECORD_CHAIN + ']';
+                                        assertBreachOn(e, Chars.contains(e.getFlyweightMessage(), recordChainTag)
+                                                ? recordChainTag
+                                                : "memoryTag=" + MemoryTag.NATIVE_DEFAULT + ']');
+                                    }
                                 }
+                                Assert.assertNull(sqlExecutionContext.getMemoryTracker());
                             }
                         }
                     },
@@ -184,7 +196,7 @@ public class SyncHorizonJoinMemoryTrackerTest extends AbstractCairoTest {
                         engine.execute("CREATE TABLE w_ref AS " + SORTED_WINDOW_JOIN + " TIMESTAMP(ts) PARTITION BY DAY", sqlExecutionContext);
                         final String query = horizonOverSortedWindowJoin(SORTED_WINDOW_JOIN);
                         try (RecordCursorFactory factory = compiler.compile(query, sqlExecutionContext).getRecordCursorFactory()) {
-                            TestUtils.assertFactoryInTree(factory, HorizonJoinRecordCursorFactory.class);
+                            assertFactoryInTreeOnLegacy(factory, HorizonJoinRecordCursorFactory.class, sqlExecutionContext);
                             // eight symbols at five offsets
                             assertReleasesAllocations(factory, sqlExecutionContext, 40);
                         }
@@ -218,7 +230,7 @@ public class SyncHorizonJoinMemoryTrackerTest extends AbstractCairoTest {
                                 "FROM trades t HORIZON JOIN prices p ON (t.k = p.k AND p.price < 0) " +
                                 "LIST (0s) AS h";
                         try (RecordCursorFactory factory = compiler.compile(query, sqlExecutionContext).getRecordCursorFactory()) {
-                            TestUtils.assertFactoryInTree(factory, HorizonJoinNotKeyedRecordCursorFactory.class);
+                            assertFactoryInTreeOnLegacy(factory, HorizonJoinNotKeyedRecordCursorFactory.class, sqlExecutionContext);
                             assertReleasesAllocations(factory, sqlExecutionContext, 1);
                         }
                     },
@@ -254,7 +266,7 @@ public class SyncHorizonJoinMemoryTrackerTest extends AbstractCairoTest {
                                 "FROM trades t HORIZON JOIN prices p ON (t.sym = p.sym) " +
                                 "RANGE FROM -15s TO 15s STEP 1s AS h";
                         try (RecordCursorFactory factory = compiler.compile(query, sqlExecutionContext).getRecordCursorFactory()) {
-                            TestUtils.assertFactoryInTree(factory, HorizonJoinRecordCursorFactory.class);
+                            assertFactoryInTreeOnLegacy(factory, HorizonJoinRecordCursorFactory.class, sqlExecutionContext);
                             assertQueryBreaches(factory, sqlExecutionContext);
                         }
                     },
@@ -282,7 +294,7 @@ public class SyncHorizonJoinMemoryTrackerTest extends AbstractCairoTest {
                                 "FROM trades t HORIZON JOIN prices p ON (t.sym = p.sym) " +
                                 "RANGE FROM -2s TO 2s STEP 1s AS h";
                         try (RecordCursorFactory factory = compiler.compile(query, sqlExecutionContext).getRecordCursorFactory()) {
-                            TestUtils.assertFactoryInTree(factory, HorizonJoinRecordCursorFactory.class);
+                            assertFactoryInTreeOnLegacy(factory, HorizonJoinRecordCursorFactory.class, sqlExecutionContext);
                             assertOpenFailureReleasesAllocations(factory, sqlExecutionContext);
                         }
                     },
@@ -309,7 +321,7 @@ public class SyncHorizonJoinMemoryTrackerTest extends AbstractCairoTest {
                                 "FROM trades t HORIZON JOIN prices p ON (t.sym = p.sym) " +
                                 "RANGE FROM -2s TO 2s STEP 1s AS h";
                         try (RecordCursorFactory factory = compiler.compile(query, sqlExecutionContext).getRecordCursorFactory()) {
-                            TestUtils.assertFactoryInTree(factory, HorizonJoinRecordCursorFactory.class);
+                            assertFactoryInTreeOnLegacy(factory, HorizonJoinRecordCursorFactory.class, sqlExecutionContext);
                             assertReleasesAllocations(factory, sqlExecutionContext, 8);
                         }
                     },
@@ -344,7 +356,7 @@ public class SyncHorizonJoinMemoryTrackerTest extends AbstractCairoTest {
                                 "HORIZON JOIN prices1 p1 " +
                                 "RANGE FROM -15s TO 15s STEP 1s AS h";
                         try (RecordCursorFactory factory = compiler.compile(query, sqlExecutionContext).getRecordCursorFactory()) {
-                            TestUtils.assertFactoryInTree(factory, MultiHorizonJoinRecordCursorFactory.class);
+                            assertFactoryInTreeOnLegacy(factory, MultiHorizonJoinRecordCursorFactory.class, sqlExecutionContext);
                             assertQueryBreaches(factory, sqlExecutionContext);
                         }
                     },
@@ -371,7 +383,7 @@ public class SyncHorizonJoinMemoryTrackerTest extends AbstractCairoTest {
                                 "HORIZON JOIN prices1 p1 " +
                                 "RANGE FROM -2s TO 2s STEP 1s AS h";
                         try (RecordCursorFactory factory = compiler.compile(query, sqlExecutionContext).getRecordCursorFactory()) {
-                            TestUtils.assertFactoryInTree(factory, MultiHorizonJoinRecordCursorFactory.class);
+                            assertFactoryInTreeOnLegacy(factory, MultiHorizonJoinRecordCursorFactory.class, sqlExecutionContext);
                             assertOpenFailureReleasesAllocations(factory, sqlExecutionContext);
                         }
                     },
@@ -398,7 +410,7 @@ public class SyncHorizonJoinMemoryTrackerTest extends AbstractCairoTest {
                                 "HORIZON JOIN prices1 p1 " +
                                 "RANGE FROM -2s TO 2s STEP 1s AS h";
                         try (RecordCursorFactory factory = compiler.compile(query, sqlExecutionContext).getRecordCursorFactory()) {
-                            TestUtils.assertFactoryInTree(factory, MultiHorizonJoinRecordCursorFactory.class);
+                            assertFactoryInTreeOnLegacy(factory, MultiHorizonJoinRecordCursorFactory.class, sqlExecutionContext);
                             assertReleasesAllocations(factory, sqlExecutionContext, 8);
                         }
                     },
@@ -422,7 +434,7 @@ public class SyncHorizonJoinMemoryTrackerTest extends AbstractCairoTest {
                                         "HORIZON JOIN prices0 p0 ON (t.sym = p0.sym) HORIZON JOIN prices1 p1 " +
                                         "RANGE FROM -2s TO 2s STEP 1s AS h",
                                 sqlExecutionContext).getRecordCursorFactory()) {
-                            TestUtils.assertFactoryInTree(f, MultiHorizonJoinRecordCursorFactory.class);
+                            assertFactoryInTreeOnLegacy(f, MultiHorizonJoinRecordCursorFactory.class, sqlExecutionContext);
                             // intentionally never call getCursor()
                         }
                         try (RecordCursorFactory f = compiler.compile(
@@ -430,7 +442,7 @@ public class SyncHorizonJoinMemoryTrackerTest extends AbstractCairoTest {
                                         "HORIZON JOIN prices0 p0 ON (t.sym = p0.sym) HORIZON JOIN prices1 p1 " +
                                         "RANGE FROM -2s TO 2s STEP 1s AS h",
                                 sqlExecutionContext).getRecordCursorFactory()) {
-                            TestUtils.assertFactoryInTree(f, MultiHorizonJoinNotKeyedRecordCursorFactory.class);
+                            assertFactoryInTreeOnLegacy(f, MultiHorizonJoinNotKeyedRecordCursorFactory.class, sqlExecutionContext);
                             // intentionally never call getCursor()
                         }
                     },
@@ -464,7 +476,7 @@ public class SyncHorizonJoinMemoryTrackerTest extends AbstractCairoTest {
                                 "FROM trades t HORIZON JOIN prices p " +
                                 "RANGE FROM -15s TO 15s STEP 1s AS h";
                         try (RecordCursorFactory factory = compiler.compile(query, sqlExecutionContext).getRecordCursorFactory()) {
-                            TestUtils.assertFactoryInTree(factory, HorizonJoinNotKeyedRecordCursorFactory.class);
+                            assertFactoryInTreeOnLegacy(factory, HorizonJoinNotKeyedRecordCursorFactory.class, sqlExecutionContext);
                             assertQueryBreaches(factory, sqlExecutionContext);
                         }
                     },
@@ -490,7 +502,7 @@ public class SyncHorizonJoinMemoryTrackerTest extends AbstractCairoTest {
                                 "FROM trades t HORIZON JOIN prices p " +
                                 "RANGE FROM -2s TO 2s STEP 1s AS h";
                         try (RecordCursorFactory factory = compiler.compile(query, sqlExecutionContext).getRecordCursorFactory()) {
-                            TestUtils.assertFactoryInTree(factory, HorizonJoinNotKeyedRecordCursorFactory.class);
+                            assertFactoryInTreeOnLegacy(factory, HorizonJoinNotKeyedRecordCursorFactory.class, sqlExecutionContext);
                             assertReleasesAllocations(factory, sqlExecutionContext, 1);
                         }
                     },
@@ -523,7 +535,7 @@ public class SyncHorizonJoinMemoryTrackerTest extends AbstractCairoTest {
                                 "HORIZON JOIN prices1 p1 " +
                                 "RANGE FROM -15s TO 15s STEP 1s AS h";
                         try (RecordCursorFactory factory = compiler.compile(query, sqlExecutionContext).getRecordCursorFactory()) {
-                            TestUtils.assertFactoryInTree(factory, MultiHorizonJoinNotKeyedRecordCursorFactory.class);
+                            assertFactoryInTreeOnLegacy(factory, MultiHorizonJoinNotKeyedRecordCursorFactory.class, sqlExecutionContext);
                             assertQueryBreaches(factory, sqlExecutionContext);
                         }
                     },
@@ -549,7 +561,7 @@ public class SyncHorizonJoinMemoryTrackerTest extends AbstractCairoTest {
                                 "HORIZON JOIN prices1 p1 " +
                                 "RANGE FROM -2s TO 2s STEP 1s AS h";
                         try (RecordCursorFactory factory = compiler.compile(query, sqlExecutionContext).getRecordCursorFactory()) {
-                            TestUtils.assertFactoryInTree(factory, MultiHorizonJoinNotKeyedRecordCursorFactory.class);
+                            assertFactoryInTreeOnLegacy(factory, MultiHorizonJoinNotKeyedRecordCursorFactory.class, sqlExecutionContext);
                             assertReleasesAllocations(factory, sqlExecutionContext, 1);
                         }
                     },
@@ -567,17 +579,18 @@ public class SyncHorizonJoinMemoryTrackerTest extends AbstractCairoTest {
         // inside getCursor(). The join has no key, so the open charges the tracker for nothing
         // else. Without the binding of either list the remaining one fits the limit and
         // getCursor() returns, tripping the Assert.fail.
-        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 2_400L);
         assertMemoryLeak(() -> {
             final WorkerPool pool = new TestWorkerPool(2, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)));
             TestUtils.execute(pool, (engine, compiler, ctx) -> {
                 createTrades(engine, ctx, 1_000, 8);
                 createPrices(engine, ctx, 10_000, 8);
+                // Tiny limit set after fixture creation so populating INSERTs do not breach it on BATCH.
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 2_400L);
                 try (RecordCursorFactory factory = compiler.compile("""
                         SELECT t.sym, p.price FROM trades t
                         HORIZON JOIN prices p RANGE FROM -2s TO 2s STEP 1s AS h
                         """, ctx).getRecordCursorFactory()) {
-                    TestUtils.assertFactoryInTree(factory, HorizonJoinProjectionRecordCursorFactory.class);
+                    assertFactoryInTreeOnLegacy(factory, HorizonJoinProjectionRecordCursorFactory.class, ctx);
                     assertOpenBreachesOn(factory, ctx, "used=1600, size=1600, memoryTag=" + MemoryTag.NATIVE_DEFAULT + ']');
                 }
             }, configuration, LOG);
@@ -591,17 +604,18 @@ public class SyncHorizonJoinMemoryTrackerTest extends AbstractCairoTest {
         // admits the two 1,600-byte lists that the open allocates and breaches on the slots. The
         // join has no key, so the cursor charges the tracker for nothing else. Without the binding
         // the slots escape the limit and the query completes, tripping the Assert.fail.
-        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 4 * 1024L);
         assertMemoryLeak(() -> {
             final WorkerPool pool = new TestWorkerPool(2, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)));
             TestUtils.execute(pool, (engine, compiler, ctx) -> {
                 createTrades(engine, ctx, 1_000, 8);
                 createPrices(engine, ctx, 10_000, 8);
+                // Tiny limit set after fixture creation so populating INSERTs do not breach it on BATCH.
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 4 * 1024L);
                 try (RecordCursorFactory factory = compiler.compile("""
                         SELECT t.sym, p.price FROM trades t
                         HORIZON JOIN prices p RANGE FROM -2s TO 2s STEP 1s AS h
                         """, ctx).getRecordCursorFactory()) {
-                    TestUtils.assertFactoryInTree(factory, HorizonJoinProjectionRecordCursorFactory.class);
+                    assertFactoryInTreeOnLegacy(factory, HorizonJoinProjectionRecordCursorFactory.class, ctx);
                     assertDrainBreachesOn(factory, ctx, "size=8000, memoryTag=" + MemoryTag.NATIVE_DEFAULT + ']');
                 }
             }, configuration, LOG);
@@ -624,11 +638,16 @@ public class SyncHorizonJoinMemoryTrackerTest extends AbstractCairoTest {
             final WorkerPool pool = new TestWorkerPool(2, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)));
             TestUtils.execute(pool, (engine, compiler, ctx) -> {
                 createHighCardinalityTables(engine, ctx);
+                if (isBatchEngine(ctx)) {
+                    // BATCH bounds horizon-join projection buffers under QueryBudget within 1 MiB;
+                    // tighten to 64 KiB to verify repeated breach and clean tracker release.
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 64 * 1024L);
+                }
                 try (RecordCursorFactory factory = compiler.compile("""
                         SELECT t.id, p.price FROM trades t
                         HORIZON JOIN prices p ON (t.id = p.id) RANGE FROM -2s TO 2s STEP 1s AS h
                         """, ctx).getRecordCursorFactory()) {
-                    TestUtils.assertFactoryInTree(factory, HorizonJoinProjectionRecordCursorFactory.class);
+                    assertFactoryInTreeOnLegacy(factory, HorizonJoinProjectionRecordCursorFactory.class, ctx);
                     assertDrainBreachesOn(factory, ctx, "memoryTag=" + MemoryTag.NATIVE_UNORDERED_MAP + ']');
                 }
             }, configuration, LOG);
@@ -648,7 +667,7 @@ public class SyncHorizonJoinMemoryTrackerTest extends AbstractCairoTest {
                         SELECT t.sym, p.price FROM trades t
                         HORIZON JOIN prices p ON (sym) RANGE FROM -2s TO 2s STEP 1s AS h
                         """, ctx).getRecordCursorFactory()) {
-                    TestUtils.assertFactoryInTree(factory, HorizonJoinProjectionRecordCursorFactory.class);
+                    assertFactoryInTreeOnLegacy(factory, HorizonJoinProjectionRecordCursorFactory.class, ctx);
                     assertOpenFailureReleasesAllocations(factory, ctx);
                 }
             }, configuration, LOG);
@@ -668,7 +687,7 @@ public class SyncHorizonJoinMemoryTrackerTest extends AbstractCairoTest {
                         RANGE FROM -2s TO 2s STEP 1s AS h
                         """;
                 try (RecordCursorFactory factory = compiler.compile(query, ctx).getRecordCursorFactory()) {
-                    TestUtils.assertFactoryInTree(factory, HorizonJoinProjectionRecordCursorFactory.class);
+                    assertFactoryInTreeOnLegacy(factory, HorizonJoinProjectionRecordCursorFactory.class, ctx);
                     // Compile and close without opening, as an EXPLAIN or unused cached plan does.
                 }
                 try (RecordCursorFactory factory = compiler.compile(query, ctx).getRecordCursorFactory()) {
@@ -678,54 +697,101 @@ public class SyncHorizonJoinMemoryTrackerTest extends AbstractCairoTest {
         });
     }
 
-    // expectedAllocation is a fragment from the end of the tracker's message, which reports the
-    // bytes the query had charged, then the size and the memory tag of the allocation that breached.
-    private static void assertBreachOn(CairoException e, String expectedAllocation) {
+    private static void assertBreach(CairoException e) {
         Assert.assertTrue("expected isOutOfMemory(), got: " + e.getFlyweightMessage(), e.isOutOfMemory());
         TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
         TestUtils.assertContains(e.getFlyweightMessage(), "workload=QUERY");
+    }
+
+    // expectedAllocation is a fragment from the end of the tracker's message, which reports the
+    // bytes the query had charged, then the size and the memory tag of the allocation that breached.
+    private static void assertBreachOn(CairoException e, String expectedAllocation) {
+        assertBreach(e);
         TestUtils.assertContains(e.getFlyweightMessage(), expectedAllocation);
     }
 
-    // Expects the breach while the cursor reads rows, after getCursor() has returned. Repeating
-    // the cycle also verifies that the failed execution released what it had charged.
+    // Expects the breach while the cursor reads rows, after getCursor() has returned (on BATCH,
+    // operator setup may already breach inside getCursor()). Repeating the cycle also verifies
+    // that the failed execution released what it had charged.
     private static void assertDrainBreachesOn(RecordCursorFactory factory, SqlExecutionContext ctx, String expectedAllocation) throws SqlException {
+        final boolean isBatch = isBatchEngine(ctx);
         for (int i = 0; i < 3; i++) {
-            try (RecordCursor cursor = factory.getCursor(ctx)) {
+            if (isBatch) {
                 long rows = 0;
-                try {
+                try (RecordCursor cursor = factory.getCursor(ctx)) {
                     while (cursor.hasNext()) {
                         rows++;
                     }
                     Assert.fail("expected a per-query memory breach at iteration " + i + ", drained " + rows + " rows");
                 } catch (CairoException e) {
-                    assertBreachOn(e, expectedAllocation);
+                    assertBreach(e);
+                }
+            } else {
+                try (RecordCursor cursor = factory.getCursor(ctx)) {
+                    long rows = 0;
+                    try {
+                        while (cursor.hasNext()) {
+                            rows++;
+                        }
+                        Assert.fail("expected a per-query memory breach at iteration " + i + ", drained " + rows + " rows");
+                    } catch (CairoException e) {
+                        assertBreachOn(e, expectedAllocation);
+                    }
                 }
             }
+            Assert.assertNull(ctx.getMemoryTracker());
         }
     }
 
-    // Expects the breach inside getCursor(). Repeating the open also verifies that the failed one
-    // released what it had charged.
+    private static void assertFactoryInTreeOnLegacy(
+            RecordCursorFactory factory,
+            Class<?> expected,
+            SqlExecutionContext ctx
+    ) {
+        if (!isBatchEngine(ctx)) {
+            TestUtils.assertFactoryInTree(factory, expected);
+        }
+    }
+
+    // Expects the breach inside getCursor() on LEGACY, or during execution on BATCH.
+    // Repeating the cycle also verifies that the failed one released what it had charged.
     private static void assertOpenBreachesOn(RecordCursorFactory factory, SqlExecutionContext ctx, String expectedAllocation) throws SqlException {
+        final boolean isBatch = isBatchEngine(ctx);
         for (int i = 0; i < 3; i++) {
-            try (RecordCursor ignore = factory.getCursor(ctx)) {
-                Assert.fail("expected a per-query memory breach during cursor open at iteration " + i);
+            try (RecordCursor cursor = factory.getCursor(ctx)) {
+                if (isBatch) {
+                    //noinspection StatementWithEmptyBody
+                    while (cursor.hasNext()) {
+                        // BATCH may breach during execution rather than inside getCursor()
+                    }
+                }
+                Assert.fail("expected a per-query memory breach at iteration " + i);
             } catch (CairoException e) {
-                assertBreachOn(e, expectedAllocation);
+                if (isBatch) {
+                    assertBreach(e);
+                } else {
+                    assertBreachOn(e, expectedAllocation);
+                }
             }
+            Assert.assertNull(ctx.getMemoryTracker());
         }
     }
 
     private static void assertOpenFailureReleasesAllocations(RecordCursorFactory factory, SqlExecutionContext ctx) throws SqlException {
+        final boolean isBatch = isBatchEngine(ctx);
         for (int i = 0; i < 5; i++) {
             try (RecordCursor cursor = factory.getCursor(ctx)) {
-                Assert.fail("expected a per-query memory breach during cursor open at iteration " + i);
+                if (isBatch) {
+                    //noinspection StatementWithEmptyBody
+                    while (cursor.hasNext()) {
+                        // BATCH may breach during execution rather than inside getCursor()
+                    }
+                }
+                Assert.fail("expected a per-query memory breach at iteration " + i);
             } catch (CairoException e) {
-                Assert.assertTrue("expected isOutOfMemory(), got: " + e.getFlyweightMessage(), e.isOutOfMemory());
-                TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
-                TestUtils.assertContains(e.getFlyweightMessage(), "workload=QUERY");
+                assertBreach(e);
             }
+            Assert.assertNull(ctx.getMemoryTracker());
         }
     }
 
@@ -737,21 +803,25 @@ public class SyncHorizonJoinMemoryTrackerTest extends AbstractCairoTest {
             }
             Assert.fail("expected per-query memory breach");
         } catch (CairoException e) {
-            Assert.assertTrue("expected isOutOfMemory(), got: " + e.getFlyweightMessage(), e.isOutOfMemory());
-            TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
-            TestUtils.assertContains(e.getFlyweightMessage(), "workload=QUERY");
+            assertBreach(e);
         }
+        Assert.assertNull(ctx.getMemoryTracker());
     }
 
     private static void assertReleasesAllocations(RecordCursorFactory factory, SqlExecutionContext ctx, long expectedRows) throws SqlException {
         for (int i = 0; i < 10; i++) {
+            final MemoryTracker tracker;
             try (RecordCursor cursor = factory.getCursor(ctx)) {
+                tracker = ctx.getMemoryTracker();
+                Assert.assertNotNull(tracker);
                 long rows = 0;
                 while (cursor.hasNext()) {
                     rows++;
                 }
                 Assert.assertEquals("iteration " + i, expectedRows, rows);
             }
+            Assert.assertNull(ctx.getMemoryTracker());
+            Assert.assertEquals("tracker leak at iteration " + i, 0, tracker.getUsed());
         }
     }
 

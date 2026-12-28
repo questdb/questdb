@@ -156,7 +156,7 @@ public class QueryHostAvailabilityTest extends AbstractBootstrapTest {
                     TestUtils.assertEventually(() -> Assert.assertEquals(before + 1, metrics.creditSuspensionsCount()));
                     bus.setQueryParallelFiberDispatcher(null);
                     try {
-                        socket.getOutputStream().write(QwpWireTestFixtures.maskedFrame(WebSocketOpcode.BINARY, QwpWireTestFixtures.buildCreditFrame(11, 65536)));
+                        socket.getOutputStream().write(QwpWireTestFixtures.maskedFrame(WebSocketOpcode.BINARY, QwpWireTestFixtures.buildCreditFrame(11, 256 * 1024)));
                         assertQwpError(socket, 11);
                     } finally {
                         bus.setQueryParallelFiberDispatcher(host);

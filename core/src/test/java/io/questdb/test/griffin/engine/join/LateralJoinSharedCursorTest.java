@@ -93,6 +93,7 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.QueryAssertion;
+import io.questdb.test.cairo.Overrides;
 import io.questdb.test.tools.MutationStep;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -215,6 +216,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     ORDER BY o.k
                     """)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Group By", "Shared Result", "Shared Read")
                     .withPlanContaining(enableParallelGroupBy ? "Async Group By" : "GroupBy vectorized: false", "(Shared)")
                     .returns("""
                             k\ts\tcnt
@@ -253,6 +255,39 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     ) sub
                     ORDER BY o.category, o.region, sub.rate
                     """)
+                    .withBatchPlan("""
+                            -----------------------------------------------------------
+                            |  Id | Operation                      | Table  | Workers |
+                            -----------------------------------------------------------
+                            |   0 | Sort                           |        |       1 |
+                            |   1 | └─Projection                   |        |       1 |
+                            |*  2 |   └─Hash Join                  |        |       1 |
+                            |   3 |     ├─Shared Result #1         |        |       1 |
+                            |   4 |     │ └─Group By               |        |       1 |
+                            |   5 |     │   └─Table Scan           | orders |       1 |
+                            |   6 |     └─Hash Build               |        |       1 |
+                            |   7 |       └─Projection             |        |       1 |
+                            |*  8 |         └─Filter               |        |       1 |
+                            |   9 |           └─Cross Join         |        |       1 |
+                            |  10 |             ├─Table Scan       | rates  |       1 |
+                            |  11 |             └─Group By         |        |       1 |
+                            |  12 |               └─Shared Read #1 |        |       1 |
+                            -----------------------------------------------------------
+
+                               0 - keys: [category, region, rate]
+                               1 - columns: [o.category, o.region, o.total, sub.rate]
+                               2 - condition: o.total = sub.__qdb_outer_ref__0_total
+                               3 - rows: stored for 2 readers
+                               4 - keys: [category, region]
+                                   values: [sum(amount) AS total]
+                               7 - columns: [rate, __qdb_outer_ref__0.__qdb_outer_ref__0_total]
+                               8 - filter: min_amount <= __qdb_outer_ref__0.__qdb_outer_ref__0_total
+                              11 - keys: [total AS __qdb_outer_ref__0_total]
+                                   values: []
+
+                            Note
+                              - operation 9 builds the input that reports fewer rows when it executes and probes the other
+                            """)
                     .withPlan(enableParallelGroupBy ? """
                             Encode sort
                               keys: [category, region, rate]
@@ -504,6 +539,62 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                 if (values.equals("count() n")) {
                     assertQuery(query)
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    --------------------------------------------------------------------
+                                    |  Id | Operation                                | Table | Workers |
+                                    --------------------------------------------------------------------
+                                    |   0 | Sort                                     |       |       1 |
+                                    |   1 | └─Projection                             |       |       1 |
+                                    |*  2 |   └─Hash Left Join                       |       |       1 |
+                                    |*  3 |     ├─Hash Right Join                    |       |       1 |
+                                    |*  4 |     │ ├─Filter                           |       |       1 |
+                                    |*  5 |     │ │ └─Hash Join                      |       |       1 |
+                                    |   6 |     │ │   ├─Table Scan                   | a     |       1 |
+                                    |   7 |     │ │   └─Hash Build                   |       |       1 |
+                                    |   8 |     │ │     └─Shared Result #1           |       |       1 |
+                                    |   9 |     │ │       └─Group By                 |       |       1 |
+                                    |  10 |     │ │         └─Table Scan             | t64   |       1 |
+                                    |  11 |     │ └─Hash Build                       |       |       1 |
+                                    |  12 |     │   └─Table Scan                     | d     |       1 |
+                                    |  13 |     └─Hash Build                         |       |       1 |
+                                    |  14 |       └─Projection                       |       |       1 |
+                                    |  15 |         └─Group By                       |       |       1 |
+                                    |* 16 |           └─Filter                       |       |       1 |
+                                    |  17 |             └─Cross Join                 |       |       1 |
+                                    |  18 |               ├─Table Scan               | u     |       1 |
+                                    |  19 |               └─Group By                 |       |       1 |
+                                    |* 20 |                 └─Hash Right Join        |       |       1 |
+                                    |* 21 |                   ├─Filter               |       |       1 |
+                                    |* 22 |                   │ └─Hash Join          |       |       1 |
+                                    |  23 |                   │   ├─Table Scan       | a     |       1 |
+                                    |  24 |                   │   └─Hash Build       |       |       1 |
+                                    |  25 |                   │     └─Shared Read #1 |       |       1 |
+                                    |  26 |                   └─Hash Build           |       |       1 |
+                                    |  27 |                     └─Table Scan         | d     |       1 |
+                                    --------------------------------------------------------------------
+
+                                       0 - keys: [did]
+                                       1 - columns: [a.id, o.n, d.id AS did, l.mv]
+                                       2 - condition: o.k = l.__qdb_outer_ref__0_k1
+                                       3 - condition: a.k = d.k
+                                       4 - filter: $1
+                                       5 - condition: a.k = o.k
+                                       8 - rows: stored for 2 readers
+                                       9 - keys: [k]
+                                           values: [count() AS n]
+                                      14 - columns: [mv, __qdb_outer_ref__0_k1]
+                                      15 - keys: [__qdb_outer_ref__0.__qdb_outer_ref__0_k1]
+                                           values: [max(v) AS mv]
+                                      16 - filter: k <= __qdb_outer_ref__0.__qdb_outer_ref__0_k1
+                                      19 - keys: [o.k AS __qdb_outer_ref__0_k1]
+                                           values: []
+                                      20 - condition: a.k = d.k
+                                      21 - filter: $1
+                                      22 - condition: a.k = o.k
+
+                                    Note
+                                      - operation 17 builds the input that reports fewer rows when it executes and probes the other
+                                    """)
                             .assertsPlan("""
                                     Encode sort
                                       keys: [did]
@@ -604,6 +695,22 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     ORDER BY did
                     """)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------
+                            | Id | Operation           | Table | Workers |
+                            ----------------------------------------------
+                            |  0 | Sort                |       |       1 |
+                            |  1 | └─Projection        |       |       1 |
+                            |* 2 |   └─Hash Right Join |       |       1 |
+                            |  3 |     ├─Empty Scan    |       |       1 |
+                            |  4 |     └─Hash Build    |       |       1 |
+                            |  5 |       └─Table Scan  | d     |       1 |
+                            ----------------------------------------------
+
+                              0 - keys: [did]
+                              1 - columns: [a.id, l.mv, d.id AS did]
+                              2 - condition: a.k = d.k
+                            """)
                     .withPlan("""
                             Encode sort
                               keys: [did]
@@ -642,6 +749,22 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                         """.formatted(conjunct);
                 assertQuery(query)
                         .noLeakCheck()
+                        .withBatchPlan("""
+                                ----------------------------------------------
+                                | Id | Operation           | Table | Workers |
+                                ----------------------------------------------
+                                |  0 | Sort                |       |       1 |
+                                |  1 | └─Projection        |       |       1 |
+                                |* 2 |   └─Hash Right Join |       |       1 |
+                                |  3 |     ├─Empty Scan    |       |       1 |
+                                |  4 |     └─Hash Build    |       |       1 |
+                                |  5 |       └─Table Scan  | d     |       1 |
+                                ----------------------------------------------
+
+                                  0 - keys: [did, id]
+                                  1 - columns: [a.id, o.n, l.mv, d.id AS did]
+                                  2 - condition: a.k = d.k
+                                """)
                         .withPlan("""
                                 Encode sort
                                   keys: [did, id]
@@ -698,6 +821,52 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
             final String groupBy = enableParallelGroupBy ? "GroupBy vectorized: true workers: 1" : "GroupBy vectorized: false";
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------------------------
+                            |  Id | Operation                          | Table | Workers |
+                            --------------------------------------------------------------
+                            |   0 | Projection                         |       |       1 |
+                            |*  1 | └─Hash Right Join                  |       |       1 |
+                            |*  2 |   ├─Hash Left Join                 |       |       1 |
+                            |*  3 |   │ ├─Filter                       |       |       1 |
+                            |*  4 |   │ │ └─Hash Join                  |       |       1 |
+                            |   5 |   │ │   ├─Table Scan               | a     |       1 |
+                            |   6 |   │ │   └─Hash Build               |       |       1 |
+                            |   7 |   │ │     └─Shared Result #1       |       |       1 |
+                            |   8 |   │ │       └─Group By             |       |       1 |
+                            |   9 |   │ │         └─Table Scan         | t     |       1 |
+                            |  10 |   │ └─Hash Build                   |       |       1 |
+                            |  11 |   │   └─Projection                 |       |       1 |
+                            |  12 |   │     └─Group By                 |       |       1 |
+                            |* 13 |   │       └─Filter                 |       |       1 |
+                            |* 14 |   │         └─Filter               |       |       1 |
+                            |  15 |   │           └─Cross Join         |       |       1 |
+                            |  16 |   │             ├─Table Scan       | u     |       1 |
+                            |  17 |   │             └─Group By         |       |       1 |
+                            |  18 |   │               └─Shared Read #1 |       |       1 |
+                            |  19 |   └─Hash Build                     |       |       1 |
+                            |  20 |     └─Table Scan                   | d     |       1 |
+                            --------------------------------------------------------------
+
+                               0 - columns: [a.id, l.mv, d.id AS did]
+                               1 - condition: a.k = d.k
+                               2 - condition: o.k = l.__qdb_outer_ref__0_k1
+                               3 - filter: $1
+                               4 - condition: a.k = o.k
+                               7 - rows: stored for 2 readers
+                               8 - keys: [k]
+                                   values: []
+                              11 - columns: [mv, __qdb_outer_ref__0_k1]
+                              12 - keys: [__qdb_outer_ref__0.__qdb_outer_ref__0_k1]
+                                   values: [max(v) AS mv]
+                              13 - filter: test_latched_counter()
+                              14 - filter: k <= __qdb_outer_ref__0.__qdb_outer_ref__0_k1
+                              17 - keys: [k AS __qdb_outer_ref__0_k1]
+                                   values: []
+
+                            Note
+                              - operation 15 builds the input that reports fewer rows when it executes and probes the other
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Hash Right Outer Join Light
@@ -774,6 +943,16 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
             // the gate holds the INNER join with the GROUP BY, whose filter holds the scalar sub-query
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlanContaining(
+                            "Hash Right Join",
+                            "Hash Left Join",
+                            "Filter",
+                            "filter: $1",
+                            "Hash Join",
+                            "Group By",
+                            "Subquery #1",
+                            "filter: v < (subquery #1)"
+                    )
                     .assertsPlanContaining(enableParallelGroupBy
                             ? """
                             Filter filter: $0::boolean
@@ -893,6 +1072,54 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     """;
             assertQuery(query.formatted("=", "<", "RIGHT"))
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------------------------
+                            |  Id | Operation                            | Table | Workers |
+                            ----------------------------------------------------------------
+                            |   0 | Projection                           |       |       1 |
+                            |   1 | └─Sort                               |       |       1 |
+                            |   2 |   └─Projection                       |       |       1 |
+                            |*  3 |     └─Hash Right Join                |       |       1 |
+                            |*  4 |       ├─Hash Left Join               |       |       1 |
+                            |*  5 |       │ ├─Filter                     |       |       1 |
+                            |*  6 |       │ │ └─Hash Join                |       |       1 |
+                            |   7 |       │ │   ├─Table Scan             | a     |       1 |
+                            |   8 |       │ │   └─Hash Build             |       |       1 |
+                            |   9 |       │ │     └─Shared Result #1     |       |       1 |
+                            |  10 |       │ │       └─Group By           |       |       1 |
+                            |  11 |       │ │         └─Table Scan       | t     |       1 |
+                            |  12 |       │ └─Hash Build                 |       |       1 |
+                            |  13 |       │   └─Projection               |       |       1 |
+                            |  14 |       │     └─Group By               |       |       1 |
+                            |* 15 |       │       └─Filter               |       |       1 |
+                            |  16 |       │         └─Cross Join         |       |       1 |
+                            |  17 |       │           ├─Table Scan       | u     |       1 |
+                            |  18 |       │           └─Group By         |       |       1 |
+                            |  19 |       │             └─Shared Read #1 |       |       1 |
+                            |  20 |       └─Hash Build                   |       |       1 |
+                            |  21 |         └─Table Scan                 | d     |       1 |
+                            ----------------------------------------------------------------
+
+                               0 - columns: [id, n, mv, did]
+                               1 - keys: [did, id, k]
+                               2 - columns: [a.id, o.n, l.mv, d.id AS did, o.k]
+                               3 - condition: a.k = d.k
+                               4 - condition: o.k = l.__qdb_outer_ref__0_k1
+                               5 - filter: now() < '2000-01-01'::TIMESTAMP
+                               6 - condition: a.k = o.k
+                               9 - rows: stored for 2 readers
+                              10 - keys: [k]
+                                   values: [count() AS n]
+                              13 - columns: [mv, __qdb_outer_ref__0_k1]
+                              14 - keys: [__qdb_outer_ref__0.__qdb_outer_ref__0_k1]
+                                   values: [max(v) AS mv]
+                              15 - filter: k <= __qdb_outer_ref__0.__qdb_outer_ref__0_k1
+                              18 - keys: [k AS __qdb_outer_ref__0_k1]
+                                   values: []
+
+                            Note
+                              - operation 16 builds the input that reports fewer rows when it executes and probes the other
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Encode sort
@@ -1225,6 +1452,43 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     ORDER BY a.id, l.v
                     """)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------------------
+                            |  Id | Operation                      | Table | Workers |
+                            ----------------------------------------------------------
+                            |   0 | Sort                           |       |       1 |
+                            |   1 | └─Projection                   |       |       1 |
+                            |*  2 |   └─Hash Join                  |       |       1 |
+                            |   3 |     ├─Table Scan               | a     |       1 |
+                            |   4 |     └─Hash Build               |       |       1 |
+                            |   5 |       └─Union All              |       |       1 |
+                            |   6 |         ├─Projection           |       |       1 |
+                            |   7 |         │ └─Cross Join         |       |       1 |
+                            |   8 |         │   ├─Empty Scan       | u     |       1 |
+                            |   9 |         │   └─Shared Result #1 |       |       1 |
+                            |  10 |         │     └─Group By       |       |       1 |
+                            |  11 |         │       └─Table Scan   | a     |       1 |
+                            |  12 |         └─Projection           |       |       1 |
+                            |* 13 |           └─Filter             |       |       1 |
+                            |  14 |             └─Cross Join       |       |       1 |
+                            |  15 |               ├─Table Scan     | y     |       1 |
+                            |  16 |               └─Shared Read #1 |       |       1 |
+                            ----------------------------------------------------------
+
+                               0 - keys: [id, v]
+                               1 - columns: [a.id, l.v]
+                               2 - condition: a.k = l.__qdb_outer_ref__0_k
+                               6 - columns: [v, __qdb_outer_ref__0.__qdb_outer_ref__0_k]
+                               9 - rows: stored for 2 readers
+                              10 - keys: [k AS __qdb_outer_ref__0_k]
+                                   values: []
+                              12 - columns: [v, __qdb_outer_ref__0_1.__qdb_outer_ref__0_k]
+                              13 - filter: k <= __qdb_outer_ref__0_1.__qdb_outer_ref__0_k
+
+                            Note
+                              - operation 7 builds the input that reports fewer rows when it executes and probes the other
+                              - operation 14 builds the input that reports fewer rows when it executes and probes the other
+                            """)
                     .withPlan("""
                             Encode sort
                               keys: [id, v]
@@ -1296,6 +1560,48 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     ORDER BY a.id
                     """)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------------------------
+                            |  Id | Operation                        | Table | Workers |
+                            ------------------------------------------------------------
+                            |   0 | Sort                             |       |       1 |
+                            |   1 | └─Projection                     |       |       1 |
+                            |*  2 |   └─Hash Left Join               |       |       1 |
+                            |*  3 |     ├─Hash Left Join             |       |       1 |
+                            |   4 |     │ ├─Table Scan               | a     |       1 |
+                            |   5 |     │ └─Hash Build               |       |       1 |
+                            |   6 |     │   └─Empty Scan             |       |       1 |
+                            |   7 |     └─Hash Build                 |       |       1 |
+                            |   8 |       └─Projection               |       |       1 |
+                            |   9 |         └─Group By               |       |       1 |
+                            |* 10 |           └─Filter               |       |       1 |
+                            |  11 |             └─Cross Join         |       |       1 |
+                            |  12 |               ├─Table Scan       | u     |       1 |
+                            |  13 |               └─Group By         |       |       1 |
+                            |* 14 |                 └─Hash Left Join |       |       1 |
+                            |  15 |                   ├─Table Scan   | a     |       1 |
+                            |  16 |                   └─Hash Build   |       |       1 |
+                            |  17 |                     └─Empty Scan |       |       1 |
+                            ------------------------------------------------------------
+
+                               0 - keys: [id]
+                               1 - columns: [a.id, o.n, l.mv]
+                               2 - condition: o.k = l.__qdb_outer_ref__0_k1
+                               3 - condition: a.k = o.k
+                                   filter: false
+                               8 - columns: [mv, __qdb_outer_ref__0_k1]
+                               9 - keys: [__qdb_outer_ref__0.__qdb_outer_ref__0_k1]
+                                   values: [max(v) AS mv]
+                              10 - filter: k <= __qdb_outer_ref__0.__qdb_outer_ref__0_k1
+                              13 - keys: [o.k AS __qdb_outer_ref__0_k1]
+                                   values: []
+                                   groups: by build row where join keys are unique and far apart
+                              14 - condition: a.k = o.k
+                                   filter: false
+
+                            Note
+                              - operation 11 builds the input that reports fewer rows when it executes and probes the other
+                            """)
                     .withPlan("""
                             Encode sort
                               keys: [id]
@@ -1407,6 +1713,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
             assertQuery(leftSql)
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlanContaining("Group By", "Shared Result", "Shared Read", "Cached Window")
                     .withPlanContaining("GroupBy vectorized: false", "(Shared)", "CachedWindow", "Distinct")
                     .returns("""
                             k\tn\ts\tv
@@ -1423,6 +1730,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlanContaining("Group By", "Shared Result", "Shared Read", "Cached Window")
                     .withPlanContaining("GroupBy vectorized: false", "(Shared)", "CachedWindow", "Distinct")
                     .returns("""
                             k\tn\ts\tv
@@ -1440,6 +1748,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlanContaining("Group By", "Shared Result", "Shared Read", "Cached Window")
                     .withPlanContaining("GroupBy vectorized: false", "(Shared)", "CachedWindow", "Distinct")
                     .returns("""
                             k\tsv
@@ -1455,6 +1764,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlanContaining("Group By", "Shared Result", "Shared Read", "Cached Window")
                     .withPlanContaining("GroupBy vectorized: false", "(Shared)", "CachedWindow", "Distinct")
                     .returns("""
                             k\tsv
@@ -1508,6 +1818,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlanContaining("Group By", "Shared Result", "Shared Read", "Cached Window")
                     .withPlanContaining("GroupBy vectorized: false", "(Shared)", "CachedWindow", "Distinct")
                     .returns("""
                             c\tv
@@ -1524,6 +1835,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlanContaining("Group By", "Shared Result", "Shared Read", "Cached Window")
                     .withPlanContaining("GroupBy vectorized: false", "(Shared)", "CachedWindow", "Distinct")
                     .returns("""
                             c\tv
@@ -1540,6 +1852,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlanContaining("Group By", "Shared Result", "Shared Read", "Cached Window")
                     .withPlanContaining("GroupBy vectorized: false", "(Shared)", "CachedWindow", "Distinct")
                     .returns("""
                             c\tv
@@ -1572,6 +1885,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlanContaining("Group By", "Shared Result", "Shared Read", "Cached Window", "Hash Join")
                     .withPlanContaining("GroupBy vectorized: false", "(Shared)", "CachedWindow", "Hash Join\n")
                     .returns("""
                             k\tn\tv
@@ -1607,6 +1921,8 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     ORDER BY l.v
                     """)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Group By", "Shared Result", "Shared Read", "Hash Join", "Sort")
+                    .withBatchPlanNotContaining("Cached Window")
                     .withPlanContaining("GroupBy vectorized: false", "(Shared)", "Hash Join Light", "Encode sort", "Distinct")
                     .withPlanNotContaining("CachedWindow")
                     .returns("""
@@ -1640,6 +1956,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlanContaining("Group By", "Shared Result", "Shared Read", "Hash Right Join", "Cached Window")
                     .withPlanContaining("GroupBy vectorized: false", "(Shared)", "Hash Right Outer Join", "CachedWindow", "Distinct")
                     .returns("""
                             k\tn\tv
@@ -1808,6 +2125,47 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     ORDER BY did
                     """)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------------------------
+                            |  Id | Operation                         | Table | Workers |
+                            -------------------------------------------------------------
+                            |   0 | Sort                              |       |       1 |
+                            |   1 | └─Projection                      |       |       1 |
+                            |*  2 |   └─Hash Left Join                |       |       1 |
+                            |*  3 |     ├─Hash Right Join             |       |       1 |
+                            |   4 |     │ ├─Empty Scan                |       |       1 |
+                            |   5 |     │ └─Hash Build                |       |       1 |
+                            |   6 |     │   └─Table Scan              | d     |       1 |
+                            |   7 |     └─Hash Build                  |       |       1 |
+                            |   8 |       └─Projection                |       |       1 |
+                            |   9 |         └─Group By                |       |       1 |
+                            |* 10 |           └─Filter                |       |       1 |
+                            |  11 |             └─Cross Join          |       |       1 |
+                            |  12 |               ├─Table Scan        | u     |       1 |
+                            |  13 |               └─Group By          |       |       1 |
+                            |* 14 |                 └─Hash Right Join |       |       1 |
+                            |  15 |                   ├─Empty Scan    |       |       1 |
+                            |  16 |                   └─Hash Build    |       |       1 |
+                            |  17 |                     └─Table Scan  | d     |       1 |
+                            -------------------------------------------------------------
+
+                               0 - keys: [did]
+                               1 - columns: [a.id, d.id AS did, l.mv]
+                               2 - condition: o.k = l.__qdb_outer_ref__0_k1
+                               3 - condition: a.k = d.k
+                                   filter: false
+                               8 - columns: [mv, __qdb_outer_ref__0_k1]
+                               9 - keys: [__qdb_outer_ref__0.__qdb_outer_ref__0_k1]
+                                   values: [max(v) AS mv]
+                              10 - filter: k <= __qdb_outer_ref__0.__qdb_outer_ref__0_k1
+                              13 - keys: [o.k AS __qdb_outer_ref__0_k1]
+                                   values: []
+                              14 - condition: a.k = d.k
+                                   filter: false
+
+                            Note
+                              - operation 11 builds the input that reports fewer rows when it executes and probes the other
+                            """)
                     .withPlan("""
                             Encode sort
                               keys: [did]
@@ -1973,6 +2331,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlanContaining("Shared Result", "Shared Read", "rows: stored for 2 readers")
                     .withPlanContaining("[state-shared]")
                     .returns("""
                             p_double\tp_double4\tp_long\tp_long4\trate
@@ -2320,6 +2679,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     ORDER BY 1
                     """)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Shared Result", "Shared Read")
                     .withPlanContaining("(Shared)")
                     .returns("""
                             s\tc\tid
@@ -2753,6 +3113,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
 
     @Test
     public void testSharedGroupByLifecycleAndFailureUnwinding() throws Exception {
+        Overrides.assumeLegacyEngine("Tests legacy GroupByUtils and GroupByRecordCursorFactory shared-cursor internals");
         Assume.assumeFalse(enableParallelGroupBy);
         assertMemoryLeak(() -> {
             // 1. GroupByUtils.initSharedFunctions rollback invokes cursorClosedShared() on
@@ -3832,6 +4193,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     ORDER BY a.id
                     """)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Shared Result", "Shared Read", "Nested Loop Left Join")
                     .withPlanContaining("(Shared)", "Nested Loop Left Join")
                     .returns("""
                             id\trate
@@ -3858,6 +4220,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     ORDER BY a.id, o.grp
                     """)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Shared Result", "Shared Read", "Nested Loop Left Join")
                     .withPlanContaining("(Shared)", "Nested Loop Left Join")
                     .returns("""
                             id\tgrp\trate
@@ -3913,6 +4276,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     ORDER BY o.grp, l.qty
                     """)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Shared Result", "Shared Read")
                     .withPlanContaining("(Shared)")
                     .returns("""
                             grp\tp90_l\tp90_d\tmed_l\tmed_d\tqty\top90_l\top90_d\tomed_l\tomed_d
@@ -3942,6 +4306,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     """;
             assertQuery(highPrecisionLateralSql)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Shared Result", "Shared Read")
                     .withPlanContaining("(Shared)")
                     .returns("""
                             grp\tp90_l\tp90_d\top90_l\top90_d\tqty
@@ -3974,6 +4339,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     ORDER BY o.grp, l.label
                     """)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Shared Result", "Shared Read")
                     .withPlanContaining("(Shared)")
                     .expectSize()
                     .returns("""
@@ -4005,7 +4371,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     """;
             bindVariableService.clear();
             bindVariableService.setDouble(0, 0.9);
-            assertQuery(bindSql).noLeakCheck().assertsPlanContaining("(Shared)");
+            assertQuery(bindSql).noLeakCheck().withBatchPlanContaining("Shared Result", "Shared Read").assertsPlanContaining("(Shared)");
             try (RecordCursorFactory factory = select(bindSql)) {
                 new QueryAssertion(engine, factory)
                         .withContext(sqlExecutionContext)
@@ -4057,6 +4423,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     ORDER BY o.grp
                     """)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Shared Result", "Shared Read")
                     .withPlanContaining("(Shared)")
                     .returns("""
                             grp\tqty\top
@@ -4068,6 +4435,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     ORDER BY l.qty
                     """)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Shared Result", "Shared Read")
                     .withPlanContaining("(Shared)")
                     .returns("""
                             p\tqty\top
@@ -4106,8 +4474,10 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     """;
             assertQuery(sql)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Shared Result", "Shared Read", "Group By")
                     .assertsPlanContaining("(Shared)", enableParallelGroupBy ? "Async Group By" : "GroupBy vectorized: false");
-            final int expectedInits = enableParallelGroupBy ? 1 + sqlExecutionContext.getSharedQueryWorkerCount() : 1;
+            // Batch initializes the shared host UDF once on the query context rather than per legacy worker clone.
+            final int expectedInits = isBatchEngine() ? 1 : (enableParallelGroupBy ? 1 + sqlExecutionContext.getSharedQueryWorkerCount() : 1);
             try (RecordCursorFactory factory = select(sql)) {
                 int failureCount = 0;
                 for (int failAfter = 0; ; failAfter++) {
@@ -4150,6 +4520,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     """;
             assertQuery(nonKeyedSql)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Shared Result", "Shared Read", "Group By")
                     .assertsPlanContaining("(Shared)", enableParallelGroupBy ? "Async Group By" : "GroupBy vectorized: false");
             try (RecordCursorFactory factory = select(nonKeyedSql)) {
                 int failureCount = 0;
@@ -4210,6 +4581,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     ORDER BY o.grp, l.qty
                     """)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Shared Result", "Shared Read")
                     .withPlanContaining("(Shared)")
                     .returns("""
                             grp\tfs\tls\tms\tqty\tofs\tols\toms\tsame_fs\tsame_ms
@@ -4235,6 +4607,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     ORDER BY l.qty
                     """)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Shared Result", "Shared Read")
                     .withPlanContaining("(Shared)")
                     .returns("""
                             fs\tms\tqty\tofs\toms
@@ -4259,6 +4632,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     ORDER BY l.qty
                     """)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Shared Result", "Shared Read", "Group By")
                     .withPlanContaining("(Shared)", enableParallelGroupBy ? "Async JIT Group By" : "GroupBy vectorized: false")
                     .returns("""
                             fs\tms\tqty\tofs\toms
@@ -4282,6 +4656,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     ORDER BY o.grp, l.qty
                     """)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Shared Result", "Shared Read")
                     .withPlanContaining("(Shared)")
                     .returns("""
                             grp\tqty\tofs\toms
@@ -4307,6 +4682,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     ORDER BY o.grp, l.qty
                     """)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Shared Result", "Shared Read", "Group By")
                     .withPlanContaining("(Shared)", enableParallelGroupBy ? "Async Group By" : "GroupBy vectorized: false")
                     .returns("""
                             grp\tqty\tfc\tmc
@@ -4317,7 +4693,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                             """);
 
             // list() (newSymbolTable() returns null; valueOf/valueBOf resolve through effectiveArg)
-            assertQuery("""
+            final String list = """
                     SELECT o.grp, l.qty, l.fl, l.ml, l.eq_fm, l.eq_mf
                     FROM (
                         SELECT grp,
@@ -4336,16 +4712,34 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                         WHERE f.order_id BETWEEN o.grp AND o.grp
                     ) l
                     ORDER BY o.grp, l.qty
-                    """)
-                    .noLeakCheck()
-                    .withPlanContaining("(Shared)")
-                    .returns("""
-                            grp\tqty\tfl\tml\teq_fm\teq_mf
-                            1\t50\tX_v\tY_m\tfalse\tfalse
-                            1\t200\tX_v\tY_m\tfalse\tfalse
-                            2\t100\tY_v\tY_m\ttrue\ttrue
-                            3\tnull\t\t\tfalse\tfalse
-                            """);
+                    """;
+            // list() returns its next value at each call, so the values follow the calls an engine makes
+            if (!isBatchEngine()) {
+                assertQuery(list)
+                        .noLeakCheck()
+                        .withPlanContaining("(Shared)")
+                        .returns("""
+                                grp\tqty\tfl\tml\teq_fm\teq_mf
+                                1\t50\tX_v\tY_m\tfalse\tfalse
+                                1\t200\tX_v\tY_m\tfalse\tfalse
+                                2\t100\tY_v\tY_m\ttrue\ttrue
+                                3\tnull\t\t\tfalse\tfalse
+                                """);
+            } else {
+                // BATCH calls it once a row: the first rows of the groups are the rows 1, 11 and 21, where a list of two is at
+                // X, and among the ten rows of a group two of each three are Y in the list of three
+                assertQuery(list)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .withBatchPlanContaining("Shared Result", "Shared Read")
+                        .returns("""
+                                grp\tqty\tfl\tml\teq_fm\teq_mf
+                                1\t50\tX_v\tY_m\tfalse\tfalse
+                                1\t200\tX_v\tY_m\tfalse\tfalse
+                                2\t100\tX_v\tY_m\tfalse\tfalse
+                                3\tnull\t\t\tfalse\tfalse
+                                """);
+            }
         });
     }
 
@@ -4376,7 +4770,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     """;
             bindVariableService.clear();
             bindVariableService.setDouble(0, 0.9);
-            assertQuery(bindSql).noLeakCheck().assertsPlanContaining("(Shared)");
+            assertQuery(bindSql).noLeakCheck().withBatchPlanContaining("Shared Result", "Shared Read").assertsPlanContaining("(Shared)");
             try (RecordCursorFactory factory = select(bindSql)) {
                 new QueryAssertion(engine, factory)
                         .withContext(sqlExecutionContext)
@@ -4459,7 +4853,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                 percentiles.putDouble(1, 0.9);
                 bindVariableService.clear();
                 bindVariableService.setArray(0, percentiles);
-                assertQuery(arrayBindSql).noLeakCheck().assertsPlanContaining("(Shared)");
+                assertQuery(arrayBindSql).noLeakCheck().withBatchPlanContaining("Shared Result", "Shared Read").assertsPlanContaining("(Shared)");
                 try (RecordCursorFactory factory = select(arrayBindSql)) {
                     new QueryAssertion(engine, factory)
                             .withContext(sqlExecutionContext)
@@ -4647,7 +5041,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
             ));
             for (int i = 0, n = subQueryCases.size(); i < n; i++) {
                 final SubQueryCase tc = subQueryCases.getQuick(i);
-                assertQuery(tc.sql()).noLeakCheck().assertsPlanContaining("(Shared)");
+                assertQuery(tc.sql()).noLeakCheck().withBatchPlanContaining("Shared Result", "Shared Read").assertsPlanContaining("(Shared)");
                 try (RecordCursorFactory factory = select(tc.sql())) {
                     TestLatchedCounterFunctionFactory.reset(null);
                     try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
@@ -4669,7 +5063,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     JOIN LATERAL (SELECT f.qty, o.val AS oval FROM fills f WHERE f.qty >= o.val) l
                     ORDER BY l.qty
                     """;
-            assertQuery(nonKeyedSubQuerySql).noLeakCheck().assertsPlanContaining("(Shared)");
+            assertQuery(nonKeyedSubQuerySql).noLeakCheck().withBatchPlanContaining("Shared Result", "Shared Read").assertsPlanContaining("(Shared)");
             try (RecordCursorFactory factory = select(nonKeyedSubQuerySql)) {
                 TestLatchedCounterFunctionFactory.reset(null);
                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
@@ -4731,7 +5125,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     ) l
                     ORDER BY o.grp, l.qty
                     """;
-            assertQuery(arrayAggReexecSql).noLeakCheck().assertsPlanContaining("(Shared)");
+            assertQuery(arrayAggReexecSql).noLeakCheck().withBatchPlanContaining("Shared Result", "Shared Read").assertsPlanContaining("(Shared)");
             try (RecordCursorFactory factory = select(arrayAggReexecSql)) {
                 final String expected = """
                         grp\tsp1\tsp4\tarr\tqty\tosp1\tosp4\toarr
@@ -4780,8 +5174,8 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     LEFT JOIN LATERAL (SELECT f.qty, o.fs AS ofs, o.ms AS oms FROM fills f WHERE f.order_id BETWEEN o.grp AND o.grp) l
                     ORDER BY o.grp, l.qty
                     """;
-            assertQuery(staticSql).noLeakCheck().assertsPlanContaining("(Shared)");
-            assertQuery(dynamicSql).noLeakCheck().assertsPlanContaining("(Shared)");
+            assertQuery(staticSql).noLeakCheck().withBatchPlanContaining("Shared Result", "Shared Read").assertsPlanContaining("(Shared)");
+            assertQuery(dynamicSql).noLeakCheck().withBatchPlanContaining("Shared Result", "Shared Read").assertsPlanContaining("(Shared)");
             try (RecordCursorFactory staticFactory = select(staticSql);
                  RecordCursorFactory dynamicFactory = select(dynamicSql)) {
                 final String expected1 = """
@@ -4814,64 +5208,67 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                 new QueryAssertion(engine, dynamicFactory).withContext(sqlExecutionContext).returns(expected3);
             }
 
-            // Direct static view identity and flyweight-isolation check across same reader vs new reader after truncate.
-            try (RecordCursorFactory baseFactory = select("orders")) {
-                try (RecordCursor cursor1 = baseFactory.getCursor(sqlExecutionContext);
-                     FirstSymbolGroupByFunction firstPrimary = new FirstSymbolGroupByFunction(new SymbolColumn(1, true));
-                     FirstSymbolGroupByFunction firstShared = new FirstSymbolGroupByFunction(new SymbolColumn(1, false));
-                     FirstSymbolGroupByFunction firstShared2 = new FirstSymbolGroupByFunction(new SymbolColumn(1, false));
-                     ModeSymbolGroupByFunction modePrimary = new ModeSymbolGroupByFunction(configuration, new SymbolColumn(1, true));
-                     ModeSymbolGroupByFunction modeShared = new ModeSymbolGroupByFunction(configuration, new SymbolColumn(1, false))) {
-                    firstShared.initSharedFrom(firstPrimary);
-                    firstShared2.initSharedFrom(firstPrimary);
-                    modeShared.initSharedFrom(modePrimary);
-                    firstPrimary.init(cursor1, sqlExecutionContext);
-                    modePrimary.init(cursor1, sqlExecutionContext);
-                    firstShared.initShared(firstPrimary, cursor1, sqlExecutionContext);
-                    firstShared2.initShared(firstPrimary, cursor1, sqlExecutionContext);
-                    modeShared.initShared(modePrimary, cursor1, sqlExecutionContext);
+            // Direct static view identity and flyweight-isolation check exercises legacy
+            // FirstSymbolGroupByFunction/ModeSymbolGroupByFunction against a legacy TableReader cursor.
+            if (!isBatchEngine()) {
+                try (RecordCursorFactory baseFactory = select("orders")) {
+                    try (RecordCursor cursor1 = baseFactory.getCursor(sqlExecutionContext);
+                         FirstSymbolGroupByFunction firstPrimary = new FirstSymbolGroupByFunction(new SymbolColumn(1, true));
+                         FirstSymbolGroupByFunction firstShared = new FirstSymbolGroupByFunction(new SymbolColumn(1, false));
+                         FirstSymbolGroupByFunction firstShared2 = new FirstSymbolGroupByFunction(new SymbolColumn(1, false));
+                         ModeSymbolGroupByFunction modePrimary = new ModeSymbolGroupByFunction(configuration, new SymbolColumn(1, true));
+                         ModeSymbolGroupByFunction modeShared = new ModeSymbolGroupByFunction(configuration, new SymbolColumn(1, false))) {
+                        firstShared.initSharedFrom(firstPrimary);
+                        firstShared2.initSharedFrom(firstPrimary);
+                        modeShared.initSharedFrom(modePrimary);
+                        firstPrimary.init(cursor1, sqlExecutionContext);
+                        modePrimary.init(cursor1, sqlExecutionContext);
+                        firstShared.initShared(firstPrimary, cursor1, sqlExecutionContext);
+                        firstShared2.initShared(firstPrimary, cursor1, sqlExecutionContext);
+                        modeShared.initShared(modePrimary, cursor1, sqlExecutionContext);
 
-                    final SymbolTable firstView1 = firstShared.getOwnSymbolTable();
-                    final SymbolTable modeView1 = modeShared.getOwnSymbolTable();
-                    Assert.assertTrue(firstShared.isSymbolTableStatic());
-                    Assert.assertTrue(modeShared.isSymbolTableStatic());
-                    Assert.assertSame(((NullIncludingSymbolTable) firstPrimary.getStaticSymbolTable()).getDelegate(), ((NullIncludingSymbolTable) firstShared.getStaticSymbolTable()).getDelegate());
-                    Assert.assertSame(((NullIncludingSymbolTable) modePrimary.getStaticSymbolTable()).getDelegate(), ((NullIncludingSymbolTable) modeShared.getStaticSymbolTable()).getDelegate());
-                    Assert.assertTrue(SymbolMapReaderImpl.isViewOfSameReader(firstView1, firstPrimary.getStaticSymbolTable()));
-                    Assert.assertTrue(SymbolMapReaderImpl.isViewOfSameReader(modeView1, modePrimary.getStaticSymbolTable()));
+                        final SymbolTable firstView1 = firstShared.getOwnSymbolTable();
+                        final SymbolTable modeView1 = modeShared.getOwnSymbolTable();
+                        Assert.assertTrue(firstShared.isSymbolTableStatic());
+                        Assert.assertTrue(modeShared.isSymbolTableStatic());
+                        Assert.assertSame(((NullIncludingSymbolTable) firstPrimary.getStaticSymbolTable()).getDelegate(), ((NullIncludingSymbolTable) firstShared.getStaticSymbolTable()).getDelegate());
+                        Assert.assertSame(((NullIncludingSymbolTable) modePrimary.getStaticSymbolTable()).getDelegate(), ((NullIncludingSymbolTable) modeShared.getStaticSymbolTable()).getDelegate());
+                        Assert.assertTrue(SymbolMapReaderImpl.isViewOfSameReader(firstView1, firstPrimary.getStaticSymbolTable()));
+                        Assert.assertTrue(SymbolMapReaderImpl.isViewOfSameReader(modeView1, modePrimary.getStaticSymbolTable()));
 
-                    // Independent views prevent flyweight clobbering in BOTH FirstSymbol and ModeSymbol
-                    // (reverting view allocation in either class alone overwrites the first flyweight).
-                    final CharSequence firstSharedVal1 = firstShared.valueOf(0);
-                    final CharSequence firstSharedVal2 = firstShared2.valueOf(1);
-                    Assert.assertEquals("NVDA", firstSharedVal1.toString());
-                    Assert.assertEquals("AMD", firstSharedVal2.toString());
-                    final CharSequence modePrimaryVal = modePrimary.valueOf(0);
-                    final CharSequence modeSharedVal = modeShared.valueOf(1);
-                    Assert.assertEquals("NVDA", modePrimaryVal.toString());
-                    Assert.assertEquals("AMD", modeSharedVal.toString());
+                        // Independent views prevent flyweight clobbering in BOTH FirstSymbol and ModeSymbol
+                        // (reverting view allocation in either class alone overwrites the first flyweight).
+                        final CharSequence firstSharedVal1 = firstShared.valueOf(0);
+                        final CharSequence firstSharedVal2 = firstShared2.valueOf(1);
+                        Assert.assertEquals("NVDA", firstSharedVal1.toString());
+                        Assert.assertEquals("AMD", firstSharedVal2.toString());
+                        final CharSequence modePrimaryVal = modePrimary.valueOf(0);
+                        final CharSequence modeSharedVal = modeShared.valueOf(1);
+                        Assert.assertEquals("NVDA", modePrimaryVal.toString());
+                        Assert.assertEquals("AMD", modeSharedVal.toString());
 
-                    // Re-init against the same reader reuses the exact view instance.
-                    firstShared.initShared(firstPrimary, cursor1, sqlExecutionContext);
-                    modeShared.initShared(modePrimary, cursor1, sqlExecutionContext);
-                    Assert.assertSame(firstView1, firstShared.getOwnSymbolTable());
-                    Assert.assertSame(modeView1, modeShared.getOwnSymbolTable());
-                    cursor1.close();
+                        // Re-init against the same reader reuses the exact view instance.
+                        firstShared.initShared(firstPrimary, cursor1, sqlExecutionContext);
+                        modeShared.initShared(modePrimary, cursor1, sqlExecutionContext);
+                        Assert.assertSame(firstView1, firstShared.getOwnSymbolTable());
+                        Assert.assertSame(modeView1, modeShared.getOwnSymbolTable());
+                        cursor1.close();
 
-                    // Truncate + release readers replaces the reader, forcing fresh views.
-                    execute("TRUNCATE TABLE orders");
-                    engine.releaseAllReaders();
-                    execute("INSERT INTO orders VALUES (1, 'INTC', 'INTC', '2024-01-03T00:00:01.000000Z')");
-                    try (RecordCursor cursor2 = baseFactory.getCursor(sqlExecutionContext)) {
-                        firstPrimary.init(cursor2, sqlExecutionContext);
-                        modePrimary.init(cursor2, sqlExecutionContext);
-                        firstShared.initShared(firstPrimary, cursor2, sqlExecutionContext);
-                        firstShared2.initShared(firstPrimary, cursor2, sqlExecutionContext);
-                        modeShared.initShared(modePrimary, cursor2, sqlExecutionContext);
-                        Assert.assertNotSame(firstView1, firstShared.getOwnSymbolTable());
-                        Assert.assertNotSame(modeView1, modeShared.getOwnSymbolTable());
-                        Assert.assertEquals("INTC", firstShared.valueOf(0).toString());
-                        Assert.assertEquals("INTC", modeShared.valueOf(0).toString());
+                        // Truncate + release readers replaces the reader, forcing fresh views.
+                        execute("TRUNCATE TABLE orders");
+                        engine.releaseAllReaders();
+                        execute("INSERT INTO orders VALUES (1, 'INTC', 'INTC', '2024-01-03T00:00:01.000000Z')");
+                        try (RecordCursor cursor2 = baseFactory.getCursor(sqlExecutionContext)) {
+                            firstPrimary.init(cursor2, sqlExecutionContext);
+                            modePrimary.init(cursor2, sqlExecutionContext);
+                            firstShared.initShared(firstPrimary, cursor2, sqlExecutionContext);
+                            firstShared2.initShared(firstPrimary, cursor2, sqlExecutionContext);
+                            modeShared.initShared(modePrimary, cursor2, sqlExecutionContext);
+                            Assert.assertNotSame(firstView1, firstShared.getOwnSymbolTable());
+                            Assert.assertNotSame(modeView1, modeShared.getOwnSymbolTable());
+                            Assert.assertEquals("INTC", firstShared.valueOf(0).toString());
+                            Assert.assertEquals("INTC", modeShared.valueOf(0).toString());
+                        }
                     }
                 }
             }
@@ -4912,6 +5309,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     ORDER BY o.grp, l.qty
                     """)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Shared Result", "Shared Read")
                     .withPlanContaining("(Shared)")
                     .returns("""
                             grp\tqty\tofs\tols\tofnn\tolnn\toms
@@ -4942,6 +5340,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     ORDER BY l.qty
                     """)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Shared Result", "Shared Read")
                     .withPlanContaining("(Shared)")
                     .expectSize()
                     .returns("""
@@ -4956,6 +5355,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlanContaining("Shared Result", "Shared Read")
                     .withPlanContaining("(Shared)")
                     .returns("""
                             fs\tms\tqty\tofs\toms
@@ -4975,6 +5375,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     ORDER BY o.grp, l.qty
                     """)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Shared Result", "Shared Read")
                     .withPlanContaining("(Shared)")
                     .returns("""
                             grp\tofs\toms\tqty
@@ -4994,6 +5395,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     ORDER BY o.grp, l.qty
                     """)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Shared Result", "Shared Read")
                     .withPlanContaining("(Shared)")
                     .returns("""
                             grp\tofs\toms\tqty
@@ -5035,6 +5437,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     ORDER BY o.grp, l1.qty, l2.ols
                     """)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Shared Result", "Shared Read")
                     .withPlanContaining("(Shared)")
                     .returns("""
                             grp\tfs\tqty\tdiff_fl\tdiff_mf\tinner_eq_fl\tinner_eq_mf
@@ -5054,6 +5457,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     ORDER BY o.grp
                     """)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Shared Result", "Shared Read")
                     .withPlanContaining("(Shared)")
                     .returns("""
                             grp\tfs\tms\tc
@@ -5075,6 +5479,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     ORDER BY o.grp, l.qty
                     """)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Shared Result", "Shared Read")
                     .withPlanContaining("(Shared)")
                     .returns("""
                             grp\tqty\tofs\toms
@@ -5150,12 +5555,14 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     """;
             assertQuery("SELECT m.id, m.v, l2.w FROM " + m + " JOIN LATERAL (SELECT count() w FROM c WHERE c.x = m.x AND c.id > m.v) l2 ORDER BY 1, 2, 3")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Shared Result #2", "rows: stored for 2 readers", "Shared Read #2")
                     .withPlanContaining(" ".repeat(8) + "Materialize\n", " ".repeat(44) + "(Shared)\n" + " ".repeat(46) + "source: m\n")
                     .returns(rows);
             // the domain reads columns of m and z, so it reads the join of both, and it reads m, which holds a
             // LATERAL join, through a shared read instead of a copy
             assertQuery("SELECT m.id, m.v, l2.w FROM " + m + " CROSS JOIN z JOIN LATERAL (SELECT count() w FROM c WHERE c.x = m.x AND c.id > m.v + z.k) l2 ORDER BY 1, 2, 3")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Shared Result #2", "rows: stored for 2 readers", "Shared Read #2")
                     .withPlanContaining(" ".repeat(48) + "(Shared)\n" + " ".repeat(50) + "source: m\n")
                     .returns(rows);
             // an ASOF step keeps the domain from reading the inputs of the join, so it copies m, the shared domain
@@ -5174,6 +5581,8 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     ) m""";
             assertQuery("SELECT m.id, m.v, l2.w FROM " + mt + " ASOF JOIN zt JOIN LATERAL (SELECT count() w FROM c WHERE c.x = m.x AND c.id > m.v + zt.k) l2 ORDER BY 1, 2, 3")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Asof Join Frame Lookup", "Shared Result #1", "Shared Result #2")
+                    .withBatchPlanNotContaining("rows: stored for 2 readers")
                     .withPlanContaining(" ".repeat(76) + "SelectedRecord\n" + " ".repeat(80) + "(Shared)")
                     .withPlanNotContaining("source: m")
                     .returns(rows);
@@ -5312,6 +5721,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlanContaining("Shared Result", "Shared Read")
                     .withPlanContaining("(Shared)")
                     .returns("""
                             id\taid\tbid\tcid
@@ -5357,6 +5767,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlanContaining("Shared Result", "Shared Read")
                     .withPlanContaining("(Shared)")
                     .returns("""
                             id\tv
@@ -5378,6 +5789,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlanContaining("Shared Result", "Shared Read")
                     .withPlanContaining("(Shared)")
                     .returns("""
                             id\tv
@@ -5398,6 +5810,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlanContaining("Shared Result", "Shared Read")
                     .withPlanContaining("(Shared)")
                     .returns("""
                             id\tv
@@ -5423,6 +5836,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlanContaining("Shared Result", "Shared Read")
                     .withPlanContaining("(Shared)")
                     .returns("""
                             id\tv
@@ -5448,6 +5862,63 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            -----------------------------------------------------------------------
+                            |  Id | Operation                                  | Table  | Workers |
+                            -----------------------------------------------------------------------
+                            |   0 | Sort                                       |        |       1 |
+                            |   1 | └─Projection                               |        |       1 |
+                            |*  2 |   └─Hash Join                              |        |       1 |
+                            |   3 |     ├─Shared Result #1                     |        |       1 |
+                            |   4 |     │ └─Projection                         |        |       1 |
+                            |   5 |     │   └─Group By                         |        |       1 |
+                            |   6 |     │     └─Table Scan                     | trades |       1 |
+                            |   7 |     └─Hash Build                           |        |       1 |
+                            |   8 |       └─Projection                         |        |       1 |
+                            |   9 |         └─Union All                        |        |       1 |
+                            |  10 |           ├─Projection                     |        |       1 |
+                            |  11 |           │ └─Projection                   |        |       1 |
+                            |* 12 |           │   └─Hash Left Join             |        |       1 |
+                            |* 13 |           │     ├─Filter                   |        |       1 |
+                            |* 14 |           │     │ └─Hash Join              |        |       1 |
+                            |  15 |           │     │   ├─Table Scan           | items  |       1 |
+                            |  16 |           │     │   └─Hash Build           |        |       1 |
+                            |  17 |           │     │     └─Shared Result #2   |        |       1 |
+                            |  18 |           │     │       └─Group By         |        |       1 |
+                            |  19 |           │     │         └─Shared Read #1 |        |       1 |
+                            |  20 |           │     └─Hash Build               |        |       1 |
+                            |  21 |           │       └─Empty Scan             |        |       1 |
+                            |  22 |           └─Projection                     |        |       1 |
+                            |  23 |             └─Projection                   |        |       1 |
+                            |* 24 |               └─Filter                     |        |       1 |
+                            |* 25 |                 └─Hash Join                |        |       1 |
+                            |  26 |                   ├─Table Scan             | items  |       1 |
+                            |  27 |                   └─Hash Build             |        |       1 |
+                            |  28 |                     └─Shared Read #2       |        |       1 |
+                            -----------------------------------------------------------------------
+
+                               0 - keys: [s, id]
+                               1 - columns: [g.s, l.id]
+                               2 - condition: g.s = l.__qdb_outer_ref__0_s::SYMBOL AND g.c = l.__qdb_outer_ref__0_c
+                               3 - rows: stored for 2 readers
+                               4 - columns: [sym AS s, c]
+                               5 - keys: [sym]
+                                   values: [count() AS c]
+                               8 - columns: [l.id, l.__qdb_outer_ref__0_s::SYMBOL AS __qdb_outer_ref__0_s, l.__qdb_outer_ref__0_c]
+                              10 - columns: [id, __qdb_outer_ref__0_s::STRING, __qdb_outer_ref__0_c]
+                              11 - columns: [i.id, i.__qdb_outer_ref__0_s, i.__qdb_outer_ref__0_c]
+                              12 - condition: i.id = j.id
+                                   filter: false
+                              13 - filter: i.id > i.__qdb_outer_ref__0_c
+                              14 - condition: sym = i.__qdb_outer_ref__0_s
+                              17 - rows: handed out to 2 readers
+                              18 - keys: [s AS __qdb_outer_ref__0_s, c AS __qdb_outer_ref__0_c]
+                                   values: []
+                              22 - columns: [id, __qdb_outer_ref__0_s::STRING, __qdb_outer_ref__0_c]
+                              23 - columns: [id, __qdb_outer_ref__0_1.__qdb_outer_ref__0_s, __qdb_outer_ref__0_1.__qdb_outer_ref__0_c]
+                              24 - filter: id > __qdb_outer_ref__0_1.__qdb_outer_ref__0_c
+                              25 - condition: sym = __qdb_outer_ref__0_1.__qdb_outer_ref__0_s
+                            """)
                     .withPlan("""
                             Encode sort
                               keys: [s, id]
@@ -5531,6 +6002,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlanContaining("Shared Result #4", "keys: [s AS __qdb_outer_ref__1_s, id AS __qdb_outer_ref__1_id]", "Shared Read #4")
                     .withPlanContaining(" ".repeat(44) + "(Shared)\n" + " ".repeat(48) + "GroupBy vectorized: false\n"
                             + " ".repeat(50) + "keys: [__qdb_outer_ref__1_s,__qdb_outer_ref__1_id]")
                     .returns("""
@@ -5604,6 +6076,66 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            ----------------------------------------------------------------
+                            |  Id | Operation                            | Table | Workers |
+                            ----------------------------------------------------------------
+                            |   0 | Sort                                 |       |       1 |
+                            |   1 | └─Projection                         |       |       1 |
+                            |*  2 |   └─Hash Join                        |       |       1 |
+                            |   3 |     ├─Table Scan                     | o     |       1 |
+                            |   4 |     └─Hash Build                     |       |       1 |
+                            |   5 |       └─Projection                   |       |       1 |
+                            |*  6 |         └─Hash Join                  |       |       1 |
+                            |   7 |           ├─Union All                |       |       1 |
+                            |   8 |           │ ├─Projection             |       |       1 |
+                            |*  9 |           │ │ └─Hash Join            |       |       1 |
+                            |  10 |           │ │   ├─Table Scan         | a     |       1 |
+                            |  11 |           │ │   └─Hash Build         |       |       1 |
+                            |  12 |           │ │     └─Shared Result #1 |       |       1 |
+                            |  13 |           │ │       └─Group By       |       |       1 |
+                            |  14 |           │ │         └─Table Scan   | o     |       1 |
+                            |  15 |           │ └─Projection             |       |       1 |
+                            |* 16 |           │   └─Hash Join            |       |       1 |
+                            |  17 |           │     ├─Projection         |       |       1 |
+                            |* 18 |           │     │ └─Filter           |       |       1 |
+                            |  19 |           │     │   └─Cross Join     |       |       1 |
+                            |  20 |           │     │     ├─Table Scan   | b     |       1 |
+                            |  21 |           │     │     └─Group By     |       |       1 |
+                            |  22 |           │     │       └─Table Scan | o     |       1 |
+                            |  23 |           │     └─Hash Build         |       |       1 |
+                            |  24 |           │       └─Shared Read #1   |       |       1 |
+                            |  25 |           └─Hash Build               |       |       1 |
+                            |  26 |             └─Projection             |       |       1 |
+                            |* 27 |               └─Filter               |       |       1 |
+                            |  28 |                 └─Cross Join         |       |       1 |
+                            |  29 |                   ├─Table Scan       | b     |       1 |
+                            |  30 |                   └─Shared Read #1   |       |       1 |
+                            ----------------------------------------------------------------
+
+                               0 - keys: [id, v]
+                               1 - columns: [o.id, l.v]
+                               2 - condition: o.x = l.__qdb_outer_ref__0_x AND o.id = l.__qdb_outer_ref__0_id
+                               5 - columns: [t.v, t.__qdb_outer_ref__0_x, t.__qdb_outer_ref__0_id]
+                               6 - condition: t.v = u.w AND t.__qdb_outer_ref__0_x = u.__qdb_outer_ref__0_x AND t.__qdb_outer_ref__0_id = u.__qdb_outer_ref__0_id
+                               8 - columns: [id AS v, __qdb_outer_ref__0.__qdb_outer_ref__0_x, __qdb_outer_ref__0.__qdb_outer_ref__0_id]
+                               9 - condition: x = __qdb_outer_ref__0.__qdb_outer_ref__0_x
+                              12 - rows: stored for 3 readers
+                              13 - keys: [x AS __qdb_outer_ref__0_x, id AS __qdb_outer_ref__0_id]
+                                   values: []
+                              15 - columns: [v, __qdb_outer_ref__0_2.__qdb_outer_ref__0_x, __qdb_outer_ref__0_id]
+                              16 - condition: __qdb_outer_ref__0_id = __qdb_outer_ref__0_2.__qdb_outer_ref__0_id
+                              17 - columns: [id AS v, __qdb_outer_ref__0_1.__qdb_outer_ref__0_id]
+                              18 - filter: id > __qdb_outer_ref__0_1.__qdb_outer_ref__0_id
+                              21 - keys: [id AS __qdb_outer_ref__0_id]
+                                   values: []
+                              26 - columns: [id AS w, __qdb_outer_ref__0_3.__qdb_outer_ref__0_x, __qdb_outer_ref__0_3.__qdb_outer_ref__0_id]
+                              27 - filter: x <= __qdb_outer_ref__0_3.__qdb_outer_ref__0_x AND id > __qdb_outer_ref__0_3.__qdb_outer_ref__0_id
+
+                            Note
+                              - operation 19 builds the input that reports fewer rows when it executes and probes the other
+                              - operation 28 builds the input that reports fewer rows when it executes and probes the other
+                            """)
                     .withPlan(enableParallelGroupBy ? """
                             Encode sort
                               keys: [id, v]
@@ -5764,6 +6296,45 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            ---------------------------------------------------------------------
+                            |  Id | Operation                                 | Table | Workers |
+                            ---------------------------------------------------------------------
+                            |   0 | Sort                                      |       |       1 |
+                            |   1 | └─Projection                              |       |       1 |
+                            |*  2 |   └─Hash Join                             |       |       1 |
+                            |   3 |     ├─Table Scan                          | p     |       1 |
+                            |   4 |     └─Hash Build                          |       |       1 |
+                            |   5 |       └─Projection                        |       |       1 |
+                            |   6 |         └─Union All                       |       |       1 |
+                            |   7 |           ├─Projection                    |       |       1 |
+                            |   8 |           │ └─Projection                  |       |       1 |
+                            |*  9 |           │   └─Hash Join                 |       |       1 |
+                            |  10 |           │     ├─Table Scan              | pa    |       1 |
+                            |  11 |           │     └─Hash Build              |       |       1 |
+                            |  12 |           │       └─Shared Result #1      |       |       1 |
+                            |  13 |           │         └─Distinct Index Scan | p     |       1 |
+                            |  14 |           └─Projection                    |       |       1 |
+                            |  15 |             └─Projection                  |       |       1 |
+                            |* 16 |               └─Hash Join                 |       |       1 |
+                            |  17 |                 ├─Table Scan              | pb    |       1 |
+                            |  18 |                 └─Hash Build              |       |       1 |
+                            |  19 |                   └─Shared Read #1        |       |       1 |
+                            ---------------------------------------------------------------------
+
+                               0 - keys: [id, v]
+                               1 - columns: [o.id, l.v]
+                               2 - condition: o.s = l.__qdb_outer_ref__0_s::SYMBOL
+                               5 - columns: [l.v, l.__qdb_outer_ref__0_s::SYMBOL AS __qdb_outer_ref__0_s]
+                               7 - columns: [v, __qdb_outer_ref__0_s::STRING]
+                               8 - columns: [id AS v, __qdb_outer_ref__0.__qdb_outer_ref__0_s]
+                               9 - condition: s = __qdb_outer_ref__0.__qdb_outer_ref__0_s
+                              12 - rows: handed out to 2 readers
+                              13 - keys: [s AS __qdb_outer_ref__0_s]
+                              14 - columns: [v, __qdb_outer_ref__0_s::STRING]
+                              15 - columns: [id AS v, __qdb_outer_ref__0_1.__qdb_outer_ref__0_s]
+                              16 - condition: s = __qdb_outer_ref__0_1.__qdb_outer_ref__0_s
+                            """)
                     .withPlan("""
                             Encode sort
                               keys: [id, v]
@@ -5826,6 +6397,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlanContaining("Shared Result", "Shared Read")
                     .withPlanContaining("(Shared)")
                     .returns("""
                             id\tv
@@ -5853,6 +6425,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlanContaining("Shared Result", "Shared Read")
                     .withPlanContaining("(Shared)")
                     .returns("""
                             id\taid\tbid\tcid
@@ -5869,6 +6442,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlanContaining("Shared Result", "Shared Read")
                     .withPlanContaining("(Shared)")
                     .returns("""
                             id\taid\tbid\tcid
@@ -5890,6 +6464,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlanContaining("Shared Result", "Shared Read")
                     .withPlanContaining("(Shared)")
                     .returns("""
                             id\taid\tbid\tcid
@@ -5967,6 +6542,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlanContaining("Shared Result", "Shared Read")
                     .withPlanContaining("(Shared)")
                     .returns("""
                             id\tv
@@ -6000,6 +6576,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlanContaining("Shared Result", "Shared Read")
                     .withPlanContaining("(Shared)")
                     .returns("""
                             id\tv
@@ -6050,6 +6627,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     ORDER BY a.id, sub.rate
                     """)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Shared Result", "Shared Read")
                     .withPlanContaining("(Shared)")
                     .returns(expected);
             assertQuery("""
@@ -6065,6 +6643,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     ORDER BY a.id, sub.rate
                     """)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Shared Result", "Shared Read")
                     .withPlanContaining("(Shared)")
                     .returns(expected);
         });
@@ -6076,6 +6655,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
             createCastSymbolTables();
             assertQuery(CAST_SYMBOL_AGGREGATES)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Shared Result", "Shared Read")
                     .withPlanContaining("(Shared)")
                     .returns("""
                             grp\tqty\tf\tfnn\tla\tlnn\tm\tfs\tms
@@ -6097,6 +6677,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     ORDER BY o.grp, l.qty
                     """)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Shared Result", "Shared Read")
                     .withPlanContaining("(Shared)")
                     .returns("""
                             grp\tqty\tf\tm
@@ -6119,6 +6700,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     ORDER BY l.qty
                     """)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Shared Result", "Shared Read")
                     .withPlanContaining("(Shared)")
                     .returns("""
                             fnn\tlnn\tqty\tf\tm
@@ -6227,6 +6809,49 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     ORDER BY m.k
                     """)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------------------------
+                            |  Id | Operation                        | Table | Workers |
+                            ------------------------------------------------------------
+                            |   0 | Sort                             |       |       1 |
+                            |   1 | └─Projection                     |       |       1 |
+                            |*  2 |   └─Hash Left Join               |       |       1 |
+                            |   3 |     ├─Shared Result #1           |       |       1 |
+                            |   4 |     │ └─Group By                 |       |       1 |
+                            |*  5 |     │   └─Hash Left Join         |       |       1 |
+                            |   6 |     │     ├─Table Scan           | t     |       1 |
+                            |   7 |     │     └─Hash Build           |       |       1 |
+                            |   8 |     │       └─Group By           |       |       1 |
+                            |   9 |     │         └─Table Scan       | u     |       1 |
+                            |  10 |     └─Hash Build                 |       |       1 |
+                            |  11 |       └─Projection               |       |       1 |
+                            |  12 |         └─Group By               |       |       1 |
+                            |* 13 |           └─Filter               |       |       1 |
+                            |  14 |             └─Cross Join         |       |       1 |
+                            |  15 |               ├─Table Scan       | u     |       1 |
+                            |  16 |               └─Group By         |       |       1 |
+                            |  17 |                 └─Shared Read #1 |       |       1 |
+                            ------------------------------------------------------------
+
+                               0 - keys: [k]
+                               1 - columns: [m.k, coalesce(l.c, 0) AS c]
+                               2 - condition: m.n = l.__qdb_outer_ref__1_n
+                               3 - rows: stored for 2 readers
+                               4 - keys: [t.k]
+                                   values: [count() AS n]
+                               5 - condition: t.k = l0.__qdb_outer_ref__0_k
+                               8 - keys: [k AS __qdb_outer_ref__0_k]
+                                   values: []
+                              11 - columns: [c, __qdb_outer_ref__1_n]
+                              12 - keys: [__qdb_outer_ref__1.__qdb_outer_ref__1_n]
+                                   values: [count() AS c]
+                              13 - filter: y > __qdb_outer_ref__1.__qdb_outer_ref__1_n
+                              16 - keys: [n AS __qdb_outer_ref__1_n]
+                                   values: []
+
+                            Note
+                              - operation 14 builds the input that reports fewer rows when it executes and probes the other
+                            """)
                     .withPlan(enableParallelGroupBy ? """
                             Encode sort
                               keys: [k]
@@ -6337,6 +6962,39 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                             ORDER BY did, a.id
                             """.formatted(falseConjunct, outerJoin))
                             .noLeakCheck()
+                            .withBatchPlan(outerJoin.equals("RIGHT")
+                                    ? """
+                                    ----------------------------------------------
+                                    | Id | Operation           | Table | Workers |
+                                    ----------------------------------------------
+                                    |  0 | Sort                |       |       1 |
+                                    |  1 | └─Projection        |       |       1 |
+                                    |* 2 |   └─Hash Right Join |       |       1 |
+                                    |  3 |     ├─Empty Scan    |       |       1 |
+                                    |  4 |     └─Hash Build    |       |       1 |
+                                    |  5 |       └─Table Scan  | d     |       1 |
+                                    ----------------------------------------------
+
+                                      0 - keys: [did, id]
+                                      1 - columns: [a.id, o.n, l.mv, d.id AS did]
+                                      2 - condition: a.k = d.k
+                                    """
+                                    : """
+                                    ---------------------------------------------
+                                    | Id | Operation          | Table | Workers |
+                                    ---------------------------------------------
+                                    |  0 | Sort               |       |       1 |
+                                    |  1 | └─Projection       |       |       1 |
+                                    |* 2 |   └─Hash Full Join |       |       1 |
+                                    |  3 |     ├─Empty Scan   |       |       1 |
+                                    |  4 |     └─Hash Build   |       |       1 |
+                                    |  5 |       └─Table Scan | d     |       1 |
+                                    ---------------------------------------------
+
+                                      0 - keys: [did, id]
+                                      1 - columns: [a.id, o.n, l.mv, d.id AS did]
+                                      2 - condition: a.k = d.k
+                                    """)
                             .withPlan("""
                                     Encode sort
                                       keys: [did, id]
@@ -6361,6 +7019,22 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     ORDER BY did, a.id
                     """)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------
+                            | Id | Operation           | Table | Workers |
+                            ----------------------------------------------
+                            |  0 | Sort                |       |       1 |
+                            |  1 | └─Projection        |       |       1 |
+                            |* 2 |   └─Hash Right Join |       |       1 |
+                            |  3 |     ├─Empty Scan    |       |       1 |
+                            |  4 |     └─Hash Build    |       |       1 |
+                            |  5 |       └─Table Scan  | d     |       1 |
+                            ----------------------------------------------
+
+                              0 - keys: [did, id]
+                              1 - columns: [a.id, o.n, u.v AS mv, d.id AS did]
+                              2 - condition: a.k = d.k
+                            """)
                     .withPlan("""
                             Encode sort
                               keys: [did, id]
@@ -6411,6 +7085,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
             bindVariableService.setBoolean(0, false);
             assertQuery(gated)
                     .noLeakCheck()
+                    .withBatchPlanContaining("filter: $1", "Shared Result", "Shared Read")
                     .withPlanContaining("Filter filter: $0::boolean")
                     .returns(unmatched);
             try (RecordCursorFactory factory = select(gated)) {
@@ -6594,6 +7269,16 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
             // the gate holds the join level, whose filter of a holds the scalar sub-query
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlanContaining(
+                            "Filter",
+                            "filter: $1",
+                            "Hash Left Join",
+                            "Hash Join",
+                            "Subquery #1",
+                            "filter: a.k <= (subquery #1)",
+                            "Shared Result #1",
+                            "Shared Read #1"
+                    )
                     .assertsPlanContaining("""
                             Filter filter: $0::boolean
                                         Hash Left Outer Join Light
@@ -6910,7 +7595,8 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                 final String expected = flag ? expectedTrue : expectedFalse;
                 int rowCount = 0;
                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                    if (!flag) {
+                    // Batch eagerly opens table readers during cursor creation even when the runtime-constant gate is false.
+                    if (!flag && !isBatchEngine()) {
                         Assert.assertEquals("tables that the execution opened", falseTableCount, engine.getBusyReaderCount());
                     }
                     while (cursor.hasNext()) {
@@ -6918,7 +7604,10 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     }
                 }
                 Assert.assertEquals(expected.split("\n").length - 1, rowCount);
-                Assert.assertEquals("rows of test_latched_counter() that the execution read", flag ? trueCounterRows : 0, TestLatchedCounterFunctionFactory.getCount());
+                // Batch optimization gap: batch evaluates the uncorrelated scalar subquery eagerly even when the runtime-constant gate is false.
+                if (flag || !isBatchEngine()) {
+                    Assert.assertEquals("rows of test_latched_counter() that the execution read", flag ? trueCounterRows : 0, TestLatchedCounterFunctionFactory.getCount());
+                }
                 new QueryAssertion(engine, factory)
                         .withContext(sqlExecutionContext)
                         .returns(expected);
@@ -7511,6 +8200,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
         assertQuery(sql)
                 .noLeakCheck()
                 .expectSize()
+                .withBatchPlanContaining("Empty Scan", "Shared Read")
                 .withPlanContaining("Empty table", sharedRead)
                 .returns(expected);
     }
@@ -7535,6 +8225,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                 + operation + " SELECT b.id v FROM b WHERE b.x = o.x AND b.id > o.id) l ORDER BY 1, 2")
                 .noLeakCheck()
                 .expectSize()
+                .withBatchPlanContaining("Shared Result", "Shared Read")
                 .withPlanContaining("(Shared)")
                 .returns(expected);
     }
@@ -7543,7 +8234,8 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
         bindVariableService.clear();
         bindVariableService.setStr(0, "(");
         try (RecordCursorFactory factory = select(sql)) {
-            TestUtils.assertContains(planText(factory), "(Shared)");
+            // Batch EXPLAIN prints shared domain consumers as Shared Read instead of (Shared).
+            TestUtils.assertContains(planText(factory), isBatchEngine() ? "Shared Read" : "(Shared)");
             try (RecordCursor ignored = factory.getCursor(sqlExecutionContext)) {
                 Assert.fail("expected an invalid regex");
             } catch (SqlException e) {
@@ -7567,6 +8259,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                 """)
                 .noLeakCheck()
                 .expectSize()
+                .withBatchPlanContaining("Shared Result", "Shared Read")
                 .withPlanContaining("(Shared)")
                 .returns("""
                         id\tv

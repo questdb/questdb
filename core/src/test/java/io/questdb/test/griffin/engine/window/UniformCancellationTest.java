@@ -31,6 +31,7 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.griffin.DefaultSqlExecutionCircuitBreakerConfiguration;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.window.CachedWindowLightRecordCursorFactory;
 import io.questdb.griffin.engine.window.WindowFunction;
@@ -83,7 +84,8 @@ public class UniformCancellationTest extends AbstractCairoTest {
     }
 
     private void assertPhaseCancellation(Phase phase, boolean isPreCancelled) throws Exception {
-        assertMemoryLeak(() -> {
+        // Exercises legacy CachedWindowLightRecordCursorFactory uniform subsample cancellation checkpoints.
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             setProperty(PropertyKey.CAIRO_SQL_WINDOW_CACHED_LIGHT_ENABLED, "true");
             execute("CREATE TABLE t AS (SELECT x::TIMESTAMP ts, x v FROM long_sequence(" + ROWS + ")) TIMESTAMP(ts)");
             bindVariableService.setLong(0, phase == Phase.COPY_ALL ? ROWS : ROWS - 1);
@@ -152,7 +154,7 @@ public class UniformCancellationTest extends AbstractCairoTest {
             } finally {
                 ((SqlExecutionContextImpl) sqlExecutionContext).with(originalBreaker);
             }
-        });
+        }));
     }
 
     private static WindowFunction findUniform(RecordCursorFactory factory) {

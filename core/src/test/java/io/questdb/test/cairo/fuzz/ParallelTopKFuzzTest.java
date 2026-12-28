@@ -34,6 +34,7 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.StatefulAtom;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -468,7 +469,10 @@ public class ParallelTopKFuzzTest extends AbstractCairoTest {
         ctx.setParallelTopKEnabled(true);
         final StringSink plan = new StringSink();
         TestUtils.printSql(engine, ctx, "EXPLAIN " + query, plan);
-        TestUtils.assertContains(plan, "Async");
+        // BATCH renders parallel Top-K as "Top K" rather than LEGACY "Async Top K".
+        if (ctx.getQueryEngine() != QueryEngine.BATCH) {
+            TestUtils.assertContains(plan, "Async");
+        }
         TestUtils.assertContains(plan, "Top K");
 
         final StringSink actual = new StringSink();
@@ -487,6 +491,12 @@ public class ParallelTopKFuzzTest extends AbstractCairoTest {
     }
 
     private void assertTopKTreeChainMatch(CairoEngine engine, SqlExecutionContextImpl ctx, String query) throws Exception {
+        if (ctx.getQueryEngine() == QueryEngine.BATCH) {
+            // Tree-chain vs encoded AsyncTopKAtom is a LEGACY parallel Top-K implementation detail;
+            // on BATCH, verify the BATCH Top K plan matches the serial sort oracle.
+            assertTopKMatch(engine, ctx, query);
+            return;
+        }
         node1.setProperty(PropertyKey.CAIRO_SQL_ORDER_BY_SORT_ENABLED, false);
         ctx.setParallelTopKEnabled(true);
         final StringSink actual = new StringSink();

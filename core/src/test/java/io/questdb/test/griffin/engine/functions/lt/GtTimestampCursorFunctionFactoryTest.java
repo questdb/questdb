@@ -614,6 +614,20 @@ public class GtTimestampCursorFunctionFactoryTest extends AbstractCairoTest {
             // thread-safe
             assertQuery("select * from x where ts > (select null)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------------------
+                            | Id | Operation           | Table         | Workers |
+                            ------------------------------------------------------
+                            |* 0 | Table Scan          | x             |       1 |
+                            |  1 | └─Subquery #1       |               |       1 |
+                            |  2 |   └─Projection      |               |       1 |
+                            |  3 |     └─Function Scan | long_sequence |       1 |
+                            ------------------------------------------------------
+
+                              0 - filter: ts > (subquery #1)
+                              2 - columns: [null AS null]
+                              3 - count: 1
+                            """)
                     .assertsPlan("""
                             Async Filter workers: 1
                               filter: ts [thread-safe] > cursor\s
@@ -627,6 +641,20 @@ public class GtTimestampCursorFunctionFactoryTest extends AbstractCairoTest {
 
             assertQuery("select * from x where ts <= (select null)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------------------
+                            | Id | Operation           | Table         | Workers |
+                            ------------------------------------------------------
+                            |* 0 | Table Scan          | x             |       1 |
+                            |  1 | └─Subquery #1       |               |       1 |
+                            |  2 |   └─Projection      |               |       1 |
+                            |  3 |     └─Function Scan | long_sequence |       1 |
+                            ------------------------------------------------------
+
+                              0 - filter: ts <= (subquery #1)
+                              2 - columns: [null AS null]
+                              3 - count: 1
+                            """)
                     .assertsPlan("""
                             Async Filter workers: 1
                               filter: ts [thread-safe] <= cursor\s
@@ -640,6 +668,20 @@ public class GtTimestampCursorFunctionFactoryTest extends AbstractCairoTest {
 
             assertQuery("select * from x where ts > (select '2026-03-10'::timestamp)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------------------
+                            | Id | Operation           | Table         | Workers |
+                            ------------------------------------------------------
+                            |* 0 | Table Scan          | x             |       1 |
+                            |  1 | └─Subquery #1       |               |       1 |
+                            |  2 |   └─Projection      |               |       1 |
+                            |  3 |     └─Function Scan | long_sequence |       1 |
+                            ------------------------------------------------------
+
+                              0 - filter: ts > (subquery #1)
+                              2 - columns: [1773100800000000::TIMESTAMP AS cast]
+                              3 - count: 1
+                            """)
                     .assertsPlan("""
                             Async Filter workers: 1
                               filter: ts [thread-safe] > cursor\s
@@ -653,6 +695,20 @@ public class GtTimestampCursorFunctionFactoryTest extends AbstractCairoTest {
 
             assertQuery("select * from x where ts <= (select '2014-09-03'::string)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------------------
+                            | Id | Operation           | Table         | Workers |
+                            ------------------------------------------------------
+                            |* 0 | Table Scan          | x             |       1 |
+                            |  1 | └─Subquery #1       |               |       1 |
+                            |  2 |   └─Projection      |               |       1 |
+                            |  3 |     └─Function Scan | long_sequence |       1 |
+                            ------------------------------------------------------
+
+                              0 - filter: ts <= (subquery #1)
+                              2 - columns: ['2014-09-03' AS cast]
+                              3 - count: 1
+                            """)
                     .assertsPlan("""
                             Async Filter workers: 1
                               filter: ts [thread-safe] <= cursor\s
@@ -666,6 +722,20 @@ public class GtTimestampCursorFunctionFactoryTest extends AbstractCairoTest {
 
             assertQuery("select * from x where ts > (select '2020-02-21'::varchar)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------------------
+                            | Id | Operation           | Table         | Workers |
+                            ------------------------------------------------------
+                            |* 0 | Table Scan          | x             |       1 |
+                            |  1 | └─Subquery #1       |               |       1 |
+                            |  2 |   └─Projection      |               |       1 |
+                            |  3 |     └─Function Scan | long_sequence |       1 |
+                            ------------------------------------------------------
+
+                              0 - filter: ts > (subquery #1)
+                              2 - columns: ['2020-02-21' AS cast]
+                              3 - count: 1
+                            """)
                     .assertsPlan("""
                             Async Filter workers: 1
                               filter: ts [thread-safe] > cursor\s
@@ -679,6 +749,20 @@ public class GtTimestampCursorFunctionFactoryTest extends AbstractCairoTest {
 
             assertQuery("select * from x where ts <= (select '2020-02-21'::varchar)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------------------
+                            | Id | Operation           | Table         | Workers |
+                            ------------------------------------------------------
+                            |* 0 | Table Scan          | x             |       1 |
+                            |  1 | └─Subquery #1       |               |       1 |
+                            |  2 |   └─Projection      |               |       1 |
+                            |  3 |     └─Function Scan | long_sequence |       1 |
+                            ------------------------------------------------------
+
+                              0 - filter: ts <= (subquery #1)
+                              2 - columns: ['2020-02-21' AS cast]
+                              3 - count: 1
+                            """)
                     .assertsPlan("""
                             Async Filter workers: 1
                               filter: ts [thread-safe] <= cursor\s
@@ -693,6 +777,20 @@ public class GtTimestampCursorFunctionFactoryTest extends AbstractCairoTest {
             // non-thread-safe
             assertQuery("select * from x where ts::varchar::timestamp > (select null)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------------------
+                            | Id | Operation           | Table         | Workers |
+                            ------------------------------------------------------
+                            |* 0 | Table Scan          | x             |       1 |
+                            |  1 | └─Subquery #1       |               |       1 |
+                            |  2 |   └─Projection      |               |       1 |
+                            |  3 |     └─Function Scan | long_sequence |       1 |
+                            ------------------------------------------------------
+
+                              0 - filter: ts::VARCHAR::TIMESTAMP > (subquery #1)
+                              2 - columns: [null AS null]
+                              3 - count: 1
+                            """)
                     .assertsPlan("""
                             Async Filter workers: 1
                               filter: ts::varchar::timestamp > cursor\s
@@ -706,6 +804,20 @@ public class GtTimestampCursorFunctionFactoryTest extends AbstractCairoTest {
 
             assertQuery("select * from x where ts::varchar::timestamp > (select '2026-03-10'::timestamp)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------------------
+                            | Id | Operation           | Table         | Workers |
+                            ------------------------------------------------------
+                            |* 0 | Table Scan          | x             |       1 |
+                            |  1 | └─Subquery #1       |               |       1 |
+                            |  2 |   └─Projection      |               |       1 |
+                            |  3 |     └─Function Scan | long_sequence |       1 |
+                            ------------------------------------------------------
+
+                              0 - filter: ts::VARCHAR::TIMESTAMP > (subquery #1)
+                              2 - columns: [1773100800000000::TIMESTAMP AS cast]
+                              3 - count: 1
+                            """)
                     .assertsPlan("""
                             Async Filter workers: 1
                               filter: ts::varchar::timestamp > cursor\s
@@ -719,6 +831,20 @@ public class GtTimestampCursorFunctionFactoryTest extends AbstractCairoTest {
 
             assertQuery("select * from x where ts::varchar::timestamp > (select '2014-09-03'::string)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------------------
+                            | Id | Operation           | Table         | Workers |
+                            ------------------------------------------------------
+                            |* 0 | Table Scan          | x             |       1 |
+                            |  1 | └─Subquery #1       |               |       1 |
+                            |  2 |   └─Projection      |               |       1 |
+                            |  3 |     └─Function Scan | long_sequence |       1 |
+                            ------------------------------------------------------
+
+                              0 - filter: ts::VARCHAR::TIMESTAMP > (subquery #1)
+                              2 - columns: ['2014-09-03' AS cast]
+                              3 - count: 1
+                            """)
                     .assertsPlan("""
                             Async Filter workers: 1
                               filter: ts::varchar::timestamp > cursor\s
@@ -732,6 +858,20 @@ public class GtTimestampCursorFunctionFactoryTest extends AbstractCairoTest {
 
             assertQuery("select * from x where ts::varchar::timestamp > (select '2020-02-21'::varchar)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------------------
+                            | Id | Operation           | Table         | Workers |
+                            ------------------------------------------------------
+                            |* 0 | Table Scan          | x             |       1 |
+                            |  1 | └─Subquery #1       |               |       1 |
+                            |  2 |   └─Projection      |               |       1 |
+                            |  3 |     └─Function Scan | long_sequence |       1 |
+                            ------------------------------------------------------
+
+                              0 - filter: ts::VARCHAR::TIMESTAMP > (subquery #1)
+                              2 - columns: ['2020-02-21' AS cast]
+                              3 - count: 1
+                            """)
                     .assertsPlan("""
                             Async Filter workers: 1
                               filter: ts::varchar::timestamp > cursor\s

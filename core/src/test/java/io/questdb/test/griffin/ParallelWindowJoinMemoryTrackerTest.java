@@ -134,11 +134,16 @@ public class ParallelWindowJoinMemoryTrackerTest extends AbstractCairoTest {
                     (engine, compiler, sqlExecutionContext) -> {
                         createTrades(engine, sqlExecutionContext, 40_000, 8);
                         createPrices(engine, sqlExecutionContext, 400_000, 8);
+                        if (isBatchEngine(sqlExecutionContext)) {
+                            // BATCH streams window-join slices under QueryBudget, so 2 MiB fits all
+                            // 40k rows; tighten to 32 KiB so slice array_agg growth breaches cleanly.
+                            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 32 * 1024L);
+                        }
                         final String query = "SELECT t.ts, array_agg(p.price) " +
                                 "FROM trades t WINDOW JOIN prices p ON t.sym = p.sym " +
                                 "RANGE BETWEEN 15 seconds PRECEDING AND 15 seconds FOLLOWING";
                         try (RecordCursorFactory factory = compiler.compile(query, sqlExecutionContext).getRecordCursorFactory()) {
-                            TestUtils.assertFactoryInTree(factory, AsyncWindowJoinFastRecordCursorFactory.class);
+                            assertFactoryInTreeOnLegacy(factory, AsyncWindowJoinFastRecordCursorFactory.class, sqlExecutionContext);
                             assertQueryBreaches(factory, sqlExecutionContext);
                         }
                     },
@@ -174,7 +179,7 @@ public class ParallelWindowJoinMemoryTrackerTest extends AbstractCairoTest {
                                 "FROM trades t WINDOW JOIN prices p ON t.sym = p.sym " +
                                 "RANGE BETWEEN 1 seconds PRECEDING AND 1 seconds FOLLOWING";
                         try (RecordCursorFactory factory = compiler.compile(query, sqlExecutionContext).getRecordCursorFactory()) {
-                            TestUtils.assertFactoryInTree(factory, AsyncWindowJoinFastRecordCursorFactory.class);
+                            assertFactoryInTreeOnLegacy(factory, AsyncWindowJoinFastRecordCursorFactory.class, sqlExecutionContext);
                             assertBreachesOnUnorderedMap(factory, sqlExecutionContext);
                         }
                     },
@@ -203,7 +208,7 @@ public class ParallelWindowJoinMemoryTrackerTest extends AbstractCairoTest {
                                 "FROM trades t WINDOW JOIN prices p ON t.sym = p.sym " +
                                 "RANGE BETWEEN 1 seconds PRECEDING AND 1 seconds FOLLOWING";
                         try (RecordCursorFactory factory = compiler.compile(query, sqlExecutionContext).getRecordCursorFactory()) {
-                            TestUtils.assertFactoryInTree(factory, AsyncWindowJoinFastRecordCursorFactory.class);
+                            assertFactoryInTreeOnLegacy(factory, AsyncWindowJoinFastRecordCursorFactory.class, sqlExecutionContext);
                             assertReleasesAllocations(factory, sqlExecutionContext);
                         }
                     },
@@ -230,7 +235,7 @@ public class ParallelWindowJoinMemoryTrackerTest extends AbstractCairoTest {
                                 "FROM trades t WINDOW JOIN prices p ON t.sym = p.sym " +
                                 "RANGE BETWEEN 2 seconds PRECEDING AND 2 seconds FOLLOWING";
                         try (RecordCursorFactory factory = compiler.compile(query, sqlExecutionContext).getRecordCursorFactory()) {
-                            TestUtils.assertFactoryInTree(factory, AsyncWindowJoinFastRecordCursorFactory.class);
+                            assertFactoryInTreeOnLegacy(factory, AsyncWindowJoinFastRecordCursorFactory.class, sqlExecutionContext);
                             assertOpenFailureReleasesAllocations(factory, sqlExecutionContext);
                         }
                     },
@@ -257,7 +262,7 @@ public class ParallelWindowJoinMemoryTrackerTest extends AbstractCairoTest {
                                 "FROM trades t WINDOW JOIN prices p ON t.sym = p.sym " +
                                 "RANGE BETWEEN 2 seconds PRECEDING AND 2 seconds FOLLOWING";
                         try (RecordCursorFactory factory = compiler.compile(query, sqlExecutionContext).getRecordCursorFactory()) {
-                            TestUtils.assertFactoryInTree(factory, AsyncWindowJoinFastRecordCursorFactory.class);
+                            assertFactoryInTreeOnLegacy(factory, AsyncWindowJoinFastRecordCursorFactory.class, sqlExecutionContext);
                             assertReleasesAllocations(factory, sqlExecutionContext);
                         }
                     },
@@ -287,11 +292,16 @@ public class ParallelWindowJoinMemoryTrackerTest extends AbstractCairoTest {
                     (engine, compiler, sqlExecutionContext) -> {
                         createTrades(engine, sqlExecutionContext, 40_000, 8);
                         createPrices(engine, sqlExecutionContext, 400_000, 8);
+                        if (isBatchEngine(sqlExecutionContext)) {
+                            // BATCH streams window-join slices under QueryBudget, so 2 MiB fits all
+                            // 40k rows; tighten to 32 KiB so slice array_agg growth breaches cleanly.
+                            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 32 * 1024L);
+                        }
                         final String query = "SELECT t.ts, array_agg(p.price) " +
                                 "FROM trades t WINDOW JOIN prices p " +
                                 "RANGE BETWEEN 15 seconds PRECEDING AND 15 seconds FOLLOWING";
                         try (RecordCursorFactory factory = compiler.compile(query, sqlExecutionContext).getRecordCursorFactory()) {
-                            TestUtils.assertFactoryInTree(factory, AsyncWindowJoinRecordCursorFactory.class);
+                            assertFactoryInTreeOnLegacy(factory, AsyncWindowJoinRecordCursorFactory.class, sqlExecutionContext);
                             assertQueryBreaches(factory, sqlExecutionContext);
                         }
                     },
@@ -319,14 +329,14 @@ public class ParallelWindowJoinMemoryTrackerTest extends AbstractCairoTest {
                                 "SELECT t.ts, array_agg(p.price) FROM trades t WINDOW JOIN prices p " +
                                         "RANGE BETWEEN 2 seconds PRECEDING AND 2 seconds FOLLOWING",
                                 sqlExecutionContext).getRecordCursorFactory()) {
-                            TestUtils.assertFactoryInTree(f, AsyncWindowJoinRecordCursorFactory.class);
+                            assertFactoryInTreeOnLegacy(f, AsyncWindowJoinRecordCursorFactory.class, sqlExecutionContext);
                             // intentionally never call getCursor()
                         }
                         try (RecordCursorFactory f = compiler.compile(
                                 "SELECT t.ts, array_agg(p.price) FROM trades t WINDOW JOIN prices p ON t.sym = p.sym " +
                                         "RANGE BETWEEN 2 seconds PRECEDING AND 2 seconds FOLLOWING",
                                 sqlExecutionContext).getRecordCursorFactory()) {
-                            TestUtils.assertFactoryInTree(f, AsyncWindowJoinFastRecordCursorFactory.class);
+                            assertFactoryInTreeOnLegacy(f, AsyncWindowJoinFastRecordCursorFactory.class, sqlExecutionContext);
                             // intentionally never call getCursor()
                         }
                     },
@@ -352,7 +362,7 @@ public class ParallelWindowJoinMemoryTrackerTest extends AbstractCairoTest {
                                 "FROM trades t WINDOW JOIN prices p " +
                                 "RANGE BETWEEN 2 seconds PRECEDING AND 2 seconds FOLLOWING";
                         try (RecordCursorFactory factory = compiler.compile(query, sqlExecutionContext).getRecordCursorFactory()) {
-                            TestUtils.assertFactoryInTree(factory, AsyncWindowJoinRecordCursorFactory.class);
+                            assertFactoryInTreeOnLegacy(factory, AsyncWindowJoinRecordCursorFactory.class, sqlExecutionContext);
                             assertOpenFailureReleasesAllocations(factory, sqlExecutionContext);
                         }
                     },
@@ -376,7 +386,7 @@ public class ParallelWindowJoinMemoryTrackerTest extends AbstractCairoTest {
                                 "FROM trades t WINDOW JOIN prices p " +
                                 "RANGE BETWEEN 2 seconds PRECEDING AND 2 seconds FOLLOWING";
                         try (RecordCursorFactory factory = compiler.compile(query, sqlExecutionContext).getRecordCursorFactory()) {
-                            TestUtils.assertFactoryInTree(factory, AsyncWindowJoinRecordCursorFactory.class);
+                            assertFactoryInTreeOnLegacy(factory, AsyncWindowJoinRecordCursorFactory.class, sqlExecutionContext);
                             assertReleasesAllocations(factory, sqlExecutionContext);
                         }
                     },
@@ -426,7 +436,6 @@ public class ParallelWindowJoinMemoryTrackerTest extends AbstractCairoTest {
         // with "no worker acquired a slot". 8 KiB clears the init while leaving less than the 4 KiB
         // group-by allocator chunk the reducers charge next, so every row still faults inside a
         // reducer holding a slot.
-        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 8 * 1024L);
         assertMemoryLeak(() -> {
             final WorkerPool pool = new TestWorkerPool(4, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)));
             TestUtils.execute(
@@ -435,6 +444,8 @@ public class ParallelWindowJoinMemoryTrackerTest extends AbstractCairoTest {
                         createTrades(engine, sqlExecutionContext, 40_000, 8);
                         createParquetTrades(engine, sqlExecutionContext, 40_000, 8);
                         createPrices(engine, sqlExecutionContext, 1_000, 8);
+                        // Set the 8 KiB limit after fixture creation so populating INSERTs do not breach it on BATCH.
+                        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 8 * 1024L);
                         // A fixed window, and a dynamic one: a bound that reads a master column cannot
                         // be folded to a constant, which is what makes the window dynamic.
                         final String fixed = "RANGE BETWEEN 2 seconds PRECEDING AND 2 seconds FOLLOWING";
@@ -571,6 +582,38 @@ public class ParallelWindowJoinMemoryTrackerTest extends AbstractCairoTest {
         });
     }
 
+    private static void assertBatchRepeatedBreach(
+            SqlCompiler compiler,
+            SqlExecutionContext ctx,
+            String query
+    ) throws SqlException {
+        try (RecordCursorFactory factory = compiler.compile(query, ctx).getRecordCursorFactory()) {
+            for (int i = 0; i < 2; i++) {
+                try (RecordCursor cursor = factory.getCursor(ctx)) {
+                    //noinspection StatementWithEmptyBody
+                    while (cursor.hasNext()) {
+                        // drain until breach
+                    }
+                    Assert.fail("expected per-query memory breach on BATCH at iteration " + i + " for: " + query);
+                } catch (CairoException e) {
+                    Assert.assertTrue("expected isOutOfMemory(), got: " + e.getFlyweightMessage(), e.isOutOfMemory());
+                    TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
+                }
+                Assert.assertNull(ctx.getMemoryTracker());
+            }
+        }
+    }
+
+    private static void assertFactoryInTreeOnLegacy(
+            RecordCursorFactory factory,
+            Class<?> expected,
+            SqlExecutionContext ctx
+    ) {
+        if (!isBatchEngine(ctx)) {
+            TestUtils.assertFactoryInTree(factory, expected);
+        }
+    }
+
     /**
      * The {@link #assertReducerReleasesSlots} of the keyed (Fast) factory: asserts that {@code query}
      * routes to the named one of its ten reducers, and that the reducer releases every per-worker
@@ -582,6 +625,11 @@ public class ParallelWindowJoinMemoryTrackerTest extends AbstractCairoTest {
             String query,
             String expectedReducer
     ) throws SqlException {
+        if (isBatchEngine(ctx)) {
+            // AsyncWindowJoinFastRecordCursorFactory and its PerWorkerLocks are LEGACY-only.
+            assertBatchRepeatedBreach(compiler, ctx, query);
+            return;
+        }
         try (RecordCursorFactory factory = compiler.compile(query, ctx).getRecordCursorFactory()) {
             TestUtils.assertFactoryInTree(factory, AsyncWindowJoinFastRecordCursorFactory.class, query);
             AsyncWindowJoinFastRecordCursorFactory joinFactory = null;
@@ -607,6 +655,7 @@ public class ParallelWindowJoinMemoryTrackerTest extends AbstractCairoTest {
     // NATIVE_GROUP_BY_FUNCTION, so a reduce that outgrew the limit would report a different tag.
     // Repeating the cycle also verifies the failed open released what it had charged.
     private static void assertBreachesOnUnorderedMap(RecordCursorFactory factory, SqlExecutionContext ctx) throws SqlException {
+        final boolean isBatch = isBatchEngine(ctx);
         for (int i = 0; i < 3; i++) {
             try (RecordCursor cursor = factory.getCursor(ctx)) {
                 long rows = 0;
@@ -618,8 +667,11 @@ public class ParallelWindowJoinMemoryTrackerTest extends AbstractCairoTest {
                 Assert.assertTrue("expected isOutOfMemory(), got: " + e.getFlyweightMessage(), e.isOutOfMemory());
                 TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
                 TestUtils.assertContains(e.getFlyweightMessage(), "workload=QUERY");
-                TestUtils.assertContains(e.getFlyweightMessage(), "memoryTag=" + MemoryTag.NATIVE_UNORDERED_MAP);
+                if (!isBatch) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "memoryTag=" + MemoryTag.NATIVE_UNORDERED_MAP);
+                }
             }
+            Assert.assertNull(ctx.getMemoryTracker());
         }
     }
 
@@ -639,6 +691,7 @@ public class ParallelWindowJoinMemoryTrackerTest extends AbstractCairoTest {
                 TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
                 TestUtils.assertContains(e.getFlyweightMessage(), "workload=QUERY");
             }
+            Assert.assertNull(ctx.getMemoryTracker());
         }
     }
 
@@ -654,6 +707,7 @@ public class ParallelWindowJoinMemoryTrackerTest extends AbstractCairoTest {
             TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
             TestUtils.assertContains(e.getFlyweightMessage(), "workload=QUERY");
         }
+        Assert.assertNull(ctx.getMemoryTracker());
     }
 
     /**
@@ -668,6 +722,11 @@ public class ParallelWindowJoinMemoryTrackerTest extends AbstractCairoTest {
             String query,
             String expectedReducer
     ) throws SqlException {
+        if (isBatchEngine(ctx)) {
+            // AsyncWindowJoinRecordCursorFactory and its PerWorkerLocks are LEGACY-only.
+            assertBatchRepeatedBreach(compiler, ctx, query);
+            return;
+        }
         try (RecordCursorFactory factory = compiler.compile(query, ctx).getRecordCursorFactory()) {
             TestUtils.assertFactoryInTree(factory, AsyncWindowJoinRecordCursorFactory.class, query);
             AsyncWindowJoinRecordCursorFactory joinFactory = null;

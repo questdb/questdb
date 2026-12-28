@@ -115,4 +115,28 @@ public class IntObjHashMapTest {
             }
         }
     }
+
+    @Test
+    public void testClear() {
+        final IntObjHashMap<Object> map = new IntObjHashMap<>();
+        for (int round = 0; round < 3; round++) {
+            // an empty map, whose keys left one by one in the second round
+            map.clear();
+            Assert.assertEquals(0, map.size());
+            for (Object value : map.getValues()) {
+                Assert.assertNull(value);
+            }
+            for (int i = 0; i < 100; i++) {
+                Assert.assertNull(map.get(i));
+                map.put(i, "v" + i);
+            }
+            for (int i = 0; round == 1 && i < 100; i++) {
+                map.remove(i);
+            }
+        }
+        Assert.assertEquals("v7", map.get(7));
+        map.clear();
+        Assert.assertEquals(0, map.size());
+        Assert.assertNull(map.get(7));
+    }
 }

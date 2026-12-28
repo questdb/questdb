@@ -59,23 +59,21 @@ fn resolve(
         return Ok(None);
     }
     let source = cx.arg_type(raw, 0)?;
-    let (name, run, target): (_, KernelFn, _) = match source.tag() {
+    let (run, target): (KernelFn, _) = match source.tag() {
         // a value of the type NULL converts as to any other type
         tag::NULL => return Ok(None),
         tag::ARRAY if source == raw.ty => return Ok(Some(Op::Forward)),
         tag::ARRAY => {
             check_call(raw, 1, 1)?;
             let can_fail = source.has_weak_dims() || source.array_dims() > raw.ty.array_dims();
-            let kernel = Kernel::new("ARRAY_TO_ARRAY", add_dims, can_fail);
+            let kernel = Kernel::new(add_dims, can_fail);
             return Ok(Some(Op::Kernel(kernel)));
         }
-        tag::STRING | tag::VARCHAR | tag::SYMBOL | tag::CHAR => {
-            ("TEXT_TO_ARRAY", text_to_array, SqlType::STRING)
-        }
-        _ => ("DOUBLE_TO_ARRAY", double_to_array, SqlType::DOUBLE),
+        tag::STRING | tag::VARCHAR | tag::SYMBOL | tag::CHAR => (text_to_array, SqlType::STRING),
+        _ => (double_to_array, SqlType::DOUBLE),
     };
     convert_arg(raw, cx, 0, target, Mode::Implicit, conversions)?;
-    Ok(Some(Op::Kernel(Kernel::new(name, run, false))))
+    Ok(Some(Op::Kernel(Kernel::new(run, false))))
 }
 
 fn conversion(source: SqlType, conversion: Conversion) -> Option<Op> {
@@ -87,7 +85,7 @@ fn conversion(source: SqlType, conversion: Conversion) -> Option<Op> {
         tag::VARCHAR => array_to_text::<Utf8>,
         _ => return None,
     };
-    Some(Op::Kernel(Kernel::new("ARRAY_TO_TEXT", run, false)))
+    Some(Op::Kernel(Kernel::new(run, false)))
 }
 
 /// An array of one element, NULL for NULL.

@@ -476,6 +476,7 @@ public class FunctionBinderTest extends AbstractCairoTest {
             bindVariableService.clear();
             bindVariableService.setLong(0, 2);
             for (QueryEngine queryEngine : QueryEngine.values()) {
+                final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
                 sqlExecutionContext.setQueryEngine(queryEngine);
                 try {
                     final String view = "CREATE MATERIALIZED VIEW mv AS (SELECT ts, sum(abs(x * $1)) s FROM base SAMPLE BY 1h) PARTITION BY DAY";
@@ -483,7 +484,7 @@ public class FunctionBinderTest extends AbstractCairoTest {
                     final String failing = "CREATE MATERIALIZED VIEW mv AS (SELECT ts, sum(x) s FROM base WHERE abs(x - $1) > 0 AND no_such_function(x) SAMPLE BY 1h) PARTITION BY DAY";
                     assertException(failing, failing.indexOf('-'), "non-deterministic function cannot be used in materialized view: -");
                 } finally {
-                    sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                    sqlExecutionContext.setQueryEngine(previousEngine);
                 }
             }
             assertQuery("SELECT count() c FROM materialized_views()").noRandomAccess().expectSize().returns("c\n0\n");
@@ -624,6 +625,7 @@ public class FunctionBinderTest extends AbstractCairoTest {
                 }
                 binder.clear();
                 constructed.clear();
+                final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
                 sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
                 try {
                     final FunctionExpression batch = (FunctionExpression) binder.bind(sum, input, "t", sqlExecutionContext);
@@ -646,7 +648,7 @@ public class FunctionBinderTest extends AbstractCairoTest {
                     Assert.assertTrue(folded instanceof ConstantExpression);
                     Assert.assertEquals(8, ((ConstantExpression) folded).getLongValue());
                 } finally {
-                    sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                    sqlExecutionContext.setQueryEngine(previousEngine);
                 }
             }
             // folded, bound and evaluated on each engine, every value of the argument gives the same result
@@ -660,6 +662,7 @@ public class FunctionBinderTest extends AbstractCairoTest {
                 final StringSink expectedRows = new StringSink();
                 printSql("SELECT x FROM long_sequence(2) WHERE abs(" + literal + ") + 3 = abs(" + literal + ") + 3", expectedRows);
                 for (QueryEngine queryEngine : QueryEngine.values()) {
+                    final QueryEngine previousEngine2 = sqlExecutionContext.getQueryEngine();
                     sqlExecutionContext.setQueryEngine(queryEngine);
                     final boolean isBatch = queryEngine == QueryEngine.BATCH;
                     try {
@@ -668,7 +671,7 @@ public class FunctionBinderTest extends AbstractCairoTest {
                         final QueryAssertion filter = assertQuery("SELECT x FROM long_sequence(2) WHERE abs($1) + $2 = abs(" + literal + ") + 3").sizeMayVary();
                         (isBatch ? filter.noRandomAccess() : filter).returns(expectedRows);
                     } finally {
-                        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                        sqlExecutionContext.setQueryEngine(previousEngine2);
                     }
                 }
             }
@@ -701,6 +704,7 @@ public class FunctionBinderTest extends AbstractCairoTest {
                 }
                 binder.clear();
                 constructed.clear();
+                final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
                 sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
                 try {
                     final FunctionExpression batch = (FunctionExpression) binder.bind(binary("&", 6,
@@ -713,7 +717,7 @@ public class FunctionBinderTest extends AbstractCairoTest {
                         Assert.assertEquals(4, function.getInt(intRecord(4)));
                     }
                 } finally {
-                    sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                    sqlExecutionContext.setQueryEngine(previousEngine);
                 }
             }
         });

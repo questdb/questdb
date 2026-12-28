@@ -3048,6 +3048,17 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             assertQuery("select 'd' < rnd_varchar('d', 'cd', null) from long_sequence(5)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------------
+                            | Id | Operation       | Table         | Workers |
+                            --------------------------------------------------
+                            |  0 | Projection      |               |       1 |
+                            |  1 | └─Function Scan | long_sequence |       1 |
+                            --------------------------------------------------
+
+                              0 - columns: ['d' < rnd_varchar('d', 'cd', null) AS column]
+                              1 - count: 5
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: ['d'<rnd_varchar([d,cd,null])]
@@ -3056,6 +3067,17 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
 
             assertQuery("select 'd' <= rnd_varchar('d', 'cd', null) from long_sequence(5)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------------
+                            | Id | Operation       | Table         | Workers |
+                            --------------------------------------------------
+                            |  0 | Projection      |               |       1 |
+                            |  1 | └─Function Scan | long_sequence |       1 |
+                            --------------------------------------------------
+
+                              0 - columns: ['d' <= rnd_varchar('d', 'cd', null) AS column]
+                              1 - count: 5
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [rnd_varchar([d,cd,null])>='d']
@@ -3064,6 +3086,17 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
 
             assertQuery("select 'd' > rnd_varchar('d', 'cd', null) from long_sequence(5)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------------
+                            | Id | Operation       | Table         | Workers |
+                            --------------------------------------------------
+                            |  0 | Projection      |               |       1 |
+                            |  1 | └─Function Scan | long_sequence |       1 |
+                            --------------------------------------------------
+
+                              0 - columns: ['d' > rnd_varchar('d', 'cd', null) AS column]
+                              1 - count: 5
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [rnd_varchar([d,cd,null])<'d']
@@ -3072,6 +3105,17 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
 
             assertQuery("select 'd' >= rnd_varchar('d', 'cd', null) from long_sequence(5)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------------
+                            | Id | Operation       | Table         | Workers |
+                            --------------------------------------------------
+                            |  0 | Projection      |               |       1 |
+                            |  1 | └─Function Scan | long_sequence |       1 |
+                            --------------------------------------------------
+
+                              0 - columns: ['d' >= rnd_varchar('d', 'cd', null) AS column]
+                              1 - count: 5
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: ['d'>=rnd_varchar([d,cd,null])]
@@ -3080,6 +3124,17 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
 
             assertQuery("select rnd_varchar('d', 'cd', null) > 'd'::varchar from long_sequence(5)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------------
+                            | Id | Operation       | Table         | Workers |
+                            --------------------------------------------------
+                            |  0 | Projection      |               |       1 |
+                            |  1 | └─Function Scan | long_sequence |       1 |
+                            --------------------------------------------------
+
+                              0 - columns: [rnd_varchar('d', 'cd', null) > 'd' AS column]
+                              1 - count: 5
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: ['d'<rnd_varchar([d,cd,null])]
@@ -3088,6 +3143,17 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
 
             assertQuery("select rnd_varchar('d', 'cd', null) >= 'd'::varchar  from long_sequence(5)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------------
+                            | Id | Operation       | Table         | Workers |
+                            --------------------------------------------------
+                            |  0 | Projection      |               |       1 |
+                            |  1 | └─Function Scan | long_sequence |       1 |
+                            --------------------------------------------------
+
+                              0 - columns: [rnd_varchar('d', 'cd', null) >= 'd' AS column]
+                              1 - count: 5
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [rnd_varchar([d,cd,null])>='d']
@@ -3096,6 +3162,17 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
 
             assertQuery("select rnd_varchar('d', 'cd', null) > rnd_varchar('d', 'cd', null) from long_sequence(5)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------------
+                            | Id | Operation       | Table         | Workers |
+                            --------------------------------------------------
+                            |  0 | Projection      |               |       1 |
+                            |  1 | └─Function Scan | long_sequence |       1 |
+                            --------------------------------------------------
+
+                              0 - columns: [rnd_varchar('d', 'cd', null) > rnd_varchar('d', 'cd', null) AS column]
+                              1 - count: 5
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [rnd_varchar([d,cd,null])<rnd_varchar([d,cd,null])]
@@ -3104,6 +3181,17 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
 
             assertQuery("select rnd_varchar('d', 'cd', null) >= rnd_varchar('d', 'cd', null)  from long_sequence(5)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------------
+                            | Id | Operation       | Table         | Workers |
+                            --------------------------------------------------
+                            |  0 | Projection      |               |       1 |
+                            |  1 | └─Function Scan | long_sequence |       1 |
+                            --------------------------------------------------
+
+                              0 - columns: [rnd_varchar('d', 'cd', null) >= rnd_varchar('d', 'cd', null) AS column]
+                              1 - count: 5
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [rnd_varchar([d,cd,null])>=rnd_varchar([d,cd,null])]
@@ -3718,6 +3806,25 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testCompileBatchEmptyCallbackFreesNonSelectStatements() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE batch_src (id INT, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO batch_src VALUES (1, 10, '2024-01-01T00:00:00.000000Z'), (2, 20, '2024-01-01T00:01:00.000000Z')");
+            execute("CREATE TABLE batch_dst (id INT, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                compiler.compileBatch(
+                        "SELECT id, v + 1 FROM batch_src WHERE id > 0;"
+                                + " INSERT INTO batch_dst SELECT id, v * 2, ts FROM batch_src WHERE v > 5;"
+                                + " UPDATE batch_src SET v = v + 1 WHERE id = 1;"
+                                + " CREATE TABLE batch_ctas AS (SELECT id, v FROM batch_src WHERE v > 0);",
+                        sqlExecutionContext,
+                        null
+                );
+            }
+        });
+    }
+
     // unlisten command is a no-op in qdb (it's a pg-specific notification mechanism)
     @Test
     public void testCompileUnlistenDoesNothing() throws Exception {
@@ -4224,6 +4331,8 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
             @Override
             public long mmap(long fd, long len, long offset, int flags, int memoryTag) {
                 if (mapCount++ == 7) {
+                    // each engine that runs the statement fails at the same mapping
+                    mapCount = 0;
                     return -1;
                 }
                 return super.mmap(fd, len, offset, flags, memoryTag);
@@ -4789,6 +4898,8 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
                 if (count-- != 0) {
                     return super.mmap(fd, len, offset, flags, memoryTag);
                 }
+                // each engine that runs the statement fails at the same mapping
+                count = 8;
                 return -1;
             }
         };
@@ -5425,6 +5536,30 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
             // post-join (pushing it below leaks NULL-T2 rows); no 1970 ts equals now(), so count 0.
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------------------
+                            | Id | Operation                  | Table | Workers |
+                            -----------------------------------------------------
+                            |  0 | Group By                   |       |       1 |
+                            |* 1 | └─Hash Left Join           |       |       1 |
+                            |* 2 |   ├─Nested Loop Right Join |       |       1 |
+                            |  3 |   │ ├─Limit                |       |       1 |
+                            |  4 |   │ │ └─Table Scan         | tab   |       1 |
+                            |* 5 |   │ └─Table Scan           | tab   |       1 |
+                            |  6 |   └─Hash Build             |       |       1 |
+                            |  7 |     └─Table Scan           | tab   |       1 |
+                            -----------------------------------------------------
+
+                              0 - values: [count()]
+                              1 - condition: T2.created = T3.created
+                              2 - filter: T1.created < T2.created
+                              3 - limit: 0
+                              5 - filter: T2.created IN (now(), now())
+
+                            Note
+                              - operation 2 builds the input that reports fewer rows when it executes and probes the other
+                              - operation 6 counts matches per key
+                            """)
                     .assertsPlan("""
                             Count
                                 Hash Left Outer Join Light
@@ -7406,6 +7541,28 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
 
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation            | Table | Workers |
+                            -----------------------------------------------
+                            |  0 | Group By             |       |       1 |
+                            |* 1 | └─Filter             |       |       1 |
+                            |  2 |   └─Cross Join       |       |       1 |
+                            |* 3 |     ├─Hash Left Join |       |       1 |
+                            |* 4 |     │ ├─Table Scan   | tab   |       1 |
+                            |  5 |     │ └─Hash Build   |       |       1 |
+                            |  6 |     │   └─Table Scan | tab   |       1 |
+                            |  7 |     └─Build          |       |       1 |
+                            |  8 |       └─Limit        |       |       1 |
+                            |  9 |         └─Table Scan | tab   |       1 |
+                            -----------------------------------------------
+
+                              0 - values: [count()]
+                              1 - filter: T1.created < T2.created
+                              3 - condition: T2.created = T3.created
+                              4 - filter: T2.created IN (now(), now())
+                              8 - limit: 0
+                            """)
                     .assertsPlan("""
                             Count
                                 Filter filter: T1.created<T2.created
@@ -7453,6 +7610,27 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
 
             assertQuery(query1)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------------
+                            | Id | Operation                 | Table | Workers |
+                            ----------------------------------------------------
+                            |  0 | Projection                |       |       1 |
+                            |* 1 | └─Filter                  |       |       1 |
+                            |* 2 |   └─Nested Loop Left Join |       |       1 |
+                            |  3 |     ├─Limit               |       |       1 |
+                            |  4 |     │ └─Table Scan        | tab   |       1 |
+                            |  5 |     └─Build               |       |       1 |
+                            |  6 |       └─Table Scan        | tab   |       1 |
+                            ----------------------------------------------------
+
+                              0 - columns: [T1.created]
+                              1 - filter: T2.created IS NULL OR T2.created::LONG > 0
+                              2 - filter: T1.created < T2.created
+                              3 - limit: -1
+
+                            Note
+                              - output ordered by created
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Filter filter: (null=T2.created or 0<T2.created::long)
@@ -7599,6 +7777,36 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
 
             assertQuery(query3)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------------------
+                            |  Id | Operation                     | Table | Workers |
+                            ---------------------------------------------------------
+                            |   0 | Projection                    |       |       1 |
+                            |*  1 | └─Filter                      |       |       1 |
+                            |*  2 |   └─Nested Loop Left Join     |       |       1 |
+                            |*  3 |     ├─Hash Left Join          |       |       1 |
+                            |*  4 |     │ ├─Nested Loop Left Join |       |       1 |
+                            |   5 |     │ │ ├─Limit               |       |       1 |
+                            |   6 |     │ │ │ └─Table Scan        | tab   |       1 |
+                            |   7 |     │ │ └─Build               |       |       1 |
+                            |   8 |     │ │   └─Table Scan        | tab   |       1 |
+                            |   9 |     │ └─Hash Build            |       |       1 |
+                            |  10 |     │   └─Limit               |       |       1 |
+                            |  11 |     │     └─Table Scan        | tab   |       1 |
+                            |  12 |     └─Build                   |       |       1 |
+                            |  13 |       └─Limit                 |       |       1 |
+                            |  14 |         └─Table Scan          | tab   |       1 |
+                            ---------------------------------------------------------
+
+                               0 - columns: [T1.value, T2.value AS value1, T3.value AS value2, T4.value AS value3]
+                               1 - filter: T4.created IS NULL
+                               2 - filter: T3.created < T4.created
+                               3 - condition: T2.created = T3.created
+                               4 - filter: T1.created < T2.created
+                               5 - limit: 2
+                              10 - limit: 3
+                              13 - limit: 4
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Filter filter: null=T4.created
@@ -8103,6 +8311,30 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
             // post-join (pushing it below leaks NULL-T2 rows); no 1970 ts equals now(), so count 0.
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------------------
+                            | Id | Operation                  | Table | Workers |
+                            -----------------------------------------------------
+                            |  0 | Group By                   |       |       1 |
+                            |* 1 | └─Hash Join                |       |       1 |
+                            |* 2 |   ├─Nested Loop Right Join |       |       1 |
+                            |  3 |   │ ├─Limit                |       |       1 |
+                            |  4 |   │ │ └─Table Scan         | tab   |       1 |
+                            |* 5 |   │ └─Table Scan           | tab   |       1 |
+                            |  6 |   └─Hash Build             |       |       1 |
+                            |  7 |     └─Table Scan           | tab   |       1 |
+                            -----------------------------------------------------
+
+                              0 - values: [count()]
+                              1 - condition: T2.created = T3.created
+                              2 - filter: T1.created < T2.created
+                              3 - limit: 0
+                              5 - filter: T2.created IN (now(), now())
+
+                            Note
+                              - operation 2 builds the input that reports fewer rows when it executes and probes the other
+                              - operation 6 counts matches per key
+                            """)
                     .assertsPlan("""
                             Count
                                 Hash Join Light
@@ -8150,6 +8382,23 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
 
             assertQuery(query1)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------------
+                            | Id | Operation               | Table | Workers |
+                            --------------------------------------------------
+                            |  0 | Projection              |       |       1 |
+                            |* 1 | └─Nested Loop Left Join |       |       1 |
+                            |* 2 |   ├─Table Scan          | tab   |       1 |
+                            |  3 |   └─Build               |       |       1 |
+                            |  4 |     └─Limit             |       |       1 |
+                            |  5 |       └─Table Scan      | tab   |       1 |
+                            --------------------------------------------------
+
+                              0 - columns: [T1.created]
+                              1 - filter: T1.created < T2.created
+                              2 - filter: T2.created IS NULL OR T2.created::LONG > 0
+                              4 - limit: -1
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Nested Loop Right Join
@@ -8303,6 +8552,36 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
 
             assertQuery(query3)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------------------
+                            |  Id | Operation                     | Table | Workers |
+                            ---------------------------------------------------------
+                            |   0 | Projection                    |       |       1 |
+                            |*  1 | └─Nested Loop Left Join       |       |       1 |
+                            |*  2 |   ├─Filter                    |       |       1 |
+                            |   3 |   │ └─Limit                   |       |       1 |
+                            |   4 |   │   └─Table Scan            | tab   |       1 |
+                            |   5 |   └─Build                     |       |       1 |
+                            |*  6 |     └─Hash Right Join         |       |       1 |
+                            |*  7 |       ├─Nested Loop Left Join |       |       1 |
+                            |   8 |       │ ├─Table Scan          | tab   |       1 |
+                            |   9 |       │ └─Build               |       |       1 |
+                            |  10 |       │   └─Limit             |       |       1 |
+                            |  11 |       │     └─Table Scan      | tab   |       1 |
+                            |  12 |       └─Hash Build            |       |       1 |
+                            |  13 |         └─Limit               |       |       1 |
+                            |  14 |           └─Table Scan        | tab   |       1 |
+                            ---------------------------------------------------------
+
+                               0 - columns: [T1.value, T2.value AS value1, T3.value AS value2, T4.value AS value3]
+                               1 - filter: T3.created < T4.created
+                               2 - filter: T4.created IS NULL
+                               3 - limit: 4
+                               6 - condition: T2.created = T3.created
+                               7 - filter: T1.created < T2.created
+                              10 - limit: 2
+                              13 - limit: 3
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Nested Loop Right Join

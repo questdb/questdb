@@ -31,14 +31,23 @@
 //! [`crate::kernel::expr::keyed`]. Only the equality of two SYMBOL columns and
 //! the test for NULL are kernels over keys.
 //!
-//! A cast to SYMBOL interns the text of its argument in a dictionary of its
-//! own, see [`Interner`]. An operation that reads the text of such a symbol
-//! reads the argument's, see [`interns`], and nothing interns it: only a
-//! reader of keys, an output, needs a dictionary.
+//! Two SYMBOL columns that share a dictionary compare their keys. Those of two
+//! dictionaries compare numbers too, once that pays off: a state gives the texts
+//! of both the keys of a dictionary of its own, each key once, see
+//! [`Translation`].
+//!
+//! A cast to SYMBOL interns the text of its argument in a dictionary that the
+//! states of an execution share, see [`Dictionary`]. An operation that reads the
+//! text of such a symbol reads the argument's, see [`interns`], and nothing
+//! interns it: only a reader of keys, an output, needs a dictionary.
 
 use crate::allocator::{AcVec, QdbAllocator};
+use crate::kernel::dictionary::{Dictionary, Interner, GROUP, NULL_KEY};
 use crate::kernel::error::{KernelError, KernelResult};
-use crate::kernel::expr::ops::kernels::{boolean, map1, splat, LANES, V};
+use crate::kernel::expr::keyed::{key_of, Progress};
+use crate::kernel::expr::ops::kernels::{
+    self, boolean, gather, map1_by_width, map2_by_width, splat, LANES, V,
+};
 use crate::kernel::expr::ops::text::convert::to_utf8;
 use crate::kernel::expr::ops::text::kernels::{compute, heads, is_null, keys, map2, Views};
 use crate::kernel::expr::ops::text::{self, is_null_constant, reads_as_text, text_arg};
@@ -47,26 +56,36 @@ use crate::kernel::expr::prepared::{Prepared, PreparedKernel, Preparer, SetupArg
 use crate::kernel::expr::program::{flags, Context, RawInstr};
 use crate::kernel::expr::registry::{Args, Conversion, Cx, Kernel, KernelFn, Mode, Op};
 use crate::kernel::expr::services::Services;
-use crate::kernel::expr::symbols::{Interner, Symbols};
+use crate::kernel::expr::symbols::Symbols;
 use crate::kernel::expr::types::{nulls, tag, SqlType};
-use crate::kernel::expr::vector::{PerRow, Vector};
+use crate::kernel::expr::vector::{PerRow, Sel, Vector};
 use crate::kernel::expr::view::{Encoding, Utf16, View, KEY_MASK};
-use std::simd::cmp::{SimdPartialEq, SimdPartialOrd};
+use std::simd::cmp::{SimdOrd, SimdPartialEq, SimdPartialOrd};
 use std::simd::num::{SimdInt, SimdUint};
-use std::simd::{Mask, Select};
+use std::simd::{Mask, Simd};
 
 pub(super) const FAMILY: Family = Family::new(resolve).with_conversions(conversion);
 
-const SYMBOL_TO_STRING: Kernel = Kernel::new("SYMBOL_TO_STRING", symbol_to_string, false);
-const SYMBOL_TO_VARCHAR: Kernel = Kernel::new("SYMBOL_TO_VARCHAR", symbol_to_varchar, false);
+/// The keys of two dictionaries that a state translates at most: past them it
+/// compares the texts, which takes no memory.
+const MAX_TRANSLATED: usize = 1 << 18;
+/// The rows whose texts compare in the time the translation of one key takes.
+const TRANSLATION_ROWS: usize = 4;
+
+const SYMBOL_TO_STRING: Kernel = Kernel::new(symbol_to_string, false);
+const SYMBOL_TO_VARCHAR: Kernel = Kernel::new(symbol_to_varchar, false);
+
+const EQUAL: Preparer = equal_symbols::<false>();
+const NOT_EQUAL: Preparer = equal_symbols::<true>();
 
 /// Gives the texts of a STRING the keys of a dictionary. A row no reader
 /// selects gets no key, which a kernel that can fail guarantees.
 const INTERN: Preparer = Preparer {
-    name: "INTERN",
-    prepare: |cx: &SetupCx, _: &Args| Ok(Prepared::new(Intern, cx.allocator)?),
-    setup: SetupArgs::NONE,
-    can_fail: true,
+    is_interning: true,
+    ..Preparer::failing(
+        |cx: &SetupCx, _: &Args| Ok(Prepared::new(Intern, cx.allocator)?),
+        SetupArgs::NONE,
+    )
 };
 
 fn resolve(
@@ -84,9 +103,9 @@ fn resolve(
         return Ok(None);
     }
     let is_negated = raw.flags & flags::NEGATED != 0;
-    let kernel = |name, [run, negated]: [KernelFn; 2]| {
+    let kernel = |[run, negated]: [KernelFn; 2]| {
         let run = if is_negated { negated } else { run };
-        Ok(Some(Op::Kernel(Kernel::new(name, run, false))))
+        Ok(Some(Op::Kernel(Kernel::new(run, false))))
     };
     match raw.name {
         "EQ_SYMBOL" | "EQ_SYMBOL_STR" => {
@@ -97,18 +116,19 @@ fn resolve(
             };
             for (null, column) in [(0, 1), (1, 0)] {
                 if is_column(column)? && is_null_constant(raw, cx, null)? {
-                    return kernel(
-                        "IS_NULL_SYMBOL",
-                        if column == 0 {
-                            [is_null_at::<0, false>, is_null_at::<0, true>]
-                        } else {
-                            [is_null_at::<1, false>, is_null_at::<1, true>]
-                        },
-                    );
+                    return kernel(if column == 0 {
+                        [is_null_at::<0, false>, is_null_at::<0, true>]
+                    } else {
+                        [is_null_at::<1, false>, is_null_at::<1, true>]
+                    });
                 }
             }
             if is_column(0)? && is_column(1)? {
-                return kernel("EQ_SYMBOL", [equal_symbols::<false>, equal_symbols::<true>]);
+                return Ok(Some(Op::Prepared(if is_negated {
+                    NOT_EQUAL
+                } else {
+                    EQUAL
+                })));
             }
             as_text("EQ_STR", text::compare::FAMILY, raw, cx, conversions)
         }
@@ -119,7 +139,7 @@ fn resolve(
                 return Ok(None);
             }
             convert_arg(raw, cx, 1, SqlType::CHAR, Mode::Implicit, conversions)?;
-            kernel("EQ_SYMBOL_CHAR", [equal_char::<false>, equal_char::<true>])
+            kernel([equal_char::<false>, equal_char::<true>])
         }
         "EQ_SYMBOL_LONG" => {
             if !text_arg(raw, cx, 0, SqlType::STRING, conversions)?
@@ -128,7 +148,7 @@ fn resolve(
                 return Ok(None);
             }
             convert_arg(raw, cx, 1, SqlType::LONG, Mode::Implicit, conversions)?;
-            kernel("EQ_SYMBOL_LONG", [equal_long::<false>, equal_long::<true>])
+            kernel([equal_long::<false>, equal_long::<true>])
         }
         _ => Ok(None),
     }
@@ -188,10 +208,10 @@ fn conversion(source: SqlType, conversion: Conversion) -> Option<Op> {
     }
 }
 
-/// Whether `op` interns a text: a reader of the text of its symbols reads the
-/// argument of the instruction instead.
+/// Whether `op` interns a text: a reader of the text of its symbols reads the argument of
+/// the instruction instead.
 pub fn interns(op: &Op) -> bool {
-    matches!(op, Op::Prepared(preparer) if preparer.name == INTERN.name)
+    matches!(op, Op::Prepared(preparer) if preparer.is_interning)
 }
 
 /// The keys of an operand and their texts.
@@ -270,61 +290,179 @@ fn is_null_at<const COLUMN: usize, const NEGATED: bool>(
     let count = a
         .symbols()
         .map_or(i32::MAX as u32, |symbols| symbols.count());
-    map1(
-        cx,
-        a,
-        out,
-        #[inline(always)]
-        |keys: V<i32>| boolean(is_present(keys, count) ^ Mask::splat(!NEGATED)),
-    )
+    map1_by_width!(i32 => u8, cx, a, out, |keys| {
+        is_present(keys, count) ^ Mask::splat(!NEGATED)
+    })
 }
 
 /// The keys a dictionary of `count` texts holds.
 #[inline(always)]
-fn is_present(keys: V<i32>, count: u32) -> Mask<i32, LANES> {
+fn is_present<const N: usize>(keys: Simd<i32, N>, count: u32) -> Mask<i32, N> {
     keys.cast::<u32>().simd_lt(splat(count))
 }
 
-/// The key of a text, or that of NULL.
+/// The lanes with one key twice, or two that a dictionary of `count` texts does not
+/// hold, which are NULL.
 #[inline(always)]
-fn known(keys: V<i32>, count: u32) -> V<i32> {
-    is_present(keys, count).select(keys, splat(nulls::INT))
+fn is_same<const N: usize>(a: Simd<i32, N>, b: Simd<i32, N>, count: u32) -> Mask<i32, N> {
+    let least = a.cast::<u32>().simd_min(b.cast::<u32>());
+    a.simd_eq(b) | least.simd_ge(splat(count))
+}
+
+const fn equal_symbols<const NEGATED: bool>() -> Preparer {
+    Preparer::new(
+        |cx: &SetupCx, _: &Args| Ok(Prepared::new(EqualSymbols::<NEGATED>, cx.allocator)?),
+        SetupArgs::NONE,
+    )
 }
 
 /// Two SYMBOL columns: by key when they share a dictionary that holds no text
-/// twice, as the columns of one table's scan may, else by text.
-fn equal_symbols<const NEGATED: bool>(
-    cx: &mut Cx,
-    args: &Args,
-    out: &mut Vector,
-) -> KernelResult<()> {
-    let (a, b) = (args.get(0)?, args.get(1)?);
-    let shared = match (a.symbols(), b.symbols()) {
-        (Some(a), Some(b)) if a.is_same(b) && a.is_unique() => Some(a.count().max(b.count())),
-        _ => None,
-    };
-    if let Some(count) = shared {
-        return ops::kernels::map2(
-            cx,
-            a,
-            b,
-            out,
-            #[inline(always)]
-            |a: V<i32>, b: V<i32>| {
-                boolean(known(a, count).simd_eq(known(b, count)) ^ Mask::splat(NEGATED))
-            },
-        );
+/// twice, as the columns of one table's scan may, by the keys a [`Translation`]
+/// gives them, or by text.
+struct EqualSymbols<const NEGATED: bool>;
+
+/// The keys of the two dictionaries that a state compares, in a third one that has
+/// the texts of both.
+struct Translation {
+    /// None until the state translates a key.
+    interner: Option<Interner>,
+    sides: [Side; 2],
+}
+
+/// The keys of one dictionary in the third one.
+struct Side {
+    progress: Progress,
+    keys: AcVec<i32>,
+}
+
+impl Translation {
+    fn new(allocator: &QdbAllocator) -> Self {
+        let side = || Side {
+            progress: Progress::new(allocator),
+            keys: AcVec::new_in(allocator.clone()),
+        };
+        Self { interner: None, sides: [side(), side()] }
     }
-    let (a, b) = (Texts::of(a, cx.rows)?, Texts::of(b, cx.rows)?);
-    let out = out.dense::<u8>(cx.rows)?;
-    cx.sel.try_for_each(|row| {
-        // SAFETY: the dictionaries hold UTF-16, and are the current batch's.
-        let is_equal = unsafe { is_same_text(a.at(row)?, b.at(row)?) };
-        if let Some(out) = out.get_mut(row) {
-            *out = (is_equal != NEGATED) as u8;
+
+    /// Brings the translation up to the dictionaries of a batch of `rows` rows, and
+    /// tells whether it has all their keys: it waits until as many rows came by as
+    /// make up for it, so that it at most doubles the time of a query that ends
+    /// then.
+    fn follow(&mut self, symbols: [&Symbols; 2], rows: usize) -> KernelResult<bool> {
+        if !symbols.iter().all(|symbols| symbols.is_stable()) {
+            return Ok(false);
         }
-        Ok(())
-    })
+        let is_of = |(side, symbols): (&Side, &Symbols)| {
+            side.progress.symbols.is_none() || side.progress.is_of(symbols, false)
+        };
+        if !self.sides.iter().zip(symbols).all(is_of) {
+            let allocator = self.sides[0].keys.allocator().clone();
+            *self = Self::new(&allocator);
+        }
+        let (mut missing, mut count) = (0, 0);
+        for (side, symbols) in self.sides.iter_mut().zip(symbols) {
+            side.progress.symbols = Some(*symbols);
+            missing += side.progress.missing();
+            count += side.progress.count;
+        }
+        if missing > 0
+            && (count + missing > MAX_TRANSLATED
+                || !self.sides[0]
+                    .progress
+                    .is_worth(rows, missing * TRANSLATION_ROWS))
+        {
+            return Ok(false);
+        }
+        let interner = match &mut self.interner {
+            Some(interner) => interner,
+            none => none.insert(Interner::new(Dictionary::new(
+                self.sides[0].keys.allocator(),
+            )?)),
+        };
+        for side in &mut self.sides {
+            side.complete(interner)?;
+        }
+        Ok(true)
+    }
+}
+
+impl Side {
+    fn complete(&mut self, interner: &mut Interner) -> KernelResult<()> {
+        let Self { progress, keys } = self;
+        loop {
+            // SAFETY: the dictionary is that of the current batch.
+            let slots = unsafe { progress.next(GROUP) }?;
+            let Some(symbols) = progress.symbols.filter(|_| !slots.is_empty()) else {
+                return Ok(());
+            };
+            let mut texts = [None; GROUP];
+            for (text, slot) in texts.iter_mut().zip(slots.clone()) {
+                // SAFETY: as above; the dictionary holds UTF-16.
+                *text = unsafe {
+                    let view = symbols.text(key_of(slot))?;
+                    (!view.is_null()).then(|| Utf16::bytes(view.units::<Utf16>()))
+                };
+            }
+            let count = progress.count.max(slots.end);
+            keys.resize(count, NULL_KEY)?;
+            interner.intern_all(&texts[..slots.len()], &mut keys[slots])?;
+            progress.count = count;
+        }
+    }
+}
+
+impl<const NEGATED: bool> PreparedKernel for EqualSymbols<NEGATED> {
+    type Scratch = Translation;
+
+    fn scratch(&self, allocator: &QdbAllocator) -> KernelResult<Translation> {
+        Ok(Translation::new(allocator))
+    }
+
+    fn run(
+        &self,
+        cx: &mut Cx,
+        args: &Args,
+        translation: &mut Translation,
+        out: &mut Vector,
+    ) -> KernelResult<()> {
+        let (a, b) = (args.get(0)?, args.get(1)?);
+        if let (Some(a_symbols), Some(b_symbols)) = (a.symbols(), b.symbols()) {
+            if a_symbols.is_same(b_symbols) && a_symbols.is_unique() {
+                let count = a_symbols.count().max(b_symbols.count());
+                return map2_by_width!(i32, i32 => u8, cx, a, b, out, |a, b| {
+                    is_same(a, b, count) ^ Mask::splat(NEGATED)
+                });
+            }
+            if translation.follow([a_symbols, b_symbols], cx.rows)? {
+                let [a_side, b_side] = &translation.sides;
+                let (a_slots, b_slots) = (a_side.progress.slots(), b_side.progress.slots());
+                let (a_keys, b_keys) = (a_side.keys.as_slice(), b_side.keys.as_slice());
+                return kernels::map2(
+                    cx,
+                    a,
+                    b,
+                    out,
+                    #[inline(always)]
+                    |a: V<i32>, b: V<i32>| {
+                        let all = Mask::splat(true);
+                        let a: V<i32> = gather(a_keys, a_slots.of(a).cast::<usize>(), all);
+                        let b: V<i32> = gather(b_keys, b_slots.of(b).cast::<usize>(), all);
+                        boolean(a.simd_eq(b) ^ Mask::splat(NEGATED))
+                    },
+                );
+            }
+        }
+        let (a, b) = (Texts::of(a, cx.rows)?, Texts::of(b, cx.rows)?);
+        let out = out.dense::<u8>(cx.rows)?;
+        cx.sel.try_for_each(|row| {
+            // SAFETY: the dictionaries hold UTF-16, and are the current batch's.
+            let is_equal = unsafe { is_same_text(a.at(row)?, b.at(row)?) };
+            if let Some(out) = out.get_mut(row) {
+                *out = (is_equal != NEGATED) as u8;
+            }
+            Ok(())
+        })
+    }
 }
 
 /// Whether two STRING values are equal, NULL to NULL included.
@@ -428,50 +566,99 @@ fn written_long(units: &[[u8; 2]]) -> Option<i64> {
 /// See [`INTERN`].
 struct Intern;
 
-impl PreparedKernel for Intern {
-    type Scratch = Interner;
+/// The hand of a state on the dictionary of its execution.
+struct Keys {
+    /// None until the first batch of a state that shares no dictionary.
+    interner: Option<Interner>,
+    allocator: QdbAllocator,
+}
 
-    fn scratch(&self, allocator: &QdbAllocator) -> KernelResult<Interner> {
-        Interner::new(allocator)
+impl PreparedKernel for Intern {
+    type Scratch = Keys;
+
+    fn scratch(&self, allocator: &QdbAllocator) -> KernelResult<Keys> {
+        Ok(Keys { interner: None, allocator: allocator.clone() })
     }
 
-    fn open(&self, interner: &mut Interner, _services: &Services) -> KernelResult<()> {
-        interner.clear();
+    fn open(&self, keys: &mut Keys, services: &Services) -> KernelResult<()> {
+        keys.interner = services.dictionary.cloned().map(Interner::new);
         Ok(())
     }
 
-    fn run(
-        &self,
-        cx: &mut Cx,
-        args: &Args,
-        interner: &mut Interner,
-        out: &mut Vector,
-    ) -> KernelResult<()> {
-        let a = args.get(0)?;
-        let texts = a.per_row::<View>(cx.rows)?;
-        if a.is_scalar() {
-            if !cx.sel.is_empty() {
-                // SAFETY: the operand is a STRING of the current batch.
-                out.set_scalar(unsafe { interner.intern(texts.at(0)) }?)?;
-            }
-        } else {
-            let failures = &*cx.failures;
-            let out = out.dense::<i32>(cx.rows)?;
-            cx.sel.try_for_each(|row| {
-                if let Some(out) = out.get_mut(row) {
-                    *out = if failures.is_failed(row) {
-                        nulls::INT
-                    } else {
-                        // SAFETY: as above, for a selected row.
-                        unsafe { interner.intern(texts.at(row)) }?
-                    };
-                }
-                Ok(())
+    fn run(&self, cx: &mut Cx, args: &Args, keys: &mut Keys, out: &mut Vector) -> KernelResult<()> {
+        // the dictionary grows with the query's data, so a query that has no memory for it
+        // learns which cast to blame
+        let position = cx.failures.position();
+        intern(cx, args, keys, out).map_err(|error| error.at(position))
+    }
+}
+
+/// Writes the keys of the texts of the selected rows.
+fn intern(cx: &mut Cx, args: &Args, keys: &mut Keys, out: &mut Vector) -> KernelResult<()> {
+    let interner = match &mut keys.interner {
+        Some(interner) => interner,
+        none => none.insert(Interner::new(Dictionary::new(&keys.allocator)?)),
+    };
+    let a = args.get(0)?;
+    let texts = a.per_row::<View>(cx.rows)?;
+    let text_at = |row| {
+        let text = texts.at(row);
+        // SAFETY: the operand is a STRING of the current batch, and the row is
+        // selected.
+        (!text.is_null()).then(|| Utf16::bytes(unsafe { text.units::<Utf16>() }))
+    };
+    if a.is_scalar() {
+        if !cx.sel.is_empty() {
+            out.set_scalar(match text_at(0) {
+                Some(units) => interner.intern(units)?,
+                None => nulls::INT,
             })?;
         }
-        out.set_symbols(Some(interner.symbols()?));
-        Ok(())
+    } else {
+        let failures = &*cx.failures;
+        let text_at = |row| (!failures.is_failed(row)).then(|| text_at(row)).flatten();
+        let out = out.dense::<i32>(cx.rows)?;
+        match cx.sel {
+            Sel::All(rows) => {
+                for from in (0..rows).step_by(GROUP) {
+                    let rows = from..rows.min(from + GROUP);
+                    intern_rows(interner, rows, text_at, out)?;
+                }
+            }
+            Sel::Rows(rows) => {
+                for rows in rows.chunks(GROUP) {
+                    let rows = rows.iter().map(|&row| row as usize);
+                    intern_rows(interner, rows, text_at, out)?;
+                }
+            }
+        }
     }
+    out.set_symbols(Some(Symbols::of(interner.dictionary())));
+    Ok(())
+}
+
+/// Writes the keys of the texts of `rows`, at most [`GROUP`] of them, to `out`.
+#[inline(always)]
+fn intern_rows<'a>(
+    interner: &mut Interner,
+    rows: impl Iterator<Item = usize> + Clone,
+    text_at: impl Fn(usize) -> Option<&'a [u8]>,
+    out: &mut [i32],
+) -> KernelResult<()> {
+    let mut texts = [None; GROUP];
+    let mut count = 0;
+    for (text, row) in texts.iter_mut().zip(rows.clone()) {
+        *text = text_at(row);
+        count += 1;
+    }
+    let mut keys = [NULL_KEY; GROUP];
+    interner.intern_all(&texts[..count], &mut keys[..count])?;
+    for (row, key) in rows.zip(keys) {
+        if let Some(out) = out.get_mut(row) {
+            *out = key;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

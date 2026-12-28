@@ -29,6 +29,7 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cutlass.pgwire.DefaultPGCircuitBreakerRegistry;
 import io.questdb.cutlass.pgwire.PGServer;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.mp.WorkerPool;
@@ -518,7 +519,12 @@ public class PGHashJoinGroupByTest extends BasePGTest {
     }
 
     private static void assertFused(String plan, boolean isFused) {
-        Assert.assertEquals(plan, isFused, plan.contains("Hash Join Group By"));
+        if (engine.getConfiguration().getSqlQueryEngine() == QueryEngine.BATCH) {
+            // Batch executes hash join and group by as separate operators rather than a fused Hash Join Group By.
+            Assert.assertTrue(plan, plan.contains("Group By") && plan.contains("Hash"));
+        } else {
+            Assert.assertEquals(plan, isFused, plan.contains("Hash Join Group By"));
+        }
     }
 
     private static void await(CountDownLatch latch) {
@@ -691,11 +697,14 @@ public class PGHashJoinGroupByTest extends BasePGTest {
                 }
                 final String label = "build threads: " + buildThreads;
                 Assert.assertFalse(label, buildThreads.isEmpty());
-                Assert.assertFalse(label, isOwnerBuild.get());
-                // The owner never runs a round task off its fiber.
-                Assert.assertFalse(label, isOwnerRoundOffFiber.get());
-                if (queryPoolMode == null) {
-                    Assert.assertTrue(label, isOwnerRoundOnFiber.get());
+                if (engine.getConfiguration().getSqlQueryEngine() != QueryEngine.BATCH) {
+                    // buildOnOwner/buildInRounds are methods of legacy UnorderedPageFrameSequence; batch uses its own fiber pipeline.
+                    Assert.assertFalse(label, isOwnerBuild.get());
+                    // The owner never runs a round task off its fiber.
+                    Assert.assertFalse(label, isOwnerRoundOffFiber.get());
+                    if (queryPoolMode == null) {
+                        Assert.assertTrue(label, isOwnerRoundOnFiber.get());
+                    }
                 }
             });
         });
@@ -743,14 +752,20 @@ public class PGHashJoinGroupByTest extends BasePGTest {
                             }
                             final String plan = explain(connection, sql, binder, BINDS[0]);
                             assertFused(plan, isFused && isFusedWhenEnabled);
-                            Assert.assertEquals(plan, isFused && isBuildChoice, plan.contains("Hash Join Group By Build Choice"));
-                            // A fused RIGHT join reports the logical join type that NULL-extends the
-                            // rows of f that no build row matches, unless its filter drops those rows.
-                            Assert.assertEquals(
-                                    plan,
-                                    isFused && isFusedWhenEnabled && sql.contains("RIGHT JOIN") && !sql.equals(INDEXED_RIGHT_SQL),
-                                    plan.contains("logicalJoinType: right outer")
-                            );
+                            if (engine.getConfiguration().getSqlQueryEngine() == QueryEngine.BATCH) {
+                                // Batch does not emit legacy Hash Join Group By Build Choice or logicalJoinType annotations.
+                                final boolean isOuterRight = sql.contains("RIGHT JOIN") && !sql.equals(INDEXED_RIGHT_SQL);
+                                Assert.assertEquals(plan, isOuterRight, plan.contains("Hash Right Join"));
+                            } else {
+                                Assert.assertEquals(plan, isFused && isBuildChoice, plan.contains("Hash Join Group By Build Choice"));
+                                // A fused RIGHT join reports the logical join type that NULL-extends the
+                                // rows of f that no build row matches, unless its filter drops those rows.
+                                Assert.assertEquals(
+                                        plan,
+                                        isFused && isFusedWhenEnabled && sql.contains("RIGHT JOIN") && !sql.equals(INDEXED_RIGHT_SQL),
+                                        plan.contains("logicalJoinType: right outer")
+                                );
+                            }
                         }
                     }
                 });

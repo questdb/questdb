@@ -107,6 +107,37 @@ public class ExtentPlanTest {
         assertPlan(new Ranges(4_097, 4_099), Long.BYTES, 0, 2, 4_097, 4_099, 4_096, 4_104);
     }
 
+    @Test
+    public void testOverlappingAndNestedRangesCoalesce() {
+        // Strictly nested [20, 50) inside [0, 100) and overlapping [80, 120) must coalesce cleanly without
+        // shrinking hi/alignedHi or failing alignment assertions.
+        assertPlan(new Ranges(0, 100, 20, 50, 80, 120), Long.BYTES, 0, 120, 0, 120, 0, 120);
+        assertPlan(new Ranges(0, 8_192, 1_000, 2_000, 4_000, 9_000), BLOCK, 0, 9_000, 0, 9_000, 0, 12_288);
+    }
+
+    @Test
+    public void testGapDoublingNearLongMaxDoesNotOverflow() {
+        final ExtentPlan plan = new ExtentPlan();
+        // Large gap near Long.MAX_VALUE / 2 with MAX_EXTENTS + 1 widely spaced ranges must double cleanly
+        // without overflowing signed 64-bit arithmetic into a negative gap.
+        final Ranges wide = new Ranges();
+        final long step = 8_000_000_000_000_000L;
+        for (int i = 0; i <= ExtentPlan.MAX_EXTENTS; i++) {
+            final long lo = step * i;
+            wide.add(lo, lo + Long.BYTES);
+        }
+        plan.of(wide, Long.BYTES, 4_000_000_000_000_000L);
+        Assert.assertEquals(1, plan.getExtentCount());
+        Assert.assertEquals(0L, plan.getAlignedLo(0));
+        Assert.assertEquals(step * ExtentPlan.MAX_EXTENTS + Long.BYTES, plan.getAlignedHi(0));
+
+        // Explicit Long.MAX_VALUE / 2 and Long.MAX_VALUE gaps must also coalesce cleanly into 1 extent.
+        plan.of(new Ranges(0, 8, 1L << 60, (1L << 60) + 8), Long.BYTES, Long.MAX_VALUE / 2);
+        Assert.assertEquals(1, plan.getExtentCount());
+        plan.of(new Ranges(0, 8, 1L << 60, (1L << 60) + 8), Long.BYTES, Long.MAX_VALUE);
+        Assert.assertEquals(1, plan.getExtentCount());
+    }
+
     /**
      * Asserts that {@code ranges} need {@code neededBytes} and that the plan reads them in extents of the
      * {@code extents} quadruples: the first and last needed byte, and the aligned bytes read.

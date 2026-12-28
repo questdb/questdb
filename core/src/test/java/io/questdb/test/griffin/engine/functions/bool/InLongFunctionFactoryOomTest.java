@@ -26,6 +26,7 @@ package io.questdb.test.griffin.engine.functions.bool;
 
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Unsafe;
 import io.questdb.test.AbstractCairoTest;
@@ -85,7 +86,8 @@ public class InLongFunctionFactoryOomTest extends AbstractCairoTest {
     }
 
     private void assertNoLeakOnCompileOom(String query, long expectedSetBytes) throws Exception {
-        assertMemoryLeak(() -> {
+        // Exercises legacy InLongFunctionFactory compile-time DirectLongHashSet allocations and RSS cleanup.
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             execute("CREATE TABLE x AS (SELECT x::int i32 FROM long_sequence(10))");
 
             // Warm the compiler/reader pools so the swept failure lands on the
@@ -132,7 +134,7 @@ public class InLongFunctionFactoryOomTest extends AbstractCairoTest {
             try (RecordCursorFactory factory = select(query)) {
                 Assert.assertNotNull(factory);
             }
-        });
+        }));
     }
 
     private static boolean isOom(Throwable e) {

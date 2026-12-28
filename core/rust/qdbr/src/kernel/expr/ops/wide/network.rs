@@ -65,24 +65,19 @@ fn conversion(source: SqlType, conversion: Conversion) -> Option<Op> {
             tag::VARCHAR => prepare_address::<Utf8>,
             _ => return None,
         };
-        return Some(Op::Prepared(Preparer {
-            name: "COMPARED_IPV4",
-            prepare,
-            setup: SetupArgs::at(0),
-            can_fail: false,
-        }));
+        return Some(Op::Prepared(Preparer::new(prepare, SetupArgs::at(0))));
     }
-    let (name, run, can_fail): (_, KernelFn, _) = match (source.tag(), conversion.target.tag()) {
+    let (run, can_fail): (KernelFn, _) = match (source.tag(), conversion.target.tag()) {
         (_, tag::IPV4) if conversion.mode == Mode::Candidate => return None,
-        (tag::STRING, tag::IPV4) if is_cast => ("CAST_IPV4", cast_text::<Utf16>, false),
-        (tag::VARCHAR, tag::IPV4) if is_cast => ("CAST_IPV4", cast_text::<Utf8>, false),
-        (tag::STRING, tag::IPV4) => ("READ_IPV4", read_text::<Utf16>, true),
-        (tag::VARCHAR, tag::IPV4) => ("READ_IPV4", read_text::<Utf8>, true),
-        (tag::IPV4, tag::STRING) if is_cast => ("SHOW_IPV4", to_text::<Utf16>, false),
-        (tag::IPV4, tag::VARCHAR) if is_cast => ("SHOW_IPV4", to_text::<Utf8>, false),
+        (tag::STRING, tag::IPV4) if is_cast => (cast_text::<Utf16>, false),
+        (tag::VARCHAR, tag::IPV4) if is_cast => (cast_text::<Utf8>, false),
+        (tag::STRING, tag::IPV4) => (read_text::<Utf16>, true),
+        (tag::VARCHAR, tag::IPV4) => (read_text::<Utf8>, true),
+        (tag::IPV4, tag::STRING) if is_cast => (to_text::<Utf16>, false),
+        (tag::IPV4, tag::VARCHAR) if is_cast => (to_text::<Utf8>, false),
         _ => return None,
     };
-    Some(Op::Kernel(Kernel::new(name, run, can_fail)))
+    Some(Op::Kernel(Kernel::new(run, can_fail)))
 }
 
 fn resolve(
@@ -127,12 +122,10 @@ fn resolve(
             (false, _, false) => prepare::<Utf16, 1, false>,
             (false, _, true) => prepare::<Utf16, 1, true>,
         };
-        return Ok(Some(Op::Prepared(Preparer {
-            name: "IPV4_NETWORK",
+        return Ok(Some(Op::Prepared(Preparer::new(
             prepare,
-            setup: SetupArgs::at(network),
-            can_fail: false,
-        })));
+            SetupArgs::at(network),
+        ))));
     }
     let (run, guard): (KernelFn, GuardFn) = match (is_utf8, network, is_inclusive) {
         (true, 0, false) => (holds::<Utf8, 0, false>, keep_networks::<Utf8, false>),
@@ -145,7 +138,7 @@ fn resolve(
         (false, _, true) => (holds::<Utf16, 1, true>, keep_networks::<Utf16, true>),
     };
     Ok(Some(Op::Guarded {
-        kernel: Kernel::new("IPV4_NETWORK", run, false),
+        kernel: Kernel::new(run, false),
         // Java reads the address where the text is a network
         first: network as u8,
         guard,
@@ -169,7 +162,7 @@ fn netmask(
     } else {
         netmask_of::<Utf16>
     };
-    Ok(Some(Op::Kernel(Kernel::new("NETMASK", run, false))))
+    Ok(Some(Op::Kernel(Kernel::new(run, false))))
 }
 
 /// The encoding a kernel reads argument `index` in: its own, as either reads

@@ -84,7 +84,9 @@ public class HashJoinGroupByShapeCoverageTest extends AbstractCairoTest {
                     try (RecordCursorFactory factory = engine.select(sql, context)) {
                         final TextPlanSink planSink = new TextPlanSink();
                         planSink.of(factory, context);
-                        if (planSink.getSink().toString().contains("Async Hash Join Group By")) {
+                        final String plan = planSink.getSink().toString();
+                        // Legacy runs fused Async Hash Join Group By; batch executes vectorized Group By over Hash Join.
+                        if (isBatchEngine() ? (plan.contains("Group By") && plan.contains("Hash ")) : plan.contains("Async Hash Join Group By")) {
                             fused++;
                         }
                     } catch (SqlException | CairoException | ImplicitCastException ignore) {

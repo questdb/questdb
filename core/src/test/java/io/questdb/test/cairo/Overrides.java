@@ -36,6 +36,7 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CommitMode;
 import io.questdb.cutlass.json.JsonException;
 import io.questdb.cutlass.qwp.codec.QwpServerInfoProvider;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.std.Chars;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.FilesFacadeImpl;
@@ -65,12 +66,18 @@ public class Overrides {
     public static final String FUZZ_COMMIT_MODE = System.getProperty("questdb.test.fuzz.commit.mode");
 
     /**
-     * The engine axis: {@code -Dquestdb.test.engine.axis=true} runs every {@code QueryAssertion.returns(...)} on the
-     * batch engine after legacy, against the same expected rows; see {@code QueryAssertion#returns(CharSequence)}. The
-     * sqllogictest runner's server runs its files on the batch engine instead of legacy.
-     * Off by default, so a suite runs on legacy alone and takes the time it always took.
+     * SQL query engine every test runs under, unless it pins one itself. Defaults to {@code legacy};
+     * sweep the batch engine with {@code -Dquestdb.test.query.engine=batch}. Every path that builds
+     * a test configuration reads this: here, {@code DefaultTestCairoConfiguration},
+     * {@code AbstractBootstrapTest}'s server.conf, and {@code AbstractSqllogicTestRunner};
+     * {@code TestQueryEngineSwitchTest} fails if a path skips it.
      */
-    public static final boolean IS_ENGINE_AXIS_ENABLED = Boolean.getBoolean("questdb.test.engine.axis");
+    public static final String TEST_QUERY_ENGINE = System.getProperty("questdb.test.query.engine", "legacy");
+
+    /**
+     * Whether {@code questdb.test.query.engine} is set on the command line, as opposed to defaulted.
+     */
+    public static final boolean TEST_QUERY_ENGINE_EXPLICIT = System.getProperty("questdb.test.query.engine") != null;
 
     /**
      * Commit mode every test runs under, unless it sets one itself. The suite runs ADAPTIVE while the shipped
@@ -203,6 +210,57 @@ public class Overrides {
             throw new IllegalArgumentException("questdb.test.fuzz.commit.mode must name a commit mode, was: " + FUZZ_COMMIT_MODE);
         }
         return FUZZ_COMMIT_MODE;
+    }
+
+    /**
+     * Skips the calling test unless the suite runs the batch query engine.
+     */
+    public static void assumeBatchEngine(String reason) {
+        Assume.assumeTrue(
+                "requires batch query engine (" + reason + "), test runs " + TEST_QUERY_ENGINE
+                        + " (-Dquestdb.test.query.engine)",
+                getTestQueryEngine() == QueryEngine.BATCH
+        );
+    }
+
+    /**
+     * Skips the calling test unless the suite runs the legacy query engine.
+     */
+    public static void assumeLegacyEngine(String reason) {
+        Assume.assumeTrue(
+                "requires legacy query engine (" + reason + "), test runs " + TEST_QUERY_ENGINE
+                        + " (-Dquestdb.test.query.engine)",
+                getTestQueryEngine() == QueryEngine.LEGACY
+        );
+    }
+
+    /**
+     * The SQL query engine configured for the test suite via {@code -Dquestdb.test.query.engine}.
+     * Fails fast with {@link IllegalArgumentException} when set to an unrecognized engine name.
+     */
+    public static QueryEngine getTestQueryEngine() {
+        return parseTestQueryEngine(TEST_QUERY_ENGINE);
+    }
+
+    /**
+     * Whether the test suite is configured to run on the batch query engine.
+     */
+    public static boolean isBatchTestEngine() {
+        return getTestQueryEngine() == QueryEngine.BATCH;
+    }
+
+    /**
+     * Parses a query engine name ({@code legacy} or {@code batch}) for {@code questdb.test.query.engine},
+     * throwing {@link IllegalArgumentException} if unrecognized.
+     */
+    public static QueryEngine parseTestQueryEngine(String value) {
+        final QueryEngine engine = value != null ? QueryEngine.of(value) : null;
+        if (engine == null) {
+            throw new IllegalArgumentException(
+                    "questdb.test.query.engine must name a query engine (legacy or batch), was: " + value
+            );
+        }
+        return engine;
     }
 
     public static void setFuzzCommitMode(@Nullable String mode) {
@@ -505,6 +563,7 @@ public class Overrides {
         // PropServerConfiguration and would inherit the shipped default instead of the suite's mode.
         properties.setProperty(PropertyKey.CAIRO_COMMIT_MODE.getPropertyPath(), TEST_COMMIT_MODE);
         properties.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE.getPropertyPath(), TEST_BATCH_READ_MODE);
+        properties.setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE.getPropertyPath(), getTestQueryEngine().getName());
         // The same trap for the epoch interval: the interface default is 1 s, the shipped default 60 s, so a test
         // that set an unrelated property would silently run on the shipped cadence. The suite's value is the
         // interface default; TestCommitModeSwitchTest pins both paths to it.

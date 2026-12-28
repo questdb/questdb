@@ -36,10 +36,10 @@ use std::simd::Select;
 use crate::allocator::AcVec;
 use crate::kernel::error::KernelResult;
 use crate::kernel::expr::arena::Arena;
-use crate::kernel::expr::array::{count, int, walk, write, Array, Int, Run};
+use crate::kernel::expr::array::{count, double, int, walk, write, write_1d, Array, Int, Run};
 use crate::kernel::expr::errors::{ErrorKind, Fault};
 use crate::kernel::expr::ops::array::kernels::{
-    is_shared, map1, map2, next, shapes_error, Arrays, Limit, Shape,
+    is_shared, map1, map1_elems, map2, map2_elems, next, shapes_error, Arrays, Limit, Shape,
 };
 use crate::kernel::expr::ops::array::{array_arg, check_call, extra, is_declared_array};
 use crate::kernel::expr::ops::kernels::{splat, V};
@@ -71,7 +71,7 @@ fn resolve(
         "ARRAY_DIV" => [binary::<Div>, scalar::<Div>, scalar_first::<Div>],
         "ARRAY_NEG" => {
             check_call(raw, 1, 1)?;
-            let kernel = Kernel::new("ARRAY_NEG", negate, true);
+            let kernel = Kernel::new(negate, true);
             return Ok(array_arg(raw, cx, 0, conversions)?.then_some(Op::Kernel(kernel)));
         }
         "ARRAY_ROUND" => return round(raw, cx, conversions),
@@ -82,7 +82,7 @@ fn resolve(
         (true, true) => {
             let is_array =
                 array_arg(raw, cx, 0, conversions)? && array_arg(raw, cx, 1, conversions)?;
-            let kernel = Kernel::new("ARRAY_BINARY", both, true);
+            let kernel = Kernel::new(both, true);
             return Ok(is_array.then_some(Op::Kernel(kernel)));
         }
         (true, false) => (right, 0),
@@ -98,7 +98,7 @@ fn resolve(
         }
     }
     Ok(Some(Op::Guarded {
-        kernel: Kernel::new("ARRAY_SCALAR", run, true),
+        kernel: Kernel::new(run, true),
         first: first as u8,
         guard: rows::keep_present::<ARRAY>,
     }))
@@ -147,52 +147,127 @@ fn binary<F: Formula>(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResul
     let (left, right) = (Arrays::of(args, 0, cx.rows)?, Arrays::of(args, 1, cx.rows)?);
     let position = extra(cx, 2, 0)?;
     let limit = Limit::of(cx, -1)?;
+    if left.is_1d_double() && right.is_1d_double() {
+        return compute(
+            cx,
+            is_shared(args)?,
+            out,
+            #[inline(always)]
+            |row, arena| {
+                if let (Some(a), Some(b)) = (left.at_1d(row), right.at_1d(row)) {
+                    let (Some(xs), Some(ys)) = (a, b) else {
+                        return Ok(View::NULL);
+                    };
+                    if xs.len() == ys.len() {
+                        limit.check_1d(xs.len(), arena)?;
+                        return Ok(write_1d(
+                            arena,
+                            xs.len(),
+                            #[inline(always)]
+                            |out| {
+                                map2_elems(xs, ys, out, F::apply);
+                                Ok(())
+                            },
+                        )?);
+                    }
+                    if xs.len() == 1 {
+                        let lhs = splat(double(&xs[0]));
+                        limit.check_1d(ys.len(), arena)?;
+                        return Ok(write_1d(
+                            arena,
+                            ys.len(),
+                            #[inline(always)]
+                            |out| {
+                                map1_elems(
+                                    ys,
+                                    out,
+                                    #[inline(always)]
+                                    |y| F::apply(lhs, y),
+                                );
+                                Ok(())
+                            },
+                        )?);
+                    }
+                    if ys.len() == 1 {
+                        let rhs = splat(double(&ys[0]));
+                        limit.check_1d(xs.len(), arena)?;
+                        return Ok(write_1d(
+                            arena,
+                            xs.len(),
+                            #[inline(always)]
+                            |out| {
+                                map1_elems(
+                                    xs,
+                                    out,
+                                    #[inline(always)]
+                                    |x| F::apply(x, rhs),
+                                );
+                                Ok(())
+                            },
+                        )?);
+                    }
+                }
+                std::hint::cold_path();
+                binary_row::<F>(&left, &right, row, position, limit, arena)
+            },
+        );
+    }
     compute(
         cx,
         is_shared(args)?,
         out,
         #[inline(always)]
-        |row, arena| {
-            let (Some(a), Some(b)) = (left.at(row)?, right.at(row)?) else {
-                return Ok(View::NULL);
-            };
-            let ty = SqlType::double_array(a.dims().max(b.dims()));
-            if a.shape() == b.shape() {
-                limit.check(a.len(), a.shape(), arena)?;
-                if let (Some(xs), Some(ys)) = (a.contiguous(), b.contiguous()) {
-                    let len = xs.len();
-                    let (x, y) = (
-                        Run { elements: xs, stride: 1, len },
-                        Run { elements: ys, stride: 1, len },
-                    );
-                    return Ok(write(
-                        arena,
-                        ty,
-                        a.shape(),
-                        #[inline(always)]
-                        |out| {
-                            map2(x, y, out, F::apply);
-                            Ok(())
-                        },
-                    )?);
-                }
-            }
-            let mut shape = Shape::new(ty.array_dims())?;
-            if !broadcast(&a, &b, shape.as_mut_slice()) {
-                let kind = ErrorKind::ArrayShapesIncompatible;
-                return Err(shapes_error(kind, position, &a, &b, arena));
-            }
-            let shape = shape.as_slice();
-            limit.check(count(shape), shape, arena)?;
-            Ok(write(
+        |row, arena| binary_row::<F>(&left, &right, row, position, limit, arena),
+    )
+}
+
+#[inline(always)]
+fn binary_row<F: Formula>(
+    left: &Arrays,
+    right: &Arrays,
+    row: usize,
+    position: i64,
+    limit: Limit,
+    arena: &mut Arena,
+) -> Result<View, Fault> {
+    let (Some(a), Some(b)) = (left.at(row)?, right.at(row)?) else {
+        return Ok(View::NULL);
+    };
+    let ty = SqlType::double_array(a.dims().max(b.dims()));
+    if a.shape() == b.shape() {
+        limit.check(a.len(), a.shape(), arena)?;
+        if let (Some(xs), Some(ys)) = (a.contiguous(), b.contiguous()) {
+            let len = xs.len();
+            let (x, y) = (
+                Run { elements: xs, stride: 1, len },
+                Run { elements: ys, stride: 1, len },
+            );
+            return Ok(write(
                 arena,
                 ty,
-                shape,
+                a.shape(),
                 #[inline(always)]
-                |out| broadcast_binary::<F>(&a, &b, shape, out),
-            )?)
-        },
-    )
+                |out| {
+                    map2(x, y, out, F::apply);
+                    Ok(())
+                },
+            )?);
+        }
+    }
+    let mut shape = Shape::new(ty.array_dims())?;
+    if !broadcast(&a, &b, shape.as_mut_slice()) {
+        let kind = ErrorKind::ArrayShapesIncompatible;
+        return Err(shapes_error(kind, position, &a, &b, arena));
+    }
+    let shape = shape.as_slice();
+    limit.check(count(shape), shape, arena)?;
+    Ok(write(
+        arena,
+        ty,
+        shape,
+        #[inline(always)]
+        |out| broadcast_binary::<F>(&a, &b, shape, out),
+    )?)
 }
 
 /// Writes the elements of `a` and `b`, broadcast to `shape`, to `out`.
@@ -256,6 +331,48 @@ fn map_with(
     let arrays = Arrays::of(args, array, cx.rows)?;
     let numbers = args.get(number)?.per_row::<f64>(cx.rows)?;
     let limit = Limit::of(cx, -1)?;
+    if arrays.is_1d_double() {
+        return compute(
+            cx,
+            is_shared(args)?,
+            out,
+            #[inline(always)]
+            |row, arena| {
+                if let Some(entry) = arrays.at_1d(row) {
+                    let Some(elems) = entry else {
+                        return Ok(View::NULL);
+                    };
+                    let number = splat(numbers.at(row));
+                    limit.check_1d(elems.len(), arena)?;
+                    return Ok(write_1d(
+                        arena,
+                        elems.len(),
+                        #[inline(always)]
+                        |out| {
+                            map1_elems(
+                                elems,
+                                out,
+                                #[inline(always)]
+                                |x| f(x, number),
+                            );
+                            Ok(())
+                        },
+                    )?);
+                }
+                let Some(array) = arrays.at(row)? else {
+                    return Ok(View::NULL);
+                };
+                let number = splat(numbers.at(row));
+                map(
+                    &array,
+                    limit,
+                    arena,
+                    #[inline(always)]
+                    |x| f(x, number),
+                )
+            },
+        );
+    }
     compute(
         cx,
         is_shared(args)?,
@@ -307,6 +424,46 @@ pub(super) fn map(
 fn negate(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
     let arrays = Arrays::of(args, 0, cx.rows)?;
     let limit = Limit::of(cx, -1)?;
+    if arrays.is_1d_double() {
+        return compute(
+            cx,
+            is_shared(args)?,
+            out,
+            #[inline(always)]
+            |row, arena| {
+                if let Some(entry) = arrays.at_1d(row) {
+                    let Some(elems) = entry else {
+                        return Ok(View::NULL);
+                    };
+                    limit.check_1d(elems.len(), arena)?;
+                    return Ok(write_1d(
+                        arena,
+                        elems.len(),
+                        #[inline(always)]
+                        |out| {
+                            map1_elems(
+                                elems,
+                                out,
+                                #[inline(always)]
+                                |x| -x,
+                            );
+                            Ok(())
+                        },
+                    )?);
+                }
+                match arrays.at(row)? {
+                    Some(array) => map(
+                        &array,
+                        limit,
+                        arena,
+                        #[inline(always)]
+                        |x| -x,
+                    ),
+                    None => Ok(View::NULL),
+                }
+            },
+        );
+    }
     compute(
         cx,
         is_shared(args)?,
@@ -335,12 +492,12 @@ fn round(
         return Ok(None);
     }
     convert_arg(raw, cx, 1, SqlType::INT, Mode::Implicit, conversions)?;
-    let run: KernelFn = match cx.arg(raw, 1)?.op {
-        Op::Constant { .. } => round_to::<true>,
-        _ => round_to::<false>,
+    let run: KernelFn = match cx.constant(raw, 1)? {
+        Some(_) => round_to::<true>,
+        None => round_to::<false>,
     };
     Ok(Some(Op::Guarded {
-        kernel: Kernel::new("ARRAY_ROUND", run, true),
+        kernel: Kernel::new(run, true),
         first: 0,
         guard: rows::keep_present::<ARRAY>,
     }))
@@ -360,6 +517,67 @@ fn round_to<const IS_CONSTANT: bool>(
     let arrays = Arrays::of(args, 0, cx.rows)?;
     let places = args.get(1)?.per_row::<i32>(cx.rows)?;
     let limit = Limit::of(cx, -1)?;
+    if arrays.is_1d_double() {
+        return compute(
+            cx,
+            is_shared(args)?,
+            out,
+            #[inline(always)]
+            |row, arena| {
+                if let Some(entry) = arrays.at_1d(row) {
+                    let Some(elems) = entry else {
+                        return Ok(View::NULL);
+                    };
+                    let places = places.at(row);
+                    let is_fraction = IS_CONSTANT && (0..POW10_MAX - 2).contains(&places);
+                    let places_vec = splat(places);
+                    limit.check_1d(elems.len(), arena)?;
+                    return Ok(write_1d(
+                        arena,
+                        elems.len(),
+                        #[inline(always)]
+                        |out| {
+                            map1_elems(
+                                elems,
+                                out,
+                                #[inline(always)]
+                                |x| {
+                                    let rounded = if is_fraction {
+                                        half_up_fraction(x, places_vec)
+                                    } else {
+                                        half_up(x, places_vec)
+                                    };
+                                    x.is_finite().select(rounded, splat(NULL))
+                                },
+                            );
+                            Ok(())
+                        },
+                    )?);
+                }
+                std::hint::cold_path();
+                let Some(array) = arrays.at(row)? else {
+                    return Ok(View::NULL);
+                };
+                let places = places.at(row);
+                let is_fraction = IS_CONSTANT && (0..POW10_MAX - 2).contains(&places);
+                let places_vec = splat(places);
+                map(
+                    &array,
+                    limit,
+                    arena,
+                    #[inline(always)]
+                    |x| {
+                        let rounded = if is_fraction {
+                            half_up_fraction(x, places_vec)
+                        } else {
+                            half_up(x, places_vec)
+                        };
+                        x.is_finite().select(rounded, splat(NULL))
+                    },
+                )
+            },
+        );
+    }
     compute(
         cx,
         is_shared(args)?,

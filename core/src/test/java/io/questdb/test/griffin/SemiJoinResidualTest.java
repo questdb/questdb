@@ -423,6 +423,11 @@ public class SemiJoinResidualTest extends AbstractCairoTest {
         final ConcurrentLinkedQueue<Runnable> wakes = new ConcurrentLinkedQueue<>();
         TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
             @Override
+            public boolean canReadAhead() {
+                return true;
+            }
+
+            @Override
             public boolean onGet(Record rec, int count) {
                 final long pair = rec.getLong(0) * 1_000 + rec.getLong(1);
                 final TaskWait.Sink sink = TaskWait.current();
@@ -453,6 +458,7 @@ public class SemiJoinResidualTest extends AbstractCairoTest {
                 return true;
             }
         });
+        final QueryEngine previousEngine = context.getQueryEngine();
         context.setQueryEngine(QueryEngine.BATCH);
         final TaskWait.Sink previous = TaskWait.enter(wait -> {
         });
@@ -480,17 +486,18 @@ public class SemiJoinResidualTest extends AbstractCairoTest {
         } finally {
             TaskWait.enter(previous);
             TestLatchedCounterFunctionFactory.reset(null);
-            context.setQueryEngine(QueryEngine.LEGACY);
+            context.setQueryEngine(previousEngine);
         }
     }
 
     private static String explain(SqlCompiler compiler, SqlExecutionContextImpl context, String sql) throws Exception {
         final StringSink plan = new StringSink();
+        final QueryEngine previousEngine = context.getQueryEngine();
         context.setQueryEngine(QueryEngine.BATCH);
         try {
             TestUtils.printSql(compiler, context, "EXPLAIN " + sql, plan);
         } finally {
-            context.setQueryEngine(QueryEngine.LEGACY);
+            context.setQueryEngine(previousEngine);
         }
         return plan.toString();
     }

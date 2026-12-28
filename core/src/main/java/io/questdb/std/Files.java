@@ -64,6 +64,8 @@ public final class Files {
     public static final int FILES_RENAME_ERR_EXDEV = 1;
     public static final int FILES_RENAME_ERR_OTHER = 2;
     public static final int FILES_RENAME_OK = 0;
+    // Linux MADV_HUGEPAGE hint for Transparent Huge Pages on large read-only mappings; -1 off Linux.
+    public static final int MADV_HUGEPAGE;
     // Largest single request madviseWillNeed() sends. Linux reads at most max(read_ahead_kb,
     // max_sectors_kb) of one MADV_WILLNEED request and drops the rest without an error, so a
     // larger range goes out in pieces of the kernel's default readahead size, which every
@@ -97,6 +99,10 @@ public final class Files {
     // MADV_WILLNEED in the Linux UAPI (include/uapi/asm-generic/mman-common.h), the same on every
     // architecture QuestDB ships. libquestdb has no getter for it; madvise0 passes it through.
     private static final int MADV_WILLNEED_LINUX = 3;
+    // MADV_HUGEPAGE in the Linux UAPI (include/uapi/asm-generic/mman-common.h), identical on
+    // x86-64 and aarch64. Used as a fallback when running with a prebuilt libquestdb.so that
+    // predates getMadvHugepage().
+    private static final int MADV_HUGEPAGE_LINUX = 14;
     // The OS page, the unit the OS reads a mapping in. PAGE_SIZE aligns where a mapping starts:
     // on Windows it is the 64 KiB allocation granularity, sixteen 4 KiB pages.
     private static final long OS_PAGE_SIZE = Unsafe.getUnsafe().pageSize();
@@ -544,6 +550,17 @@ public final class Files {
     public static native int madvise0(long address, long len, int advise);
 
     /**
+     * Hints to Linux that {@code [address, address + len)} is a good candidate for Transparent Huge
+     * Pages ({@code MADV_HUGEPAGE}). Unlike {@link #madvise}, this hint is safe on shared
+     * {@link MmapCache} mappings and does not require single-use ownership. No-op off Linux.
+     */
+    public static void madviseHugePage(long address, long len) {
+        if (MADV_HUGEPAGE > 0 && address != 0 && len > 0) {
+            madvise0(address, len, MADV_HUGEPAGE);
+        }
+    }
+
+    /**
      * Asks the kernel to read the file pages behind {@code [address, address + len)} of a
      * mapping into the page cache, and returns without waiting for them. Unlike
      * {@link #madvise}, this changes no state of the mapping, so it applies to mappings that
@@ -973,6 +990,8 @@ public final class Files {
 
     private native static int getPosixFadvSequential();
 
+    private native static int getMadvHugepage();
+
     private native static int getMadvPopulateWrite();
 
     private native static int getPosixMadvDontneed();
@@ -1230,6 +1249,13 @@ public final class Files {
             POSIX_MADV_SEQUENTIAL = getPosixMadvSequential();
             POSIX_MADV_DONTNEED = getPosixMadvDontneed();
             POSIX_MADV_POPULATE_WRITE = getMadvPopulateWrite();
+            int madvHugePage;
+            try {
+                madvHugePage = getMadvHugepage();
+            } catch (UnsatisfiedLinkError ignored) {
+                madvHugePage = MADV_HUGEPAGE_LINUX;
+            }
+            MADV_HUGEPAGE = madvHugePage;
         } else {
             POSIX_FADV_SEQUENTIAL = -1;
             POSIX_FADV_RANDOM = -1;
@@ -1237,6 +1263,7 @@ public final class Files {
             POSIX_MADV_RANDOM = -1;
             POSIX_MADV_DONTNEED = -1;
             POSIX_MADV_POPULATE_WRITE = -1;
+            MADV_HUGEPAGE = -1;
         }
     }
 }

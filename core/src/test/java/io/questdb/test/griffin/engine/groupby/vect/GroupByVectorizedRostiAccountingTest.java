@@ -62,8 +62,10 @@ public class GroupByVectorizedRostiAccountingTest extends AbstractCairoTest {
                 createColumnTopTable(liveKeys, sqlExecutionContext);
 
                 final String query = "SELECT k, count() FROM tab";
-                printSql("EXPLAIN " + query);
-                TestUtils.assertContains(sink, "GroupBy vectorized: true");
+                assertQuery(query)
+                        .noLeakCheck()
+                        .withBatchPlanContaining("Group By")
+                        .assertsPlanContaining("GroupBy vectorized: true");
 
                 try (RecordCursorFactory factory = select(query)) {
                     drain(factory, sqlExecutionContext);

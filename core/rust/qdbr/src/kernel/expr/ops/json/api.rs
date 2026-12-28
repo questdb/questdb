@@ -32,12 +32,16 @@
 
 use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::error::{KernelError, KernelResult};
+use crate::kernel::expr::arena::Arena;
+use alloc_checked::claim::Claim;
 use std::ffi::c_void;
-use std::ptr::{null_mut, NonNull};
+use std::mem;
+use std::ptr::{null, null_mut, NonNull};
+use std::slice;
 use std::sync::OnceLock;
 
 /// The version of the table this module reads.
-const VERSION: i64 = 1;
+const VERSION: i64 = 2;
 
 /// A `simdjson::ondemand::parser`.
 #[repr(C)]
@@ -65,6 +69,26 @@ type Query<R> = unsafe extern "C" fn(
     usize,
     *mut Outcome,
 ) -> R;
+
+/// Reads the elements of an array. The arguments after the outcome are the fields, the cells of
+/// their values, the numbers of both, the texts, and the bytes that they would need.
+type ExtractArray = unsafe extern "C" fn(
+    Unread,
+    Unread,
+    *mut RawParser,
+    *const u8,
+    usize,
+    usize,
+    // whether the document is ASCII, a jboolean
+    u8,
+    *mut Outcome,
+    *mut Field,
+    *mut Cell,
+    i64,
+    i64,
+    *mut ByteSink,
+    *mut i64,
+) -> i32;
 
 /// `json_native_api_t` of `json.cpp`.
 #[repr(C)]
@@ -109,6 +133,7 @@ pub struct JsonApi {
         *mut ByteSink,
         i64,
     ) -> i64,
+    extract_array: ExtractArray,
 }
 
 /// `questdb_byte_sink_t`.
@@ -140,6 +165,92 @@ impl ByteSink {
     /// The bytes written.
     fn len(&self) -> usize {
         (self.ptr as usize).saturating_sub(self.lo as usize)
+    }
+}
+
+/// `column_desc_t`: a field of the objects of an array, or its elements when they are none.
+#[repr(C)]
+pub struct Field {
+    name: *const u8,
+    name_size: i64,
+    /// The tag of its type, one of those the parser reads.
+    ty: i32,
+    max_size: i32,
+    /// The sink of the array takes the texts.
+    sink: *const ByteSink,
+}
+
+/// `column_result_t`: the value of a field of an element.
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct Cell {
+    /// The bits of the value. For a text, the high half is where it starts in the texts of the
+    /// array, and the low half its size.
+    pub value: i64,
+    /// 0 is success.
+    pub error: i32,
+    /// A `SimdJsonType`.
+    pub ty: i32,
+    pub number_type: i32,
+    pub truncated: i32,
+}
+
+/// The room that a [`Reader`] makes for documents at least, and by which it grows.
+const LEAST_ROOM: usize = 1 << 12;
+
+/// The elements that a [`Reader`] has room for from the first array on.
+const LEAST_ELEMENTS: usize = 16;
+
+/// The bytes that an element takes at least, with the comma behind it.
+const LEAST_ELEMENT_BYTES: usize = 2;
+
+/// Those of `SimdJsonError`.
+const OUT_OF_MEMORY: i32 = 2;
+const NO_SUCH_FIELD: i32 = 20;
+
+/// Those of `SimdJsonType`.
+const STRING: i32 = 4;
+const NULL: i32 = 6;
+
+impl Claim for Cell {}
+
+impl Cell {
+    /// The cell of a field that an element lacks.
+    pub const ABSENT: Self = Self {
+        value: 0,
+        error: NO_SUCH_FIELD,
+        ty: 0,
+        number_type: 0,
+        truncated: 0,
+    };
+
+    pub fn is_null(&self) -> bool {
+        self.error != 0 || self.ty == NULL
+    }
+
+    pub fn is_string(&self) -> bool {
+        self.error == 0 && self.ty == STRING
+    }
+}
+
+impl Field {
+    /// The field `name`, whose value the parser reads as one of the type with the tag `ty`.
+    ///
+    /// # Safety
+    /// The name stays for as long as the field.
+    pub unsafe fn new(name: &[u8], ty: i32) -> Self {
+        Self {
+            name: name.as_ptr(),
+            name_size: name.len() as i64,
+            ty,
+            max_size: 0,
+            sink: null(),
+        }
+    }
+
+    pub fn name(&self) -> &[u8] {
+        // SAFETY: the caller of `new` keeps the name.
+        unsafe { slice::from_raw_parts(self.name, self.name_size as usize) }
     }
 }
 
@@ -211,70 +322,197 @@ impl JsonApi {
 /// A parser and the buffer that holds its document.
 pub struct Reader {
     api: JsonApi,
-    parser: NonNull<RawParser>,
+    /// None until there is a document.
+    parser: Option<NonNull<RawParser>>,
     /// The document, and the bytes the parser reads after its end.
     document: AcVec<u8>,
     /// The bytes charged for the parser's own buffers.
     charged: usize,
+    /// The most elements of the arrays so far, and the fewest bytes that one of them had for each.
+    most_elements: usize,
+    element_bytes: usize,
     allocator: QdbAllocator,
 }
 
 impl Reader {
-    pub fn new(api: JsonApi, allocator: &QdbAllocator) -> KernelResult<Self> {
-        // SAFETY: the table holds the functions of the parser.
-        let parser = unsafe { (api.create)(null_mut(), null_mut()) };
-        let parser = NonNull::new(parser)
-            .ok_or_else(|| KernelError::invalid("the JSON parser was not created"))?;
-        Ok(Self {
+    pub fn new(api: JsonApi, allocator: &QdbAllocator) -> Self {
+        Self {
             api,
-            parser,
+            parser: None,
             document: AcVec::new_in(allocator.clone()),
             charged: 0,
+            most_elements: 0,
+            element_bytes: usize::MAX,
             allocator: allocator.clone(),
-        })
+        }
     }
 
     /// Reads the document `json` from now on.
     pub fn open<'a>(&'a mut self, json: &[u8], pointer: &'a [u8]) -> KernelResult<Lookup<'a>> {
-        let padding = self.api.padding as usize;
-        if self.document.len() < json.len() + padding {
-            self.grow(json.len() + padding)?;
+        let parser = self.load(json)?;
+        Ok(Lookup { reader: self, parser, len: json.len(), pointer })
+    }
+
+    /// Writes the document `json` with its padding, and returns the parser for it.
+    fn load(&mut self, json: &[u8]) -> KernelResult<NonNull<RawParser>> {
+        let parser = match self.parser {
+            Some(parser) => parser,
+            None => {
+                // SAFETY: the table holds the functions of the parser.
+                let parser = unsafe { (self.api.create)(null_mut(), null_mut()) };
+                let missing = || KernelError::invalid("the JSON parser was not created");
+                *self
+                    .parser
+                    .insert(NonNull::new(parser).ok_or_else(missing)?)
+            }
+        };
+        let size = json.len() + self.api.padding as usize;
+        if self.document.capacity() < size {
+            self.grow(size)?;
         }
         // the parser looks at the byte after a document that ends with a brace:
         // a brace of an earlier document there would decide whether it takes a
         // malformed one
-        if let Some((end, document)) = self
-            .document
-            .get_mut(..=json.len())
-            .and_then(<[u8]>::split_last_mut)
-        {
-            document.copy_from_slice(json);
-            *end = 0;
-        }
-        Ok(Lookup { reader: self, len: json.len(), pointer })
+        self.document.clear();
+        self.document.extend_from_slice(json)?;
+        self.document.resize(size, 0)?;
+        Ok(parser)
     }
 
+    /// Reads the elements of the array `json`, and returns their number, 0 for a document that is
+    /// no array. `cells` gets the values of `fields` of one element after the other. `texts` gets
+    /// their texts, each of at most `max_size` bytes, which come back, too: `has_texts` tells
+    /// whether a field is read as one.
+    pub fn elements<'a>(
+        &mut self,
+        json: &[u8],
+        fields: &mut [Field],
+        has_texts: bool,
+        max_size: usize,
+        cells: &mut AcVec<Cell>,
+        texts: &'a mut Arena,
+    ) -> KernelResult<(usize, &'a [u8])> {
+        let len = json.len();
+        // The cells of elements that an array lacks cost time, too. So there is room for as many as
+        // its size makes likely, but for no more than twice those of the longest one before it.
+        let likely =
+            (len / self.element_bytes.max(1)).min(2usize.saturating_mul(self.most_elements));
+        let mut room = likely.max(LEAST_ELEMENTS).min(len / LEAST_ELEMENT_BYTES);
+        let parser = self.load(json)?;
+        let document = &self.document;
+        // Texts are parts of the document, and an escaped character is shorter than its escape.
+        // So there is always room for one more of the largest size: the parser neither moves the
+        // memory of the sink nor frees it.
+        let max_size = max_size.min(len).min(i32::MAX as usize);
+        for field in &mut *fields {
+            field.max_size = max_size as i32;
+        }
+        let text_bytes = if has_texts {
+            len.checked_add(max_size)
+                .ok_or_else(|| KernelError::invalid("json text buffer size overflow"))?
+        } else {
+            0
+        };
+        let mut sink = ByteSink::over(texts.reserve(text_bytes, 1)?);
+        let first = cells.len();
+        let count = loop {
+            cells.truncate(first);
+            // the parser writes no cell behind an element that it cannot read
+            let needed = room
+                .checked_mul(fields.len())
+                .and_then(|n| first.checked_add(n))
+                .ok_or_else(|| KernelError::invalid("json element cell count overflow"))?;
+            cells.resize(needed, Cell::ABSENT)?;
+            let mut outcome = Outcome::default();
+            let mut missing = 0;
+            // SAFETY: as for `Lookup::query`. There is room for `room` elements, and for the
+            // texts.
+            let count = unsafe {
+                (self.api.extract_array)(
+                    null_mut(),
+                    null_mut(),
+                    parser.as_ptr(),
+                    document.as_ptr(),
+                    len,
+                    document.len() - len,
+                    // as for `Lookup::text`
+                    1,
+                    &mut outcome,
+                    fields.as_mut_ptr(),
+                    cells.as_mut_ptr().add(first),
+                    fields.len() as i64,
+                    room as i64,
+                    &mut sink,
+                    &mut missing,
+                )
+            };
+            if outcome.error == OUT_OF_MEMORY {
+                return Err(KernelError::out_of_memory());
+            }
+            if missing != 0 {
+                return Err(KernelError::invalid("the texts of an array outgrow it"));
+            }
+            match usize::try_from(count) {
+                Ok(count) => break if outcome.error == 0 { count } else { 0 },
+                Err(_) => {
+                    room = usize::try_from(count.unsigned_abs()).map_err(|_| {
+                        KernelError::invalid("json element count exceeds addressable memory")
+                    })?;
+                }
+            }
+        };
+        let total = count
+            .checked_mul(fields.len())
+            .and_then(|n| first.checked_add(n))
+            .ok_or_else(|| KernelError::invalid("json element cell count overflow"))?;
+        cells.truncate(total);
+        if count > 0 {
+            self.most_elements = self.most_elements.max(count);
+            self.element_bytes = self.element_bytes.min((len / count).max(1));
+        }
+        Ok((count, texts.commit(sink.len())?))
+    }
+
+    /// Frees the memory for documents. The next one takes it again.
+    pub fn free(&mut self) {
+        if let Some(parser) = self.parser.take() {
+            // SAFETY: the reader owns the parser.
+            unsafe { (self.api.destroy)(null_mut(), null_mut(), parser.as_ptr()) };
+        }
+        self.document = AcVec::new_in(self.allocator.clone());
+        self.allocator.credit_tracked(mem::take(&mut self.charged));
+    }
+
+    /// The bytes that it has for documents.
+    pub fn bytes(&self) -> usize {
+        self.document.capacity() + self.charged
+    }
+
+    /// Makes room for a document of `size` bytes with its padding, and for no much larger one, as
+    /// documents may take most of the memory of a query.
     #[cold]
     fn grow(&mut self, size: usize) -> KernelResult<()> {
-        let size = size.next_power_of_two();
+        let size = size
+            .checked_next_multiple_of(LEAST_ROOM)
+            .ok_or_else(|| KernelError::invalid("json document size overflow"))?;
+        self.document = AcVec::new_in(self.allocator.clone());
         // the parser keeps buffers for the largest document it read, an index
         // of four bytes and a text of one per byte, which nothing else counts
-        let needed = 5 * size;
+        let needed = size
+            .checked_mul(5)
+            .ok_or_else(|| KernelError::invalid("json parser memory charge overflow"))?;
         if needed > self.charged {
             self.allocator.charge_tracked(needed - self.charged)?;
             self.charged = needed;
         }
-        self.document.clear();
-        self.document.resize(size, 0)?;
+        self.document = AcVec::with_capacity_in(size, self.allocator.clone())?;
         Ok(())
     }
 }
 
 impl Drop for Reader {
     fn drop(&mut self) {
-        // SAFETY: the reader owns the parser.
-        unsafe { (self.api.destroy)(null_mut(), null_mut(), self.parser.as_ptr()) };
-        self.allocator.credit_tracked(self.charged);
+        self.free();
     }
 }
 
@@ -282,6 +520,7 @@ impl Drop for Reader {
 /// it needs.
 pub struct Lookup<'a> {
     reader: &'a mut Reader,
+    parser: NonNull<RawParser>,
     len: usize,
     pointer: &'a [u8],
 }
@@ -297,7 +536,7 @@ impl Lookup<'_> {
             query(
                 null_mut(),
                 null_mut(),
-                self.reader.parser.as_ptr(),
+                self.parser.as_ptr(),
                 document.as_ptr(),
                 self.len,
                 document.len() - self.len,
@@ -343,7 +582,7 @@ impl Lookup<'_> {
             (self.reader.api.query_utf8)(
                 null_mut(),
                 null_mut(),
-                self.reader.parser.as_ptr(),
+                self.parser.as_ptr(),
                 document.as_ptr(),
                 self.len,
                 document.len() - self.len,
@@ -370,7 +609,7 @@ impl Lookup<'_> {
             (self.reader.api.query_value)(
                 null_mut(),
                 null_mut(),
-                self.reader.parser.as_ptr(),
+                self.parser.as_ptr(),
                 document.as_ptr(),
                 self.len,
                 document.len() - self.len,
@@ -382,5 +621,61 @@ impl Lookup<'_> {
             )
         };
         (value, sink.len(), outcome)
+    }
+}
+
+#[cfg(test)]
+mod for_stub {
+    use super::*;
+
+    impl JsonApi {
+        /// A table that reads arrays, and nothing else.
+        pub fn with_arrays(create: Create, destroy: Destroy, extract_array: ExtractArray) -> Self {
+            unsafe extern "C" fn missing() {
+                unreachable!("the stub reads arrays alone");
+            }
+            let mut words = [missing as *const () as usize; 13];
+            words[0] = VERSION as usize;
+            words[1] = 64;
+            // SAFETY: the table holds two numbers and eleven functions, and nobody calls `missing`.
+            let table = unsafe { mem::transmute::<[usize; 13], Self>(words) };
+            Self { create, destroy, extract_array, ..table }
+        }
+    }
+
+    impl ByteSink {
+        /// Writes `text`, cut to the size that `field` allows, and returns its cell.
+        ///
+        /// # Safety
+        /// There is room for it.
+        pub unsafe fn cell_of_text(&mut self, text: &[u8], field: &Field) -> Cell {
+            let size = text.len().min(field.max_size as usize);
+            let start = self.len();
+            // SAFETY: forwarded to the caller.
+            unsafe {
+                self.ptr.copy_from_nonoverlapping(text.as_ptr(), size);
+                self.ptr = self.ptr.add(size);
+            }
+            Cell {
+                value: ((start as i64) << 32) | size as i64,
+                error: 0,
+                ty: STRING,
+                truncated: (size < text.len()) as i32,
+                ..Cell::ABSENT
+            }
+        }
+    }
+
+    impl Cell {
+        pub fn of_number(bits: i64) -> Self {
+            Self { value: bits, error: 0, ty: 3, ..Self::ABSENT }
+        }
+    }
+
+    impl Field {
+        /// The tag of its type.
+        pub fn tag(&self) -> u8 {
+            self.ty as u8
+        }
     }
 }

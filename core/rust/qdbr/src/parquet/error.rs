@@ -160,7 +160,6 @@ impl ParquetError {
         }
     }
 
-    #[cfg(test)]
     pub fn reason(&self) -> &ParquetErrorReason {
         &self.reason
     }

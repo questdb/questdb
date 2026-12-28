@@ -27,11 +27,13 @@
 //! every pair of a list of types, on every instruction set, over columns,
 //! over a constant for each operand, and over a sparse selection.
 
-use super::{evaluate_on, fixed, Writer};
+use super::{evaluate, evaluate_on, fixed, state_on, Writer};
 use crate::allocator::TestAllocatorState;
 use crate::kernel::expr::errors::{CellError, ErrorKind};
+use crate::kernel::expr::eval::BLENDED_WORK;
 use crate::kernel::expr::input::{layout, ColumnDesc};
-use crate::kernel::expr::program::flags;
+use crate::kernel::expr::program::{flags, Program};
+use crate::kernel::expr::registry::Op;
 use crate::kernel::expr::types::{null_bytes, tag, SqlType};
 use crate::kernel::simd::{Isa, Tier};
 use rand::rngs::StdRng;
@@ -225,7 +227,7 @@ impl Paper {
     }
 
     /// `self / divisor` rounded as `mode` names it.
-    fn rounded(&self, divisor: &Self, mode: &str) -> Self {
+    pub fn rounded(&self, divisor: &Self, mode: &str) -> Self {
         let (quotient, rest) = self.divided(divisor);
         let is_negative = self.is_negative != divisor.is_negative;
         let half = rest.abs().plus(&rest.abs()).compare(&divisor.abs());
@@ -251,7 +253,7 @@ impl Paper {
         self.words::<1>()[0] as i64
     }
 
-    fn random(rng: &mut StdRng, length: usize) -> Self {
+    pub fn random(rng: &mut StdRng, length: usize) -> Self {
         Self::new(
             rng.random_range(0..2) == 0,
             (0..length).map(|_| rng.random_range(0..10)).collect(),
@@ -553,6 +555,28 @@ fn cast_to_integer(from: SqlType, to: SqlType, value: &Paper) -> Result<Paper, F
     Ok(quotient)
 }
 
+/// GREATEST or LEAST of the values of `operands`, each with its type, as
+/// values of `ty`.
+fn greatest(
+    ty: SqlType,
+    operands: [(SqlType, Result<Cell, Fault>); 2],
+    is_greatest: bool,
+) -> Result<Cell, Fault> {
+    let mut best: Cell = None;
+    for (from, cell) in operands {
+        let Some(value) = cell? else {
+            continue;
+        };
+        // Java shows the magnitude of the value it fails
+        let value = cast(from, ty, &value).or_else(|_| inconvertible(from, ty, &value.abs()))?;
+        best = Some(match best {
+            Some(best) if (value.compare(&best).is_gt()) != is_greatest => best,
+            _ => value,
+        });
+    }
+    Ok(best)
+}
+
 /// The rounding of `value` to `places`, at the scale of the result.
 fn round(
     from: SqlType,
@@ -602,7 +626,7 @@ enum Source {
 
 /// An operation of a test: its call, and its result on a row.
 struct Case<'a> {
-    name: &'static str,
+    name: &'a str,
     flags: u16,
     ty: SqlType,
     /// The arguments, as indexes of the columns of the test.
@@ -646,7 +670,7 @@ impl Column {
 }
 
 /// The tiers of this CPU, the scalar one aside, which no user runs.
-fn tiers() -> Vec<Tier> {
+pub(super) fn tiers() -> Vec<Tier> {
     Isa::ALL
         .iter()
         .filter(|isa| isa.is_supported() && **isa != Isa::Scalar)
@@ -658,6 +682,31 @@ fn tiers() -> Vec<Tier> {
 /// of their first row on every row, over all rows and over the rows a CASE
 /// selects, on every tier, and checks each row and each failure.
 fn check(cases: &[Case], columns: &[Column], constants: &[usize], failures: &mut usize) {
+    check_calls(cases, columns, constants, failures, &|w, case| {
+        let case = &cases[case];
+        let args: Vec<u16> = case
+            .args
+            .iter()
+            .map(|&at| {
+                if constants.contains(&at) {
+                    w.constant(columns[at].ty, columns[at].at(0))
+                } else {
+                    w.column(at as u32, columns[at].ty)
+                }
+            })
+            .collect();
+        w.call_flags(case.name, case.flags, case.ty, &args)
+    });
+}
+
+/// [`check`] of cases whose calls `call` writes.
+fn check_calls(
+    cases: &[Case],
+    columns: &[Column],
+    constants: &[usize],
+    failures: &mut usize,
+    call: &dyn Fn(&mut Writer, usize) -> u16,
+) {
     let rows = columns[0].cells.len();
     let source = |column: usize| {
         if constants.contains(&column) {
@@ -709,18 +758,10 @@ fn check(cases: &[Case], columns: &[Column], constants: &[usize], failures: &mut
     );
     let mut w = Writer { position: POSITION, ..Writer::default() };
     for selection in 0..every.len() {
-        for case in cases {
+        for (index, case) in cases.iter().enumerate() {
             let when = (selection > 0)
                 .then(|| w.column((columns.len() + selection) as u32, SqlType::BOOLEAN));
-            let args: Vec<u16> = case
-                .args
-                .iter()
-                .map(|&at| match source(at) {
-                    Source::Column => w.column(at as u32, columns[at].ty),
-                    Source::Constant => w.constant(columns[at].ty, columns[at].at(0)),
-                })
-                .collect();
-            let call = w.call_flags(case.name, case.flags, case.ty, &args);
+            let call = call(&mut w, index);
             let root = match when {
                 Some(when) => w.call("CASE", case.ty, &[when, call]),
                 None => call,
@@ -786,10 +827,10 @@ fn check(cases: &[Case], columns: &[Column], constants: &[usize], failures: &mut
                         case.name,
                         case.args
                             .iter()
-                            .map(|&at| shape_name(columns[at].ty))
+                            .map(|&at| columns[at].ty.to_string())
                             .collect::<Vec<_>>()
                             .join(", "),
-                        shape_name(case.ty),
+                        case.ty,
                         case.args
                             .iter()
                             .map(|&at| {
@@ -810,18 +851,10 @@ fn check(cases: &[Case], columns: &[Column], constants: &[usize], failures: &mut
                 expected,
                 "{} of {:?}, constants {constants:?}",
                 cases[expected.root as usize % cases.len()].name,
-                columns.iter().map(|c| shape_name(c.ty)).collect::<Vec<_>>(),
+                columns.iter().map(|c| c.ty.to_string()).collect::<Vec<_>>(),
             );
         }
         assert_eq!(errors.len(), expected_errors.len());
-    }
-}
-
-fn shape_name(ty: SqlType) -> String {
-    if ty.is_decimal() {
-        format!("DECIMAL({},{})", ty.decimal_precision(), ty.decimal_scale())
-    } else {
-        ty.to_string()
     }
 }
 
@@ -1001,20 +1034,9 @@ fn comparisons_match_paper() {
                     ty: union,
                     args: &[0, 1],
                     expected: Box::new(move |cells: &[&Cell]| {
-                        let mut best: Option<Paper> = None;
-                        for (&ty, cell) in [a, b].iter().zip(cells) {
-                            let Some(value) = cell else {
-                                continue;
-                            };
-                            // Java shows the magnitude of the value it fails
-                            let value = cast(ty, union, value)
-                                .or_else(|_| inconvertible(ty, union, &value.abs()))?;
-                            best = Some(match best {
-                                Some(best) if (value.compare(&best).is_gt()) != is_greatest => best,
-                                _ => value,
-                            });
-                        }
-                        value(union, Ok(best))
+                        let operands =
+                            [(a, cells[0]), (b, cells[1])].map(|(ty, cell)| (ty, Ok(cell.clone())));
+                        value(union, greatest(union, operands, is_greatest))
                     }),
                 });
             }
@@ -1126,18 +1148,20 @@ fn casts_match_paper() {
     assert!(failures > 0, "no row failed");
 }
 
+/// The roundings, and their modes in Java's `RoundingMode`.
+const ROUNDINGS: [(&str, &str); 6] = [
+    ("CEIL_DECIMAL", "CEILING"),
+    ("FLOOR_DECIMAL", "FLOOR"),
+    ("ROUND_DECIMAL", "HALF_UP"),
+    ("ROUND_DOWN_DECIMAL", "DOWN"),
+    ("ROUND_HALF_EVEN_DECIMAL", "HALF_EVEN"),
+    ("ROUND_UP_DECIMAL", "UP"),
+];
+
 #[test]
 fn roundings_match_paper() {
     let mut rng = StdRng::seed_from_u64(crate::kernel::test_seed());
     let mut failures = 0;
-    let modes = [
-        ("CEIL_DECIMAL", "CEILING"),
-        ("FLOOR_DECIMAL", "FLOOR"),
-        ("ROUND_DECIMAL", "HALF_UP"),
-        ("ROUND_DOWN_DECIMAL", "DOWN"),
-        ("ROUND_HALF_EVEN_DECIMAL", "HALF_EVEN"),
-        ("ROUND_UP_DECIMAL", "UP"),
-    ];
     for from in operand_types() {
         if !from.is_decimal() {
             continue;
@@ -1157,7 +1181,7 @@ fn roundings_match_paper() {
         let cells = (0..ROWS).map(|_| places(&mut rng)).collect();
         let columns = [data, Column::new(SqlType::INT, cells)];
         let to_dynamic = |mode| decimal((precision + carry(mode)).min(MAX_DIGITS), scale);
-        let cases: Vec<Case> = modes
+        let cases: Vec<Case> = ROUNDINGS
             .iter()
             .map(|&(name, mode)| {
                 let to = to_dynamic(mode);
@@ -1211,7 +1235,7 @@ fn roundings_match_paper() {
                 _ => from,
             };
             let mut cases: Vec<Case> = Vec::new();
-            for (name, mode) in modes {
+            for (name, mode) in ROUNDINGS {
                 let to = to_constant(mode);
                 let expected = move |cells: &[&Cell]| match (cells[0], places) {
                     (Some(x), Some(places)) => {
@@ -1239,6 +1263,332 @@ fn roundings_match_paper() {
             }
             check(&cases, &columns, &[1], &mut failures);
             check(&cases, &columns, &[0, 1], &mut failures);
+        }
+    }
+    assert!(failures > 0, "no row failed");
+}
+
+/// The numbers that a vector computes as doubles end at 2^51, and a rounding can pass
+/// that end: each of the modes, to each place, of the integers next to it.
+#[test]
+fn roundings_past_the_last_small_integer_match_paper() {
+    const LAST: i128 = 1 << 51;
+    let mut failures = 0;
+    for from in [
+        decimal(18, 0),
+        decimal(18, 2),
+        decimal(38, 0),
+        decimal(76, 0),
+    ] {
+        let (precision, scale) = shape(from);
+        let values = [LAST - 1, LAST, LAST + 1]
+            .into_iter()
+            .flat_map(|value| [value, -value]);
+        let cells = values
+            .cycle()
+            .take(ROWS)
+            .map(|value| Some(Paper::of(value)));
+        let cells: Vec<Cell> = cells.collect();
+        for places in -15..0 {
+            let columns = [
+                Column::new(from, cells.clone()),
+                Column::new(SqlType::INT, vec![Some(Paper::of(places)); ROWS]),
+            ];
+            let cases: Vec<Case> = ROUNDINGS
+                .iter()
+                .map(|&(name, mode)| {
+                    let carry = (mode != "DOWN") as usize;
+                    let to = decimal((precision - scale + carry).min(MAX_DIGITS), 0);
+                    Case {
+                        name,
+                        flags: 0,
+                        ty: to,
+                        args: &[0, 1],
+                        expected: Box::new(move |cells: &[&Cell]| {
+                            let x = cells[0].as_ref().unwrap();
+                            value(to, round(from, to, mode, x, places as i32).map(Some))
+                        }),
+                    }
+                })
+                .collect();
+            check(&cases, &columns, &[1], &mut failures);
+        }
+    }
+    assert_eq!(failures, 0);
+}
+
+/// An expression of a test.
+#[derive(Clone, Debug)]
+enum Node {
+    Column(usize),
+    Constant(SqlType, Cell),
+    /// The value of the LET around it.
+    Value,
+    Call(&'static str, SqlType, Vec<Node>),
+}
+
+impl Node {
+    fn call(name: &'static str, ty: SqlType, args: impl Into<Vec<Node>>) -> Self {
+        Node::Call(name, ty, args.into())
+    }
+
+    /// Writes the expression; `value` is the instruction [`Node::Value`] names.
+    fn write(&self, w: &mut Writer, types: &[SqlType], value: Option<(u16, SqlType)>) -> u16 {
+        match self {
+            Node::Column(at) => w.column(*at as u32, types[*at]),
+            Node::Constant(ty, cell) => w.constant(*ty, &stored(*ty, cell)),
+            Node::Value => {
+                let (value, ty) = value.unwrap();
+                w.instr("REF", 0, ty, &[value], &[])
+            }
+            Node::Call("LET", ty, args) => {
+                let first = args[0].write(w, types, value);
+                let named = Some((first, args[0].ty(types, None)));
+                let body = args[1].write(w, types, named);
+                w.instr("LET", 0, *ty, &[first, body], &[])
+            }
+            Node::Call(name, ty, args) => {
+                let args: Vec<u16> = args.iter().map(|arg| arg.write(w, types, value)).collect();
+                w.call(name, *ty, &args)
+            }
+        }
+    }
+
+    fn ty(&self, types: &[SqlType], value: Option<SqlType>) -> SqlType {
+        match self {
+            Node::Column(at) => types[*at],
+            Node::Constant(ty, _) | Node::Call(_, ty, _) => *ty,
+            Node::Value => value.unwrap(),
+        }
+    }
+
+    /// The value on a row of `cells`, as SQL defines it: `value` is that of
+    /// [`Node::Value`].
+    fn eval(
+        &self,
+        types: &[SqlType],
+        cells: &[&Cell],
+        value: Option<(&Cell, SqlType)>,
+    ) -> Result<Cell, Fault> {
+        let (name, ty, args) = match self {
+            Node::Column(at) => return Ok(cells[*at].clone()),
+            Node::Constant(_, cell) => return Ok(cell.clone()),
+            Node::Value => return Ok(value.unwrap().0.clone()),
+            Node::Call(name, ty, args) => (*name, *ty, args),
+        };
+        let type_of = |at: usize| args[at].ty(types, value.map(|(_, ty)| ty));
+        let eval = |at: usize| args[at].eval(types, cells, value);
+        // an operand of the decimal type `ty`
+        let converted = |at: usize| match eval(at)? {
+            Some(cell) => cast(type_of(at), ty, &cell).map(Some),
+            None => Ok(None),
+        };
+        match name {
+            "LET" => {
+                let first = eval(0)?;
+                args[1].eval(types, cells, Some((&first, type_of(0))))
+            }
+            "CASE" => match eval(0)? {
+                Some(when) if !when.is_zero() => converted(1),
+                _ => converted(2),
+            },
+            "COALESCE" => match converted(0)? {
+                None => converted(1),
+                cell => Ok(cell),
+            },
+            "CAST" => converted(0),
+            "GREATEST" => greatest(ty, [0, 1].map(|at| (type_of(at), eval(at))), true),
+            "ABS_DECIMAL" => Ok(eval(0)?.map(|cell| cell.abs())),
+            "NEG_DECIMAL" => Ok(eval(0)?.map(|cell| cell.negated())),
+            "ROUND_DECIMAL" => match (eval(0)?, eval(1)?) {
+                (Some(cell), Some(places)) => {
+                    let places = places.to_i64() as i32;
+                    round(type_of(0), ty, "HALF_UP", &cell, places).map(Some)
+                }
+                _ => Ok(None),
+            },
+            _ => {
+                let (a, b) = (type_of(0), type_of(1));
+                // Java leaves the second operand unread where the first is NULL
+                let Some(x) = eval(0)? else {
+                    return Ok(match name {
+                        "LT_DECIMAL" => Some(Paper::default()),
+                        _ => None,
+                    });
+                };
+                let Some(y) = eval(1)? else {
+                    return Ok(match name {
+                        "LT_DECIMAL" => Some(Paper::default()),
+                        "NULLIF" => Some(x),
+                        _ => None,
+                    });
+                };
+                match name {
+                    "NULLIF" => Ok((!order(a, b, &x, &y).is_eq()).then_some(x)),
+                    "LT_DECIMAL" => Ok(Some(Paper::of(order(a, b, &x, &y).is_lt() as i128))),
+                    _ => arithmetic(name, a, b, &x, &y).map(Some),
+                }
+            }
+        }
+    }
+}
+
+/// A program computes in the digits of its values: every operation over the
+/// result of another, with the digits of both sides of each storage.
+#[test]
+fn nested_expressions_match_paper() {
+    check_nested_expressions(crate::kernel::test_seed());
+}
+
+/// The seed has a row whose first factor is NULL and whose second one overflows.
+#[test]
+fn nested_expressions_of_a_known_seed_match_paper() {
+    check_nested_expressions(1_798_107_610_797_515_000);
+}
+
+fn check_nested_expressions(seed: u64) {
+    let mut rng = StdRng::seed_from_u64(seed);
+    let types = [
+        (1, 0),
+        (4, 1),
+        (8, 2),
+        (9, 2),
+        (9, 9),
+        (10, 2),
+        (15, 2),
+        (18, 0),
+        (18, 9),
+        (19, 4),
+        (20, 2),
+        (29, 3),
+        (38, 10),
+        (38, 38),
+        (47, 5),
+    ]
+    .map(|(precision, scale)| decimal(precision, scale));
+    let mut failures = 0;
+    for &a in &types {
+        for &b in &types {
+            let c = types[rng.random_range(0..types.len())];
+            let mut columns: Vec<Column> = [a, b, c]
+                .map(|ty| Column::random(&mut rng, ty, ROWS))
+                .into();
+            let flags = (0..ROWS).map(|_| Some(Paper::of(rng.random_range(0..2))));
+            columns.push(Column::new(SqlType::BOOLEAN, flags.collect()));
+            let column_types: Vec<SqlType> = columns.iter().map(|column| column.ty).collect();
+            let of_columns = &column_types[..];
+            let of = |name: &'static str, x: Node, y: Node| {
+                let ty = arithmetic_type(name, x.ty(of_columns, None), y.ty(of_columns, None));
+                Node::call(name, ty, [x, y])
+            };
+            let int = |value: i128| Node::Constant(SqlType::INT, Some(Paper::of(value)));
+            let one = || Node::Constant(decimal(1, 0), Some(Paper::of(1)));
+            let null = |ty| Node::Constant(ty, None);
+            let (x, y, z) = (Node::Column(0), Node::Column(1), Node::Column(2));
+            let product = of("MUL_DECIMAL", x.clone(), y.clone());
+            let ty = product.ty(of_columns, None);
+            // the type of a choice between `a` and `b`
+            let union = |a: SqlType, b: SqlType| {
+                let ((p1, s1), (p2, s2)) = (shape(a), shape(b));
+                let scale = s1.max(s2);
+                decimal(((p1 - s1).max(p2 - s2) + scale).min(MAX_DIGITS), scale)
+            };
+            let discounted = of(
+                "MUL_DECIMAL",
+                x.clone(),
+                of("SUB_DECIMAL", one(), y.clone()),
+            );
+            let when = |then: Node, other: Node| {
+                let ty = union(then.ty(of_columns, None), other.ty(of_columns, None));
+                Node::call("CASE", ty, [Node::Column(3), then, other])
+            };
+            let greatest = |a: Node, b: Node| {
+                let ty = union(a.ty(of_columns, None), b.ty(of_columns, None));
+                Node::call("GREATEST", ty, [a, b])
+            };
+            let places = scale_of(ty).saturating_sub(1).min(3);
+            let rounded = if places < scale_of(ty) {
+                decimal(MAX_DIGITS - scale_of(ty) + places + 1, places)
+            } else {
+                ty
+            };
+            let left_of_point = decimal(MAX_DIGITS - scale_of(ty) + 1, 0);
+            let mut trees = vec![
+                product.clone(),
+                discounted.clone(),
+                Node::call("ABS_DECIMAL", ty, [product.clone()]),
+                Node::call("NEG_DECIMAL", ty, [product.clone()]),
+                Node::call("LT_DECIMAL", SqlType::BOOLEAN, [product.clone(), z.clone()]),
+                Node::call("NULLIF", ty, [product.clone(), int(0)]),
+                Node::call("NULLIF", ty, [product.clone(), z.clone()]),
+                Node::call("COALESCE", ty, [product.clone(), int(0)]),
+                Node::call("COALESCE", ty, [null(ty), product.clone()]),
+                Node::call("LET", ty, [product.clone(), Node::Value]),
+                Node::call(
+                    "ROUND_DECIMAL",
+                    rounded,
+                    [product.clone(), int(places as i128)],
+                ),
+                when(product.clone(), int(0)),
+                when(int(-12), product.clone()),
+                when(product.clone(), null(ty)),
+                when(z.clone(), product.clone()),
+                when(x.clone(), one()),
+                greatest(product.clone(), z.clone()),
+                greatest(discounted.clone(), product.clone()),
+                Node::call("CAST", SqlType::decimal(38, 4), [product.clone()]),
+                Node::call("CAST", SqlType::decimal(9, 2), [product.clone()]),
+                Node::call("CAST", SqlType::decimal(76, 40), [product.clone()]),
+                of("ADD_DECIMAL", product.clone(), z.clone()),
+                of("ADD_DECIMAL", product.clone(), int(7)),
+                of("ADD_DECIMAL", x.clone(), int(i32::MAX as i128)),
+                of("SUB_DECIMAL", discounted.clone(), product.clone()),
+                of("MUL_DECIMAL", product.clone(), z.clone()),
+                of("MUL_DECIMAL", z.clone(), when(product.clone(), int(0))),
+                of("MUL_DECIMAL", x.clone(), int(-100)),
+                of("DIV_DECIMAL", product.clone(), z.clone()),
+                of("REM_DECIMAL", product.clone(), z.clone()),
+                of("ADD_DECIMAL", int(5), null(b)),
+            ];
+            if shape(rounded).0 < MAX_DIGITS && places < scale_of(ty) {
+                trees.push(Node::call(
+                    "ROUND_DECIMAL",
+                    left_of_point,
+                    [product.clone(), int(-2)],
+                ));
+            }
+            let sum_of_value = {
+                let sum = arithmetic_type("ADD_DECIMAL", ty, a);
+                Node::call(
+                    "LET",
+                    sum,
+                    [
+                        product.clone(),
+                        Node::call("ADD_DECIMAL", sum, [Node::Value, x.clone()]),
+                    ],
+                )
+            };
+            trees.push(sum_of_value);
+            let names: Vec<String> = trees.iter().map(|tree| format!("{tree:?}")).collect();
+            let cases: Vec<Case> = trees
+                .iter()
+                .zip(&names)
+                .map(|(tree, name)| {
+                    let ty = tree.ty(of_columns, None);
+                    let expected =
+                        move |cells: &[&Cell]| value(ty, tree.eval(of_columns, cells, None));
+                    Case {
+                        name,
+                        flags: 0,
+                        ty,
+                        args: &[0, 1, 2, 3],
+                        expected: Box::new(expected),
+                    }
+                })
+                .collect();
+            check_calls(&cases, &columns, &[], &mut failures, &|w, case| {
+                trees[case].write(w, of_columns, None)
+            });
         }
     }
     assert!(failures > 0, "no row failed");
@@ -1493,18 +1843,27 @@ fn doubles_and_floats_cast_as_their_shortest_text() {
 fn decimals_cast_to_the_closest_double_and_float() {
     let mut rng = StdRng::seed_from_u64(crate::kernel::test_seed());
     let mut failures = 0;
-    for from in operand_types() {
+    // 18 digits hold the middle of two doubles with up to 2 decimal places
+    for from in operand_types().into_iter().chain([decimal(18, 2)]) {
         if !from.is_decimal() {
             continue;
         }
         let mut cells = Column::random(&mut rng, from, 203).cells;
         let (precision, scale) = shape(from);
         for cell in cells.iter_mut().step_by(3) {
-            // a decimal next to the middle of two floats
-            let float = f32::from_bits(rng.random_range(0x3000_0000..0x5000_0000));
-            let middle = float as f64 + (float.next_up() as f64 - float as f64) / 2.0;
-            let near = at_scale(&shortest_double(middle), scale, false)
-                .plus(&Paper::of(rng.random_range(-1..=1)));
+            // a decimal in the middle of two floats or of two doubles, or next
+            // to it
+            let middle = if rng.random_range(0..2) == 0 {
+                let float = f32::from_bits(rng.random_range(0x3000_0000..0x5000_0000));
+                let middle = float as f64 + (float.next_up() as f64 - float as f64) / 2.0;
+                at_scale(&shortest_double(middle), scale, false)
+            } else {
+                // 54 bits, the last of which is set, times 2^-halves
+                let odd = rng.random_range(1i128 << 53..1 << 54) | 1;
+                let halves = rng.random_range(0..=scale.min(3));
+                Paper::of(odd * 5i128.pow(halves as u32)).shifted(scale - halves)
+            };
+            let near = middle.plus(&Paper::of(rng.random_range(-1..=1)));
             if near.len() <= precision {
                 *cell = Some(near);
             }
@@ -1697,6 +2056,52 @@ fn a_null_leaves_the_operands_java_skips_unread() {
     }
 }
 
+/// A NULL factor leaves the other one unread, a product that overflows included, as
+/// `ArithmeticDecimal256Function.calc` does.
+#[test]
+fn a_null_factor_leaves_a_product_that_overflows_unread() {
+    let (a, b, c) = (decimal(38, 10), decimal(47, 5), decimal(9, 2));
+    let bytes = |ty, digits: [Option<i128>; 4]| {
+        let cells = digits.map(|value| stored(ty, &value.map(Paper::of)));
+        cells.concat()
+    };
+    let words = |bytes: Vec<u8>| -> Vec<u64> {
+        let words = bytes.chunks(8).map(|word| {
+            let mut padded = [0; 8];
+            padded[..word.len()].copy_from_slice(word);
+            u64::from_le_bytes(padded)
+        });
+        words.collect()
+    };
+    let x = words(bytes(
+        a,
+        [Some(25_167_917_564_903_321_096 * 10i128.pow(17)); 4],
+    ));
+    let y = words(stored(b, &Some(Paper::power(45))).repeat(4));
+    // the third row takes the other arm
+    let z = words(bytes(c, [None, Some(100), Some(100), None]));
+    let when = [1u8, 1, 0, 0];
+    let columns = [
+        fixed(a, &x),
+        fixed(b, &y),
+        fixed(c, &z),
+        fixed(SqlType::BOOLEAN, &when),
+    ];
+    for (is_first, expected) in [(true, &[1][..]), (false, &[0, 1])] {
+        let mut w = Writer::default();
+        let z = w.column(2, c);
+        let when = w.column(3, SqlType::BOOLEAN);
+        let (x, y) = (w.column(0, a), w.column(1, b));
+        let product = w.call("MUL_DECIMAL", decimal(76, 15), &[x, y]);
+        let zero = w.int(0);
+        let value = w.call("CASE", decimal(76, 15), &[when, product, zero]);
+        let args = if is_first { [z, value] } else { [value, z] };
+        let root = w.call("MUL_DECIMAL", decimal(76, 17), &args);
+        w.root(root);
+        assert_eq!(failed_rows(&w, &columns, 4), expected, "{is_first}");
+    }
+}
+
 #[test]
 fn a_bare_null_makes_the_result_null() {
     let ty = decimal(5, 2);
@@ -1737,7 +2142,8 @@ fn a_bare_null_makes_the_result_null() {
     for (_, bytes) in &outputs[4..8] {
         assert_eq!(*bytes, same);
     }
-    assert_eq!(outputs[8].1, [0, 0, 0]);
+    // no value is less than NULL, which is one value for every row
+    assert_eq!(outputs[8], (1, vec![0]));
     assert_eq!(outputs[9].1, [0, 1, 0]);
 }
 
@@ -1778,5 +2184,1017 @@ fn rejects_the_calls_java_has_no_kernel_for() {
             message.starts_with("unsupported operation"),
             "{name}: {message}"
         );
+    }
+}
+
+/// The arms of a CASE that cost less than leaving out the rows of the others compute
+/// every row: decimals of up to 128 bits that cannot fail. A constant arm computes one.
+#[test]
+fn a_case_computes_narrow_decimals_at_every_row() {
+    let tas = TestAllocatorState::new();
+    let work_of_arms = |a: SqlType, b: SqlType| {
+        let mut w = Writer::default();
+        let when = w.column(0, SqlType::BOOLEAN);
+        let (x, y) = (w.column(1, a), w.column(2, b));
+        let one = w.constant(decimal(1, 0), &stored(decimal(1, 0), &Some(Paper::of(1))));
+        let rest_type = arithmetic_type("SUB_DECIMAL", decimal(1, 0), b);
+        let rest = w.call("SUB_DECIMAL", rest_type, &[one, y]);
+        let product_type = arithmetic_type("MUL_DECIMAL", a, rest_type);
+        let product = w.call("MUL_DECIMAL", product_type, &[x, rest]);
+        let zero = w.int(0);
+        let case = w.call("CASE", product_type, &[when, product, zero]);
+        w.root(case);
+        let program = Program::parse(&w.bytes(), tas.allocator()).unwrap();
+        let case = program
+            .instrs()
+            .iter()
+            .find(|instr| matches!(instr.op, Op::Case { .. }))
+            .unwrap();
+        let args = program.args(case);
+        let work = |arg: u16| program.instr(arg as usize).unwrap().work;
+        (work(args[1]), work(args[2]))
+    };
+    assert_eq!(work_of_arms(decimal(8, 2), decimal(4, 2)), (2, 0));
+    // a product of two factors of 64 bits has 128
+    let (product, zero) = work_of_arms(decimal(15, 2), decimal(15, 2));
+    assert_eq!((product, zero), (5, 0));
+    assert!(product <= BLENDED_WORK);
+    // 256 bits, and a product that can overflow them
+    for (a, b) in [
+        (decimal(30, 2), decimal(15, 2)),
+        (decimal(60, 2), decimal(30, 2)),
+    ] {
+        assert!(work_of_arms(a, b).0 > BLENDED_WORK, "{a} * {b}");
+    }
+}
+
+/// Two strips of the loops that watch their values, and a vector that is not full.
+const WATCHED_ROWS: usize = 2 * 512 + 5;
+
+/// Whether each of some calls of a program computes compact decimals, see
+/// [`Vector::try_compact`](crate::kernel::expr::vector::Vector::try_compact).
+type Compact = Vec<bool>;
+
+/// Evaluates `x * y` and then `(x * y) name z`, whose argument types are `types`, in a new state
+/// for each tier. The rows have `values`, those that all rows share at `constants`. Checks the
+/// result of each row, and returns whether the product was compact, and whether the sum was.
+fn watch_sum(
+    name: &str,
+    types: [SqlType; 3],
+    values: &[[Cell; 3]],
+    constants: &[usize],
+) -> Vec<Compact> {
+    let columns = [0, 1, 2].map(|at| {
+        Column::new(
+            types[at],
+            values.iter().map(|row| row[at].clone()).collect(),
+        )
+    });
+    let mut w = Writer { position: POSITION, ..Writer::default() };
+    let [x, y, z] = [0, 1, 2].map(|at| match constants.contains(&at) {
+        true => w.constant(types[at], columns[at].at(0)),
+        false => w.column(at as u32, types[at]),
+    });
+    let product_type = arithmetic_type("MUL_DECIMAL", types[0], types[1]);
+    let product = w.call("MUL_DECIMAL", product_type, &[x, y]);
+    let sum_type = arithmetic_type(name, product_type, types[2]);
+    let sum = w.call(name, sum_type, &[product, z]);
+    // a reader of the sum: what a root computes is never compact
+    let zero = w.constant(decimal(1, 0), &[0]);
+    let root_type = arithmetic_type("ADD_DECIMAL", sum_type, decimal(1, 0));
+    let root = w.call("ADD_DECIMAL", root_type, &[sum, zero]);
+    w.root(root);
+    let expected: Vec<Vec<u8>> = values
+        .iter()
+        .map(|[x, y, z]| {
+            let (Some(x), Some(y), Some(z)) = (x, y, z) else {
+                return stored(root_type, &None);
+            };
+            let product = arithmetic("MUL_DECIMAL", types[0], types[1], x, y).unwrap();
+            let sum = arithmetic(name, product_type, types[2], &product, z).unwrap();
+            stored(root_type, &Some(sum))
+        })
+        .collect();
+    let storage: Vec<Vec<i64>> = columns
+        .iter()
+        .map(|column| {
+            let (words, _) = column.bytes.as_chunks::<8>();
+            words.iter().map(|&word| i64::from_le_bytes(word)).collect()
+        })
+        .collect();
+    let descs: Vec<ColumnDesc> = columns
+        .iter()
+        .zip(&storage)
+        .map(|(column, words)| fixed(column.ty, words))
+        .collect();
+    let tas = TestAllocatorState::new();
+    super::tiers()
+        .into_iter()
+        .map(|tier| {
+            let mut s = state_on(&w, tier, &tas);
+            // SAFETY: the columns outlive the evaluation.
+            unsafe { s.evaluate(&descs, values.len()) }.unwrap();
+            let output = &s.outputs()[0];
+            assert_eq!(output.rows as usize, values.len());
+            // SAFETY: the output holds `data_size` bytes until the next evaluation.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(output.data as *const u8, output.data_size as usize)
+            };
+            let width = root_type.fixed_width().unwrap();
+            for (row, (actual, expected)) in bytes.chunks(width).zip(&expected).enumerate() {
+                assert_eq!(actual, expected, "row {row}: {:?}", values[row]);
+            }
+            vec![s.vector(product).is_compact(), s.vector(sum).is_compact()]
+        })
+        .collect()
+}
+
+/// A decimal of many digits computes in 64 bits while every value has room there, whatever its
+/// type says, and in the bits of its type from the first value on that has none.
+#[test]
+fn a_decimal_is_compact_as_long_as_its_values_have_room() {
+    let long = decimal(18, 0);
+    let bit = |at: u32| 1i128 << at;
+    let max = 10i128.pow(18) - 1;
+    // the factors, whether the product is compact, terms, and whether the sum with each is
+    #[rustfmt::skip]
+    type Border<'a> = (i128, i128, bool, &'a [(i128, bool)]);
+    let borders: [Border<'_>; 16] = [
+        (7, 11, true, &[(-77, true), (max, true), (-max, true)]),
+        // 32 and 30 bits, the most that one instruction multiplies; compact_sum checks full
+        // signed 64-bit overflow so sums up to i64::MAX stay compact.
+        (
+            bit(32) - 1,
+            bit(30) - 1,
+            true,
+            &[(bit(32) + bit(30) - 2, true), (bit(32) + bit(30) - 1, true)],
+        ),
+        (bit(30) - 1, bit(32) - 1, true, &[(0, true)]),
+        (bit(32) - 1, bit(30), false, &[(0, false)]),
+        (
+            bit(31) - 1,
+            bit(31) - 1,
+            true,
+            &[(bit(32) - 2, true), (bit(32) - 1, true)],
+        ),
+        (bit(31), bit(31), false, &[(0, false)]),
+        // a factor of more than 32 bits
+        (bit(32), bit(29) - 1, true, &[(0, true)]),
+        (bit(32), bit(29), false, &[(0, false)]),
+        (max, 3, true, &[(max, true)]),
+        (max, 4, false, &[(0, false)]),
+        // 2^62 fits in both compact products and full-range compact sums
+        (
+            -bit(31),
+            -bit(31),
+            true,
+            &[(-1, true), (0, true), (1, true)],
+        ),
+        (-bit(31), bit(31), false, &[(0, false)]),
+        (
+            -bit(31),
+            bit(31) - 1,
+            true,
+            &[(-bit(31), true), (-bit(31) - 1, true)],
+        ),
+        (-bit(31) - 1, bit(31) - 1, false, &[(0, false)]),
+        (-max, 3, true, &[(-max, true)]),
+        (3, -max, true, &[(max, true)]),
+    ];
+    let paper = |value: i128| Some(Paper::of(value));
+    let check = |special: [Cell; 3], expected: [bool; 2]| {
+        let negated = [
+            special[0].clone(),
+            special[1].clone(),
+            special[2].as_ref().map(Paper::negated),
+        ];
+        for at in [0, 512, WATCHED_ROWS - 1] {
+            for constants in [&[][..], &[0], &[1], &[2], &[0, 2]] {
+                for (name, special) in [("ADD_DECIMAL", &special), ("SUB_DECIMAL", &negated)] {
+                    let values: Vec<[Cell; 3]> = (0..WATCHED_ROWS)
+                        .map(|row| {
+                            [0, 1, 2].map(|column| match row == at || constants.contains(&column) {
+                                true => special[column].clone(),
+                                false => paper((row % 3) as i128),
+                            })
+                        })
+                        .collect();
+                    for actual in watch_sum(name, [long; 3], &values, constants) {
+                        assert_eq!(
+                            actual, expected,
+                            "{name} {special:?} at {at}, {constants:?}"
+                        );
+                    }
+                }
+            }
+        }
+    };
+    for (x, y, is_compact, sums) in borders {
+        for &(z, is_sum_compact) in sums {
+            check([paper(x), paper(y), paper(z)], [is_compact, is_sum_compact]);
+        }
+    }
+    // NULL takes no room
+    check([None, paper(max), paper(max)], [true, true]);
+    check([paper(max), None, paper(max)], [true, true]);
+    check([paper(max), paper(3), None], [true, true]);
+}
+
+/// A sum of compact decimals multiplies a term of few digits by a power of ten, and no other.
+#[test]
+fn a_compact_sum_rescales_the_term_of_the_smaller_scale() {
+    let rows = |z: usize| -> Vec<[Cell; 3]> {
+        (0..WATCHED_ROWS)
+            .map(|row| {
+                let largest = Paper::power(z).minus(&Paper::of(1));
+                let z = if row % 2 == 0 {
+                    largest
+                } else {
+                    largest.negated()
+                };
+                let is_null = row % 7 == 6;
+                [
+                    Some(Paper::of(row as i128 - 100)),
+                    Some(Paper::of(12_345)),
+                    (!is_null).then_some(z),
+                ]
+            })
+            .collect()
+    };
+    let factor = decimal(18, 2);
+    for (term, is_compact) in [
+        (decimal(18, 4), true),
+        (decimal(16, 2), true),
+        (decimal(15, 1), true),
+        // 19 digits at the scale of the product
+        (decimal(17, 2), false),
+        (decimal(18, 0), false),
+        // the product would multiply
+        (decimal(18, 5), false),
+    ] {
+        let values = rows(term.decimal_precision() as usize);
+        for constants in [&[][..], &[1]] {
+            for name in ["ADD_DECIMAL", "SUB_DECIMAL"] {
+                for actual in watch_sum(name, [factor, factor, term], &values, constants) {
+                    assert_eq!(actual, [true, is_compact], "{name} {term}");
+                }
+            }
+        }
+    }
+}
+
+/// Every reader of a decimal decides whether it can be compact: an operation of decimals, or a
+/// name of the value that has such readers alone.
+#[test]
+fn a_decimal_is_compact_where_every_reader_takes_it() {
+    let (long, mid, wide) = (decimal(18, 2), decimal(36, 4), decimal(MAX_DIGITS, 4));
+    let cells: Vec<i64> = (0..100).map(|row| row * 31 - 500).collect();
+    let descs = [fixed(long, &cells)];
+    let product = |w: &mut Writer| {
+        let a = w.column(0, long);
+        let b = w.column(0, long);
+        w.call("MUL_DECIMAL", wide, &[a, b])
+    };
+    let zero = |w: &mut Writer| w.constant(decimal(1, 0), &[0]);
+    type Read<'a> = &'a dyn Fn(&mut Writer, u16) -> u16;
+    let test = |w: &mut Writer, value: u16| {
+        let zero = zero(w);
+        w.call("LT_DECIMAL", SqlType::BOOLEAN, &[value, zero])
+    };
+    let readers: [(Read, bool); 11] = [
+        (&test, true),
+        (
+            &|w, value| {
+                let negated = w.call("NEG_DECIMAL", wide, &[value]);
+                test(w, negated)
+            },
+            true,
+        ),
+        (
+            &|w, value| {
+                let two = w.constant(decimal(1, 0), &[2]);
+                w.call("DIV_DECIMAL", decimal(MAX_DIGITS, 8), &[value, two])
+            },
+            true,
+        ),
+        (
+            &|w, value| w.call("CAST", decimal(MAX_DIGITS, 5), &[value]),
+            true,
+        ),
+        (
+            &|w, value| {
+                let name = w.instr("REF", 0, wide, &[value], &[]);
+                let body = test(w, name);
+                w.instr("LET", 0, SqlType::BOOLEAN, &[value, body], &[])
+            },
+            true,
+        ),
+        // the value of the LET itself
+        (
+            &|w, value| {
+                let name = w.instr("REF", 0, wide, &[value], &[]);
+                let zero = zero(w);
+                let body = w.call("ADD_DECIMAL", wide, &[name, zero]);
+                let named = w.instr("LET", 0, wide, &[value, body], &[]);
+                test(w, named)
+            },
+            true,
+        ),
+        // read_as widens DECIMAL128 -> DECIMAL256 through of_decimal, which accepts compact
+        (
+            &|w, value| {
+                let name = w.instr("REF", 0, wide, &[value], &[]);
+                w.instr("LET", 0, wide, &[value, name], &[])
+            },
+            true,
+        ),
+        // LET at the exact narrowed storage width is the root itself (no read_as cast)
+        (
+            &|w, value| {
+                let name = w.instr("REF", 0, mid, &[value], &[]);
+                w.instr("LET", 0, mid, &[value, name], &[])
+            },
+            false,
+        ),
+        (&|_, value| value, false),
+        (&|w, value| w.call("CAST", SqlType::DOUBLE, &[value]), false),
+        (
+            &|w, value| {
+                let zero = zero(w);
+                let present = w.call("COALESCE", wide, &[value, zero]);
+                test(w, present)
+            },
+            false,
+        ),
+    ];
+    let tas = TestAllocatorState::new();
+    for (index, (read, is_compact)) in readers.into_iter().enumerate() {
+        let mut w = Writer::default();
+        let value = product(&mut w);
+        let root = read(&mut w, value);
+        w.root(root);
+        let mut s = state_on(&w, Tier::detect(), &tas);
+        // SAFETY: the column outlives the evaluation.
+        unsafe { s.evaluate(&descs, cells.len()) }.unwrap();
+        assert_eq!(s.vector(value).is_compact(), is_compact, "reader {index}");
+    }
+}
+
+/// After a batch with a value that has no room, some batches do not look for one: they likely
+/// have another, and the search would cost them time.
+#[test]
+fn some_batches_after_a_long_decimal_are_not_compact() {
+    let long = decimal(18, 0);
+    let wide = decimal(MAX_DIGITS, 0);
+    let mut w = Writer::default();
+    let a = w.column(0, long);
+    let b = w.column(0, long);
+    let product = w.call("MUL_DECIMAL", wide, &[a, b]);
+    let limit = w.constant(long, &5i64.to_le_bytes());
+    let root = w.call("LT_DECIMAL", SqlType::BOOLEAN, &[product, limit]);
+    w.root(root);
+    let tas = TestAllocatorState::new();
+    let mut s = state_on(&w, Tier::detect(), &tas);
+    let compact: Vec<bool> = (0..40)
+        .map(|batch| {
+            let mut cells: Vec<i64> = (0..100).collect();
+            if batch == 3 {
+                cells[50] = 1 << 40;
+            }
+            let found: Vec<Vec<u8>> = evaluate(&mut s, &[fixed(long, &cells)], cells.len());
+            let expected: Vec<u8> = cells
+                .iter()
+                .map(|&x| (x as i128 * (x as i128) < 5) as u8)
+                .collect();
+            assert_eq!(found, [expected]);
+            s.vector(product).is_compact()
+        })
+        .collect();
+    let expected: Vec<bool> = (0..40).map(|batch| !(3..19).contains(&batch)).collect();
+    assert_eq!(compact, expected);
+}
+
+/// A root flagged with `flags::COMPACT` emits `layout::COMPACT` (8-byte signed integers) when
+/// values fit, falls back to `layout::FIXED` on overflow, handles error cells as compact NULL,
+/// and disables compact on multi-piece evaluations.
+#[test]
+fn compact_root_outputs_and_inputs_match_wide() {
+    use crate::kernel::expr::state::Options;
+
+    let long = decimal(15, 2);
+    let wide = decimal(MAX_DIGITS, 4);
+    let tas = TestAllocatorState::new();
+
+    // 1. Compact root emits layout::COMPACT when values fit, layout::FIXED when they overflow
+    let mut w = Writer::default();
+    let a = w.column(0, long);
+    let b = w.column(1, long);
+    let prod = w.instr(
+        "MUL_DECIMAL",
+        flags::COMPACT,
+        wide,
+        &[a, b],
+        &[long.code() as i64, long.code() as i64],
+    );
+    w.root(prod);
+    let mut s = state_on(&w, Tier::detect(), &tas);
+
+    let xs: Vec<i64> = vec![0, 1, -1, 12345, -99999, i64::MIN, 1 << 20, -(1 << 20)];
+    let ys: Vec<i64> = vec![0, 2, 3, -456, 789, 10, 1 << 20, 1 << 19];
+    let descs = [fixed(long, &xs), fixed(long, &ys)];
+    // SAFETY: columns outlive the evaluation.
+    unsafe { s.evaluate(&descs, xs.len()) }.unwrap();
+    let output = s.outputs()[0];
+    assert_eq!(output.layout, layout::COMPACT);
+    assert_eq!(output.rows, xs.len() as i32);
+    assert_eq!(output.data_size, (xs.len() * 8) as u64);
+    // SAFETY: output points at `xs.len()` i64s.
+    let compact_out = unsafe { std::slice::from_raw_parts(output.data as *const i64, xs.len()) };
+    let expected_i64: Vec<i64> = xs
+        .iter()
+        .zip(&ys)
+        .map(|(&x, &y)| {
+            if x == i64::MIN || y == i64::MIN {
+                i64::MIN
+            } else {
+                x * y
+            }
+        })
+        .collect();
+    assert_eq!(compact_out, expected_i64.as_slice());
+
+    // 2. Reading that layout::COMPACT column into a non-compact reader widens every row accurately
+    let mut w_read = Writer::default();
+    let col = w_read.column(0, wide);
+    w_read.root(col);
+    let mut s_read = state_on(&w_read, Tier::detect(), &tas);
+    let compact_col = output.column(wide);
+    // SAFETY: `output` stays valid until the next evaluation of `s`.
+    unsafe { s_read.evaluate(&[compact_col], xs.len()) }.unwrap();
+    assert_eq!(s_read.outputs()[0].layout, layout::FIXED);
+    assert_eq!(s_read.outputs()[0].data_size, (xs.len() * 32) as u64);
+    // SAFETY: output points at `xs.len()` DECIMAL256 values.
+    let wide_out = unsafe {
+        std::slice::from_raw_parts(s_read.outputs()[0].data as *const [u64; 4], xs.len())
+    };
+    for (&actual, &exp) in wide_out.iter().zip(&expected_i64) {
+        let exp_words = if exp == i64::MIN {
+            [i64::MIN as u64, 0, 0, 0]
+        } else {
+            let sign = (exp >> 63) as u64;
+            [sign, sign, sign, exp as u64]
+        };
+        assert_eq!(actual, exp_words);
+    }
+
+    // Indexed gather on layout::COMPACT into non-compact reader
+    let index: Vec<i32> = vec![5, 2, 0, 7, 3];
+    let indexed_col = ColumnDesc { index: index.as_ptr() as u64, ..compact_col };
+    // SAFETY: `index` and `output` outlive the evaluation.
+    unsafe { s_read.evaluate(&[indexed_col], index.len()) }.unwrap();
+    assert_eq!(s_read.outputs()[0].layout, layout::FIXED);
+    let gathered_out = unsafe {
+        std::slice::from_raw_parts(s_read.outputs()[0].data as *const [u64; 4], index.len())
+    };
+    for (&actual, &row) in gathered_out.iter().zip(&index) {
+        let exp = expected_i64[row as usize];
+        let exp_words = if exp == i64::MIN {
+            [i64::MIN as u64, 0, 0, 0]
+        } else {
+            let sign = (exp >> 63) as u64;
+            [sign, sign, sign, exp as u64]
+        };
+        assert_eq!(actual, exp_words);
+    }
+
+    // 3. Overflow batch refuses compact and emits layout::FIXED
+    let big_x = vec![1i64 << 35; 8];
+    let big_y = vec![1i64 << 35; 8];
+    let big_descs = [fixed(long, &big_x), fixed(long, &big_y)];
+    // SAFETY: columns outlive evaluation.
+    unsafe { s.evaluate(&big_descs, big_x.len()) }.unwrap();
+    assert_eq!(s.outputs()[0].layout, layout::FIXED);
+    assert_eq!(s.outputs()[0].data_size, (big_x.len() * 32) as u64);
+
+    // 4. Error cell in compact root writes i64::MIN (compact NULL)
+    let mut w_err = Writer::default();
+    let a = w_err.column(0, long);
+    let b = w_err.column(1, long);
+    let prod = w_err.instr(
+        "MUL_DECIMAL",
+        flags::COMPACT,
+        wide,
+        &[a, b],
+        &[long.code() as i64, long.code() as i64],
+    );
+    w_err.root(prod);
+    let mut s_err = state_on(&w_err, Tier::detect(), &tas);
+    let cell_error = [CellError {
+        row: 2,
+        kind: ErrorKind::Message as u16,
+        ..CellError::default()
+    }];
+    let err_descs = [
+        ColumnDesc {
+            errors: cell_error.as_ptr() as u64,
+            error_count: 1,
+            ..fixed(long, &xs)
+        },
+        fixed(long, &ys),
+    ];
+    // SAFETY: columns and error record outlive evaluation.
+    unsafe { s_err.evaluate(&err_descs, xs.len()) }.unwrap();
+    assert_eq!(s_err.outputs()[0].layout, layout::COMPACT);
+    let err_out =
+        unsafe { std::slice::from_raw_parts(s_err.outputs()[0].data as *const i64, xs.len()) };
+    assert_eq!(err_out[2], i64::MIN);
+    assert_eq!(err_out[3], xs[3] * ys[3]);
+
+    // 5. Multi-piece evaluation disables compact on roots and recovers on next whole batch
+    let mut w_mp = Writer::default();
+    let a = w_mp.column(0, long);
+    let b = w_mp.column(1, long);
+    let inner = w_mp.call("MUL_DECIMAL", wide, &[a, b]);
+    let c = w_mp.column(0, long);
+    let sum = w_mp.instr(
+        "ADD_DECIMAL",
+        flags::COMPACT,
+        wide,
+        &[inner, c],
+        &[wide.code() as i64, long.code() as i64],
+    );
+    w_mp.root(sum);
+    let mut s_mp = state_on(&w_mp, Tier::detect(), &tas);
+    let big_n = 2048;
+    let mp_x: Vec<i64> = (0..big_n as i64).collect();
+    let mp_y: Vec<i64> = (0..big_n as i64).map(|v| v + 1).collect();
+    let mp_descs = [fixed(long, &mp_x), fixed(long, &mp_y)];
+    let mut opts = Options { share: 256, ..Options::default() };
+    let mut pieces = 0;
+    loop {
+        // SAFETY: columns outlive evaluation.
+        opts.first = unsafe { s_mp.evaluate_own(&mp_descs, big_n, opts) }.unwrap();
+        pieces += 1;
+        if opts.first >= big_n {
+            break;
+        }
+    }
+    assert!(pieces >= 1);
+    assert_eq!(s_mp.outputs()[0].layout, layout::FIXED);
+    // Subsequent whole-piece batch re-enables compact
+    // SAFETY: columns outlive evaluation.
+    unsafe { s_mp.evaluate(&descs, xs.len()) }.unwrap();
+    assert_eq!(s_mp.outputs()[0].layout, layout::COMPACT);
+}
+
+/// Covers M3 decimal compact boundary edge cases:
+/// - `(-2^31) * (-2^31) = +2^62` and `ABS(-2^62)` / `NEG(-2^62)` feeding `compact_sum` / `compact_product`,
+/// - `of_decimal` rescale `by.down > 18` with 0 (succeeds) and non-0 (fails cleanly),
+/// - `of_decimal` rescale `by.up > 18` via `raise_wide`,
+/// - `BETWEEN` on compact vectors (boundaries, NULLs, and overflow fallback).
+#[test]
+fn compact_decimal_boundary_and_rescale_edge_cases() {
+    let tas = TestAllocatorState::new();
+    let d18_0 = decimal(18, 0);
+    let d76_0 = decimal(MAX_DIGITS, 0);
+    let bit31 = 1i64 << 31;
+
+    // 1. (-2^31)*(-2^31) = +2^62, then NEG -> -2^62, then ABS -> +2^62, feeding ADD_DECIMAL & MUL_DECIMAL.
+    let xs = vec![-bit31, -bit31, -bit31, 0, i64::MIN, 1 << 20, -(1 << 20), 7];
+    let ys = vec![-bit31, -bit31, bit31 - 1, 5, 10, 1 << 20, 1 << 19, -3];
+    let zs = vec![-1i64, 0, -bit31, 0, 1, 100, -100, 1];
+    let mk_prod = |w: &mut Writer| {
+        let a = w.column(0, d18_0);
+        let b = w.column(1, d18_0);
+        w.call("MUL_DECIMAL", d76_0, &[a, b])
+    };
+    let mut w = Writer::default();
+    let prod = mk_prod(&mut w);
+    let p1 = mk_prod(&mut w);
+    let neg_p = w.call("NEG_DECIMAL", d76_0, &[p1]);
+    let p2 = mk_prod(&mut w);
+    let np2 = w.call("NEG_DECIMAL", d76_0, &[p2]);
+    let abs_neg = w.call("ABS_DECIMAL", d76_0, &[np2]);
+    let p3 = mk_prod(&mut w);
+    let np3 = w.call("NEG_DECIMAL", d76_0, &[p3]);
+    let c3 = w.column(2, d18_0);
+    let sum_neg = w.call("ADD_DECIMAL", d76_0, &[np3, c3]);
+    let p4 = mk_prod(&mut w);
+    let np4 = w.call("NEG_DECIMAL", d76_0, &[p4]);
+    let an4 = w.call("ABS_DECIMAL", d76_0, &[np4]);
+    let c4 = w.column(2, d18_0);
+    let sum_abs = w.call("ADD_DECIMAL", d76_0, &[an4, c4]);
+    let p5 = mk_prod(&mut w);
+    let np5 = w.call("NEG_DECIMAL", d76_0, &[p5]);
+    let c5 = w.column(2, d18_0);
+    let prod_neg = w.call("MUL_DECIMAL", d76_0, &[np5, c5]);
+    for r in [prod, neg_p, abs_neg, sum_neg, sum_abs, prod_neg] {
+        w.root(r);
+    }
+    let descs = [fixed(d18_0, &xs), fixed(d18_0, &ys), fixed(d18_0, &zs)];
+    for tier in tiers() {
+        let mut st = state_on(&w, tier, &tas);
+        // SAFETY: columns outlive evaluation.
+        unsafe { st.evaluate(&descs, xs.len()) }.unwrap();
+        let read_i256 = |root: usize, row: usize| -> Option<i128> {
+            let out = st.outputs()[root];
+            // SAFETY: root is non-compact DECIMAL256 (32 bytes per row).
+            let words =
+                unsafe { std::slice::from_raw_parts(out.data as *const [u64; 4], xs.len()) }[row];
+            if words == [i64::MIN as u64, 0, 0, 0] {
+                None
+            } else {
+                assert!(
+                    (words[0] == 0 && words[1] == 0)
+                        || (words[0] == u64::MAX && words[1] == u64::MAX),
+                    "unexpected >128-bit result {words:?}"
+                );
+                Some(((words[2] as i128) << 64) | words[3] as u128 as i128)
+            }
+        };
+        for r in 0..xs.len() {
+            let (x, y, z) = (xs[r], ys[r], zs[r]);
+            let exp_p = (x != i64::MIN && y != i64::MIN).then(|| x as i128 * y as i128);
+            let exp_neg = exp_p.map(|v| -v);
+            let exp_abs = exp_neg.map(i128::abs);
+            let exp_sn = exp_neg.and_then(|v| (z != i64::MIN).then(|| v + z as i128));
+            let exp_sa = exp_abs.and_then(|v| (z != i64::MIN).then(|| v + z as i128));
+            let exp_pn = exp_neg.and_then(|v| (z != i64::MIN).then(|| v * z as i128));
+            assert_eq!(read_i256(0, r), exp_p, "prod row {r}");
+            assert_eq!(read_i256(1, r), exp_neg, "neg row {r}");
+            assert_eq!(read_i256(2, r), exp_abs, "abs row {r}");
+            assert_eq!(read_i256(3, r), exp_sn, "sum_neg row {r}");
+            assert_eq!(read_i256(4, r), exp_sa, "sum_abs row {r}");
+            assert_eq!(read_i256(5, r), exp_pn, "prod_neg row {r}");
+        }
+    }
+
+    // 2. of_decimal rescale `by.down > 18` on compact vector: 0 succeeds, non-0 fails cleanly.
+    let d18_10 = decimal(18, 10);
+    let d76_20 = decimal(MAX_DIGITS, 20);
+    let d38_1 = decimal(38, 1); // by.down = 19 > DIGITS_64 (18)
+    let mut w_down = Writer::default();
+    let a = w_down.column(0, d18_10);
+    let b = w_down.column(1, d18_10);
+    let prod = w_down.call("MUL_DECIMAL", d76_20, &[a, b]);
+    let cast_down = w_down.call("CAST", d38_1, &[prod]);
+    w_down.root(cast_down);
+    let dx = vec![0i64, 5, i64::MIN, 0, -7];
+    let dy = vec![123i64, 2, 10, 0, 3];
+    for tier in tiers() {
+        let mut st = state_on(&w_down, tier, &tas);
+        // SAFETY: columns outlive evaluation.
+        unsafe { st.evaluate(&[fixed(d18_10, &dx), fixed(d18_10, &dy)], dx.len()) }.unwrap();
+        assert!(st.vector(prod).is_compact());
+        let out = st.outputs()[0];
+        let words = unsafe { std::slice::from_raw_parts(out.data as *const [u64; 2], dx.len()) };
+        assert_eq!(words[0], [0, 0]);
+        assert_eq!(words[2], [i64::MIN as u64, 0]);
+        assert_eq!(words[3], [0, 0]);
+        let failed: Vec<u32> = st.errors().iter().map(|e| e.row).collect();
+        assert_eq!(failed, vec![1, 4]);
+    }
+
+    // 3. of_decimal upscale on compact vectors: `by.up = 23 > 18` routes to `rescale::<I256>`,
+    //    while `by.up = 10 <= 18` with `!is_long` routes to `raise_wide` (cast.rs:334).
+    let d18_1 = decimal(18, 1);
+    let d76_2 = decimal(MAX_DIGITS, 2);
+    let ux = vec![0i64, 1, -1, 123, -456, i64::MIN, 1 << 20, -(1 << 20)];
+    let uy = vec![9i64, 7, 5, -2, 3, 1, 1 << 20, 1 << 19];
+    for (target_scale, label) in [(25u32, "rescale::<I256>"), (12u32, "raise_wide")] {
+        let target_ty = decimal(MAX_DIGITS, target_scale as usize);
+        let mut w_up = Writer::default();
+        let a = w_up.column(0, d18_1);
+        let b = w_up.column(1, d18_1);
+        let prod = w_up.call("MUL_DECIMAL", d76_2, &[a, b]);
+        let cast_up = w_up.call("CAST", target_ty, &[prod]);
+        w_up.root(cast_up);
+        let scale_factor = 10i128.pow(target_scale - 2);
+        for tier in tiers() {
+            let mut st = state_on(&w_up, tier, &tas);
+            // SAFETY: columns outlive evaluation.
+            unsafe { st.evaluate(&[fixed(d18_1, &ux), fixed(d18_1, &uy)], ux.len()) }.unwrap();
+            assert!(st.vector(prod).is_compact(), "{label}");
+            let out = st.outputs()[0];
+            let words =
+                unsafe { std::slice::from_raw_parts(out.data as *const [u64; 4], ux.len()) };
+            for r in 0..ux.len() {
+                if ux[r] == i64::MIN || uy[r] == i64::MIN {
+                    assert_eq!(words[r], [i64::MIN as u64, 0, 0, 0], "{label} row {r}");
+                } else {
+                    let want = (ux[r] as i128 * uy[r] as i128) * scale_factor;
+                    let sign = if want < 0 { u64::MAX } else { 0 };
+                    assert_eq!(
+                        words[r],
+                        [sign, sign, (want >> 64) as u64, want as u64],
+                        "{label} row {r}"
+                    );
+                }
+            }
+        }
+    }
+
+    // 4. BETWEEN on compact vector (boundaries +/-2^62, NULLs, and overflow fallback).
+    let mut w_btw = Writer::default();
+    let a = w_btw.column(0, d18_0);
+    let b = w_btw.column(1, d18_0);
+    let prod = w_btw.call("MUL_DECIMAL", d76_0, &[a, b]);
+    let lo = w_btw.constant(d18_0, &(-1000i64).to_le_bytes());
+    let hi = w_btw.constant(d18_0, &(1000i64).to_le_bytes());
+    let btw = w_btw.call("BETWEEN_DECIMAL", SqlType::BOOLEAN, &[prod, lo, hi]);
+    w_btw.root(btw);
+    let bx = vec![-1000i64, -1001, 0, 1000, 1001, i64::MIN, -bit31, bit31 - 1];
+    let by = vec![1i64, 1, 5, 1, 1, 2, -bit31, 0];
+    for tier in tiers() {
+        let mut st = state_on(&w_btw, tier, &tas);
+        let actual = evaluate::<u8>(&mut st, &[fixed(d18_0, &bx), fixed(d18_0, &by)], bx.len());
+        assert!(st.vector(prod).is_compact());
+        let expected: Vec<u8> = bx
+            .iter()
+            .zip(&by)
+            .map(|(&x, &y)| {
+                (x != i64::MIN
+                    && y != i64::MIN
+                    && (-1000..=1000).contains(&(x as i128 * y as i128))) as u8
+            })
+            .collect();
+        assert_eq!(actual, [expected]);
+        // Overflow batch falls back to wide and still matches BETWEEN.
+        let ov_x = vec![1i64 << 35; 8];
+        let ov_y = vec![1i64 << 35; 8];
+        let ov_actual = evaluate::<u8>(&mut st, &[fixed(d18_0, &ov_x), fixed(d18_0, &ov_y)], 8);
+        assert!(!st.vector(prod).is_compact());
+        assert_eq!(ov_actual, [vec![0u8; 8]]);
+    }
+}
+
+#[test]
+fn forwarded_decimal_cast_keeps_outer_position_on_implicit_conversion() {
+    let tas = TestAllocatorState::new();
+    let d76_76 = decimal(76, 76);
+    let d30_2 = decimal(30, 2);
+    let d18_2 = decimal(18, 2);
+    let d18_0 = decimal(18, 0);
+
+    // 1. COALESCE(a_76_76, b_18_2::DECIMAL(30,2)): the explicit cast forwards to b_18_2 (pos 194),
+    //    but COALESCE's implicit conversion to DECIMAL(76,76) must report the cast's position 200.
+    let mut w = Writer { position: 100, ..Default::default() };
+    let a = w.column(0, d76_76);
+    w.position = 194;
+    let b = w.column(1, d18_2);
+    w.position = 200;
+    let widened = w.call("CAST", d30_2, &[b]);
+    w.position = 10;
+    let coal = w.call("COALESCE", d76_76, &[a, widened]);
+    w.root(coal);
+
+    let a_null: [[u64; 4]; 2] = [[i64::MIN as u64, 0, 0, 0]; 2];
+    let b_vals: [i64; 2] = [0, 1234]; // row 0 fits in DECIMAL(76,76), row 1 overflows (12.34)
+    for tier in tiers() {
+        let mut st = state_on(&w, tier, &tas);
+        // SAFETY: input arrays outlive evaluation.
+        unsafe { st.evaluate(&[fixed(d76_76, &a_null), fixed(d18_2, &b_vals)], 2) }.unwrap();
+        assert_eq!(st.errors().len(), 1);
+        assert_eq!(st.errors()[0].row, 1);
+        assert_eq!(st.errors()[0].position, 200);
+    }
+
+    // 2. COALESCE(a_76_76, (b_18_2 / d_18_0)::DECIMAL(76,2)): inner division keeps its own error
+    //    position 150 on divide-by-zero (row 0), while COALESCE's implicit conversion reports the
+    //    outer cast position 200 on overflow (row 1).
+    let d76_2 = decimal(76, 2);
+    let mut w2 = Writer { position: 100, ..Default::default() };
+    let a2 = w2.column(0, d76_76);
+    w2.position = 140;
+    let b2 = w2.column(1, d18_2);
+    w2.position = 160;
+    let d2 = w2.column(2, d18_0);
+    w2.position = 150;
+    let quot = w2.call("DIV_DECIMAL", d76_2, &[b2, d2]);
+    w2.position = 200;
+    let widened2 = w2.call("CAST", d76_2, &[quot]);
+    w2.position = 10;
+    let coal2 = w2.call("COALESCE", d76_76, &[a2, widened2]);
+    w2.root(coal2);
+
+    let b2_vals: [i64; 2] = [100, 1234];
+    let d2_vals: [i64; 2] = [0, 1]; // row 0 divides by zero at 150, row 1 overflows implicit cast at 200
+    for tier in tiers() {
+        let mut st = state_on(&w2, tier, &tas);
+        // SAFETY: input arrays outlive evaluation.
+        unsafe {
+            st.evaluate(
+                &[
+                    fixed(d76_76, &a_null),
+                    fixed(d18_2, &b2_vals),
+                    fixed(d18_0, &d2_vals),
+                ],
+                2,
+            )
+        }
+        .unwrap();
+        assert_eq!(st.errors().len(), 2);
+        assert_eq!((st.errors()[0].row, st.errors()[0].position), (0, 150));
+        assert_eq!((st.errors()[1].row, st.errors()[1].position), (1, 200));
+    }
+}
+
+/// Gap #16: `Op::Forward` (e.g. `(a / b)::DECIMAL(30, 2)` forwarding a DECIMAL128 division) must
+/// preserve BOTH the inner division-by-zero position AND the outer declared position when a
+/// downstream consumer inserts an implicit conversion on the forwarded result.
+#[test]
+fn op_forward_preserves_inner_and_outer_error_positions() {
+    use crate::kernel::expr::errors::ErrorKind;
+    use crate::kernel::expr::tests::{state, values};
+
+    let tas = TestAllocatorState::new();
+    let d10_2 = decimal(10, 2);
+    let d18_2 = decimal(18, 2);
+    let d76_2 = decimal(MAX_DIGITS, 2);
+
+    // Program: `COALESCE( (a / b)::DECIMAL(76, 2) [pos=29], 0.00m )` returning `DECIMAL(10, 2)`
+    // where `a / b` has `pos=11`.
+    // `DIV_DECIMAL(d18_2, d18_2) -> d76_2` (32B) is forwarded by `CAST -> d76_2` (`Op::Forward`,
+    // `position=29`), then `COALESCE` inserts a `Mode::Implicit` conversion `d76_2 -> d10_2`
+    // using `arg_positions` (`position=29`)!
+    let mut w = Writer::default();
+    let a = w.column(0, d18_2);
+    let b = w.column(1, d18_2);
+    w.position = 11;
+    let div = w.instr(
+        "DIV_DECIMAL",
+        0,
+        d76_2,
+        &[a, b],
+        &[d18_2.code() as i64, d18_2.code() as i64],
+    );
+    w.position = 29;
+    let fwd = w.instr("CAST", 0, d76_2, &[div], &[d76_2.code() as i64]);
+    let zero = w.constant(d10_2, &0i64.to_le_bytes());
+    w.position = 45;
+    let coal = w.instr(
+        "COALESCE",
+        0,
+        d10_2,
+        &[fwd, zero],
+        &[d76_2.code() as i64, d10_2.code() as i64],
+    );
+    w.root(coal);
+
+    // Row 0: 10.00 (1000) / 2.00 (200) = 5.00 -> fits DECIMAL(10, 2) as 500
+    // Row 1: 10.00 (1000) / 0.00 (0) -> DecimalOperation (division by zero) at position 11
+    // Row 2: 10^13.00 / 1.00 = 10^13.00 -> overflows DECIMAL(10, 2) implicit conversion at position 29!
+    let a_vals: [i64; 3] = [1000, 1000, 1_000_000_000_000_000];
+    let b_vals: [i64; 3] = [200, 0, 100];
+    let mut st = state(&w, &tas);
+    st.open().unwrap();
+    // SAFETY: columns outlive evaluation.
+    unsafe { st.evaluate(&[fixed(d18_2, &a_vals), fixed(d18_2, &b_vals)], 3) }.unwrap();
+    let out = values::<i64>(&st.outputs()[0], 3);
+    assert_eq!(out[0], 500);
+    assert_eq!(st.errors().len(), 2, "errors: {:?}", st.errors());
+    // Row 1: inner DIV_DECIMAL error at position 11
+    assert_eq!(st.errors()[0].row, 1);
+    assert_eq!(st.errors()[0].kind, ErrorKind::DecimalOperation as u16);
+    assert_eq!(st.errors()[0].position, 11);
+    // Row 2: outer implicit conversion on forwarded result at position 29
+    assert_eq!(st.errors()[1].row, 2);
+    assert_eq!(st.errors()[1].kind, ErrorKind::InconvertibleDecimal as u16);
+    assert_eq!(st.errors()[1].position, 29);
+}
+
+/// Precision narrowing for rounding operations must not underflow when given a malformed
+/// `DECIMAL` whose precision is smaller than its scale or whose source scale is smaller than
+/// the target scale, falling back cleanly to the declared target type.
+#[test]
+fn rounding_precision_narrowing_handles_malformed_decimal_without_underflow() {
+    use crate::kernel::expr::types::tag;
+    let tas = TestAllocatorState::new();
+
+    // Case 1: `digits < own - scale` (precision 2 < scale 5, target scale 0).
+    let malformed = SqlType::decimal_in(tag::DECIMAL64, 2, 5);
+    let target = SqlType::decimal_in(tag::DECIMAL64, 2, 0);
+    let mut w = Writer::default();
+    let col = w.column(0, malformed);
+    let rounded = w.call("ROUND_DECIMAL", target, &[col]);
+    w.root(rounded);
+    let program = super::parse(&w, &tas).unwrap();
+    assert_eq!(program.instr(rounded as usize).unwrap().ty, target);
+
+    // Case 2: `own < scale` (source scale 1 < target scale 3).
+    let narrower_scale = SqlType::decimal_in(tag::DECIMAL64, 6, 1);
+    let wider_target = SqlType::decimal_in(tag::DECIMAL64, 6, 3);
+    let mut w = Writer::default();
+    let col = w.column(0, narrower_scale);
+    let rounded = w.call("ROUND_DECIMAL", wider_target, &[col]);
+    w.root(rounded);
+    let program = super::parse(&w, &tas).unwrap();
+    assert_eq!(program.instr(rounded as usize).unwrap().ty, wider_target);
+}
+
+/// Regression test for M7-C1: `compact_sum` must use true signed 64-bit overflow detection
+/// (plus `sum == NULL`) so `layout::COMPACT` values spanning the full `(i64::MIN + 1)..=i64::MAX`
+/// range (such as `8e18 + 8e18` or `-8e18 - 8e18` or `-2^62 + -2^62`) never silently corrupt.
+#[test]
+fn compact_sum_detects_full_i64_overflow_without_corruption() {
+    use crate::kernel::expr::input::{layout, ColumnDesc};
+    use crate::kernel::expr::types::nulls;
+
+    let tas = TestAllocatorState::new();
+    let e18: i64 = 8_000_000_000_000_000_000;
+    let half_min: i64 = -(1i64 << 62);
+    let pairs: [(i64, i64, i128, i128); 10] = [
+        // 8e18 + 8e18 overflows i64 -> must spill to wide 16e18, NOT wrap negative
+        (e18, e18, 16_000_000_000_000_000_000i128, 0i128),
+        // -8e18 + -8e18 overflows i64 -> -16e18
+        (-e18, -e18, -16_000_000_000_000_000_000i128, 0i128),
+        // 8e18 - (-8e18) overflows i64 -> +16e18
+        (e18, -e18, 0i128, 16_000_000_000_000_000_000i128),
+        // -8e18 - 8e18 overflows i64 -> -16e18
+        (-e18, e18, 0i128, -16_000_000_000_000_000_000i128),
+        // (-2^62) + (-2^62) == i64::MIN (NULL sentinel!) -> must spill to wide -2^63, NOT NULL
+        (half_min, half_min, -(1i128 << 63), 0i128),
+        // (-2^62) - (2^62) == i64::MIN (NULL sentinel!) -> must spill to wide -2^63, NOT NULL
+        (half_min, -half_min, 0i128, -(1i128 << 63)),
+        // Exact i64::MAX stays valid; +1 overflows cleanly
+        (i64::MAX, 0, i64::MAX as i128, i64::MAX as i128),
+        (i64::MAX, 1, i64::MAX as i128 + 1, i64::MAX as i128 - 1),
+        // Exact i64::MIN + 1 stays valid; -1 hits NULL sentinel and spills cleanly
+        (
+            i64::MIN + 1,
+            0,
+            (i64::MIN + 1) as i128,
+            (i64::MIN + 1) as i128,
+        ),
+        (i64::MIN + 1, 1, (i64::MIN + 2) as i128, i64::MIN as i128),
+    ];
+    let mut a_col = Vec::with_capacity(pairs.len() + 2);
+    let mut b_col = Vec::with_capacity(pairs.len() + 2);
+    for &(a, b, _, _) in &pairs {
+        a_col.push(a);
+        b_col.push(b);
+    }
+    // NULL propagation rows
+    a_col.push(nulls::LONG);
+    b_col.push(e18);
+    a_col.push(e18);
+    b_col.push(nulls::LONG);
+
+    let rows = a_col.len();
+    for (in_ty, out_ty) in [
+        (decimal(20, 0), decimal(21, 0)),
+        (decimal(40, 0), decimal(41, 0)),
+    ] {
+        let compact_desc = |data: &[i64]| ColumnDesc {
+            layout: layout::COMPACT,
+            ty: in_ty.code(),
+            data: data.as_ptr() as u64,
+            data_size: std::mem::size_of_val(data) as u64,
+            identity_step: 1,
+            ..ColumnDesc::default()
+        };
+        let descs = [compact_desc(&a_col), compact_desc(&b_col)];
+
+        for (op, is_sub) in [("ADD_DECIMAL", false), ("SUB_DECIMAL", true)] {
+            let mut w = Writer::default();
+            let a = w.column(0, in_ty);
+            let b = w.column(1, in_ty);
+            let sum = w.call(op, out_ty, &[a, b]);
+            w.root(sum);
+            for tier in tiers() {
+                let mut st = state_on(&w, tier, &tas);
+                st.open().unwrap();
+                // SAFETY: columns outlive evaluation.
+                unsafe { st.evaluate(&descs, rows) }.unwrap();
+                assert!(st.errors().is_empty(), "{op} {in_ty} {tier:?}");
+                let out = &st.outputs()[0];
+                assert_eq!(out.layout, layout::FIXED, "{op} {in_ty} {tier:?}");
+                for (row, &(_, _, exp_add, exp_sub)) in pairs.iter().enumerate() {
+                    let expected = if is_sub { exp_sub } else { exp_add };
+                    if out_ty.vector_width() == Some(16) {
+                        let [hi, lo] = super::values::<[u64; 2]>(out, rows)[row];
+                        let got = ((hi as i128) << 64) | (lo as u128 as i128);
+                        assert_eq!(got, expected, "{op} d128 row {row} tier {tier:?}");
+                    } else {
+                        let [hh, hl, lh, ll] = super::values::<[u64; 4]>(out, rows)[row];
+                        let sign_ext = if expected < 0 { u64::MAX } else { 0 };
+                        assert_eq!(hh, sign_ext, "{op} d256 hh row {row} tier {tier:?}");
+                        assert_eq!(hl, sign_ext, "{op} d256 hl row {row} tier {tier:?}");
+                        let got = ((lh as i128) << 64) | (ll as u128 as i128);
+                        assert_eq!(got, expected, "{op} d256 row {row} tier {tier:?}");
+                    }
+                }
+                // Last 2 rows must be NULL
+                let d128_null: [u64; 2] = [i64::MIN as u64, 0];
+                let d256_null: [u64; 4] = [i64::MIN as u64, 0, 0, 0];
+                for null_row in pairs.len()..rows {
+                    if out_ty.vector_width() == Some(16) {
+                        assert_eq!(super::values::<[u64; 2]>(out, rows)[null_row], d128_null);
+                    } else {
+                        assert_eq!(super::values::<[u64; 4]>(out, rows)[null_row], d256_null);
+                    }
+                }
+            }
+        }
     }
 }

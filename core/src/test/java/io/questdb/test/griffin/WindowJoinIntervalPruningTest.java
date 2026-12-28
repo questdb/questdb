@@ -62,6 +62,8 @@ public class WindowJoinIntervalPruningTest extends AbstractCairoTest {
                             "ORDER BY m.ts";
                     assertQuery(query)
                             .withPlanContaining(isParallel ? "Async Window Join" : "Window Join")
+                            .withBatchPlanContaining("Window Join", "Interval Scan", "Table Scan")
+                            .withBatchPlanNotContaining("Interval Scan | slave")
                             .noLeakCheck()
                             .noRandomAccess()
                             .timestamp("ts")
@@ -106,6 +108,7 @@ public class WindowJoinIntervalPruningTest extends AbstractCairoTest {
                             : (isKeyed ? "Window Fast Join" : "Window Join");
                     assertQuery(query)
                             .withPlanContaining(plan)
+                            .withBatchPlanContaining("Window Join", "intervals: ts in [-inf, +inf)")
                             .noLeakCheck()
                             .noRandomAccess()
                             .timestamp("ts")
@@ -145,6 +148,7 @@ public class WindowJoinIntervalPruningTest extends AbstractCairoTest {
                             : (isKeyed ? "Window Fast Join" : "Window Join");
                     assertQuery(query)
                             .withPlanContaining(plan)
+                            .withBatchPlanContaining("Window Join", "Interval Scan", "Table Scan")
                             .noLeakCheck()
                             .noRandomAccess()
                             .timestamp("ts")
@@ -179,6 +183,7 @@ public class WindowJoinIntervalPruningTest extends AbstractCairoTest {
                             : (isKeyed ? "Window Fast Join" : "Window Join");
                     assertQuery(query)
                             .withPlanContaining(plan)
+                            .withBatchPlanContaining("Window Join", "Interval Scan", "Table Scan")
                             .noLeakCheck()
                             .noRandomAccess()
                             .timestamp("ts")
@@ -222,6 +227,7 @@ public class WindowJoinIntervalPruningTest extends AbstractCairoTest {
                             : (isKeyed ? "Window Fast Join" : "Window Join");
                     assertQuery(query)
                             .withPlanContaining(plan)
+                            .withBatchPlanContaining("Window Join", "Interval Scan", "Table Scan")
                             .noLeakCheck()
                             .noRandomAccess()
                             .timestamp("ts")
@@ -257,6 +263,7 @@ public class WindowJoinIntervalPruningTest extends AbstractCairoTest {
                             : (isKeyed ? "Window Fast Join" : "Window Join");
                     assertQuery(query)
                             .withPlanContaining(plan)
+                            .withBatchPlanContaining("Window Join", "Interval Scan", "Table Scan")
                             .noLeakCheck()
                             .noRandomAccess()
                             .timestamp("ts")

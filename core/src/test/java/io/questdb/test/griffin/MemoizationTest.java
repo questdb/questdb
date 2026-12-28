@@ -184,8 +184,11 @@ public class MemoizationTest extends AbstractCairoTest {
                     Assert.assertFalse(projection, factory.recordCursorSupportsRandomAccess());
                 }
             }
-            try (RecordCursorFactory factory = select("SELECT x, x + 1 r FROM t")) {
-                Assert.assertTrue(factory.recordCursorSupportsRandomAccess());
+            // BatchRecordCursorFactory does not expose random access; deterministic projections on LEGACY keep base random access.
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                try (RecordCursorFactory factory = select("SELECT x, x + 1 r FROM t")) {
+                    Assert.assertTrue(factory.recordCursorSupportsRandomAccess());
+                }
             }
         });
     }

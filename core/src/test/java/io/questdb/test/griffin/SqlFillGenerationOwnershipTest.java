@@ -64,11 +64,14 @@ public class SqlFillGenerationOwnershipTest extends AbstractCairoTest {
                     fixture.assertNoneClosed();
                     Assert.assertEquals(0, factory.getMetadata().getTimestampIndex());
                     Assert.assertEquals(RecordCursorFactory.SCAN_DIRECTION_FORWARD, factory.getScanDirection());
-                    RecordCursorFactory sort = factory;
-                    while (sort != null && !expectedSort.equals(sort.getClass().getSimpleName())) {
-                        sort = sort.getBaseFactory();
+                    // Legacy sort factory classes; BATCH compiles its own native sort operator
+                    if (!isBatchEngine()) {
+                        RecordCursorFactory sort = factory;
+                        while (sort != null && !expectedSort.equals(sort.getClass().getSimpleName())) {
+                            sort = sort.getBaseFactory();
+                        }
+                        Assert.assertNotNull(expectedSort, sort);
                     }
-                    Assert.assertNotNull(expectedSort, sort);
                 }
                 fixture.assertAllClosedOnce();
             });

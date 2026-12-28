@@ -51,7 +51,6 @@ import io.questdb.griffin.CharacterStore;
 import io.questdb.griffin.CharacterStoreEntry;
 import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.CompiledQueryImpl;
-import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.ReadOnlyStatementGate;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
@@ -1820,10 +1819,13 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                         if (shared) {
                             final TypesAndSelect replacement = selectCache.poll(selectCacheKey(sqlText), TypesAndSelect::acquireShared);
                             if (replacement != null) {
-                                ofCachedSelect(sqlText, replacement);
-                                validatePgResultSetColumnTypesAndNames();
-                                sqlExecutionContext.setCacheHit(true);
-                                continue;
+                                if (msgParseReconcileParameterTypes(replacement)) {
+                                    ofCachedSelect(sqlText, replacement);
+                                    validatePgResultSetColumnTypesAndNames();
+                                    sqlExecutionContext.setCacheHit(true);
+                                    continue;
+                                }
+                                replacement.close();
                             }
                         }
                     }
@@ -2551,7 +2553,9 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
             }
 
             if (resultBatch != null) {
-                while (sqlReturnRowCount < sqlReturnRowCountToBeSent && resultBatch.ensureRows()) {
+                while (sqlReturnRowCount < sqlReturnRowCountToBeSent && resultBatch.ensureRows(
+                        sqlReturnRowCountToBeSent == Long.MAX_VALUE ? Long.MAX_VALUE : sqlReturnRowCountToBeSent - sqlReturnRowCount
+                )) {
                     final int rows = (int) Math.min(sqlReturnRowCountToBeSent - sqlReturnRowCount, resultBatch.remaining());
                     for (int i = 0; i < rows; i++) {
                         outResendCursorRecord = true;
@@ -4012,7 +4016,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
     }
 
     CharSequence selectCacheKey(CharSequence sql) {
-        if (selectCacheKey.getQueryEngine() == QueryEngine.BATCH && msgParseParameterTypeOIDs.size() > 0) {
+        if (msgParseParameterTypeOIDs.size() > 0) {
             return selectCacheKey.key(sql, msgParseParameterTypeOIDs);
         }
         return selectCacheKey.key(sql);

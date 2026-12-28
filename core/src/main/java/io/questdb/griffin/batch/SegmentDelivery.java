@@ -37,7 +37,20 @@ import org.jetbrains.annotations.Nullable;
  * delivery before it produces it, has the delivery run its pipeline, publishes the batches, and completes or fails
  * the morsel; the consumer takes the batches. The delivery also sizes the morsels and decode windows of the drivers.
  */
-interface SegmentDelivery {
+public interface SegmentDelivery {
+    /**
+     * The delivery admitted the unit, and the driver produces it.
+     */
+    int ADMIT_OK = 0;
+    /**
+     * The delivery parked the driver, which keeps its morsel until capacity or the head advances.
+     */
+    int ADMIT_PARKED = 1;
+    /**
+     * The delivery has no room yet and the driver holds decode pages or lookup frames: it lets go of them and retries
+     * admission before waiting.
+     */
+    int ADMIT_HOLDS_PAGES = 2;
     /**
      * The delivery took the lease, and its producer goes on.
      */
@@ -59,12 +72,18 @@ interface SegmentDelivery {
      * The consumer stopped: the producer takes the lease back and ends.
      */
     int PUBLISH_STOPPED = 4;
+    /**
+     * The delivery has no room for the lease yet and the producer holds decode pages or lookup frames: it lets go of
+     * them and offers the lease again before waiting.
+     */
+    int PUBLISH_HOLDS_PAGES = 5;
 
     /**
      * Admits the claimed morsel {@code ordinal} of {@code driver}, of {@code rows} rows that the driver produces without
-     * decode windows, before it produces them; false when the delivery parked the driver, which keeps its morsel.
+     * decode windows, before it produces them; returns {@link #ADMIT_OK}, {@link #ADMIT_PARKED}, or
+     * {@link #ADMIT_HOLDS_PAGES}.
      */
-    boolean admitMorsel(int ordinal, BatchDriver driver, int rows);
+    int admitMorsel(int ordinal, BatchDriver driver, int rows);
 
     /**
      * Reserves the decompressed pages that the next unit of morsel {@code ordinal} holds, a decode window or the frames
@@ -77,9 +96,18 @@ interface SegmentDelivery {
 
     /**
      * Admits the next decode window of morsel {@code ordinal}, of {@code windowRows} rows that {@code source} decodes,
-     * before it decodes it, and may shorten it; false when the delivery parked the driver, which keeps its morsel.
+     * before it decodes it, and may shorten it; returns {@link #ADMIT_OK}, {@link #ADMIT_PARKED}, or
+     * {@link #ADMIT_HOLDS_PAGES}.
      */
-    boolean admitWindow(int ordinal, BatchDriver driver, DriverSource source, int windowRows);
+    int admitWindow(int ordinal, BatchDriver driver, DriverSource source, int windowRows);
+
+    /**
+     * Whether the drivers may claim morsels past the oldest one that the consumer has not consumed: not while the batches of
+     * such morsels keep as many pages of the file as they may. A driver that may not waits for a {@link #take}.
+     */
+    default boolean canClaimAhead() {
+        return true;
+    }
 
     /**
      * The morsels the drivers may claim past the oldest one the consumer has not consumed, see
@@ -87,10 +115,23 @@ interface SegmentDelivery {
      */
     int claimWindow();
 
+    // Outcomes of complete(int, ObjList): no head signal, head updated without exposing a ready batch, or head ready for take().
+    int COMPLETE_NONE = 0;
+    int COMPLETE_HEAD = 1;
+    int COMPLETE_HEAD_READY = 2;
+
     /**
-     * Completes morsel {@code ordinal} after its producer ended it, and returns whether the consumer can take more now.
+     * Completes morsel {@code ordinal} after its producer ended it, adds any woken drivers to {@code wakeups},
+     * and returns one of {@link #COMPLETE_NONE}, {@link #COMPLETE_HEAD}, or {@link #COMPLETE_HEAD_READY}.
      */
-    boolean complete(int ordinal);
+    int complete(int ordinal, ObjList<BatchDriver> wakeups);
+
+    /**
+     * Whether what the drivers read may end the input of all of them, see {@link PipelineSink#canEndInput()}.
+     */
+    default boolean canEndInput() {
+        return false;
+    }
 
     /**
      * The morsels the consumer has consumed, which lets the drivers claim past the claim window.
@@ -98,14 +139,28 @@ interface SegmentDelivery {
     int consumed();
 
     /**
+     * Whether {@code driver} may read, in morsel {@code ordinal} that it claimed, the frames its frame lookups decoded in
+     * its last one, and keep the decompressed pages it holds reserved for them, see {@link QueryBudget#canKeepDecodePages}.
+     */
+    boolean canKeepPages(int ordinal, BatchDriver driver);
+
+    /**
      * The decoded storage a window of a Parquet frame may take in this execution.
      */
-    long decodeWindowBytes();
+    public long decodeWindowBytes();
 
     /**
      * Records the failure of morsel {@code ordinal}, which the consumer raises when it reaches the morsel.
      */
     void fail(int ordinal, Throwable failure);
+
+    /**
+     * Runs on {@code driver}, which found no more morsel, the next piece of what the drivers do once their input ended.
+     * A driver that the delivery parked touches no state before it wakes, and then calls again.
+     */
+    default Finish finishNext(BatchDriver driver) {
+        return Finish.DONE;
+    }
 
     /**
      * The drivers the delivery counts as writers of batches for the consumer, each with one more batch the consumer
@@ -114,8 +169,8 @@ interface SegmentDelivery {
     int getBatchWriterCount();
 
     /**
-     * The error contract of the delivery: the first failure of a driver to arrive fails the execution at once, rather
-     * than the failure of the earliest failing morsel, see {@link BatchDelivery#isArrivalFailure}.
+     * Whether the first failure of a driver to arrive fails the execution at once, as the consumer reads the rows in any
+     * order; otherwise the consumer raises the failure of a morsel once it reaches the morsel.
      */
     boolean isArrivalFailure();
 
@@ -125,24 +180,24 @@ interface SegmentDelivery {
     boolean isEnded();
 
     /**
-     * Whether a consumer with a task wait returns with saved state after each driver step it helps, see
-     * {@link SegmentSpec#yieldEachStep()}.
+     * The most rows of a morsel a driver claims, for all that the delivery needs.
      */
-    default boolean isYieldingEachStep() {
-        return false;
+    int morselRowLimit();
+
+    /**
+     * The most rows of a morsel a driver claims when {@code claimedCount} morsels have already been claimed.
+     */
+    default int morselRowLimit(int claimedCount) {
+        return morselRowLimit();
     }
 
     /**
-     * Whether {@code driver}, the driver of morsel {@code ordinal}, which kept the decompressed pages it holds reserved
-     * for the frames of its frame lookups since its last morsel, {@code decoded} bytes of them decoded still, may read
-     * them in this one, see {@link QueryBudget#keepDecodePages}.
+     * Checks when a driver wakes from {@link BatchDriver#parkPublishedKeepingPages()} whether it must release its
+     * retained decode pages before continuing or re-parking.
      */
-    boolean keepPages(int ordinal, BatchDriver driver, long decoded);
-
-    /**
-     * The most rows of a morsel a driver claims.
-     */
-    int morselRowLimit();
+    default boolean onWakeKeepingPages(BatchDriver driver) {
+        return false;
+    }
 
     /**
      * Runs the pipeline of {@code driver} to its next output: into a lease the driver then publishes, see
@@ -160,6 +215,14 @@ interface SegmentDelivery {
     void readEvidence(ExchangeEvidence sink);
 
     /**
+     * Re-parks {@code driver} under the delivery's lock after it released its decode pages on eviction, if the
+     * delivery still requires the driver to stay parked waiting for consumer backpressure.
+     */
+    default boolean reparkAfterPageEviction(BatchDriver driver) {
+        return false;
+    }
+
+    /**
      * Lets go of what the delivery still holds after the drivers of its execution stopped.
      */
     @Nullable Throwable release(@Nullable Throwable failure);
@@ -174,6 +237,13 @@ interface SegmentDelivery {
      * takes the next batch for the consumer, or null when none is ready, see {@link #isEnded()}.
      */
     @Nullable BatchLease take(ObjList<BatchDriver> wakeups);
+
+    /**
+     * What a driver whose input ended does after {@link #finishNext}.
+     */
+    enum Finish {
+        CALL_AGAIN, DONE, PARKED
+    }
 
     /**
      * A delivery without a head: the consumer takes the batches as they arrive, or the drivers keep them, so no morsel
@@ -193,8 +263,8 @@ interface SegmentDelivery {
         }
 
         @Override
-        public boolean admitMorsel(int ordinal, BatchDriver driver, int rows) {
-            return true;
+        public int admitMorsel(int ordinal, BatchDriver driver, int rows) {
+            return ADMIT_OK;
         }
 
         @Override
@@ -214,8 +284,14 @@ interface SegmentDelivery {
         }
 
         @Override
-        public boolean admitWindow(int ordinal, BatchDriver driver, DriverSource source, int windowRows) {
-            return true;
+        public int admitWindow(int ordinal, BatchDriver driver, DriverSource source, int windowRows) {
+            return ADMIT_OK;
+        }
+
+        @Override
+        public boolean canKeepPages(int ordinal, BatchDriver driver) {
+            assert tracker != null;
+            return tracker.getBudget().canKeepDecodePages(driver.getPageAccount(), driverCount == 1, true);
         }
 
         @Override
@@ -224,8 +300,8 @@ interface SegmentDelivery {
         }
 
         @Override
-        public boolean complete(int ordinal) {
-            return false;
+        public int complete(int ordinal, ObjList<BatchDriver> wakeups) {
+            return COMPLETE_NONE;
         }
 
         @Override
@@ -237,9 +313,11 @@ interface SegmentDelivery {
          * The decoded storage a window of a Parquet frame may take for each of {@code driverCount} readers whose consumer
          * reads their batches as they come, under the limit of {@code tracker}: a share of the query's memory limit.
          */
-        static long decodeWindowBytes(@Nullable MemoryTracker tracker, int driverCount) {
+        public static long decodeWindowBytes(@Nullable MemoryTracker tracker, int driverCount) {
             final long limit = tracker != null ? tracker.getEffectiveLimit() : 0;
-            return limit > 0 ? Math.min(OrderedGather.DEFAULT_SLOT_BYTE_LIMIT, limit / 4 / driverCount) : OrderedGather.DEFAULT_SLOT_BYTE_LIMIT;
+            return limit > 0
+                    ? Math.max(2L, Math.min(OrderedGather.DEFAULT_SLOT_BYTE_LIMIT, limit / 4 / driverCount))
+                    : OrderedGather.DEFAULT_SLOT_BYTE_LIMIT;
         }
 
         /**
@@ -270,18 +348,17 @@ interface SegmentDelivery {
         }
 
         @Override
-        public boolean keepPages(int ordinal, BatchDriver driver, long decoded) {
-            assert tracker != null;
-            return tracker.getBudget().keepDecodePages(driver.getPageAccount(), decoded, driverCount == 1, true);
-        }
-
-        @Override
         public int morselRowLimit() {
-            return TableScan.MORSEL_ROW_LIMIT;
+            return Integer.MAX_VALUE;
         }
 
         @Override
         public void readEvidence(ExchangeEvidence sink) {
+        }
+
+        void clearTracker() {
+            this.tracker = null;
+            this.driverCount = 0;
         }
 
         /**

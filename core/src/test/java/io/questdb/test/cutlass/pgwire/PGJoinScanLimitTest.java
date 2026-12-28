@@ -24,6 +24,7 @@
 
 package io.questdb.test.cutlass.pgwire;
 
+import io.questdb.griffin.QueryEngine;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Test;
 
@@ -77,8 +78,16 @@ public class PGJoinScanLimitTest extends BasePGTest {
                     while (plan.next()) {
                         sink.put(plan.getString(1)).put('\n');
                     }
-                    TestUtils.assertContains(sink, "fan-out limit: 1");
-                    TestUtils.assertContains(sink, "Row backward scan");
+                    if (engine.getConfiguration().getSqlQueryEngine() == QueryEngine.BATCH) {
+                        // Batch evaluates LIMIT above Unnest rather than pushing a fan-out limit into the scan.
+                        TestUtils.assertContains(sink, "Limit");
+                        TestUtils.assertContains(sink, "Unnest");
+                        TestUtils.assertContains(sink, "limit: -1");
+                        TestUtils.assertContains(sink, "filter: t.c > 0");
+                    } else {
+                        TestUtils.assertContains(sink, "fan-out limit: 1");
+                        TestUtils.assertContains(sink, "Row backward scan");
+                    }
                 }
                 try (PreparedStatement statement = connection.prepareStatement(sql + " LIMIT ?")) {
                     for (int i = 0; i < 2; i++) {
@@ -138,10 +147,18 @@ public class PGJoinScanLimitTest extends BasePGTest {
                     while (plan.next()) {
                         sink.put(plan.getString(1)).put('\n');
                     }
-                    TestUtils.assertContains(sink, "Async");
-                    TestUtils.assertContains(sink, "filter: 0<c");
-                    TestUtils.assertContains(sink, "limit: 1\n");
-                    TestUtils.assertContains(sink, "Row backward scan");
+                    if (engine.getConfiguration().getSqlQueryEngine() == QueryEngine.BATCH) {
+                        // Batch evaluates LIMIT above Hash Join and pushes t0.c > 0 into the scan of t0.
+                        TestUtils.assertContains(sink, "Limit");
+                        TestUtils.assertContains(sink, "Hash Join");
+                        TestUtils.assertContains(sink, "limit: -1");
+                        TestUtils.assertContains(sink, "filter: t0.c > 0");
+                    } else {
+                        TestUtils.assertContains(sink, "Async");
+                        TestUtils.assertContains(sink, "filter: 0<c");
+                        TestUtils.assertContains(sink, "limit: 1\n");
+                        TestUtils.assertContains(sink, "Row backward scan");
+                    }
                 }
                 try (PreparedStatement statement = connection.prepareStatement(sql + " LIMIT ?")) {
                     for (int i = 0; i < 2; i++) {

@@ -391,7 +391,9 @@ public class CoveringIndexMergeAppendTest extends AbstractCairoTest {
 
             for (int s = 0; s < SYMBOLS; s++) {
                 final String where = " FROM v WHERE sym = 'S" + s + "' AND ts IN '2024-01-01'";
-                assertQuery("SELECT ts, txt, value" + where).assertsPlanContaining("CoveringIndex on: sym with:");
+                assertQuery("SELECT ts, txt, value" + where)
+                        .withBatchPlanContaining("Index Scan", "covering index: sym")
+                        .assertsPlanContaining("CoveringIndex on: sym with:");
                 assertSqlCursors(
                         "SELECT /*+ no_covering */ ts, txt, value" + where + " ORDER BY ts",
                         "SELECT ts, txt, value" + where + " ORDER BY ts"

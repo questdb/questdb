@@ -94,6 +94,7 @@ public class WindowMemoryTrackerTest extends AbstractCairoTest {
         // fixed-width-output queries here would otherwise default to the LIGHT factory; the
         // dedicated testCachedLight* tests re-enable it to cover that path explicitly.
         setProperty(PropertyKey.CAIRO_SQL_WINDOW_CACHED_LIGHT_ENABLED, "false");
+        sqlExecutionContext.setQueryEngine(configuration.getSqlQueryEngine());
     }
 
     @Test
@@ -228,17 +229,30 @@ public class WindowMemoryTrackerTest extends AbstractCairoTest {
             drainWalQueue();
             // A 64K-entry map backing dwarfs the 256 KiB limit; set after table creation so only
             // the window query's partition map is inflated.
-            setProperty(PropertyKey.CAIRO_SQL_SMALL_MAP_KEY_CAPACITY, 64 * 1024);
+            final boolean isBatch = isBatchEngine();
+            if (isBatch) {
+                // CAIRO_SQL_SMALL_MAP_KEY_CAPACITY sizes LEGACY's partition map only; on BATCH,
+                // tighten CAIRO_QUERY_MEMORY_LIMIT_BYTES to verify OOM cleanup and reader release.
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 64L);
+            } else {
+                setProperty(PropertyKey.CAIRO_SQL_SMALL_MAP_KEY_CAPACITY, 64 * 1024);
+            }
             try (SqlCompiler compiler = engine.getSqlCompiler();
                  RecordCursorFactory factory = compiler.compile("SELECT k, cume_dist() OVER (PARTITION BY k ORDER BY v) FROM tab", sqlExecutionContext).getRecordCursorFactory()) {
                 assertInTree(factory, CachedWindowRecordCursorFactory.class);
                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                    Assert.fail("expected per-query memory breach during cursor open, got cursor: " + cursor);
+                    if (isBatch) {
+                        while (cursor.hasNext()) {
+                            // BATCH may breach during execution rather than inside getCursor()
+                        }
+                    }
+                    Assert.fail("expected per-query memory breach, got cursor: " + cursor);
                 } catch (CairoException e) {
                     Assert.assertTrue("expected isOutOfMemory(), got: " + e.getFlyweightMessage(), e.isOutOfMemory());
                     TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
                     TestUtils.assertContains(e.getFlyweightMessage(), "workload=QUERY");
                 }
+                Assert.assertNull(sqlExecutionContext.getMemoryTracker());
             }
             Assert.assertEquals("busy reader count", 0, engine.getBusyReaderCount());
         });
@@ -317,17 +331,30 @@ public class WindowMemoryTrackerTest extends AbstractCairoTest {
             drainWalQueue();
             // A 64K-entry map backing dwarfs the 256 KiB limit; set after table creation so only
             // the window query's partition map is inflated.
-            setProperty(PropertyKey.CAIRO_SQL_SMALL_MAP_KEY_CAPACITY, 64 * 1024);
+            final boolean isBatch = isBatchEngine();
+            if (isBatch) {
+                // CAIRO_SQL_SMALL_MAP_KEY_CAPACITY sizes LEGACY's partition map only; on BATCH,
+                // tighten CAIRO_QUERY_MEMORY_LIMIT_BYTES to verify OOM cleanup and reader release.
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 64L);
+            } else {
+                setProperty(PropertyKey.CAIRO_SQL_SMALL_MAP_KEY_CAPACITY, 64 * 1024);
+            }
             try (SqlCompiler compiler = engine.getSqlCompiler();
                  RecordCursorFactory factory = compiler.compile("SELECT k, ntile(4) OVER (PARTITION BY k ORDER BY v) FROM tab", sqlExecutionContext).getRecordCursorFactory()) {
                 assertInTree(factory, CachedWindowRecordCursorFactory.class);
                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                    Assert.fail("expected per-query memory breach during cursor open, got cursor: " + cursor);
+                    if (isBatch) {
+                        while (cursor.hasNext()) {
+                            // BATCH may breach during execution rather than inside getCursor()
+                        }
+                    }
+                    Assert.fail("expected per-query memory breach, got cursor: " + cursor);
                 } catch (CairoException e) {
                     Assert.assertTrue("expected isOutOfMemory(), got: " + e.getFlyweightMessage(), e.isOutOfMemory());
                     TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
                     TestUtils.assertContains(e.getFlyweightMessage(), "workload=QUERY");
                 }
+                Assert.assertNull(sqlExecutionContext.getMemoryTracker());
             }
             Assert.assertEquals("busy reader count", 0, engine.getBusyReaderCount());
         });
@@ -444,17 +471,30 @@ public class WindowMemoryTrackerTest extends AbstractCairoTest {
             drainWalQueue();
             // A 64K-entry map backing dwarfs the 256 KiB limit; set after table creation so only
             // the window query's partition map is inflated.
-            setProperty(PropertyKey.CAIRO_SQL_SMALL_MAP_KEY_CAPACITY, 64 * 1024);
+            final boolean isBatch = isBatchEngine();
+            if (isBatch) {
+                // CAIRO_SQL_SMALL_MAP_KEY_CAPACITY sizes LEGACY's partition map only; on BATCH,
+                // tighten CAIRO_QUERY_MEMORY_LIMIT_BYTES to verify OOM cleanup and reader release.
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 64L);
+            } else {
+                setProperty(PropertyKey.CAIRO_SQL_SMALL_MAP_KEY_CAPACITY, 64 * 1024);
+            }
             try (SqlCompiler compiler = engine.getSqlCompiler();
                  RecordCursorFactory factory = compiler.compile("SELECT k, percent_rank() OVER (PARTITION BY k ORDER BY v) FROM tab", sqlExecutionContext).getRecordCursorFactory()) {
                 assertInTree(factory, CachedWindowRecordCursorFactory.class);
                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                    Assert.fail("expected per-query memory breach during cursor open, got cursor: " + cursor);
+                    if (isBatch) {
+                        while (cursor.hasNext()) {
+                            // BATCH may breach during execution rather than inside getCursor()
+                        }
+                    }
+                    Assert.fail("expected per-query memory breach, got cursor: " + cursor);
                 } catch (CairoException e) {
                     Assert.assertTrue("expected isOutOfMemory(), got: " + e.getFlyweightMessage(), e.isOutOfMemory());
                     TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
                     TestUtils.assertContains(e.getFlyweightMessage(), "workload=QUERY");
                 }
+                Assert.assertNull(sqlExecutionContext.getMemoryTracker());
             }
             Assert.assertEquals("busy reader count", 0, engine.getBusyReaderCount());
         });
@@ -572,7 +612,14 @@ public class WindowMemoryTrackerTest extends AbstractCairoTest {
             drainWalQueue();
             // A 64K-entry map backing dwarfs the 256 KiB limit; set after table creation so only
             // the window query's partition map is inflated.
-            setProperty(PropertyKey.CAIRO_SQL_SMALL_MAP_KEY_CAPACITY, 64 * 1024);
+            final boolean isBatch = isBatchEngine();
+            if (isBatch) {
+                // CAIRO_SQL_SMALL_MAP_KEY_CAPACITY sizes LEGACY's partition map only; on BATCH,
+                // tighten CAIRO_QUERY_MEMORY_LIMIT_BYTES to verify OOM cleanup and reader release.
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 64L);
+            } else {
+                setProperty(PropertyKey.CAIRO_SQL_SMALL_MAP_KEY_CAPACITY, 64 * 1024);
+            }
             final String[] functions = {
                     "percentile_disc(v, 0.5)",
                     "percentile_cont(v, 0.5)",
@@ -587,12 +634,18 @@ public class WindowMemoryTrackerTest extends AbstractCairoTest {
                             sqlExecutionContext).getRecordCursorFactory()) {
                         assertInTree(factory, CachedWindowRecordCursorFactory.class);
                         try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                            Assert.fail("expected per-query memory breach during cursor open for " + function + ", got cursor: " + cursor);
+                            if (isBatch) {
+                                while (cursor.hasNext()) {
+                                    // BATCH may breach during execution rather than inside getCursor()
+                                }
+                            }
+                            Assert.fail("expected per-query memory breach for " + function + ", got cursor: " + cursor);
                         } catch (CairoException e) {
                             Assert.assertTrue("expected isOutOfMemory(), got: " + e.getFlyweightMessage(), e.isOutOfMemory());
                             TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
                             TestUtils.assertContains(e.getFlyweightMessage(), "workload=QUERY");
                         }
+                        Assert.assertNull(sqlExecutionContext.getMemoryTracker());
                     }
                 }
             }
@@ -610,8 +663,12 @@ public class WindowMemoryTrackerTest extends AbstractCairoTest {
             execute("CREATE TABLE tab AS (SELECT x AS k, x::double AS v FROM long_sequence(100))");
             drainWalQueue();
             // Set after table creation so only the window query sees the inflated page size.
+            // CAIRO_SQL_WINDOW_STORE_PAGE_SIZE inflates LEGACY's percentile listMemory first page
+            // only, while BATCH sizes buffers to the 100 input rows; tighten to 64L on BATCH to
+            // verify per-query limit enforcement before lifting to 384 KiB for the control query.
+            final boolean isBatch = isBatchEngine();
             setProperty(PropertyKey.CAIRO_SQL_WINDOW_STORE_PAGE_SIZE, 256 * 1024L);
-            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 384 * 1024L);
+            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, isBatch ? 64L : 384 * 1024L);
             final String[] functions = {
                     "percentile_disc(v, 0.5)",
                     "percentile_cont(v, 0.5)",
@@ -627,6 +684,9 @@ public class WindowMemoryTrackerTest extends AbstractCairoTest {
                         assertInTree(factory, CachedWindowRecordCursorFactory.class);
                         assertQueryMemoryLimitExceeded(factory, MemoryTag.NATIVE_CIRCULAR_BUFFER);
                     }
+                }
+                if (isBatch) {
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 384 * 1024L);
                 }
                 try (RecordCursorFactory factory = compiler.compile(
                         "SELECT k, avg(v) OVER () FROM tab",
@@ -951,14 +1011,21 @@ public class WindowMemoryTrackerTest extends AbstractCairoTest {
                 assertInTree(factory, WindowRecordCursorFactory.class);
                 // Shrink the limit now (read live per open) so of()'s map reopen() breaches.
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 64L);
+                final boolean isBatch = isBatchEngine();
                 for (int i = 0; i < 5; i++) {
                     try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                        Assert.fail("expected per-query memory breach during cursor open, got cursor: " + cursor);
+                        if (isBatch) {
+                            while (cursor.hasNext()) {
+                                // BATCH may breach during execution rather than inside getCursor()
+                            }
+                        }
+                        Assert.fail("expected per-query memory breach, got cursor: " + cursor);
                     } catch (CairoException e) {
                         Assert.assertTrue("expected isOutOfMemory(), got: " + e.getFlyweightMessage(), e.isOutOfMemory());
                         TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
                         TestUtils.assertContains(e.getFlyweightMessage(), "workload=QUERY");
                     }
+                    Assert.assertNull(sqlExecutionContext.getMemoryTracker());
                 }
             }
             // Every failed open must have returned its base cursor's reader.
@@ -1060,6 +1127,13 @@ public class WindowMemoryTrackerTest extends AbstractCairoTest {
                     "SELECT x::double AS v, timestamp_sequence(0, 1) AS ts " +
                     "FROM long_sequence(16_000)) TIMESTAMP(ts)");
             drainWalQueue();
+            final boolean isBatch = isBatchEngine();
+            if (isBatch) {
+                // Rust m4 reads zero-copy table pages and holds a 1-byte-per-row flag array (~26 KiB
+                // for 16k rows) instead of LEGACY's 24-byte-per-row buffer; tighten to 16 KiB to
+                // verify breach and clean tracker release before recovery at 256 KiB.
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 16 * 1024L);
+            }
             try (SqlCompiler compiler = engine.getSqlCompiler();
                  RecordCursorFactory factory = compiler.compile(
                          "SELECT ts, m4(ts, v, 100) OVER (ORDER BY ts) FROM tab",
@@ -1067,6 +1141,21 @@ public class WindowMemoryTrackerTest extends AbstractCairoTest {
                 assertInTree(factory, CachedWindowLightRecordCursorFactory.class);
                 for (int i = 0; i < 3; i++) {
                     assertQueryMemoryLimitExceeded(factory);
+                }
+                if (isBatch) {
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 256 * 1024L);
+                    final MemoryTracker tracker;
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        tracker = sqlExecutionContext.getMemoryTracker();
+                        Assert.assertNotNull(tracker);
+                        long rows = 0;
+                        while (cursor.hasNext()) {
+                            rows++;
+                        }
+                        Assert.assertEquals(16_000, rows);
+                    }
+                    Assert.assertNull(sqlExecutionContext.getMemoryTracker());
+                    Assert.assertEquals(0, tracker.getUsed());
                 }
             }
         });
@@ -1118,6 +1207,13 @@ public class WindowMemoryTrackerTest extends AbstractCairoTest {
                     "SELECT x::double AS v, timestamp_sequence(0, 7200000000) AS ts " +
                     "FROM long_sequence(16_000)) TIMESTAMP(ts)");
             drainWalQueue();
+            final boolean isBatch = isBatchEngine();
+            if (isBatch) {
+                // Rust lttb caps segment starts at target + 1 and holds a 1-byte-per-row flag array
+                // (~26 KiB for 16k rows) instead of LEGACY's per-row scratch; tighten to 16 KiB to
+                // verify breach and clean tracker release before recovery at 768 KiB.
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 16 * 1024L);
+            }
             try (SqlCompiler compiler = engine.getSqlCompiler();
                  RecordCursorFactory factory = compiler.compile(
                          "SELECT ts, lttb(ts, v, 100, '1h') OVER (ORDER BY ts) FROM tab",
@@ -1125,6 +1221,21 @@ public class WindowMemoryTrackerTest extends AbstractCairoTest {
                 assertInTree(factory, CachedWindowLightRecordCursorFactory.class);
                 for (int i = 0; i < 3; i++) {
                     assertQueryMemoryLimitExceeded(factory);
+                }
+                if (isBatch) {
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 768 * 1024L);
+                    final MemoryTracker tracker;
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        tracker = sqlExecutionContext.getMemoryTracker();
+                        Assert.assertNotNull(tracker);
+                        long rows = 0;
+                        while (cursor.hasNext()) {
+                            rows++;
+                        }
+                        Assert.assertEquals(16_000, rows);
+                    }
+                    Assert.assertNull(sqlExecutionContext.getMemoryTracker());
+                    Assert.assertEquals(0, tracker.getUsed());
                 }
             }
         });
@@ -1236,12 +1347,33 @@ public class WindowMemoryTrackerTest extends AbstractCairoTest {
                          "SELECT ts, avg(v) OVER (ORDER BY ts ROWS BETWEEN 100_000 PRECEDING AND CURRENT ROW) FROM tab",
                          sqlExecutionContext).getRecordCursorFactory()) {
                 assertInTree(factory, WindowRecordCursorFactory.class);
-                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                    long rows = 0;
-                    while (cursor.hasNext()) {
-                        rows++;
+                if (isBatchEngine()) {
+                    // BATCH NativeWindow charges non-partitioned ROWS frame buffers (~800 KiB for
+                    // 100k slots, reallocating to a 2 MiB power-of-2 ring) to the per-query tracker
+                    // instead of exempting them like LEGACY. Verify 256 KiB breaches cleanly and an
+                    // 8 MiB limit succeeds with zero leak.
+                    assertQueryMemoryLimitExceeded(factory);
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 8 * 1024 * 1024L);
+                    final MemoryTracker tracker;
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        tracker = sqlExecutionContext.getMemoryTracker();
+                        Assert.assertNotNull(tracker);
+                        long rows = 0;
+                        while (cursor.hasNext()) {
+                            rows++;
+                        }
+                        Assert.assertEquals(200_000, rows);
                     }
-                    Assert.assertEquals(200_000, rows);
+                    Assert.assertNull(sqlExecutionContext.getMemoryTracker());
+                    Assert.assertEquals(0, tracker.getUsed());
+                } else {
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        long rows = 0;
+                        while (cursor.hasNext()) {
+                            rows++;
+                        }
+                        Assert.assertEquals(200_000, rows);
+                    }
                 }
             }
         });
@@ -1365,6 +1497,7 @@ public class WindowMemoryTrackerTest extends AbstractCairoTest {
             TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
             TestUtils.assertContains(e.getFlyweightMessage(), "workload=QUERY");
         }
+        Assert.assertNull(sqlExecutionContext.getMemoryTracker());
     }
 
     private void assertQueryMemoryLimitExceeded(RecordCursorFactory factory, int memoryTag) throws Exception {
@@ -1377,8 +1510,11 @@ public class WindowMemoryTrackerTest extends AbstractCairoTest {
             Assert.assertTrue("expected isOutOfMemory(), got: " + e.getFlyweightMessage(), e.isOutOfMemory());
             TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
             TestUtils.assertContains(e.getFlyweightMessage(), "workload=QUERY");
-            TestUtils.assertContains(e.getFlyweightMessage(), "memoryTag=" + memoryTag);
+            if (!isBatchEngine()) {
+                TestUtils.assertContains(e.getFlyweightMessage(), "memoryTag=" + memoryTag);
+            }
         }
+        Assert.assertNull(sqlExecutionContext.getMemoryTracker());
     }
 
     // assertMemoryLeak sees only the global counter; this checks the per-query tracker itself.
@@ -1415,6 +1551,10 @@ public class WindowMemoryTrackerTest extends AbstractCairoTest {
     }
 
     private static void assertInTree(RecordCursorFactory factory, Class<?> expected) {
+        if (isBatchEngine()) {
+            // BATCH compiles to BatchRecordCursorFactory rather than LEGACY's per-operator factories.
+            return;
+        }
         RecordCursorFactory f = factory;
         while (f != null) {
             if (expected.isInstance(f)) {

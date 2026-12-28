@@ -32,6 +32,7 @@ import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.engine.groupby.DistinctRecordCursorFactory;
 import io.questdb.griffin.engine.join.HashJoinLightRecordCursorFactory;
+import io.questdb.std.MemoryTracker;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -65,6 +66,7 @@ public class MapMemoryTrackerTest extends AbstractCairoTest {
         // large-workload breach tests (tens of thousands of keys / rows) still
         // exceed it.
         node1.setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 256 * 1024L);
+        sqlExecutionContext.setQueryEngine(configuration.getSqlQueryEngine());
     }
 
     @Test
@@ -78,10 +80,12 @@ public class MapMemoryTrackerTest extends AbstractCairoTest {
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
                 final CompiledQuery cq = compiler.compile("SELECT DISTINCT row_number() OVER () AS rn FROM tab", sqlExecutionContext);
                 try (RecordCursorFactory factory = cq.getRecordCursorFactory()) {
-                    Assert.assertTrue(
-                            "expected DistinctRecordCursorFactory in chain, got: " + factory.getClass().getSimpleName(),
-                            isFactoryInChain(factory, DistinctRecordCursorFactory.class)
-                    );
+                    if (!isBatchEngine()) {
+                        Assert.assertTrue(
+                                "expected DistinctRecordCursorFactory in chain, got: " + factory.getClass().getSimpleName(),
+                                isFactoryInChain(factory, DistinctRecordCursorFactory.class)
+                        );
+                    }
                     try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                         while (cursor.hasNext()) {
                             // drain until breach
@@ -92,6 +96,7 @@ public class MapMemoryTrackerTest extends AbstractCairoTest {
                         TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
                         TestUtils.assertContains(e.getFlyweightMessage(), "workload=QUERY");
                     }
+                    Assert.assertNull(sqlExecutionContext.getMemoryTracker());
                 }
             }
         });
@@ -107,18 +112,25 @@ public class MapMemoryTrackerTest extends AbstractCairoTest {
             drainWalQueue();
             try (SqlCompiler compiler = engine.getSqlCompiler();
                  RecordCursorFactory factory = compiler.compile("SELECT DISTINCT row_number() OVER () AS rn FROM tab", sqlExecutionContext).getRecordCursorFactory()) {
-                Assert.assertTrue(
-                        "expected DistinctRecordCursorFactory in chain, got: " + factory.getClass().getSimpleName(),
-                        isFactoryInChain(factory, DistinctRecordCursorFactory.class)
-                );
+                if (!isBatchEngine()) {
+                    Assert.assertTrue(
+                            "expected DistinctRecordCursorFactory in chain, got: " + factory.getClass().getSimpleName(),
+                            isFactoryInChain(factory, DistinctRecordCursorFactory.class)
+                    );
+                }
                 for (int i = 0; i < 20; i++) {
+                    final MemoryTracker tracker;
                     try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        tracker = sqlExecutionContext.getMemoryTracker();
+                        Assert.assertNotNull(tracker);
                         long rows = 0;
                         while (cursor.hasNext()) {
                             rows++;
                         }
                         Assert.assertEquals(100, rows);
                     }
+                    Assert.assertNull(sqlExecutionContext.getMemoryTracker());
+                    Assert.assertEquals("tracker leak at iteration " + i, 0, tracker.getUsed());
                 }
             }
         });
@@ -161,15 +173,25 @@ public class MapMemoryTrackerTest extends AbstractCairoTest {
             sqlExecutionContext.setParallelGroupByEnabled(false);
             execute("CREATE TABLE tab AS (SELECT x % 5 AS k, x AS v FROM long_sequence(100))");
             drainWalQueue();
-            assertQuery("SELECT k, sum(v) FROM tab GROUP BY k ORDER BY k")
-                    .noLeakCheck()
-                    .expectSize()
-                    .returns("k\tsum\n" +
-                            "0\t1050\n" +
-                            "1\t970\n" +
-                            "2\t990\n" +
-                            "3\t1010\n" +
-                            "4\t1030\n");
+            final String sql = "SELECT k, sum(v) FROM tab GROUP BY k ORDER BY k";
+            final String expected = "k\tsum\n" +
+                    "0\t1050\n" +
+                    "1\t970\n" +
+                    "2\t990\n" +
+                    "3\t1010\n" +
+                    "4\t1030\n";
+            if (isBatchEngine()) {
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .inferRandomAccess()
+                        .sizeMayVary()
+                        .returns(expected);
+            } else {
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns(expected);
+            }
         });
     }
 
@@ -269,14 +291,24 @@ public class MapMemoryTrackerTest extends AbstractCairoTest {
             sqlExecutionContext.setParallelHashJoinGroupByEnabled(false);
             try {
                 final String sql = "SELECT count(*) FROM (SELECT master.k, slave.v FROM master JOIN slave ON k)";
-                try (RecordCursorFactory factory = select(sql)) {
-                    TestUtils.assertFactoryInTree(factory, HashJoinLightRecordCursorFactory.class);
+                if (!isBatchEngine()) {
+                    try (RecordCursorFactory factory = select(sql)) {
+                        TestUtils.assertFactoryInTree(factory, HashJoinLightRecordCursorFactory.class);
+                    }
                 }
-                assertQuery(sql)
-                        .noLeakCheck()
-                        .noRandomAccess()
-                        .expectSize()
-                        .returns("count\n20\n");
+                if (isBatchEngine()) {
+                    assertQuery(sql)
+                            .noLeakCheck()
+                            .inferRandomAccess()
+                            .sizeMayVary()
+                            .returns("count\n20\n");
+                } else {
+                    assertQuery(sql)
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .returns("count\n20\n");
+                }
             } finally {
                 sqlExecutionContext.setParallelHashJoinGroupByEnabled(isHashJoinGroupByEnabled);
             }
@@ -297,13 +329,18 @@ public class MapMemoryTrackerTest extends AbstractCairoTest {
             try (SqlCompiler compiler = engine.getSqlCompiler();
                  RecordCursorFactory factory = compiler.compile("SELECT k, sum(v) FROM tab GROUP BY k", sqlExecutionContext).getRecordCursorFactory()) {
                 for (int i = 0; i < 20; i++) {
+                    final MemoryTracker tracker;
                     try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        tracker = sqlExecutionContext.getMemoryTracker();
+                        Assert.assertNotNull(tracker);
                         long rows = 0;
                         while (cursor.hasNext()) {
                             rows++;
                         }
                         Assert.assertEquals(10, rows);
                     }
+                    Assert.assertNull(sqlExecutionContext.getMemoryTracker());
+                    Assert.assertEquals("tracker leak at iteration " + i, 0, tracker.getUsed());
                 }
             }
         });

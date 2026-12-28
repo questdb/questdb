@@ -174,6 +174,7 @@ impl ParquetDecoder {
             row_group_sizes_acc,
             unused_bytes,
             unverified_column_tops,
+            page_index: std::sync::OnceLock::new(),
         })
     }
 

@@ -24,6 +24,9 @@
 
 package io.questdb.griffin.batch;
 
+import io.questdb.griffin.batch.expr.NativeRun;
+import io.questdb.griffin.batch.join.FrameReader;
+import io.questdb.griffin.batch.join.RuntimeFilter;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
@@ -31,6 +34,7 @@ import io.questdb.cairo.sql.async.AsyncQueryErrorState;
 import io.questdb.griffin.QueryPendingException;
 import io.questdb.griffin.SqlException;
 import io.questdb.std.IntHashSet;
+import io.questdb.std.ObjList;
 import io.questdb.std.QuietCloseable;
 import org.jetbrains.annotations.Nullable;
 
@@ -45,10 +49,14 @@ public interface BatchOperator extends SymbolTableSource, QuietCloseable {
         error.setError(failure);
     }
 
-    static void checkRowError(RuntimeException failure) {
-        if (failure instanceof QueryPendingException || failure instanceof TableReferenceOutOfDateException
+    static boolean isRowError(RuntimeException failure) {
+        return !(failure instanceof QueryPendingException || failure instanceof TableReferenceOutOfDateException
                 || failure instanceof CairoException ce && (ce.isInterruption() || ce.isOutOfMemory()
-                || ce.isAuthorizationError() || ce.getErrno() != CairoException.NON_CRITICAL)) {
+                || ce.isAuthorizationError() || ce.getErrno() != CairoException.NON_CRITICAL));
+    }
+
+    static void checkRowError(RuntimeException failure) {
+        if (!isRowError(failure)) {
             throw failure;
         }
     }
@@ -80,6 +88,55 @@ public interface BatchOperator extends SymbolTableSource, QuietCloseable {
     }
 
     /**
+     * Called when an upstream stage failed with a row error, before the pipeline rethrows it: an operator that already
+     * holds complete output rows from earlier input emits them, without closing any incomplete state (for example, an
+     * open GROUP BY bucket). HAVE_MORE_OUTPUT: call again once the output is drained; NEED_INPUT: no more complete rows.
+     * A wait resumes as in {@link #execute}.
+     */
+    default Progress drainBeforeError(BatchView output) {
+        output.setRowCount(0);
+        return Progress.NEED_INPUT;
+    }
+
+    /**
+     * Whether a {@link #isNative native} operator takes the batch that the source of its chain just delivered by itself, as
+     * it does with it what the Rust engine does not.
+     */
+    default boolean isApart() {
+        return false;
+    }
+
+    /**
+     * Whether the operator defers its native state or build open until a non-empty batch reaches it.
+     */
+    default boolean isDeferredOpen() {
+        return false;
+    }
+
+    /**
+     * Estimated output rows produced for a single input batch of {@code inputRows} rows, used to decide whether to fuse
+     * the first batch into a {@link NativeRun}.
+     */
+    default long projectedOutputRows(int inputRows) {
+        return inputRows;
+    }
+
+    /**
+     * Whether the Rust engine can do the work of {@link #execute} with that of the operators next to this one, see
+     * {@link NativeRun}, for the execution that opened, as {@link #addTo} then tells it.
+     */
+    default boolean isNative() {
+        return false;
+    }
+
+    /**
+     * Adds what {@link #execute} does to {@code run}, for an operator that is {@link #isNative native}.
+     */
+    public default void addTo(NativeRun run) {
+        throw new UnsupportedOperationException(getClass().getName());
+    }
+
+    /**
      * Called in a driver as it opens the morsel of {@code ordinal}, the morsel's place in the scan order, before the
      * morsel's first batch, see {@link DriverPipeline}: an operator that keeps a state per morsel, which it ends in
      * {@link #endMorsel}, records whose state it is.
@@ -104,19 +161,54 @@ public interface BatchOperator extends SymbolTableSource, QuietCloseable {
     }
 
     /**
-     * Adds the input columns the operator reads to choose its output rows to {@code columns}, which a scan can then
-     * decode first; false when it cannot tell them. An operator that keeps every input row reads none.
+     * The rows of its input with which the operator surely has {@code outputRows} rows of its own, or
+     * {@link Long#MAX_VALUE} when it cannot tell: more than it reads for a consumer that has enough with those. Called as
+     * {@link #demand} is while a LIMIT bounds the rows.
      */
-    default boolean addSelectionColumns(IntHashSet columns) {
-        return traits().rows() == BatchTraits.Rows.SAME;
+    default long enoughRows(long outputRows) {
+        return traits().rows() == BatchTraits.Rows.SAME ? outputRows : Long.MAX_VALUE;
+    }
+
+    /**
+     * Adds the input columns the operator reads itself, to choose its output rows or to compute columns, to
+     * {@code columns}, which a scan can then decode first; false when it cannot tell them. An operator that passes every
+     * input row on and computes no column reads none.
+     */
+    default boolean addReadColumns(IntHashSet columns) {
+        return traits().rows() == BatchTraits.Rows.SAME && traits().isSelection();
     }
 
     /**
      * Whether a reader of the output evaluates part of its projection, given {@code hasDeferredInput}, whether a reader
      * of the input does.
      */
-    default boolean hasDeferredProjection(boolean hasDeferredInput) {
+    public default boolean hasDeferredProjection(boolean hasDeferredInput) {
         return false;
+    }
+
+    /**
+     * Whether few rows are work for several drivers, which then start at once: each row can
+     * match many rows of another input, as far as the operator tells once that input is open, or goes through an
+     * expression such as a regular expression. Called on a stage of a driver before the driver opens it.
+     */
+    default boolean hasCostlyRows() {
+        return false;
+    }
+
+    /**
+     * Whether the operator joins the rows it executes over to those of another input, however few these are.
+     */
+    default boolean hasSecondInput() {
+        return traits().hasSecondInput();
+    }
+
+    /**
+     * Whether each input the operator reads besides the one it executes over has too few rows to share between threads,
+     * see {@link BatchRuntime#isSmall}, as far as it tells once open. Called on a stage of a driver before the driver
+     * opens it.
+     */
+    default boolean hasSmallSecondInput() {
+        return !traits().hasSecondInput();
     }
 
     /**
@@ -125,7 +217,7 @@ public interface BatchOperator extends SymbolTableSource, QuietCloseable {
      * {@link BatchTraits#earlyEnd()}: a driver segment rejects such an operator as it builds its drivers, which run
      * their stages over each morsel to its end and never finish them.
      */
-    default BatchTraits traits() {
+    public default BatchTraits traits() {
         return BatchTraits.BLOCKING;
     }
 
@@ -145,6 +237,28 @@ public interface BatchOperator extends SymbolTableSource, QuietCloseable {
     }
 
     /**
+     * Whether the operator may {@link #hasEnoughInput have enough input} before the last row.
+     */
+    default boolean canEndInput() {
+        return false;
+    }
+
+    /**
+     * Whether drivers other than the first may open once the first phase is prepared, see {@link SegmentRows#canOpenLate()}.
+     */
+    default boolean canOpenLate() {
+        return true;
+    }
+
+    /**
+     * Called in a driver, between batches: whether the consumer of the driver's segment needs no row beyond those the
+     * operator has read, so that the segment reads no more input, see {@link MorselScheduler#endInput}.
+     */
+    default boolean hasEnoughInput() {
+        return false;
+    }
+
+    /**
      * Whether the operator is a direct COUNT of its input's rows, which then reads the size its input calculates for a
      * count, see {@link BatchSource#calculateSizeForCount()}, when {@link #isInputSizeCalculated}.
      */
@@ -157,6 +271,41 @@ public interface BatchOperator extends SymbolTableSource, QuietCloseable {
      * does not report them.
      */
     default boolean isInputSizeCalculated() {
+        return false;
+    }
+
+    /**
+     * The driver leaves the morsel that it {@link #openMorsel opened}: at its end, or before that once its segment needs no
+     * more of it or a failure ends it. Returns {@code failure} with that of the operator folded in.
+     */
+    default @Nullable Throwable leaveMorsel(@Nullable Throwable failure) {
+        return failure;
+    }
+
+    /**
+     * Whether the operator looks up frames of a table of its own, whose decoded pages a memory limit counts with those of
+     * its driver, see {@link FrameReader#enterStep()}.
+     */
+    default boolean looksUpFrames() {
+        return false;
+    }
+
+    /**
+     * Tells the open operator that its consumer keeps the last rows, which the error of a row fails only when too few follow
+     * it, see {@code BatchLimit#passError}. Returns whether the operator goes on after such an error, which no other
+     * operator does: when it executes again over the batch whose row failed, it continues behind the last of the rows of
+     * the batch that fail.
+     */
+    default boolean resumeAfterErrors() {
+        return false;
+    }
+
+    /**
+     * Whether {@link #execute} takes a batch of more than {@link BatchRuntime#BATCH_ROW_COUNT} rows: the operator spends
+     * less on the rows of a morsel when a scan hands it many of them at once. For another operator the pipeline of a driver
+     * takes such a batch apart, unless a {@link NativeRun} starts with it, which takes one too.
+     */
+    default boolean readsLongBatches() {
         return false;
     }
 
@@ -176,7 +325,7 @@ public interface BatchOperator extends SymbolTableSource, QuietCloseable {
     void beginOpen(SymbolTableSource input, long inputSize, BatchOpen open) throws SqlException;
 
     /** Releases the execution, preserving the primary failure and adding any cleanup failures to it. */
-    @Nullable Throwable release(@Nullable Throwable failure);
+    public @Nullable Throwable release(@Nullable Throwable failure);
 
     /**
      * Adds what the operator keeps in the open execution to {@code sink}, see {@link ExchangeEvidence}.
@@ -190,6 +339,99 @@ public interface BatchOperator extends SymbolTableSource, QuietCloseable {
      */
     default long reportedSize(long inputSize) {
         return -1;
+    }
+
+    /**
+     * As {@link #reportedSize}, for a direct COUNT, which takes {@link Long#MAX_VALUE} for any larger size.
+     */
+    default long reportedSizeForCount(long inputSize) {
+        return reportedSize(inputSize);
+    }
+
+    /**
+     * The rows the operator emits at most over an input of at most {@code inputBound} rows, or of any number when that is
+     * -1; -1 when it cannot tell. Called after {@link #beginOpen}, but for a stage of a driver, which answers before.
+     */
+    default long rowBound(long inputBound) {
+        return switch (traits().rows()) {
+            case SAME, SUBSET -> inputBound;
+            case EXPANDING, BLOCKING -> -1;
+        };
+    }
+
+    /**
+     * Appends unbuilt runtime filters produced by an owned build or sub-pipeline of this operator to {@code out}.
+     */
+    default void collectUnbuiltProducedFilters(ObjList<RuntimeFilter> out) {
+    }
+
+    /**
+     * Rows eliminated by dictionary-level filtering in this operator during the execution, or 0.
+     */
+    default long getDictionaryDroppedRows() {
+        return 0;
+    }
+
+    /**
+     * Whether a dynamic runtime filter on this operator proved empty before drivers start.
+     */
+    default boolean hasEmptyRuntimeFilter() {
+        return false;
+    }
+
+    /**
+     * Whether this operator or an owned sub-build consumes any still-unbuilt runtime filter in {@code candidates}.
+     */
+    default boolean hasUnreadyRuntimeFilter(ObjList<RuntimeFilter> candidates) {
+        return false;
+    }
+
+    /**
+     * Whether this operator is a dynamic runtime filter stage.
+     */
+    default boolean isDynamicFilter() {
+        return false;
+    }
+
+    /**
+     * Whether this operator is a LIMIT stage that handles deferred row errors.
+     */
+    default boolean isLimit() {
+        return false;
+    }
+
+    /**
+     * Whether this operator is eligible for the single-frame fast path when it does not wait at open.
+     */
+    default boolean isSingleFrameStage() {
+        return false;
+    }
+
+    /**
+     * Whether this LIMIT stage keeps the last rows of its input and passes none on before the end.
+     */
+    default boolean keepsLastRows() {
+        return false;
+    }
+
+    /**
+     * Whether this operator may suspend or wait on a {@link io.questdb.mp.continuation.TaskWait.Sink} while running.
+     */
+    default boolean mayWaitDuringExecution() {
+        return waitsAtOpen() || looksUpFrames();
+    }
+
+    /**
+     * Notes the segment input's known row count for a join probe's build before preparation combines it.
+     */
+    default void noteBuildProbeSize(long inputSize) {
+    }
+
+    /**
+     * Hands a deferred row error to a LIMIT stage that keeps the last rows.
+     */
+    default void passError(AsyncQueryErrorState error) {
+        throw new UnsupportedOperationException(getClass().getName());
     }
 
     enum Progress {

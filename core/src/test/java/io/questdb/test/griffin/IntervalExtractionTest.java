@@ -27,6 +27,7 @@ package io.questdb.test.griffin;
 import io.questdb.ParanoiaState;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.TextPlanSink;
@@ -130,15 +131,29 @@ public class IntervalExtractionTest extends AbstractCairoTest {
             assertMemoryLeak(() -> {
                 execute("CREATE TABLE lp_epoch (id INT, ts " + (isNanos ? "TIMESTAMP_NS" : "TIMESTAMP") + ") TIMESTAMP(ts) PARTITION BY DAY");
                 execute("INSERT INTO lp_epoch VALUES (1, 0), (2, 1_000_000), (3, 2_000_000), (4, 3_000_000), (5, 3_000_000_000)");
-                assertEpochScan("ts = 0 OR ts = 1000000 OR ts = 2000000", isNanos, points(isNanos, 0, 1_000_000, 2_000_000), 1, 2, 3);
-                assertEpochScan("ts = 3000000000 OR 1000000 = ts", isNanos, points(isNanos, 1_000_000, 3_000_000_000L), 2, 5);
-                assertEpochScan("ts = 2::BYTE OR ts = 2000000::LONG OR ts = 7::SHORT", isNanos, points(isNanos, 2, 7, 2_000_000), 3);
-                assertEpochScan("ts IN (0, 3000000000)", isNanos, points(isNanos, 0, 3_000_000_000L), 1, 5);
-                assertEpochScan("ts IN (1000000) OR ts = 0", isNanos, points(isNanos, 0, 1_000_000), 1, 2);
-                assertEpochScan("ts = NULL OR ts = 1000000", isNanos, "(\"MIN\",\"MIN\")," + points(isNanos, 1_000_000), 2);
-                assertEpochScan("ts > 2000000", isNanos, "(\"" + epoch(2_000_001, isNanos) + "\",\"MAX\")", 4, 5);
+                assertEpochScan("ts = 0 OR ts = 1000000 OR ts = 2000000", isNanos, points(isNanos, 0, 1_000_000, 2_000_000),
+                        isNanos ? "1970-01-01T00:00:00Z, 1970-01-01T00:00:00.001Z, 1970-01-01T00:00:00.002Z"
+                                : "1970-01-01T00:00:00Z, 1970-01-01T00:00:01Z, 1970-01-01T00:00:02Z", 1, 2, 3);
+                assertEpochScan("ts = 3000000000 OR 1000000 = ts", isNanos, points(isNanos, 1_000_000, 3_000_000_000L),
+                        isNanos ? "1970-01-01T00:00:00.001Z, 1970-01-01T00:00:03Z"
+                                : "1970-01-01T00:00:01Z, 1970-01-01T00:50:00Z", 2, 5);
+                assertEpochScan("ts = 2::BYTE OR ts = 2000000::LONG OR ts = 7::SHORT", isNanos, points(isNanos, 2, 7, 2_000_000),
+                        isNanos ? "1970-01-01T00:00:00.000000002Z, 1970-01-01T00:00:00.000000007Z, 1970-01-01T00:00:00.002Z"
+                                : "1970-01-01T00:00:00.000002Z, 1970-01-01T00:00:00.000007Z, 1970-01-01T00:00:02Z", 3);
+                assertEpochScan("ts IN (0, 3000000000)", isNanos, points(isNanos, 0, 3_000_000_000L),
+                        isNanos ? "1970-01-01T00:00:00Z, 1970-01-01T00:00:03Z"
+                                : "1970-01-01T00:00:00Z, 1970-01-01T00:50:00Z", 1, 5);
+                assertEpochScan("ts IN (1000000) OR ts = 0", isNanos, points(isNanos, 0, 1_000_000),
+                        isNanos ? "1970-01-01T00:00:00Z, 1970-01-01T00:00:00.001Z"
+                                : "1970-01-01T00:00:00Z, 1970-01-01T00:00:01Z", 1, 2);
+                assertEpochScan("ts = NULL OR ts = 1000000", isNanos, "(\"MIN\",\"MIN\")," + points(isNanos, 1_000_000),
+                        isNanos ? "null, 1970-01-01T00:00:00.001Z" : "null, 1970-01-01T00:00:01Z", 2);
+                assertEpochScan("ts > 2000000", isNanos, "(\"" + epoch(2_000_001, isNanos) + "\",\"MAX\")",
+                        isNanos ? "[1970-01-01T00:00:00.002000001Z, +inf)" : "[1970-01-01T00:00:02.000001Z, +inf)", 4, 5);
                 assertEpochScan("ts BETWEEN 1000000 AND 3000000000", isNanos,
-                        "(\"" + epoch(1_000_000, isNanos) + "\",\"" + epoch(3_000_000_000L, isNanos) + "\")", 2, 3, 4, 5);
+                        "(\"" + epoch(1_000_000, isNanos) + "\",\"" + epoch(3_000_000_000L, isNanos) + "\")",
+                        isNanos ? "[1970-01-01T00:00:00.001Z, 1970-01-01T00:00:03.000000001Z)"
+                                : "[1970-01-01T00:00:01Z, 1970-01-01T00:50:00.000001Z)", 2, 3, 4, 5);
                 execute("DROP TABLE lp_epoch");
             });
         }
@@ -271,6 +286,12 @@ public class IntervalExtractionTest extends AbstractCairoTest {
                         "(\"MIN\",\"2020-01-02T00:00:00." + fraction + "1Z\")",
                         "(\"MIN\",\"2020-01-02T00:00:00." + fraction + "0Z\")"
                 };
+                final String[] batchIntervals = {
+                        "[2020-01-02T00:00:00." + fraction + "1Z, +inf)",
+                        "[2020-01-02T00:00:00." + fraction + "2Z, +inf)",
+                        "[-inf, 2020-01-02T00:00:00." + fraction + "2Z)",
+                        "[-inf, 2020-01-02T00:00:00." + fraction + "1Z)"
+                };
                 final String[] expectedIds = {"4 5", "5", "1 2 3 4", "1 2 3"};
                 for (int i = 0; i < predicates.length; i++) {
                     assertQuery("SELECT ts,id FROM lp_interval WHERE " + predicates[i])
@@ -281,6 +302,19 @@ public class IntervalExtractionTest extends AbstractCairoTest {
                                         Row forward scan
                                         Interval forward scan on: lp_interval
                                           intervals: [""" + intervals[i / 2] + "]\n")
+                            .withBatchPlan("""
+                                    ----------------------------------------------
+                                    | Id | Operation     | Table       | Workers |
+                                    ----------------------------------------------
+                                    |* 0 | Interval Scan | lp_interval |       1 |
+                                    ----------------------------------------------
+
+                                      0 - intervals: ts in\s""" + batchIntervals[i / 2] + """
+
+
+                                    Note
+                                      - output ordered by ts
+                                    """)
                             .returns(rows("ts\tid", isNanos, expectedIds[i / 2]));
                 }
                 assertQuery("SELECT ts,id FROM lp_interval WHERE NOT (ts < NULL)")
@@ -292,6 +326,8 @@ public class IntervalExtractionTest extends AbstractCairoTest {
                         .timestamp("ts")
                         .withPlanContaining("Interval forward scan on: lp_interval")
                         .withPlanNotContaining("Filter")
+                        .withBatchPlanContaining("Interval Scan", "intervals: ts in [2020-01-02T00:00:00." + fraction + "1Z,")
+                        .withBatchPlanNotContaining("filter:")
                         .returns(rows("ts\tid", isNanos, "4 5"));
                 execute("DROP TABLE lp_interval");
             });
@@ -588,7 +624,10 @@ public class IntervalExtractionTest extends AbstractCairoTest {
                     """);
             final String sql = "SELECT id FROM u WHERE ts = $1 OR ts IN '1970-01-[01,03]T00:00:00.000000001;1s' ORDER BY id";
             bindVariableService.setTimestamp(0, 0);
-            assertQuery(sql).noLeakCheck().assertsPlanContaining("Interval forward scan on: u");
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .withBatchPlanContaining("Sort", "Interval Scan", "intervals: (ts = $1 OR ts IN ('1970-01-[01,03]T00:00:00.000000001;1s'))")
+                    .assertsPlanContaining("Interval forward scan on: u");
             // each range holds the microseconds 1 to 1_000_000 of its day: ceil(1 ns / 1000) and floor(1 s / 1000)
             final String staticIds = "1\n2\n3\n4\n5\n9\n10\n11\n";
             final long[] bounds = {0, 1, 1_000_000, 172_800_500_000L, Numbers.LONG_NULL, Long.MIN_VALUE + 1, Long.MAX_VALUE, 0};
@@ -919,7 +958,11 @@ public class IntervalExtractionTest extends AbstractCairoTest {
                         true,
                         "Async JIT Filter workers: 1 > PageFrame > Row forward scan > Interval forward scan on: lp_interval"
                 );
-                TestUtils.assertEquals("filter: id in [3,4,6]", filterLine(actual));
+                // BATCH formats IN lists in uppercase parentheses while LEGACY uses lowercase brackets.
+                TestUtils.assertEquals(
+                        sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH ? "filter: id IN (3, 4, 6)" : "filter: id in [3,4,6]",
+                        filterLine(actual)
+                );
                 assertRowsOnly(actual, rows("ts\tid", false, "3 4"));
             }
         });
@@ -988,26 +1031,30 @@ public class IntervalExtractionTest extends AbstractCairoTest {
                     2\t2024-01-01T11:00:00.000000Z
                     3\t2024-01-01T12:00:00.000000Z
                     """;
-            assertUnion("p_m", finer + " OR ts IN '2024-01-01T12'", hour, row3);
-            assertUnion("p_m", "ts IN '2024-01-01T12' OR " + finer, hour, row3);
-            assertUnion("p_m", finer + " OR ts = '2024-01-01T12:00:00Z'", point, row3);
-            assertUnion("p_m", "ts IN '2024-01-01' AND (" + finer + " OR ts IN '2024-01-01T12')", hour, row3);
-            assertUnion("p_m", finer + " OR ts IN '2024-01-01T11:00:00.0000001Z' OR ts IN '2024-01-01T12'", hour, row3);
+            final String batchHour = "ts in [2024-01-01T12:00:00Z, 2024-01-01T13:00:00Z)";
+            final String batchPoint = "ts in 2024-01-01T12:00:00Z";
+            final String batchDay = "ts in [2024-01-01, 2024-01-02)";
+            assertUnion("p_m", finer + " OR ts IN '2024-01-01T12'", hour, batchHour, row3);
+            assertUnion("p_m", "ts IN '2024-01-01T12' OR " + finer, hour, batchHour, row3);
+            assertUnion("p_m", finer + " OR ts = '2024-01-01T12:00:00Z'", point, batchPoint, row3);
+            assertUnion("p_m", "ts IN '2024-01-01' AND (" + finer + " OR ts IN '2024-01-01T12')", hour, batchHour, row3);
+            assertUnion("p_m", finer + " OR ts IN '2024-01-01T11:00:00.0000001Z' OR ts IN '2024-01-01T12'", hour, batchHour, row3);
             assertUnion("p_m", "ts IN '2024-01-01T11' OR " + finer + " OR ts IN '2024-01-01T12'",
-                    "[(\"2024-01-01T11:00:00.000000Z\",\"2024-01-01T11:59:59.999999Z\")," + hour.substring(1), """
+                    "[(\"2024-01-01T11:00:00.000000Z\",\"2024-01-01T11:59:59.999999Z\")," + hour.substring(1),
+                    "ts in [2024-01-01T11:00:00Z, 2024-01-01T12:00:00Z), [2024-01-01T12:00:00Z, 2024-01-01T13:00:00Z)", """
                             k\tts
                             2\t2024-01-01T11:00:00.000000Z
                             3\t2024-01-01T12:00:00.000000Z
                             """);
-            assertUnion("p_m", finer + " OR ts = (SELECT ts FROM p_m WHERE k = 3)", point, row3);
-            assertUnion("p_m", "ts IN '2024-01-02#Mon' OR ts IN '2024-01-01'", day, day1);
-            assertUnion("p_m", "ts IN '2024-01-01' OR ts IN '2024-01-02#Mon'", day, day1);
-            assertUnion("p_m", "ts IN ('2024-01-01T12:00:00.000000Z', '2024-01-02#Mon')", point, row3);
+            assertUnion("p_m", finer + " OR ts = (SELECT ts FROM p_m WHERE k = 3)", point, "ts = (subquery #1)", row3);
+            assertUnion("p_m", "ts IN '2024-01-02#Mon' OR ts IN '2024-01-01'", day, batchDay, day1);
+            assertUnion("p_m", "ts IN '2024-01-01' OR ts IN '2024-01-02#Mon'", day, batchDay, day1);
+            assertUnion("p_m", "ts IN ('2024-01-01T12:00:00.000000Z', '2024-01-02#Mon')", point, batchPoint, row3);
             bindVariableService.clear();
             bindVariableService.setTimestamp(0, 1_704_110_400_000_000L);
-            assertUnion("p_m", finer + " OR ts = $1", point, row3);
+            assertUnion("p_m", finer + " OR ts = $1", point, "ts = $1", row3);
             bindVariableService.setTimestamp(0, Numbers.LONG_NULL);
-            assertUnion("p_m", finer + " OR ts = $1", "[]", "k\tts\n");
+            assertUnion("p_m", finer + " OR ts = $1", "[]", "ts = $1", "k\tts\n");
             bindVariableService.clear();
             assertEmptyUnion("p_m", finer + " OR ts IN '2024-01-02#Mon'");
             assertEmptyUnion("p_m", "ts IN '2024-01-02#Mon' OR " + finer + " OR ts IN '2024-01-01T11:00:00.0000001Z'");
@@ -1024,16 +1071,16 @@ public class IntervalExtractionTest extends AbstractCairoTest {
             final String nanoDay = "[(\"2024-01-01T00:00:00.000000000Z\",\"2024-01-01T23:59:59.999999999Z\")]";
             final String nanoPoint = "[(\"2024-01-01T12:00:00.000000000Z\",\"2024-01-01T12:00:00.000000000Z\")]";
             final String nanoRow3 = "k\tts\n3\t2024-01-01T12:00:00.000000000Z\n";
-            assertUnion("p_n", "ts IN '2024-01-02#Mon' OR ts IN '2024-01-01'", nanoDay, """
+            assertUnion("p_n", "ts IN '2024-01-02#Mon' OR ts IN '2024-01-01'", nanoDay, batchDay, """
                     k\tts
                     1\t2024-01-01T10:00:00.000000000Z
                     2\t2024-01-01T11:00:00.000000000Z
                     3\t2024-01-01T12:00:00.000000000Z
                     """);
-            assertUnion("p_n", "ts IN ('2024-01-01T12:00:00.000000000Z', '2024-01-02#Mon')", nanoPoint, nanoRow3);
-            assertUnion("p_n", "ts IN '2024-01-02#Mon' OR ts = (SELECT ts FROM p_n WHERE k = 3)", nanoPoint, nanoRow3);
+            assertUnion("p_n", "ts IN ('2024-01-01T12:00:00.000000000Z', '2024-01-02#Mon')", nanoPoint, batchPoint, nanoRow3);
+            assertUnion("p_n", "ts IN '2024-01-02#Mon' OR ts = (SELECT ts FROM p_n WHERE k = 3)", nanoPoint, "ts = (subquery #1)", nanoRow3);
             bindVariableService.setTimestampNano(0, 1_704_110_400_000_000_000L);
-            assertUnion("p_n", "ts IN '2024-01-02#Mon' OR ts = $1", nanoPoint, nanoRow3);
+            assertUnion("p_n", "ts IN '2024-01-02#Mon' OR ts = $1", nanoPoint, "ts = $1", nanoRow3);
             bindVariableService.clear();
             assertEmptyUnion("p_n", "ts IN '2024-01-02#Mon' OR ts IN '2024-01-03#Mon'");
         });
@@ -1246,7 +1293,7 @@ public class IntervalExtractionTest extends AbstractCairoTest {
         return sink.toString();
     }
 
-    private void assertEpochScan(String predicate, boolean isNanos, String intervals, long... ids) throws Exception {
+    private void assertEpochScan(String predicate, boolean isNanos, String intervals, String batchIntervals, long... ids) throws Exception {
         final long[] values = {0, 1_000_000, 2_000_000, 3_000_000, 3_000_000_000L};
         final StringBuilder expected = new StringBuilder("id\tts\n");
         for (long id : ids) {
@@ -1260,6 +1307,19 @@ public class IntervalExtractionTest extends AbstractCairoTest {
                             Row forward scan
                             Interval forward scan on: lp_epoch
                               intervals: [""" + intervals + "]\n")
+                .withBatchPlan("""
+                        -------------------------------------------
+                        | Id | Operation     | Table    | Workers |
+                        -------------------------------------------
+                        |* 0 | Interval Scan | lp_epoch |       1 |
+                        -------------------------------------------
+
+                          0 - intervals: ts in\s""" + batchIntervals + """
+
+
+                        Note
+                          - output ordered by ts
+                        """)
                 .returns(expected);
     }
 
@@ -1268,10 +1328,18 @@ public class IntervalExtractionTest extends AbstractCairoTest {
                 .noLeakCheck()
                 .timestamp("ts")
                 .withPlan("Empty table\n")
+                .withBatchPlan("-------------------------------------\n"
+                        + "| Id | Operation  | Table | Workers |\n"
+                        + "-------------------------------------\n"
+                        + "|  0 | Empty Scan | " + table + "   |       1 |\n"
+                        + "-------------------------------------\n"
+                        + "\n"
+                        + "Note\n"
+                        + "  - output ordered by ts\n")
                 .returns("k\tts\n");
     }
 
-    private void assertUnion(String table, String predicate, String intervals, String expected) throws Exception {
+    private void assertUnion(String table, String predicate, String intervals, String batchIntervals, String expected) throws Exception {
         assertQuery("SELECT * FROM " + table + " WHERE " + predicate)
                 .noLeakCheck()
                 .timestamp("ts")
@@ -1279,6 +1347,7 @@ public class IntervalExtractionTest extends AbstractCairoTest {
                         PageFrame
                             Row forward scan
                             Interval forward scan on:\s""" + table + "\n      intervals: " + intervals + "\n")
+                .withBatchPlanContaining("Interval Scan", "intervals: " + batchIntervals)
                 .returns(expected);
     }
 
@@ -1301,7 +1370,10 @@ public class IntervalExtractionTest extends AbstractCairoTest {
     private void assertResidual(String sql, String filter, String shape, String expected) throws Exception {
         try (RecordCursorFactory factory = select(sql)) {
             assertPlan(factory, "Interval forward scan", true, shape);
-            TestUtils.assertEquals(filter, filterLine(factory));
+            // BATCH renders filter predicates inline inside Scan operators rather than LEGACY Filter wrapper lines.
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                TestUtils.assertEquals(filter, filterLine(factory));
+            }
             assertRowsOnly(factory, expected);
         }
     }
@@ -1327,11 +1399,32 @@ public class IntervalExtractionTest extends AbstractCairoTest {
     }
 
     private void assertPlan(RecordCursorFactory factory, String scan, boolean residual, String shape) {
-        TestUtils.assertEquals(shape, PlanShape.of(factory, sqlExecutionContext));
         final TextPlanSink plan = new TextPlanSink();
         plan.of(factory, sqlExecutionContext);
-        TestUtils.assertContains(plan.getSink(), scan);
         final String text = plan.getSink().toString();
+        // BATCH emits Empty Scan / Interval Scan / Table Scan instead of LEGACY Empty table / Interval forward scan / Frame forward scan.
+        if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+            if ("Empty table".equals(scan)) {
+                TestUtils.assertContains(text, "Empty Scan");
+            } else if ("Interval forward scan".equals(scan)) {
+                // BATCH folds contradictory literal intervals straight into Empty Scan.
+                Assert.assertTrue(text, text.contains("Interval Scan") || text.contains("Empty Scan"));
+                Assert.assertFalse(text, text.contains("order: ts desc"));
+            } else if ("Interval backward scan".equals(scan)) {
+                TestUtils.assertContains(text, "Interval Scan");
+                TestUtils.assertContains(text, "order: ts desc");
+            } else if (scan.startsWith("Frame")) {
+                Assert.assertFalse(text, text.contains("Interval Scan"));
+            }
+            if (residual) {
+                TestUtils.assertContains(text, "filter:");
+            } else {
+                Assert.assertFalse(text, text.contains("filter:"));
+            }
+            return;
+        }
+        TestUtils.assertEquals(shape, PlanShape.of(factory, sqlExecutionContext));
+        TestUtils.assertContains(plan.getSink(), scan);
         if ("Empty table".equals(scan)) {
             Assert.assertEquals(scan, text);
         }

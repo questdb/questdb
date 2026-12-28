@@ -53,13 +53,13 @@ import io.questdb.griffin.plan.logical.ReadPlan;
 import io.questdb.griffin.plan.logical.SampleByPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.SetOperationPlan;
+import io.questdb.griffin.plan.logical.SharedReadPlan;
 import io.questdb.griffin.plan.logical.SortPlan;
 import io.questdb.griffin.plan.logical.SourceReadPlan;
 import io.questdb.griffin.plan.logical.UnnestSpec;
 import io.questdb.griffin.plan.logical.WindowJoinPlan;
 import io.questdb.griffin.plan.logical.WindowJoinStep;
 import io.questdb.griffin.plan.logical.WindowPlan;
-import io.questdb.griffin.plan.logical.WindowSpec;
 import io.questdb.std.IntIntHashMap;
 import io.questdb.std.IntList;
 import io.questdb.std.Mutable;
@@ -232,6 +232,7 @@ final class LogicalPlanCopier implements PlanExpressionVisitor, Mutable {
         final HorizonJoinPlan clone = planNodes.horizonJoinPlans.next().of(horizon.getMaster(), horizon.getMasterAlias(),
                 horizon.getHorizonAlias(), horizon.getPosition());
         clone.setConsumer(horizon.getConsumer());
+        clone.setNarrowed(horizon.isNarrowed());
         clone.getOffsets().addAll(horizon.getOffsets());
         clone.getOffsetValues().addAll(horizon.getOffsetValues());
         for (int i = 0, n = horizon.getSlaves().size(); i < n; i++) {
@@ -260,7 +261,13 @@ final class LogicalPlanCopier implements PlanExpressionVisitor, Mutable {
         clone.setExplicitTimestamp(join.hasExplicitTimestamp());
         clone.setDomainCrossed(join.isDomainCrossed());
         clone.setLeadingCrossJoinFixed(join.isLeadingCrossJoinFixed());
+        clone.setNarrowed(join.isNarrowed());
         clone.setOrderHinted(join.isOrderHinted());
+        clone.setRuntimeFilterHint(join.getRuntimeFilterHint());
+        for (int i = 0, n = join.getNestedGroups().size(); i < n; i++) {
+            clone.getNestedGroups().add(copiedInputs.getQuick(originalInputs.indexOf(join.getNestedGroups().getQuick(i))));
+        }
+        context.getPlanHints().copyTarget(join, clone);
         return clone;
     }
 
@@ -281,10 +288,14 @@ final class LogicalPlanCopier implements PlanExpressionVisitor, Mutable {
         clone.setMasterNullingReduced(input.isMasterNullingReduced());
         clone.setReducedJoinType(input.getReducedJoinType());
         clone.setSubquery(input.isSubquery());
+        clone.setWindowHinted(input.isWindowHinted());
+        clone.setGroupByPlaced(input.isGroupByPlaced());
+        clone.setHintedBuildSide(input.getHintedBuildSide());
         clone.setKeyFilter(input.getKeyFilter());
         clone.setNullExtension(input.getNullExtension());
         clone.setOnResidual(input.getOnResidual());
         clone.setPostJoinFilter(input.getPostJoinFilter());
+        clone.setQbName(input.getQbName());
         clone.setToleranceInterval(input.getToleranceInterval());
         originalInputs.add(input);
         copiedInputs.add(clone);
@@ -316,6 +327,11 @@ final class LogicalPlanCopier implements PlanExpressionVisitor, Mutable {
                 copiedReads.add(readClone);
                 yield readClone;
             }
+            case SharedReadPlan read -> {
+                final SharedReadPlan readClone = planNodes.sharedReads.next().of(read.getTarget(), read.getPosition());
+                readClone.getTargetColumnIds().addAll(read.getTargetColumnIds());
+                yield readClone;
+            }
             case SourceReadPlan read -> {
                 final SourceReadPlan readClone = context.nextSourceRead(read.getSource(), read.getPosition());
                 readClone.getTargetColumnIds().addAll(read.getTargetColumnIds());
@@ -340,6 +356,7 @@ final class LogicalPlanCopier implements PlanExpressionVisitor, Mutable {
                 operationClone.setCastRequired(operation.isCastRequired());
                 operationClone.getSymbolColumns().addAll(operation.getSymbolColumns());
                 operationClone.setRequestedOrder(operation.getRequestedOrderColumnId(), operation.getRequestedOrderDirection());
+                operationClone.setRuntimeFilterHint(operation.getRuntimeFilterHint());
                 yield operationClone;
             }
             case SortPlan sort -> cloneSort(sort);
@@ -391,6 +408,8 @@ final class LogicalPlanCopier implements PlanExpressionVisitor, Mutable {
             clone.markExpiringRead();
         }
         clone.setHints(scan.getHints());
+        clone.setBindingAlias(scan.getBindingAlias());
+        clone.setQbName(scan.getQbName());
         if (scan.isSequencedUpdate()) {
             clone.markSequencedUpdate();
         }
@@ -450,14 +469,7 @@ final class LogicalPlanCopier implements PlanExpressionVisitor, Mutable {
         final WindowPlan clone = planNodes.windowPlans.next().of(window.getChild(), window.getPosition());
         clone.getFunctions().addAll(window.getFunctions());
         for (int i = 0, n = window.getSpecs().size(); i < n; i++) {
-            final WindowSpec spec = window.getSpecs().getQuick(i);
-            final WindowSpec specClone = planNodes.windowSpecs.next().ofFrame(spec);
-            specClone.getPartitionBy().addAll(spec.getPartitionBy());
-            specClone.getOrderByColumnIds().addAll(spec.getOrderByColumnIds());
-            specClone.getOrderByDirections().addAll(spec.getOrderByDirections());
-            specClone.getOrderByNames().addAll(spec.getOrderByNames());
-            specClone.getOrderByPositions().addAll(spec.getOrderByPositions());
-            clone.getSpecs().add(specClone);
+            clone.getSpecs().add(planNodes.windowSpecs.next().of(window.getSpecs().getQuick(i)));
         }
         clone.getFunctionColumnIds().addAll(window.getFunctionColumnIds());
         clone.getQueryOrder().copyFrom(window.getQueryOrder());
@@ -528,7 +540,7 @@ final class LogicalPlanCopier implements PlanExpressionVisitor, Mutable {
 
     /**
      * A source read of every output column of the input, under the ids {@link #assignTreeColumnIds} gave them and
-     * names of their own, see {@link OptimiserContext#uniqueSourceReadNames}.
+     * names of their own, see {@link OptimiserContext#uniqueReadNames}.
      */
     private SourceReadPlan readInput(JoinInput input) throws SqlException {
         context.recordCopiedNode(copyPosition);
@@ -537,7 +549,7 @@ final class LogicalPlanCopier implements PlanExpressionVisitor, Mutable {
         for (int i = 0, n = output.getColumnCount(); i < n; i++) {
             read.addColumn(remapColumnId(output.getColumnId(i), columnIds), i, output.isVisible(i));
         }
-        context.uniqueSourceReadNames(read);
+        context.uniqueReadNames(read);
         return read;
     }
 

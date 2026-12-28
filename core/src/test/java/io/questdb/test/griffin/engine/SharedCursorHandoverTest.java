@@ -46,6 +46,7 @@ import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.SharedCursorHandover;
@@ -68,6 +69,7 @@ import io.questdb.std.Unsafe;
 import io.questdb.test.AbstractCairoTest;
 import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
+import org.junit.Before;
 import org.junit.Test;
 
 import java.util.function.Consumer;
@@ -87,6 +89,14 @@ import java.util.function.Consumer;
  * base open failures, and factory teardown when shared/primary cursors are leaked.
  */
 public class SharedCursorHandoverTest extends AbstractCairoTest {
+
+    @Override
+    @Before
+    public void setUp() {
+        super.setUp();
+        // Directly instantiates legacy shared-cursor factories over PageFrameCursor base scans.
+        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+    }
 
     @Test
     public void testAsyncGroupByLeakedSharedCursorFreedOnFactoryClose() throws Exception {

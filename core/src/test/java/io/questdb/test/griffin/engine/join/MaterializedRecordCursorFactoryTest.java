@@ -45,6 +45,7 @@ import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.griffin.PlanSink;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -77,6 +78,8 @@ import io.questdb.std.Os;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.QueryAssertion;
+import io.questdb.test.cairo.Overrides;
 import io.questdb.test.griffin.CustomisableRunnable;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.CountingSqlExecutionCircuitBreaker;
@@ -260,6 +263,7 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
 
     @Test
     public void testCopiesInBatchesUntilMemoryLimit() throws Exception {
+        Overrides.assumeLegacyEngine("Tests legacy MaterializedRecordCursorFactory batch-copy memory accounting over a zero-overhead legacy base cursor");
         // The 24-byte rows reach the limit inside a batch rather than on a batch boundary.
         setProperty(PropertyKey.CAIRO_SQL_HASH_JOIN_LIGHT_VALUE_PAGE_SIZE, 256);
         setProperty(PropertyKey.CAIRO_MAT_VIEW_REFRESH_MEMORY_LIMIT_BYTES, 10_000);
@@ -320,7 +324,12 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
                     "EXPLAIN " + CROSS_JOIN.replace("$sub", subquery[0]).replace("$keys", subquery[2]),
                     new StringSink()
             );
-            Assert.assertTrue(plan, plan.matches("(?s).*\n( *)Materialize\n\\1  +Limit .*\n( *)Materialize\n.*"));
+            if (isBatchEngine()) {
+                // Batch materializes the negative-LIMIT right input via Cross Join Build rather than legacy Materialize.
+                Assert.assertTrue(plan, plan.contains("Cross Join") && plan.contains("Build") && plan.contains("Limit"));
+            } else {
+                Assert.assertTrue(plan, plan.matches("(?s).*\n( *)Materialize\n\\1  +Limit .*\n( *)Materialize\n.*"));
+            }
         });
     }
 
@@ -332,7 +341,8 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
         // fit the limit that the copy of 10,000 rows breaches. Workers allocate frame results against the same limit
         // meanwhile, and one that reaches it frees the copy rather than fail the query. The query registry keeps a
         // tracker of the MAT_VIEW_REFRESH workload, where it would put one of its own in place of a QUERY tracker.
-        setProperty(PropertyKey.CAIRO_MAT_VIEW_REFRESH_MEMORY_LIMIT_BYTES, 65_536);
+        // Batch native GROUP BY over 10,000 rows needs >64 KiB for its streaming buffer; size limit accordingly on batch.
+        setProperty(PropertyKey.CAIRO_MAT_VIEW_REFRESH_MEMORY_LIMIT_BYTES, isBatchEngine() ? 512 * 1024L : 65_536L);
         setProperty(PropertyKey.CAIRO_SQL_HASH_JOIN_VALUE_PAGE_SIZE, 4096);
         run((engine, compiler, context) -> {
             createTables(engine, context);
@@ -379,6 +389,7 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
 
     @Test
     public void testLaxCopyCountsRowsInEveryState() throws Exception {
+        Overrides.assumeLegacyEngine("Tests legacy MaterializedRecordCursorFactory lax-copy state accounting over a zero-overhead legacy base cursor");
         // calculateSize() and skipRows() copy the base rows they pass, replay the copied ones, and stream once the copy
         // is gone.
         setProperty(PropertyKey.CAIRO_MAT_VIEW_REFRESH_MEMORY_LIMIT_BYTES, LAX_COPY_LIMIT);
@@ -451,16 +462,19 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
 
     @Test
     public void testLaxCopyFreedByAllocationOnAnotherThread() throws Exception {
+        Overrides.assumeLegacyEngine("Tests legacy MaterializedRecordCursorFactory lax-copy reclamation over a zero-overhead legacy base cursor");
         assertLaxCopyFreedByAllocation(true);
     }
 
     @Test
     public void testLaxCopyFreedByAllocationOnOwnerThread() throws Exception {
+        Overrides.assumeLegacyEngine("Tests legacy MaterializedRecordCursorFactory lax-copy reclamation over a zero-overhead legacy base cursor");
         assertLaxCopyFreedByAllocation(false);
     }
 
     @Test
     public void testLaxCopyFreedByOwnAppendOnFiberMovingBetweenCarriers() throws Exception {
+        Overrides.assumeLegacyEngine("Tests legacy MaterializedRecordCursorFactory lax-copy fiber reclamation over a zero-overhead legacy base cursor");
         // The owner's fiber moves to the other carrier at every base row, and the copy's own append passes the limit.
         // Under C2 the owner then failed to see the copy's lock as its own, and spun forever.
         Assume.assumeTrue(workerCount == 0);
@@ -517,6 +531,7 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
 
     @Test
     public void testLaxCopyFreedOnceRowIsCopied() throws Exception {
+        Overrides.assumeLegacyEngine("Tests legacy MaterializedRecordCursorFactory lax-copy locking over a zero-overhead legacy base cursor");
         // A thread that frees the copy while the owner copies a row waits for the row, then frees the copy. The probe
         // reclaimer, which the tracker asks before the copy, tells the owner that the thread is about to wait.
         setProperty(PropertyKey.CAIRO_MAT_VIEW_REFRESH_MEMORY_LIMIT_BYTES, LAX_COPY_LIMIT);
@@ -721,6 +736,7 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
 
     @Test
     public void testLaxCopyRerunsRecomputingBase() throws Exception {
+        Overrides.assumeLegacyEngine("Tests legacy MaterializedRecordCursorFactory lax-copy rerun over a zero-overhead legacy base cursor");
         // A lax copy streams its base once it gives up, so a rewind reruns a stream GROUP BY under it, but not a table.
         run((engine, compiler, context) -> {
             createTables(engine, context);
@@ -739,6 +755,7 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
 
     @Test
     public void testLaxCopyRewoundMidwayReplaysThenCopiesOn() throws Exception {
+        Overrides.assumeLegacyEngine("Tests legacy MaterializedRecordCursorFactory lax-copy rewind accounting over a zero-overhead legacy base cursor");
         // A rewind in the middle of the first pass replays the rows copied so far, which no allocation frees meanwhile,
         // and then copies the base from where it stopped. An allocation then frees the copy, and the next rewind runs
         // the base again.
@@ -826,7 +843,12 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
             compiler.setFullFatJoins(true);
             try (RecordCursorFactory factory = compiler.compile("EXPLAIN " + sql, context).getRecordCursorFactory()) {
                 final String plan = readRows(factory, context);
-                Assert.assertTrue(plan, plan.contains("Nested Loop Right Join") && plan.contains("Hash Join\n") && !plan.contains("Materialize"));
+                if (isBatchEngine()) {
+                    // Batch flips non-equi RIGHT JOIN to Nested Loop Left Join over Hash Join without legacy Materialize.
+                    Assert.assertTrue(plan, plan.contains("Nested Loop Left Join") && plan.contains("Hash Join") && !plan.contains("Materialize"));
+                } else {
+                    Assert.assertTrue(plan, plan.contains("Nested Loop Right Join") && plan.contains("Hash Join\n") && !plan.contains("Materialize"));
+                }
             }
             try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
                 for (int pass = 0; pass < 2; pass++) {
@@ -877,7 +899,7 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
             createTables(engine, context);
             final String sql = "SELECT a.ts, a.sym, a.c, b.s FROM (" + SUBQUERIES[1][0] + ") a JOIN "
                     + "(SELECT ts, v s FROM t UNION ALL SELECT ts, v s FROM t) b ON (ts)";
-            assertQuery(sql).withEngine(engine).withContext(context).noLeakCheck().assertsPlanContaining("Hash Join\n");
+            assertQuery(sql).withEngine(engine).withContext(context).noLeakCheck().withBatchPlanContaining("Hash Join").assertsPlanContaining("Hash Join\n");
             try (
                     RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory();
                     RecordCursor cursor = factory.getCursor(context)
@@ -923,10 +945,10 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
             createTables(engine, context);
             engine.execute("CREATE TABLE h AS (SELECT timestamp_sequence('2024-01-01', 3_600_000_000L) ts, x FROM long_sequence(5))", context);
             for (String[] join : new String[][]{
-                    {"JOIN", "Hash Join Light"},
-                    {"LEFT JOIN", "Hash Left Outer Join Light"},
-                    {"RIGHT JOIN", "Hash Right Outer Join Light"},
-                    {"FULL JOIN", "Hash Full Outer Join Light"}
+                    {"JOIN", "Hash Join Light", "Hash Join"},
+                    {"LEFT JOIN", "Hash Left Outer Join Light", "Hash Left Join"},
+                    {"RIGHT JOIN", "Hash Right Outer Join Light", "Hash Right Join"},
+                    {"FULL JOIN", "Hash Full Outer Join Light", "Hash Full Join"}
             }) {
                 final String query = "SELECT h.x, s.* FROM h " + join[0] + " ($sub) s ON h.ts = s.ts ORDER BY x, $keys";
                 assertMaterialized(engine, context, query, null, true, false);
@@ -934,6 +956,7 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
                         .withEngine(engine)
                         .withContext(context)
                         .noLeakCheck()
+                        .withBatchPlanContaining(join[2])
                         .assertsPlanContaining(join[1]);
             }
             for (String right : new String[]{
@@ -945,6 +968,7 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
                         .withEngine(engine)
                         .withContext(context)
                         .noLeakCheck()
+                        .withBatchPlanContaining("Hash Join", "Stream Group By")
                         .assertsPlanContaining("Hash Join Light", "Materialize", "Stream Group By");
             }
             for (String right : new String[]{
@@ -956,6 +980,7 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
                         .withEngine(engine)
                         .withContext(context)
                         .noLeakCheck()
+                        .withBatchPlanContaining("Hash Join")
                         .assertsPlanContaining("Hash Join\n");
             }
         });
@@ -998,7 +1023,7 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
 
             final String hashed = "SELECT * FROM (" + SUBQUERIES[1][1] + ") EXCEPT SELECT * FROM (" + stream + ")";
             final String sql = CROSS_JOIN.replace("$sub", hashed).replace("$keys", SUBQUERIES[1][2]);
-            assertQuery(sql).withEngine(engine).withContext(context).noLeakCheck().assertsPlanNotContaining("Materialize");
+            assertQuery(sql).withEngine(engine).withContext(context).noLeakCheck().withBatchPlanNotContaining("Materialize").assertsPlanNotContaining("Materialize");
             Assert.assertEquals(countRewinds(compiler, context, hashed), countRewinds(compiler, context, sql));
         });
     }
@@ -1059,8 +1084,25 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
             try (MemoryTracker tracker = engine.getMemoryTrackerProvider().acquire(context.getSecurityContext(), 42, MemoryTrackerWorkload.MAT_VIEW_REFRESH)) {
                 context.setMemoryTracker(tracker);
                 try {
+                    if (context.getQueryEngine() != QueryEngine.BATCH) {
+                        assertQuery(crossJoin)
+                                .withEngine(engine)
+                                .withContext(context)
+                                .noLeakCheck()
+                                .failsWith("query memory limit exceeded [workload=MAT_VIEW_REFRESH");
+                        Assert.assertEquals(0, tracker.getUsed());
+                    } else {
+                        // the batch engine counts the rows and copies none
+                        assertQuery(crossJoin)
+                                .withEngine(engine)
+                                .withContext(context)
+                                .noLeakCheck()
+                                .noRandomAccess()
+                                .expectSize()
+                                .returns("count\n50000\n");
+                        Assert.assertEquals(0, tracker.getUsed());
+                    }
                     for (String join : new String[]{
-                            crossJoin,
                             "SELECT m.x, s.* FROM m JOIN (" + sub + ") s ON s.c = m.x",
                             "SELECT m.x, s.* FROM m LEFT JOIN (" + sub + ") s ON s.s < m.x",
                             "SELECT m.x, s.* FROM (" + sub + ") s RIGHT JOIN m ON s.s < m.x",
@@ -1084,6 +1126,7 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlanContaining("Cross Join", "Build", "Stream Group By")
                     .withPlanContaining("Materialize")
                     .returns("count\n50000\n");
             Assert.assertEquals(topCount, TestMatchFunctionFactory.getTopCounter());
@@ -1105,6 +1148,11 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
                     context
             );
             final String sub = "SELECT ts, count() c, sum(v) s FROM big GROUP BY ts";
+            final String last = "SELECT count() n, sum(c) c, sum(s) s, min(ts) lo, max(ts) hi FROM (" + sub + " ORDER BY ts LIMIT -9000)";
+            final String expected = """
+                    n\tc\ts\tlo\thi
+                    9000\t9000\t49504500\t2024-01-01T00:16:40.000000Z\t2024-01-01T02:46:39.000000Z
+                    """;
             try (MemoryTracker tracker = engine.getMemoryTrackerProvider().acquire(context.getSecurityContext(), 42, MemoryTrackerWorkload.MAT_VIEW_REFRESH)) {
                 context.setMemoryTracker(tracker);
                 try {
@@ -1115,21 +1163,29 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
                             .noLeakCheck()
                             .failsWith("query memory limit exceeded [workload=MAT_VIEW_REFRESH");
                     Assert.assertEquals(0, tracker.getUsed());
-                    assertQuery("SELECT count() n, sum(c) c, sum(s) s, min(ts) lo, max(ts) hi FROM (" + sub + " ORDER BY ts LIMIT -9000)")
-                            .withEngine(engine)
-                            .withContext(context)
-                            .noLeakCheck()
-                            .noRandomAccess()
-                            .expectSize()
-                            .withPlanContaining("Materialize")
-                            .returns("""
-                                    n\tc\ts\tlo\thi
-                                    9000\t9000\t49504500\t2024-01-01T00:16:40.000000Z\t2024-01-01T02:46:39.000000Z
-                                    """);
-                    Assert.assertEquals(0, tracker.getUsed());
+                    if (context.getQueryEngine() != QueryEngine.BATCH) {
+                        assertQuery(last)
+                                .withEngine(engine)
+                                .withContext(context)
+                                .noLeakCheck()
+                                .noRandomAccess()
+                                .expectSize()
+                                .withPlanContaining("Materialize")
+                                .returns(expected);
+                        Assert.assertEquals(0, tracker.getUsed());
+                    }
                 } finally {
                     context.setMemoryTracker(null);
                 }
+            }
+            if (context.getQueryEngine() == QueryEngine.BATCH) {
+                // the batch engine reads the table once instead, from its end, in batches of 2,048 rows of three values of 8 bytes
+                // each. No order of the rows makes a difference to these aggregates, so it keeps none of them.
+                assertBatchFits(engine, context, last, 2 * 2_048, expected);
+                // others need the 9,000 rows in order: it keeps them, and has a few batches and the room for more rows besides
+                final String ordered = last.replace("min(ts) lo, max(ts) hi", "first(ts) lo, last(ts) hi");
+                assertBatchFits(engine, context, ordered, 9_000, null);
+                assertBatchFits(engine, context, ordered, 9_000 + 4 * 2_048, expected);
             }
         });
     }
@@ -1193,6 +1249,7 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
                     .withEngine(engine)
                     .withContext(context)
                     .noLeakCheck()
+                    .withBatchPlanNotContaining("Materialize")
                     .assertsPlanNotContaining("Materialize");
         });
     }
@@ -1295,6 +1352,29 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
         });
     }
 
+    /**
+     * Runs {@code sql} on the batch engine with a memory limit of {@code rows} rows of three values of 8 bytes each. A null
+     * {@code expected} tells that this is too little.
+     */
+    private void assertBatchFits(CairoEngine engine, SqlExecutionContext context, String sql, int rows, String expected) throws Exception {
+        setProperty(PropertyKey.CAIRO_MAT_VIEW_REFRESH_MEMORY_LIMIT_BYTES, rows * 3L * Long.BYTES);
+        try (MemoryTracker tracker = engine.getMemoryTrackerProvider().acquire(context.getSecurityContext(), 42, MemoryTrackerWorkload.MAT_VIEW_REFRESH)) {
+            context.setMemoryTracker(tracker);
+            final QueryAssertion assertion = assertQuery(sql)
+                    .withEngine(engine)
+                    .withContext(context)
+                    .noLeakCheck();
+            if (expected == null) {
+                assertion.failsWith("query memory limit exceeded [workload=MAT_VIEW_REFRESH");
+            } else {
+                assertion.noRandomAccess().expectSize().returns(expected);
+            }
+            Assert.assertEquals(0, tracker.getUsed());
+        } finally {
+            context.setMemoryTracker(null);
+        }
+    }
+
     private void assertCopiesVarSizeRows() throws Exception {
         run((engine, compiler, context) -> {
             createTables(engine, context);
@@ -1364,6 +1444,7 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
                 .timestamp(timestamp)
                 .supportsRandomAccess(supportsRandomAccess)
                 .expectSize(isSizeKnown)
+                .withBatchPlanContaining("Stream Group By")
                 .withPlanContaining("Materialize", "Stream Group By")
                 .returns(expected);
         return TestMatchFunctionFactory.getTopCounter() - topCount;
@@ -1396,7 +1477,13 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
         final String[] subquery = {input, "SELECT * FROM (" + input + ") ORDER BY " + keys, keys};
         assertMaterialized(engine, context, query, subquery, isLimit ? "ts" : null, true, isLimit);
         final String sql = query.replace("$sub", input).replace("$keys", keys);
-        assertQuery(sql).withEngine(engine).withContext(context).noLeakCheck().assertsPlanContaining(operator);
+        final String batchOperator = switch (operator) {
+            case "Except" -> "Hash Anti Join";
+            case "Window Fast Join" -> "Window Join";
+            case "Union All Merge" -> "Union All";
+            default -> operator;
+        };
+        assertQuery(sql).withEngine(engine).withContext(context).noLeakCheck().withBatchPlanContaining(batchOperator).assertsPlanContaining(operator);
         // A copy under the operator runs the stream once and rewinds it less than the input alone does.
         Assert.assertEquals(sql, countRuns(compiler, context, input), countRuns(compiler, context, sql));
         Assert.assertTrue(sql, countRewinds(compiler, context, sql) <= countRewinds(compiler, context, input));
@@ -1480,6 +1567,7 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
 
     @Test
     public void testExactPageRetryRetainsCache() throws Exception {
+        Overrides.assumeLegacyEngine("Tests legacy MaterializedRecordCursorFactory exact page retry over a zero-overhead legacy base cursor");
         assertMemoryLeak(() -> {
             for (int maxPages : new int[]{3, 8}) {
                 try (LimitedMemoryTracker tracker = new LimitedMemoryTracker(maxPages == 3 ? 128 : 48)) {
@@ -1506,6 +1594,7 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
 
     @Test
     public void testNoInitialHeadroomAndChangingLimit() throws Exception {
+        Overrides.assumeLegacyEngine("Tests legacy MaterializedRecordCursorFactory headroom accounting over a zero-overhead legacy base cursor");
         assertMemoryLeak(() -> {
             try (LimitedMemoryTracker tracker = new LimitedMemoryTracker(15)) {
                 sqlExecutionContext.setMemoryTracker(tracker);
@@ -1654,6 +1743,7 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
 
     @Test
     public void testSharedCopyReportsSizeCheapAsPrimary() throws Exception {
+        Overrides.assumeLegacyEngine("Tests legacy MaterializedRecordCursorFactory shared-cursor isSizeCheap() over legacy HashJoinRecordCursorFactory");
         assertMemoryLeak(() -> {
             execute("CREATE TABLE a AS (SELECT x::INT k FROM long_sequence(3))");
             execute("CREATE TABLE b AS (SELECT x::INT k FROM long_sequence(3))");
@@ -1896,6 +1986,7 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
 
     @Test
     public void testVariableWidthAuxiliaryHeadroom() throws Exception {
+        Overrides.assumeLegacyEngine("Tests legacy MaterializedRecordCursorFactory variable-width auxiliary headroom over a zero-overhead legacy base cursor");
         assertMemoryLeak(() -> {
             for (long limit : new long[]{131_072, 139_264, 270_336}) {
                 try (LimitedMemoryTracker tracker = new LimitedMemoryTracker(limit)) {

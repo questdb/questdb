@@ -2338,11 +2338,17 @@ public class MatViewTest extends AbstractCairoTest {
                     );""";
 
             // without the hint it does use Fast (=default)
-            assertQuery(mvWithoutHint).noLeakCheck().assertsPlanContaining("Filtered AsOf Join Fast");
+            assertQuery(mvWithoutHint).noLeakCheck()
+                    .withBatchPlanContaining("Create Materialized View", "Asof Join Frame Lookup")
+                    .assertsPlanContaining("Filtered AsOf Join Fast");
 
-            // LINEAR hint -> does NOT use Fast
-            assertQuery(mvWithLinearHint).noLeakCheck().assertsPlanContaining("AsOf Join");
-            assertQuery(mvWithLinearHint).noLeakCheck().assertsPlanNotContaining("Fast");
+            // LINEAR hint -> does NOT use Fast (BATCH always uses Asof Join Frame Lookup)
+            assertQuery(mvWithLinearHint).noLeakCheck()
+                    .withBatchPlanContaining("Create Materialized View", "Asof Join Frame Lookup")
+                    .assertsPlanContaining("AsOf Join");
+            assertQuery(mvWithLinearHint).noLeakCheck()
+                    .withBatchPlanContaining("Create Materialized View", "Asof Join Frame Lookup")
+                    .assertsPlanNotContaining("Fast");
 
             // ok, now the real data: first try the view without the hint
             execute(mvWithoutHint);
@@ -6228,8 +6234,22 @@ public class MatViewTest extends AbstractCairoTest {
                             2
                             """);
 
+            final String indexedBatchPlan = """
+                    ----------------------------------------
+                    | Id | Operation  | Table    | Workers |
+                    ----------------------------------------
+                    |* 0 | Frame Scan | price_1h |       1 |
+                    ----------------------------------------
+
+                      0 - filter: sym = 'eurusd'
+                          selectivity: at least 1 of 3 sampled rows, threshold 1/4
+
+                    Note
+                      - output ordered by ts
+                    """;
             assertQuery(sql)
                     .noLeakCheck()
+                    .withBatchPlan(indexedBatchPlan)
                     .assertsPlan("""
                             DeferredSingleSymbolFilterPageFrame
                                 Index forward scan on: sym deferred: true
@@ -6250,9 +6270,22 @@ public class MatViewTest extends AbstractCairoTest {
 
             drainQueues();
 
+            final String tableScanBatchPlan = """
+                    ----------------------------------------
+                    | Id | Operation  | Table    | Workers |
+                    ----------------------------------------
+                    |* 0 | Table Scan | price_1h |       1 |
+                    ----------------------------------------
+
+                      0 - filter: sym = 'eurusd'
+
+                    Note
+                      - output ordered by ts
+                    """;
             if (JitUtil.isJitSupported()) {
                 assertQuery(sql)
                         .noLeakCheck()
+                        .withBatchPlan(tableScanBatchPlan)
                         .assertsPlan("""
                                 Async JIT Filter workers: 1
                                   filter: sym='eurusd'
@@ -6263,6 +6296,7 @@ public class MatViewTest extends AbstractCairoTest {
             } else {
                 assertQuery(sql)
                         .noLeakCheck()
+                        .withBatchPlan(tableScanBatchPlan)
                         .assertsPlan("""
                                 Async Filter workers: 1
                                   filter: sym='eurusd'
@@ -6278,6 +6312,7 @@ public class MatViewTest extends AbstractCairoTest {
 
             assertQuery(sql)
                     .noLeakCheck()
+                    .withBatchPlan(indexedBatchPlan)
                     .assertsPlan("""
                             DeferredSingleSymbolFilterPageFrame
                                 Index forward scan on: sym deferred: true
@@ -6336,6 +6371,19 @@ public class MatViewTest extends AbstractCairoTest {
 
             assertQuery(sql)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------
+                            | Id | Operation  | Table    | Workers |
+                            ----------------------------------------
+                            |* 0 | Frame Scan | price_1h |       1 |
+                            ----------------------------------------
+
+                              0 - filter: sym = 'eurusd'
+                                  selectivity: at least 1 of 3 sampled rows, threshold 1/4
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             DeferredSingleSymbolFilterPageFrame
                                 Index forward scan on: sym deferred: true
@@ -12707,6 +12755,7 @@ public class MatViewTest extends AbstractCairoTest {
             // the sub-query stays on the SAMPLE BY cursor path
             assertQuery(viewSql)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Stream Group By", "Sample By")
                     .assertsPlanContaining("Sample By\n");
             assertQuery("SELECT view_name, base_table_name, view_status, invalidation_reason FROM materialized_views")
                     .noRandomAccess()

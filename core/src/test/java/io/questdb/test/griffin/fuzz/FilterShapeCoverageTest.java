@@ -59,6 +59,12 @@ import org.junit.Assert;
 import org.junit.Test;
 
 import java.util.Arrays;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeSet;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -368,6 +374,57 @@ public class FilterShapeCoverageTest {
                         + FACTORY_SWEEP_RUNS + " runs, want at least " + MIN_SAME_TYPE_PAIR_TABLES,
                 pairs[1] >= MIN_SAME_TYPE_PAIR_TABLES
         );
+    }
+
+    @Test
+    public void testFactoryEncodesColumnsOfParquetPartitionsWithDictionaries() throws SqlException {
+        // A filter of the batch engine reads the dictionaries of Parquet columns, which most types have only when their
+        // column asks for them. Every type that can have one must get it in some table, on one sibling and not on the
+        // other, before the partitions go to Parquet.
+        final Pattern statement = Pattern.compile("ALTER TABLE (\\S+) ALTER COLUMN (\\S+) SET PARQUET\\(RLE_DICTIONARY\\)");
+        final Rnd rnd = new Rnd(0x5eed, 0xd1c7);
+        final ObjList<String> statements = new ObjList<>();
+        final Set<String> encodedTypes = new TreeSet<>();
+        for (int run = 0; run < 200; run++) {
+            final FuzzConfig config = new FuzzConfig(rnd);
+            final FuzzTableFactory factory = new FuzzTableFactory(config);
+            for (int t = 0; t < config.getNumTables(); t++) {
+                statements.clear();
+                final FuzzTable primary = factory.create(rnd, "fuzz_t" + t, statements::add, () -> {
+                });
+                final Set<String> converted = new HashSet<>();
+                final Map<String, String> encodedTables = new HashMap<>();
+                for (int i = 0, n = statements.size(); i < n; i++) {
+                    final String sql = statements.getQuick(i);
+                    final int convert = sql.indexOf(" CONVERT PARTITION TO PARQUET ");
+                    if (convert > 0) {
+                        converted.add(sql.substring("ALTER TABLE ".length(), convert));
+                    }
+                    final Matcher matcher = statement.matcher(sql);
+                    if (matcher.matches()) {
+                        Assert.assertFalse(sql, converted.contains(matcher.group(1)));
+                        Assert.assertNull(sql, encodedTables.put(matcher.group(2), matcher.group(1)));
+                    }
+                }
+                for (Map.Entry<String, String> encoded : encodedTables.entrySet()) {
+                    Assert.assertTrue(encoded.toString(), converted.contains(encoded.getValue()));
+                    for (int i = 0, n = primary.getColumnCount(); i < n; i++) {
+                        final FuzzColumn column = primary.getColumn(i);
+                        if (column.getName().equals(encoded.getKey())) {
+                            encodedTypes.add(column.getType().getClass().getSimpleName());
+                        }
+                    }
+                }
+            }
+        }
+        final Set<String> expectedTypes = new TreeSet<>();
+        final ObjList<FuzzColumnType> deck = FuzzColumnTypes.shuffledDeck(rnd);
+        for (int i = 0, n = deck.size(); i < n; i++) {
+            expectedTypes.add(deck.getQuick(i).getClass().getSimpleName());
+        }
+        expectedTypes.addAll(List.of("IntKeyType", "LongKeyType", "VarcharKeyType"));
+        expectedTypes.removeAll(List.of("BooleanType", "DoubleArrayType", "SymbolType"));
+        Assert.assertEquals(expectedTypes, encodedTypes);
     }
 
     @Test

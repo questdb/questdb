@@ -973,6 +973,7 @@ public class IndexBuilderTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .timestamp("ts")
                     .withPlanContaining("CoveringIndex on: s with: ts, price")
+                    .withBatchPlanContaining("Index Scan", "covering index: s")
                     .returns("""
                             ts\tprice
                             2024-01-01T00:00:00.000000Z\t10.0

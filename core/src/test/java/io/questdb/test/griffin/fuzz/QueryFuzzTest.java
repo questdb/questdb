@@ -217,9 +217,9 @@ import java.util.concurrent.atomic.AtomicReferenceArray;
  *         row counts unless an interval leaves the probe under half the
  *         build).</li>
  *     <li>{@code -Dquestdb.test.batch.read.mode=mmap|io} &mdash; how the batch
- *         engine reads the native partitions of the run's tables: through mapped
- *         pages or with explicit reads of the column files (default: the seed
- *         picks one per run without drawing from it). A run that reads
+ *         engine reads the partitions of the run's tables, native and Parquet:
+ *         through mapped pages or with explicit reads of their files (default: the
+ *         seed picks one per run without drawing from it). A run that reads
  *         explicitly also picks the read pool's worker count, direct IO, a
  *         window budget and how its filtered scans read after their filters,
  *         see {@link ExplicitReadSettings}. A FILE fault fires on
@@ -261,8 +261,8 @@ public class QueryFuzzTest extends AbstractCairoTest {
     // than be skipped on an expected error.
     private static final int MIN_ACCEPTED_PCT_PER_SHAPE = 25;
     // The share of a run's differential queries that has to read a table explicitly, in percent, when the run reads
-    // explicitly and one of its tables or shadows holds no Parquet partition. Eight measured runs of 1,500 to 3,000
-    // queries read explicitly in 34% to 70% of them; a third of the lowest leaves room for an unlucky schema.
+    // explicitly. Eight measured runs of 1,500 to 3,000 queries read explicitly in 34% to 70% of them; a third of the
+    // lowest leaves room for an unlucky schema.
     private static final int MIN_EXPLICIT_READ_QUERY_PCT = 10;
     // Fault-injected queries a run needs before runFuzz asserts that at least one
     // fault actually fired.
@@ -298,8 +298,9 @@ public class QueryFuzzTest extends AbstractCairoTest {
     public void setUpQueryEngine() {
         // The class-wide context outlives a test method, and setUp() leaves its engine as the last test left it, so a
         // test that switched engines would decide the engine of the tests after it in the shuffled order. Each test
-        // starts on the configuration's engine, the one it runs on alone.
+        // starts on the configuration's engine, the one it runs on alone, and a fuzz run picks who reads small data.
         sqlExecutionContext.setQueryEngine(configuration.getSqlQueryEngine());
+        engine.getBatchTestHooks().setSmallDataShared(false);
     }
 
     @Test
@@ -332,11 +333,13 @@ public class QueryFuzzTest extends AbstractCairoTest {
                     .$(", queryWorkers=").$(queryWorkerCount)
                     .$(", ownerWorkers=").$(ownerWorkerCount)
                     .$(", owners=").$(ownerCount)
+                    .$(", smallDataShared=").$(config.isSmallDataShared())
                     .$();
             if (config.getHashJoinPayloadLayout() != null) {
                 config.getHashJoinPayloadLayout().apply(node1.getConfigurationOverrides());
             }
             config.getHashJoinBuildMode().applyProperties(node1.getConfigurationOverrides());
+            engine.getBatchTestHooks().setSmallDataShared(config.isSmallDataShared());
             setProperty(PropertyKey.CAIRO_SQL_LATEST_BY_JIT_ENABLED, Boolean.toString(rnd.nextBoolean()));
 
             final WorkerPool queryPool = new TestWorkerPool(QUERY_POOL_NAME, queryWorkerCount, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
@@ -1064,6 +1067,7 @@ public class QueryFuzzTest extends AbstractCairoTest {
         // only a batch result cursor runs its query again on toTop, so a legacy rewind keeps the exact comparison
         assertMemoryLeak(() -> {
             execute("CREATE TABLE totop AS (SELECT x, x::DOUBLE d FROM long_sequence(3))");
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             try {
                 for (QueryEngine queryEngine : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
                     sqlExecutionContext.setQueryEngine(queryEngine);
@@ -1073,7 +1077,7 @@ public class QueryFuzzTest extends AbstractCairoTest {
                     }
                 }
             } finally {
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
         });
     }
@@ -1501,6 +1505,7 @@ public class QueryFuzzTest extends AbstractCairoTest {
             // the newest three rows hold every key; the eleventh evaluation fails
             final String sql = "SELECT c3, x FROM t WHERE test_fault() LATEST ON ts PARTITION BY c3";
             final QueryRunner runner = new QueryRunner(engine, sqlExecutionContext, false, false, false, false, null, false, new ObjList<>(), null, null);
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             try {
                 Assert.assertFalse(runner.runFault(new GeneratedQuery(sql, true).withEarlyStop(), FaultType.FUNCTION, 10, false).isFailed());
@@ -1519,7 +1524,7 @@ public class QueryFuzzTest extends AbstractCairoTest {
                     TestFaultFunctionFactory.disarm();
                 }
             } finally {
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
         });
     }
@@ -1628,6 +1633,7 @@ public class QueryFuzzTest extends AbstractCairoTest {
             final String sql = "SELECT h.offset, t.ts, p.c1, t.c2 FROM t HORIZON JOIN p ON (sym) LIST (-2h, -1h, 0h) AS h "
                     + "WHERE test_fault() ORDER BY t.ts, h.offset DESC LIMIT 16";
             final QueryRunner runner = new QueryRunner(engine, sqlExecutionContext, false, false, false, false, null, false, new ObjList<>(), null, null);
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             try {
                 // the eighth evaluation fails on the eighth master row, past the stop
@@ -1645,7 +1651,7 @@ public class QueryFuzzTest extends AbstractCairoTest {
                     TestFaultFunctionFactory.disarm();
                 }
             } finally {
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
         });
     }
@@ -1809,7 +1815,7 @@ public class QueryFuzzTest extends AbstractCairoTest {
         // Bug from fault-injection fuzzing: SELECT max(ts) FROM t WHERE test_fault()
         // swallowed the injected fault under parallel execution and was reported as a
         // swallowed-error failure. The optimiser
-        // (TimestampEndpointLimit.limitEndpointInputs) rewrites a lone
+        // (EndpointLimit.limitEndpointInputs) rewrites a lone
         // min/max/first/last over the designated timestamp into an
         // ORDER BY ts [DESC] LIMIT 1 scan, so a fault that fires on a frame past the
         // single-row cutoff is legitimately discarded -- the same early termination
@@ -1979,11 +1985,12 @@ public class QueryFuzzTest extends AbstractCairoTest {
             final String limited = input + " LIMIT 3";
             final String counted = "SELECT count() c FROM (" + limited + ")";
             for (QueryEngine queryEngine : QueryEngine.values()) {
+                final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
                 sqlExecutionContext.setQueryEngine(queryEngine);
                 try {
                     assertExceptionNoLeakCheck(input, input.indexOf("abs("), "inconvertible value: 120 [SHORT -> DECIMAL(2,2)]", sqlExecutionContext);
                 } finally {
-                    sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                    sqlExecutionContext.setQueryEngine(previousEngine);
                 }
                 Assert.assertFalse(isFailingOn(limited, queryEngine));
                 Assert.assertFalse(isFailingOn(counted, queryEngine));
@@ -2067,6 +2074,22 @@ public class QueryFuzzTest extends AbstractCairoTest {
 
             assertQuery("SELECT v, id FROM " + sameType + where)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Union All         |       |       1 |
+                            |  1 | ├─Projection      |       |       1 |
+                            |* 2 | │ └─Interval Scan | a     |       1 |
+                            |  3 | └─Projection      |       |       1 |
+                            |* 4 |   └─Interval Scan | b     |       1 |
+                            --------------------------------------------
+
+                              1 - columns: [ts AS v, k AS id]
+                              2 - intervals: ts in [2024-01-02T05:00:00.000001Z, +inf)
+                              3 - columns: [ts AS v1, k AS id1]
+                              4 - intervals: ts in [2024-01-02T05:00:00.000001Z, +inf)
+                            """)
                     .assertsPlan("""
                             Union All
                                 SelectedRecord
@@ -2082,6 +2105,24 @@ public class QueryFuzzTest extends AbstractCairoTest {
                             """);
             assertQuery("SELECT v, id FROM " + SetOperationClause.fence(sameType) + where)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |* 0 | Filter             |       |       1 |
+                            |  1 | └─Limit            |       |       1 |
+                            |  2 |   └─Union All      |       |       1 |
+                            |  3 |     ├─Projection   |       |       1 |
+                            |  4 |     │ └─Table Scan | a     |       1 |
+                            |  5 |     └─Projection   |       |       1 |
+                            |  6 |       └─Table Scan | b     |       1 |
+                            ---------------------------------------------
+
+                              0 - filter: v > '2024-01-02T05:00:00.000000Z'::TIMESTAMP
+                              1 - limit: 1000000
+                              3 - columns: [ts AS v, k AS id]
+                              5 - columns: [ts AS v1, k AS id1]
+                            """)
                     .assertsPlan("""
                             Filter filter: 2024-01-02T05:00:00.000000Z<v
                                 Limit value: 1000000 skip-rows: 0 take-rows: 300
@@ -2097,6 +2138,25 @@ public class QueryFuzzTest extends AbstractCairoTest {
                             """);
             assertQuery("SELECT v, id FROM " + mixedPrecision + where)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------
+                            | Id | Operation           | Table | Workers |
+                            ----------------------------------------------
+                            |  0 | Union All           |       |       1 |
+                            |  1 | ├─Projection        |       |       1 |
+                            |  2 | │ └─Projection      |       |       1 |
+                            |* 3 | │   └─Interval Scan | a     |       1 |
+                            |  4 | └─Projection        |       |       1 |
+                            |* 5 |   └─Interval Scan   | b     |       1 |
+                            ----------------------------------------------
+
+                              1 - columns: [v::TIMESTAMP_NS, id]
+                              2 - columns: [ts AS v, k AS id]
+                              3 - intervals: ts in [2024-01-02T05:00:00.000001Z, +inf)
+                              4 - columns: [ts::TIMESTAMP_NS AS v1, k AS id1]
+                              5 - intervals: ts in [2024-01-02T05:00:00.000001Z, +inf)
+                                  filter: ts::TIMESTAMP_NS > '2024-01-02T05:00:00.000000Z'::TIMESTAMP_NS
+                            """)
                     .assertsPlan("""
                             Union All
                                 SelectedRecord
@@ -2113,6 +2173,26 @@ public class QueryFuzzTest extends AbstractCairoTest {
                             """);
             assertQuery("SELECT v, id FROM " + SetOperationClause.fence(mixedPrecision) + where)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation            | Table | Workers |
+                            -----------------------------------------------
+                            |* 0 | Filter               |       |       1 |
+                            |  1 | └─Limit              |       |       1 |
+                            |  2 |   └─Union All        |       |       1 |
+                            |  3 |     ├─Projection     |       |       1 |
+                            |  4 |     │ └─Projection   |       |       1 |
+                            |  5 |     │   └─Table Scan | a     |       1 |
+                            |  6 |     └─Projection     |       |       1 |
+                            |  7 |       └─Table Scan   | b     |       1 |
+                            -----------------------------------------------
+
+                              0 - filter: v > '2024-01-02T05:00:00.000000Z'::TIMESTAMP_NS
+                              1 - limit: 1000000
+                              3 - columns: [v::TIMESTAMP_NS, id]
+                              4 - columns: [ts AS v, k AS id]
+                              6 - columns: [ts::TIMESTAMP_NS AS v1, k AS id1]
+                            """)
                     .assertsPlan("""
                             Filter filter: 2024-01-02T05:00:00.000000000Z<v
                                 Limit value: 1000000 skip-rows: 0 take-rows: 300
@@ -2129,12 +2209,43 @@ public class QueryFuzzTest extends AbstractCairoTest {
                             """);
             assertQuery("SELECT u.v, u.id, x.ts FROM " + mixedPrecision + on)
                     .noLeakCheck()
+                    .withBatchPlanContaining(
+                            "Interval Scan | a",
+                            "Interval Scan   | b",
+                            "filter: ts::TIMESTAMP_NS > '2024-01-02T05:00:00.000000Z'::TIMESTAMP_NS"
+                    )
                     .assertsPlanContaining(
                             "Interval forward scan on: a",
                             "Filter filter: 2024-01-02T05:00:00.000000000Z<v1"
                     );
             assertQuery("SELECT u.v, u.id, x.ts FROM " + SetOperationClause.fence(mixedPrecision) + on)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------------
+                            |  Id | Operation                | Table | Workers |
+                            ----------------------------------------------------
+                            |   0 | Projection               |       |       1 |
+                            |*  1 | └─Hash Join              |       |       1 |
+                            |*  2 |   ├─Filter               |       |       1 |
+                            |   3 |   │ └─Limit              |       |       1 |
+                            |   4 |   │   └─Union All        |       |       1 |
+                            |   5 |   │     ├─Projection     |       |       1 |
+                            |   6 |   │     │ └─Projection   |       |       1 |
+                            |   7 |   │     │   └─Table Scan | a     |       1 |
+                            |   8 |   │     └─Projection     |       |       1 |
+                            |   9 |   │       └─Table Scan   | b     |       1 |
+                            |  10 |   └─Hash Build           |       |       1 |
+                            |  11 |     └─Table Scan         | b     |       1 |
+                            ----------------------------------------------------
+
+                               0 - columns: [u.v, u.id, x.ts]
+                               1 - condition: u.id = x.k
+                               2 - filter: u.v > '2024-01-02T05:00:00.000000Z'::TIMESTAMP_NS
+                               3 - limit: 1000000
+                               5 - columns: [v::TIMESTAMP_NS, id]
+                               6 - columns: [ts AS v, k AS id]
+                               8 - columns: [ts::TIMESTAMP_NS AS v1, k AS id1]
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -2175,25 +2286,30 @@ public class QueryFuzzTest extends AbstractCairoTest {
             execute("CREATE TABLE t AS (SELECT rnd_double(8) c1, timestamp_sequence('2024-01-01', 1_800_000_000L) ts FROM long_sequence(120)) "
                     + "TIMESTAMP(ts) PARTITION BY DAY");
             final String sql = "WITH cte0 AS (SELECT c1 AS k, count() AS cnt FROM t) SELECT k AS e0, avg(k) AS a0 FROM cte0 GROUP BY CUBE(k)";
-            // a context of four workers plans the aggregate on four drivers where the engine has workers to run them
-            final TestWorkerPool pool = new TestWorkerPool("to-top-plan", 4, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
-            try {
-                WorkerPoolUtils.setupQueryJobs(pool, engine, true);
-                pool.start(LOG);
-                try (SqlExecutionContextImpl parallel = new SqlExecutionContextImpl(engine, 4).with(securityContext, bindVariableService, null, -1, null)) {
-                    parallel.setQueryEngine(QueryEngine.BATCH);
-                    try (RecordCursorFactory factory = engine.select(sql, parallel)) {
-                        Assert.assertEquals(4, QueryRunner.maxPlanWorkers(planOf(factory, parallel)));
+            // the thread that runs the query helps the workers, so EXPLAIN shows one worker for two drivers as for one
+            for (int workers : new int[]{4, 1}) {
+                final TestWorkerPool pool = new TestWorkerPool("to-top-plan", workers, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
+                try {
+                    WorkerPoolUtils.setupQueryJobs(pool, engine, true);
+                    pool.start(LOG);
+                    try (SqlExecutionContextImpl parallel = new SqlExecutionContextImpl(engine, workers).with(securityContext, bindVariableService, null, -1, null)) {
+                        parallel.setQueryEngine(QueryEngine.BATCH);
+                        try (RecordCursorFactory factory = engine.select(sql, parallel)) {
+                            final String plan = planOf(factory, parallel);
+                            Assert.assertEquals(plan, workers, QueryRunner.maxPlanWorkers(plan));
+                            Assert.assertFalse(plan, QueryRunner.isPlanOfOneDriver(plan, parallel));
+                        }
                     }
+                } finally {
+                    pool.halt();
                 }
-            } finally {
-                pool.halt();
             }
             final QueryEngine engineBefore = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             try (RecordCursorFactory factory = engine.select(sql, sqlExecutionContext)) {
                 final String plan = planOf(factory, sqlExecutionContext);
                 Assert.assertEquals(plan, 1, QueryRunner.maxPlanWorkers(plan));
+                Assert.assertTrue(plan, QueryRunner.isPlanOfOneDriver(plan, sqlExecutionContext));
                 Assert.assertTrue(plan, QueryRunner.planAggregates(plan));
                 final StringSink first = new StringSink();
                 final StringSink again = new StringSink();
@@ -2631,6 +2747,7 @@ public class QueryFuzzTest extends AbstractCairoTest {
             assertException(keyword, keyword.indexOf("WHEN 1 THEN 2") + 5, "duplicate branch");
             assertQuery(plain)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Empty Scan")
                     .withPlanContaining("Empty table")
                     .returns("c\n");
 
@@ -2665,6 +2782,16 @@ public class QueryFuzzTest extends AbstractCairoTest {
             assertQuery(literal)
                     .noLeakCheck()
                     .timestamp("ts")
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation  | Table      | Workers |
+                            ------------------------------------------
+                            |  0 | Empty Scan | bind_short |       1 |
+                            ------------------------------------------
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .withPlan("Empty table\n")
                     .returns("sym\tts\n");
             bindVariableService.clear();
@@ -2715,6 +2842,16 @@ public class QueryFuzzTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM short_primary" + where)
                     .noLeakCheck()
                     .timestamp("ts")
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation  | Table         | Workers |
+                            ---------------------------------------------
+                            |  0 | Empty Scan | short_primary |       1 |
+                            ---------------------------------------------
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .withPlan("Empty table\n")
                     .returns("sym\tts\n");
             final String shadow = "SELECT * FROM short_shadow" + where;
@@ -2742,6 +2879,16 @@ public class QueryFuzzTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation    | Table         | Workers |
+                            -----------------------------------------------
+                            |  0 | Group By     |               |       1 |
+                            |  1 | └─Empty Scan | short_primary |       1 |
+                            -----------------------------------------------
+
+                              0 - values: [count()]
+                            """)
                     .withPlan("Count\n    Empty table\n")
                     .returns("count\n0\n");
             for (String sql : new String[]{
@@ -2794,8 +2941,8 @@ public class QueryFuzzTest extends AbstractCairoTest {
     }
 
     /**
-     * Sets how the batch engine reads the native partitions of the run's tables: through mapped pages or with explicit
-     * reads of the column files, the mode -Dquestdb.test.batch.read.mode names, else one the seed picks, so that the
+     * Sets how the batch engine reads the partitions of the run's tables: through mapped pages or with explicit reads of
+     * their files, the mode -Dquestdb.test.batch.read.mode names, else one the seed picks, so that the
      * suite fuzzes both paths. A run that reads explicitly picks the read threads, direct IO and the window budget too.
      * It runs before the writer jobs, whose posting index purge reads a table at setup and so opens the read pool.
      */
@@ -2805,17 +2952,15 @@ public class QueryFuzzTest extends AbstractCairoTest {
             // a serial FILE fault fails the Nth file op of the thread that runs the query, which a seed replays only when
             // the file read pool runs the reads of an explicit scan on that thread rather than on workers of its own
             reads = new ExplicitReadSettings(reads.isExplicitRead(), 0, reads.isDirectIo(), reads.windowByteLimit(), reads.lateFractionLimit(),
-                    reads.lateGapBytes(), reads.isPinning());
+                    reads.lateGapBytes());
         }
         reads.apply(node1.getConfigurationOverrides());
-        reads.apply(engine.getBatchTestHooks());
         if (reads.isExplicitRead()) {
             LOG.info().$("batch read mode [mode=io, readWorkers=").$(reads.readWorkerCount())
                     .$(", directIo=").$(reads.isDirectIo())
                     .$(", windowByteLimit=").$(reads.windowByteLimit())
                     .$(", lateFractionLimit=").$(reads.lateFractionLimit())
                     .$(", lateGapBytes=").$(reads.lateGapBytes())
-                    .$(", pinning=").$(reads.isPinning())
                     .I$();
             // the engine cleared its read pool before the run, so it opens one of the run's worker count
             Assert.assertEquals(reads.readWorkerCount(), engine.getFileReadPool().getWorkerCount());
@@ -2889,17 +3034,6 @@ public class QueryFuzzTest extends AbstractCairoTest {
         );
     }
 
-    // Whether a table of the run, or its shadow, holds no Parquet partition.
-    private static boolean hasNativeTable(ObjList<FuzzTable> tables) {
-        for (int i = 0, n = tables.size(); i < n; i++) {
-            final FuzzTable table = tables.getQuick(i);
-            if (table.getParquetMode() == FuzzTableFactory.ParquetMode.NONE || table.getShadow().getParquetMode() == FuzzTableFactory.ParquetMode.NONE) {
-                return true;
-            }
-        }
-        return false;
-    }
-
     /**
      * Says whether any of the run's tables carries a posting-indexed SYMBOL column, which is what
      * PostingClause.tryGenerate needs to emit anything at all.
@@ -2922,6 +3056,7 @@ public class QueryFuzzTest extends AbstractCairoTest {
      * the failure of the run, and returns the failure, or null when the run returned its rows.
      */
     private static @Nullable Exception cutFailure(String sql, QueryEngine queryEngine, CutCheck check) throws Exception {
+        final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
         sqlExecutionContext.setQueryEngine(queryEngine);
         try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
              RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory();
@@ -2937,7 +3072,7 @@ public class QueryFuzzTest extends AbstractCairoTest {
             check.run(cut, failure);
             return failure;
         } finally {
-            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+            sqlExecutionContext.setQueryEngine(previousEngine);
         }
     }
 
@@ -2950,6 +3085,7 @@ public class QueryFuzzTest extends AbstractCairoTest {
     }
 
     private static boolean isFailingOn(String sql, QueryEngine queryEngine) throws SqlException {
+        final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
         sqlExecutionContext.setQueryEngine(queryEngine);
         try {
             printSql(sql, new StringSink());
@@ -2957,7 +3093,7 @@ public class QueryFuzzTest extends AbstractCairoTest {
         } catch (ImplicitCastException e) {
             return true;
         } finally {
-            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+            sqlExecutionContext.setQueryEngine(previousEngine);
         }
     }
     private static boolean[] parallelFlags(SqlExecutionContext context) {
@@ -3627,10 +3763,9 @@ public class QueryFuzzTest extends AbstractCairoTest {
             Assert.assertTrue("the reuse axis compared none of " + differentialGen + " differential queries", runner.getReuseAxisRuns() > 0);
         }
         // Guard the explicit reads against going vacuous: a run that reads explicitly but plans most queries over mapped
-        // pages tests the mapped path twice. A table with a Parquet partition maps in either mode, so the guard holds a
-        // run to it only when one of its tables has none.
+        // pages tests the mapped path twice.
         if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH && engine.getConfiguration().getBatchReadMode() == ColumnReadMode.IO
-                && hasNativeTable(tables) && differentialGen >= MIN_QUERIES_FOR_ZERO_GUARD) {
+                && differentialGen >= MIN_QUERIES_FOR_ZERO_GUARD) {
             Assert.assertTrue(
                     runner.getExplicitReadQueries() + " of " + differentialGen + " differential queries read a table explicitly, want "
                             + MIN_EXPLICIT_READ_QUERY_PCT + "% at least",
@@ -3764,11 +3899,13 @@ public class QueryFuzzTest extends AbstractCairoTest {
                 .$(", diffMapPage=").$(config.isDiffMapPageEnabled())
                 .$(", hashJoinPayload=").$(config.getHashJoinPayloadLayout() != null ? config.getHashJoinPayloadLayout().name() : "rule")
                 .$(", hashJoinBuild=").$(config.getHashJoinBuildMode().name())
+                .$(", smallDataShared=").$(config.isSmallDataShared())
                 .$();
         if (config.getHashJoinPayloadLayout() != null) {
             config.getHashJoinPayloadLayout().apply(node1.getConfigurationOverrides());
         }
         config.getHashJoinBuildMode().applyProperties(node1.getConfigurationOverrides());
+        engine.getBatchTestHooks().setSmallDataShared(config.isSmallDataShared());
 
         return createTables(rnd, config);
     }

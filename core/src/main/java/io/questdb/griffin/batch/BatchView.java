@@ -24,9 +24,14 @@
 
 package io.questdb.griffin.batch;
 
+import io.questdb.griffin.batch.expr.NativeRun;
+import io.questdb.griffin.batch.scan.TableScan;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Record;
+import io.questdb.cairo.sql.SymbolTable;
+import io.questdb.cairo.sql.async.AsyncQueryErrorState;
+import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
@@ -48,20 +53,24 @@ import org.jetbrains.annotations.Nullable;
  * an input it read, or of an input without ids, has none.
  */
 public final class BatchView implements QuietCloseable {
-    private final ObjList<ColumnBuffer> buffers = new ObjList<>();
+    private final ObjList<ColumnBuffer> buffers = new ObjList<>(0);
     private final int bufferRowCount;
     private final ObjList<ColumnView> columns;
-    private final ObjList<BatchMapping> intLists = new ObjList<>();
+    private final ObjList<BatchMapping> intLists = new ObjList<>(0);
     // the view holds one batch at a time, which its writer sizes to the share of a batch, see ofBatches
     private final boolean isBatchSized;
+    // per-driver local buffer cache when publishing, or null
+    private final @Nullable BufferPool.LocalCache localCache;
     // the pool of a view that publishes, null for a view that owns its buffers
     private final @Nullable BufferPool pool;
     // the row-identity channel: the id of each row, see #getRowId, while hasRowIds
     private final ColumnView rowIds = new ColumnView();
     // A deferred projection borrows its input until a retained slice takes an owned copy.
-    @Nullable BatchView deferredBase;
-    @Nullable BatchLazyProjection deferredProjection;
-    int deferredRowLo;
+    public @Nullable BatchView deferredBase;
+    public @Nullable DeferredProjection deferredProjection;
+    public int deferredRowLo;
+    // that of the outputs of the first driver, see ExecutionMemory, or null for another view
+    private @Nullable ExecutionMemory executionMemory;
     private BatchView ownedDeferredBase;
     private MemoryTracker memoryTracker;
     // the memory of the columns the Rust engine computes
@@ -69,6 +78,8 @@ public final class BatchView implements QuietCloseable {
     // the most rows a buffer the view takes from its pool first has room for
     private int pooledRowLimit = BatchRuntime.BATCH_ROW_COUNT;
     private int rowCount;
+    // the error of the row that the view, which has none, stands for, or null
+    private @Nullable AsyncQueryErrorState rowError;
     private boolean hasRowIds;
     // the id of physical row 0 of a channel that reads no values: the ids of its physical rows follow each other
     private long rowIdBase;
@@ -89,30 +100,23 @@ public final class BatchView implements QuietCloseable {
     /**
      * A view that publishes the buffers it takes from {@code pool}, or, without a pool, owns them.
      */
-    BatchView(int columnCount, int bufferRowCount, @Nullable BufferPool pool) {
-        this(columnCount, bufferRowCount, pool, false);
+    public BatchView(int columnCount, int bufferRowCount, @Nullable BufferPool pool) {
+        this(columnCount, bufferRowCount, pool, null, false);
     }
 
-    private BatchView(int columnCount, int bufferRowCount, @Nullable BufferPool pool, boolean isBatchSized) {
+    public BatchView(int columnCount, int bufferRowCount, @Nullable BufferPool pool, @Nullable BufferPool.LocalCache localCache) {
+        this(columnCount, bufferRowCount, pool, localCache, false);
+    }
+
+    private BatchView(int columnCount, int bufferRowCount, @Nullable BufferPool pool, @Nullable BufferPool.LocalCache localCache, boolean isBatchSized) {
         this.bufferRowCount = bufferRowCount;
         this.pool = pool;
+        this.localCache = localCache;
         this.isBatchSized = isBatchSized;
         columns = new ObjList<>(columnCount);
         for (int i = 0; i < columnCount; i++) {
             columns.add(new ColumnView());
         }
-    }
-
-    /**
-     * A batch of one row in which every column reads NULL.
-     */
-    static BatchView nullRow(int columnCount) {
-        final BatchView row = new BatchView(columnCount, 1);
-        for (int i = 0; i < columnCount; i++) {
-            row.getColumn(i).ofAbsent();
-        }
-        row.setRowCount(1);
-        return row;
     }
 
     /**
@@ -122,15 +126,15 @@ public final class BatchView implements QuietCloseable {
      * buffers do, rather than double by page steps, see {@link ColumnBuffer}. A view that keeps rows past a batch, as
      * a copy of retained rows does, is no view of batches.
      */
-    static BatchView ofBatches(int columnCount) {
-        return new BatchView(columnCount, BatchRuntime.BATCH_ROW_COUNT, null, true);
+    public static BatchView ofBatches(int columnCount) {
+        return new BatchView(columnCount, BatchRuntime.BATCH_ROW_COUNT, null, null, true);
     }
 
     @Override
     public void close() {
         Throwable failure = Misc.freeBestEffort(null, ownedDeferredBase);
         ownedDeferredBase = null;
-        failure = releaseBuffers(false, failure);
+        failure = Misc.freeBestEffort(releaseBuffers(false, failure), nativeOutputs);
         buffers.clear();
         intLists.clear();
         memoryTracker = null;
@@ -142,7 +146,7 @@ public final class BatchView implements QuietCloseable {
         return getBuffer(index, type, bufferRowCount);
     }
 
-    ColumnBuffer getBuffer(int index, int type, int initialRows) {
+    public ColumnBuffer getBuffer(int index, int type, int initialRows) {
         ColumnBuffer buffer = buffers.getQuiet(index);
         if (pool == null) {
             if (buffer == null) {
@@ -154,7 +158,10 @@ public final class BatchView implements QuietCloseable {
             if (buffer != null) {
                 CairoException.rethrowCleanupFailure(buffer.allocation.release(null));
             }
-            buffer = pool.takeColumn(type, Math.min(initialRows, pooledRowLimit));
+            buffer = localCache != null ? localCache.takeColumn(type) : null;
+            if (buffer == null) {
+                buffer = pool.takeColumn(type, Math.min(initialRows, pooledRowLimit));
+            }
             buffers.extendAndSet(index, buffer);
         }
         assert buffer.getType() == type;
@@ -182,18 +189,30 @@ public final class BatchView implements QuietCloseable {
     }
 
     public BatchMapping getIntList(int index) {
+        return getIntList(index, BatchRuntime.BATCH_ROW_COUNT);
+    }
+
+    public BatchMapping getIntList(int index, int expectedRows) {
+        final int initialRows = Math.min(Math.max(expectedRows, 1), BatchRuntime.BATCH_ROW_COUNT);
         BatchMapping list = intLists.getQuiet(index);
         if (pool == null) {
             if (list == null) {
-                list = new BatchMapping(BatchRuntime.BATCH_ROW_COUNT, null);
+                list = new BatchMapping(initialRows, null);
                 list.setMemoryTracker(memoryTracker);
                 intLists.extendAndSet(index, list);
+            }
+            if (list.getAddress() == 0 && memoryTracker != null && memoryTracker.hasLimit() && expectedRows < BatchRuntime.BATCH_ROW_COUNT) {
+                list.setCapacity(initialRows);
+                return list;
             }
         } else if (list == null || list.allocation.isShared()) {
             if (list != null) {
                 CairoException.rethrowCleanupFailure(list.allocation.release(null));
             }
-            list = pool.takeMapping(Math.min(bufferRowCount, pooledRowLimit));
+            list = localCache != null ? localCache.takeMapping() : null;
+            if (list == null) {
+                list = pool.takeMapping(Math.min(Math.min(bufferRowCount, pooledRowLimit), initialRows));
+            }
             intLists.extendAndSet(index, list);
         }
         list.reopen();
@@ -201,25 +220,38 @@ public final class BatchView implements QuietCloseable {
     }
 
     /**
-     * The memory for the columns of the view that the Rust engine computes, which one evaluation writes together. As a
-     * {@link #getBuffer buffer} of a view that publishes, it is other memory while a batch still reads the last.
+     * The memory for the columns of the view that the Rust engine computes, which one call writes together. As a
+     * {@link #getBuffer buffer} of a view that publishes, it is other memory while a batch still reads the last. The
+     * writer of the view has it write one kind, but for the last stage of a {@link NativeRun}, which also writes the rows
+     * that enter the chain behind the first one.
      */
-    NativeOutputs getNativeOutputs() {
-        NativeOutputs outputs = nativeOutputs;
-        if (pool == null) {
-            if (outputs == null) {
-                outputs = new NativeOutputs(null);
-                outputs.setMemoryTracker(memoryTracker);
-            }
-        } else if (outputs == null || outputs.allocation.isShared()) {
-            if (outputs != null) {
-                nativeOutputs = null;
-                CairoException.rethrowCleanupFailure(outputs.allocation.release(null));
-            }
-            outputs = pool.takeOutputs();
+    public NativeOutputs getNativeOutputs(NativeOutputs.Kind kind) {
+        final NativeOutputs outputs = nativeOutputs;
+        if (outputs != null && outputs.getKind() == kind && (pool == null || !outputs.allocation.isShared())) {
+            return outputs;
         }
-        nativeOutputs = outputs;
-        return outputs;
+        if (outputs != null) {
+            nativeOutputs = null;
+            if (pool != null) {
+                CairoException.rethrowCleanupFailure(outputs.allocation.release(null));
+            } else {
+                outputs.close();
+            }
+        }
+        if (pool != null) {
+            nativeOutputs = localCache != null ? localCache.takeOutputs(kind) : null;
+            if (nativeOutputs == null) {
+                nativeOutputs = pool.takeOutputs(kind);
+            }
+        } else {
+            nativeOutputs = new NativeOutputs(kind, null);
+            nativeOutputs.open(executionMemory, memoryTracker);
+        }
+        return nativeOutputs;
+    }
+
+    public @Nullable NativeOutputs getNativeOutputsIfPresent() {
+        return nativeOutputs;
     }
 
     public long getOwnedSize() {
@@ -246,7 +278,7 @@ public final class BatchView implements QuietCloseable {
         return deferredProjection.recordAt(deferredBase, deferredRowLo + row);
     }
 
-    void appendDeferred(BatchView source, int lo, int hi) {
+    public void appendDeferred(BatchView source, int lo, int hi) {
         assert source.deferredProjection != null;
         if (deferredProjection != source.deferredProjection || ownedDeferredBase == null) {
             assert rowCount == 0;
@@ -276,7 +308,7 @@ public final class BatchView implements QuietCloseable {
         rowCount += hi - lo;
     }
 
-    boolean canRetainDeferred() {
+    public boolean canRetainDeferred() {
         for (BatchView view = this; view.deferredProjection != null; view = view.deferredBase) {
             if (view.deferredProjection.hasFilters()) {
                 return false;
@@ -285,7 +317,7 @@ public final class BatchView implements QuietCloseable {
         return deferredProjection != null;
     }
 
-    boolean hasSameProjection(BatchView other) {
+    public boolean hasSameProjection(BatchView other) {
         return deferredProjection == other.deferredProjection && (deferredProjection == null || deferredBase.hasSameProjection(other.deferredBase));
     }
 
@@ -293,7 +325,7 @@ public final class BatchView implements QuietCloseable {
      * Appends the row ids of rows {@code [lo, hi)} of {@code source} to the copies of its rows the view holds, before
      * the copies count: the copier's part of the channel. The view has ids while every source it copies has.
      */
-    void appendRowIds(BatchView source, int lo, int hi) {
+    public void appendRowIds(BatchView source, int lo, int hi) {
         if (!source.hasRowIds || rowCount > 0 && !hasRowIds) {
             hasRowIds = false;
             return;
@@ -317,15 +349,28 @@ public final class BatchView implements QuietCloseable {
     /**
      * Leaves the rows of the view without ids: rows of no input, such as the build rows a join emits unmatched.
      */
-    void clearRowIds() {
+    public void clearRowIds() {
         hasRowIds = false;
+    }
+
+    public void clearViews() {
+        for (int i = 0, n = columns.size(); i < n; i++) {
+            columns.getQuick(i).ofAbsent();
+        }
+        rowIds.ofAbsent();
+        deferredBase = null;
+        deferredProjection = null;
+        deferredRowLo = 0;
+        rowError = null;
+        hasRowIds = false;
+        rowCount = 0;
     }
 
     /**
      * Makes the rows of the view {@code rowCount} rows of {@code input} from its row {@code rowLo} on, whose values
      * {@code projection} computes from {@code input} as a reader reads them: the deferral of a lazy projection.
      */
-    void defer(BatchLazyProjection projection, BatchView input, int rowLo, int rowCount) {
+    public void defer(DeferredProjection projection, BatchView input, int rowLo, int rowCount) {
         deferredProjection = projection;
         deferredBase = input;
         deferredRowLo = rowLo;
@@ -334,10 +379,18 @@ public final class BatchView implements QuietCloseable {
     }
 
     /**
+     * The error of the row for which the source of the batch delivers it without rows, in the place of the row, or null for
+     * a batch of rows, see {@link BatchSource#resumeAfterErrors()}.
+     */
+    public @Nullable AsyncQueryErrorState getRowError() {
+        return rowError;
+    }
+
+    /**
      * The id the source of the row gave it: its frame row id, scan ordinal or table row id, see
      * {@link TableScan#rowIds()}. Only rows of a plan that gives its rows ids have one.
      */
-    long getRowId(int row) {
+    public long getRowId(int row) {
         if (!hasRowIds) {
             throw new IllegalStateException("rows without ids");
         }
@@ -355,9 +408,26 @@ public final class BatchView implements QuietCloseable {
     }
 
     /**
+     * The id of physical row 0 of {@link #getRowIds} when that has no values: the ids of its physical rows follow each
+     * other then.
+     */
+    public long getRowIdBase() {
+        return rowIdBase;
+    }
+
+    /**
+     * The column of the ids of the rows, for a Rust operator to read or to pick from, see {@link #getRowIdBase} and
+     * {@link #pickRowIds}.
+     */
+    public ColumnView getRowIds() {
+        assert hasRowIds;
+        return rowIds;
+    }
+
+    /**
      * Whether the rows of the view carry the ids their source gave them, see {@link #getRowId}.
      */
-    boolean hasRowIds() {
+    public boolean hasRowIds() {
         return hasRowIds;
     }
 
@@ -365,17 +435,29 @@ public final class BatchView implements QuietCloseable {
      * Makes the rows of the view the rows of {@code input}, in their order: the view takes their count and their ids,
      * and the caller sets the columns.
      */
-    void passRows(BatchView input) {
+    public void passRows(BatchView input) {
         passRows(input, input.rowCount);
     }
 
     /**
      * Makes the rows of the view the first {@code rowCount} rows of {@code input}, as {@link #passRows(BatchView)} does.
      */
-    void passRows(BatchView input, int rowCount) {
+    public void passRows(BatchView input, int rowCount) {
         assert rowCount <= input.rowCount;
         passRowIds(input, 0);
         this.rowCount = rowCount;
+    }
+
+    /**
+     * Gives the rows that a Rust operator picked from {@code input} the ids they have there. The operator describes the
+     * column of the ids at {@code address}, see {@link ColumnView#ofPicked}.
+     */
+    public void pickRowIds(BatchView input, long address, @Nullable BufferOwner owner) {
+        assert input.hasRowIds;
+        hasRowIds = true;
+        rowIdBase = input.rowIdBase;
+        rowIdTxn = input.rowIdTxn;
+        rowIds.ofPicked(input.rowIds, input.rowCount, address, owner);
     }
 
     /**
@@ -383,7 +465,7 @@ public final class BatchView implements QuietCloseable {
      * their count and their ids, which map their rows through the view's index lists from {@code firstSlot} on, see
      * {@link ColumnView#selectMapping}; the caller selects the columns with the same {@code mappingKeys}.
      */
-    void selectRows(BatchView input, BatchMapping selection, LongList mappingKeys, int firstSlot) {
+    public void selectRows(BatchView input, BatchMapping selection, LongList mappingKeys, int firstSlot) {
         rowCount = (int) selection.size();
         if (passRowIds(input, 0) && rowCount > 0) {
             rowIds.selectMapping(selection, this, mappingKeys, firstSlot);
@@ -395,7 +477,7 @@ public final class BatchView implements QuietCloseable {
      * {@code base} is the id of its physical row 0 while it reads no values, {@code txn} the transaction of the ids of an
      * UPDATE's rows, -1 for any other ids.
      */
-    ColumnView setRowIds(long base, long txn) {
+    public ColumnView setRowIds(long base, long txn) {
         hasRowIds = true;
         rowIdBase = base;
         rowIdTxn = txn;
@@ -406,7 +488,7 @@ public final class BatchView implements QuietCloseable {
      * Makes the rows of the view rows {@code [rowLo, rowLo + rowCount)} of {@code input}: the view takes their columns,
      * the deferred projection that computes them, and their ids.
      */
-    void slice(BatchView input, int rowLo, int rowCount) {
+    public void slice(BatchView input, int rowLo, int rowCount) {
         passRowIds(input, rowLo);
         deferredProjection = input.deferredProjection;
         if (input.deferredProjection != null) {
@@ -418,20 +500,6 @@ public final class BatchView implements QuietCloseable {
             }
         }
         this.rowCount = rowCount;
-    }
-
-    /** Advances a slice through the same source batch, retaining its columns, dictionaries and row IDs. */
-    void advanceSlice(int rows) {
-        if (hasRowIds) {
-            rowIds.skipRows(rows);
-        }
-        if (deferredProjection != null) {
-            deferredRowLo += rows;
-        } else {
-            for (int i = 0, n = columns.size(); i < n; i++) {
-                columns.getQuick(i).skipRows(rows);
-            }
-        }
     }
 
     /**
@@ -453,7 +521,17 @@ public final class BatchView implements QuietCloseable {
     }
 
     public void open(@Nullable MemoryTracker memoryTracker) {
+        open(memoryTracker, null);
+    }
+
+    /**
+     * As {@link #open(MemoryTracker)}. {@code executionMemory}: the memory of the columns that the Rust engine computes, which
+     * the next execution of the view goes on with, or null.
+     */
+    public void open(@Nullable MemoryTracker memoryTracker, @Nullable ExecutionMemory executionMemory) {
         this.memoryTracker = memoryTracker;
+        this.executionMemory = executionMemory;
+        pooledRowLimit = BatchRuntime.BATCH_ROW_COUNT;
         if (ownedDeferredBase != null) {
             ownedDeferredBase.open(memoryTracker);
         }
@@ -470,7 +548,7 @@ public final class BatchView implements QuietCloseable {
             }
         }
         if (nativeOutputs != null) {
-            nativeOutputs.setMemoryTracker(memoryTracker);
+            nativeOutputs.open(executionMemory, memoryTracker);
         }
     }
 
@@ -487,7 +565,7 @@ public final class BatchView implements QuietCloseable {
         return release(false, failure);
     }
 
-    @Nullable Throwable release(boolean keepFixedColumns, @Nullable Throwable failure) {
+    public @Nullable Throwable release(boolean keepFixedColumns, @Nullable Throwable failure) {
         if (ownedDeferredBase != null) {
             failure = ownedDeferredBase.release(failure);
         }
@@ -502,16 +580,20 @@ public final class BatchView implements QuietCloseable {
      * Gives up the view's references to the buffers it wrote once its batch is published: a buffer the batch reads
      * returns to the pool when the batch is released, any other at once, so the view holds no memory between batches.
      */
-    @Nullable Throwable releasePublished(@Nullable Throwable failure) {
+    public @Nullable Throwable releasePublished(@Nullable Throwable failure) {
         assert pool != null;
-        return releaseBuffers(false, failure);
+        return releaseBuffers(false, true, failure);
+    }
+
+    private @Nullable Throwable releaseBuffers(boolean keepFixedColumns, @Nullable Throwable failure) {
+        return releaseBuffers(keepFixedColumns, false, failure);
     }
 
     /**
-     * Frees the buffers of the view, or of a view that publishes, returns them to its pool or leaves them to the
-     * batches that still read them.
+     * Frees the buffers of the view, or of a view that publishes, returns them to its pool (or per-driver local cache)
+     * or leaves them to the batches that still read them.
      */
-    private @Nullable Throwable releaseBuffers(boolean keepFixedColumns, @Nullable Throwable failure) {
+    private @Nullable Throwable releaseBuffers(boolean keepFixedColumns, boolean allowLocalCache, @Nullable Throwable failure) {
         for (int i = 0, n = buffers.size(); i < n; i++) {
             final ColumnBuffer buffer = buffers.getQuick(i);
             if (buffer == null) {
@@ -520,7 +602,9 @@ public final class BatchView implements QuietCloseable {
             try {
                 if (pool != null) {
                     buffers.setQuick(i, null);
-                    failure = buffer.allocation.release(failure);
+                    failure = allowLocalCache && localCache != null
+                            ? localCache.releaseColumn(buffer.allocation, failure)
+                            : buffer.allocation.release(failure);
                 } else if (keepFixedColumns && (ColumnType.isFixedSize(buffer.getType())
                         || ColumnType.isSymbol(buffer.getType()) || ColumnType.isGeoHash(buffer.getType()))) {
                     buffer.clear();
@@ -539,7 +623,9 @@ public final class BatchView implements QuietCloseable {
             try {
                 if (pool != null) {
                     intLists.setQuick(i, null);
-                    failure = list.allocation.release(failure);
+                    failure = allowLocalCache && localCache != null
+                            ? localCache.releaseMapping(list.allocation, failure)
+                            : list.allocation.release(failure);
                 } else if (keepFixedColumns) {
                     list.clear();
                 } else {
@@ -554,11 +640,11 @@ public final class BatchView implements QuietCloseable {
             try {
                 if (pool != null) {
                     nativeOutputs = null;
-                    failure = outputs.allocation.release(failure);
-                } else if (keepFixedColumns && outputs.isFixedSize()) {
-                    outputs.clear();
-                } else {
-                    outputs.close();
+                    failure = allowLocalCache && localCache != null
+                            ? localCache.releaseOutputs(outputs.allocation, failure)
+                            : outputs.allocation.release(failure);
+                } else if (!keepFixedColumns || !outputs.isFixedSize()) {
+                    outputs.release();
                 }
             } catch (Throwable th) {
                 failure = Misc.foldCleanupFailure(failure, th);
@@ -567,7 +653,7 @@ public final class BatchView implements QuietCloseable {
         return failure;
     }
 
-    boolean canRetainColumns() {
+    public boolean canRetainColumns() {
         if (deferredProjection != null || hasRowIds && !rowIds.canRetain()) {
             return false;
         }
@@ -593,8 +679,25 @@ public final class BatchView implements QuietCloseable {
     }
 
     /**
-     * Limits the rows a buffer the view takes from its pool first has room for: the rows of the batches its driver
-     * reads.
+     * The bytes of the values, offsets and row selections that the writer of the view put into its buffers for the batch
+     * it holds.
+     */
+    public long getWrittenBytes() {
+        long bytes = nativeOutputs != null ? nativeOutputs.getWrittenBytes() : 0;
+        for (int i = 0, n = buffers.size(); i < n; i++) {
+            final ColumnBuffer buffer = buffers.getQuick(i);
+            bytes += buffer != null ? buffer.getAppendedBytes() : 0;
+        }
+        for (int i = 0, n = intLists.size(); i < n; i++) {
+            final BatchMapping list = intLists.getQuick(i);
+            bytes += list != null ? (long) list.size() * Integer.BYTES : 0;
+        }
+        return bytes;
+    }
+
+    /**
+     * Limits the rows that a buffer the view takes from its pool first has room for: the rows that its writer writes at
+     * once under a memory limit.
      */
     void limitPooledRows(int rows) {
         assert pool != null;
@@ -605,13 +708,26 @@ public final class BatchView implements QuietCloseable {
         this.rowCount = rowCount;
     }
 
+    /**
+     * Makes the view, without rows, stand for a row that failed with {@code error}, or, with null, for the rows it has.
+     */
+    public void setRowError(@Nullable AsyncQueryErrorState error) {
+        assert error == null || rowCount == 0;
+        rowError = error;
+    }
+
     void truncateOwnedRows(int count) {
         for (int i = 0, n = columns.size(); i < n; i++) {
             final ColumnBuffer buffer = buffers.getQuiet(i);
             if (buffer != null) {
                 final ColumnView column = columns.getQuick(i);
+                final SymbolTable symbols = column.getSymbolTable();
+                final BufferOwner symbolOwner = column.getSymbolOwner();
                 buffer.truncate(count);
-                buffer.publish(column, column.getSymbolTable());
+                buffer.publish(column, symbols);
+                if (symbols != null && column.getSymbolTable() == symbols) {
+                    column.setSymbolOwner(symbolOwner);
+                }
             }
         }
         final ColumnBuffer ids = buffers.getQuiet(columns.size());
@@ -620,5 +736,60 @@ public final class BatchView implements QuietCloseable {
             ids.publish(rowIds, null);
         }
         rowCount = count;
+    }
+
+    /**
+     * Maps the columns of {@code output} to the rows of {@code input} that {@code selection}, the output's int list 0,
+     * names; {@code mappingKeys} is scratch space.
+     */
+    public static void select(BatchView input, BatchMapping selection, BatchView output, LongList mappingKeys) {
+        select(input, selection, output, mappingKeys, output.getColumnCount());
+    }
+
+    /** Selects the input columns before any values the operator appends to the output. */
+    public static void select(BatchView input, BatchMapping selection, BatchView output, LongList mappingKeys, int columns) {
+        selectRowsFrom(input, selection, output, mappingKeys);
+        if (selection.size() > 0) {
+            for (int i = 0; i < columns; i++) {
+                selectColumn(input.getColumn(i), selection, output, i, mappingKeys);
+            }
+        }
+    }
+
+    /** Selects the input columns {@code columns}, in their order. */
+    public static void select(BatchView input, BatchMapping selection, BatchView output, LongList mappingKeys, IntList columns) {
+        selectRowsFrom(input, selection, output, mappingKeys);
+        if (selection.size() > 0) {
+            for (int i = 0, n = columns.size(); i < n; i++) {
+                selectColumn(input.getColumn(columns.getQuick(i)), selection, output, i, mappingKeys);
+            }
+        }
+    }
+
+    private static void selectColumn(ColumnView source, BatchMapping selection, BatchView output, int column, LongList mappingKeys) {
+        final ColumnView target = output.getColumn(column);
+        target.copyFrom(source);
+        if (source.getLayout() == ColumnView.LAYOUT_ABSENT) {
+            target.mapIdentity(0);
+        } else {
+            target.selectMapping(selection, output, mappingKeys, 1);
+        }
+    }
+
+    private static void selectRowsFrom(BatchView input, BatchMapping selection, BatchView output, LongList mappingKeys) {
+        // Bound the logical positions once before composing any column's physical index vector.
+        ColumnView.checkIndexes(selection, (int) selection.size(), input.getRowCount());
+        mappingKeys.clear();
+        output.selectRows(input, selection, mappingKeys, 1);
+    }
+
+    public interface DeferredProjection extends BatchOperator {
+        BatchCopier getInputCopier();
+
+        boolean hasFilters();
+
+        void materialize(BatchView source, int rowLo, int rowHi, BatchView target, BatchCopier copier, boolean ownSymbols);
+
+        Record recordAt(BatchView base, int row);
     }
 }

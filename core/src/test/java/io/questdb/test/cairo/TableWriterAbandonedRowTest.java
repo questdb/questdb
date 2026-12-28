@@ -744,6 +744,9 @@ public class TableWriterAbandonedRowTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .timestamp("ts")
                     .withPlanContaining("Index forward scan on: " + column)
+                    // BATCH adaptively chooses Index Scan on >=4-row tables and Frame Scan on 1-2-row tables (threshold 1/4).
+                    .withBatchPlanContaining(column + " = '" + prefix + n + "'")
+                    .withBatchPlanNotContaining("Table Scan")
                     .returns("ts\tc_long\n" + micros(rows.timestampOf(n)) + "\t" + n * 100_000L + "\n");
             assertQuery("SELECT ts, c_long FROM tab WHERE " + column + " = '" + prefix + abandonedN + "'")
                     .noLeakCheck()

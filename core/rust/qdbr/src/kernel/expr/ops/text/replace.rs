@@ -59,7 +59,7 @@ fn resolve(
         _ => return Ok(None),
     };
     if is_null_constant(raw, cx, 1)? || is_null_constant(raw, cx, 2)? {
-        return Ok(Some(Op::Fixed { value: View::NULL.to_value_bytes() }));
+        return Ok(Some(cx.fixed(View::NULL.to_value_bytes())?));
     }
     if !text_arg(raw, cx, 0, raw.ty, conversions)? {
         return Ok(None);
@@ -72,7 +72,7 @@ fn resolve(
     }
     limit_of(raw.name, raw.imms, raw.args.len())?;
     Ok(Some(Op::Guarded {
-        kernel: Kernel::new("REPLACE", run, true),
+        kernel: Kernel::new(run, true),
         // Java reads the term and its replacement for a text that is not NULL
         first: 0,
         guard: keep_present::<{ SqlType::STRING.code() }>,

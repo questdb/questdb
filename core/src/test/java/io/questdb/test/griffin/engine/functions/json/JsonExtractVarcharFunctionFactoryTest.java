@@ -27,6 +27,7 @@ package io.questdb.test.griffin.engine.functions.json;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Unsafe;
 import io.questdb.test.AbstractCairoTest;
@@ -326,7 +327,8 @@ public class JsonExtractVarcharFunctionFactoryTest extends AbstractCairoTest {
 
     @Test
     public void testLazyAndBoundedSinkAllocation() throws Exception {
-        assertMemoryLeak(() -> {
+        // Verifies legacy Java JsonExtractVarcharFunctionFactory eager open-time sink allocation and cursor-close deflation.
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             execute("""
                     create table json_lazy as (
                         select x::int id,
@@ -416,7 +418,7 @@ public class JsonExtractVarcharFunctionFactoryTest extends AbstractCairoTest {
                             v
                             abcdefghijklmnopqrstuvwxyz012345
                             """);
-        });
+        }));
     }
 
     @Test

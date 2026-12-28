@@ -186,8 +186,48 @@ public final class SampleByFillGrid {
         return Long.MAX_VALUE;
     }
 
+    /**
+     * The start of a bucket in the local time of the grid that {@link #firstBucket} anchored for {@code firstTs}, or
+     * {@link Numbers#LONG_NULL} where the calendar has the buckets start.
+     */
+    public long getLocalOrigin(long firstTs) {
+        if (fromTs != Numbers.LONG_NULL) {
+            return fromTs + calendarOffset;
+        }
+        if (!CommonUtils.isSubDayUnit(samplingIntervalUnit) && (calendarOffset != 0 || tzRules != null)) {
+            return CommonUtils.originFromOffset(calendarOffset);
+        }
+        return firstTs;
+    }
+
+    /**
+     * Where the grid that starts at {@code bucket} may start for a reader of its last {@code count} buckets, one of which
+     * is that of {@code timestamp}, or a later one: at least {@code count} buckets before it, and about twice as many at
+     * most.
+     */
+    public long getLateStart(long bucket, long timestamp, long count) {
+        // no bucket of a calendar is twice as long as the average one
+        final long approx = timestampSampler.getApproxBucketSize();
+        if (approx <= 0 || approx > Long.MAX_VALUE / 2 || count < 0 || timestamp <= bucket) {
+            return bucket;
+        }
+        final long length = 2 * approx;
+        final long span = timestamp - bucket;
+        if (span <= 0 || span / length <= count) {
+            return bucket;
+        }
+        return Math.max(bucket, timestampSampler.round(timestamp - count * length));
+    }
+
     public long getMaxTimestamp() {
         return maxTimestamp;
+    }
+
+    /**
+     * The TIME ZONE whose local time the grid follows, or null for UTC.
+     */
+    public @Nullable CharSequence getTimezone() {
+        return tzRules != null ? tzFunc.getStrA(null) : null;
     }
 
     public boolean hasExplicitTo() {

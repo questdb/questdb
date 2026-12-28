@@ -54,7 +54,7 @@ import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.batch.BatchSource;
 import io.questdb.griffin.batch.BatchSourceProvider;
 import io.questdb.griffin.batch.CursorBatchSource;
-import io.questdb.griffin.batch.ExplainNode;
+import io.questdb.griffin.batch.plan.ExplainNode;
 import io.questdb.griffin.model.ExecutionModel;
 import io.questdb.griffin.model.QueryModel;
 import io.questdb.log.Log;

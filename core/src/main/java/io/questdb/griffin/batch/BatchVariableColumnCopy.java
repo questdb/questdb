@@ -38,7 +38,7 @@ final class BatchVariableColumnCopy {
         if (hi <= lo) {
             return;
         }
-        if (source.getLayout() == ColumnView.LAYOUT_VARCHAR_SLICE) {
+        if (source.getLayout() == ColumnView.LAYOUT_VARCHAR_SLICE || source.getLayout() == ColumnView.LAYOUT_DICT) {
             assert varchar != null;
             for (int row = lo; row < hi; row++) {
                 VarcharTypeDriver.appendValue(aux, data, source.varchar(row, varchar));

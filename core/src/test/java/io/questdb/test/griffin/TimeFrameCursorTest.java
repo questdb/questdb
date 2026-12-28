@@ -64,12 +64,14 @@ import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.DefaultTestCairoConfiguration;
+import io.questdb.test.cairo.Overrides;
 import io.questdb.test.cairo.fuzz.FailureFileFacade;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.LimitedMemoryTracker;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
+import org.junit.Before;
 import org.junit.Test;
 
 import java.lang.reflect.Field;
@@ -84,6 +86,13 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 public class TimeFrameCursorTest extends AbstractCairoTest {
+
+    @Before
+    @Override
+    public void setUp() {
+        super.setUp();
+        Overrides.assumeLegacyEngine("Tests legacy TablePageFrameCursor and TimeFrameCursorImpl / ConcurrentTimeFrameCursorImpl internals");
+    }
 
     /**
      * {@code addNativePartitionFrames} pre-computes, per partition, how many page frames a forward scan
@@ -377,7 +386,7 @@ public class TimeFrameCursorTest extends AbstractCairoTest {
                             final TaskWait.Sink previous = TaskWait.enter(pending::set);
                             try {
                                 Assert.assertTrue(opening.await(10, TimeUnit.SECONDS));
-                                Assert.assertEquals(TimeFrameCursor.FRAME_PENDING, cursor.tryOpen());
+                                Assert.assertFalse(state.tryEnsurePartitionOpened(partition));
                                 Assert.assertNotNull(pending.get());
                                 if (completeBeforeArm) {
                                     release.countDown();
@@ -388,7 +397,8 @@ public class TimeFrameCursorTest extends AbstractCairoTest {
                                 release.countDown();
                                 Assert.assertTrue(ready.await(10, TimeUnit.SECONDS));
                                 owner.get(10, TimeUnit.SECONDS);
-                                Assert.assertEquals(1, cursor.tryOpen());
+                                Assert.assertTrue(state.tryEnsurePartitionOpened(partition));
+                                Assert.assertEquals(1, cursor.open());
                                 cursor.recordAt(cursor.getRecord(), partition, 0);
                                 Assert.assertEquals(partition + 1L, cursor.getRecord().getLong(0));
                             } finally {

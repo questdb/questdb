@@ -26,6 +26,7 @@ package io.questdb.test.griffin;
 
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.TextPlanSink;
@@ -115,23 +116,31 @@ public class TopKTest extends AbstractCairoTest {
             createRows();
             final int oldMode = sqlExecutionContext.getJitMode();
             final boolean wasParallel = sqlExecutionContext.isParallelTopKEnabled();
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
             sqlExecutionContext.setParallelTopKEnabled(true);
-            RecordCursorFactory retained = null;
             try {
-                bindVariableService.setInt(0, 0);
-                try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
-                    retained = compiler.compile("SELECT id,rank+1 AS value FROM lp_top_filter WHERE rank>$1 ORDER BY id DESC,label LIMIT 3", sqlExecutionContext).getRecordCursorFactory();
-                    try (RecordCursorFactory ignored = compiler.compile("SELECT label FROM lp_top_filter WHERE keep", sqlExecutionContext).getRecordCursorFactory()) {
-                        Assert.assertNotNull(ignored);
+                for (QueryEngine queryEngine : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
+                    sqlExecutionContext.setQueryEngine(queryEngine);
+                    RecordCursorFactory retained = null;
+                    try {
+                        bindVariableService.setInt(0, 0);
+                        try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                            retained = compiler.compile("SELECT id,rank+1 AS value FROM lp_top_filter WHERE rank>$1 ORDER BY id DESC,label LIMIT 3", sqlExecutionContext).getRecordCursorFactory();
+                            try (RecordCursorFactory ignored = compiler.compile("SELECT label FROM lp_top_filter WHERE keep", sqlExecutionContext).getRecordCursorFactory()) {
+                                Assert.assertNotNull(ignored);
+                            }
+                        }
+                        assertPlan(retained, queryEngine == QueryEngine.BATCH ? "Top K" : (JitUtil.isJitSupported() ? "Async JIT Top K" : "Async Top K"));
+                        assertFactory(retained).withContext(sqlExecutionContext).inferRandomAccess().inferTimestamp().sizeMayVary().returns("id\tvalue\n4\t5\n3\t4\n2\t3\n");
+                        bindVariableService.setInt(0, 3);
+                        assertFactory(retained).withContext(sqlExecutionContext).inferRandomAccess().inferTimestamp().sizeMayVary().returns("id\tvalue\n4\t5\n");
+                    } finally {
+                        Misc.free(retained);
                     }
                 }
-                assertPlan(retained, JitUtil.isJitSupported() ? "Async JIT Top K" : "Async Top K");
-                assertFactory(retained).withContext(sqlExecutionContext).inferRandomAccess().inferTimestamp().sizeMayVary().returns("id\tvalue\n4\t5\n3\t4\n2\t3\n");
-                bindVariableService.setInt(0, 3);
-                assertFactory(retained).withContext(sqlExecutionContext).inferRandomAccess().inferTimestamp().sizeMayVary().returns("id\tvalue\n4\t5\n");
             } finally {
-                Misc.free(retained);
+                sqlExecutionContext.setQueryEngine(previousEngine);
                 sqlExecutionContext.setJitMode(oldMode);
                 sqlExecutionContext.setParallelTopKEnabled(wasParallel);
             }
@@ -156,6 +165,7 @@ public class TopKTest extends AbstractCairoTest {
                     assertQuery("SELECT id,label FROM lp_top_filter ORDER BY id DESC,label LIMIT " + c[0])
                             .noLeakCheck()
                             .withPlanNotContaining("Top K")
+                            .withBatchPlanContaining("Top K", "limit: " + c[0].replace(",", ", "))
                             .inferRandomAccess()
                             .sizeMayVary()
                             .returns(c[1]);
@@ -186,6 +196,19 @@ public class TopKTest extends AbstractCairoTest {
                 assertQuery("SELECT x,y FROM (SELECT b AS x,aa AS y FROM (SELECT a AS aa,b FROM lp_top_nested)) ORDER BY x,y LIMIT 2")
                         .noLeakCheck()
                         .withPlan(plan)
+                        .withBatchPlan("""
+                                -------------------------------------------------
+                                | Id | Operation      | Table         | Workers |
+                                -------------------------------------------------
+                                |  0 | Top K          |               |       1 |
+                                |  1 | └─Projection   |               |       1 |
+                                |  2 |   └─Table Scan | lp_top_nested |       1 |
+                                -------------------------------------------------
+
+                                  0 - keys: [x, y]
+                                      limit: 2
+                                  1 - columns: [b AS x, a AS y]
+                                """)
                         .expectSize()
                         .returns("x\ty\n10\t4\n20\t3\n");
                 assertQuery("SELECT y,x FROM (SELECT bb AS x,aa AS y FROM (SELECT a AS aa,b AS bb FROM lp_top_nested)) ORDER BY x,y LIMIT 2")
@@ -199,6 +222,21 @@ public class TopKTest extends AbstractCairoTest {
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: lp_top_nested
+                                """)
+                        .withBatchPlan("""
+                                ---------------------------------------------------
+                                | Id | Operation        | Table         | Workers |
+                                ---------------------------------------------------
+                                |  0 | Projection       |               |       1 |
+                                |  1 | └─Top K          |               |       1 |
+                                |  2 |   └─Projection   |               |       1 |
+                                |  3 |     └─Table Scan | lp_top_nested |       1 |
+                                ---------------------------------------------------
+
+                                  0 - columns: [y, x]
+                                  1 - keys: [x, y]
+                                      limit: 2
+                                  2 - columns: [b AS x, a AS y]
                                 """)
                         .expectSize()
                         .returns("y\tx\n4\t10\n3\t20\n");
@@ -227,11 +265,25 @@ public class TopKTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: lp_top_pruned
                                 """)
+                        .withBatchPlan("""
+                                -------------------------------------------------
+                                | Id | Operation      | Table         | Workers |
+                                -------------------------------------------------
+                                |  0 | Top K          |               |       1 |
+                                |  1 | └─Projection   |               |       1 |
+                                |  2 |   └─Table Scan | lp_top_pruned |       1 |
+                                -------------------------------------------------
+
+                                  0 - keys: [a, b]
+                                      limit: 2
+                                  1 - columns: [b, a]
+                                """)
                         .expectSize()
                         .returns("b\ta\n40\t1\n30\t2\n");
                 assertQuery("SELECT * FROM (SELECT b,a FROM (SELECT a+1 aa,a,b FROM lp_top_pruned) WHERE a > 1) ORDER BY a,b LIMIT 2")
                         .noLeakCheck()
                         .withPlanContaining("Top K lo: 2")
+                        .withBatchPlanContaining("Top K", "limit: 2", "filter: a > 1")
                         .expectSize()
                         .returns("b\ta\n30\t2\n20\t3\n");
             } finally {
@@ -245,18 +297,23 @@ public class TopKTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createRows();
             final boolean wasParallel = sqlExecutionContext.isParallelTopKEnabled();
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setParallelTopKEnabled(true);
             try {
-                bindVariableService.setBoolean(0, true);
-                try (RecordCursorFactory factory = select("SELECT id,rank+1 AS value FROM lp_top_filter WHERE $1 ORDER BY id DESC,label LIMIT 3")) {
-                    assertPlan(factory, "Async Top K");
-                    assertFactory(factory).withContext(sqlExecutionContext).inferRandomAccess().inferTimestamp().sizeMayVary().returns("id\tvalue\n4\t5\n3\t4\n2\t3\n");
-                    bindVariableService.setBoolean(0, false);
-                    assertFactory(factory).withContext(sqlExecutionContext).inferRandomAccess().inferTimestamp().sizeMayVary().returns("id\tvalue\n");
+                for (QueryEngine queryEngine : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
+                    sqlExecutionContext.setQueryEngine(queryEngine);
                     bindVariableService.setBoolean(0, true);
-                    assertFactory(factory).withContext(sqlExecutionContext).inferRandomAccess().inferTimestamp().sizeMayVary().returns("id\tvalue\n4\t5\n3\t4\n2\t3\n");
+                    try (RecordCursorFactory factory = select("SELECT id,rank+1 AS value FROM lp_top_filter WHERE $1 ORDER BY id DESC,label LIMIT 3")) {
+                        assertPlan(factory, queryEngine == QueryEngine.BATCH ? "Top K" : "Async Top K");
+                        assertFactory(factory).withContext(sqlExecutionContext).inferRandomAccess().inferTimestamp().sizeMayVary().returns("id\tvalue\n4\t5\n3\t4\n2\t3\n");
+                        bindVariableService.setBoolean(0, false);
+                        assertFactory(factory).withContext(sqlExecutionContext).inferRandomAccess().inferTimestamp().sizeMayVary().returns("id\tvalue\n");
+                        bindVariableService.setBoolean(0, true);
+                        assertFactory(factory).withContext(sqlExecutionContext).inferRandomAccess().inferTimestamp().sizeMayVary().returns("id\tvalue\n4\t5\n3\t4\n2\t3\n");
+                    }
                 }
             } finally {
+                sqlExecutionContext.setQueryEngine(previousEngine);
                 sqlExecutionContext.setParallelTopKEnabled(wasParallel);
             }
         });
@@ -269,15 +326,18 @@ public class TopKTest extends AbstractCairoTest {
             try (SqlExecutionContextImpl context = TestUtils.createSqlExecutionCtx(engine, 4)) {
                 context.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
                 context.setParallelTopKEnabled(true);
-                final RecordCursorFactory retained;
-                try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
-                    retained = compiler.compile("SELECT id,upper(label) AS name FROM lp_top_filter WHERE CASE WHEN id>1 THEN lower(label) IN ('a','c') ELSE false END ORDER BY id DESC,label LIMIT 2", context).getRecordCursorFactory();
-                }
-                try (RecordCursorFactory factory = retained) {
-                    final TextPlanSink plan = new TextPlanSink();
-                    plan.of(factory, context);
-                    TestUtils.assertContains(plan.getSink(), "Async Top K");
-                    assertFactory(factory).withContext(context).inferRandomAccess().inferTimestamp().sizeMayVary().returns("id\tname\n3\tC\n2\tA\n");
+                for (QueryEngine queryEngine : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
+                    context.setQueryEngine(queryEngine);
+                    final RecordCursorFactory retained;
+                    try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                        retained = compiler.compile("SELECT id,upper(label) AS name FROM lp_top_filter WHERE CASE WHEN id>1 THEN lower(label) IN ('a','c') ELSE false END ORDER BY id DESC,label LIMIT 2", context).getRecordCursorFactory();
+                    }
+                    try (RecordCursorFactory factory = retained) {
+                        final TextPlanSink plan = new TextPlanSink();
+                        plan.of(factory, context);
+                        TestUtils.assertContains(plan.getSink(), queryEngine == QueryEngine.BATCH ? "Top K" : "Async Top K");
+                        assertFactory(factory).withContext(context).inferRandomAccess().inferTimestamp().sizeMayVary().returns("id\tname\n3\tC\n2\tA\n");
+                    }
                 }
             }
         });
@@ -287,6 +347,7 @@ public class TopKTest extends AbstractCairoTest {
         assertQuery(sql)
                 .noLeakCheck()
                 .withPlanContaining(algorithm)
+                .withBatchPlanContaining("Top K")
                 .inferRandomAccess()
                 .sizeMayVary()
                 .returns(expected);

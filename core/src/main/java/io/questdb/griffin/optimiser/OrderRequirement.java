@@ -24,7 +24,6 @@
 
 package io.questdb.griffin.optimiser;
 
-import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.GuardedReadPlan;
 import io.questdb.griffin.plan.logical.LatestByPlan;
@@ -292,12 +291,12 @@ final class OrderRequirement implements Mutable {
             return this;
         }
         for (int i = 0, n = keys.size(); i < n; i++) {
-            final ColumnExpression column = LogicalPlans.passedColumn(project, keys.getColumnIds().getQuick(i));
-            if (column == null) {
+            final int sourceId = LogicalPlans.projectedSourceColumnId(project, keys.getColumnIds().getQuick(i));
+            if (sourceId < 0) {
                 order.clear();
                 return this;
             }
-            order.getColumnIds().add(column.getColumnId());
+            order.getColumnIds().add(sourceId);
             order.getDirections().add(keys.getDirections().getQuick(i));
         }
         orderedPlan = project.getChild();

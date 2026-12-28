@@ -145,6 +145,7 @@ public class WalUpdateFilterValidationTest extends AbstractCairoTest {
             // the value the engine will compare against, printed by the statement itself before it runs
             assertQuery("UPDATE u SET v = 999 WHERE other > 1_720_468_802 * 1_000_000")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Update", "filter: other > -607497088")
                     .assertsPlanContaining("Update table: u", "filter: -607497088<other");
             // and the preview that names the rows it will touch
             assertQuery("SELECT count() AS c FROM u WHERE other > 1_720_468_802 * 1_000_000")
@@ -406,6 +407,7 @@ public class WalUpdateFilterValidationTest extends AbstractCairoTest {
             assertUpdateReach("d > 1_720_468_802 * 1_000_000", 2, BOTH_REACH_ROWS_UPDATED);
             assertQuery("UPDATE r SET v = 999 WHERE d > 1_720_468_802 * 1_000")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Update", "filter: d > -1813083696")
                     .assertsPlanContaining("Update table: r", "-1813083696<d");
             assertUpdateReach("d > 1_720_468_802 * 1_000", 2, BOTH_REACH_ROWS_UPDATED);
             // the arithmetic one level below the comparison

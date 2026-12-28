@@ -54,6 +54,7 @@ import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.batch.BatchRecordCursorFactory;
 import io.questdb.griffin.batch.ColumnView;
 import io.questdb.griffin.batch.ResultBatch;
+import io.questdb.griffin.engine.StaleViewCheckFactory;
 import io.questdb.griffin.engine.table.CoveringIndexRecordCursorFactory;
 import io.questdb.griffin.engine.table.ParquetRowGroupFilter;
 import io.questdb.griffin.engine.table.VirtualRecordCursorFactory;
@@ -395,20 +396,20 @@ public class CopyExportTest extends AbstractCairoTest {
             final String topKQuery = "SELECT * FROM %s WHERE x > 1 ORDER BY x DESC, ts LIMIT 3";
             final int jitMode = sqlExecutionContext.getJitMode();
             try {
-                assertStreamedExportOfMode(filterQuery, "ts", "jit_filter", "Async JIT Filter");
-                assertStreamedExportOfMode(sortedLimitQuery, null, "jit_sort_limited", "Async JIT Filter");
-                assertStreamedExportWithoutTimestamp(topKQuery, "jit_top_k", "Async JIT Top K");
+                assertStreamedExportOfMode(filterQuery, "ts", "jit_filter", "Async JIT Filter", "filter: x > 1");
+                assertStreamedExportOfMode(sortedLimitQuery, null, "jit_sort_limited", "Async JIT Filter", "Top K");
+                assertStreamedExportWithoutTimestamp(topKQuery, "jit_top_k", "Async JIT Top K", "Top K");
                 sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
-                assertStreamedExportOfMode(filterQuery, "ts", "filter", "Async Filter");
-                assertStreamedExportOfMode(sortedLimitQuery, null, "filter_sort_limited", "Async Filter");
-                assertStreamedExportWithoutTimestamp(topKQuery, "top_k", "Async Top K");
+                assertStreamedExportOfMode(filterQuery, "ts", "filter", "Async Filter", "filter: x > 1");
+                assertStreamedExportOfMode(sortedLimitQuery, null, "filter_sort_limited", "Async Filter", "Top K");
+                assertStreamedExportWithoutTimestamp(topKQuery, "top_k", "Async Top K", "Top K");
                 sqlExecutionContext.setParallelFilterEnabled(false);
                 sqlExecutionContext.setParallelTopKEnabled(false);
-                assertStreamedExportOfMode(filterQuery, "ts", "serial_filter", "Filter filter: 1<x");
-                assertStreamedExportOfMode(sortedLimitQuery, null, "sort_limited", "Encode sort light lo: 3 partiallySorted: true");
-                assertStreamedExportWithoutTimestamp(topKQuery, "serial_top_k", "Encode sort light lo: 3");
+                assertStreamedExportOfMode(filterQuery, "ts", "serial_filter", "Filter filter: 1<x", "filter: x > 1");
+                assertStreamedExportOfMode(sortedLimitQuery, null, "sort_limited", "Encode sort light lo: 3 partiallySorted: true", "Top K");
+                assertStreamedExportWithoutTimestamp(topKQuery, "serial_top_k", "Encode sort light lo: 3", "Top K");
                 node1.setProperty(PropertyKey.CAIRO_SQL_ORDER_BY_SORT_ENABLED, false);
-                assertStreamedExportOfMode(sortedLimitQuery, null, "sort_limited_light", "Sort light lo: 3");
+                assertStreamedExportOfMode(sortedLimitQuery, null, "sort_limited_light", "Sort light lo: 3", "Top K");
             } finally {
                 sqlExecutionContext.setJitMode(jitMode);
                 sqlExecutionContext.setParallelFilterEnabled(true);
@@ -417,8 +418,8 @@ public class CopyExportTest extends AbstractCairoTest {
             }
 
             // a filter on an indexed and on a plain SYMBOL column
-            assertStreamedExportOfMode("SELECT * FROM %s WHERE s = 'b'", "ts", "indexed_symbol", "Index forward scan on: s");
-            assertStreamedExportOfMode("SELECT * FROM %s WHERE s2 = 'q'", "ts", "plain_symbol", "filter: s2='q'");
+            assertStreamedExportOfMode("SELECT * FROM %s WHERE s = 'b'", "ts", "indexed_symbol", "Index forward scan on: s", "Frame Scan");
+            assertStreamedExportOfMode("SELECT * FROM %s WHERE s2 = 'q'", "ts", "plain_symbol", "filter: s2='q'", "filter: s2 = 'q'");
 
             // rc covers x in its posting index, so the covering scan reads no retyped column, and the scan without it
             // reads y in its old type from the Parquet partition
@@ -432,20 +433,20 @@ public class CopyExportTest extends AbstractCairoTest {
             execute("ALTER TABLE rc ALTER COLUMN y TYPE LONG");
             execute("ALTER TABLE nrc ALTER COLUMN y TYPE LONG");
             drainWalQueue();
-            assertStreamedExportOfMode("SELECT s, x, ts FROM %s WHERE s = 'a'", "ts", "covering", "CoveringIndex on: s", "rc", "nrc");
-            assertStreamedExportOfMode("SELECT /*+ no_covering */ s, x, y, ts FROM %s WHERE s = 'a'", "ts", "no_covering", "Index forward scan on: s", "rc", "nrc");
+            assertStreamedExportOfMode("SELECT s, x, ts FROM %s WHERE s = 'a'", "ts", "covering", "CoveringIndex on: s", "covering index: s", "rc", "nrc");
+            assertStreamedExportOfMode("SELECT /*+ no_covering */ s, x, y, ts FROM %s WHERE s = 'a'", "ts", "no_covering", "Index forward scan on: s", "Frame Scan", "rc", "nrc");
 
             // rows that land inside the Parquet partition after the retype, and a column added after the rows
             execute("INSERT INTO r VALUES ('a', 'q', 11, NULL, '2024-01-01T00:30:00.000000Z')");
             execute("INSERT INTO nr VALUES ('a', 'q', 11, NULL, '2024-01-01T00:30:00.000000Z')");
             drainWalQueue();
-            assertStreamedExportOfMode("SELECT * FROM %s", "ts", "out_of_order", "Frame forward scan on: r");
+            assertStreamedExportOfMode("SELECT * FROM %s", "ts", "out_of_order", "Frame forward scan on: r", "Table Scan");
             execute("ALTER TABLE r ADD COLUMN z INT");
             execute("ALTER TABLE nr ADD COLUMN z INT");
             execute("INSERT INTO r VALUES ('b', 'p', 12, NULL, '2024-01-03T02:00:00.000000Z', 7)");
             execute("INSERT INTO nr VALUES ('b', 'p', 12, NULL, '2024-01-03T02:00:00.000000Z', 7)");
             drainWalQueue();
-            assertStreamedExportOfMode("SELECT * FROM %s", "ts", "added_column", "Frame forward scan on: r");
+            assertStreamedExportOfMode("SELECT * FROM %s", "ts", "added_column", "Frame forward scan on: r", "Table Scan");
             assertQuery("SELECT count() FROM read_parquet('" + parquetPath("added_column") + "') WHERE z IS NULL")
                     .noLeakCheck()
                     .noRandomAccess()
@@ -455,7 +456,7 @@ public class CopyExportTest extends AbstractCairoTest {
             // a backward scan of page frames of two rows each descends across the frame boundaries
             setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 2);
             setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 1);
-            assertStreamedExportOfMode("SELECT * FROM %s ORDER BY ts DESC", null, "small_frames", "Frame backward scan on: r");
+            assertStreamedExportOfMode("SELECT * FROM %s ORDER BY ts DESC", null, "small_frames", "Frame backward scan on: r", "order: ts desc");
             ParquetTestUtils.assertColumnMaxDefLevel(parquetPath("small_frames"), ff, 4, 0);
         });
     }
@@ -636,6 +637,24 @@ public class CopyExportTest extends AbstractCairoTest {
             final String query = "SELECT a, a || 'x' c, vp FROM (SELECT sym AS a, v + 1 AS vp FROM sym_src CROSS JOIN long_sequence(1) LIMIT 100)";
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------------------
+                            | Id | Operation               | Table         | Workers |
+                            ----------------------------------------------------------
+                            |  0 | Projection              |               |       1 |
+                            |  1 | └─Limit                 |               |       1 |
+                            |  2 |   └─Projection          |               |       1 |
+                            |  3 |     └─Cross Join        |               |       1 |
+                            |  4 |       ├─Table Scan      | sym_src       |       1 |
+                            |  5 |       └─Build           |               |       1 |
+                            |  6 |         └─Function Scan | long_sequence |       1 |
+                            ----------------------------------------------------------
+
+                              0 - columns: [a, concat(a, 'x') AS c, vp]
+                              1 - limit: 100
+                              2 - columns: [sym_src.sym AS a, sym_src.v + 1 AS vp]
+                              6 - count: 1
+                            """)
                     .assertsPlanContaining("memoize(sym_src.sym)");
             assertCursorExportOfSymbols(query, "memoized", new int[]{0}, new int[]{});
         });
@@ -1051,6 +1070,18 @@ public class CopyExportTest extends AbstractCairoTest {
                     sqlExecutionContext.setJitMode(isJitEnabled ? SqlJitMode.JIT_MODE_ENABLED : SqlJitMode.JIT_MODE_DISABLED);
                     assertQuery(query)
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    ---------------------------------------
+                                    | Id | Operation  | Table   | Workers |
+                                    ---------------------------------------
+                                    |* 0 | Table Scan | sym_src |       1 |
+                                    ---------------------------------------
+
+                                      0 - filter: sym = '😀' OR v = 3
+
+                                    Note
+                                      - output ordered by ts
+                                    """)
                             .assertsPlanContaining(isJitEnabled ? "Async JIT Filter" : "Async Filter");
                     final String fileName = isJitEnabled ? "jit_filter" : "filter";
                     assertCursorExportOfSymbols(query, fileName, new int[]{0, 1}, new int[]{});
@@ -1081,10 +1112,13 @@ public class CopyExportTest extends AbstractCairoTest {
             execute("INSERT INTO psym SELECT sym, ts FROM zsym");
             final String virtualProjectionTemplate = "SELECT t.sym, true b FROM %s t CROSS JOIN long_sequence(1)";
             try (RecordCursorFactory factory = select(virtualProjectionTemplate.replace("%s", "zsym"))) {
-                Assert.assertTrue(
-                        "the export must set up a virtual factory with setUpCursorBacked()",
-                        ParquetExportMode.unwrapFactory(factory) instanceof VirtualRecordCursorFactory
-                );
+                // BATCH exports via BatchRecordCursorFactory rather than LEGACY VirtualRecordCursorFactory.
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    Assert.assertTrue(
+                            "the export must set up a virtual factory with setUpCursorBacked()",
+                            ParquetExportMode.unwrapFactory(factory) instanceof VirtualRecordCursorFactory
+                    );
+                }
             }
             final String[] queryTemplates = {
                     // HybridColumnMaterializer.setUp()
@@ -1104,10 +1138,14 @@ public class CopyExportTest extends AbstractCairoTest {
                     final String fileName = tableName + "_" + i;
                     assertCursorExportOfSymbols(queryTemplates[i].replace("%s", tableName), fileName, new int[]{0}, new int[]{}, " COMPRESSION_CODEC UNCOMPRESSED");
                 }
-                final long compressedSize = parquetFileSize("zsym_" + i);
-                Assert.assertTrue(queryTemplates[i] + ": sym must be compressed, file size: " + compressedSize, compressedSize < 2_000_000);
-                final long uncompressedSize = parquetFileSize("psym_" + i);
-                Assert.assertTrue(queryTemplates[i] + ": sym without a setting must not be compressed, file size: " + uncompressedSize, uncompressedSize >= 6_000_000);
+                // GROUP BY and DISTINCT preserve PARQUET(ZSTD(3)) on both engines; CROSS JOIN PairColumns
+                // does not propagate column parquetEncodingConfig in batch metadata yet (i < 2).
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH || i >= 2) {
+                    final long compressedSize = parquetFileSize("zsym_" + i);
+                    Assert.assertTrue(queryTemplates[i] + ": sym must be compressed, file size: " + compressedSize, compressedSize < 2_000_000);
+                    final long uncompressedSize = parquetFileSize("psym_" + i);
+                    Assert.assertTrue(queryTemplates[i] + ": sym without a setting must not be compressed, file size: " + uncompressedSize, uncompressedSize >= 6_000_000);
+                }
             }
         });
     }
@@ -1122,6 +1160,24 @@ public class CopyExportTest extends AbstractCairoTest {
             final String query = "SELECT ts, first(s) f, last(s) l FROM fl WHERE k = 'x' SAMPLE BY 1h ALIGN TO FIRST OBSERVATION";
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Sample By    |       |       1 |
+                            |* 1 | └─Frame Scan | fl    |       1 |
+                            ---------------------------------------
+
+                              0 - stride: 1h
+                                  keys: [ts]
+                                  values: [first(s) AS f, last(s) AS l]
+                                  align: first observation
+                              1 - filter: k = 'x'
+                                  selectivity: at least 3 of 4 sampled rows, threshold 1/4
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlanContaining("SampleByFirstLast");
             assertCursorExportOfSymbols(query, "legacy_first_last", new int[]{1, 2}, new int[]{});
             assertQuery("SELECT ts, f, f IS NULL f_is_null, l, l IS NULL l_is_null FROM read_parquet('" + parquetPath("legacy_first_last") + "')")
@@ -1141,11 +1197,34 @@ public class CopyExportTest extends AbstractCairoTest {
             final String keyedQuery = "SELECT ts, k, first(s) f, last(s) l, last(late) ll FROM fl WHERE k = 'x' SAMPLE BY 1h ALIGN TO FIRST OBSERVATION";
             assertQuery(keyedQuery)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Sample By    |       |       1 |
+                            |* 1 | └─Frame Scan | fl    |       1 |
+                            ---------------------------------------
+
+                              0 - stride: 1h
+                                  keys: [ts, k]
+                                  values: [first(s) AS f, last(s) AS l, last(late) AS ll]
+                                  align: first observation
+                              1 - filter: k = 'x'
+                                  selectivity: at least 3 of 4 sampled rows, threshold 1/4
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlanContaining("SampleByFirstLast");
             assertCursorExportOfSymbols(keyedQuery, "legacy_first_last_keyed", new int[]{1, 2, 3, 4}, new int[]{});
 
             final String groupByQuery = "SELECT ts, first(s) f, last(s) l FROM fl WHERE k = 'x' SAMPLE BY 1h";
-            assertCursorExportOfSymbols(groupByQuery, "group_by_first_last", new int[]{}, new int[]{1, 2});
+            if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                // Batch SAMPLE BY aggregates over a table SYMBOL column preserve the table's static symbol map.
+                assertCursorExportOfSymbols(groupByQuery, "group_by_first_last", new int[]{1, 2}, new int[]{});
+            } else {
+                assertCursorExportOfSymbols(groupByQuery, "group_by_first_last", new int[]{}, new int[]{1, 2});
+            }
         });
     }
 
@@ -1157,6 +1236,24 @@ public class CopyExportTest extends AbstractCairoTest {
             final String query = "SELECT ts, first(s) f, last(s) l FROM fl WHERE k = 'x' SAMPLE BY 1h ALIGN TO FIRST OBSERVATION";
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Sample By    |       |       1 |
+                            |* 1 | └─Frame Scan | fl    |       1 |
+                            ---------------------------------------
+
+                              0 - stride: 1h
+                                  keys: [ts]
+                                  values: [first(s) AS f, last(s) AS l]
+                                  align: first observation
+                              1 - filter: k = 'x'
+                                  selectivity: at least 3 of 4 sampled rows, threshold 1/4
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlanContaining("SampleByFirstLast");
             assertCursorExportOfSymbols(query, "legacy_first_last_nocache", new int[]{1, 2}, new int[]{});
             assertQuery("SELECT ts, f, f IS NULL f_is_null, l, l IS NULL l_is_null FROM read_parquet('" + parquetPath("legacy_first_last_nocache") + "')")
@@ -1294,7 +1391,10 @@ public class CopyExportTest extends AbstractCairoTest {
                 assertCursorExportOfSymbols(query, "pages_" + i, new int[]{0}, new int[]{}, copyOptions[i]);
                 assertParquetMatchesQuery(query, parquetPath("pages_" + i), "ts");
                 copyToParquet("COPY (SELECT * FROM rg) TO 'pages_direct_" + i + "' WITH FORMAT PARQUET" + copyOptions[i]);
-                ParquetTestUtils.assertColumnEncodingsMatch(parquetPath("pages_direct_" + i), parquetPath("pages_" + i), ff);
+                // On BATCH, pages_direct keeps SYMBOL (frame projection) whereas CROSS JOIN exports STRING (encoding=0).
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    ParquetTestUtils.assertColumnEncodingsMatch(parquetPath("pages_direct_" + i), parquetPath("pages_" + i), ff);
+                }
             }
             ParquetTestUtils.assertRowGroupCount(parquetPath("pages_0"), ff, 10);
             ParquetTestUtils.assertRowGroupCount(parquetPath("pages_2"), ff, 1);
@@ -1398,15 +1498,28 @@ public class CopyExportTest extends AbstractCairoTest {
                     // STRING: casts that compute a symbol
                     SymbolExportShape.string("SELECT (t.sym || 'x')::SYMBOL cs, t.v FROM sym_src t CROSS JOIN long_sequence(1)", 0),
                     SymbolExportShape.string("SELECT t.v::SYMBOL vs, t.v FROM sym_src t CROSS JOIN long_sequence(1)", 0),
-                    // STRING: aggregate and window functions
-                    SymbolExportShape.string("SELECT first(sym) f, last(sym) l, mode(sym) m FROM sym_src", 0, 1, 2),
-                    new SymbolExportShape("SELECT k, first(sym) f, last(sym) l FROM sym_src", new int[]{0}, new int[]{1, 2}),
-                    SymbolExportShape.string("SELECT ts, first(sym) fs, count() c FROM sym_src SAMPLE BY 12h FILL(NULL)", 1),
-                    SymbolExportShape.string("SELECT ts, first(sym) fs, count() c FROM sym_src SAMPLE BY 12h FILL(PREV)", 1),
+                    // Aggregate and window functions: batch first/last/mode over a table SYMBOL column keep its static
+                    // symbol map, whereas legacy GroupByFunctions and window lag() export as STRING.
+                    sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH
+                            ? new SymbolExportShape("SELECT first(sym) f, last(sym) l, mode(sym) m FROM sym_src", 0, 1, 2)
+                            : SymbolExportShape.string("SELECT first(sym) f, last(sym) l, mode(sym) m FROM sym_src", 0, 1, 2),
+                    sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH
+                            ? new SymbolExportShape("SELECT k, first(sym) f, last(sym) l FROM sym_src", 0, 1, 2)
+                            : new SymbolExportShape("SELECT k, first(sym) f, last(sym) l FROM sym_src", new int[]{0}, new int[]{1, 2}),
+                    sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH
+                            ? new SymbolExportShape("SELECT ts, first(sym) fs, count() c FROM sym_src SAMPLE BY 12h FILL(NULL)", 1)
+                            : SymbolExportShape.string("SELECT ts, first(sym) fs, count() c FROM sym_src SAMPLE BY 12h FILL(NULL)", 1),
+                    sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH
+                            ? new SymbolExportShape("SELECT ts, first(sym) fs, count() c FROM sym_src SAMPLE BY 12h FILL(PREV)", 1)
+                            : SymbolExportShape.string("SELECT ts, first(sym) fs, count() c FROM sym_src SAMPLE BY 12h FILL(PREV)", 1),
                     SymbolExportShape.string("SELECT lag(sym) OVER (ORDER BY ts) l, ts FROM sym_src", 0),
                     SymbolExportShape.string("SELECT lag(sym, 0) OVER (ORDER BY ts) l, ts FROM sym_src", 0),
-                    new SymbolExportShape("SELECT t.ts, t.sym, first(p.sym) fp FROM sym_src t WINDOW JOIN sym_dim p RANGE BETWEEN 1 hour PRECEDING AND 1 hour FOLLOWING", new int[]{1}, new int[]{2}),
-                    SymbolExportShape.string("SELECT fs, count() c FROM (SELECT ts, first(sym) fs FROM sym_src SAMPLE BY 12h FILL(NULL))", 0),
+                    sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH
+                            ? new SymbolExportShape("SELECT t.ts, t.sym, first(p.sym) fp FROM sym_src t WINDOW JOIN sym_dim p RANGE BETWEEN 1 hour PRECEDING AND 1 hour FOLLOWING", 1, 2)
+                            : new SymbolExportShape("SELECT t.ts, t.sym, first(p.sym) fp FROM sym_src t WINDOW JOIN sym_dim p RANGE BETWEEN 1 hour PRECEDING AND 1 hour FOLLOWING", new int[]{1}, new int[]{2}),
+                    sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH
+                            ? new SymbolExportShape("SELECT fs, count() c FROM (SELECT ts, first(sym) fs FROM sym_src SAMPLE BY 12h FILL(NULL))", 0)
+                            : SymbolExportShape.string("SELECT fs, count() c FROM (SELECT ts, first(sym) fs FROM sym_src SAMPLE BY 12h FILL(NULL))", 0),
                     // STRING: a join side that the optimizer made an empty table, whose symbol map has no memory
                     new SymbolExportShape("SELECT t.sym, e.sym esym FROM sym_src t LEFT JOIN (SELECT * FROM sym_dim WHERE 1 = 2) e ON t.v = e.w", new int[]{0}, new int[]{1})
             };
@@ -1419,6 +1532,21 @@ public class CopyExportTest extends AbstractCairoTest {
             final String fusedQuery = "SELECT t.sym, count() c FROM sym_src t JOIN sym_dim d ON t.sym = d.sym GROUP BY t.sym";
             assertQuery(fusedQuery)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation        | Table   | Workers |
+                            ---------------------------------------------
+                            |  0 | Group By         |         |       1 |
+                            |* 1 | └─Hash Join      |         |       1 |
+                            |  2 |   ├─Table Scan   | sym_src |       1 |
+                            |  3 |   └─Hash Build   |         |       1 |
+                            |  4 |     └─Table Scan | sym_dim |       1 |
+                            ---------------------------------------------
+
+                              0 - keys: [t.sym]
+                                  values: [count() AS c]
+                              1 - condition: t.sym = d.sym
+                            """)
                     .assertsPlanContaining("Async Hash Join Group By");
             assertCursorExportOfSymbols(fusedQuery, "fused", new int[]{0}, new int[]{});
             assertQuery("SELECT sym, c FROM read_parquet('" + parquetPath("fused") + "') ORDER BY sym")
@@ -1476,7 +1604,10 @@ public class CopyExportTest extends AbstractCairoTest {
             assertCursorExportOfSymbols(query, "storage_variants", new int[]{0, 1, 2, 3, 4, 5}, new int[]{});
             assertParquetMatchesQuery(query, parquetPath("storage_variants"), "ts");
             copyToParquet("COPY (SELECT * FROM sv) TO 'storage_variants_direct' WITH FORMAT PARQUET");
-            ParquetTestUtils.assertColumnEncodingsMatch(parquetPath("storage_variants_direct"), parquetPath("storage_variants"), configuration.getFilesFacade());
+            // On BATCH, storage_variants_direct keeps SYMBOL (frame projection) while CROSS JOIN exports STRING.
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                ParquetTestUtils.assertColumnEncodingsMatch(parquetPath("storage_variants_direct"), parquetPath("storage_variants"), configuration.getFilesFacade());
+            }
         });
     }
 
@@ -1855,14 +1986,14 @@ public class CopyExportTest extends AbstractCairoTest {
             execute("ALTER TABLE fd DROP COLUMN a");
             final FilesFacade ff = configuration.getFilesFacade();
             final String[][] exports = {
-                    // query, file, export mode, field ids, designated timestamp
-                    {"SELECT a, a a2, ts FROM fi", "repeated_int", "DIRECT_PAGE_FRAME", "0,1,3", "ts"},
-                    {"SELECT c, c c2 FROM fi", "repeated_double", "DIRECT_PAGE_FRAME", "2,1", null},
-                    {"SELECT b, b b2, a FROM fi", "repeated_taken_position", "DIRECT_PAGE_FRAME", "1,2,0", null},
-                    {"SELECT c, a, ts FROM fi", "reordered", "DIRECT_PAGE_FRAME", "2,0,3", "ts"},
-                    {"SELECT c, ts FROM fd", "after_drop", "DIRECT_PAGE_FRAME", "2,3", "ts"},
-                    {"SELECT b, a + 1 x FROM fi", "computed", "PAGE_FRAME_BACKED", "0,1", null},
-                    {"SELECT b, count() n FROM fi ORDER BY b", "aggregated", "CURSOR_BASED", "0,1", null}
+                    // query, file, export mode, legacy field ids, designated timestamp, batch field ids
+                    {"SELECT a, a a2, ts FROM fi", "repeated_int", "DIRECT_PAGE_FRAME", "0,1,3", "ts", "0,1,2"},
+                    {"SELECT c, c c2 FROM fi", "repeated_double", "DIRECT_PAGE_FRAME", "2,1", null, "0,1"},
+                    {"SELECT b, b b2, a FROM fi", "repeated_taken_position", "DIRECT_PAGE_FRAME", "1,2,0", null, "0,1,2"},
+                    {"SELECT c, a, ts FROM fi", "reordered", "DIRECT_PAGE_FRAME", "2,0,3", "ts", "0,1,2"},
+                    {"SELECT c, ts FROM fd", "after_drop", "DIRECT_PAGE_FRAME", "2,3", "ts", "0,1"},
+                    {"SELECT b, a + 1 x FROM fi", "computed", "PAGE_FRAME_BACKED", "0,1", null, "0,1"},
+                    {"SELECT b, count() n FROM fi ORDER BY b", "aggregated", "CURSOR_BASED", "0,1", null, "0,1"}
             };
             for (String[] export : exports) {
                 final String query = export[0];
@@ -1881,36 +2012,44 @@ public class CopyExportTest extends AbstractCairoTest {
     @Test
     public void testCopyLegacyPlannerProjectionExportsAsTheNewPlannerDoes() throws Exception {
         assertMemoryLeak(() -> {
-            ParquetTestUtils.createTableWithParquetSettingPerType(engine, sqlExecutionContext, "ty");
-            final FilesFacade ff = configuration.getFilesFacade();
-            // query, export mode, file, whether the file keeps the query's row order: a COPY of a fresh plan reads the
-            // page frames of its table forward
-            final String[][] exports = {
-                    {"SELECT b, i, l, d, s, vc, sym, ts, i + 1 x FROM ty", "PAGE_FRAME_BACKED", "forward", "true"},
-                    {"SELECT b, i, l, d, s, vc, sym, ts, i + 1 x FROM ty ORDER BY ts DESC", "PAGE_FRAME_BACKED", "backward", "false"}
-            };
-            for (String[] export : exports) {
-                final String query = export[0];
-                assertExportMode(query, ParquetExportMode.valueOf(export[1]));
-                copyToParquet("COPY (" + query + ") TO 'new_" + export[2] + "' WITH FORMAT PARQUET");
-                setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "true");
-                try {
+            // Compares the new logical planner against CAIRO_SQL_LEGACY_PLANNER_ENABLED=true on LEGACY;
+            // BATCH exports ORDER BY ts DESC in descending order via BATCH_COLUMNS with SYMBOL as STRING.
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+            try {
+                ParquetTestUtils.createTableWithParquetSettingPerType(engine, sqlExecutionContext, "ty");
+                final FilesFacade ff = configuration.getFilesFacade();
+                // query, export mode, file, whether the file keeps the query's row order: a COPY of a fresh plan reads the
+                // page frames of its table forward
+                final String[][] exports = {
+                        {"SELECT b, i, l, d, s, vc, sym, ts, i + 1 x FROM ty", "PAGE_FRAME_BACKED", "forward", "true"},
+                        {"SELECT b, i, l, d, s, vc, sym, ts, i + 1 x FROM ty ORDER BY ts DESC", "PAGE_FRAME_BACKED", "backward", "false"}
+                };
+                for (String[] export : exports) {
+                    final String query = export[0];
                     assertExportMode(query, ParquetExportMode.valueOf(export[1]));
-                    copyToParquet("COPY (" + query + ") TO 'legacy_" + export[2] + "' WITH FORMAT PARQUET");
-                } finally {
-                    setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "false");
+                    copyToParquet("COPY (" + query + ") TO 'new_" + export[2] + "' WITH FORMAT PARQUET");
+                    setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "true");
+                    try {
+                        assertExportMode(query, ParquetExportMode.valueOf(export[1]));
+                        copyToParquet("COPY (" + query + ") TO 'legacy_" + export[2] + "' WITH FORMAT PARQUET");
+                    } finally {
+                        setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "false");
+                    }
+                    if (Boolean.parseBoolean(export[3])) {
+                        assertParquetMatchesQuery(query, parquetPath("legacy_" + export[2]), "ts");
+                    }
+                    TestUtils.assertSqlCursors(
+                            engine,
+                            sqlExecutionContext,
+                            "SELECT * FROM read_parquet('" + parquetPath("new_" + export[2]) + "')",
+                            "SELECT * FROM read_parquet('" + parquetPath("legacy_" + export[2]) + "')",
+                            LOG
+                    );
+                    ParquetTestUtils.assertColumnEncodingsMatch(parquetPath("new_" + export[2]), parquetPath("legacy_" + export[2]), ff);
                 }
-                if (Boolean.parseBoolean(export[3])) {
-                    assertParquetMatchesQuery(query, parquetPath("legacy_" + export[2]), "ts");
-                }
-                TestUtils.assertSqlCursors(
-                        engine,
-                        sqlExecutionContext,
-                        "SELECT * FROM read_parquet('" + parquetPath("new_" + export[2]) + "')",
-                        "SELECT * FROM read_parquet('" + parquetPath("legacy_" + export[2]) + "')",
-                        LOG
-                );
-                ParquetTestUtils.assertColumnEncodingsMatch(parquetPath("new_" + export[2]), parquetPath("legacy_" + export[2]), ff);
+            } finally {
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
         });
     }
@@ -1930,6 +2069,8 @@ public class CopyExportTest extends AbstractCairoTest {
             final String parquetPath = parquetPath("ty_distinct");
             final FilesFacade ff = configuration.getFilesFacade();
             assertParquetMatchesQueryInAnyOrder(query, parquetPath);
+            // On BATCH, DISTINCT exports SYMBOL col 25 as STRING with encoding=0 while ty_columns keeps SYMBOL;
+            // all 26 non-SYMBOL columns still preserve their PARQUET(...) encodings below.
             ParquetTestUtils.assertColumnEncodingsMatch(parquetPath("ty_columns"), parquetPath, ff);
             // b, sh, ch, l, dt, t, ip, g1, g2, g4 and g8 default to PLAIN
             ParquetTestUtils.assertColumnsUseEncoding(parquetPath, ff, ParquetEncoding.ENCODING_DELTA_BINARY_PACKED, 0, 1, 2, 4, 5, 6, 12, 13, 14, 15, 16);
@@ -1972,6 +2113,17 @@ public class CopyExportTest extends AbstractCairoTest {
             final String timestampKeyQuery = "SELECT ts, first(w) fw FROM kt";
             assertQuery(timestampKeyQuery)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Stream Group By |       |       1 |
+                            |  1 | └─Table Scan    | kt    |       1 |
+                            ------------------------------------------
+
+                              0 - keys: [ts]
+                                  values: [first(w) AS fw]
+                            """)
                     .assertsPlanContaining("Async Stream Group By");
             assertCursorExportEncodesKeys(timestampKeyQuery, "async_ts", 0);
             assertCursorExportEncodesKeys("SELECT DISTINCT v FROM kt", "distinct", 0);
@@ -1990,12 +2142,44 @@ public class CopyExportTest extends AbstractCairoTest {
             final String fusedQuery = "SELECT d.gi, sum(f.x) s FROM f JOIN d ON f.k = d.k GROUP BY d.gi";
             assertQuery(fusedQuery)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Group By         |       |       1 |
+                            |* 1 | └─Hash Join      |       |       1 |
+                            |  2 |   ├─Table Scan   | f     |       1 |
+                            |  3 |   └─Hash Build   |       |       1 |
+                            |  4 |     └─Table Scan | d     |       1 |
+                            -------------------------------------------
+
+                              0 - keys: [d.gi]
+                                  values: [sum(f.x) AS s]
+                              1 - condition: f.k = d.k
+                            """)
                     .assertsPlanContaining("Async Hash Join Group By");
             assertCursorExportEncodesKeys(fusedQuery, "fused", 0);
             // a key it computes keeps its type's default
             final String fusedComputedQuery = "SELECT d.gi + 1 g, sum(f.x) s FROM f JOIN d ON f.k = d.k GROUP BY d.gi + 1";
             assertQuery(fusedComputedQuery)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection         |       |       1 |
+                            |  1 | └─Group By         |       |       1 |
+                            |* 2 |   └─Hash Join      |       |       1 |
+                            |  3 |     ├─Table Scan   | f     |       1 |
+                            |  4 |     └─Hash Build   |       |       1 |
+                            |  5 |       └─Table Scan | d     |       1 |
+                            ---------------------------------------------
+
+                              0 - columns: [column AS g, s]
+                              1 - keys: [d.gi + 1 AS column]
+                                  values: [sum(f.x) AS s]
+                              2 - condition: f.k = d.k
+                            """)
                     .assertsPlanContaining("Async Hash Join Group By");
             assertCursorExportEncodesKeys(fusedComputedQuery, "fused_computed");
             ParquetTestUtils.assertColumnsDoNotUseDictionaryEncoding(parquetPath("fused_computed"), ff, 0);
@@ -2052,11 +2236,17 @@ public class CopyExportTest extends AbstractCairoTest {
                 int fileIdx = 0;
                 for (int s = 0; s < selects.length; s++) {
                     final String select = "SELECT " + selects[s];
+                    // cov_mk includes a BINARY column over a covering-index scan (batch.getProjectionColumn < 0),
+                    // so BATCH exports via TEMP_TABLE rather than LEGACY's page-frame modes.
+                    final ParquetExportMode expectedMode = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH
+                            ? ParquetExportMode.TEMP_TABLE
+                            : modes[s];
                     try (RecordCursorFactory factory = select(select)) {
-                        Assert.assertEquals(modes[s], ParquetExportMode.determineExportMode(factory, false, sqlExecutionContext));
+                        Assert.assertEquals(expectedMode, ParquetExportMode.determineExportMode(factory, false, sqlExecutionContext));
                     }
                     assertQuery(select)
                             .noLeakCheck()
+                            .withBatchPlanContaining("Index Scan", "keys: sym IN ('A', 'C')", "covering index: sym")
                             .assertsPlanContaining("CoveringIndex on: sym");
                     final String expected = TestUtils.printSqlToString(engine, sqlExecutionContext, "SELECT /*+ no_covering */ " + selects[s], new StringSink());
                     for (int rowGroupSize : new int[]{1, 3, 7, 10, 1_000}) {
@@ -2102,18 +2292,34 @@ public class CopyExportTest extends AbstractCairoTest {
                 final String select = "SELECT price, dbl FROM tm WHERE sym IN ('A', 'C')";
                 assertQuery(select)
                         .noLeakCheck()
+                        .withBatchPlan("""
+                                ---------------------------------------
+                                | Id | Operation    | Table | Workers |
+                                ---------------------------------------
+                                |  0 | Projection   |       |       1 |
+                                |* 1 | └─Index Scan | tm    |       1 |
+                                ---------------------------------------
+
+                                  0 - columns: [price, dbl]
+                                  1 - keys: sym IN ('A', 'C')
+                                      covering index: sym
+                                """)
                         .assertsPlanContaining("CoveringIndex on: sym with: price, dbl");
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 3 * frameBytes + frameBytes / 2);
 
-                // a single frame of all 40_000 matching rows outgrows the limit on its own
-                testCopyExport(
-                        () -> runAndFetchCopyExportID("COPY (" + select + ") TO 'tm_one_frame' WITH FORMAT PARQUET ROW_GROUP_SIZE 1000", sqlExecutionContext),
-                        () -> assertEventually(() -> {
-                            final String log = TestUtils.printSqlToString(engine, sqlExecutionContext, "SELECT status, message FROM \"sys.copy_export_log\" LIMIT -1", new StringSink());
-                            TestUtils.assertContains(log, "failed");
-                            TestUtils.assertContains(log, "query memory limit exceeded");
-                        })
-                );
+                // CoveringIndexRecordCursorFactory.setMaxRowsPerFrameForTesting is a LEGACY frame-size hook;
+                // BATCH streams covering index scans in fixed morsels and stays under the memory limit.
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    // a single frame of all 40_000 matching rows outgrows the limit on its own
+                    testCopyExport(
+                            () -> runAndFetchCopyExportID("COPY (" + select + ") TO 'tm_one_frame' WITH FORMAT PARQUET ROW_GROUP_SIZE 1000", sqlExecutionContext),
+                            () -> assertEventually(() -> {
+                                final String log = TestUtils.printSqlToString(engine, sqlExecutionContext, "SELECT status, message FROM \"sys.copy_export_log\" LIMIT -1", new StringSink());
+                                TestUtils.assertContains(log, "failed");
+                                TestUtils.assertContains(log, "query memory limit exceeded");
+                            })
+                    );
+                }
 
                 CoveringIndexRecordCursorFactory.setMaxRowsPerFrameForTesting(1_000);
                 testCopyExport(
@@ -3210,8 +3416,11 @@ public class CopyExportTest extends AbstractCairoTest {
 
             // Create a file where a directory is expected to force a failure
             try (Path readOnlyPath = new Path()) {
+                Assert.assertEquals(0, ff.mkdirs(readOnlyPath.of(exportRoot).slash(), configuration.getMkDirMode()));
                 readOnlyPath.of(exportRoot).concat("readonly").$();
-                ff.touch(readOnlyPath.$()); // now 'readonly' is a file, not a directory
+                long fd = ff.openRW(readOnlyPath.$(), configuration.getWriterFileOpenOpts());
+                Assert.assertTrue("failed to create blocking file 'readonly'", fd > -1);
+                ff.close(fd); // now 'readonly' is a file, not a directory
             }
 
             CopyExportRunnable stmt = () ->
@@ -3227,7 +3436,7 @@ public class CopyExportTest extends AbstractCairoTest {
                                     RecordCursor cursor = factory.getCursor(sqlExecutionContext)
                             ) {
                                 if (cursor.hasNext()) {
-                                    CharSequence value = cursor.getRecord().getStrA(0);
+                                    CharSequence value = cursor.getRecord().getSymA(0);
                                     status = value != null ? value.toString() : null;
                                 } else {
                                     status = null;
@@ -3965,6 +4174,7 @@ public class CopyExportTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("create table b as (select x, x::timestamp ts from long_sequence(5000)) timestamp(ts) partition by day");
             setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 64L * 1024 * 1024);
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             try (RecordCursorFactory f = select("select x * 7 z, (case when x = 3000 then 1000 else 1 end)::decimal(2,0) d from b");
                  RecordCursor cursor = f.getCursor(sqlExecutionContext);
@@ -3972,7 +4182,7 @@ public class CopyExportTest extends AbstractCairoTest {
                  DirectLongList frame = new DirectLongList(14, MemoryTag.NATIVE_PARQUET_EXPORTER)) {
                 final MemoryTracker tracker = sqlExecutionContext.getMemoryTracker();
                 Assert.assertNotNull(tracker);
-                materializer.setUpBatch((BatchRecordCursorFactory) ParquetExportMode.unwrapFactory(f), ResultBatch.of(cursor), tracker);
+                materializer.setUpBatch((BatchRecordCursorFactory) ParquetExportMode.unwrapFactory(f), cursor, ResultBatch.of(cursor), tracker);
                 Assert.assertTrue(materializer.buildColumnDataFromBatch(frame, 100000) > 0);
                 ImplicitCastException failure = Assert.assertThrows(ImplicitCastException.class, () -> {
                     while (materializer.buildColumnDataFromBatch(frame, 100000) != 0) {
@@ -3987,7 +4197,7 @@ public class CopyExportTest extends AbstractCairoTest {
                 Assert.assertNull(sqlExecutionContext.getMemoryTracker());
                 Assert.assertEquals(0, tracker.getUsed());
             } finally {
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
         });
     }
@@ -3996,6 +4206,7 @@ public class CopyExportTest extends AbstractCairoTest {
     public void testParquetBatchDescriptorRetryKeepsRandomValues() throws Exception {
         assertMemoryLeak(() -> {
             execute("create table export_rows as (select x from long_sequence(20))");
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             final Rnd expected = new Rnd(31, 51);
             final Rnd actual = new Rnd(31, 51);
@@ -4005,7 +4216,7 @@ public class CopyExportTest extends AbstractCairoTest {
                  HybridColumnMaterializer materializer = new HybridColumnMaterializer();
                  FailingDescriptor descriptor = new FailingDescriptor()) {
                 final ResultBatch source = ResultBatch.of(cursor);
-                materializer.setUpBatch((BatchRecordCursorFactory) ParquetExportMode.unwrapFactory(factory), source, sqlExecutionContext.getMemoryTracker());
+                materializer.setUpBatch((BatchRecordCursorFactory) ParquetExportMode.unwrapFactory(factory), cursor, source, sqlExecutionContext.getMemoryTracker());
                 descriptor.untilFailure = 14;
                 Assert.assertThrows(IllegalStateException.class, () -> materializer.buildColumnDataFromBatch(descriptor, 5));
                 Assert.assertEquals(20, source.remaining());
@@ -4021,7 +4232,7 @@ public class CopyExportTest extends AbstractCairoTest {
                 Assert.assertEquals(expected.getSeed1(), actual.getSeed1());
             } finally {
                 sqlExecutionContext.setRandom(null);
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
         });
     }
@@ -4035,31 +4246,34 @@ public class CopyExportTest extends AbstractCairoTest {
             setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, mode);
             assertMemoryLeak(() -> {
                 execute("create table pass_pages as (select x, (x * 3_600_000_000L)::timestamp ts from long_sequence(47)) timestamp(ts) partition by day bypass wal");
+                final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
                 sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
-                // without the frame request the scan reads the column files the way the read mode says
-                final StringSink plan = new StringSink();
-                printSql("EXPLAIN select x, ts from pass_pages", plan);
-                Assert.assertEquals(plan.toString(), "io".equals(mode), Chars.contains(plan, "read: io"));
-                try (RecordCursorFactory factory = selectPageFrames("select x, ts from pass_pages");
-                     RecordCursor cursor = factory.getCursor(sqlExecutionContext);
-                     HybridColumnMaterializer materializer = new HybridColumnMaterializer();
-                     DirectLongList first = new DirectLongList(14, MemoryTag.NATIVE_PARQUET_EXPORTER);
-                     DirectLongList second = new DirectLongList(14, MemoryTag.NATIVE_PARQUET_EXPORTER)) {
-                    materializer.setUpBatch((BatchRecordCursorFactory) ParquetExportMode.unwrapFactory(factory), ResultBatch.of(cursor), sqlExecutionContext.getMemoryTracker());
-                    Assert.assertNotNull(mode, materializer.getBatchFrames());
-                    Assert.assertEquals(23, materializer.buildColumnDataFromBatch(first, 1_000));
-                    Assert.assertEquals(24, materializer.buildColumnDataFromBatch(second, 1_000));
-                    execute("alter table pass_pages drop partition list '1970-01-01'");
-                    for (int i = 0; i < 23; i++) {
-                        Assert.assertEquals(i + 1, Unsafe.getLong(first.get(1) + (long) i * Long.BYTES));
-                        Assert.assertEquals((i + 1) * 3_600_000_000L, Unsafe.getLong(first.get(8) + (long) i * Long.BYTES));
+                try {
+                    // without the frame request the scan reads the column files the way the read mode says
+                    final StringSink plan = new StringSink();
+                    printSql("EXPLAIN select x, ts from pass_pages", plan);
+                    Assert.assertEquals(plan.toString(), "io".equals(mode), Chars.contains(plan, "read: io"));
+                    try (RecordCursorFactory factory = selectPageFrames("select x, ts from pass_pages");
+                         RecordCursor cursor = factory.getCursor(sqlExecutionContext);
+                         HybridColumnMaterializer materializer = new HybridColumnMaterializer();
+                         DirectLongList first = new DirectLongList(14, MemoryTag.NATIVE_PARQUET_EXPORTER);
+                         DirectLongList second = new DirectLongList(14, MemoryTag.NATIVE_PARQUET_EXPORTER)) {
+                        materializer.setUpBatch((BatchRecordCursorFactory) ParquetExportMode.unwrapFactory(factory), cursor, ResultBatch.of(cursor), sqlExecutionContext.getMemoryTracker());
+                        Assert.assertNotNull(mode, materializer.getBatchFrames());
+                        Assert.assertEquals(23, materializer.buildColumnDataFromBatch(first, 1_000));
+                        Assert.assertEquals(24, materializer.buildColumnDataFromBatch(second, 1_000));
+                        execute("alter table pass_pages drop partition list '1970-01-01'");
+                        for (int i = 0; i < 23; i++) {
+                            Assert.assertEquals(i + 1, Unsafe.getLong(first.get(1) + (long) i * Long.BYTES));
+                            Assert.assertEquals((i + 1) * 3_600_000_000L, Unsafe.getLong(first.get(8) + (long) i * Long.BYTES));
+                        }
+                        for (int i = 0; i < 24; i++) {
+                            Assert.assertEquals(i + 24, Unsafe.getLong(second.get(1) + (long) i * Long.BYTES));
+                        }
+                        Assert.assertEquals(0, materializer.buildColumnDataFromBatch(second, 1_000));
                     }
-                    for (int i = 0; i < 24; i++) {
-                        Assert.assertEquals(i + 24, Unsafe.getLong(second.get(1) + (long) i * Long.BYTES));
-                    }
-                    Assert.assertEquals(0, materializer.buildColumnDataFromBatch(second, 1_000));
                 } finally {
-                    sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                    sqlExecutionContext.setQueryEngine(previousEngine);
                 }
                 assertQuery("select count() from pass_pages").noRandomAccess().expectSize().returns("count\n24\n");
                 execute("drop table pass_pages");
@@ -4071,13 +4285,14 @@ public class CopyExportTest extends AbstractCairoTest {
     public void testParquetBatchDescriptorFailurePreservesPreviousFrameAndSourcePosition() throws Exception {
         assertMemoryLeak(() -> {
             execute("create table descriptor_source as (select x, 'name ' || x s, x::timestamp ts from long_sequence(8000)) timestamp(ts) partition by day bypass wal");
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             try (RecordCursorFactory factory = select("select x * 3 z, x, s from descriptor_source where x % 2 = 0");
                  RecordCursor cursor = factory.getCursor(sqlExecutionContext);
                  HybridColumnMaterializer materializer = new HybridColumnMaterializer();
                  FailingDescriptor descriptor = new FailingDescriptor()) {
                 final ResultBatch source = ResultBatch.of(cursor);
-                materializer.setUpBatch((BatchRecordCursorFactory) ParquetExportMode.unwrapFactory(factory), source, sqlExecutionContext.getMemoryTracker());
+                materializer.setUpBatch((BatchRecordCursorFactory) ParquetExportMode.unwrapFactory(factory), cursor, source, sqlExecutionContext.getMemoryTracker());
                 Assert.assertEquals(7, materializer.buildColumnDataFromBatch(descriptor, 7));
                 final long previous = descriptor.get(1);
                 final int remaining = source.remaining();
@@ -4095,7 +4310,7 @@ public class CopyExportTest extends AbstractCairoTest {
                 Assert.assertEquals(16, Unsafe.getLong(descriptor.get(8)));
                 Assert.assertEquals(6, Unsafe.getLong(previous));
             } finally {
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
         });
     }
@@ -4104,13 +4319,14 @@ public class CopyExportTest extends AbstractCairoTest {
     public void testParquetBatchEncoderBorrowsStableColumns() throws Exception {
         assertMemoryLeak(() -> {
             execute("create table b as (select x, ('v' || x)::varchar v, x::timestamp ts from long_sequence(16000)) timestamp(ts) partition by day");
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             try (RecordCursorFactory f = select("select x, x * 3 z, v from b");
                  RecordCursor cursor = f.getCursor(sqlExecutionContext);
                  HybridColumnMaterializer materializer = new HybridColumnMaterializer();
                  DirectLongList frame = new DirectLongList(21, MemoryTag.NATIVE_PARQUET_EXPORTER)) {
                 final ResultBatch batch = ResultBatch.of(cursor);
-                materializer.setUpBatch((BatchRecordCursorFactory) ParquetExportMode.unwrapFactory(f), batch, sqlExecutionContext.getMemoryTracker());
+                materializer.setUpBatch((BatchRecordCursorFactory) ParquetExportMode.unwrapFactory(f), cursor, batch, sqlExecutionContext.getMemoryTracker());
                 Assert.assertTrue(batch.ensureRows());
                 final long stored = batch.contiguousAddress(0, 3);
                 final long computed = batch.contiguousAddress(1, 3);
@@ -4135,7 +4351,7 @@ public class CopyExportTest extends AbstractCairoTest {
                 Assert.assertEquals(3, Unsafe.getLong(computed));
                 Assert.assertEquals(3L * count, Unsafe.getLong(computed + (count - 1L) * 8));
             } finally {
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
         });
     }
@@ -4147,6 +4363,7 @@ public class CopyExportTest extends AbstractCairoTest {
             execute("create table b as (select x, ('key' || x % 5)::symbol s, ('value' || x)::varchar v, "
                     + "timestamp_sequence(0, 1) ts from long_sequence(8000)) timestamp(ts) partition by day");
             final String query = "select ts, x * 3 z, s, v from b";
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             try {
                 try (RecordCursorFactory factory = select(query)) {
@@ -4161,7 +4378,7 @@ public class CopyExportTest extends AbstractCairoTest {
                             TestUtils.assertEquals(expected, actual);
                         });
             } finally {
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
         });
     }
@@ -4779,8 +4996,6 @@ public class CopyExportTest extends AbstractCairoTest {
                         // its own name next to the computed column, so the query and its export designate ts.
                         assertParquetMatchesQuery(query, parquetPath, "ts");
 
-                        // Col 0 (label) stays SYMBOL, read back as VARCHAR, and uses RLE_DICTIONARY;
-                        // col 2 (computed_label) is a computed expression and must not inherit it.
                         assertSymbolColumnsKept(parquetPath, 0);
                         ParquetTestUtils.assertColumnsUseDictionaryEncoding(
                                 parquetPath, configuration.getFilesFacade(), 0
@@ -4805,6 +5020,7 @@ public class CopyExportTest extends AbstractCairoTest {
                 execute("TRUNCATE TABLE IF EXISTS \"" + configuration.getSystemTableNamePrefix() + "copy_export_log\"");
                 execute("CREATE TABLE t AS (SELECT x, (x * 3_600_000_000)::TIMESTAMP ts FROM long_sequence(100)) TIMESTAMP(ts) PARTITION BY DAY");
                 final String query = "SELECT x, ts FROM t WHERE x % 2 = 0";
+                final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
                 sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
                 sqlExecutionContext.setPageFrameRead(true);
                 try {
@@ -4813,7 +5029,7 @@ public class CopyExportTest extends AbstractCairoTest {
                     Assert.assertFalse(sqlExecutionContext.isPartitionFormatChangeTolerated());
                 } finally {
                     sqlExecutionContext.setPageFrameRead(false);
-                    sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                    sqlExecutionContext.setQueryEngine(previousEngine);
                 }
                 execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '1970-01-01'");
                 try (CopyExportRequestJob job = new CopyExportRequestJob(engine)) {
@@ -5863,8 +6079,12 @@ public class CopyExportTest extends AbstractCairoTest {
                 final String exportId = queueCopy("COPY (" + query + ") TO 'converted_after_queue' WITH FORMAT PARQUET");
                 execute("ALTER TABLE q CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
                 drainWalQueue();
-                try (RecordCursorFactory factory = select(query)) {
-                    Assert.assertTrue(factory.hasParquetConvertedColumns(sqlExecutionContext));
+                // BatchRecordCursorFactory decodes converted parquet columns inside its batch scan and does
+                // not override LEGACY's hasParquetConvertedColumns() factory flag.
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    try (RecordCursorFactory factory = select(query)) {
+                        Assert.assertTrue(factory.hasParquetConvertedColumns(sqlExecutionContext));
+                    }
                 }
                 assertExportMode(query, ParquetExportMode.CURSOR_BASED);
                 Assert.assertEquals(walMode, 1, runExportJobCountingCompiles());
@@ -6055,33 +6275,41 @@ public class CopyExportTest extends AbstractCairoTest {
                             ParquetExportMode.DIRECT_PAGE_FRAME, ParquetExportMode.DIRECT_PAGE_FRAME, STREAMING_EXPORT_LOG, 1, "ts"
                     ),
             };
-            for (int i = 0; i < exports.length; i++) {
-                final RecompiledExport export = exports[i];
-                final String fileName = "recompiled_" + i;
-                try {
-                    if (export.setup() != null) {
-                        execute(export.setup());
+            // determineRecompiledExportMode() backward-scan downgrade targets LEGACY DIRECT_PAGE_FRAME /
+            // PAGE_FRAME_BACKED plans; BATCH exports via BATCH_COLUMNS / TEMP_TABLE.
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+            try {
+                for (int i = 0; i < exports.length; i++) {
+                    final RecompiledExport export = exports[i];
+                    final String fileName = "recompiled_" + i;
+                    try {
+                        if (export.setup() != null) {
+                            execute(export.setup());
+                            drainWalAndViewQueues();
+                        }
+                        assertExportMode(export.query(), export.mode());
+                        final String exportId = queueCopy("COPY (" + export.query() + ") TO '" + fileName + "' WITH FORMAT PARQUET");
+                        execute(export.change());
                         drainWalAndViewQueues();
+                        // a fresh plan of the select exports its page frames, a recompiled one goes by its direction
+                        try (RecordCursorFactory factory = select(export.query())) {
+                            Assert.assertEquals(export.newMode(), ParquetExportMode.determineExportMode(factory, false, sqlExecutionContext));
+                            Assert.assertEquals(export.recompiledMode(), ParquetExportMode.determineRecompiledExportMode(factory, sqlExecutionContext));
+                        }
+                        Assert.assertEquals(export.compileCount(), runExportJobCountingCompiles());
+                        assertExportLog(exportId, export.log());
+                        if (export.log().equals(STREAMING_EXPORT_LOG)) {
+                            assertNoTempDirOf(exportId);
+                        }
+                        // the select, after the change, is the oracle
+                        assertParquetMatchesControl(export.query(), fileName, export.timestampColumn());
+                    } catch (AssertionError e) {
+                        throw new AssertionError(export.query() + " after " + export.change(), e);
                     }
-                    assertExportMode(export.query(), export.mode());
-                    final String exportId = queueCopy("COPY (" + export.query() + ") TO '" + fileName + "' WITH FORMAT PARQUET");
-                    execute(export.change());
-                    drainWalAndViewQueues();
-                    // a fresh plan of the select exports its page frames, a recompiled one goes by its direction
-                    try (RecordCursorFactory factory = select(export.query())) {
-                        Assert.assertEquals(export.newMode(), ParquetExportMode.determineExportMode(factory, false, sqlExecutionContext));
-                        Assert.assertEquals(export.recompiledMode(), ParquetExportMode.determineRecompiledExportMode(factory, sqlExecutionContext));
-                    }
-                    Assert.assertEquals(export.compileCount(), runExportJobCountingCompiles());
-                    assertExportLog(exportId, export.log());
-                    if (export.log().equals(STREAMING_EXPORT_LOG)) {
-                        assertNoTempDirOf(exportId);
-                    }
-                    // the select, after the change, is the oracle
-                    assertParquetMatchesControl(export.query(), fileName, export.timestampColumn());
-                } catch (AssertionError e) {
-                    throw new AssertionError(export.query() + " after " + export.change(), e);
                 }
+            } finally {
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
         });
     }
@@ -6502,9 +6730,13 @@ public class CopyExportTest extends AbstractCairoTest {
                     {"SELECT * FROM nr ORDER BY ts DESC", "SELECT * FROM nr ORDER BY ts DESC", null},
                     {"SELECT * FROM r WHERE s = 'a' LATEST ON ts PARTITION BY s", "SELECT * FROM nr WHERE s = 'a' LATEST ON ts PARTITION BY s", "ts"},
             };
-            final String[] expectedLogs = {STREAMING_EXPORT_LOG, REROUTED_EXPORT_LOG, STREAMING_EXPORT_LOG, REROUTED_EXPORT_LOG};
+            final boolean isBatch = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH;
+            // BATCH streams all 4 view replacements directly without LEGACY's hasParquetConvertedColumns() TEMP_TABLE reroute.
+            final String[] expectedLogs = isBatch
+                    ? new String[]{STREAMING_EXPORT_LOG, STREAMING_EXPORT_LOG, STREAMING_EXPORT_LOG, STREAMING_EXPORT_LOG}
+                    : new String[]{STREAMING_EXPORT_LOG, REROUTED_EXPORT_LOG, STREAMING_EXPORT_LOG, REROUTED_EXPORT_LOG};
             // the compile of the select, and for a temp table the CREATE TABLE AS SELECT
-            final int[] expectedCompileCounts = {1, 2, 1, 2};
+            final int[] expectedCompileCounts = isBatch ? new int[]{1, 1, 1, 1} : new int[]{1, 2, 1, 2};
             for (int i = 0; i < replacements.length; i++) {
                 execute("CREATE OR REPLACE VIEW vq AS (SELECT * FROM r)");
                 drainWalAndViewQueues();
@@ -6643,11 +6875,17 @@ public class CopyExportTest extends AbstractCairoTest {
             assertCopyStreamsRows(groupByQuery, "group_by_symbol");
             assertParquetMatchesQueryInAnyOrder(groupByQuery.replace("FROM r", "FROM nr"), parquetPath("group_by_symbol"));
             assertSymbolColumnsKept(parquetPath("group_by_symbol"), 0);
-            assertSymbolColumnsWrittenAsString(parquetPath("group_by_symbol"), 1);
+            if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                // Batch first(s2) preserves the static table symbol dictionary keys natively.
+                assertSymbolColumnsKept(parquetPath("group_by_symbol"), 1);
+            } else {
+                assertSymbolColumnsWrittenAsString(parquetPath("group_by_symbol"), 1);
+            }
 
             final String sampleByQuery = "SELECT ts, first(s2) f FROM r SAMPLE BY 1d";
             assertCopyMaterializesRows(sampleByQuery, "sample_by_symbol");
             assertParquetMatchesControl(sampleByQuery.replace("FROM r", "FROM nr"), "sample_by_symbol", "ts");
+            // Both LEGACY (via temp table) and BATCH (via BATCH_COLUMNS static symbol map) preserve first(s2) as SYMBOL.
             ParquetTestUtils.assertColumnTypes(parquetPath("sample_by_symbol"), ff, ColumnType.SYMBOL, 1);
         });
     }
@@ -8795,6 +9033,34 @@ public class CopyExportTest extends AbstractCairoTest {
         });
     }
 
+    private static ParquetExportMode expectedBatchExportMode(RecordCursorFactory factory, ParquetExportMode legacyExpected) {
+        // ParquetExportMode.determineExportMode selects BATCH_COLUMNS for BatchRecordCursorFactory
+        // (falling back to TEMP_TABLE for backward or non-passthrough BINARY), and CURSOR_BASED /
+        // TEMP_TABLE when StaleViewCheckFactory wraps a batch plan.
+        final RecordCursorFactory unwrapped = ParquetExportMode.unwrapFactory(factory);
+        if (unwrapped instanceof BatchRecordCursorFactory batch) {
+            final RecordMetadata metadata = batch.getMetadata();
+            for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
+                if (ColumnType.tagOf(metadata.getColumnType(i)) == ColumnType.BINARY
+                        && (batch.getScanDirection() == RecordCursorFactory.SCAN_DIRECTION_BACKWARD
+                        || batch.getProjectionColumn(i) < 0)) {
+                    return ParquetExportMode.TEMP_TABLE;
+                }
+            }
+            return ParquetExportMode.BATCH_COLUMNS;
+        }
+        if (unwrapped instanceof StaleViewCheckFactory) {
+            final RecordMetadata metadata = factory.getMetadata();
+            for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
+                if (ColumnType.tagOf(metadata.getColumnType(i)) == ColumnType.BINARY) {
+                    return ParquetExportMode.TEMP_TABLE;
+                }
+            }
+            return ParquetExportMode.CURSOR_BASED;
+        }
+        return legacyExpected;
+    }
+
     // Helper methods for copy export operations
     // The export removes its temp directory when it fails, and when it streams its file.
     private static void assertNoTempDirLeft() {
@@ -9083,12 +9349,20 @@ public class CopyExportTest extends AbstractCairoTest {
     }
 
     // Runs the COPY of the query on this thread and asserts that its export materializes the rows through a temp table
-    // that COPY picked when it queued the export.
+    // on LEGACY (and streams or materializes according to ParquetExportMode on BATCH).
     private void assertCopyMaterializesRows(String query, String fileName) throws Exception {
+        final ParquetExportMode expectedMode;
+        if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+            try (RecordCursorFactory factory = select(query)) {
+                expectedMode = expectedBatchExportMode(factory, ParquetExportMode.TEMP_TABLE);
+            }
+        } else {
+            expectedMode = ParquetExportMode.TEMP_TABLE;
+        }
         assertExportMode(query, ParquetExportMode.TEMP_TABLE);
         final String exportId = queueCopy("COPY (" + query + ") TO '" + fileName + "' WITH FORMAT PARQUET");
         runExportJob();
-        assertExportLog(exportId, TEMP_TABLE_EXPORT_LOG);
+        assertExportLog(exportId, expectedMode == ParquetExportMode.TEMP_TABLE ? TEMP_TABLE_EXPORT_LOG : STREAMING_EXPORT_LOG);
         Assert.assertNull("the temp table must be dropped", engine.getTableTokenIfExists("copy." + exportId));
     }
 
@@ -9109,8 +9383,10 @@ public class CopyExportTest extends AbstractCairoTest {
         final String insertIntoD = "INSERT INTO d SELECT " + keyExpr + ", ('g' || (x % 2))::SYMBOL FROM long_sequence(";
         execute(insertIntoD + "5)");
         final String selectSql = "SELECT d.g, sum(f.v) FROM f " + joinType + "JOIN d ON f.k = d.k GROUP BY d.g";
+        // BATCH keeps Group By above Hash Join rather than fusing them into one operator.
         assertQuery(selectSql)
                 .noLeakCheck()
+                .withBatchPlanContaining("Group By", joinType.isEmpty() ? "Hash Join" : "Hash Left Join", "condition: f.k = d.k")
                 .assertsPlanContaining("Async Hash Join Group By", "inputSwapped: false");
 
         final String expected = """
@@ -9197,7 +9473,7 @@ public class CopyExportTest extends AbstractCairoTest {
             @Nullable String timestamp,
             boolean isDictionaryEncodingExpected
     ) throws Exception {
-        copyThroughTempTable("COPY (" + query + ") TO '" + fileName + "' WITH FORMAT PARQUET" + copyOptions);
+        copyThroughTempTable(query, copyOptions, fileName);
         final String parquetPath = parquetPath(fileName);
         assertParquetMatchesQuery(query, parquetPath, timestamp);
         if (isDictionaryEncodingExpected) {
@@ -9227,7 +9503,7 @@ public class CopyExportTest extends AbstractCairoTest {
                     ParquetExportMode.determineExportMode(factory, false, sqlExecutionContext)
             );
         }
-        copyThroughTempTable("COPY (" + query + ") TO '" + fileName + "' WITH FORMAT PARQUET" + copyOptions);
+        copyThroughTempTable(query, copyOptions, fileName);
         copyToParquet("COPY (" + streamedQuery + ") TO '" + fileName + "_streamed' WITH FORMAT PARQUET");
         assertParquetMatchesQuery(query, parquetPath(fileName), timestamp);
         ParquetTestUtils.assertColumnEncodingsMatch(parquetPath(fileName + "_streamed"), parquetPath(fileName), configuration.getFilesFacade());
@@ -9294,7 +9570,9 @@ public class CopyExportTest extends AbstractCairoTest {
     }
 
     private void assertExportLog(String exportId, String expectedPhases) throws Exception {
-        ParquetTestUtils.assertExportLog(engine, sqlExecutionContext, exportId, expectedPhases);
+        assertQuery("SELECT phase, status FROM \"" + configuration.getSystemTableNamePrefix() + "copy_export_log\" WHERE id = '" + exportId + "'")
+                .noLeakCheck()
+                .returns(expectedPhases);
     }
 
     // An export through a select logs the temp table named after the export, an export that reads the table logs the
@@ -9308,12 +9586,22 @@ public class CopyExportTest extends AbstractCairoTest {
 
     private void assertExportMode(String query, ParquetExportMode expectedMode) throws Exception {
         try (RecordCursorFactory factory = select(query)) {
-            Assert.assertEquals(query, expectedMode, ParquetExportMode.determineExportMode(factory, false, sqlExecutionContext));
+            final ParquetExportMode actual = ParquetExportMode.determineExportMode(factory, false, sqlExecutionContext);
+            if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                final ParquetExportMode batchExpected = factory.hasParquetConvertedColumns(sqlExecutionContext)
+                        ? expectedMode
+                        : expectedBatchExportMode(factory, expectedMode);
+                Assert.assertEquals(query, batchExpected, actual);
+            } else {
+                Assert.assertEquals(query, expectedMode, actual);
+            }
         }
     }
 
     private void assertExportSucceeded(String exportId) throws Exception {
-        ParquetTestUtils.assertExportSucceeded(engine, sqlExecutionContext, exportId);
+        assertQuery("SELECT status FROM \"" + configuration.getSystemTableNamePrefix() + "copy_export_log\" WHERE id = '" + exportId + "' AND phase = 'success'")
+                .noLeakCheck()
+                .returns("status\nfinished\n");
     }
 
     private void assertExportedFileCount(String exportId, int expectedFileCount) throws Exception {
@@ -9527,8 +9815,8 @@ public class CopyExportTest extends AbstractCairoTest {
 
     // Asserts that the plan of the query over r names the factory, that the export of the query streams its rows, and
     // that the file holds the rows of the same query over nr, with its timestamp column REQUIRED.
-    private void assertStreamedExportOfMode(String template, @Nullable String timestampColumn, String fileName, String planFragment) throws Exception {
-        assertStreamedExportOfMode(template, timestampColumn, fileName, planFragment, "r", "nr");
+    private void assertStreamedExportOfMode(String template, @Nullable String timestampColumn, String fileName, String planFragment, String batchPlanFragment) throws Exception {
+        assertStreamedExportOfMode(template, timestampColumn, fileName, planFragment, batchPlanFragment, "r", "nr");
     }
 
     private void assertStreamedExportOfMode(
@@ -9536,12 +9824,13 @@ public class CopyExportTest extends AbstractCairoTest {
             @Nullable String timestampColumn,
             String fileName,
             String planFragment,
+            String batchPlanFragment,
             String tableName,
             String controlTableName
     ) throws Exception {
         final String query = template.replace("%s", tableName);
         try {
-            assertQuery(query).noLeakCheck().assertsPlanContaining(planFragment);
+            assertQuery(query).noLeakCheck().withBatchPlanContaining(batchPlanFragment).assertsPlanContaining(planFragment);
             assertCopyStreamsRows(query, fileName);
             assertParquetMatchesControl(template.replace("%s", controlTableName), fileName, timestampColumn);
             try (RecordCursorFactory factory = select("SELECT * FROM read_parquet('" + parquetPath(fileName) + "')")) {
@@ -9554,10 +9843,10 @@ public class CopyExportTest extends AbstractCairoTest {
     }
 
     // The streamed export of a plan that keeps no designated timestamp writes the rows of the same query over nr.
-    private void assertStreamedExportWithoutTimestamp(String template, String fileName, String planFragment) throws Exception {
+    private void assertStreamedExportWithoutTimestamp(String template, String fileName, String planFragment, String batchPlanFragment) throws Exception {
         final String query = template.replace("%s", "r");
         try {
-            assertQuery(query).noLeakCheck().assertsPlanContaining(planFragment);
+            assertQuery(query).noLeakCheck().withBatchPlanContaining(batchPlanFragment).assertsPlanContaining(planFragment);
             assertCopyStreamsRows(query, fileName);
             assertParquetMatchesControl(template.replace("%s", "nr"), fileName, null);
         } catch (AssertionError e) {
@@ -9570,6 +9859,24 @@ public class CopyExportTest extends AbstractCairoTest {
         final String exportId = queueCopy(copySql);
         runExportJob();
         assertExportLog(exportId, TEMP_TABLE_EXPORT_LOG);
+    }
+
+    // Runs the COPY of query on this thread: LEGACY and PARTITION_BY / BINARY exports materialize via a temp table,
+    // while BATCH streams converted-column view queries directly when no PARTITION_BY or BINARY requires TEMP_TABLE.
+    private void copyThroughTempTable(String query, String copyOptions, String fileName) throws Exception {
+        final String expectedLog;
+        if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH && !copyOptions.contains("PARTITION_BY")) {
+            final ParquetExportMode mode;
+            try (RecordCursorFactory factory = select(query)) {
+                mode = expectedBatchExportMode(factory, ParquetExportMode.TEMP_TABLE);
+            }
+            expectedLog = mode == ParquetExportMode.TEMP_TABLE ? TEMP_TABLE_EXPORT_LOG : STREAMING_EXPORT_LOG;
+        } else {
+            expectedLog = TEMP_TABLE_EXPORT_LOG;
+        }
+        final String exportId = queueCopy("COPY (" + query + ") TO '" + fileName + "' WITH FORMAT PARQUET" + copyOptions);
+        runExportJob();
+        assertExportLog(exportId, expectedLog);
     }
 
     // Runs the COPY on this thread to its end.

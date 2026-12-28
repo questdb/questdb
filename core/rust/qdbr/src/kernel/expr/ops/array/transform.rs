@@ -32,7 +32,9 @@
 use crate::allocator::AcVec;
 use crate::kernel::error::KernelResult;
 use crate::kernel::expr::arena::Arena;
-use crate::kernel::expr::array::{derive, double, to_int, write, write_with, Array, Extent, Run};
+use crate::kernel::expr::array::{
+    derive, double, to_int, write, write_1d, write_with, Array, Extent, Run,
+};
 use crate::kernel::expr::errors::{ErrorKind, Fault, RowError};
 use crate::kernel::expr::ops::arith::is_finite;
 use crate::kernel::expr::ops::array::kernels::{is_shared, keep_rows, next, Arrays, Limit, Shape};
@@ -60,7 +62,7 @@ fn resolve(
 ) -> KernelResult<Option<Op>> {
     let one = |run: KernelFn, extra: usize, conversions: &mut AcVec<Option<Conversion>>| {
         check_call(raw, 1, extra)?;
-        let kernel = Kernel::new("ARRAY_TRANSFORM", run, extra > 0);
+        let kernel = Kernel::new(run, extra > 0);
         Ok(array_arg(raw, cx, 0, conversions)?.then_some(Op::Kernel(kernel)))
     };
     match raw.name {
@@ -72,7 +74,7 @@ fn resolve(
             check_call(raw, 2, 3)?;
             let is_array =
                 array_arg(raw, cx, 0, conversions)? && array_arg(raw, cx, 1, conversions)?;
-            let kernel = Kernel::new("ARRAY_MATMUL", multiply, true);
+            let kernel = Kernel::new(multiply, true);
             Ok(is_array.then_some(Op::Kernel(kernel)))
         }
         "ARRAY_SHIFT" => {
@@ -86,8 +88,8 @@ fn resolve(
                 convert_arg(raw, cx, 2, SqlType::DOUBLE, Mode::Implicit, conversions)?;
             }
             Ok(Some(Op::Staged {
-                kernel: Kernel::new("ARRAY_SHIFT", shift, true),
-                staging: Staging { operand: one_by_one, keep: keep_shifted },
+                kernel: Kernel::new(shift, true),
+                staging: &Staging { operand: one_by_one, keep: keep_shifted },
             }))
         }
         "ARRAY_SORT" => {
@@ -106,7 +108,7 @@ fn resolve(
                     conversions,
                 )?;
             }
-            Ok(Some(Op::Kernel(Kernel::new("ARRAY_SORT", sort, true))))
+            Ok(Some(Op::Kernel(Kernel::new(sort, true))))
         }
         _ => Ok(None),
     }
@@ -145,48 +147,105 @@ fn map_rows(
 fn cumulate(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
     let arrays = Arrays::of(args, 0, cx.rows)?;
     let limit = Limit::of(cx, -1)?;
+    if arrays.is_1d_double() {
+        return compute(
+            cx,
+            is_shared(args)?,
+            out,
+            #[inline(always)]
+            |row, arena| {
+                if let Some(entry) = arrays.at_1d(row) {
+                    let Some(elems) = entry else {
+                        return Ok(View::NULL);
+                    };
+                    if elems.is_empty() {
+                        return Ok(View::NULL);
+                    }
+                    limit.check_1d(elems.len(), arena)?;
+                    let mark = arena.mark();
+                    let (mut sum, mut compensation) = (NULL, 0.0);
+                    let result = write_1d(
+                        arena,
+                        elems.len(),
+                        #[inline(always)]
+                        |out| {
+                            for (dst, element) in out.iter_mut().zip(elems) {
+                                let value = double(element);
+                                if is_finite(value) {
+                                    if !is_finite(sum) && compensation == 0.0 {
+                                        sum = 0.0;
+                                    }
+                                    let y = value - compensation;
+                                    let t = sum + y;
+                                    compensation = t - sum - y;
+                                    sum = t;
+                                }
+                                *dst = sum;
+                            }
+                            Ok(())
+                        },
+                    )?;
+                    if compensation == 0.0 && !is_finite(sum) {
+                        arena.rewind(mark);
+                        return Ok(View::NULL);
+                    }
+                    return Ok(result);
+                }
+                std::hint::cold_path();
+                cumulate_row(&arrays, row, limit, arena)
+            },
+        );
+    }
     compute(
         cx,
         is_shared(args)?,
         out,
         #[inline(always)]
-        |row, arena| {
-            let Some(array) = arrays.at(row)? else {
-                return Ok(View::NULL);
-            };
-            let shape = [to_int(array.len())];
-            limit.check(array.len(), &shape, arena)?;
-            let (mut sum, mut compensation) = (NULL, 0.0);
-            let result = write(
-                arena,
-                array.ty().with_array_dims(1),
-                &shape,
-                #[inline(always)]
-                |out| {
-                    let mut out = out.iter_mut();
-                    array.for_each(
-                        #[inline(always)]
-                        |value| {
-                            if is_finite(value) {
-                                if compensation == 0.0 && !is_finite(sum) {
-                                    sum = 0.0;
-                                }
-                                let y = value - compensation;
-                                let t = sum + y;
-                                compensation = t - sum - y;
-                                sum = t;
-                            }
-                            if let Some(out) = out.next() {
-                                *out = sum;
-                            }
-                        },
-                    )
-                },
-            )?;
-            let is_null = compensation == 0.0 && !is_finite(sum);
-            Ok(if is_null { View::NULL } else { result })
-        },
+        |row, arena| cumulate_row(&arrays, row, limit, arena),
     )
+}
+
+#[inline(always)]
+fn cumulate_row(
+    arrays: &Arrays,
+    row: usize,
+    limit: Limit,
+    arena: &mut Arena,
+) -> Result<View, Fault> {
+    let Some(array) = arrays.at(row)? else {
+        return Ok(View::NULL);
+    };
+    let shape = [to_int(array.len())];
+    limit.check(array.len(), &shape, arena)?;
+    let (mut sum, mut compensation) = (NULL, 0.0);
+    let result = write(
+        arena,
+        array.ty().with_array_dims(1),
+        &shape,
+        #[inline(always)]
+        |out| {
+            let mut out = out.iter_mut();
+            array.for_each(
+                #[inline(always)]
+                |value| {
+                    if is_finite(value) {
+                        if compensation == 0.0 && !is_finite(sum) {
+                            sum = 0.0;
+                        }
+                        let y = value - compensation;
+                        let t = sum + y;
+                        compensation = t - sum - y;
+                        sum = t;
+                    }
+                    if let Some(out) = out.next() {
+                        *out = sum;
+                    }
+                },
+            )
+        },
+    )?;
+    let is_null = compensation == 0.0 && !is_finite(sum);
+    Ok(if is_null { View::NULL } else { result })
 }
 
 fn flatten(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
@@ -252,6 +311,52 @@ fn transpose(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
 fn reverse(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
     let arrays = Arrays::of(args, 0, cx.rows)?;
     let limit = Limit::of(cx, -1)?;
+    if arrays.is_1d_double() {
+        return compute(
+            cx,
+            is_shared(args)?,
+            out,
+            #[inline(always)]
+            |row, arena| {
+                if let Some(entry) = arrays.at_1d(row) {
+                    let Some(elems) = entry else {
+                        return Ok(View::NULL);
+                    };
+                    limit.check_1d(elems.len(), arena)?;
+                    return Ok(write_1d(
+                        arena,
+                        elems.len(),
+                        #[inline(always)]
+                        |out| {
+                            for (dst, element) in out.iter_mut().rev().zip(elems) {
+                                *dst = double(element);
+                            }
+                            Ok(())
+                        },
+                    )?);
+                }
+                match arrays.at(row)? {
+                    Some(array) => map_rows(
+                        &array,
+                        limit,
+                        arena,
+                        #[inline(always)]
+                        |run, out| {
+                            if run.stride == 1 {
+                                for (out, element) in out.iter_mut().rev().zip(run.elements) {
+                                    *out = double(element);
+                                }
+                            } else {
+                                run.copy_to(out);
+                                out.reverse();
+                            }
+                        },
+                    ),
+                    None => Ok(View::NULL),
+                }
+            },
+        );
+    }
     compute(
         cx,
         is_shared(args)?,
@@ -366,6 +471,47 @@ fn sort(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
     let is_descending = flag(1)?.unwrap_or(false);
     let is_null_first = flag(2)?.unwrap_or(is_descending);
     let limit = Limit::of(cx, -1)?;
+    if arrays.is_1d_double() {
+        return compute(
+            cx,
+            is_shared(args)?,
+            out,
+            #[inline(always)]
+            |row, arena| {
+                if let Some(entry) = arrays.at_1d(row) {
+                    let Some(elems) = entry else {
+                        return Ok(View::NULL);
+                    };
+                    limit.check_1d(elems.len(), arena)?;
+                    return Ok(write_1d(
+                        arena,
+                        elems.len(),
+                        #[inline(always)]
+                        |out| {
+                            for (dst, element) in out.iter_mut().zip(elems) {
+                                *dst = double(element);
+                            }
+                            sort_row(out, is_descending, is_null_first);
+                            Ok(())
+                        },
+                    )?);
+                }
+                match arrays.at(row)? {
+                    Some(array) => map_rows(
+                        &array,
+                        limit,
+                        arena,
+                        #[inline(always)]
+                        |run, out| {
+                            run.copy_to(out);
+                            sort_row(out, is_descending, is_null_first);
+                        },
+                    ),
+                    None => Ok(View::NULL),
+                }
+            },
+        );
+    }
     compute(
         cx,
         is_shared(args)?,

@@ -168,11 +168,17 @@ public class TableReaderSchemaChangeIndexFuzzTest extends AbstractCairoTest {
                     );
                 }
                 // the plan must read the index, or the check above proves nothing
+                // On BATCH, adaptive sampling picks either Index Scan (<= 1/4 selectivity) or Frame Scan (> 1/4),
+                // never a plain unindexed Table Scan.
                 assertQuery("SELECT ts, " + column.name + " FROM t WHERE " + column.name + " = 'x'")
                         .noLeakCheck()
+                        .withBatchPlanContaining("Scan", column.name + " = 'x'")
+                        .withBatchPlanNotContaining("Table Scan")
                         .assertsPlanContaining("Index forward scan on: " + column.name);
                 assertQuery("SELECT ts, " + column.name + " FROM t WHERE " + column.name + " = 'x' ORDER BY ts DESC")
                         .noLeakCheck()
+                        .withBatchPlanContaining("Scan", column.name + " = 'x'", "order: ts desc")
+                        .withBatchPlanNotContaining("Table Scan")
                         .assertsPlanContaining("Index backward scan on: " + column.name);
             }
         }

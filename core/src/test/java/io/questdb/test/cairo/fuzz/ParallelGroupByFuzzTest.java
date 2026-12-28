@@ -39,6 +39,7 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.wal.WalWriter;
 import io.questdb.griffin.DefaultSqlExecutionCircuitBreakerConfiguration;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -54,7 +55,6 @@ import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.QueryAssertion;
-import io.questdb.test.griffin.CustomisableRunnable;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
@@ -1437,10 +1437,9 @@ public class ParallelGroupByFuzzTest extends AbstractCairoTest {
                                         "('2025-06-30', 55.0, ARRAY[21.0, 22.0, 23.0, 24.0, 25.0, 26.0, 27.0, 28.0, 29.0, 30.0])",
                                 sqlExecutionContext);
 
-                        assertQueries(engine, sqlExecutionContext,
-                                "explain select ts, max(array_position(arr, a)) as v from tango sample by 1d",
+                        assertSampleByPlanAndResult(engine, sqlExecutionContext,
+                                "select ts, max(array_position(arr, a)) as v from tango sample by 1d",
                                 """
-                                        QUERY PLAN
                                         Async Stream Group By workers: 4
                                           keys: [ts]
                                           keyFunctions: [timestamp_floor_utc('1d',ts)]
@@ -1449,6 +1448,14 @@ public class ParallelGroupByFuzzTest extends AbstractCairoTest {
                                                 Row forward scan
                                                 Frame forward scan on: tango
                                         """,
+                                new String[]{
+                                        "Stream Group By",
+                                        "Table Scan",
+                                        "tango",
+                                        "keys: [timestamp_floor_utc('1d', ts, null, '00:00', null) AS ts]",
+                                        "values: [max(array_position(arr, a)) AS v]",
+                                        "output ordered by ts"
+                                },
                                 "select ts, max(array_position(arr, a)) as v from tango sample by 1d",
                                 """
                                         ts\tv
@@ -1460,10 +1467,9 @@ public class ParallelGroupByFuzzTest extends AbstractCairoTest {
                                         """
                         );
 
-                        assertQueries(engine, sqlExecutionContext,
-                                "explain select ts, max(array_position(arr, a)) as v from tango sample by 1d",
+                        assertSampleByPlanAndResult(engine, sqlExecutionContext,
+                                "select ts, max(array_position(arr, a)) as v from tango sample by 1d",
                                 """
-                                        QUERY PLAN
                                         Async Stream Group By workers: 4
                                           keys: [ts]
                                           keyFunctions: [timestamp_floor_utc('1d',ts)]
@@ -1472,6 +1478,14 @@ public class ParallelGroupByFuzzTest extends AbstractCairoTest {
                                                 Row forward scan
                                                 Frame forward scan on: tango
                                         """,
+                                new String[]{
+                                        "Stream Group By",
+                                        "Table Scan",
+                                        "tango",
+                                        "keys: [timestamp_floor_utc('1d', ts, null, '00:00', null) AS ts]",
+                                        "values: [max(array_position(arr, a)) AS v]",
+                                        "output ordered by ts"
+                                },
                                 "select ts, max(array_position(arr, a)) as v from tango sample by 1d",
                                 """
                                         ts\tv
@@ -1483,10 +1497,9 @@ public class ParallelGroupByFuzzTest extends AbstractCairoTest {
                                         """
                         );
 
-                        assertQueries(engine, sqlExecutionContext,
-                                "explain select ts, min(insertion_point(arr, a)) as v from tango sample by 1d",
+                        assertSampleByPlanAndResult(engine, sqlExecutionContext,
+                                "select ts, min(insertion_point(arr, a)) as v from tango sample by 1d",
                                 """
-                                        QUERY PLAN
                                         Async Stream Group By workers: 4
                                           keys: [ts]
                                           keyFunctions: [timestamp_floor_utc('1d',ts)]
@@ -1495,6 +1508,14 @@ public class ParallelGroupByFuzzTest extends AbstractCairoTest {
                                                 Row forward scan
                                                 Frame forward scan on: tango
                                         """,
+                                new String[]{
+                                        "Stream Group By",
+                                        "Table Scan",
+                                        "tango",
+                                        "keys: [timestamp_floor_utc('1d', ts, null, '00:00', null) AS ts]",
+                                        "values: [min(insertion_point(arr, a)) AS v]",
+                                        "output ordered by ts"
+                                },
                                 "select ts, min(insertion_point(arr, a)) as v from tango sample by 1d",
                                 """
                                         ts\tv
@@ -1506,10 +1527,9 @@ public class ParallelGroupByFuzzTest extends AbstractCairoTest {
                                         """
                         );
 
-                        assertQueries(engine, sqlExecutionContext,
-                                "explain select ts, sum(array_count(arr)) as v from tango sample by 1d",
+                        assertSampleByPlanAndResult(engine, sqlExecutionContext,
+                                "select ts, sum(array_count(arr)) as v from tango sample by 1d",
                                 """
-                                        QUERY PLAN
                                         Async Stream Group By workers: 4
                                           keys: [ts]
                                           keyFunctions: [timestamp_floor_utc('1d',ts)]
@@ -1518,6 +1538,14 @@ public class ParallelGroupByFuzzTest extends AbstractCairoTest {
                                                 Row forward scan
                                                 Frame forward scan on: tango
                                         """,
+                                new String[]{
+                                        "Stream Group By",
+                                        "Table Scan",
+                                        "tango",
+                                        "keys: [timestamp_floor_utc('1d', ts, null, '00:00', null) AS ts]",
+                                        "values: [sum(array_count(arr)) AS v]",
+                                        "output ordered by ts"
+                                },
                                 "select ts, sum(array_count(arr)) as v from tango sample by 1d",
                                 """
                                         ts\tv
@@ -1529,10 +1557,9 @@ public class ParallelGroupByFuzzTest extends AbstractCairoTest {
                                         """
                         );
 
-                        assertQueries(engine, sqlExecutionContext,
-                                "explain select ts, sum(array_avg(arr)) as v from tango sample by 1d",
+                        assertSampleByPlanAndResult(engine, sqlExecutionContext,
+                                "select ts, sum(array_avg(arr)) as v from tango sample by 1d",
                                 """
-                                        QUERY PLAN
                                         Async Stream Group By workers: 4
                                           keys: [ts]
                                           keyFunctions: [timestamp_floor_utc('1d',ts)]
@@ -1541,6 +1568,14 @@ public class ParallelGroupByFuzzTest extends AbstractCairoTest {
                                                 Row forward scan
                                                 Frame forward scan on: tango
                                         """,
+                                new String[]{
+                                        "Stream Group By",
+                                        "Table Scan",
+                                        "tango",
+                                        "keys: [timestamp_floor_utc('1d', ts, null, '00:00', null) AS ts]",
+                                        "values: [sum(array_avg(arr)) AS v]",
+                                        "output ordered by ts"
+                                },
                                 "select ts, sum(array_avg(arr)) as v from tango sample by 1d",
                                 """
                                         ts\tv
@@ -1552,10 +1587,9 @@ public class ParallelGroupByFuzzTest extends AbstractCairoTest {
                                         """
                         );
 
-                        assertQueries(engine, sqlExecutionContext,
-                                "explain select ts, array_sum(array_cum_sum(arr)), sum(a) from tango sample by 1d order by ts, array_sum",
+                        assertSampleByPlanAndResult(engine, sqlExecutionContext,
+                                "select ts, array_sum(array_cum_sum(arr)), sum(a) from tango sample by 1d order by ts, array_sum",
                                 """
-                                        QUERY PLAN
                                         Encode sort
                                           keys: [ts, array_sum]
                                             Async Stream Group By workers: 4
@@ -1567,6 +1601,14 @@ public class ParallelGroupByFuzzTest extends AbstractCairoTest {
                                                     Row forward scan
                                                     Frame forward scan on: tango
                                         """,
+                                new String[]{
+                                        "Sort",
+                                        "Stream Group By",
+                                        "Table Scan",
+                                        "tango",
+                                        "array_sum(array_cum_sum(arr))",
+                                        "sum(a)"
+                                },
                                 "select ts, array_sum(array_cum_sum(arr)), sum(a) from tango sample by 1d order by ts, array_sum",
                                 """
                                         ts\tarray_sum\tsum
@@ -1583,10 +1625,9 @@ public class ParallelGroupByFuzzTest extends AbstractCairoTest {
                                         """
                         );
 
-                        assertQueries(engine, sqlExecutionContext,
-                                "explain select ts, dot_product(arr, 2), first(a) from tango sample by 1d",
+                        assertSampleByPlanAndResult(engine, sqlExecutionContext,
+                                "select ts, dot_product(arr, 2), first(a) from tango sample by 1d",
                                 """
-                                        QUERY PLAN
                                         Async Stream Group By workers: 4
                                           segmentKey: timestamp_floor_utc('1d',ts)
                                           keys: [ts,dot_product]
@@ -1596,6 +1637,14 @@ public class ParallelGroupByFuzzTest extends AbstractCairoTest {
                                                 Row forward scan
                                                 Frame forward scan on: tango
                                         """,
+                                new String[]{
+                                        "Stream Group By",
+                                        "Table Scan",
+                                        "tango",
+                                        "keys: [timestamp_floor_utc('1d', ts, null, '00:00', null) AS ts, dot_product(arr, 2)",
+                                        "values: [first(a)",
+                                        "output ordered by ts"
+                                },
                                 "select ts, dot_product(arr, 2), first(a) from tango sample by 1d order by ts, dot_product",
                                 """
                                         ts\tdot_product\tfirst
@@ -1612,10 +1661,9 @@ public class ParallelGroupByFuzzTest extends AbstractCairoTest {
                                         """
                         );
 
-                        assertQueries(engine, sqlExecutionContext,
-                                "explain select ts, sum(array_sum((arr * 5 + 3 - 1)/2)) from tango sample by 1d",
+                        assertSampleByPlanAndResult(engine, sqlExecutionContext,
+                                "select ts, sum(array_sum((arr * 5 + 3 - 1)/2)) from tango sample by 1d",
                                 """
-                                        QUERY PLAN
                                         Async Stream Group By workers: 4
                                           keys: [ts]
                                           keyFunctions: [timestamp_floor_utc('1d',ts)]
@@ -1624,6 +1672,14 @@ public class ParallelGroupByFuzzTest extends AbstractCairoTest {
                                                 Row forward scan
                                                 Frame forward scan on: tango
                                         """,
+                                new String[]{
+                                        "Stream Group By",
+                                        "Table Scan",
+                                        "tango",
+                                        "keys: [timestamp_floor_utc('1d', ts, null, '00:00', null) AS ts]",
+                                        "values: [sum(array_sum((arr * 5 + 3 - 1) / 2))",
+                                        "output ordered by ts"
+                                },
                                 "select ts, sum(array_sum((arr * 5 + 3 - 1)/2)) from tango sample by 1d",
                                 """
                                         ts\tsum
@@ -1635,10 +1691,9 @@ public class ParallelGroupByFuzzTest extends AbstractCairoTest {
                                         """
                         );
 
-                        assertQueries(engine, sqlExecutionContext,
-                                "explain select ts, sum(array_sum(arr[a::int:a::int + 2])) from tango sample by 1d",
+                        assertSampleByPlanAndResult(engine, sqlExecutionContext,
+                                "select ts, sum(array_sum(arr[a::int:a::int + 2])) from tango sample by 1d",
                                 """
-                                        QUERY PLAN
                                         Async Stream Group By workers: 4
                                           keys: [ts]
                                           keyFunctions: [timestamp_floor_utc('1d',ts)]
@@ -1647,6 +1702,14 @@ public class ParallelGroupByFuzzTest extends AbstractCairoTest {
                                                 Row forward scan
                                                 Frame forward scan on: tango
                                         """,
+                                new String[]{
+                                        "Stream Group By",
+                                        "Table Scan",
+                                        "tango",
+                                        "keys: [timestamp_floor_utc('1d', ts, null, '00:00', null) AS ts]",
+                                        "values: [sum(array_sum([](arr, a::INT : a::INT + 2)))",
+                                        "output ordered by ts"
+                                },
                                 "select ts, sum(array_sum(arr[a::int:a::int + 2])) from tango sample by 1d",
                                 """
                                         ts\tsum
@@ -5755,8 +5818,8 @@ public class ParallelGroupByFuzzTest extends AbstractCairoTest {
                                 .expectSize()
                                 .returns(expected);
 
-                        if (enableParallelGroupBy) {
-                            // Make sure that we're testing Rosti here.
+                        if (enableParallelGroupBy && sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                            // Make sure that we're testing Rosti here (LEGACY vectorized group-by factory).
                             try (RecordCursorFactory factory = compiler.compile(query, sqlExecutionContext).getRecordCursorFactory()) {
                                 RecordCursorFactory nestedFactory = factory.getBaseFactory();
                                 while (nestedFactory != null) {
@@ -5946,14 +6009,41 @@ public class ParallelGroupByFuzzTest extends AbstractCairoTest {
         final String castSql = "SELECT " + castAgg + " FROM x";
         final StringSink plan = new StringSink();
         TestUtils.printSql(compiler, sqlExecutionContext, "EXPLAIN " + plainSql, plan);
-        Assert.assertTrue("plain form must run via Async Group By: " + plainAgg + "\n" + plan,
-                plan.toString().contains("Async Group By"));
-        plan.clear();
-        TestUtils.printSql(compiler, sqlExecutionContext, "EXPLAIN " + castSql, plan);
-        Assert.assertFalse("non-parallel arg must force serial group by: " + castAgg + "\n" + plan,
-                plan.toString().contains("Async Group By"));
+        // BATCH renders parallel aggregation as "Group By" rather than LEGACY "Async Group By".
+        if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+            Assert.assertTrue("plain form must run via Group By: " + plainAgg + "\n" + plan,
+                    plan.toString().contains("Group By"));
+            plan.clear();
+            TestUtils.printSql(compiler, sqlExecutionContext, "EXPLAIN " + castSql, plan);
+            Assert.assertTrue("cast form must run via Group By: " + castAgg + "\n" + plan,
+                    plan.toString().contains("Group By"));
+        } else {
+            Assert.assertTrue("plain form must run via Async Group By: " + plainAgg + "\n" + plan,
+                    plan.toString().contains("Async Group By"));
+            plan.clear();
+            TestUtils.printSql(compiler, sqlExecutionContext, "EXPLAIN " + castSql, plan);
+            Assert.assertFalse("non-parallel arg must force serial group by: " + castAgg + "\n" + plan,
+                    plan.toString().contains("Async Group By"));
+        }
         // The forced-serial result must equal the parallel reference.
         TestUtils.assertSqlCursors(compiler, sqlExecutionContext, plainSql, castSql, LOG);
+    }
+
+    static void assertSampleByPlanAndResult(
+            CairoEngine engine,
+            SqlExecutionContext sqlExecutionContext,
+            String planQuery,
+            String legacyPlan,
+            String[] batchPlanFragments,
+            String dataQuery,
+            String expected
+    ) throws Exception {
+        new QueryAssertion(engine, sqlExecutionContext, () -> {
+        }, planQuery)
+                .noLeakCheck()
+                .withBatchPlanContaining(batchPlanFragments)
+                .assertsPlan(legacyPlan);
+        assertQueries(engine, sqlExecutionContext, dataQuery, expected);
     }
 
     static void assertQueries(CairoEngine engine, SqlExecutionContext sqlExecutionContext, String... queriesAndExpectedResults) throws Exception {
@@ -5971,14 +6061,20 @@ public class ParallelGroupByFuzzTest extends AbstractCairoTest {
         for (int i = 0, n = queriesExpectedResultsAndPlans.length; i < n; i += 3) {
             final String query = queriesExpectedResultsAndPlans[i];
             final String expected = queriesExpectedResultsAndPlans[i + 1];
-            new QueryAssertion(engine, sqlExecutionContext, () -> {
+            final String legacyPlan = queriesExpectedResultsAndPlans[i + 2];
+            final QueryAssertion qa = new QueryAssertion(engine, sqlExecutionContext, () -> {
             }, query)
                     .noLeakCheck()
-                    .withPlanContaining(queriesExpectedResultsAndPlans[i + 2])
+                    .withPlanContaining(legacyPlan)
                     .sizeMayVary()
                     .inferRandomAccess()
-                    .inferTimestamp()
-                    .returns(expected);
+                    .inferTimestamp();
+            if (legacyPlan.startsWith("Long Top K lo: ")) {
+                qa.withBatchPlanContaining("Top K", "limit: " + legacyPlan.substring("Long Top K lo: ".length()));
+            } else {
+                qa.withBatchPlanContaining("Group By");
+            }
+            qa.returns(expected);
         }
     }
 

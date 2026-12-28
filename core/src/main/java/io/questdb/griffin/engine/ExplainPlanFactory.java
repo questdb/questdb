@@ -34,14 +34,17 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.JsonPlanSink;
 import io.questdb.griffin.PlanLines;
 import io.questdb.griffin.PlanSink;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.TextPlanSink;
-import io.questdb.griffin.batch.BatchExplain;
+import io.questdb.griffin.batch.plan.BatchExplain;
+import io.questdb.griffin.batch.plan.BatchJsonExplain;
 import io.questdb.griffin.batch.BatchRecordCursorFactory;
 import io.questdb.griffin.model.ExplainModel;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import io.questdb.std.str.AbstractCharSequence;
 import org.jetbrains.annotations.Nullable;
 
 /**
@@ -49,27 +52,32 @@ import org.jetbrains.annotations.Nullable;
  */
 public class ExplainPlanFactory extends AbstractRecordCursorFactory {
 
+    private final static ObjList<String> EMPTY_NOTES = new ObjList<>(0);
     private final static GenericRecordMetadata METADATA;
     private final RecordCursorFactory base;
     private final ExplainPlanRecordCursor cursor;
+    private final boolean isAnalyze;
     private final @Nullable String statement;
     private final @Nullable String table;
 
     private boolean isBaseClosed;
 
     public ExplainPlanFactory(RecordCursorFactory base, int format) {
-        this(base, format, null, null, new ObjList<>());
+        this(base, format, false, null, null, EMPTY_NOTES);
     }
 
     /**
-     * {@code statement}: the operation EXPLAIN shows above the operations of {@code base}, a batch plan, for the
+     * {@code isAnalyze}: EXPLAIN ANALYZE, each cursor of which runs {@code base}, a batch plan, and shows what the run
+     * measured. {@code statement}: the operation EXPLAIN shows above the operations of {@code base}, a batch plan, for the
      * statement on {@code table} that consumes the plan's rows, see {@link BatchExplain#statement}; null for a query.
      * {@code notes}: what EXPLAIN says about the statement after a batch plan.
      */
-    public ExplainPlanFactory(RecordCursorFactory base, int format, @Nullable String statement, @Nullable String table, ObjList<String> notes) {
+    public ExplainPlanFactory(RecordCursorFactory base, int format, boolean isAnalyze, @Nullable String statement, @Nullable String table,
+                              ObjList<String> notes) {
         super(METADATA);
-        assert statement == null || StaleViewCheckFactory.unwrap(base) instanceof BatchRecordCursorFactory;
+        assert statement == null && !isAnalyze || StaleViewCheckFactory.unwrap(base) instanceof BatchRecordCursorFactory;
         this.base = base;
+        this.isAnalyze = isAnalyze;
         this.statement = statement;
         this.table = table;
         try {
@@ -106,6 +114,7 @@ public class ExplainPlanFactory extends AbstractRecordCursorFactory {
     }
 
     public class ExplainPlanRecord implements Record {
+        private final LineView lineViewB = new LineView();
 
         @Override
         public CharSequence getStrA(int col) {
@@ -114,29 +123,49 @@ public class ExplainPlanFactory extends AbstractRecordCursorFactory {
 
         @Override
         public CharSequence getStrB(int col) {
-            return getStrA(col);
+            final CharSequence line = cursor.lines.getLineB(cursor.row);
+            return line == null || line instanceof String ? line : lineViewB.of(line);
         }
 
         @Override
         public int getStrLen(int col) {
-            return getStrA(col).length();
+            return cursor.lines.getLineLength(cursor.row);
+        }
+
+        private static final class LineView extends AbstractCharSequence {
+            private CharSequence base;
+
+            @Override
+            public char charAt(int index) {
+                return base.charAt(index);
+            }
+
+            @Override
+            public int length() {
+                return base.length();
+            }
+
+            LineView of(CharSequence base) {
+                this.base = base;
+                return this;
+            }
         }
     }
 
     public class ExplainPlanRecordCursor implements RecordCursor {
         private final int format;
         private final ObjList<String> notes;
-        private final PlanSink planSink;
         private final Record record = new ExplainPlanRecord();
         private BatchExplain batchExplain;
+        private BatchJsonExplain batchJsonExplain;
         private PlanLines lines;
+        private @Nullable PlanSink planSink;
         private int row = 0;
         private int rowCount;
 
         public ExplainPlanRecordCursor(int format, ObjList<String> notes) {
             this.format = format;
             this.notes = notes;
-            this.planSink = format == ExplainModel.FORMAT_JSON ? new JsonPlanSink() : new TextPlanSink();
         }
 
         @Override
@@ -164,26 +193,36 @@ public class ExplainPlanFactory extends AbstractRecordCursorFactory {
                 check.verifyViews();
             }
             if (StaleViewCheckFactory.unwrap(base) instanceof BatchRecordCursorFactory batch) {
-                if (format == ExplainModel.FORMAT_JSON) {
-                    batch.explain((JsonPlanSink) planSink, statement, table, executionContext);
-                    lines = planSink;
-                } else {
-                    final BatchExplain renderer = batchExplain();
-                    batch.explain(renderer, statement, table, executionContext);
-                    lines = renderer;
+                final QueryEngine previousQueryEngine = executionContext.getQueryEngine();
+                executionContext.setQueryEngine(QueryEngine.BATCH);
+                try {
+                    if (format == ExplainModel.FORMAT_JSON) {
+                        final BatchJsonExplain renderer = batchJsonExplain();
+                        batch.explain(renderer, statement, table, isAnalyze, executionContext);
+                        lines = renderer;
+                    } else {
+                        final BatchExplain renderer = batchExplain();
+                        batch.explain(renderer, statement, table, isAnalyze, executionContext);
+                        lines = renderer;
+                    }
+                } finally {
+                    executionContext.setQueryEngine(previousQueryEngine);
                 }
             } else {
                 final long previousIntervalPlanGeneration = executionContext.getIntervalPlanGeneration();
                 final long preparingIntervalPlanGeneration = executionContext.nextIntervalPlanGeneration();
+                final QueryEngine previousQueryEngine = executionContext.getQueryEngine();
+                executionContext.setQueryEngine(QueryEngine.LEGACY);
                 try {
                     // Open the cursor to initialize bind-variable types and dynamic intervals. Only a
                     // successful open promotes the preparation generation for the following render.
                     try (RecordCursor ignored = base.getCursor(executionContext)) {
                         executionContext.setIntervalPlanGeneration(-preparingIntervalPlanGeneration);
-                        lines = planSink;
+                        lines = planSink();
                         lines.of(base, executionContext);
                     }
                 } finally {
+                    executionContext.setQueryEngine(previousQueryEngine);
                     executionContext.setIntervalPlanGeneration(previousIntervalPlanGeneration);
                 }
             }
@@ -220,6 +259,20 @@ public class ExplainPlanFactory extends AbstractRecordCursorFactory {
                 }, notes);
             }
             return batchExplain;
+        }
+
+        private BatchJsonExplain batchJsonExplain() {
+            if (batchJsonExplain == null) {
+                batchJsonExplain = new BatchJsonExplain(notes);
+            }
+            return batchJsonExplain;
+        }
+
+        private PlanSink planSink() {
+            if (planSink == null) {
+                planSink = format == ExplainModel.FORMAT_JSON ? new JsonPlanSink() : new TextPlanSink();
+            }
+            return planSink;
         }
     }
 

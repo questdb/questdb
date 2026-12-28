@@ -56,10 +56,12 @@ public final class PlanTable implements Mutable, TableAccessInfo {
     private int columnCount;
     private LowerCaseCharSequenceIntHashMap columnIndexes = new LowerCaseCharSequenceIntHashMap();
     private TableDescriptor descriptor;
+    private boolean hasCatalogPartitions;
     private boolean hasConvertedColumns;
     private boolean hasDelta;
     private boolean hasParquetConvertedColumns;
     private boolean hasParquetPartitions;
+    private boolean isExplicitCatalogReadSupported;
     private boolean isReadByPlan;
     private long maxTimestamp;
     private long metadataVersion;
@@ -202,6 +204,22 @@ public final class PlanTable implements Mutable, TableAccessInfo {
         return columns.getQuick(columnIndex).writerIndex;
     }
 
+    /**
+     * Whether the table's catalog partitions support explicit file I/O reads, see
+     * {@link TableReader#supportsExplicitCatalogRead()}.
+     */
+    public boolean isExplicitCatalogReadSupported() {
+        return isExplicitCatalogReadSupported;
+    }
+
+    /**
+     * Whether the table has partitions that only the frames of its reader read, see
+     * {@link TableReader#hasCatalogPartitions()}.
+     */
+    public boolean hasCatalogPartitions() {
+        return hasCatalogPartitions;
+    }
+
     @Override
     public boolean hasCoveringIndex(int columnIndex) {
         return columns.getQuick(columnIndex).coveredWriterIndexes.size() > 0;
@@ -256,10 +274,12 @@ public final class PlanTable implements Mutable, TableAccessInfo {
         columnCount = 0;
         descriptor = null;
         storageOrder.clear();
+        hasCatalogPartitions = false;
         hasConvertedColumns = false;
         hasDelta = false;
         hasParquetConvertedColumns = false;
         hasParquetPartitions = false;
+        isExplicitCatalogReadSupported = false;
         isReadByPlan = false;
         maxTimestamp = 0;
         metadataVersion = 0;
@@ -347,6 +367,8 @@ public final class PlanTable implements Mutable, TableAccessInfo {
         hasDelta = reader.hasAnyDelta();
         minTimestamp = reader.getMinTimestamp();
         maxTimestamp = reader.getMaxTimestamp();
+        hasCatalogPartitions = reader.hasCatalogPartitions();
+        isExplicitCatalogReadSupported = hasCatalogPartitions && reader.supportsExplicitCatalogRead();
         hasParquetPartitions = reader.hasParquetPartitions();
         hasParquetConvertedColumns = hasParquetPartitions && hasConvertedColumns;
         for (int i = 0, n = symbolColumnIndexes.size(); i < n; i++) {

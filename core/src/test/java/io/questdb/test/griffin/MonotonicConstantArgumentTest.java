@@ -222,6 +222,18 @@ public class MonotonicConstantArgumentTest extends AbstractCairoTest {
             execute("INSERT INTO t VALUES ('2024-01-01T01:00:00.000000Z', 1), ('2024-01-01T23:00:00.000000Z', 2), ('2024-01-02T01:00:00.000000Z', 3)");
             assertQuery("SELECT * FROM t WHERE timestamp_floor('1d', ts, 0) = '2024-01-01'")
                     .timestamp("ts")
+                    .withBatchPlan("""
+                            ----------------------------------------
+                            | Id | Operation     | Table | Workers |
+                            ----------------------------------------
+                            |* 0 | Interval Scan | t     |       1 |
+                            ----------------------------------------
+
+                              0 - intervals: ts in [2024-01-01, 2024-01-02)
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .withPlanContaining("Interval forward scan on: t")
                     .returns("""
                             ts\tx
@@ -294,7 +306,12 @@ public class MonotonicConstantArgumentTest extends AbstractCairoTest {
     }
 
     private void assertFused(String sql, String expected) throws Exception {
-        assertQuery(sql).noLeakCheck().expectSize().withPlanContaining("Hash Join Group By").returns(expected);
+        assertQuery(sql)
+                .noLeakCheck()
+                .expectSize()
+                .withBatchPlanContaining("Group By", "Hash Join", "groups: by build row where join keys are unique and far apart")
+                .withPlanContaining("Hash Join Group By")
+                .returns(expected);
     }
 
     private void assertRows(String predicate, int... rows) throws Exception {

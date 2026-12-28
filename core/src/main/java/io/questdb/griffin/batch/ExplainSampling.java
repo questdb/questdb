@@ -25,20 +25,19 @@
 
 package io.questdb.griffin.batch;
 
-import io.questdb.griffin.SqlException;
-import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.batch.plan.ExplainNode;
+import io.questdb.griffin.batch.scan.TableScan;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
 
 /**
- * What EXPLAIN samples the adaptive indexes of a plan on: the explain tree of the generation that built an execution,
- * and the objects of that execution the tree's handles name, the scans that read the indexes and the executions of the
- * sub-queries whose trees sample their own, see {@link ExplainNode#sampleIndexes}.
+ * What EXPLAIN samples the adaptive indexes of a plan on: the objects of an execution that the handles of the plan's
+ * explain tree name, the scans that read the indexes and the executions of the sub-queries whose trees sample their own,
+ * see {@link ExplainNode#sampleIndexes}.
  */
-final class ExplainSampling {
+public final class ExplainSampling {
     private final ObjList<Handle<TableScan>> adaptiveHandles;
     private final ObjList<TableScan> adaptiveScans;
-    private final ExplainNode explainRoot;
     private final ObjList<BatchExecution> subqueryExecutions;
     private final ObjList<Handle<BatchExecution>> subqueryHandles;
 
@@ -46,10 +45,9 @@ final class ExplainSampling {
      * Pairs the plan's registered adaptive scans and sub-queries with their instances in this execution.
      * A sub-query is included only if the execution built a copy.
      */
-    ExplainSampling(ExplainNode explainRoot, ObjList<Handle<TableScan>> adaptiveHandles, ObjList<TableScan> adaptiveScans,
+    public ExplainSampling(ObjList<Handle<TableScan>> adaptiveHandles, ObjList<TableScan> adaptiveScans,
                     ObjList<Handle<BatchExecution>> subqueryHandles, ObjList<BatchExecution> subqueryExecutions) {
         assert adaptiveHandles.size() == adaptiveScans.size() && subqueryHandles.size() == subqueryExecutions.size();
-        this.explainRoot = explainRoot;
         this.adaptiveHandles = adaptiveHandles;
         this.adaptiveScans = adaptiveScans;
         this.subqueryHandles = subqueryHandles;
@@ -59,7 +57,7 @@ final class ExplainSampling {
     /**
      * The scan of the execution that {@code scan} names, whose index read EXPLAIN samples.
      */
-    TableScan getAdaptiveScan(Handle<TableScan> scan) {
+    public TableScan getAdaptiveScan(Handle<TableScan> scan) {
         return adaptiveScans.getQuick(adaptiveHandles.indexOf(scan));
     }
 
@@ -67,17 +65,8 @@ final class ExplainSampling {
      * What EXPLAIN samples the adaptive indexes of the sub-query whose plan {@code subquery} names on, or null for a
      * sub-query whose explain tree samples none or that the execution reads no copy of.
      */
-    @Nullable ExplainSampling getSampledSubquery(Handle<BatchExecution> subquery) {
+    public @Nullable ExplainSampling getSampledSubquery(Handle<BatchExecution> subquery) {
         final int index = subqueryHandles.indexOf(subquery);
         return index < 0 ? null : subqueryExecutions.getQuick(index).getExplainSampling();
-    }
-
-    /**
-     * The explain tree with the selectivity its adaptive indexes sample on the execution's scans, see
-     * {@link ExplainNode#sampleIndexes}. The caller releases the snapshots the sampling takes, see
-     * {@link BatchExecution#releaseSnapshots}.
-     */
-    ExplainNode sampleIndexes(SqlExecutionContext context) throws SqlException {
-        return explainRoot.sampleIndexes(context, this);
     }
 }

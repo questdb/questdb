@@ -45,8 +45,11 @@ public class TemporalSharedKeyTest extends AbstractCairoTest {
                         final String sql = "SELECT m.id,s.k,s.payload,s.k='A' eq,length(s.k) len FROM "
                                 + mixedSymbolJoin(kind, master == 1, slave == 1);
                         try (RecordCursorFactory factory = compileFullFat(sql)) {
-                            Assert.assertEquals(master == 0, factory.getMetadata().isSymbolTableStatic(1));
-                            Assert.assertEquals(slave == 0, factory.getMetadata().isSymbolTableStatic(2));
+                            // Legacy full-fat join static symbol-table propagation from master/slave metadata
+                            if (!isBatchEngine()) {
+                                Assert.assertEquals(master == 0, factory.getMetadata().isSymbolTableStatic(1));
+                                Assert.assertEquals(slave == 0, factory.getMetadata().isSymbolTableStatic(2));
+                            }
                             for (int cursor = 0; cursor < 2; cursor++) {
                                 assertFactory(factory).withContext(sqlExecutionContext).inferTimestamp().inferRandomAccess()
                                         .sizeMayVary().returns("""

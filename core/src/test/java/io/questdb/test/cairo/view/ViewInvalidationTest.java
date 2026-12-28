@@ -37,6 +37,23 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.fail;
 
 public class ViewInvalidationTest extends AbstractViewTest {
+    private static final String BATCH_PLAN_VIEWS = """
+            ----------------------------------------
+            | Id | Operation     | Table | Workers |
+            ----------------------------------------
+            |  0 | Function Scan | views |       1 |
+            ----------------------------------------
+            """;
+    private static final String BATCH_PLAN_VIEWS_ORDERED = """
+            ------------------------------------------
+            | Id | Operation       | Table | Workers |
+            ------------------------------------------
+            |  0 | Sort            |       |       1 |
+            |  1 | └─Function Scan | views |       1 |
+            ------------------------------------------
+
+              0 - keys: [view_name]
+            """;
 
     @Test
     public void testBrokenViewsAreInvalidatedRecursively() throws Exception {
@@ -58,7 +75,7 @@ public class ViewInvalidationTest extends AbstractViewTest {
             createView(VIEW2, viewQuery2);
             createView(VIEW3, viewQuery3);
 
-            assertQueryAndPlan(
+            assertQueryAndDualPlan(
                     "view_name\tview_sql\tview_table_dir_name\tinvalidation_reason\tview_status\tview_status_update_time\n" +
                             "view1\t" + viewQuery1 + "\tview1~3\t\tvalid\t2025-06-19T15:00:00.000000Z\n" +
                             "view2\t" + viewQuery2 + "\tview2~4\t\tvalid\t2025-06-19T15:00:00.000000Z\n" +
@@ -72,7 +89,8 @@ public class ViewInvalidationTest extends AbstractViewTest {
                             Encode sort
                               keys: [view_name]
                                 views()
-                            """
+                            """,
+                    BATCH_PLAN_VIEWS_ORDERED
             );
 
             compileView(VIEW1);
@@ -105,7 +123,7 @@ public class ViewInvalidationTest extends AbstractViewTest {
             assertViewDefinitionFile(VIEW3, viewQuery3);
             assertViewState(VIEW3, expectedErrorMessage);
 
-            assertQueryAndPlan(
+            assertQueryAndDualPlan(
                     """
                             view_name\tview_sql\tview_table_dir_name\tinvalidation_reason\tview_status\tview_status_update_time
                             view1\tselect ts, k, max(v) as value from table1 where v > 4\tview1~3\ttable does not exist [table=table1]\tinvalid\t2025-06-19T15:00:01.000000Z
@@ -121,7 +139,8 @@ public class ViewInvalidationTest extends AbstractViewTest {
                             Encode sort
                               keys: [view_name]
                                 views()
-                            """
+                            """,
+                    BATCH_PLAN_VIEWS_ORDERED
             );
 
             compileView(VIEW1, expectedErrorMessage);
@@ -154,7 +173,7 @@ public class ViewInvalidationTest extends AbstractViewTest {
             assertViewDefinitionFile(VIEW3, viewQuery3);
             assertViewState(VIEW3);
 
-            assertQueryAndPlan(
+            assertQueryAndDualPlan(
                     """
                             view_name\tview_sql\tview_table_dir_name\tinvalidation_reason\tview_status\tview_status_update_time
                             view1\tselect ts, k, max(v) as value from table1 where v > 4\tview1~3\t\tvalid\t2025-06-19T15:00:05.000000Z
@@ -170,7 +189,8 @@ public class ViewInvalidationTest extends AbstractViewTest {
                             Encode sort
                               keys: [view_name]
                                 views()
-                            """
+                            """,
+                    BATCH_PLAN_VIEWS_ORDERED
             );
 
             compileView(VIEW1);
@@ -260,7 +280,7 @@ public class ViewInvalidationTest extends AbstractViewTest {
             // creating view
             createView(VIEW1, viewQuery);
 
-            assertQueryAndPlan(
+            assertQueryAndDualPlan(
                     "view_name\tview_sql\tview_table_dir_name\tinvalidation_reason\tview_status\tview_status_update_time\n" +
                             "view1\t" + viewQuery + "\tview1~2\t\tvalid\t2025-06-19T10:00:00.000000Z\n",
                     "views()",
@@ -270,7 +290,8 @@ public class ViewInvalidationTest extends AbstractViewTest {
                     """
                             QUERY PLAN
                             views()
-                            """
+                            """,
+                    BATCH_PLAN_VIEWS
             );
 
             compileView(VIEW1);
@@ -286,7 +307,7 @@ public class ViewInvalidationTest extends AbstractViewTest {
             assertViewDefinitionFile(VIEW1, viewQuery);
             assertViewState(VIEW1, "table does not exist [table=" + TABLE1 + "]");
 
-            assertQueryAndPlan(
+            assertQueryAndDualPlan(
                     "view_name\tview_sql\tview_table_dir_name\tinvalidation_reason\tview_status\tview_status_update_time\n" +
                             "view1\t" + viewQuery + "\tview1~2\t" + "table does not exist [table=" + TABLE1 + "]" + "\tinvalid\t2025-06-19T10:00:00.000000Z\n",
                     "views()",
@@ -296,7 +317,8 @@ public class ViewInvalidationTest extends AbstractViewTest {
                     """
                             QUERY PLAN
                             views()
-                            """
+                            """,
+                    BATCH_PLAN_VIEWS
             );
 
             compileView(VIEW1, "table does not exist [table=" + TABLE1 + "]");
@@ -314,7 +336,7 @@ public class ViewInvalidationTest extends AbstractViewTest {
             assertViewDefinitionFile(VIEW1, viewQuery);
             assertViewState(VIEW1);
 
-            assertQueryAndPlan(
+            assertQueryAndDualPlan(
                     "view_name\tview_sql\tview_table_dir_name\tinvalidation_reason\tview_status\tview_status_update_time\n" +
                             "view1\t" + viewQuery + "\tview1~2\t\tvalid\t2025-06-19T10:00:00.000000Z\n",
                     "views()",
@@ -324,7 +346,8 @@ public class ViewInvalidationTest extends AbstractViewTest {
                     """
                             QUERY PLAN
                             views()
-                            """
+                            """,
+                    BATCH_PLAN_VIEWS
             );
 
             compileView(VIEW1);
@@ -426,7 +449,7 @@ public class ViewInvalidationTest extends AbstractViewTest {
             // creating view
             createView(VIEW1, "select ts, k, max(v) as v_max from (" + TABLE1_2 + " union " + TABLE2_2 + ") where v > 4");
 
-            assertQueryAndPlan(
+            assertQueryAndDualPlan(
                     "view_name\tview_sql\tview_table_dir_name\tinvalidation_reason\tview_status\tview_status_update_time\n" +
                             VIEW1 + "\tselect ts, k, max(v) as v_max from (" + TABLE1_2 + " union " + TABLE2_2 + ") where v > 4" + "\t" + VIEW1 + "~3\t\tvalid\t2025-06-19T10:00:00.000000Z\n",
                     "views()",
@@ -436,7 +459,8 @@ public class ViewInvalidationTest extends AbstractViewTest {
                     """
                             QUERY PLAN
                             views()
-                            """
+                            """,
+                    BATCH_PLAN_VIEWS
             );
 
             compileView(VIEW1);
@@ -452,7 +476,7 @@ public class ViewInvalidationTest extends AbstractViewTest {
             assertViewDefinitionFile(VIEW1, "select ts, k, max(v) as v_max from (" + TABLE1_2 + " union " + TABLE2_2 + ") where v > 4");
             assertViewState(VIEW1, "table does not exist [table=" + TABLE1_2 + "]");
 
-            assertQueryAndPlan(
+            assertQueryAndDualPlan(
                     "view_name\tview_sql\tview_table_dir_name\tinvalidation_reason\tview_status\tview_status_update_time\n" +
                             VIEW1 + "\tselect ts, k, max(v) as v_max from (" + TABLE1_2 + " union " + TABLE2_2 + ") where v > 4" + "\t" + VIEW1 + "~3\t" + "table does not exist [table=" + TABLE1_2 + "]" + "\tinvalid\t2025-06-19T10:00:00.000000Z\n",
                     "views()",
@@ -462,7 +486,8 @@ public class ViewInvalidationTest extends AbstractViewTest {
                     """
                             QUERY PLAN
                             views()
-                            """
+                            """,
+                    BATCH_PLAN_VIEWS
             );
 
             compileView(VIEW1, "table does not exist [table=" + TABLE1_2 + "]");
@@ -478,7 +503,7 @@ public class ViewInvalidationTest extends AbstractViewTest {
             assertViewDefinitionFile(VIEW1, "select ts, k, max(v) as v_max from (" + TABLE1_2 + " union " + TABLE2_2 + ") where v > 4");
             assertViewState(VIEW1);
 
-            assertQueryAndPlan(
+            assertQueryAndDualPlan(
                     "view_name\tview_sql\tview_table_dir_name\tinvalidation_reason\tview_status\tview_status_update_time\n" +
                             VIEW1 + "\t" + "select ts, k, max(v) as v_max from (" + TABLE1_2 + " union " + TABLE2_2 + ") where v > 4" + "\t" + VIEW1 + "~3\t\tvalid\t2025-06-19T10:00:00.000000Z\n",
                     "views()",
@@ -488,7 +513,8 @@ public class ViewInvalidationTest extends AbstractViewTest {
                     """
                             QUERY PLAN
                             views()
-                            """
+                            """,
+                    BATCH_PLAN_VIEWS
             );
 
             compileView(VIEW1);
@@ -624,7 +650,7 @@ public class ViewInvalidationTest extends AbstractViewTest {
                 assertViewMetadata(expectedCreateMetadata);
             }
 
-            assertQueryAndPlan(
+            assertQueryAndDualPlan(
                     "view_name\tview_sql\tview_table_dir_name\tinvalidation_reason\tview_status\tview_status_update_time\n" +
                             "view1\t" + viewQuery + "\tview1~3\t\tvalid\t2025-06-19T10:00:00.000000Z\n",
                     "views()",
@@ -634,7 +660,8 @@ public class ViewInvalidationTest extends AbstractViewTest {
                     """
                             QUERY PLAN
                             views()
-                            """
+                            """,
+                    BATCH_PLAN_VIEWS
             );
 
             compileView(VIEW1);
@@ -650,7 +677,7 @@ public class ViewInvalidationTest extends AbstractViewTest {
             assertViewDefinitionFile(VIEW1, viewQuery);
             assertViewState(VIEW1, expectedErrorMessage);
 
-            assertQueryAndPlan(
+            assertQueryAndDualPlan(
                     "view_name\tview_sql\tview_table_dir_name\tinvalidation_reason\tview_status\tview_status_update_time\n" +
                             "view1\t" + viewQuery + "\tview1~3\t" + expectedErrorMessage + "\tinvalid\t2025-06-19T10:00:00.000000Z\n",
                     "views()",
@@ -660,7 +687,8 @@ public class ViewInvalidationTest extends AbstractViewTest {
                     """
                             QUERY PLAN
                             views()
-                            """
+                            """,
+                    BATCH_PLAN_VIEWS
             );
 
             compileView(VIEW1, expectedErrorMessage);
@@ -680,7 +708,7 @@ public class ViewInvalidationTest extends AbstractViewTest {
                 assertViewMetadata(expectedFixedMetadata);
             }
 
-            assertQueryAndPlan(
+            assertQueryAndDualPlan(
                     "view_name\tview_sql\tview_table_dir_name\tinvalidation_reason\tview_status\tview_status_update_time\n" +
                             "view1\t" + viewQuery + "\tview1~3\t\tvalid\t2025-06-19T10:00:00.000000Z\n",
                     "views()",
@@ -690,7 +718,8 @@ public class ViewInvalidationTest extends AbstractViewTest {
                     """
                             QUERY PLAN
                             views()
-                            """
+                            """,
+                    BATCH_PLAN_VIEWS
             );
 
             compileView(VIEW1);

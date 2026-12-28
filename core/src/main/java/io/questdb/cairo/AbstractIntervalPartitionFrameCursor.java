@@ -401,6 +401,25 @@ public abstract class AbstractIntervalPartitionFrameCursor implements PartitionF
         return normalizedIntervals;
     }
 
+    protected void detachResources() {
+        if (timestampFinder != null) {
+            timestampFinder.clear();
+        }
+        parquetTimestampFinder.clear();
+        parquetTimestampFinder.setMemoryTracker(null);
+        parquetDecoder.close();
+        compositeTimestampFinder.clear();
+        nativeTimestampFinder.clear();
+        frame.parquetMetaDecoder = null;
+        frame.partitionFrameState = 0;
+        reader = null;
+        intervalsLo = initialIntervalsLo;
+        intervalsHi = initialIntervalsHi;
+        partitionLo = initialPartitionLo;
+        partitionHi = initialPartitionHi;
+        sizeSoFar = 0;
+    }
+
     protected long getCurrentLogicalRowCount() {
         return currentLogicalRowCount;
     }

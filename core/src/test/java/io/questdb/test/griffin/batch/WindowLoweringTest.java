@@ -45,15 +45,14 @@ import java.lang.classfile.constantpool.PoolEntry;
 import java.lang.classfile.constantpool.Utf8Entry;
 import java.util.EnumSet;
 import java.util.TreeSet;
-import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * The registry sweep of the window families: every registered window factory either declares its family, which binds
- * the batch engine's kernel to it, or waits for its kernel in {@link #PENDING}, which only shrinks.
+ * The registry sweep of the window families: every registered window factory declares its family, which binds the batch
+ * engine's kernel to it, but for the test factories in {@link #PENDING}, whose calls the engine rejects.
  */
 public class WindowLoweringTest extends AbstractCairoTest {
-    // the window factories under io.questdb.griffin.engine.functions that have no kernel: a window that calls one runs
-    // every call of its node through the legacy functions; only test factories, see testNoProductionWindowIsPending
+    // the window factories under io.questdb.griffin.engine.functions that have no kernel; only test factories, see
+    // testNoProductionWindowIsPending
     private static final String PENDING = """
             test.TestCountWindowFunctionFactory
             """;
@@ -84,14 +83,14 @@ public class WindowLoweringTest extends AbstractCairoTest {
             CASE x % 5 WHEN 0 THEN NULL WHEN 1 THEN '' ELSE rnd_str('ünï', 'b', NULL) END st,
             (x / 2 * 1_000_000)::TIMESTAMP ts
             FROM long_sequence(3_000)) TIMESTAMP(ts) PARTITION BY HOUR""";
-    // a streamed window, a materialized one over a sort with ties and one without ORDER BY
+    // a streamed window, a stored one over a sort with ties and one without ORDER BY
     private static final String[] WINDOWS = {"PARTITION BY k ORDER BY ts", "ORDER BY g DESC, id", "PARTITION BY k"};
 
     @Test
-    public void testMaterializedKernelResultsAreIndependentOfWindowSPI() throws Exception {
+    public void testWindowsAreIndependentOfWindowSPI() throws Exception {
         final String spi = "io/questdb/cairo/sql/WindowSPI";
-        for (String name : new String[]{"WindowKernel$Run", "WindowEvaluator$Kernels", "WindowSpecialKernels$MultiPercentile"}) {
-            try (InputStream in = BatchTestHooks.class.getResourceAsStream(name + ".class")) {
+        for (String name : new String[]{"WindowSteps", "WindowStep", "WindowStream", "StoredWindow", "BlockingWindow", "WindowKernel$Batch", "WindowEmaKernel"}) {
+            try (InputStream in = BatchTestHooks.class.getResourceAsStream("window/" + name + ".class")) {
                 Assert.assertNotNull(name, in);
                 for (PoolEntry entry : ClassFile.of().parse(in.readAllBytes()).constantPool()) {
                     if (entry instanceof Utf8Entry utf8) {
@@ -125,8 +124,7 @@ public class WindowLoweringTest extends AbstractCairoTest {
 
     @Test
     public void testNoProductionWindowIsPending() {
-        // every window factory outside the package of the test factories has a kernel: the transitional rule for a
-        // window with a call that has none is left to the test factories, until the per-row machinery goes
+        // every window factory outside the package of the test factories has a kernel
         final TreeSet<String> unrouted = new TreeSet<>();
         engine.getFunctionFactoryCache().getFactories().forEach((name, overloads) -> {
             for (int i = 0, n = overloads.size(); i < n; i++) {
@@ -158,179 +156,176 @@ public class WindowLoweringTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testRoutedWindowsRunOnKernelsAndMatchLegacy() throws Exception {
-        // every routed signature over each column of the types it reads, and over a computed value of them, in a
-        // streamed, a materialized and an unordered window, runs no legacy window function on the batch engine and
-        // returns legacy's rows
+    public void testWindowWithoutKernelIsRejected() throws Exception {
         assertMemoryLeak(() -> {
-            execute(TYPES);
-            final AtomicInteger legacyCalls = new AtomicInteger();
-            final BatchTestHooks hooks = engine.getBatchTestHooks();
-            hooks.setCompileObserver(new BatchTestHooks.CompileObserver() {
-                @Override
-                public void onGenerate() {
-                }
-
-                @Override
-                public void onJitCompile() {
-                }
-
-                @Override
-                public void onJitSerialize() {
-                }
-
-                @Override
-                public void onLegacyWindow() {
-                    legacyCalls.incrementAndGet();
-                }
-            });
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             try {
-                final TreeSet<String> calls = new TreeSet<>();
-                final TreeSet<String> ordered = new TreeSet<>();
-                final TreeSet<String> unordered = new TreeSet<>();
-                // the keep flags of SUBSAMPLE, over the rows in the ascending order of the timestamp
-                final TreeSet<String> subsampled = new TreeSet<>();
-                engine.getFunctionFactoryCache().getFactories().forEach((name, overloads) -> {
-                    for (int i = 0, n = overloads.size(); i < n; i++) {
-                        final FunctionFactoryDescriptor overload = overloads.getQuick(i);
-                        final WindowLowering.Family family = overload.getWindowLowering();
-                        if (family == null) {
-                            continue;
-                        }
-                        if (overload.getSigArgCount() == 0) {
-                            calls.add(name + "()");
-                            continue;
-                        }
-                        if (family == WindowLowering.Family.NTILE) {
-                            calls.add(name + "(3)");
-                            continue;
-                        }
-                        switch (family) {
-                            case CADENCE -> {
-                                subsampled.add(overload.getSigArgCount() > 1 ? name + "(7, 42)" : name + "(7)");
-                                continue;
-                            }
-                            case UNIFORM -> {
-                                subsampled.add(name + "(10)");
-                                continue;
-                            }
-                            case LTTB, M4, MINMAX -> {
-                                final String gap = overload.getSigArgCount() > 3 ? ", '30m'" : "";
-                                subsampled.add(name + "(ts, d, 10" + gap + ")");
-                                subsampled.add(name + "(ts, l, 7" + gap + ")");
-                                subsampled.add(name + "(ts, CASE WHEN id % 3 > 0 THEN f END, 50" + gap + ")");
-                                continue;
-                            }
-                            case SDT -> {
-                                subsampled.add(name + "(ts, d, 0.5)");
-                                subsampled.add(name + "(ts, i, 0)");
-                                continue;
-                            }
-                            default -> {
-                            }
-                        }
-                        final int type = FunctionFactoryDescriptor.toTypeTag(overload.getArgTypeWithFlags(0));
-                        for (String column : columns(type)) {
-                            switch (family) {
-                                case CORR, COVAR_POP, COVAR_SAMP -> {
-                                    calls.add(name + "(" + column + ", id::DOUBLE)");
-                                    calls.add(name + "(id % 7, " + column + ")");
-                                    calls.add(name + "(CASE WHEN id % 3 > 0 THEN " + column + " END, " + column + " * 2)");
-                                }
-                                case EMA -> {
-                                    // a moving average needs ORDER BY
-                                    ordered.add(name + "(" + column + ", 'alpha', 0.3)");
-                                    ordered.add(name + "(" + column + ", 'period', 5)");
-                                    ordered.add(name + "(CASE WHEN id % 3 > 0 THEN " + column + " END, 'second', 2)");
-                                }
-                                case VWEMA -> {
-                                    ordered.add(name + "(" + column + ", 'alpha', 0.4, id % 5 - 1.0)");
-                                    ordered.add(name + "(CASE WHEN id % 3 > 0 THEN " + column + " END, 'minute', 1, " + column + ")");
-                                }
-                                case PERCENTILE_CONT, PERCENTILE_DISC -> {
-                                    // a percentile reads the whole partition, without ORDER BY
-                                    unordered.add(name + "(" + column + ", 0.3)");
-                                    unordered.add(name + "(CASE WHEN id % 3 > 0 THEN " + column + " END, 1.0)");
-                                }
-                                case MULTI_PERCENTILE_CONT, MULTI_PERCENTILE_DISC -> {
-                                    unordered.add(name + "(" + column + ", ARRAY[0.3, 0.0, 1.0, 0.5])");
-                                    unordered.add(name + "(CASE WHEN id % 3 > 0 THEN " + column + " END, ARRAY[0.99])");
-                                }
-                                case AVG, COUNT, KSUM, MAX, MIN, STDDEV_POP, STDDEV_SAMP, SUM, VAR_POP, VAR_SAMP -> {
-                                    // avg(x, scale) divides its DECIMAL values into a scale of its own
-                                    final String scale = overload.getSigArgCount() > 1 ? ", 3" : "";
-                                    calls.add(name + "(" + column + scale + ")");
-                                    // a CASE over a SYMBOL is a STRING, which count(Ø) counts
-                                    if (type != ColumnType.SYMBOL) {
-                                        calls.add(name + "(CASE WHEN id % 3 > 0 THEN " + column + " END" + scale + ")");
-                                    }
-                                }
-                                case LAG, LEAD -> {
-                                    calls.add(name + "(" + column + ")");
-                                    calls.add(name + "(" + column + ", 2) IGNORE NULLS");
-                                    if (type != ColumnType.SYMBOL) {
-                                        calls.add(name + "(" + column + ", 3, " + column + ")");
-                                        calls.add(name + "(CASE WHEN id % 3 > 0 THEN " + column + " END, 1)");
-                                    }
-                                }
-                                case NTH_VALUE -> {
-                                    calls.add(name + "(" + column + ", 2)");
-                                    calls.add(name + "(CASE WHEN id % 3 > 0 THEN " + column + " END, 3)");
-                                }
-                                default -> {
-                                    calls.add(name + "(" + column + ")");
-                                    calls.add(name + "(" + column + ") IGNORE NULLS");
-                                    calls.add(name + "(CASE WHEN id % 3 > 0 THEN " + column + " END)");
-                                }
-                            }
-                        }
-                    }
-                });
-                calls.addAll(ordered);
-                calls.addAll(unordered);
-                for (String call : subsampled) {
-                    // a timestamp that ascends in the order of the window: the designated one, also over sorted rows
-                    for (String window : new String[]{"ORDER BY ts", "ORDER BY id"}) {
-                        for (String sql : new String[]{
-                                "SELECT id, " + call + " OVER (" + window + ") FROM types",
-                                "SELECT id, " + call + " OVER (" + window + ") FROM types WHERE id % 4 <> 1",
-                                "SELECT id, " + call + " OVER (" + window + ") FROM types WHERE id < 0"
-                        }) {
-                            legacyCalls.set(0);
-                            assertBatchMatchesLegacy(sql);
-                            Assert.assertEquals(sql, 0, legacyCalls.get());
-                        }
-                    }
-                }
-                for (String call : calls) {
-                    for (String window : WINDOWS) {
-                        if (ordered.contains(call) && !window.contains("ORDER BY") || unordered.contains(call) && window.contains("ORDER BY")) {
-                            continue;
-                        }
-                        // a value function with ORDER BY reads a frame of rows, which a RANGE frame bounds by the
-                        // designated timestamp only; a frame aggregate reads its default frame, the partition up to
-                        // the current row with ORDER BY and the whole partition without
-                        final String frame = call.startsWith("first_value") || call.startsWith("last_value") || call.startsWith("nth_value")
-                                ? " ROWS BETWEEN 3 PRECEDING AND CURRENT ROW" : "";
-                        for (String sql : new String[]{
-                                "SELECT id, " + call + " OVER (" + window + frame + ") FROM types",
-                                "SELECT id, " + call + " OVER (" + window + frame + ") FROM types WHERE id % 4 <> 1",
-                                "SELECT id, " + call + " OVER (" + window + frame + ") FROM types WHERE id < 0"
-                        }) {
-                            legacyCalls.set(0);
-                            assertBatchMatchesLegacy(sql);
-                            Assert.assertEquals(sql, 0, legacyCalls.get());
-                        }
-                    }
-                }
+                assertException("SELECT x, row_number() OVER (), test_count(x::DOUBLE) OVER () FROM long_sequence(3)", 32,
+                        "the batch engine has no kernel for the window function test_count(D)");
             } finally {
-                hooks.setCompileObserver(null);
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
         });
     }
 
-    private static void assertBatchMatchesLegacy(String sql) throws Exception {
-        TestUtils.assertEquals(sql, print(sql, QueryEngine.LEGACY), print(sql, QueryEngine.BATCH));
+    @Test
+    public void testRoutedWindowsRunOnKernelsAndMatchLegacy() throws Exception {
+        // every routed signature over each column of the types it reads, and over a computed value of them, in a
+        // streamed, a stored and an unordered window, returns legacy's rows on the batch engine
+        assertMemoryLeak(() -> {
+            execute(TYPES);
+            final TreeSet<String> calls = new TreeSet<>();
+            final TreeSet<String> ordered = new TreeSet<>();
+            final TreeSet<String> unordered = new TreeSet<>();
+            // the keep flags of SUBSAMPLE, over the rows in the ascending order of the timestamp
+            final TreeSet<String> subsampled = new TreeSet<>();
+            engine.getFunctionFactoryCache().getFactories().forEach((name, overloads) -> {
+                for (int i = 0, n = overloads.size(); i < n; i++) {
+                    final FunctionFactoryDescriptor overload = overloads.getQuick(i);
+                    final WindowLowering.Family family = overload.getWindowLowering();
+                    if (family == null) {
+                        continue;
+                    }
+                    if (overload.getSigArgCount() == 0) {
+                        calls.add(name + "()");
+                        continue;
+                    }
+                    if (family == WindowLowering.Family.NTILE) {
+                        calls.add(name + "(3)");
+                        continue;
+                    }
+                    switch (family) {
+                        case CADENCE -> {
+                            subsampled.add(overload.getSigArgCount() > 1 ? name + "(7, 42)" : name + "(7)");
+                            continue;
+                        }
+                        case UNIFORM -> {
+                            subsampled.add(name + "(10)");
+                            continue;
+                        }
+                        case LTTB, M4, MINMAX -> {
+                            final String gap = overload.getSigArgCount() > 3 ? ", '30m'" : "";
+                            subsampled.add(name + "(ts, d, 10" + gap + ")");
+                            subsampled.add(name + "(ts, l, 7" + gap + ")");
+                            subsampled.add(name + "(ts, CASE WHEN id % 3 > 0 THEN f END, 50" + gap + ")");
+                            continue;
+                        }
+                        case SDT -> {
+                            subsampled.add(name + "(ts, d, 0.5)");
+                            subsampled.add(name + "(ts, i, 0)");
+                            continue;
+                        }
+                        default -> {
+                        }
+                    }
+                    final int type = FunctionFactoryDescriptor.toTypeTag(overload.getArgTypeWithFlags(0));
+                    for (String column : columns(type)) {
+                        switch (family) {
+                            case CORR, COVAR_POP, COVAR_SAMP -> {
+                                calls.add(name + "(" + column + ", id::DOUBLE)");
+                                calls.add(name + "(id % 7, " + column + ")");
+                                calls.add(name + "(CASE WHEN id % 3 > 0 THEN " + column + " END, " + column + " * 2)");
+                            }
+                            case EMA -> {
+                                // a moving average needs ORDER BY
+                                ordered.add(name + "(" + column + ", 'alpha', 0.3)");
+                                ordered.add(name + "(" + column + ", 'period', 5)");
+                                ordered.add(name + "(CASE WHEN id % 3 > 0 THEN " + column + " END, 'second', 2)");
+                            }
+                            case VWEMA -> {
+                                ordered.add(name + "(" + column + ", 'alpha', 0.4, id % 5 - 1.0)");
+                                ordered.add(name + "(CASE WHEN id % 3 > 0 THEN " + column + " END, 'minute', 1, " + column + ")");
+                            }
+                            case PERCENTILE_CONT, PERCENTILE_DISC -> {
+                                // a percentile reads the whole partition, without ORDER BY
+                                unordered.add(name + "(" + column + ", 0.3)");
+                                unordered.add(name + "(CASE WHEN id % 3 > 0 THEN " + column + " END, 1.0)");
+                            }
+                            case MULTI_PERCENTILE_CONT, MULTI_PERCENTILE_DISC -> {
+                                unordered.add(name + "(" + column + ", ARRAY[0.3, 0.0, 1.0, 0.5])");
+                                unordered.add(name + "(CASE WHEN id % 3 > 0 THEN " + column + " END, ARRAY[0.99])");
+                            }
+                            case AVG, COUNT, KSUM, MAX, MIN, STDDEV_POP, STDDEV_SAMP, SUM, VAR_POP, VAR_SAMP -> {
+                                // avg(x, scale) divides its DECIMAL values into a scale of its own
+                                final String scale = overload.getSigArgCount() > 1 ? ", 3" : "";
+                                calls.add(name + "(" + column + scale + ")");
+                                // a CASE over a SYMBOL is a STRING, which count(Ø) counts
+                                if (type != ColumnType.SYMBOL) {
+                                    calls.add(name + "(CASE WHEN id % 3 > 0 THEN " + column + " END" + scale + ")");
+                                }
+                            }
+                            case LAG, LEAD -> {
+                                calls.add(name + "(" + column + ")");
+                                calls.add(name + "(" + column + ", 2) IGNORE NULLS");
+                                if (type != ColumnType.SYMBOL) {
+                                    calls.add(name + "(" + column + ", 3, " + column + ")");
+                                    calls.add(name + "(CASE WHEN id % 3 > 0 THEN " + column + " END, 1)");
+                                }
+                            }
+                            case NTH_VALUE -> {
+                                calls.add(name + "(" + column + ", 2)");
+                                calls.add(name + "(CASE WHEN id % 3 > 0 THEN " + column + " END, 3)");
+                            }
+                            default -> {
+                                calls.add(name + "(" + column + ")");
+                                calls.add(name + "(" + column + ") IGNORE NULLS");
+                                calls.add(name + "(CASE WHEN id % 3 > 0 THEN " + column + " END)");
+                            }
+                        }
+                    }
+                }
+            });
+            calls.addAll(ordered);
+            calls.addAll(unordered);
+            for (String call : subsampled) {
+                // a timestamp that ascends in the order of the window: the designated one, also over sorted rows
+                for (String window : new String[]{"ORDER BY ts", "ORDER BY id"}) {
+                    for (String sql : new String[]{
+                            "SELECT id, " + call + " OVER (" + window + ") FROM types",
+                            "SELECT id, " + call + " OVER (" + window + ") FROM types WHERE id % 4 <> 1",
+                            "SELECT id, " + call + " OVER (" + window + ") FROM types WHERE id < 0"
+                    }) {
+                        assertBatchMatchesLegacy(sql, false);
+                    }
+                }
+            }
+            for (String call : calls) {
+                for (String window : WINDOWS) {
+                    if (ordered.contains(call) && !window.contains("ORDER BY") || unordered.contains(call) && window.contains("ORDER BY")) {
+                        continue;
+                    }
+                    // a value function with ORDER BY reads a frame of rows, which a RANGE frame bounds by the
+                    // designated timestamp only; a frame aggregate reads its default frame, the partition up to
+                    // the current row with ORDER BY and the whole partition without
+                    final String frame = call.startsWith("first_value") || call.startsWith("last_value") || call.startsWith("nth_value")
+                            ? " ROWS BETWEEN 3 PRECEDING AND CURRENT ROW" : "";
+                    for (String sql : new String[]{
+                            "SELECT id, " + call + " OVER (" + window + frame + ") FROM types",
+                            "SELECT id, " + call + " OVER (" + window + frame + ") FROM types WHERE id % 4 <> 1",
+                            "SELECT id, " + call + " OVER (" + window + frame + ") FROM types WHERE id < 0"
+                    }) {
+                        assertBatchMatchesLegacy(sql, !window.contains("ORDER BY") && isAdding(call));
+                    }
+                }
+            }
+        });
+    }
+
+    /**
+     * Compares the rows of the engines. The kernels add up a whole partition in lanes and legacy adds row by row, so a
+     * DOUBLE that {@code isSumOfPartition} may differ in its last digits.
+     */
+    private static void assertBatchMatchesLegacy(String sql, boolean isSumOfPartition) throws Exception {
+        final String legacy = print(sql, QueryEngine.LEGACY);
+        final String batch = print(sql, QueryEngine.BATCH);
+        if (isSumOfPartition && isSumOfOtherOrder(legacy, batch)) {
+            try (RecordCursorFactory factory = select(sql)) {
+                Assert.assertEquals(sql, ColumnType.DOUBLE, factory.getMetadata().getColumnType(1));
+            }
+        } else {
+            TestUtils.assertEquals(sql, legacy, batch);
+        }
     }
 
     /**
@@ -351,10 +346,47 @@ public class WindowLoweringTest extends AbstractCairoTest {
     }
 
     /**
+     * Whether {@code call} adds up floating-point numbers, whose sum depends on the order of the additions.
+     */
+    private static boolean isAdding(String call) {
+        return switch (call.substring(0, call.indexOf('('))) {
+            case "avg", "corr", "covar_pop", "covar_samp", "ksum", "stddev", "stddev_pop", "stddev_samp", "sum", "var_pop", "var_samp", "variance" -> true;
+            default -> false;
+        };
+    }
+
+    /**
+     * Whether the rows, each an id and a number, differ, and in nothing but the last digits of the number.
+     */
+    private static boolean isSumOfOtherOrder(String legacy, String batch) {
+        final String[] legacyRows = legacy.split("\n", -1);
+        final String[] batchRows = batch.split("\n", -1);
+        if (legacyRows.length != batchRows.length || legacy.equals(batch)) {
+            return false;
+        }
+        for (int row = 0; row < legacyRows.length; row++) {
+            if (legacyRows[row].equals(batchRows[row])) {
+                continue;
+            }
+            final String[] legacyCells = legacyRows[row].split("\t", -1);
+            final String[] batchCells = batchRows[row].split("\t", -1);
+            if (row == 0 || !legacyCells[0].equals(batchCells[0]) || legacyCells[1].equals("null") || batchCells[1].equals("null")) {
+                return false;
+            }
+            final double expected = Double.parseDouble(legacyCells[1]);
+            if (Math.abs(expected - Double.parseDouble(batchCells[1])) > 1e-13 * Math.abs(expected)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
      * The rows of {@code sql} on {@code queryEngine}; a factory of the batch engine executes it twice, and both
      * executions return the same rows.
      */
     private static String print(String sql, QueryEngine queryEngine) throws Exception {
+        final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
         sqlExecutionContext.setQueryEngine(queryEngine);
         try (RecordCursorFactory factory = select(sql)) {
             final StringSink first = new StringSink();
@@ -371,7 +403,7 @@ public class WindowLoweringTest extends AbstractCairoTest {
             }
             return first.toString();
         } finally {
-            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+            sqlExecutionContext.setQueryEngine(previousEngine);
         }
     }
 }

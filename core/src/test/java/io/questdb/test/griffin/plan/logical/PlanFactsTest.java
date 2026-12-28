@@ -34,6 +34,7 @@ import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.sql.TableRowCountProbe;
 import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.NonDeterministicCalls;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.engine.functions.rnd.RndLongFunctionFactory;
 import io.questdb.griffin.plan.logical.BoundExpression;
@@ -168,7 +169,9 @@ public class PlanFactsTest extends AbstractCairoTest {
         Assert.assertEquals(0, sq.getBoundOutput().getTimestampIndex());
 
         final WindowJoinStep step = pools.windowJoinSteps.next();
-        step.setSymbolKey(1, 2, null);
+        final IntList keyColumnIds = new IntList();
+        keyColumnIds.add(1);
+        step.setKeys(keyColumnIds, keyColumnIds, null);
 
         // Full pool clear must reset every field and pass paranoia verification.
         pools.clear();
@@ -180,10 +183,10 @@ public class PlanFactsTest extends AbstractCairoTest {
         pools.constants.peekQuick(0).clear();
         pools.clearExpressions();
 
-        // Paranoia catches a leaked isSymbolKeyPlanned on WindowJoinStep.
-        pools.windowJoinSteps.peekQuick(0).setSymbolKey(-1, -1, null);
+        // Paranoia catches a leaked isKeyPlanned on WindowJoinStep.
+        pools.windowJoinSteps.peekQuick(0).setKeys(new IntList(), new IntList(), null);
         final AssertionError stepErr = Assert.assertThrows(AssertionError.class, pools::clear);
-        TestUtils.assertContains(stepErr.getMessage(), PlanFacts.CLEARED_FACT + ": WindowJoinStep.isSymbolKeyPlanned");
+        TestUtils.assertContains(stepErr.getMessage(), PlanFacts.CLEARED_FACT + ": WindowJoinStep.isKeyPlanned");
         pools.windowJoinSteps.peekQuick(0).clear();
         pools.clear();
     }
@@ -433,7 +436,8 @@ public class PlanFactsTest extends AbstractCairoTest {
 
     @Test
     public void testRewriteAfterRewrittenStage() throws Exception {
-        assertMemoryLeak(() -> {
+        // Tests post-compile mutation of compiler-owned plans; batch plans are detached and frozen.
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             execute("CREATE TABLE t (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             try (
                     SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
@@ -449,7 +453,7 @@ public class PlanFactsTest extends AbstractCairoTest {
                 sort.setStage(PlanStage.DECORRELATED);
                 sort.replaceInput(0, sort.getChild());
             }
-        });
+        }));
     }
 
     @Test

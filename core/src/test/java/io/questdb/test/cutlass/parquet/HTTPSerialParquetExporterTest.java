@@ -58,6 +58,7 @@ import io.questdb.std.Unsafe;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cairo.Overrides;
 import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.ParquetTestUtils;
@@ -85,6 +86,7 @@ public class HTTPSerialParquetExporterTest extends AbstractCairoTest {
 
     @Test
     public void testCursorExportKeepsSymbolMapWhileTableGrows() throws Exception {
+        Overrides.assumeLegacyEngine("tests CURSOR_BASED HybridColumnMaterializer over legacy SymbolMapReader");
         // A slow client suspends a CURSOR_BASED export of a kept SYMBOL column between row groups, and a writer commits
         // rows with new symbols before the export resumes. The export holds its cursor, and the table reader with its
         // symbol map under it, so the file holds the rows and symbols of the query from before the insert.
@@ -111,11 +113,18 @@ public class HTTPSerialParquetExporterTest extends AbstractCairoTest {
             DirectLongList columnData = null;
             CopyExportRequestTask task = null;
             try {
+                final ParquetExportMode expectedMode = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH
+                        ? ParquetExportMode.BATCH_COLUMNS
+                        : ParquetExportMode.CURSOR_BASED;
                 factory = select(query);
-                Assert.assertEquals(ParquetExportMode.CURSOR_BASED, ParquetExportMode.determineExportMode(factory, false, sqlExecutionContext));
+                Assert.assertEquals(expectedMode, ParquetExportMode.determineExportMode(factory, false, sqlExecutionContext));
                 cursor = factory.getCursor(sqlExecutionContext);
                 materializer = new HybridColumnMaterializer();
-                materializer.setUp(factory.getMetadata(), cursor);
+                if (expectedMode == ParquetExportMode.BATCH_COLUMNS) {
+                    materializer.setUpBatch((BatchRecordCursorFactory) ParquetExportMode.unwrapFactory(factory), cursor, ResultBatch.of(cursor), sqlExecutionContext.getMemoryTracker());
+                } else {
+                    materializer.setUp(factory.getMetadata(), cursor);
+                }
                 Assert.assertEquals(ColumnType.SYMBOL, materializer.getAdjustedMetadata().getColumnType(0));
                 columnData = new DirectLongList(8, MemoryTag.NATIVE_PARQUET_EXPORTER);
                 task = new CopyExportRequestTask();
@@ -147,7 +156,7 @@ public class HTTPSerialParquetExporterTest extends AbstractCairoTest {
                                 fileBytes.write(Unsafe.getByte(dataPtr + i));
                             }
                         },
-                        ParquetExportMode.CURSOR_BASED,
+                        expectedMode,
                         null,
                         null,
                         -1,
@@ -155,9 +164,13 @@ public class HTTPSerialParquetExporterTest extends AbstractCairoTest {
                         null
                 );
                 task.setMemoryTracker(sqlExecutionContext.getMemoryTracker());
-                task.getStreamPartitionParquetExporter().setUp(materializer.getAdjustedMetadata());
+                if (expectedMode == ParquetExportMode.BATCH_COLUMNS) {
+                    task.getStreamPartitionParquetExporter().setUpBatch(materializer);
+                } else {
+                    task.getStreamPartitionParquetExporter().setUp(materializer.getAdjustedMetadata());
+                }
                 exporter.of(task);
-                exporter.setExportMode(ParquetExportMode.CURSOR_BASED);
+                exporter.setExportMode(expectedMode);
                 exporter.setupCursorBasedExport(cursor, materializer, columnData);
                 cursor = null;
 
@@ -198,11 +211,12 @@ public class HTTPSerialParquetExporterTest extends AbstractCairoTest {
 
     @Test
     public void testBatchCompletionRetainsTotalRowsAfterCallbackResume() throws Exception {
+        final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
         sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
         try {
             assertCompletionRetainsTotalRowsAfterCallbackResume(ParquetExportMode.BATCH_COLUMNS);
         } finally {
-            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+            sqlExecutionContext.setQueryEngine(previousEngine);
         }
     }
 
@@ -236,7 +250,7 @@ public class HTTPSerialParquetExporterTest extends AbstractCairoTest {
                 cursor = factory.getCursor(sqlExecutionContext);
                 materializer = new HybridColumnMaterializer();
                 if (mode == ParquetExportMode.BATCH_COLUMNS) {
-                    materializer.setUpBatch((BatchRecordCursorFactory) ParquetExportMode.unwrapFactory(factory), ResultBatch.of(cursor), sqlExecutionContext.getMemoryTracker());
+                    materializer.setUpBatch((BatchRecordCursorFactory) ParquetExportMode.unwrapFactory(factory), cursor, ResultBatch.of(cursor), sqlExecutionContext.getMemoryTracker());
                 } else {
                     materializer.setUp(factory.getMetadata(), cursor);
                 }
@@ -335,6 +349,7 @@ public class HTTPSerialParquetExporterTest extends AbstractCairoTest {
             final String selectSql = "SELECT x, b FROM stored_bin";
             final SqlExecutionContextImpl parentExecutionContext = (SqlExecutionContextImpl) sqlExecutionContext;
             final CopyExportContext copyExportContext = engine.getCopyExportContext();
+            final QueryEngine previousEngine = parentExecutionContext.getQueryEngine();
             parentExecutionContext.setQueryEngine(QueryEngine.BATCH);
             try (RecordCursorFactory selectFactory = select(selectSql)) {
                 Assert.assertEquals(ParquetExportMode.TEMP_TABLE, ParquetExportMode.determineExportMode(selectFactory, false, parentExecutionContext));
@@ -385,7 +400,7 @@ public class HTTPSerialParquetExporterTest extends AbstractCairoTest {
                     }
                 }
             } finally {
-                parentExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                parentExecutionContext.setQueryEngine(previousEngine);
             }
         });
     }

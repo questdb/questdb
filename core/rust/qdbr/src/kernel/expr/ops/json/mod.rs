@@ -30,7 +30,9 @@
 //! a path that leads nowhere and a value the type cannot hold are NULL, or the
 //! zero of a type without NULL.
 
-mod api;
+pub(in crate::kernel) mod api;
+#[cfg(test)]
+pub(in crate::kernel) mod stub;
 
 use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::error::KernelResult;
@@ -90,12 +92,7 @@ fn resolve(
             return Ok(None);
         }
     }
-    Ok(Some(Op::Prepared(Preparer {
-        name: "JSON_EXTRACT",
-        prepare,
-        setup: SetupArgs::at(1),
-        can_fail: false,
-    })))
+    Ok(Some(Op::Prepared(Preparer::new(prepare, SetupArgs::at(1)))))
 }
 
 /// What an extraction needs of its call.
@@ -283,7 +280,7 @@ impl<T: Target> PreparedKernel for Extract<T> {
     type Scratch = Reader;
 
     fn scratch(&self, allocator: &QdbAllocator) -> KernelResult<Reader> {
-        Reader::new(self.path.api, allocator)
+        Ok(Reader::new(self.path.api, allocator))
     }
 
     fn run(
@@ -319,7 +316,7 @@ impl PreparedKernel for ExtractText {
     type Scratch = Reader;
 
     fn scratch(&self, allocator: &QdbAllocator) -> KernelResult<Reader> {
-        Reader::new(self.path.api, allocator)
+        Ok(Reader::new(self.path.api, allocator))
     }
 
     fn run(

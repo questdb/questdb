@@ -2048,6 +2048,7 @@ public class AlterTableConvertPartitionTest extends AbstractCairoTest {
                     assertRowGroupTopQueriesMatchTwin(context + ", native", top < rows);
                     assertQuery("SELECT v, ts, s1 FROM pt WHERE s1 = 'x'")
                             .noLeakCheck()
+                            .withBatchPlanContaining("Index Scan", "keys: s1 = 'x'")
                             .assertsPlanContaining("Index forward scan on: s1");
                     sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
                     try {
@@ -2254,6 +2255,7 @@ public class AlterTableConvertPartitionTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("CoveringIndex on: s")
+                    .withBatchPlanContaining("Index Scan", "covering index: s")
                     .returns("""
                             ts\tb
                             2024-01-01T01:00:00.000000Z\t0
@@ -2895,7 +2897,10 @@ public class AlterTableConvertPartitionTest extends AbstractCairoTest {
         for (String filter : new String[]{"isym = NULL", "isym = 'k1'", "psym = NULL", "psym = 'p0'"}) {
             assertSqlCursors("SELECT * FROM nat WHERE " + filter, "SELECT * FROM pq WHERE " + filter);
         }
-        assertQuery("SELECT * FROM pq WHERE isym = NULL").noLeakCheck().assertsPlanContaining("Index forward scan on: isym");
+        assertQuery("SELECT * FROM pq WHERE isym = NULL")
+                .noLeakCheck()
+                .withBatchPlanContaining("Frame Scan", "filter: isym = null")
+                .assertsPlanContaining("Index forward scan on: isym");
     }
 
     private void assertNextAlterApplies(TableToken token) throws Exception {
@@ -3018,7 +3023,17 @@ public class AlterTableConvertPartitionTest extends AbstractCairoTest {
         // the cast keeps the truth query off the index
         assertQuery("SELECT x, ts, s" + partitionFilter + truthFilter).noLeakCheck().timestamp("ts").returns(expected);
         final String indexQuery = "SELECT x, ts, s" + partitionFilter + indexFilter;
-        assertQuery(indexQuery).noLeakCheck().assertsPlanContaining("on: s");
+        if ("s = 'aa'".equals(indexFilter)) {
+            assertQuery(indexQuery)
+                    .noLeakCheck()
+                    .withBatchPlanContaining("Index Scan", "keys: s = 'aa'", "intervals: ts in [2024-01-01, 2024-01-02)")
+                    .assertsPlanContaining("on: s");
+        } else {
+            assertQuery(indexQuery)
+                    .noLeakCheck()
+                    .withBatchPlanContaining("Frame Scan", "filter: s = null", "intervals: ts in [2024-01-01, 2024-01-02)")
+                    .assertsPlanContaining("on: s");
+        }
         sink.clear();
         printSql(indexQuery, sink);
         TestUtils.assertEquals(expected, sink);

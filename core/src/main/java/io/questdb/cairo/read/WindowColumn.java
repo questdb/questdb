@@ -151,7 +151,7 @@ final class WindowColumn {
         fileRowLo = rowLo + fileShift;
         fileRowHi = rowHi + fileShift;
         isAbsent = fileRowHi <= 0 || !partition.hasFile(index);
-        assert isAbsent || fileRowLo >= 0 : "window straddles the top of a column";
+        assert !isRead || isAbsent || fileRowLo >= 0 : "window straddles the top of a column";
         this.isRead = isRead;
         if (!isRead) {
             free();

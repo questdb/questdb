@@ -36,6 +36,7 @@ import io.questdb.cairo.sql.TimeFrameCursor;
 import io.questdb.cairo.sql.async.PageFrameReduceTask;
 import io.questdb.cairo.sql.async.PageFrameReduceTaskFactory;
 import io.questdb.griffin.PlanSink;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.GroupByFunction;
@@ -55,6 +56,7 @@ import io.questdb.test.tools.FaultInjectingConfiguration;
 import io.questdb.test.tools.FaultInjectingConfiguration.FaultMethod;
 import io.questdb.test.tools.NativeFilter;
 import org.junit.Assert;
+import org.junit.Before;
 import org.junit.Test;
 
 /**
@@ -85,6 +87,14 @@ import org.junit.Test;
  * double free fails the close-count assertion.
  */
 public class AsyncWindowJoinFactoryConstructorTest extends AbstractCairoTest {
+
+    @Override
+    @Before
+    public void setUp() {
+        super.setUp();
+        // Directly constructs legacy AsyncWindowJoin*RecordCursorFactory over PageFrameCursor base scans.
+        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+    }
 
     @Test
     public void testFastFactoryFreesAllInputsOnEarlyMetadataFailure() throws Exception {

@@ -61,7 +61,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.batch.BatchTestHooks;
-import io.questdb.griffin.batch.ReadPathPolicy;
+import io.questdb.griffin.batch.scan.ReadPathPolicy;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.griffin.engine.functions.window.BaseWindowFunction;
 import io.questdb.griffin.engine.window.WindowFunction;
@@ -84,12 +84,15 @@ import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -198,13 +201,13 @@ public class LiveViewTest extends AbstractLiveViewTest {
         }
     }
 
-    private void assertBatchRefreshOfFilteredInput(String predicate, boolean isJitCompiled) throws Exception {
+    private void assertBatchRefreshOfFilteredInput(String predicate, boolean hasSubquery) throws Exception {
         setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, "batch");
         assertMemoryLeak(() -> {
             execute("CREATE TABLE base (ts TIMESTAMP, x LONG, g SYMBOL) TIMESTAMP(ts) PARTITION BY DAY WAL");
             execute("CREATE TABLE lim AS (SELECT 1L m FROM long_sequence(1))");
             final AtomicInteger generations = new AtomicInteger();
-            final AtomicInteger compiles = new AtomicInteger();
+            final AtomicInteger programs = new AtomicInteger();
             engine.getBatchTestHooks().setCompileObserver(new BatchTestHooks.CompileObserver() {
                 @Override
                 public void onGenerate() {
@@ -212,24 +215,22 @@ public class LiveViewTest extends AbstractLiveViewTest {
                 }
 
                 @Override
-                public void onJitCompile() {
-                    compiles.incrementAndGet();
-                }
-
-                @Override
-                public void onJitSerialize() {
+                public void onNativeProgram() {
+                    programs.incrementAndGet();
                 }
             });
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             try {
                 execute("CREATE LIVE VIEW lv FLUSH EVERY 100ms START FROM NOW AS " +
                         "SELECT ts, x, count(*) OVER (PARTITION BY g ORDER BY ts ROWS BETWEEN 1_000_000 PRECEDING AND CURRENT ROW) AS rn " +
                         "FROM base WHERE " + predicate);
             } finally {
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                sqlExecutionContext.setQueryEngine(previousEngine);
                 engine.getBatchTestHooks().setCompileObserver(null);
             }
-            Assert.assertTrue((isJitCompiled ? compiles : generations).get() > 0);
+            Assert.assertTrue(programs.get() > 0);
+            Assert.assertEquals(hasSubquery, generations.get() > 0);
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                 execute("""
                         INSERT INTO base VALUES
@@ -258,22 +259,32 @@ public class LiveViewTest extends AbstractLiveViewTest {
      * {@code workers}, checks its rows against the query it stands for, and returns the programs of the Rust
      * expression engine the refresh job's compile built.
      */
-    private int assertPlanSplitLiveViewInput(int workers) throws Exception {
+    /**
+     * Returns the programs that the refresh of a view compiles with {@code workers} threads beside its own. With
+     * {@code filtering}, each thread that filters a row counts it down once, and waits until it is zero.
+     */
+    private int assertPlanSplitLiveViewInput(int workers, @Nullable CountDownLatch filtering) throws Exception {
         final AtomicInteger programs = new AtomicInteger();
         assertMemoryLeak(() -> {
             execute("CREATE TABLE base (ts TIMESTAMP, x LONG, g SYMBOL) TIMESTAMP(ts) PARTITION BY DAY WAL");
             execute("INSERT INTO base SELECT (x * 30_000_000L)::TIMESTAMP, x, ('k' || (x % 3))::SYMBOL FROM long_sequence(30_000)");
             drainWalQueue();
-            final Thread owner = Thread.currentThread();
             final Set<Thread> threads = ConcurrentHashMap.newKeySet();
             TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
                 @Override
                 public boolean onGet(Record rec, int count) {
-                    threads.add(Thread.currentThread());
+                    if (filtering != null && threads.add(Thread.currentThread())) {
+                        filtering.countDown();
+                        try {
+                            return filtering.await(30, TimeUnit.SECONDS);
+                        } catch (InterruptedException e) {
+                            throw new RuntimeException(e);
+                        }
+                    }
                     return true;
                 }
             });
-            final TestWorkerPool pool = new TestWorkerPool("plan-split-lv", workers, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
+            final TestWorkerPool pool = new TestWorkerPool("plan-split-lv", Math.max(workers, 1), Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
             WorkerPoolUtils.setupQueryJobs(pool, engine, true);
             pool.start(LOG);
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, workers)) {
@@ -281,18 +292,10 @@ public class LiveViewTest extends AbstractLiveViewTest {
                 // names the partition key
                 final String view = "SELECT ts, x, g AS s, count(*) OVER (PARTITION BY s ORDER BY ts ROWS 7 PRECEDING) c FROM base "
                         + "WHERE x % 17 = 1 AND CASE WHEN x % 2 = 0 THEN x::DECIMAL(30, 2) ELSE x::DECIMAL(25, 1) END > 0";
-                execute("CREATE LIVE VIEW lv FLUSH EVERY 100ms START FROM BEGINNING AS " + view + " AND test_latched_counter()");
+                execute("CREATE LIVE VIEW lv FLUSH EVERY 100ms START FROM BEGINNING AS " + view + (filtering != null ? " AND test_latched_counter()" : ""));
                 engine.getBatchTestHooks().setCompileObserver(new BatchTestHooks.CompileObserver() {
                     @Override
                     public void onGenerate() {
-                    }
-
-                    @Override
-                    public void onJitCompile() {
-                    }
-
-                    @Override
-                    public void onJitSerialize() {
                     }
 
                     @Override
@@ -304,11 +307,6 @@ public class LiveViewTest extends AbstractLiveViewTest {
                     driveSeedToCompletion(job, "lv");
                 } finally {
                     engine.getBatchTestHooks().setCompileObserver(null);
-                }
-                if (workers > 1) {
-                    Assert.assertTrue("filter executed by " + threads, threads.size() > 1);
-                } else {
-                    Assert.assertEquals(Set.of(owner), threads);
                 }
                 assertSqlCursors(view, "SELECT * FROM lv");
                 assertNoRefreshFaults("lv");
@@ -1023,12 +1021,16 @@ public class LiveViewTest extends AbstractLiveViewTest {
     @Test
     public void testPlanSplitLiveViewInputDescribesEachStageOnce() throws Exception {
         // the batch engine describes the filter and the projection of a live view's input once, and builds them for
-        // each driver of a parallel read of the base from that description: four drivers read as many programs of the
+        // each driver of a parallel read of the base from that description: several drivers read as many programs of the
         // Rust expression engine as one, as no driver builds one of its own, and they read the rows a serial read reads
         setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, "batch");
-        final int serial = assertPlanSplitLiveViewInput(1);
+        final int serial = assertPlanSplitLiveViewInput(0, null);
         Assert.assertTrue("the compile builds no program", serial > 0);
-        Assert.assertEquals(serial, assertPlanSplitLiveViewInput(4));
+        Assert.assertEquals(serial, assertPlanSplitLiveViewInput(4, null));
+        // a second thread filters while the first one waits for it
+        final CountDownLatch filtering = new CountDownLatch(2);
+        assertPlanSplitLiveViewInput(4, filtering);
+        Assert.assertEquals(0, filtering.getCount());
     }
 
     @Test
@@ -1130,13 +1132,14 @@ public class LiveViewTest extends AbstractLiveViewTest {
         setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, "batch");
         assertMemoryLeak(() -> {
             execute("CREATE TABLE base (ts TIMESTAMP, x LONG, g SYMBOL) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             try {
                 execute("CREATE LIVE VIEW lv FLUSH EVERY 100ms START FROM NOW AS " +
                         "SELECT ts, x, count(*) OVER (PARTITION BY g ORDER BY ts ROWS BETWEEN 1_000_000 PRECEDING AND CURRENT ROW) AS rn FROM base");
                 Assert.assertEquals(QueryEngine.BATCH, sqlExecutionContext.getQueryEngine());
             } finally {
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                 execute("""
@@ -1164,14 +1167,14 @@ public class LiveViewTest extends AbstractLiveViewTest {
 
     @Test
     public void testRefreshUnderBatchEngineCompilesInputFilterWithoutPlanCache() throws Exception {
-        // a live view's input stages belong to no cached plan: its JIT filter compiles without a plan's artifact cache
-        assertBatchRefreshOfFilteredInput("x > 1", true);
+        // a live view's input stages belong to no cached plan: its filter compiles without a plan
+        assertBatchRefreshOfFilteredInput("x > 1", false);
     }
 
     @Test
     public void testRefreshUnderBatchEngineGeneratesFilterSubqueryWithoutPlanCache() throws Exception {
-        // the sub-query of a live view's input filter generates without a plan's artifact cache, as its filter does
-        assertBatchRefreshOfFilteredInput("x > (SELECT max(m) FROM lim)", false);
+        // the sub-query of a live view's input filter generates without a plan, as its filter compiles
+        assertBatchRefreshOfFilteredInput("x > (SELECT max(m) FROM lim)", true);
     }
 
     @Test
@@ -4094,11 +4097,13 @@ public class LiveViewTest extends AbstractLiveViewTest {
             // the CREATE itself does, and creates nothing.
             assertQuery("CREATE LIVE VIEW lv_plan FLUSH EVERY 1s START FROM NOW AS " + viewSql)
                     .noLeakCheck()
+                    .withBatchPlanNotContaining("Index Scan", "Frame Scan")
                     .assertsPlanNotContaining("AdaptiveSymbolPattern", "SymbolPatternIndex");
             // ... and the suppression reaches no further than that compile: an ordinary query
             // over the same predicate on the same column still takes the index route.
             assertQuery("SELECT sym, val FROM base WHERE sym LIKE 'a%' ORDER BY ts")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Frame Scan", "key filter: sym LIKE 'a%'", "selectivity:")
                     .assertsPlanContaining("AdaptiveSymbolPattern");
 
             execute("DROP LIVE VIEW lv");
@@ -4604,7 +4609,20 @@ public class LiveViewTest extends AbstractLiveViewTest {
             execute("CREATE LIVE VIEW lv FLUSH EVERY 1s START FROM NOW AS " +
                     "SELECT sym, price, ts, row_number() OVER w AS rn FROM base " +
                     "WINDOW w AS (PARTITION BY sym ORDER BY ts ANCHOR DAILY '00:00')");
-            assertQuery("SELECT * FROM lv").noLeakCheck().assertsPlan("LiveView\n" +
+            assertQuery("SELECT * FROM lv").noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |  0 | Table Scan | lv    |       1 |
+                            -------------------------------------
+
+                              0 - in memory: true
+
+                            Note
+                              - output ordered by ts
+                            """)
+                    .assertsPlan("LiveView\n" +
                     "  view: lv\n" +
                     "  inMemory: true\n" +
                     "    PageFrame\n" +
@@ -4615,7 +4633,20 @@ public class LiveViewTest extends AbstractLiveViewTest {
             execute("CREATE LIVE VIEW lv_fixed FLUSH EVERY 1s START FROM NOW AS " +
                     "SELECT price, ts, row_number() OVER w AS rn FROM base " +
                     "WINDOW w AS (PARTITION BY sym ORDER BY ts ANCHOR DAILY '00:00')");
-            assertQuery("SELECT * FROM lv_fixed").noLeakCheck().assertsPlan("LiveView\n" +
+            assertQuery("SELECT * FROM lv_fixed").noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------
+                            | Id | Operation  | Table    | Workers |
+                            ----------------------------------------
+                            |  0 | Table Scan | lv_fixed |       1 |
+                            ----------------------------------------
+
+                              0 - in memory: true
+
+                            Note
+                              - output ordered by ts
+                            """)
+                    .assertsPlan("LiveView\n" +
                     "  view: lv_fixed\n" +
                     "  inMemory: true\n" +
                     "    PageFrame\n" +
@@ -4624,7 +4655,17 @@ public class LiveViewTest extends AbstractLiveViewTest {
             // A timestamp-pruned projection cannot seam (the base scan drops the
             // designated timestamp, leaving timestampColumnIndex < 0), but it routes
             // lead-only, which needs no timestamp to cut on - so inMemory is true here too.
-            assertQuery("SELECT price, rn FROM lv_fixed").noLeakCheck().assertsPlan("LiveView\n" +
+            assertQuery("SELECT price, rn FROM lv_fixed").noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------
+                            | Id | Operation  | Table    | Workers |
+                            ----------------------------------------
+                            |  0 | Table Scan | lv_fixed |       1 |
+                            ----------------------------------------
+
+                              0 - in memory: true
+                            """)
+                    .assertsPlan("LiveView\n" +
                     "  view: lv_fixed\n" +
                     "  inMemory: true\n" +
                     "    PageFrame\n" +
@@ -4651,7 +4692,21 @@ public class LiveViewTest extends AbstractLiveViewTest {
             // still routes lead-only (disk in full, plus the reversed lead), so inMemory
             // stays true. The elided sort is what this test is about and is independent of
             // routing: it turns on getScanDirection() alone.
-            assertQuery("SELECT * FROM lv ORDER BY ts DESC").noLeakCheck().assertsPlan("LiveView\n" +
+            assertQuery("SELECT * FROM lv ORDER BY ts DESC").noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |  0 | Table Scan | lv    |       1 |
+                            -------------------------------------
+
+                              0 - in memory: true
+                                  order: ts desc
+
+                            Note
+                              - output ordered by ts desc
+                            """)
+                    .assertsPlan("LiveView\n" +
                     "  view: lv\n" +
                     "  inMemory: true\n" +
                     "    PageFrame\n" +
@@ -4686,20 +4741,13 @@ public class LiveViewTest extends AbstractLiveViewTest {
                 }
 
                 @Override
-                public void onJitCompile() {
-                }
-
-                @Override
-                public void onJitSerialize() {
-                }
-
-                @Override
                 public void onScanBuild(ReadPathPolicy.Path path, ReadPathPolicy.Reason reason) {
                     synchronized (built) {
                         built.add(path.name() + ' ' + reason.name());
                     }
                 }
             });
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             try {
                 assertQuery("SELECT ts, x, rn FROM lv ORDER BY ts")
@@ -4716,7 +4764,7 @@ public class LiveViewTest extends AbstractLiveViewTest {
                                 """);
             } finally {
                 engine.getBatchTestHooks().setCompileObserver(null);
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
             synchronized (built) {
                 Assert.assertTrue(built.size() > 0);
@@ -4749,6 +4797,7 @@ public class LiveViewTest extends AbstractLiveViewTest {
             // "routable" and "routed" the flag carries.
             assertQuery("SELECT * FROM lv WHERE sym = 'EURUSD' ORDER BY ts DESC LIMIT 10")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Limit", "limit: 10", "Table Scan", "in memory: true", "filter: sym = 'EURUSD'", "order: ts desc")
                     .assertsPlanContaining(
                             "Async",
                             "Filter",
@@ -4763,6 +4812,7 @@ public class LiveViewTest extends AbstractLiveViewTest {
             // designated timestamp the projection drops.
             assertQuery("SELECT count() FROM lv WHERE sym = 'EURUSD'")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Group By", "Table Scan", "in memory: true", "filter: sym = 'EURUSD'")
                     .assertsPlanContaining("Async", "Filter", "LiveView", "inMemory: true");
             // A forward, full-schema read routes through the tier AND reaches the
             // parallel filter, which runs over the tier's own frame. This arm asserted
@@ -4773,6 +4823,7 @@ public class LiveViewTest extends AbstractLiveViewTest {
             // to disk.
             assertQuery("SELECT * FROM lv WHERE sym = 'EURUSD'")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Table Scan", "in memory: true", "filter: sym = 'EURUSD'")
                     .assertsPlanContaining("Async", "Filter", "filter: sym='EURUSD'", "LiveView", "inMemory: true");
             execute("DROP LIVE VIEW lv");
         });

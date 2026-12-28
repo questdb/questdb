@@ -313,8 +313,8 @@ final class TemporalJoinBinder implements Mutable {
         return position;
     }
 
-    private static void validateWindowJoinStep(WindowJoinStep step, OutputSchema master) throws SqlException {
-        JoinBinder.validateTimeSeriesTimestamps(step.getPosition(), master.getTimestampColumnId(), step.getSlave());
+    private static void validateWindowJoinStep(WindowJoinStep step, OutputSchema master, SqlExecutionContext executionContext) throws SqlException {
+        JoinBinder.validateTimeSeriesTimestamps(step.getPosition(), master.getTimestampColumnId(), step.getSlave(), executionContext);
         final int timestampType = master.getColumnType(master.getTimestampIndex());
         long lo = step.getLo();
         long hi = step.getHi();
@@ -906,7 +906,7 @@ final class TemporalJoinBinder implements Mutable {
                 ? masterOutput.getColumnIndexById(LogicalPlans.unorderedTimestampColumnId(master)) : masterOutput.getTimestampIndex();
         if (masterTimestampIndex < 0) {
             final QueryModel first = sources.getQuick(offsetIndex == 1 ? 2 : 1);
-            throw SqlException.$(first.getJoinKeywordPosition(), "left side of time series join has no timestamp");
+            throw LogicalPlans.missingTimestamp("left", first.getJoinKeywordPosition(), executionContext.getQueryEngine());
         }
         final CharSequence horizonAlias = GenericLexer.unquote(horizon.getAlias().token);
         final HorizonJoinPlan plan = ctx.planNodes.horizonJoinPlans.next().of(master, masterAlias, horizonAlias, last.getJoinKeywordPosition());
@@ -939,7 +939,7 @@ final class TemporalJoinBinder implements Mutable {
                     && occurrence.getTableNameExpr().type == ExpressionNode.LITERAL);
             plan.getSlaves().add(step);
             final OutputSchema slaveOutput = slave.getOutput();
-            JoinBinder.validateTimeSeriesTimestamps(step.getPosition(), masterOutput.getColumnId(masterTimestampIndex), slave);
+            JoinBinder.validateTimeSeriesTimestamps(step.getPosition(), masterOutput.getColumnId(masterTimestampIndex), slave, executionContext);
             output.addColumnsFrom(slaveOutput, slaveAlias);
             horizonSlavePredicates.clear();
             mapRepeatedSlaveColumns(slave);
@@ -1110,7 +1110,7 @@ final class TemporalJoinBinder implements Mutable {
             }
         }
         for (int s = 0, m = plan.getSteps().size(); s < m; s++) {
-            validateWindowJoinStep(plan.getSteps().getQuick(s), masterOutput);
+            validateWindowJoinStep(plan.getSteps().getQuick(s), masterOutput, executionContext);
         }
         return plan;
     }

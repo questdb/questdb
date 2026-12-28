@@ -222,6 +222,45 @@ public class DoubleArrayRoundFunctionFactoryTest extends AbstractCairoTest {
                                 .withEngine(engine)
                                 .withContext(sqlExecutionContext)
                                 .noLeakCheck()
+                                .withBatchPlan(pool.isFiberHost() ? """
+                                        -----------------------------------------------------------
+                                        | Id | Seg | Operation                  | Table | Workers |
+                                        -----------------------------------------------------------
+                                        |  0 | S0  | Ordered Gather             |       |       1 |
+                                        -----------------------------------------------------------
+                                        |  1 | S1  | └─Sort                     |       |       4 |
+                                        -----------------------------------------------------------
+                                        |  2 | S2  |   └─Partial Sort           |       |       4 |
+                                        |  3 | S2  |     └─Projection           |       |       4 |
+                                        |  4 | S2  |       └─Group By           |       |       4 |
+                                        -----------------------------------------------------------
+                                        |  5 | S3  |         └─Partial Group By |       |       4 |
+                                        |  6 | S3  |           └─Table Scan     | tmp   |       4 |
+                                        -----------------------------------------------------------
+
+                                          1 - keys: [sym]
+                                          3 - columns: [sym, round(sum, 2)]
+                                          4 - keys: [sym]
+                                              values: [sum(array_sum(round(book, 2)))]
+
+                                        Note
+                                          - operation 0 restores sort order for the result
+                                          - operation 4 merges partial groups
+                                        """ : """
+                                        -------------------------------------------
+                                        | Id | Operation        | Table | Workers |
+                                        -------------------------------------------
+                                        |  0 | Sort             |       |       1 |
+                                        |  1 | └─Projection     |       |       1 |
+                                        |  2 |   └─Group By     |       |       1 |
+                                        |  3 |     └─Table Scan | tmp   |       1 |
+                                        -------------------------------------------
+
+                                          0 - keys: [sym]
+                                          1 - columns: [sym, round(sum, 2)]
+                                          2 - keys: [sym]
+                                              values: [sum(array_sum(round(book, 2)))]
+                                        """)
                                 .assertsPlan(
                                         """
                                                 Encode sort light

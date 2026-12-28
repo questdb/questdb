@@ -33,23 +33,26 @@ import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.VarcharTypeDriver;
 import io.questdb.cairo.arr.ArrayTypeDriver;
 import io.questdb.cairo.arr.ArrayView;
+import io.questdb.cairo.idx.CoveredValues;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.vm.MemoryCARWImpl;
+import io.questdb.griffin.batch.kernel.NativeCovering;
 import io.questdb.griffin.engine.functions.cast.CastStrToSymbolFunctionFactory;
 import io.questdb.griffin.engine.functions.constants.Constants;
 import io.questdb.griffin.engine.functions.constants.StrConstant;
 import io.questdb.griffin.engine.functions.constants.StringArrayConstant;
-import io.questdb.griffin.engine.join.JsonUnnestSource;
 import io.questdb.std.BinarySequence;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
+import io.questdb.std.Decimals;
 import io.questdb.std.Interval;
 import io.questdb.std.Long256;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
+import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.QuietCloseable;
 import io.questdb.std.Unsafe;
@@ -101,7 +104,7 @@ public final class ColumnBuffer implements QuietCloseable {
      * {@code rows}: the rows the buffer first allocates room for. {@code isBatchSized}: the buffer holds one batch at a
      * time, which its writer sizes to the share of a batch of the query's memory limit, see {@link BatchMemory}.
      */
-    ColumnBuffer(int type, @Nullable MemoryTracker tracker, long rows, boolean isBatchSized) {
+    public ColumnBuffer(int type, @Nullable MemoryTracker tracker, long rows, boolean isBatchSized) {
         this.type = type;
         this.isBatchSized = isBatchSized;
         this.memoryTracker = tracker;
@@ -136,7 +139,7 @@ public final class ColumnBuffer implements QuietCloseable {
     /**
      * Copies the value of {@code 1 << shift} bytes at {@code src} to {@code dst}.
      */
-    static void copyValue(long src, long dst, int shift) {
+    public static void copyValue(long src, long dst, int shift) {
         switch (shift) {
             case 0 -> Unsafe.putByte(dst, Unsafe.getByte(src));
             case 1 -> Unsafe.putShort(dst, Unsafe.getShort(src));
@@ -227,11 +230,11 @@ public final class ColumnBuffer implements QuietCloseable {
         }
     }
 
-    void appendColumn(ColumnView source, int lo, int hi) {
+    public void appendColumn(ColumnView source, int lo, int hi) {
         appendColumn(source, lo, hi, false);
     }
 
-    void appendColumn(ColumnView source, int lo, int hi, boolean ownSymbols) {
+    public void appendColumn(ColumnView source, int lo, int hi, boolean ownSymbols) {
         if (hi == lo || layout == ColumnView.LAYOUT_ABSENT) {
             return;
         }
@@ -247,7 +250,7 @@ public final class ColumnBuffer implements QuietCloseable {
         } else if (layout == ColumnView.LAYOUT_FIXED) {
             appendFixed(source, lo, hi);
         } else {
-            if (source.getLayout() == ColumnView.LAYOUT_VARCHAR_SLICE && varcharSlice == null) {
+            if ((source.getLayout() == ColumnView.LAYOUT_VARCHAR_SLICE || source.getLayout() == ColumnView.LAYOUT_DICT) && varcharSlice == null) {
                 varcharSlice = new Utf8SplitString();
             }
             BatchVariableColumnCopy.append(source, lo, hi, type, aux, data, varcharSlice);
@@ -258,7 +261,7 @@ public final class ColumnBuffer implements QuietCloseable {
      * Appends rows {@code [lo, hi)} of {@code source} as rows {@code row} on, as {@link #appendColumn} does, except that
      * a row whose value fails keeps its error, which a reader of the copy raises.
      */
-    void appendColumnKeepingErrors(ColumnView source, int lo, int hi, int row, boolean ownSymbols) {
+    public void appendColumnKeepingErrors(ColumnView source, int lo, int hi, int row, boolean ownSymbols) {
         if (!source.hasRowErrors()) {
             appendColumn(source, lo, hi, ownSymbols);
             return;
@@ -285,6 +288,8 @@ public final class ColumnBuffer implements QuietCloseable {
         final long dst = appendFixedRows(count);
         if (source.getLayout() == ColumnView.LAYOUT_ABSENT) {
             TableUtils.setNull(type, dst, count);
+        } else if (source.getLayout() == ColumnView.LAYOUT_COMPACT) {
+            appendCompactFixed(source, lo, hi, dst, count, shift);
         } else if (source.isConstant()) {
             final long value = source.getDataAddress() + (source.physicalRow(lo) << shift);
             switch (shift) {
@@ -313,6 +318,67 @@ public final class ColumnBuffer implements QuietCloseable {
         }
     }
 
+    private void appendCompactFixed(ColumnView source, int lo, int hi, long dst, int count, int shift) {
+        final long src = source.getDataAddress();
+        if (source.isConstant()) {
+            final long v = Unsafe.getLong(src + (source.physicalRow(lo) << 3));
+            if (shift == 4) {
+                if (v == Numbers.LONG_NULL) {
+                    Vect.setMemoryLong128(dst, Decimals.DECIMAL128_HI_NULL, Decimals.DECIMAL128_LO_NULL, count);
+                } else {
+                    Vect.setMemoryLong128(dst, v < 0 ? -1L : 0L, v, count);
+                }
+            } else if (shift == 5) {
+                if (v == Numbers.LONG_NULL) {
+                    Vect.setMemoryLong256(
+                            dst,
+                            Decimals.DECIMAL256_HH_NULL,
+                            Decimals.DECIMAL256_HL_NULL,
+                            Decimals.DECIMAL256_LH_NULL,
+                            Decimals.DECIMAL256_LL_NULL,
+                            count
+                    );
+                } else {
+                    final long sign = v < 0 ? -1L : 0L;
+                    Vect.setMemoryLong256(dst, sign, sign, sign, v, count);
+                }
+            } else {
+                throw new AssertionError(shift);
+            }
+        } else if (shift == 4) {
+            for (int row = lo; row < hi; row++) {
+                final long v = Unsafe.getLong(src + (source.physicalRow(row) << 3));
+                final long out = dst + ((long) (row - lo) << 4);
+                if (v == Numbers.LONG_NULL) {
+                    Unsafe.putLong(out, Decimals.DECIMAL128_HI_NULL);
+                    Unsafe.putLong(out + Long.BYTES, Decimals.DECIMAL128_LO_NULL);
+                } else {
+                    Unsafe.putLong(out, v < 0 ? -1L : 0L);
+                    Unsafe.putLong(out + Long.BYTES, v);
+                }
+            }
+        } else if (shift == 5) {
+            for (int row = lo; row < hi; row++) {
+                final long v = Unsafe.getLong(src + (source.physicalRow(row) << 3));
+                final long out = dst + ((long) (row - lo) << 5);
+                if (v == Numbers.LONG_NULL) {
+                    Unsafe.putLong(out, Decimals.DECIMAL256_HH_NULL);
+                    Unsafe.putLong(out + Long.BYTES, Decimals.DECIMAL256_HL_NULL);
+                    Unsafe.putLong(out + 2L * Long.BYTES, Decimals.DECIMAL256_LH_NULL);
+                    Unsafe.putLong(out + 3L * Long.BYTES, Decimals.DECIMAL256_LL_NULL);
+                } else {
+                    final long sign = v < 0 ? -1L : 0L;
+                    Unsafe.putLong(out, sign);
+                    Unsafe.putLong(out + Long.BYTES, sign);
+                    Unsafe.putLong(out + 2L * Long.BYTES, sign);
+                    Unsafe.putLong(out + 3L * Long.BYTES, v);
+                }
+            }
+        } else {
+            throw new AssertionError(shift);
+        }
+    }
+
     /**
      * Translates the keys of {@code source} into the buffer's own dictionary, the keys the buffer kept first, when the
      * dictionaries meet or the source's dictionary lives only as long as its execution.
@@ -331,9 +397,7 @@ public final class ColumnBuffer implements QuietCloseable {
                     throw th;
                 }
                 // every kept key has its translation now, so rewriting them allocates nothing
-                for (int row = 0; row < rows; row++) {
-                    data.putInt((long) row << 2, owned.translate(keptSymbols, data.getInt((long) row << 2)));
-                }
+                translateKeys(keptSymbols, owned);
                 ownedSymbols = owned;
                 releaseKeptSymbols();
             } else {
@@ -409,11 +473,11 @@ public final class ColumnBuffer implements QuietCloseable {
         return data.appendAddressFor((long) count << ColumnType.pow2SizeOf(type));
     }
 
-    void append128(long lo, long hi) {
+    public void append128(long lo, long hi) {
         data.putLong128(lo, hi);
     }
 
-    void appendFixedBits(long value) {
+    public void appendFixedBits(long value) {
         switch (ColumnType.pow2SizeOf(type)) {
             case 0 -> data.putByte((byte) value);
             case 1 -> data.putShort((short) value);
@@ -423,7 +487,7 @@ public final class ColumnBuffer implements QuietCloseable {
         }
     }
 
-    void appendLong256(Long256 value) {
+    public void appendLong256(Long256 value) {
         data.putLong256(value);
     }
 
@@ -454,6 +518,13 @@ public final class ColumnBuffer implements QuietCloseable {
     }
 
     /**
+     * Copies cell error {@code errorAddress} onto row {@code row}, whose value stays NULL.
+     */
+    public void copyError(int row, long errorAddress) {
+        getErrors().copy(row, errorAddress);
+    }
+
+    /**
      * Appends row {@code row}, whose value cannot be computed because of {@code message}, at {@code position}, as the
      * error of its cell. An operator that finds such rows itself needs no exception of each.
      */
@@ -466,7 +537,7 @@ public final class ColumnBuffer implements QuietCloseable {
      * Appends row {@code row} as a cell whose computation failed other than with an error of its value, see
      * {@link CellErrors#addServerFailure}.
      */
-    void appendServerFailure(int row) {
+    public void appendServerFailure(int row) {
         getErrors().addServerFailure(row);
         appendNull();
     }
@@ -474,7 +545,7 @@ public final class ColumnBuffer implements QuietCloseable {
     /**
      * Whether {@code failure} is an error of the value whose evaluation it interrupted, as legacy raises it where a
      * consumer reads the value: it is then the error of a cell. These are a function's {@link CairoException} or
-     * {@link ImplicitCastException}, the {@link NumericException} of a decimal, and the oversized value of a JSON UNNEST.
+     * {@link ImplicitCastException}, and the {@link NumericException} of a decimal.
      * The subclasses of {@link CairoException} report the query's environment, a busy pool or a structure's limit. A
      * failed wait ({@link CairoException#isWaitFailure()}), such as for the WAL of a suspended table, is not the value's
      * either.
@@ -482,7 +553,7 @@ public final class ColumnBuffer implements QuietCloseable {
     static boolean isValueError(RuntimeException failure) {
         final Class<?> type = failure.getClass();
         return type == CairoException.class && !((CairoException) failure).isWaitFailure() || type == ImplicitCastException.class
-                || type == JsonUnnestSource.ValueTooLargeException.class || type == NumericException.class;
+                || type == NumericException.class;
     }
 
     /**
@@ -503,7 +574,7 @@ public final class ColumnBuffer implements QuietCloseable {
      * Appends the value of {@code function} for {@code record} as row {@code row}; a value that fails is an error of
      * its cell, see {@link #appendFailedValue}.
      */
-    void appendValue(Function function, Record record, int row) {
+    public void appendValue(Function function, Record record, int row) {
         try {
             append(function, record);
         } catch (RuntimeException e) {
@@ -511,18 +582,38 @@ public final class ColumnBuffer implements QuietCloseable {
         }
     }
 
-    void appendNull() {
+    public void appendNull() {
         if (nullValue == null) {
             nullValue = Constants.getNullConstant(type);
         }
         append(nullValue, null);
     }
 
-    void appendStr(@Nullable CharSequence value) {
+    public void appendStr(@Nullable CharSequence value) {
         StringTypeDriver.appendValue(aux, data, value);
     }
 
-    void appendVarchar(@Nullable Utf8Sequence value) {
+    /**
+     * Appends the texts of a covering index at {@code texts}, or bytes of BINARY values, in reverse when
+     * {@code isBackward}.
+     */
+    public void appendTexts(CoveredValues texts, boolean isBackward) {
+        final int kind = switch (layout) {
+            case ColumnView.LAYOUT_VARCHAR -> NativeCovering.TEXT_VARCHAR;
+            case ColumnView.LAYOUT_STRING -> NativeCovering.TEXT_STRING;
+            case ColumnView.LAYOUT_BINARY -> NativeCovering.TEXT_BINARY;
+            default -> throw new AssertionError(ColumnType.nameOf(type));
+        };
+        final long dataSize = data.getAppendOffset();
+        // a STRING or a BINARY that is NULL takes the bytes of its length
+        final long room = texts.textSize + (long) texts.count * Long.BYTES;
+        final long entries = aux.appendAddressFor((long) texts.count << (kind == NativeCovering.TEXT_VARCHAR ? 4 : 3));
+        data.appendAddressFor(room);
+        data.jumpTo(NativeCovering.copyTexts(kind, texts.offsets, texts.offsetSize, texts.count, texts.address, texts.size, isBackward,
+                entries, data.getPageAddress(0), dataSize, dataSize + room));
+    }
+
+    public void appendVarchar(@Nullable Utf8Sequence value) {
         VarcharTypeDriver.appendValue(aux, data, value);
     }
 
@@ -531,7 +622,7 @@ public final class ColumnBuffer implements QuietCloseable {
         data.putInt(index);
     }
 
-    void appendSymbolKey(int key) {
+    public void appendSymbolKey(int key) {
         assert tag == ColumnType.SYMBOL;
         data.putInt(key);
     }
@@ -593,6 +684,24 @@ public final class ColumnBuffer implements QuietCloseable {
         view.mapIdentity(0);
     }
 
+    /**
+     * Makes {@code view}, INT numbers of the values of this buffer, those values.
+     */
+    void publishRecords(ColumnView view) {
+        assert tag == ColumnType.RECORD;
+        view.setRecords(recordFields, recordCopier);
+    }
+
+    /**
+     * Replaces the key of each row, one of {@code symbols}, by the key its text has in {@code target}.
+     */
+    void translateKeys(SymbolTable symbols, CastStrToSymbolFunctionFactory.Func target) {
+        assert tag == ColumnType.SYMBOL;
+        for (long offset = 0, size = data.getAppendOffset(); offset < size; offset += Integer.BYTES) {
+            data.putInt(offset, target.translate(symbols, data.getInt(offset)));
+        }
+    }
+
     BatchView recordFields(BatchCopier copier, int count) {
         assert tag == ColumnType.RECORD;
         if (recordFields == null) {
@@ -620,7 +729,7 @@ public final class ColumnBuffer implements QuietCloseable {
      * Opens the buffer, whose memory {@link #close()} freed, for a use under {@code tracker} whose first allocation has
      * room for {@code rows} rows, as that of a new buffer does.
      */
-    void reopen(@Nullable MemoryTracker tracker, long rows) {
+    public void reopen(@Nullable MemoryTracker tracker, long rows) {
         data.setInitialSize(rows * valueSize);
         if (aux != null) {
             aux.setInitialSize(auxBytes(rows));
@@ -631,7 +740,7 @@ public final class ColumnBuffer implements QuietCloseable {
     /**
      * The bytes of the values and offsets the buffer holds.
      */
-    long getAppendedBytes() {
+    public long getAppendedBytes() {
         return data.getAppendOffset() + (aux != null ? aux.getAppendOffset() : 0);
     }
 
@@ -640,18 +749,7 @@ public final class ColumnBuffer implements QuietCloseable {
                 + (ownedSymbols != null ? ownedSymbols.getDictionarySize() : 0);
     }
 
-    /**
-     * Makes room for the values of {@code rows} rows in all of a column of fixed-size values at once, where appends
-     * would double the buffer as they grow it. A NULL column holds no values.
-     */
-    void reserve(long rows) {
-        assert layout == ColumnView.LAYOUT_ABSENT || layout == ColumnView.LAYOUT_FIXED && ColumnType.sizeOf(type) > 0 : ColumnType.nameOf(type);
-        if (layout == ColumnView.LAYOUT_FIXED) {
-            data.extend(rows << ColumnType.pow2SizeOf(type));
-        }
-    }
-
-    void truncate(int rows) {
+    public void truncate(int rows) {
         if (errors != null) {
             errors.clear(rows);
         }
@@ -684,7 +782,7 @@ public final class ColumnBuffer implements QuietCloseable {
     // at BIND and free to differ by row (UNION ALL of two), keeps its type in the reserved word of its aux entry; the
     // readers of a buffer of a known type read the dimensions of the type, so a value of other dimensions, of a function
     // whose values disagree with its type, fails
-    void appendArray(ArrayView array) {
+    public void appendArray(ArrayView array) {
         if (!hasWeakArrayDims && !array.isNull() && array.getDimCount() != ColumnType.decodeArrayDimensionality(type)) {
             throw arrayDimensionalityMismatch(type, array.getType());
         }

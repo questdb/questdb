@@ -25,6 +25,10 @@
 
 package io.questdb.griffin.batch;
 
+import io.questdb.griffin.batch.scan.IndexScan;
+import io.questdb.griffin.batch.scan.ScanInput;
+import io.questdb.griffin.batch.scan.SerialScanSource;
+import io.questdb.griffin.batch.scan.TableScan;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.PageFrameCursor;
@@ -103,8 +107,8 @@ abstract sealed class LiveViewRead implements QuietCloseable permits LiveViewRea
             super(frames, new TableScan(base, frames), isOrdinal);
             try {
                 final ObjList<BatchOperator> first = operators.getQuick(0);
-                segment = new DriverSegment(configuration, scan, metadata, operators, ChainTraits.ofOperators(first, first.size()), null,
-                        BatchRuntime.BATCH_ROW_COUNT, BatchDelivery.LIVE_VIEW_WINDOW, false, new SegmentSpec().borrowFrom(0));
+                segment = new DriverSegment(configuration, new SegmentRows(new ScanInput(configuration, scan), operators,
+                        ChainTraits.ofOperators(first, first.size()), new SegmentSpec().borrowFrom(0), null), metadata, BatchDelivery.LIVE_VIEW_WINDOW, false);
             } catch (Throwable th) {
                 Misc.free(scan, th);
                 throw th;

@@ -1,0 +1,446 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+
+package io.questdb.griffin.batch.expr;
+
+import io.questdb.griffin.batch.BatchOperator;
+import io.questdb.griffin.batch.BatchView;
+import io.questdb.griffin.batch.ColumnView;
+import io.questdb.griffin.batch.ExchangeEvidence;
+import io.questdb.griffin.batch.ExecutionMemory;
+import io.questdb.griffin.batch.KeptBlock;
+import io.questdb.griffin.batch.NativeOutputs;
+import io.questdb.griffin.batch.SlicedInput;
+import io.questdb.griffin.batch.join.JoinSpec;
+import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
+import io.questdb.cairo.sql.SymbolTable;
+import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.batch.kernel.NativeExpressions;
+import io.questdb.griffin.batch.kernel.NativePipelines;
+import io.questdb.griffin.batch.kernel.NativeRowBatch;
+import io.questdb.std.IntList;
+import io.questdb.std.LongList;
+import io.questdb.std.MemoryTag;
+import io.questdb.std.MemoryTracker;
+import io.questdb.std.Misc;
+import io.questdb.std.ObjList;
+import io.questdb.std.QuietCloseable;
+import io.questdb.std.Unsafe;
+import io.questdb.std.Vect;
+import org.jetbrains.annotations.Nullable;
+
+/**
+ * Neighbouring stages of a chain that the Rust engine takes a batch through in one call, see
+ * {@code kernel/pipeline.rs}: filters, projections and the probes of joins. The batches between the stages stay in Rust,
+ * and the view of the last stage gets its output. Each stage adds what it does as the execution starts, see
+ * {@link BatchOperator#addTo}, and keeps what it lends the run until the run is released.
+ * <p>
+ * {@code SELECT a.x + b.y FROM a JOIN b ON a.k = b.k WHERE a.z > 5} has such a run in the drivers that scan {@code a}: the
+ * filter, the probe and the projection.
+ */
+public final class NativeRun implements ExecutionMemory.Kept, QuietCloseable {
+    // in origins: a column that a program of the run computes, or that comes from the build of a join
+    private static final int BUILT = -2;
+    private static final int COMPUTED = -1;
+    // the values of a step in steps, those of its description from the state on
+    private static final int STEP_COLUMN_LO = 3;
+    private static final int STEP_LONGS = NativePipelines.STEP_SIZE / Long.BYTES;
+    // the columns that the steps return, step after step
+    private final IntList columns = new IntList();
+    // of the steps, then those of the input columns, then the columns of the steps
+    private final KeptBlock descriptions;
+    // by input column: the dictionary of a SYMBOL whose texts a step reads, or null; those of the executions before stay
+    private final ObjList<NativeDictionary> dictionaries = new ObjList<>();
+    private final IntList nextOrigins = new IntList();
+    // by column of the last step: the input column it passes on, COMPUTED or BUILT
+    private final IntList origins = new IntList();
+    // that of the pipeline and the descriptions, or null where the tracker of the query pays for what the run takes
+    private final @Nullable ExecutionMemory memory;
+    private final LongList steps = new LongList();
+    // by column of the last step: the symbol table of one that does not come from the input
+    private final ObjList<SymbolTable> symbols = new ObjList<>();
+    // by input column: the type that the steps read it as, or 0 for one that they only pass on
+    private final IntList types = new IntList();
+    // the address of the descriptions in the open execution
+    private long address;
+    // the batches that the run read in the execution
+    private long batchCount;
+    // the batches with rows that it handed on
+    private long outputCount;
+    private SqlExecutionCircuitBreaker circuitBreaker;
+    // whether Rust has rows of the batch that it did not finish
+    private boolean isBegun;
+    // whether a step writes values
+    private boolean isWriting;
+    private long pipeline;
+    // the parts in which the run reads a batch under a memory limit, made as a step first writes values, or null
+    private @Nullable SlicedInput slicedInput;
+    private int stageCount;
+    private int stepCount;
+    private @Nullable MemoryTracker tracker;
+
+    /**
+     * {@code memory}: that of the run, which stays for the next execution then, or null.
+     */
+    public NativeRun(@Nullable ExecutionMemory memory) {
+        this.memory = memory;
+        this.descriptions = new KeptBlock(memory);
+    }
+
+    /**
+     * Whether the run can read {@code input}, which the operators read stage by stage otherwise.
+     */
+    public static boolean supports(BatchView input) {
+        return !input.hasRowIds() && input.deferredProjection == null;
+    }
+
+    /**
+     * Adds a dynamic runtime filter over rows of {@code columnCount} columns, probing {@code rfPtr} on {@code keyColumns}.
+     */
+    void addDynamicFilter(int columnCount, IntList keyColumns, IntList keyTypes, long rfPtr) {
+        final int columnLo = columns.size();
+        for (int i = 0, n = keyColumns.size(); i < n; i++) {
+            final int col = keyColumns.getQuick(i);
+            read(col, keyTypes.getQuick(i));
+            columns.add(col);
+        }
+        for (int i = 0; stepCount == 0 && i < columnCount; i++) {
+            origins.add(input(i));
+        }
+        addStep(NativePipelines.KIND_DYNAMIC_FILTER, 0, 0, columnLo, 0, rfPtr);
+    }
+
+    /**
+     * Adds a filter of rows of {@code columnCount} columns, by the BOOLEAN that {@code state} computes.
+     */
+    void addFilter(int columnCount, NativeExpressionState state) {
+        read(state);
+        for (int i = 0; stepCount == 0 && i < columnCount; i++) {
+            origins.add(input(i));
+        }
+        addStep(NativePipelines.KIND_FILTER, state.getKernelState(), state.getScratchShare(), columns.size(), 0, 0);
+    }
+
+    /**
+     * Adds the probe {@code probe} of {@code build}, whose pairs {@code residual} decides, or 0 for none.
+     */
+    public void addProbe(JoinSpec spec, long probe, long build, long residual) {
+        final int columnLo = columns.size();
+        spec.readProbe(this);
+        nextOrigins.clear();
+        for (int i = 0, n = spec.getColumnCount(); i < n; i++) {
+            final int column = spec.getProbeColumn(i);
+            columns.add(spec.getPlace(i));
+            nextOrigins.add(column >= 0 ? origin(column) : BUILT);
+        }
+        // the kernel counts the columns of a probing row
+        for (int i = 0, n = spec.getProbe().getColumnCount(); stepCount == 0 && i < n; i++) {
+            input(i);
+        }
+        passOrigins();
+        addStep(NativePipelines.KIND_PROBE, residual, 0, columnLo, probe, build);
+    }
+
+    /**
+     * Adds a projection that passes on the column at each of {@code inputIndexes}, and for -1 computes the next value of
+     * {@code state}, which is null when it computes none.
+     */
+    void addProjection(IntList inputIndexes, @Nullable NativeExpressionState state) {
+        final int columnLo = columns.size();
+        if (state != null) {
+            read(state);
+        }
+        nextOrigins.clear();
+        int computed = 0;
+        for (int i = 0, n = inputIndexes.size(); i < n; i++) {
+            final int column = inputIndexes.getQuick(i);
+            columns.add(column >= 0 ? column : ~computed++);
+            nextOrigins.add(column >= 0 ? origin(column) : COMPUTED);
+        }
+        passOrigins();
+        addStep(NativePipelines.KIND_PROJECT, state != null ? state.getKernelState() : 0, state != null ? state.getScratchShare() : 0, columnLo, 0, 0);
+    }
+
+    /**
+     * Does what {@link BatchOperator#execute} of its stages does one after another, for a long batch too. The values that a
+     * stage computes for a batch are to take {@code batchByteLimit} bytes at most, or as many as they need for 0. The
+     * consumer of the last stage has enough with {@code enoughRows} rows, see {@link BatchOperator#enoughRows}.
+     */
+    public BatchOperator.Progress execute(BatchView input, BatchView output, long batchByteLimit, long enoughRows) {
+        final NativeOutputs rows = output.getNativeOutputs(NativeOutputs.Kind.ROWS);
+        if (!isBegun) {
+            begin(input, batchByteLimit);
+        }
+        while (true) {
+            circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+            switch (NativePipelines.next(pipeline, address, stepCount, rows.allocation != null, enoughRows, rows.getAddress())) {
+                case NativeRowBatch.PROGRESS_NOT_DONE -> {
+                }
+                case NativeRowBatch.PROGRESS_FAILED -> throw NativeExpressions.cellError(NativeRowBatch.failure(rows.getAddress()));
+                case NativeRowBatch.PROGRESS_NEEDS_INPUT -> {
+                    isBegun = false;
+                    publish(input, rows, output);
+                    return BatchOperator.Progress.NEED_INPUT;
+                }
+                default -> {
+                    publish(input, rows, output);
+                    return BatchOperator.Progress.HAVE_MORE_OUTPUT;
+                }
+            }
+        }
+    }
+
+    /**
+     * Forgets what the last execution counted: a driver that gets no rows in this one never opens the run.
+     */
+    public void clearEvidence() {
+        batchCount = outputCount = 0;
+        if (slicedInput != null) {
+            slicedInput.open();
+        }
+    }
+
+    /**
+     * What gives the run its input part by part, as it does to a stage that writes values, or null when no step does.
+     */
+    public @Nullable SlicedInput getSlicedInput() {
+        return isWriting ? slicedInput : null;
+    }
+
+    /**
+     * Leaves the batch that it failed in.
+     */
+    public void leaveBatch() {
+        isBegun = false;
+        if (slicedInput != null) {
+            slicedInput.clear();
+        }
+    }
+
+    public int getStageCount() {
+        return stageCount;
+    }
+
+    public int getStepCount() {
+        return stepCount;
+    }
+
+    /**
+     * Prepares the calls for the steps added, of which {@code last} has the symbol tables of the output. With
+     * {@code isWriting}, a step writes values.
+     */
+    public void open(SymbolTableSource last, SqlExecutionContext context, boolean isWriting, int stageCount) {
+        this.stageCount = stageCount;
+        this.isWriting = isWriting;
+        if (isWriting && slicedInput == null) {
+            slicedInput = new SlicedInput();
+        }
+        circuitBreaker = context.getCircuitBreaker();
+        for (int i = 0, n = origins.size(); i < n; i++) {
+            symbols.add(origins.getQuick(i) < 0 ? last.getSymbolTable(i) : null);
+        }
+        final MemoryTracker nextTracker = context.getMemoryTracker();
+        if (memory == null && tracker != nextTracker) {
+            destroy();
+            descriptions.destroy();
+        }
+        tracker = nextTracker;
+        final long size = size();
+        address = descriptions.get(size, tracker);
+        Vect.memset(address, size, 0);
+        final long columnsAddress = inputAddress(types.size());
+        for (int i = 0, n = columns.size(); i < n; i++) {
+            Unsafe.putInt(columnsAddress + (long) i * Integer.BYTES, columns.getQuick(i));
+        }
+        for (int i = 0, n = steps.size(); i < n; i++) {
+            final boolean isColumnLo = i % STEP_LONGS == STEP_COLUMN_LO;
+            final long value = steps.getQuick(i);
+            Unsafe.putLong(address + (long) i * Long.BYTES, isColumnLo ? columnsAddress + value * Integer.BYTES : value);
+        }
+        if (pipeline == 0) {
+            pipeline = NativePipelines.create(ExecutionMemory.allocator(memory, MemoryTag.NATIVE_DEFAULT, tracker));
+            if (memory != null) {
+                memory.add(this);
+            }
+        }
+    }
+
+    /**
+     * A step to be added reads the values of its input column {@code column}, of type {@code type}.
+     */
+    public void read(int column, int type) {
+        final int origin = origin(column);
+        if (origin >= 0) {
+            assert types.getQuick(origin) == 0 || types.getQuick(origin) == type;
+            types.setQuick(origin, type);
+            if (ColumnType.isSymbol(type) && dictionaries.getQuiet(origin) == null) {
+                dictionaries.extendAndSet(origin, new NativeDictionary(memory));
+            }
+        }
+    }
+
+    public void readEvidence(ExchangeEvidence sink) {
+        sink.addNativeRun(batchCount, outputCount);
+        if (isWriting) {
+            slicedInput.readEvidence(sink);
+        }
+    }
+
+    /**
+     * Forgets the steps and frees what the run holds, unless the {@link ExecutionMemory} has it or {@code retainScratch}
+     * tells to keep it for the next execution.
+     */
+    public @Nullable Throwable release(@Nullable Throwable failure, boolean retainScratch) {
+        failure = NativeDictionary.releaseAll(dictionaries, failure);
+        if (memory == null && !retainScratch) {
+            destroy();
+            descriptions.destroy();
+        }
+        columns.clear();
+        origins.clear();
+        steps.clear();
+        symbols.clear();
+        types.clear();
+        isBegun = false;
+        stageCount = 0;
+        stepCount = 0;
+        return failure;
+    }
+
+    @Override
+    public void close() {
+        final Throwable failure = release(null, false);
+        destroy();
+        descriptions.destroy();
+        Misc.freeObjListAndKeepObjects(dictionaries);
+        CairoException.rethrowCleanupFailure(failure);
+    }
+
+    @Override
+    public void destroy() {
+        if (pipeline != 0) {
+            NativePipelines.destroy(pipeline);
+            pipeline = 0;
+            if (memory != null) {
+                memory.remove(this);
+            }
+        }
+    }
+
+    @Override
+    public void renew() {
+        NativePipelines.renew(pipeline, memory.getExcessBytes());
+    }
+
+    private void addStep(int kind, long state, long share, int columnLo, long probe, long build) {
+        steps.add(kind, state, share, columnLo);
+        steps.add(columns.size() - columnLo);
+        steps.add(probe, build);
+        stepCount++;
+    }
+
+    private void begin(BatchView input, long batchByteLimit) {
+        final int rowCount = input.getRowCount();
+        for (int i = 0, n = types.size(); i < n; i++) {
+            final ColumnView column = input.getColumn(i);
+            final long descriptor = inputAddress(i);
+            column.describe(descriptor, types.getQuick(i));
+            if (ColumnType.isSymbol(types.getQuick(i))) {
+                Unsafe.putLong(descriptor + NativeExpressions.COLUMN_DESC_SYMBOLS_OFFSET, dictionaries.getQuick(i).describe(column, rowCount, tracker));
+            }
+        }
+        NativePipelines.begin(pipeline, inputAddress(0), types.size(), rowCount, stepCount, batchByteLimit, batchCount == 0);
+        isBegun = true;
+        batchCount++;
+    }
+
+    /**
+     * Input column {@code column} of the run, which has a place for each column up to it.
+     */
+    private int input(int column) {
+        while (types.size() <= column) {
+            types.add(0);
+        }
+        return column;
+    }
+
+    private long inputAddress(int column) {
+        return address + (long) stepCount * NativePipelines.STEP_SIZE + (long) column * NativeExpressions.COLUMN_DESC_SIZE;
+    }
+
+    /**
+     * Where the column that the next step reads as {@code column} comes from.
+     */
+    private int origin(int column) {
+        return stepCount == 0 ? input(column) : origins.getQuick(column);
+    }
+
+    private void passOrigins() {
+        origins.clear();
+        origins.addAll(nextOrigins);
+    }
+
+    private void publish(BatchView input, NativeOutputs rows, BatchView output) {
+        final long batch = rows.getAddress();
+        final int rowCount = NativeRowBatch.rowCount(batch);
+        output.setRowCount(rowCount);
+        output.clearRowIds();
+        outputCount += rowCount > 0 ? 1 : 0;
+        // Rust describes the columns of a batch with rows alone
+        for (int i = 0, n = rowCount > 0 ? origins.size() : 0; i < n; i++) {
+            final long descriptor = NativeRowBatch.column(batch, i);
+            final int origin = origins.getQuick(i);
+            if (origin >= 0) {
+                output.getColumn(i).ofPicked(input.getColumn(origin), input.getRowCount(), descriptor, rows.allocation);
+                continue;
+            }
+            final SymbolTable table = symbols.getQuick(i);
+            if (origin == COMPUTED && table instanceof NativeSymbolTable dictionary && !dictionary.isShared()) {
+                // the texts of a column that passes through may have moved as its dictionary grew
+                dictionary.of(Unsafe.getLong(descriptor + NativeExpressions.COLUMN_DESC_SYMBOLS_OFFSET));
+            }
+            output.getColumn(i).ofDescriptor(descriptor, rows.allocation, table);
+        }
+    }
+
+    private void read(NativeExpressionState state) {
+        final IntList columns = state.getColumns();
+        final IntList types = state.getColumnTypes();
+        for (int i = 0, n = columns.size(); i < n; i++) {
+            final int column = columns.getQuick(i);
+            read(column, types.getQuick(i));
+            if (origin(column) >= 0 && ColumnType.isSymbol(types.getQuick(i))) {
+                state.addLookups(column, dictionaries.getQuick(origin(column)));
+            }
+        }
+    }
+
+    private long size() {
+        return (long) stepCount * NativePipelines.STEP_SIZE + (long) types.size() * NativeExpressions.COLUMN_DESC_SIZE
+                + (long) columns.size() * Integer.BYTES;
+    }
+}

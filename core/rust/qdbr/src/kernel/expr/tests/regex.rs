@@ -27,8 +27,9 @@
 //! test compares both with its kernels.
 
 use super::layouts::{read, utf16, Bytes, Column};
-use super::text::{state_on, tiers};
 use super::*;
+use rand::rngs::StdRng;
+use rand::{RngExt, SeedableRng};
 
 const CALL: i64 = 7;
 const PATTERN: i64 = 25;
@@ -147,9 +148,9 @@ fn a_match_is_that_of_the_rule_it_stands_for() {
                     .map(|text| (text.is_some_and(rule) != is_negated) as u8)
                     .collect();
                 for (tier, is_bind) in tiers().into_iter().flat_map(|t| [(t, false), (t, true)]) {
-                    let mut s = state_on(&matches(name, ty, Some(pattern), is_bind), tier, &tas);
+                    let mut s = slotted_on(&matches(name, ty, Some(pattern), is_bind), tier, &tas);
                     if is_bind {
-                        s.set_bind(0, Some(&utf16(pattern))).unwrap();
+                        s.bind_value(0, Some(&utf16(pattern)));
                     }
                     s.open().unwrap();
                     let out = evaluate::<u8>(&mut s, &[column.desc()], texts.len());
@@ -207,9 +208,9 @@ fn a_null_pattern_matches_nothing_and_reads_no_value() {
         let imms = [string, string, PATTERN];
         let root = w.instr(name, 0, SqlType::BOOLEAN, &[value, pattern], &imms);
         w.root(root);
-        let mut s = state(&w, &tas);
+        let mut s = slotted(&w, &tas);
         for (pattern, failures) in [(None, 0), (Some(""), 1), (None, 0)] {
-            s.set_bind(0, pattern.map(utf16).as_deref()).unwrap();
+            s.bind_value(0, pattern.map(utf16).as_deref());
             s.open().unwrap();
             let out = evaluate::<u8>(&mut s, &[texts.desc()], 2);
             assert_eq!(s.errors().len(), failures, "{name} {pattern:?}");
@@ -231,11 +232,10 @@ fn a_malformed_pattern_fails_the_execution() {
             // Java compiles the pattern before it looks at the replacement
             replace(string, Some(pattern), None, true, 100),
         ] {
-            let mut s = state(&w, &tas);
-            if s.set_bind(0, Some(&utf16(pattern))).is_ok() {
-                // the replacement is NULL, or the pattern of the last one was
-                s.set_bind(1, None).ok();
-            }
+            let mut s = slotted(&w, &tas);
+            // the replacement is NULL, or the pattern of the last one was
+            s.bind_value(0, Some(&utf16(pattern)));
+            s.bind_value(1, None);
             s.open().unwrap();
             let [error] = s.errors() else {
                 panic!("{:?}", s.errors())
@@ -284,10 +284,10 @@ fn replacements_put_groups_and_literals_together() {
             for is_bind in [false, true] {
                 let types = (ty, SqlType::STRING);
                 let w = replace(types, Some(pattern), Some(replacement), is_bind, 1_000);
-                let mut s = state(&w, &tas);
+                let mut s = slotted(&w, &tas);
                 if is_bind {
-                    s.set_bind(0, Some(&utf16(pattern))).unwrap();
-                    s.set_bind(1, Some(&utf16(replacement))).unwrap();
+                    s.bind_value(0, Some(&utf16(pattern)));
+                    s.bind_value(1, Some(&utf16(replacement)));
                 }
                 s.open().unwrap();
                 let column = column(&texts, ty);
@@ -399,7 +399,7 @@ fn a_result_may_pass_its_limit_with_the_last_match_alone() {
 }
 
 #[test]
-fn a_match_without_an_end_fails_its_row() {
+fn a_match_without_an_end_ends_the_batch() {
     let tas = TestAllocatorState::new();
     let hostile = "a".repeat(40);
     // each a doubles the ways to match
@@ -409,14 +409,14 @@ fn a_match_without_an_end_fails_its_row() {
         let texts = column(&texts, ty);
         let mut s = state(&matches("MATCH", ty, Some(pattern), false), &tas);
         s.open().unwrap();
-        // the rows after it still have the steps they come with, and the next
-        // batch has a new budget
+        // each text has steps of its own
         for _ in 0..2 {
             let out = evaluate::<u8>(&mut s, &[texts.desc()], 4);
             assert_eq!(s.errors().len(), 1);
             let error = s.errors()[0];
             assert_eq!((error.row, error.kind), (1, ErrorKind::RegexSteps as u16));
-            assert_eq!(out, [[1, 0, 0, 1]]);
+            assert_eq!(s.values().completed_rows(4), 1);
+            assert_eq!(out[0][0], 1);
         }
         let types = (ty, SqlType::STRING);
         let mut s = state(&replace(types, Some(pattern), Some("x"), false, 100), &tas);
@@ -519,5 +519,95 @@ fn a_text_that_is_no_utf8_does_not_match() {
         assert!(s.errors().is_empty());
         let out = read(&s.outputs()[0], 2);
         assert!(out[0].is_none() && out[1].is_some(), "{pattern}");
+    }
+}
+
+/// What `^https?://(?:www\.)?([^/]+)/.*$` takes out of the bytes of a text, or all of them.
+fn host_of(text: &[u8]) -> &[u8] {
+    let is_line = |rest: &[u8]| {
+        let rest = rest
+            .strip_suffix(b"\r\n")
+            .or(rest.strip_suffix(b"\n"))
+            .or(rest.strip_suffix(b"\r"))
+            .unwrap_or(rest);
+        !rest.contains(&b'\n') && !rest.contains(&b'\r')
+    };
+    let end_of = |text: &[u8]| {
+        let end = text.iter().position(|&byte| byte == b'/')?;
+        (end > 0 && is_line(&text[end + 1..])).then_some(end)
+    };
+    let Some(rest) = text
+        .strip_prefix(b"https://")
+        .or(text.strip_prefix(b"http://"))
+    else {
+        return text;
+    };
+    [rest.strip_prefix(b"www."), Some(rest)]
+        .into_iter()
+        .flatten()
+        .find_map(|rest| Some(&rest[..end_of(rest)?]))
+        .unwrap_or(text)
+}
+
+#[test]
+fn a_host_is_what_a_plain_split_finds() {
+    const PARTS: [&[u8]; 20] = [
+        b"http://",
+        b"https://",
+        b"www.",
+        b"example.com",
+        b"/",
+        b"/",
+        b"/",
+        b"a",
+        b"a/path?with=a%20query&and=more#than-32-bytes",
+        b"\n",
+        b"\r",
+        b"\r\n",
+        b" ",
+        b"\0",
+        b"\x0B",
+        "\u{e9}".as_bytes(),
+        "\u{85}".as_bytes(),
+        "\u{2028}".as_bytes(),
+        "\u{1F600}".as_bytes(),
+        b"\xFF",
+    ];
+    assert_eq!(host_of(b"http://www.a.b/c"), b"a.b");
+    assert_eq!(host_of(b"https://www./c"), b"www.");
+    assert_eq!(host_of(b"https:///c"), b"https:///c");
+    let tas = TestAllocatorState::new();
+    let mut random = StdRng::seed_from_u64(crate::kernel::test_seed());
+    let mut texts: Vec<Bytes> = vec![None, Some(Vec::new())];
+    while texts.len() < 3_000 {
+        let mut text = PARTS[random.random_range(0..2)].to_vec();
+        for _ in 0..random.random_range(0..7) {
+            text.extend(PARTS[random.random_range(2..PARTS.len())]);
+        }
+        match random.random_range(0..10) {
+            0 => texts.push(None),
+            1 => texts.push(Some(text[random.random_range(0..=text.len())..].to_vec())),
+            _ => texts.push(Some(text)),
+        }
+    }
+    let expected: Vec<Bytes> = texts
+        .iter()
+        .map(|text| text.as_deref().map(|text| host_of(text).to_vec()))
+        .collect();
+    let types = (SqlType::VARCHAR, SqlType::VARCHAR);
+    let pattern = r"^https?://(?:www\.)?([^/]+)/.*$";
+    let w = replace(types, Some(pattern), Some("$1"), false, 1 << 20);
+    for column in [Column::varchar(&texts), Column::slices(&texts)] {
+        for tier in tiers() {
+            let mut s = state_on(&w, tier, &tas);
+            s.open().unwrap();
+            // SAFETY: the column outlives the evaluation.
+            unsafe { s.evaluate(&[column.desc()], texts.len()) }.unwrap();
+            assert!(s.errors().is_empty());
+            let out = read(&s.outputs()[0], texts.len());
+            for (row, (out, expected)) in out.iter().zip(&expected).enumerate() {
+                assert_eq!(out, expected, "{:?} on {}", texts[row], tier.isa().name());
+            }
+        }
     }
 }

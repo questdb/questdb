@@ -79,14 +79,14 @@ fn a_bind_variable_prepares_when_the_state_opens() {
         let (a, b) = (w.bind(0, SqlType::INT), w.int(1));
         w.call("ADD_INT", SqlType::INT, &[a, b])
     });
-    let mut s = state(&w, &tas);
+    let mut s = slotted(&w, &tas);
     assert_eq!(is_prepared(s.program()), [false]);
     let ints = [12];
     let columns = [fixed(SqlType::INT, &ints)];
     let not_open = |s: &mut State| {
         // SAFETY: the column outlives the evaluation.
         let error = unsafe { s.evaluate(&columns, 1) }.unwrap_err();
-        assert!(error.message().contains("its state is not open"));
+        assert!(error.message().contains("the state is not open"));
     };
     not_open(&mut s);
     // opening needs the value
@@ -94,14 +94,14 @@ fn a_bind_variable_prepares_when_the_state_opens() {
         s.open().unwrap_err().message(),
         "slot 0 has received no value"
     );
-    s.set_bind(0, Some(&2i32.to_le_bytes())).unwrap();
+    s.bind_value(0, Some(&2i32.to_le_bytes()));
     s.open().unwrap();
     assert_eq!(evaluate::<i32>(&mut s, &columns, 1), [[4_001]]);
     // opening again without a new value keeps the kernel and its scratch
     s.open().unwrap();
     assert_eq!(evaluate::<i32>(&mut s, &columns, 1), [[4_002]]);
     // a new value needs a new kernel, whose scratch starts over
-    s.set_bind(0, Some(&5i32.to_le_bytes())).unwrap();
+    s.bind_value(0, Some(&5i32.to_le_bytes()));
     not_open(&mut s);
     s.open().unwrap();
     assert_eq!(evaluate::<i32>(&mut s, &columns, 1), [[2_001]]);
@@ -119,17 +119,17 @@ fn an_invalid_setup_is_an_error_of_the_open_state() {
         ..CellError::default()
     };
     // of a constant too: parsing the program raises no error of the query
-    let mut s = state(&probe(|w| w.int(0)), &tas);
+    let mut s = slotted(&probe(|w| w.int(0)), &tas);
     for _ in 0..2 {
         s.open().unwrap();
         assert_eq!(s.errors(), [failure]);
     }
-    let mut s = state(&probe(|w| w.bind(0, SqlType::INT)), &tas);
-    s.set_bind(0, Some(&0i32.to_le_bytes())).unwrap();
+    let mut s = slotted(&probe(|w| w.bind(0, SqlType::INT)), &tas);
+    s.bind_value(0, Some(&0i32.to_le_bytes()));
     s.open().unwrap();
     assert_eq!(s.errors(), [failure]);
     // another value of the slot opens the state
-    s.set_bind(0, Some(&1i32.to_le_bytes())).unwrap();
+    s.bind_value(0, Some(&1i32.to_le_bytes()));
     s.open().unwrap();
     assert!(s.errors().is_empty());
     let ints = [3];
@@ -141,7 +141,7 @@ fn an_invalid_setup_is_an_error_of_the_open_state() {
         let c = w.constant(SqlType::CHAR, &[b'x', 0]);
         w.call("CAST", SqlType::INT, &[c])
     });
-    let mut s = state(&w, &tas);
+    let mut s = slotted(&w, &tas);
     s.open().unwrap();
     assert_eq!(s.errors().len(), 1);
     assert_eq!(s.errors()[0].kind, ErrorKind::InconvertibleChar as u16);
@@ -225,17 +225,15 @@ fn in_finds_the_constants_and_the_values_of_the_execution() {
     let key = w.column(0, SqlType::LONG);
     let nothing = w.call("IN_LONG", SqlType::BOOLEAN, &[key]);
     w.root(nothing);
-    let mut s = state(&w, &tas);
+    let mut s = slotted(&w, &tas);
     assert_eq!(is_prepared(s.program()), [true, false]);
 
     let keys = [-7i64, 300, 5, 1 << 40, LONG_NULL, 0, 42, 43, 44];
     let columns = [fixed(SqlType::LONG, &keys)];
     let mut check = |bind: Option<i32>, list: &[i64], expected: [u8; 9]| {
         let bind = bind.map(i32::to_le_bytes);
-        s.set_bind(0, bind.as_ref().map(|bytes| &bytes[..]))
-            .unwrap();
-        // SAFETY: the list outlives the call.
-        unsafe { s.set_bind_list(1, &fixed(SqlType::LONG, list), list.len()) }.unwrap();
+        s.bind_value(0, bind.as_ref().map(|bytes| &bytes[..]));
+        s.bind_list(1, fixed(SqlType::LONG, list), list.len());
         s.open().unwrap();
         assert_eq!(
             evaluate::<u8>(&mut s, &columns, 9),
@@ -253,6 +251,88 @@ fn in_finds_the_constants_and_the_values_of_the_execution() {
     let varying = w.call("IN_LONG", SqlType::BOOLEAN, &args);
     w.root(varying);
     assert!(parse_error(&w, &tas).contains("unsupported operation [name=IN_LONG"));
+}
+
+/// Lists of every loop, over keys of every integer type. A LONG that is no INT
+/// equals no key of a narrower type, and the NULL of both types is one value.
+#[test]
+fn integers_find_their_place_in_lists_of_every_length() {
+    fn check<T: Copy + Into<i64>>(ty: SqlType, keys: &[T], null: i64) {
+        let tas = TestAllocatorState::new();
+        let widened = |key: T| match key.into() {
+            key if key == null => LONG_NULL,
+            key => key,
+        };
+        // a list repeats values, and holds others that no key has
+        let others = [null, i64::MAX, 1 << 32, -(1 << 40), i64::from(i32::MIN) + 1];
+        for len in [1, 3, 4, 5, 8, 9, 16, 17, 40] {
+            let list: Vec<i64> = (0..len)
+                .map(|at| match at % 3 {
+                    0 => widened(keys[at * 5 % keys.len()]),
+                    1 => others[at % others.len()],
+                    _ => at as i64 / 4,
+                })
+                .collect();
+            let mut w = Writer::default();
+            let mut args = vec![w.column(0, ty)];
+            args.extend(list.iter().map(|&element| w.long(element)));
+            let is_in = w.call("IN_LONG", SqlType::BOOLEAN, &args);
+            w.root(is_in);
+            // the values of a SWITCH have the type of its key
+            let size = std::mem::size_of::<T>();
+            let whens: Vec<i64> = (0..len)
+                .map(|at| keys[at * 7 % keys.len()].into())
+                .collect();
+            let mut args = vec![w.column(0, ty)];
+            args.extend(
+                whens
+                    .iter()
+                    .map(|when| w.constant(ty, &when.to_le_bytes()[..size])),
+            );
+            let index = w.call("SWITCH_KEY", SqlType::INT, &args);
+            w.root(index);
+            let mut s = state(&w, &tas);
+            s.open().unwrap();
+            // SAFETY: the keys outlive the evaluation.
+            unsafe { s.evaluate(&[fixed(ty, keys)], keys.len()) }.unwrap();
+            let is_in: Vec<u8> = values(&s.outputs()[0], keys.len());
+            let index: Vec<i32> = values(&s.outputs()[1], keys.len());
+            for (row, &key) in keys.iter().enumerate() {
+                let expected = list.contains(&widened(key));
+                assert_eq!(is_in[row] == 1, expected, "{} in {list:?}", key.into());
+                let expected = whens.iter().position(|&when| when == key.into());
+                let expected = expected.map_or(-1, |at| at as i32);
+                assert_eq!(index[row], expected, "{} of {whens:?}", key.into());
+            }
+        }
+    }
+    let no_null = i64::from(i32::MIN) - 1;
+    check(
+        SqlType::BYTE,
+        &[0i8, 1, -1, 3, i8::MIN, i8::MAX, 9, 2, 7, 5, 11],
+        no_null,
+    );
+    check(
+        SqlType::SHORT,
+        &[0i16, 1, -1, 3, i16::MIN, i16::MAX, 9, 2, 7, 5, 11],
+        no_null,
+    );
+    let ints = [0, 1, i32::MIN, i32::MIN + 1, i32::MAX, 2, -1, 9, 4, 6, 12];
+    check(SqlType::INT, &ints, i64::from(i32::MIN));
+    let longs = [
+        0,
+        1,
+        LONG_NULL,
+        LONG_NULL + 1,
+        i64::MAX,
+        1 << 32,
+        -1,
+        9,
+        2,
+        4,
+        8,
+    ];
+    check(SqlType::LONG, &longs, LONG_NULL);
 }
 
 #[test]
@@ -300,12 +380,9 @@ fn in_finds_texts_of_every_length() {
             args.push(w.bind_list(0, ty));
             let is_in = w.call(name, SqlType::BOOLEAN, &args);
             w.root(is_in);
-            let mut s = state(&w, &tas);
-            {
-                let list_column = column(list);
-                // SAFETY: the list outlives the call, and no longer.
-                unsafe { s.set_bind_list(0, &list_column.desc(), list.len()) }.unwrap();
-            }
+            let mut s = slotted(&w, &tas);
+            let list_column = column(list);
+            s.bind_list(0, list_column.desc(), list.len());
             s.open().unwrap();
             let keys = column(&encoded);
             let expected: Vec<u8> = encoded
@@ -378,5 +455,73 @@ fn a_list_of_constants_checks_its_size() {
         w.root(root);
         let error = parse(&w, &tas).err().unwrap().to_string();
         assert!(error.contains("constants of"), "{error}");
+    }
+}
+
+/// When `prepared::prepare` returns early (either on a cell error in a later setup argument or
+/// on OOM), every earlier list vector aliased to a temporary `OwnedVector` must be cleared
+/// before `lists` is dropped so no dangling pointer survives in `Registers::vectors`.
+#[test]
+fn prepare_clears_aliased_list_vectors_on_early_exit() {
+    use crate::kernel::error::KernelErrorKind;
+
+    // 1. Setup arg 2 fails with a cell error (`InconvertibleChar`) after setup arg 1 (`BIND_LIST`).
+    {
+        let tas = TestAllocatorState::new();
+        let mut w = Writer::default();
+        let key = w.column(0, SqlType::LONG);
+        let list = w.bind_list(0, SqlType::LONG);
+        let bad_char = w.constant(SqlType::CHAR, &[b'x', 0]);
+        let bad_long = w.call("CAST", SqlType::LONG, &[bad_char]);
+        let root = w.call("IN_LONG", SqlType::BOOLEAN, &[key, list, bad_long]);
+        w.root(root);
+
+        let mut s = slotted(&w, &tas);
+        let items = [10i64, 20, 30];
+        s.bind_list(0, fixed(SqlType::LONG, &items), items.len());
+        s.open().unwrap();
+        assert_eq!(s.errors().len(), 1);
+        assert_eq!(s.errors()[0].kind, ErrorKind::InconvertibleChar as u16);
+        // The list vector must have been cleared before the temporary `OwnedVector` dropped.
+        assert_eq!(s.vector(list).rows(), 0);
+        assert!(s.vector(list).bytes().is_empty());
+    }
+
+    // 2. Setup arg 2 (`BIND_LIST`) hits OOM after setup arg 1 (`BIND_LIST`) succeeded.
+    {
+        let tas = TestAllocatorState::new().with_memory_tracker();
+        let mut w = Writer::default();
+        let key = w.column(0, SqlType::LONG);
+        let list0 = w.bind_list(0, SqlType::LONG);
+        let list1 = w.bind_list(1, SqlType::LONG);
+        let root = w.call("IN_LONG", SqlType::BOOLEAN, &[key, list0, list1]);
+        w.root(root);
+
+        let mut s = slotted(&w, &tas);
+        let small = [1i64, 2, 3];
+        let huge = vec![42i64; 10_000];
+        s.bind_list(0, fixed(SqlType::LONG, &small), small.len());
+        s.bind_list(1, fixed(SqlType::LONG, &huge), huge.len());
+
+        // Allow list0 (24 bytes + AcVec metadata) to succeed while forcing list1 (80_000 bytes) to OOM.
+        tas.set_tracker_limit(tas.tracker_used() + 4_096);
+        let err = s.open().unwrap_err();
+        assert!(
+            matches!(err.kind(), KernelErrorKind::OutOfMemory(_)),
+            "{err:?}"
+        );
+        assert_eq!(s.vector(list0).rows(), 0);
+        assert!(s.vector(list0).bytes().is_empty());
+
+        // Lift limit and confirm clean recovery on the same state.
+        tas.set_tracker_limit(usize::MAX);
+        s.open().unwrap();
+        let keys = [1i64, 42, 99];
+        assert_eq!(
+            evaluate::<u8>(&mut s, &[fixed(SqlType::LONG, &keys)], 3),
+            [[1, 1, 0]]
+        );
+        drop(s);
+        assert_eq!(tas.rss_mem_used(), 0);
     }
 }

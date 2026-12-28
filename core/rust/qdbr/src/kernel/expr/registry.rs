@@ -34,7 +34,7 @@
 //! - `COLUMN`: the input column of immediate 0, in the instruction's type;
 //! - `CONSTANT`: the value at pool offset immediate 0, immediate 1 bytes
 //!   long; a length of -1 is the NULL of a type whose values vary in size;
-//! - `BIND`: the value of slot immediate 0, which the state receives when the
+//! - `BIND`: the value of slot immediate 0, which Java gives the state when the
 //!   execution opens, see [`crate::kernel::expr::slots`];
 //! - `BIND_LIST`: the values of slot immediate 0, in the instruction's type,
 //!   which only the setup of a prepared kernel reads, see
@@ -61,6 +61,7 @@
 
 use crate::allocator::AcVec;
 use crate::kernel::error::{KernelError, KernelResult};
+use crate::kernel::expr::arena::{Arena, Texts};
 use crate::kernel::expr::errors::Failures;
 use crate::kernel::expr::ops;
 use crate::kernel::expr::prepared::Preparer;
@@ -71,10 +72,6 @@ use crate::kernel::expr::vector::{Sel, Vector, MAX_WIDTH};
 use crate::kernel::expr::view::View;
 use crate::kernel::simd::Tier;
 use std::ops::Range;
-
-/// The most slots a program reads: as many as it holds instructions, so that
-/// a slot number sizes no table a program could not fill.
-pub const MAX_SLOTS: usize = u16::MAX as usize;
 
 /// What a kernel evaluates against: the rows of the batch, the rows its
 /// readers need, the failures of the current root, and its instruction's
@@ -92,9 +89,37 @@ pub struct Cx<'a> {
     pub ty: SqlType,
     pub imms: &'a [i64],
     pub services: Services<'a>,
+    /// Where the texts go that the kernels compute, unless none of them does, see
+    /// [`text_arena`].
+    pub texts: Option<&'a mut Texts>,
+}
+
+/// The arena for the texts that a kernel computes, of the `texts` of its [`Cx`].
+#[inline(always)]
+pub fn text_arena<'a>(texts: &'a mut Option<&mut Texts>) -> KernelResult<&'a mut Arena> {
+    match texts {
+        Some(texts) => texts.current(),
+        None => Err(KernelError::invalid("no arena for the texts of a kernel")),
+    }
 }
 
 impl Cx<'_> {
+    /// The arena for the texts that a kernel computes, and all else, for one that reads its
+    /// operands while it writes them.
+    pub fn split(&mut self) -> KernelResult<(Cx<'_>, &mut Arena)> {
+        let operands = Cx {
+            tier: self.tier,
+            rows: self.rows,
+            sel: self.sel,
+            failures: &mut *self.failures,
+            ty: self.ty,
+            imms: self.imms,
+            services: self.services,
+            texts: None,
+        };
+        Ok((operands, text_arena(&mut self.texts)?))
+    }
+
     /// The type of the value a conversion converts, which it names in its
     /// errors: SYMBOL for the text of a symbol.
     pub fn source_type(&self) -> KernelResult<SqlType> {
@@ -125,6 +150,15 @@ impl<'a> Args<'a> {
             vectors,
             instrs: program.instrs(),
             indexes: program.args(instr),
+        }
+    }
+
+    /// The argument `vector` of an instruction with one, `instr`.
+    pub fn one(vector: &'a Vector, instr: &'a Instr) -> Self {
+        Self {
+            vectors: std::slice::from_ref(vector),
+            instrs: std::slice::from_ref(instr),
+            indexes: &[0],
         }
     }
 
@@ -166,24 +200,64 @@ pub type KernelFn = fn(&mut Cx<'_>, &Args<'_>, &mut Vector) -> KernelResult<()>;
 /// A kernel: computes an instruction's vector from its arguments' vectors.
 #[derive(Copy, Clone)]
 pub struct Kernel {
-    pub name: &'static str,
     pub run: KernelFn,
     /// Whether a row can fail, so that the kernel must compute only the
     /// rows of its selection.
     pub can_fail: bool,
-    /// Whether a value takes a few vector instructions, less than choosing
-    /// the rows to compute, see [`Instr::work`](super::program::Instr::work).
-    pub is_light: bool,
+    /// How many light kernels take as long: a light one computes a value in a few
+    /// vector instructions, less than it takes to choose the rows to compute, see
+    /// [`Instr::work`](super::program::Instr::work).
+    pub work: u16,
+    pub role: Role,
+    /// Whether the kernel reads decimals as [`Operand`](super::ops::decimal)s, which can be
+    /// compact, see [`Vector::try_compact`].
+    pub takes_compact: bool,
+}
+
+/// What a program that reads a kernel's values can do without them.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Role {
+    /// Nothing.
+    Any,
+    /// The kernel computes a decimal and stores it in the storage of the instruction's
+    /// type, whichever holds it, so that a reader that wants the decimal in a wider one
+    /// need not convert it.
+    AnyStorage,
+    /// The kernel is the NOT of a BOOLEAN, whose operand a reader can test instead.
+    Negation,
+    /// The kernel decodes a VARCHAR to a STRING, NULL when it is no UTF-8, which some
+    /// readers can compare in its own encoding.
+    Decoding,
 }
 
 impl Kernel {
-    pub const fn new(name: &'static str, run: KernelFn, can_fail: bool) -> Self {
-        Self { name, run, can_fail, is_light: false }
+    pub const fn new(run: KernelFn, can_fail: bool) -> Self {
+        Self {
+            run,
+            can_fail,
+            work: HEAVY,
+            role: Role::Any,
+            takes_compact: false,
+        }
     }
 
     /// The kernel, whose values take a few vector instructions each.
     pub const fn light(self) -> Self {
-        Self { is_light: true, ..self }
+        self.of_work(1)
+    }
+
+    /// The kernel, which takes as long as `work` light ones.
+    pub const fn of_work(self, work: u16) -> Self {
+        Self { work, ..self }
+    }
+
+    pub const fn of_role(self, role: Role) -> Self {
+        Self { role, ..self }
+    }
+
+    /// The kernel, which takes compact decimals.
+    pub const fn taking_compact(self) -> Self {
+        Self { takes_compact: true, ..self }
     }
 }
 
@@ -232,9 +306,10 @@ pub type KeepFn = fn(
 pub enum Op {
     /// An input column of the batch.
     Column { index: u32 },
-    /// A fixed-width constant of the program's pool. A constant whose size
-    /// varies is [`Op::Fixed`], a view into the pool.
-    Constant { offset: u32 },
+    /// The constant of the program in this place, see [`Program::constant`]: one of
+    /// the query, or the value of an operation that evaluates none of its arguments in
+    /// Java. One whose size varies is a view into the program's pool.
+    Constant { at: u32 },
     /// Many constants of the program's pool, one after another, which only the
     /// setup of a prepared kernel reads.
     ConstantList {
@@ -274,15 +349,9 @@ pub enum Op {
     /// CASE WHEN c THEN v ... ELSE e END: each condition evaluates on the
     /// rows no earlier condition kept, each value on the rows its condition
     /// kept, and the else value, or NULL, on the rest.
-    Case {
-        has_else: bool,
-        null: [u8; MAX_WIDTH],
-    },
+    Case { has_else: bool },
     /// The value of the argument the first one, an INT, names, see `CHOOSE`.
-    Choose {
-        has_else: bool,
-        null: [u8; MAX_WIDTH],
-    },
+    Choose { has_else: bool },
     /// The value of the second argument, once the first has one, see `LET`.
     Let,
     /// The value of its argument, which the [`Op::Let`] around it evaluated.
@@ -296,17 +365,16 @@ pub enum Op {
     /// both.
     Through(Conversion),
     /// The first value present at a row, see [`crate::kernel::expr::eval`].
-    Coalesce { null: [u8; MAX_WIDTH] },
+    Coalesce,
     /// A kernel whose operands evaluate last to first, as Java's
     /// function reads them; the kernel receives them in order.
     Reversed(Kernel),
     /// A kernel whose operands evaluate in stages, each on the rows the
     /// stages before leave open.
-    Staged { kernel: Kernel, staging: Staging },
-    /// A value of the instruction's type that reads no operand: a constant
-    /// whose size varies, or an operation that evaluates none of its
-    /// arguments in Java.
-    Fixed { value: [u8; MAX_WIDTH] },
+    Staged {
+        kernel: Kernel,
+        staging: &'static Staging,
+    },
 }
 
 impl Op {
@@ -328,13 +396,21 @@ impl Op {
             | Op::And
             | Op::Or
             | Op::Case { .. }
-            | Op::Coalesce { .. }
+            | Op::Coalesce
             | Op::Choose { .. }
             | Op::Let
             | Op::Ref
             | Op::Forward
-            | Op::Through(_)
-            | Op::Fixed { .. } => false,
+            | Op::Through(_) => false,
+        }
+    }
+
+    /// Whether evaluating the instruction itself can fail on a row's value,
+    /// excluding pure symbol dictionary interning, which never fails on row data.
+    pub fn can_fail_row(&self) -> bool {
+        match self {
+            Op::Prepared(preparer) => preparer.can_fail && !preparer.is_interning,
+            _ => self.can_fail(),
         }
     }
 
@@ -342,11 +418,37 @@ impl Op {
     /// operands, see [`Instr::work`](super::program::Instr::work).
     pub fn work(&self, count: usize) -> u16 {
         match self {
-            Op::Column { .. } | Op::Constant { .. } | Op::Bind { .. } | Op::Fixed { .. } => 0,
-            Op::Kernel(kernel) if kernel.is_light => 1,
+            Op::Column { .. } | Op::Constant { .. } | Op::Bind { .. } => 0,
+            Op::Kernel(kernel) | Op::Guarded { kernel, .. } => kernel.work,
             Op::And | Op::Or => 1,
-            Op::Case { .. } | Op::Coalesce { .. } => count as u16,
+            Op::Case { .. } | Op::Coalesce => count as u16,
             _ => HEAVY,
+        }
+    }
+
+    /// Whether a kernel computes the instruction, which may read its immediates.
+    pub fn reads_imms(&self) -> bool {
+        match self {
+            Op::Kernel(_)
+            | Op::Reversed(_)
+            | Op::Guarded { .. }
+            | Op::Staged { .. }
+            | Op::Prepared(_)
+            | Op::Ordered(_) => true,
+            Op::Column { .. }
+            | Op::Constant { .. }
+            | Op::ConstantList { .. }
+            | Op::Bind { .. }
+            | Op::BindList { .. }
+            | Op::And
+            | Op::Or
+            | Op::Case { .. }
+            | Op::Choose { .. }
+            | Op::Coalesce
+            | Op::Let
+            | Op::Ref
+            | Op::Forward
+            | Op::Through(_) => false,
         }
     }
 
@@ -368,6 +470,83 @@ impl Op {
     pub fn is_setup(&self, index: usize) -> bool {
         self.preparer()
             .is_some_and(|preparer| preparer.setup.contains(index))
+    }
+
+    /// The argument, a column, that the kernel reads from the batch itself, so that no batch
+    /// evaluates it either.
+    pub fn column(&self) -> Option<usize> {
+        self.preparer()?.column.map(|index| index as usize)
+    }
+
+    /// Whether the value of the instruction, one of `count` arguments, is that of its
+    /// argument `index` at some rows, as it chooses between them.
+    pub fn is_choice(&self, index: usize, count: usize) -> bool {
+        match self {
+            Op::Coalesce | Op::Ref => true,
+            Op::Choose { .. } | Op::Let => index > 0,
+            // the values follow their conditions, but for the last one, which may have none
+            Op::Case { has_else, .. } => index % 2 == 1 || *has_else && index + 1 == count,
+            _ => false,
+        }
+    }
+
+    /// The arguments that a batch evaluates before it computes the instruction, one of
+    /// `count` arguments, by index and in the order in which it evaluates them.
+    pub fn operands(&self, count: usize) -> Operands {
+        let count = match self {
+            // the LET of the value evaluated it
+            Op::Ref => 0,
+            _ => count,
+        };
+        Operands { op: *self, count, next: 0, stage: Some(0) }
+    }
+}
+
+/// See [`Op::operands`].
+#[derive(Clone)]
+pub struct Operands {
+    op: Op,
+    count: usize,
+    /// The place of the next operand, in its stage for an [`Op::Staged`].
+    next: usize,
+    /// The stage of an [`Op::Staged`], none after the last.
+    stage: Option<usize>,
+}
+
+impl Iterator for Operands {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<usize> {
+        if let Op::Staged { staging, .. } = self.op {
+            let operand = |stage, at| (staging.operand)(stage, at).filter(|&arg| arg < self.count);
+            let stage = self.stage?;
+            if let Some(arg) = operand(stage, self.next) {
+                self.next += 1;
+                return Some(arg);
+            }
+            // a stage without an operand ends them
+            self.stage = (self.next > 0).then_some(stage + 1);
+            self.next = 1;
+            let arg = self.stage.and_then(|stage| operand(stage, 0));
+            if arg.is_none() {
+                self.stage = None;
+            }
+            return arg;
+        }
+        while self.next < self.count {
+            let place = self.next;
+            self.next += 1;
+            let arg = match self.op {
+                Op::Reversed(_) => self.count - 1 - place,
+                Op::Guarded { first, .. } if place == 0 => first as usize,
+                Op::Guarded { first, .. } if place <= first as usize => place - 1,
+                _ => place,
+            };
+            if !self.op.is_setup(arg) && self.op.column() != Some(arg) {
+                return Some(arg);
+            }
+        }
+        None
     }
 }
 
@@ -403,6 +582,9 @@ pub enum Mode {
     /// comparison's operand does, but once, as the expression opens, so that a
     /// value the other precision cannot hold fails the query.
     CompareOnce,
+    /// The reader compares the VARCHAR that the argument decodes, see [`Role::Decoding`],
+    /// and no conversion computes anything.
+    Encoded,
 }
 
 impl Mode {
@@ -443,12 +625,12 @@ pub fn resolve(
         "BIND" => {
             no_args(raw)?;
             vector_width(raw)?;
-            Ok(Op::Bind { slot: slot(raw)? })
+            Ok(Op::Bind { slot: imm_u32(raw, 0, "slot")? })
         }
         "BIND_LIST" => {
             no_args(raw)?;
             vector_width(raw)?;
-            Ok(Op::BindList { slot: slot(raw)? })
+            Ok(Op::BindList { slot: imm_u32(raw, 0, "slot")? })
         }
         "LET" => match raw.args.len() {
             2 if cx.arg_type(raw, 1)? == raw.ty => Ok(Op::Let),
@@ -469,9 +651,9 @@ fn constant(raw: &RawInstr, cx: &Context) -> KernelResult<Op> {
     no_args(raw)?;
     let is_variable = raw.ty.is_variable();
     if is_variable && raw.imms.get(1) == Some(&-1) {
-        return Ok(Op::Fixed { value: View::NULL.to_value_bytes() });
+        return cx.fixed(View::NULL.to_value_bytes());
     }
-    let offset = imm_u32(raw, 0, "constant offset")?;
+    let offset = imm_u32(raw, 0, "constant offset")? as usize;
     let length = imm_u32(raw, 1, "constant length")? as usize;
     let width = vector_width(raw)?;
     if !is_variable && length != width {
@@ -480,22 +662,25 @@ fn constant(raw: &RawInstr, cx: &Context) -> KernelResult<Op> {
             raw.ty
         )));
     }
-    let value = (offset as usize)
+    let bytes = offset
         .checked_add(length)
-        .and_then(|end| cx.pool().get(offset as usize..end))
+        .and_then(|end| cx.pool().get(offset..end))
         .ok_or_else(|| {
             KernelError::invalid(format!(
                 "constant out of the pool [offset={offset}, length={length}, pool={}]",
                 cx.pool().len()
             ))
         })?;
-    Ok(if is_variable {
+    cx.fixed(if is_variable {
         // the pool lives as long as the program, which never moves it
-        Op::Fixed {
-            value: View::of_bytes(raw.ty, value)?.to_value_bytes(),
-        }
+        View::of_bytes(raw.ty, bytes)?.to_value_bytes()
     } else {
-        Op::Constant { offset }
+        let mut value = [0; MAX_WIDTH];
+        value
+            .get_mut(..length)
+            .ok_or_else(|| KernelError::invalid(format!("no value is {length} bytes wide")))?
+            .copy_from_slice(bytes);
+        value
     })
 }
 
@@ -513,17 +698,6 @@ fn constant_list(raw: &RawInstr, cx: &Context) -> KernelResult<Op> {
         )));
     }
     Ok(Op::ConstantList { offset, length, count })
-}
-
-/// The slot a `BIND` or a `BIND_LIST` reads.
-fn slot(raw: &RawInstr) -> KernelResult<u32> {
-    let slot = imm_u32(raw, 0, "slot")?;
-    if slot as usize >= MAX_SLOTS {
-        return Err(KernelError::invalid(format!(
-            "slot {slot} exceeds the {MAX_SLOTS} slots of a program"
-        )));
-    }
-    Ok(slot)
 }
 
 /// The instruction that converts a value of `source` as `conversion` asks.

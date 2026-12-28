@@ -28,7 +28,7 @@
 use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::error::KernelResult;
 use crate::kernel::expr::errors::Fault;
-use crate::kernel::expr::ops::blocks::{self, equal, is_null, Cell, Lanes64, Words};
+use crate::kernel::expr::ops::blocks::{self, each_word, equal, is_null, Cell, Lanes64, Words};
 use crate::kernel::expr::ops::kernels::{boolean, splat, LANES, V};
 use crate::kernel::expr::ops::text::number::inconvertible_text;
 use crate::kernel::expr::ops::text::text_arg;
@@ -42,6 +42,7 @@ use crate::kernel::expr::types::{nulls, tag, SqlType};
 use crate::kernel::expr::vector::{PerRow, Vector};
 use crate::kernel::expr::view::{Utf16, Utf8, View};
 use std::simd::cmp::{SimdPartialEq, SimdPartialOrd};
+use std::simd::num::SimdInt;
 use std::simd::{Mask, Select};
 
 pub(in crate::kernel::expr::ops) const FAMILY: Family = Family::new(resolve);
@@ -76,7 +77,7 @@ fn resolve(
     for index in 0..count {
         convert_arg(raw, cx, index, ty, Mode::Implicit, conversions)?;
     }
-    Ok(Some(Op::Kernel(Kernel::new("WORDS", run, false))))
+    Ok(Some(Op::Kernel(Kernel::new(run, false))))
 }
 
 fn eq_uuid_text(
@@ -104,7 +105,7 @@ fn eq_uuid_text(
         (false, false) => eq_uuid::<Utf16, false>,
         (false, true) => eq_uuid::<Utf16, true>,
     };
-    Ok(Some(Op::Kernel(Kernel::new("EQ_UUID_STR", run, false))))
+    Ok(Some(Op::Kernel(Kernel::new(run, false))))
 }
 
 fn eq_long256_text(
@@ -120,12 +121,10 @@ fn eq_long256_text(
     if !text_arg(raw, cx, 1, SqlType::STRING, conversions)? {
         return Ok(None);
     }
-    Ok(Some(Op::Prepared(Preparer {
-        name: "EQ_LONG256_STR",
-        prepare: prepare_long256,
-        setup: SetupArgs::at(1),
-        can_fail: false,
-    })))
+    Ok(Some(Op::Prepared(Preparer::new(
+        prepare_long256,
+        SetupArgs::at(1),
+    ))))
 }
 
 /// The BOOLEAN of a comparison, or of its complement.
@@ -178,15 +177,20 @@ fn add(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
         #[inline(always)]
         |[a, b]| {
             let is_null = is_null(a) | is_null(b);
-            let mut sum = [splat(0); 4];
-            let mut carry: V<u64> = splat(0);
-            for ((sum, a), b) in sum.iter_mut().zip(a).zip(b) {
-                let partial = a + b;
-                let total = partial + carry;
-                let overflows = partial.simd_lt(a) | total.simd_lt(partial);
-                carry = overflows.select(splat(1), splat(0));
-                *sum = is_null.select(splat(NULL), total);
-            }
+            let mut sum = a;
+            let mut carries = Lanes64::splat(false);
+            each_word::<4>(
+                #[inline(always)]
+                |word| {
+                    // the lowest word is the first
+                    let word = 3 - word;
+                    let partial = a[word] + b[word];
+                    // a mask is minus one in its lanes
+                    let total = partial - carries.to_simd().cast::<u64>();
+                    carries = partial.simd_lt(a[word]) | carries & partial.simd_eq(splat(u64::MAX));
+                    sum[word] = is_null.select(splat(NULL), total);
+                },
+            );
             sum
         },
     )

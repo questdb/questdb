@@ -95,6 +95,7 @@ public class ColumnNamedAndFilterTest extends AbstractCairoTest {
                         assertQuery("SELECT k FROM tb WHERE tb.\"and\" AND tb.k > 1")
                                 .noLeakCheck()
                                 .withPlanContaining(filterPlan)
+                                .withBatchPlanContaining("Table Scan", "filter: and AND k > 1")
                                 .returns("k\n3\n");
                         assertQuery("SELECT tb.k, tj.k k1 FROM tb RIGHT JOIN tj ON tb.k = tj.k WHERE tb.\"and\" ORDER BY tj.k")
                                 .noLeakCheck()
@@ -148,6 +149,7 @@ public class ColumnNamedAndFilterTest extends AbstractCairoTest {
             assertQuery("SELECT k FROM tb WHERE tb.ts >= '2024-01-02' AND tb.\"and\"")
                     .noLeakCheck()
                     .withPlanContaining("Interval forward scan on: tb")
+                    .withBatchPlanContaining("Interval Scan", "intervals: ts in [2024-01-02, +inf)", "filter: and")
                     .returns("k\n3\n");
             // an OR that is not only intervals stays in the filter whole
             assertQuery("SELECT k FROM tb WHERE tb.ts IN '2024-01-01' OR tb.\"and\"")
@@ -156,6 +158,7 @@ public class ColumnNamedAndFilterTest extends AbstractCairoTest {
             assertQuery("SELECT k FROM tb WHERE tb.s = 'b' AND tb.\"and\"")
                     .noLeakCheck()
                     .withPlanContaining("Index forward scan on: s")
+                    .withBatchPlanContaining("Frame Scan", "key filter: s = 'b'", "filter: and", "selectivity:")
                     .returns("k\n3\n");
 
             // the designated timestamp named "and"
@@ -164,10 +167,12 @@ public class ColumnNamedAndFilterTest extends AbstractCairoTest {
             assertQuery("SELECT k FROM tt WHERE tt.\"and\" IN '2024-01-02'")
                     .noLeakCheck()
                     .withPlanContaining("Interval forward scan on: tt")
+                    .withBatchPlanContaining("Interval Scan", "intervals: and in [2024-01-02, 2024-01-03)")
                     .returns("k\n2\n");
             assertQuery("SELECT k FROM tt WHERE tt.\"and\" > '2024-01-01' AND tt.k < 3")
                     .noLeakCheck()
                     .withPlanContaining("Interval forward scan on: tt")
+                    .withBatchPlanContaining("Interval Scan", "intervals: and in [2024-01-01T00:00:00.000001Z, +inf)", "filter: k < 3")
                     .returns("k\n2\n");
             assertQuery("SELECT k FROM tt WHERE tt.\"and\" IN '2024-01-02' OR tt.k = 3")
                     .noLeakCheck()
@@ -182,6 +187,7 @@ public class ColumnNamedAndFilterTest extends AbstractCairoTest {
             assertQuery("SELECT k FROM ts WHERE ts.\"and\" = 'x'")
                     .noLeakCheck()
                     .withPlanContaining("Index forward scan on: and")
+                    .withBatchPlanContaining("Frame Scan", "filter: and = 'x'", "selectivity:")
                     .returns("k\n1\n3\n");
             assertQuery("SELECT k FROM ts WHERE ts.\"and\" IN ('x', 'y') AND ts.k > 1")
                     .noLeakCheck()

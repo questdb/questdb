@@ -24,13 +24,14 @@
 
 package io.questdb.griffin.batch;
 
+import io.questdb.griffin.batch.scan.ScanAccess;
+import io.questdb.griffin.batch.join.RuntimeFilter;
+import io.questdb.griffin.batch.scan.TableScan;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
-import io.questdb.griffin.QueryPendingException;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.std.IntHashSet;
-import io.questdb.std.IntList;
+import io.questdb.std.MemoryTracker;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
 
@@ -44,11 +45,13 @@ import java.util.function.Consumer;
 public final class BatchPipeline extends StageChain implements BatchSource {
     private final Consumer<BatchView> batchReceiver = batch -> received = batch;
     // the access of each stage after the first to the scan of its input, made as the stage first asks for it
-    private final ObjList<StageAccess> stageAccesses = new ObjList<>();
+    private final ObjList<StageAccess> stageAccesses = new ObjList<>(0);
     // what the stages declare together
     private final ChainTraits traits;
     // the access of the consumer of the pipeline as a source to the scan of its rows, which counts nothing
     private @Nullable StageAccess outputAccess;
+    // the budget of the memory limit of the execution, or null without one
+    private @Nullable QueryBudget budget;
     private SqlExecutionCircuitBreaker circuitBreaker;
     private BatchView received;
     // the rows the consumer of the pipeline as a source still reads, see BatchSource#demand
@@ -62,31 +65,31 @@ public final class BatchPipeline extends StageChain implements BatchSource {
      * The pipeline of {@code operators} over {@code source}, of which it owns the first {@code ownedCount}: a live view
      * owns the others, see {@link SegmentSpec#borrowFrom}.
      */
-    BatchPipeline(BatchSource source, ObjList<BatchOperator> operators, int ownedCount) {
-        super(source, operators, ownedCount, true);
+    public BatchPipeline(BatchSource source, ObjList<BatchOperator> operators, int ownedCount) {
+        this(source, operators, ownedCount, null);
+    }
+
+    /** {@code memory}: see {@link StageChain}. */
+    public BatchPipeline(BatchSource source, ObjList<BatchOperator> operators, int ownedCount, @Nullable ExecutionMemory memory) {
+        super(source, operators, ownedCount, true, memory);
         this.traits = ChainTraits.ofOperators(operators, operators.size());
     }
 
     /**
      * A pipeline of {@code stages} over {@code source}, which owns both: over a pipeline, a new pipeline of its source
-     * and of its stages, then {@code stages}, which the pipeline it replaces no longer owns.
+     * and of its stages, then {@code stages}, which the pipeline it replaces no longer owns. {@code memory}: see
+     * {@link StageChain}.
      */
-    static BatchPipeline of(BatchSource source, ObjList<BatchOperator> stages) {
+    public static BatchPipeline of(BatchSource source, ObjList<BatchOperator> stages, @Nullable ExecutionMemory memory) {
         if (source instanceof BatchPipeline pipeline) {
             final ObjList<BatchOperator> operators = new ObjList<>(pipeline.operators.size() + stages.size());
             operators.addAll(pipeline.operators);
             operators.addAll(stages);
-            final BatchPipeline joined = new BatchPipeline(pipeline.source, operators);
+            final BatchPipeline joined = new BatchPipeline(pipeline.source, operators, operators.size(), memory);
             pipeline.disown();
             return joined;
         }
-        return new BatchPipeline(source, stages);
-    }
-
-    void preferOwnerForSmallJoinScan() {
-        if (source instanceof DriverSegment segment && traits.isRowSelection()) {
-            segment.preferOwnerForSmallJoinScan();
-        }
+        return new BatchPipeline(source, stages, stages.size(), memory);
     }
 
     public boolean advance(Consumer<BatchView> sink) {
@@ -105,6 +108,8 @@ public final class BatchPipeline extends StageChain implements BatchSource {
     public void beginOpen(BatchOpen open) throws SqlException {
         circuitBreaker = open.getExecutionContext().getCircuitBreaker();
         circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+        final MemoryTracker tracker = open.getExecutionContext().getMemoryTracker();
+        budget = tracker != null && tracker.hasLimit() ? tracker.getBudget() : null;
         beginChain(open);
     }
 
@@ -114,8 +119,14 @@ public final class BatchPipeline extends StageChain implements BatchSource {
     }
 
     @Override
-    public void demand(long rows) {
+    public void demand(long rows, long enoughRows) {
         sourceDemand = rows;
+        this.enoughRows = enoughRows;
+    }
+
+    @Override
+    public int deliveredOrdinal() {
+        return source.deliveredOrdinal();
     }
 
     @Override
@@ -159,7 +170,7 @@ public final class BatchPipeline extends StageChain implements BatchSource {
     @Override
     public @Nullable BatchView nextBuffered() {
         // A pipeline with no stages passes the source's published view straight through.
-        if (operators.size() == 0 && sourceDemand == Long.MAX_VALUE && pendingInjection == null) {
+        if (operators.size() == 0 && sourceDemand == Long.MAX_VALUE && pendingInjection == null && meter == null) {
             return source.nextBuffered();
         }
         return null;
@@ -175,32 +186,45 @@ public final class BatchPipeline extends StageChain implements BatchSource {
      * after {@link #beginOpen} and before the first {@link #next()}.
      */
     @Override
-    public long reportedSize() {
-        return reportedSize;
+    public void collectUnbuiltProducedFilters(ObjList<RuntimeFilter> out) {
+        source.collectUnbuiltProducedFilters(out);
+        for (int i = 0, n = operators.size(); i < n; i++) {
+            operators.getQuick(i).collectUnbuiltProducedFilters(out);
+        }
     }
 
-    /**
-     * Keeps the rows of the table scan whose rows the pipeline delivers, see {@link BatchSource#retainScanRows}: the
-     * stages pass on the source's rows and its columns {@code columns} map to; null when an operator computes a column
-     * or cannot tell what it reads.
-     */
     @Override
-    public @Nullable RetainedRows retainScanRows(@Nullable IntList columns) {
-        final int n = operators.size();
-        if (n == 0) {
-            return source.retainScanRows(columns);
+    public boolean hasUnreadyRuntimeFilter(ObjList<RuntimeFilter> candidates) {
+        if (source.hasUnreadyRuntimeFilter(candidates)) {
+            return true;
         }
-        final IntList mapping;
-        if (columns != null) {
-            mapping = new IntList(columns);
-        } else {
-            final int columnCount = operators.getQuick(n - 1).getColumnCount();
-            mapping = new IntList(columnCount);
-            for (int i = 0; i < columnCount; i++) {
-                mapping.add(i);
+        for (int i = 0, n = operators.size(); i < n; i++) {
+            if (operators.getQuick(i).hasUnreadyRuntimeFilter(candidates)) {
+                return true;
             }
         }
-        return mapScanColumns(mapping, new IntHashSet()) ? source.retainScanRows(mapping) : null;
+        return false;
+    }
+
+    @Override
+    public long preDynamicFilterReportedSize() {
+        if (reportedSize >= 0) {
+            return reportedSize;
+        }
+        long size = source.preDynamicFilterReportedSize();
+        for (int i = 0, n = operators.size(); i < n && size >= 0; i++) {
+            final BatchOperator op = operators.getQuick(i);
+            if (op.isDynamicFilter()) {
+                continue;
+            }
+            size = op.reportedSize(size);
+        }
+        return size;
+    }
+
+    @Override
+    public long reportedSize() {
+        return reportedSize;
     }
 
     /**
@@ -211,6 +235,19 @@ public final class BatchPipeline extends StageChain implements BatchSource {
     @Override
     public boolean retainsNativePages() {
         return traits.isStream() && source.retainsNativePages();
+    }
+
+    @Override
+    public long rowBound() {
+        // the exact size is the least bound: that of a LIMIT from the end follows from the size of its input
+        return reportedSize >= 0 ? reportedSize : rowBound(operators, source.rowBound());
+    }
+
+    @Override
+    public void resumeAfterErrors() {
+        if (traits.canReadTail()) {
+            resumeAfterErrors(operators.size());
+        }
     }
 
     /**
@@ -227,6 +264,13 @@ public final class BatchPipeline extends StageChain implements BatchSource {
             outputAccess = new StageAccess(operators.size(), false);
         }
         return outputAccess;
+    }
+
+    @Override
+    public void setOutputRetained(boolean retained) {
+        if (retained) {
+            retainOutput();
+        }
     }
 
     /**
@@ -248,7 +292,7 @@ public final class BatchPipeline extends StageChain implements BatchSource {
     @Nullable Throwable release(@Nullable Throwable failure, boolean retainFixedColumns) {
         failure = releaseChain(failure, retainFixedColumns);
         received = null;
-        sourceDemand = Long.MAX_VALUE;
+        sourceDemand = enoughRows = Long.MAX_VALUE;
         return failure;
     }
 
@@ -271,16 +315,9 @@ public final class BatchPipeline extends StageChain implements BatchSource {
     }
 
     private boolean drive(Consumer<BatchView> sink, boolean stopAfterBatch, long rows) {
-        if (needsInputCheck) {
-            for (int i = prepareStage; i >= 0; i = --prepareStage) {
-                if (!operators.getQuick(i).prepareInput()) {
-                    finishStage = i;
-                    break;
-                }
-            }
-            needsInputCheck = false;
-        }
+        prepareChain(false);
         demand = rows;
+        batchByteLimit = budget != null ? budget.getBatchShare() : 0;
         return driveStages(sink, stopAfterBatch, operators.size());
     }
 
@@ -288,40 +325,49 @@ public final class BatchPipeline extends StageChain implements BatchSource {
         while (true) {
             final int stage;
             BatchView input;
+            boolean isResumed = false;
             if (resumableStages.notEmpty()) {
+                circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
                 stage = resumableStages.pop();
                 input = pendingInputs.popLast();
+                isResumed = true;
             } else if (finishStage >= 0) {
+                clearDrain();
                 if (finishStage == stageCount) {
                     source.finishRead();
                     return false;
                 }
+                if (finishStage == 0 || lastFinishStage < 0 || finishStage == lastFinishStage) {
+                    circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+                }
+                lastFinishStage = finishStage;
                 stage = finishStage;
                 input = null;
+            } else if (drainingStage >= 0) {
+                if (drainingStage == stageCount) {
+                    rethrowDeferredError();
+                }
+                circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+                input = advanceTailOrDrain(outputs, stageCount, true);
+                if (input == null || input == NO_ROWS || input == DRAIN_STARTED) {
+                    continue;
+                }
+                stage = tailNextStage;
             } else {
                 stage = 0;
-                source.demand(tellDemand(0, stageCount));
-                injectPending(-1);
-                input = source.next();
+                input = pullOrDrain(stageCount);
+                if (input == DRAIN_STARTED) {
+                    continue;
+                }
                 if (input == null) {
                     finishStage = 0;
                     continue;
                 }
                 circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
             }
-            input = runStages(stage, input, outputs, stageCount);
-            if (input != null) {
-                try {
-                    injectPending(stageCount);
-                    sink.accept(input);
-                } catch (QueryPendingException pending) {
-                    resumableStages.push(stageCount);
-                    pendingInputs.add(input);
-                    throw pending;
-                }
-                if (stopAfterBatch) {
-                    return true;
-                }
+            input = runOrDrain(stage, input, outputs, stageCount, isResumed);
+            if (input != DRAIN_STARTED && deliverOutput(sink, input, stageCount) && stopAfterBatch) {
+                return true;
             }
         }
     }
@@ -373,13 +419,18 @@ public final class BatchPipeline extends StageChain implements BatchSource {
         }
 
         @Override
+        public boolean canLimitRows() {
+            return scan().canLimitRows();
+        }
+
+        @Override
         public void limitRows(long lo, long hi) {
             scan().limitRows(lo, hi);
         }
 
         @Override
         public boolean openTail(SqlExecutionContext context) throws SqlException {
-            return traits.canReadAhead() && scan().openTail(context);
+            return traits.canReadTail() && scan().openTail(context);
         }
 
         @Override
@@ -387,6 +438,7 @@ public final class BatchPipeline extends StageChain implements BatchSource {
             assert isCounting;
             scan().rewind();
             resetStages();
+            rewindMeter();
         }
 
         @Override

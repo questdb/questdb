@@ -314,6 +314,18 @@ public class InIPv4Test extends AbstractCairoTest {
             execute("create table test (ip ipv4, ts timestamp) timestamp(ts)");
             assertQuery("test where ip in ('127.0.0.1', '192.168.0.1')")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Table Scan | test  |       1 |
+                            -------------------------------------
+
+                              0 - filter: ip IN ('127.0.0.1', '192.168.0.1')
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Async JIT Filter workers: 1
                               filter: ip in [127.0.0.1,192.168.0.1]

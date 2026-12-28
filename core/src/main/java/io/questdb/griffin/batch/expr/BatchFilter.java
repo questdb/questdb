@@ -1,0 +1,363 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+
+package io.questdb.griffin.batch.expr;
+
+import io.questdb.griffin.batch.BatchMapping;
+import io.questdb.griffin.batch.BatchOpen;
+import io.questdb.griffin.batch.BatchOperator;
+import io.questdb.griffin.batch.BatchTraits;
+import io.questdb.griffin.batch.BatchView;
+import io.questdb.griffin.batch.ExchangeEvidence;
+import io.questdb.griffin.batch.LiveViewWalInput;
+import io.questdb.griffin.batch.scan.DictionaryConjuncts;
+import io.questdb.griffin.batch.scan.LateFilterRows;
+import io.questdb.griffin.batch.scan.MorselReader;
+import io.questdb.cairo.CairoException;
+import io.questdb.cairo.sql.SymbolTable;
+import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.cairo.sql.async.AsyncQueryErrorState;
+import io.questdb.griffin.QueryPendingException;
+import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.std.IntHashSet;
+import io.questdb.std.LongList;
+import io.questdb.std.Misc;
+import org.jetbrains.annotations.Nullable;
+
+/**
+ * Keeps the rows its predicate holds for. One that can wait for WAL progress evaluates no row its consumer does not read.
+ */
+class BatchFilter implements BatchOperator, LiveViewWalInput.ScratchRetaining {
+    private final int columnCount;
+    // the conjuncts that the dictionaries of the source can decide, or null
+    private final @Nullable DictionaryConjuncts configuredDictionaries;
+    // the rows the filter keeps of a window its source reads in two phases, or null
+    private final @Nullable LateFilterRows configuredLateRows;
+    // raised after the rows kept before the row that failed are out, as a row-at-a-time execution raises it
+    private final AsyncQueryErrorState error = new AsyncQueryErrorState();
+    private final LongList mappingKeys = new LongList();
+    private final BatchPredicate predicate;
+    private final BatchTraits traits;
+    // the rows the consumer still reads from the output, see BatchOperator#demand
+    private long demand = Long.MAX_VALUE;
+    private @Nullable DictionaryConjuncts dictionaries;
+    private @Nullable SqlExecutionContext executionContext;
+    private SymbolTableSource input;
+    // the filter has more rows of its input than its output holds, or an error that comes after them
+    private boolean isInputPending;
+    // whether predicate.open has completed (deferred for variable-size slot values until first non-empty batch)
+    private boolean isPredicateOpen;
+    // a wait suspended the filter after the rows it selected before it
+    private boolean isResuming;
+    // see resumeAfterErrors
+    private boolean isResumingAfterErrors;
+    // the rows of the input from rowLo on, or null before a row failed
+    private @Nullable BatchView rest;
+    // the first row of the input to test, the one behind the last that failed
+    private int rowLo;
+    private @Nullable LateFilterRows lateRows;
+
+    /**
+     * A filter of rows of {@code columnCount} columns, which owns {@code predicate}.
+     * {@code lateColumns}: the input columns the filter reads to choose its rows, which its input may read before its
+     * other columns, see {@link LateFilterRows}, or null. {@code dictionaries}: the conjuncts of {@code predicate} that
+     * its input may test on dictionaries before it reads the rows, or null.
+     */
+    BatchFilter(int columnCount, BatchTraits traits, BatchPredicate predicate, @Nullable IntHashSet lateColumns,
+                @Nullable DictionaryConjuncts dictionaries) {
+        this.columnCount = columnCount;
+        this.traits = traits;
+        this.predicate = predicate;
+        this.configuredDictionaries = dictionaries;
+        this.configuredLateRows = lateColumns != null ? new LateFilterRows(lateColumns) : null;
+    }
+
+    /**
+     * The traits of a filter that evaluates its predicate as {@code evaluation} tells: a selection entry per kept row.
+     * {@code canReplay}: a second evaluation of a row gives the value of the first.
+     */
+    static BatchTraits traits(BatchTraits.Evaluation evaluation, boolean canReplay) {
+        return BatchTraits.subsetRows().selection().evaluation(evaluation).replay(canReplay)
+                .rowBytes(Integer.BYTES).demandTransparent();
+    }
+
+    @Override
+    public BatchTraits traits() {
+        return traits;
+    }
+
+    @Override
+    public boolean waitsAtOpen() {
+        return predicate.isWaiting();
+    }
+
+    @Override
+    public void close() {
+        CairoException.rethrowCleanupFailure(Misc.freeBestEffort(release(null), predicate));
+    }
+
+    @Override
+    public long demand(long rows) {
+        demand = rows;
+        return BatchOperator.super.demand(rows);
+    }
+
+    @Override
+    public Progress execute(BatchView input, BatchView output) {
+        if (lateRows != null && lateRows.hasOutput()) {
+            return emit(output);
+        }
+        if (error.hasError()) {
+            error.throwError();
+        }
+        if (input.getRowCount() == 0) {
+            output.setRowCount(0);
+            return Progress.NEED_INPUT;
+        }
+        ensureOpen();
+        final boolean isTested = dictionaries != null && dictionaries.isApplied();
+        if (isTested && dictionaries.isPassing()) {
+            output.slice(input, 0, input.getRowCount());
+            return Progress.NEED_INPUT;
+        }
+        final BatchMapping selection = output.getIntList(0, input.getRowCount());
+        if (!isResuming) {
+            selection.clear();
+        }
+        isResuming = false;
+        isInputPending = false;
+        final int from = rowLo;
+        rowLo = 0;
+        try {
+            final BatchView rows = from > 0 ? restOf(input, from) : input;
+            if (isTested) {
+                dictionaries.select(rows, from, selection);
+            } else {
+                isInputPending = predicate.select(rows, selection, demand);
+            }
+        } catch (QueryPendingException pending) {
+            isResuming = true;
+            rowLo = from;
+            throw pending;
+        } catch (RuntimeException e) {
+            if (isResumingAfterErrors) {
+                BatchOperator.checkRowError(e);
+                // the consumer drops the rows before the one that failed
+                rowLo = from + ((NativePredicate) predicate).getLastFailedRow() + 1;
+                if (lateRows != null) {
+                    lateRows.dropRows();
+                }
+                throw e;
+            }
+            BatchOperator.deferRowError(error, selection.size() + (lateRows != null ? lateRows.pendingRows() : 0), e);
+        }
+        for (long i = 0, n = from > 0 ? selection.size() : 0; i < n; i++) {
+            selection.set(i, from + selection.get(i));
+        }
+        isInputPending |= error.hasError();
+        if (lateRows != null && lateRows.collect(input, selection, error.hasError())) {
+            return emit(output);
+        }
+        if (from == 0 && selection.size() == input.getRowCount()) {
+            output.slice(input, 0, input.getRowCount());
+        } else {
+            BatchView.select(input, selection, output, mappingKeys);
+        }
+        return isInputPending ? Progress.HAVE_MORE_OUTPUT : Progress.NEED_INPUT;
+    }
+
+    /**
+     * The rows of {@code input} from row {@code from} on.
+     */
+    private BatchView restOf(BatchView input, int from) {
+        if (rest == null) {
+            rest = new BatchView(columnCount);
+        }
+        rest.slice(input, from, input.getRowCount() - from);
+        return rest;
+    }
+
+    private Progress emit(BatchView output) {
+        lateRows.emit(output);
+        return lateRows.hasOutput() || error.hasError() ? Progress.HAVE_MORE_OUTPUT : Progress.NEED_INPUT;
+    }
+
+    @Override
+    public Progress finish(BatchView output) {
+        output.setRowCount(0);
+        return Progress.FINISHED;
+    }
+
+    @Override
+    public int getColumnCount() {
+        return columnCount;
+    }
+
+    @Override
+    public long getDictionaryDroppedRows() {
+        return dictionaries != null ? dictionaries.getDroppedRowCount() : 0;
+    }
+
+    @Override
+    public boolean hasCostlyRows() {
+        return predicate.hasCostlyRows();
+    }
+
+    @Override
+    public SymbolTable getSymbolTable(int columnIndex) {
+        return input.getSymbolTable(columnIndex);
+    }
+
+    @Override
+    public SymbolTable newSymbolTable(int columnIndex) {
+        return input.newSymbolTable(columnIndex);
+    }
+
+    @Override
+    public void beginOpen(SymbolTableSource input, long inputSize, BatchOpen batchOpen) throws SqlException {
+        final SqlExecutionContext executionContext = batchOpen.getExecutionContext();
+        this.input = input;
+        // Only a morsel reader can defer payload reads: a single native frame exposes all its columns, and the preparation
+        // that reads the first rows of a scan reads them whole.
+        if (configuredLateRows != null && input instanceof MorselReader reader) {
+            lateRows = configuredLateRows;
+            reader.openLateFilter(lateRows, executionContext.getMemoryTracker());
+        }
+        if (configuredDictionaries == null && !predicate.isWaiting()
+                && predicate instanceof NativePredicate np && np.shouldDeferFilterOpen()) {
+            np.init(input, executionContext);
+            this.executionContext = executionContext;
+            isPredicateOpen = false;
+        } else {
+            predicate.open(input, executionContext);
+            isPredicateOpen = true;
+        }
+        if (configuredDictionaries != null && input instanceof MorselReader reader
+                && !executionContext.getCairoEngine().getBatchTestHooks().isDictionaryFilterDeclined()) {
+            dictionaries = configuredDictionaries;
+            dictionaries.open(executionContext.getMemoryTracker());
+            reader.openDictionaries(dictionaries);
+        }
+    }
+
+    @Override
+    public @Nullable Throwable release(@Nullable Throwable failure) {
+        return releaseScratch(failure, false);
+    }
+
+    @Override
+    public @Nullable Throwable releaseScratch(@Nullable Throwable failure, boolean retainScratch) {
+        if (dictionaries != null) {
+            dictionaries.release();
+            dictionaries = null;
+        }
+        failure = predicate.releaseScratch(failure, retainScratch);
+        demand = Long.MAX_VALUE;
+        executionContext = null;
+        isInputPending = false;
+        isPredicateOpen = false;
+        isResuming = false;
+        isResumingAfterErrors = false;
+        rowLo = 0;
+        if (rest != null) {
+            rest.clearViews();
+        }
+        error.clear();
+        mappingKeys.clear();
+        lateRows = Misc.free(lateRows);
+        input = null;
+        return failure;
+    }
+
+    @Override
+    public boolean addReadColumns(IntHashSet columns) {
+        if (configuredLateRows == null) {
+            return predicate.addReadColumns(columns);
+        }
+        configuredLateRows.addColumns(columns);
+        return true;
+    }
+
+    @Override
+    public void addTo(NativeRun run) {
+        ensureOpen();
+        run.addFilter(columnCount, ((NativePredicate) predicate).getState());
+    }
+
+    private void ensureOpen() {
+        if (!isPredicateOpen) {
+            ((NativePredicate) predicate).completeOpen(input, executionContext);
+            isPredicateOpen = true;
+        }
+    }
+
+    /**
+     * A predicate that fails evaluates whole batches, unless it can wait, and tells the rows of a batch that failed.
+     */
+    @Override
+    public boolean resumeAfterErrors() {
+        if (predicate instanceof NativePredicate program && traits.evaluation() == BatchTraits.Evaluation.FROM_TAIL) {
+            program.readFromTail();
+            isResumingAfterErrors = true;
+        }
+        return isResumingAfterErrors;
+    }
+
+    /**
+     * Whether the source tested the rows of the batch on dictionaries, reads its columns in two phases or samples the rows
+     * the filter keeps, or the filter is in the middle of the batch.
+     */
+    @Override
+    public boolean isApart() {
+        return isInputPending || dictionaries != null && dictionaries.isApplied() || lateRows != null && lateRows.isKept();
+    }
+
+    @Override
+    public boolean isDeferredOpen() {
+        return !isPredicateOpen;
+    }
+
+    @Override
+    public boolean isNative() {
+        return isPredicateOpen ? predicate.getKernelState() != 0 : predicate instanceof NativePredicate np && np.isSelfContained();
+    }
+
+    @Override
+    public boolean readsLongBatches() {
+        return predicate.readsLongBatches();
+    }
+
+    @Override
+    public void readEvidence(ExchangeEvidence sink) {
+        if (dictionaries != null) {
+            dictionaries.readEvidence(sink);
+        }
+    }
+
+    @Override
+    public boolean isSingleFrameStage() {
+        return !waitsAtOpen();
+    }
+}

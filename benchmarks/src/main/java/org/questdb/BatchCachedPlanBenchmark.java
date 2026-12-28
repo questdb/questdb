@@ -28,7 +28,6 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.DefaultCairoConfiguration;
-import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -76,8 +75,7 @@ import java.util.stream.Stream;
  * Executions of one cached batch plan, which a request polls from a select cache as HTTP does: one thread executing
  * it again and again, eight threads executing it at once, and the preparation of the plan without a cache. Each
  * execution reads every column of every row. The auxiliary counters report what the executions of a benchmark thread
- * compiled: the plans generated, a sub-query's included, the JIT filters compiled to native code and the classes
- * defined. Work on other threads, such as the drivers', is not counted; batch generation runs on the opening thread.
+ * compiled: the plans generated, a sub-query's included, and the classes defined. Work on other threads, such as the drivers', is not counted; batch generation runs on the opening thread.
  */
 @State(Scope.Benchmark)
 @BenchmarkMode(Mode.AverageTime)
@@ -98,7 +96,7 @@ public class BatchCachedPlanBenchmark {
     @Param({"1000", "1000000"})
     public int rows;
 
-    @Param({"JIT_FILTER", "KEYED_GROUP_BY", "HASH_JOIN", "ORDERED_WINDOW", "SCALAR_SUBQUERY", "UNION_DISTINCT"})
+    @Param({"FILTER", "KEYED_GROUP_BY", "HASH_JOIN", "ORDERED_WINDOW", "SCALAR_SUBQUERY", "UNION_DISTINCT"})
     public String shape;
 
     @Param({"0", "4"})
@@ -157,18 +155,6 @@ public class BatchCachedPlanBenchmark {
                 if (counters != null) {
                     counters.generations++;
                 }
-            }
-
-            @Override
-            public void onJitCompile() {
-                final Counters counters = COUNTERS.get();
-                if (counters != null) {
-                    counters.jitCompiles++;
-                }
-            }
-
-            @Override
-            public void onJitSerialize() {
             }
         });
         BytecodeAssembler.setClassDefinitionObserver(() -> {
@@ -237,13 +223,12 @@ public class BatchCachedPlanBenchmark {
         final SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, Math.max(workers, 1))
                 .with(engine.getConfiguration().getFactoryProvider().getSecurityContextFactory().getRootContext(), null, null, -1, null);
         context.setQueryEngine(QueryEngine.BATCH);
-        context.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
         return context;
     }
 
     private String sql() {
         return switch (shape) {
-            case "JIT_FILTER" -> "SELECT id, v FROM t WHERE v > 50 AND k = 'k1'";
+            case "FILTER" -> "SELECT id, v FROM t WHERE v > 50 AND k = 'k1'";
             case "KEYED_GROUP_BY" -> "SELECT k, count() c, sum(id) s FROM t GROUP BY k ORDER BY k";
             case "HASH_JOIN" -> "SELECT t.id, u.w FROM t JOIN u ON k";
             case "ORDERED_WINDOW" -> "SELECT id, row_number() OVER (PARTITION BY k ORDER BY ts) rn FROM t";
@@ -262,14 +247,12 @@ public class BatchCachedPlanBenchmark {
         public long classesDefined;
         public long executions;
         public long generations;
-        public long jitCompiles;
 
         @Setup(Level.Iteration)
         public void setUp() {
             classesDefined = 0;
             executions = 0;
             generations = 0;
-            jitCompiles = 0;
             COUNTERS.set(this);
         }
     }

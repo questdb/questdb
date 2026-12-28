@@ -686,7 +686,10 @@ public class O3ParquetIndexIsolationTest extends AbstractCairoTest {
         for (int key = 0; key < KEY_FILTERS.length; key++) {
             for (int order = 0; order < ORDERS.length; order++) {
                 final String sql = indexQuery(key, order);
-                assertQuery(sql).noLeakCheck().assertsPlanContaining("on: s");
+                assertQuery(sql).noLeakCheck()
+                        .withBatchPlanContaining("Scan", "s =")
+                        .withBatchPlanNotContaining("Table Scan")
+                        .assertsPlanContaining("on: s");
                 TestUtils.assertEquals(truth(key, order), queryToString(sql));
             }
         }
@@ -694,10 +697,18 @@ public class O3ParquetIndexIsolationTest extends AbstractCairoTest {
 
     private void assertMultiKeyQueriesMatchTruth() throws Exception {
         final String partitionFilter = " FROM pt WHERE ts IN '" + PARTITION + "' AND ";
-        assertQuery("SELECT s, v, ts" + partitionFilter + "s IN ('a', 'c')").noLeakCheck().assertsPlanContaining("on: s");
-        assertQuery("SELECT s, v, ts" + partitionFilter + "s IN ('b', NULL)").noLeakCheck().assertsPlanContaining("on: s");
+        assertQuery("SELECT s, v, ts" + partitionFilter + "s IN ('a', 'c')").noLeakCheck()
+                .withBatchPlanContaining("Scan", "s IN ('a', 'c')")
+                .withBatchPlanNotContaining("Table Scan")
+                .assertsPlanContaining("on: s");
+        assertQuery("SELECT s, v, ts" + partitionFilter + "s IN ('b', NULL)").noLeakCheck()
+                .withBatchPlanContaining("Scan", "s IN ('b', null)")
+                .withBatchPlanNotContaining("Table Scan")
+                .assertsPlanContaining("on: s");
         if (!indexClause.contains("BITMAP")) {
-            assertQuery("SELECT DISTINCT s FROM pt").noLeakCheck().assertsPlanContaining("PostingIndex op: distinct");
+            assertQuery("SELECT DISTINCT s FROM pt").noLeakCheck()
+                    .withBatchPlanContaining("Distinct Index Scan", "keys: [s]")
+                    .assertsPlanContaining("PostingIndex op: distinct");
         }
         TestUtils.assertEquals(
                 sortedLines(queryToString("SELECT s, v, ts" + partitionFilter + "s::STRING IN ('a', 'c')")),
@@ -759,7 +770,16 @@ public class O3ParquetIndexIsolationTest extends AbstractCairoTest {
         for (int key = 0; key < KEY_FILTERS.length; key++) {
             for (int order = 0; order < ORDERS.length; order++) {
                 final String sql = indexQuery(key, order);
-                assertQuery(sql).noLeakCheck().assertsPlanContaining("on: s");
+                if (isCovering) {
+                    assertQuery(sql).noLeakCheck()
+                            .withBatchPlanContaining("Index Scan", "covering index: s")
+                            .assertsPlanContaining("on: s");
+                } else {
+                    assertQuery(sql).noLeakCheck()
+                            .withBatchPlanContaining("Scan", "s =")
+                            .withBatchPlanNotContaining("Table Scan")
+                            .assertsPlanContaining("on: s");
+                }
                 if (order == 0) {
                     assertQuery(sql)
                             .noLeakCheck()

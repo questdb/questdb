@@ -122,6 +122,25 @@ public class PostingIndexDistinctSubqueryBoundTest extends AbstractCairoTest {
                                 Interval forward scan on: d_events
                                   intervals: [("2024-01-02T12:00:00.000000Z","MAX")]
                             """)
+                    .withBatchPlan("""
+                            ------------------------------------------------------
+                            | Id | Operation           | Table         | Workers |
+                            ------------------------------------------------------
+                            |* 0 | Distinct Index Scan | d_events      |       1 |
+                            |  1 | └─Subquery #1       |               |       1 |
+                            |  2 |   └─Projection      |               |       1 |
+                            |* 3 |     └─Latest By     |               |       1 |
+                            |  4 |       └─Table Scan  | latest_bounds |       1 |
+                            ------------------------------------------------------
+
+                              0 - keys: [sym]
+                                  intervals: ts >= (subquery #1)
+                              2 - columns: [lo]
+                              3 - keys: [selector]
+                                  timestamp: lo
+                                  filter: selector IN ('x')
+                              4 - order: lo desc
+                            """)
                     .returns("""
                             sym
                             B
@@ -171,6 +190,21 @@ public class PostingIndexDistinctSubqueryBoundTest extends AbstractCairoTest {
                             PostingIndex op: distinct on: sym
                                 Interval forward scan on: d_events2
                                   intervals: [("2024-01-02T12:00:00.000000Z","MAX")]
+                            """)
+                    .withBatchPlan("""
+                            --------------------------------------------------
+                            | Id | Operation           | Table     | Workers |
+                            --------------------------------------------------
+                            |* 0 | Distinct Index Scan | d_events2 |       1 |
+                            |  1 | └─Subquery #1       |           |       1 |
+                            |  2 |   └─Projection      |           |       1 |
+                            |* 3 |     └─Table Scan    | bounds2   |       1 |
+                            --------------------------------------------------
+
+                              0 - keys: [sym]
+                                  intervals: ts >= (subquery #1)
+                              2 - columns: [lo]
+                              3 - filter: sel = 100
                             """)
                     .returns("""
                             sym

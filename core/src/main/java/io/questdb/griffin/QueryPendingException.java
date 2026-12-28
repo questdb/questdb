@@ -25,6 +25,14 @@
 package io.questdb.griffin;
 
 public final class QueryPendingException extends RuntimeException {
+    /**
+     * No wait: the thread could go on, and lets others go first.
+     */
+    public static final QueryPendingException FOR_OTHERS = new QueryPendingException();
+    /**
+     * A wait for reads of files, which end whatever the other threads of the query do.
+     */
+    public static final QueryPendingException FOR_READ = new QueryPendingException();
     public static final QueryPendingException INSTANCE = new QueryPendingException();
 
     private QueryPendingException() {

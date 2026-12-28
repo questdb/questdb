@@ -37,7 +37,6 @@ use crate::kernel::expr::ops::blocks::{self, Source};
 use crate::kernel::expr::ops::cast::small_d2l;
 use crate::kernel::expr::ops::compare::{EQ_BYTE, EQ_IPV4, EQ_SHORT, NE_BYTE, NE_IPV4, NE_SHORT};
 use crate::kernel::expr::ops::kernels::{boolean, map1, map2, splat, Lane, LANES, V};
-use crate::kernel::expr::ops::text::is_constant;
 use crate::kernel::expr::ops::text::kernels::compute;
 use crate::kernel::expr::ops::text::units::{store_ascii, Units};
 use crate::kernel::expr::ops::wide::text::read;
@@ -165,7 +164,7 @@ fn conversion(source: SqlType, conversion: Conversion) -> Option<Op> {
         },
         _ => return None,
     };
-    Some(Op::Kernel(Kernel::new("GEOHASH_CAST", run, false)))
+    Some(Op::Kernel(Kernel::new(run, false)))
 }
 
 fn resolve(
@@ -189,23 +188,20 @@ fn widen_null(raw: &RawInstr, cx: &Context) -> KernelResult<Option<Op>> {
     let is_wider = raw.args.len() == 1
         && cx.arg_type(raw, 0)?.geohash_bits() < raw.ty.geohash_bits()
         && is_null_constant(raw, cx, 0)?;
-    Ok(null_bytes(raw.ty)
+    null_bytes(raw.ty)
         .filter(|_| is_wider)
-        .map(|value| Op::Fixed { value }))
+        .map(|value| cx.fixed(value))
+        .transpose()
 }
 
 /// Whether argument `index` is a constant GEOHASH that is NULL.
 fn is_null_constant(raw: &RawInstr, cx: &Context, index: usize) -> KernelResult<bool> {
-    let arg = cx.arg(raw, index)?;
-    if arg.ty.geohash_bits().is_none() || !is_constant(raw, cx, index)? {
-        return Ok(false);
-    }
-    let Op::Constant { offset } = arg.op else {
+    let ty = cx.arg_type(raw, index)?;
+    let (Some(value), Some(_)) = (cx.constant(raw, index)?, ty.geohash_bits()) else {
         return Ok(false);
     };
-    let width = arg.ty.vector_width().unwrap_or(0);
-    let value = cx.pool().get(offset as usize..).unwrap_or_default();
-    Ok(value.len() >= width && value[..width].iter().all(|&byte| byte == 0xFF))
+    let width = ty.vector_width().unwrap_or(0);
+    Ok(value.iter().take(width).all(|&byte| byte == 0xFF))
 }
 
 fn eq(
@@ -230,7 +226,7 @@ fn eq(
             _ => {
                 let mut value = [0; 32];
                 value[0] = is_negated as u8;
-                return Ok(Some(Op::Fixed { value }));
+                return Ok(Some(cx.fixed(value)?));
             }
         };
         let run = with_storage!(types[test], T => match (test, is_negated) {
@@ -239,7 +235,7 @@ fn eq(
             (_, false) => is_null::<T, 1, false>,
             (_, true) => is_null::<T, 1, true>,
         });
-        return Ok(run.map(|run| Op::Kernel(Kernel::new("IS_NULL_GEOHASH", run, false))));
+        return Ok(run.map(|run| Op::Kernel(Kernel::new(run, false))));
     }
     convert_arg(raw, cx, 1 - at, ty, Mode::Implicit, conversions)?;
     Ok(equality(ty, is_negated).map(Op::Kernel))
@@ -285,7 +281,7 @@ fn make(
     convert_arg(raw, cx, 0, SqlType::DOUBLE, Mode::Implicit, conversions)?;
     convert_arg(raw, cx, 1, SqlType::DOUBLE, Mode::Implicit, conversions)?;
     let run = with_storage!(raw.ty, T => of_place::<T> as KernelFn);
-    Ok(run.map(|run| Op::Kernel(Kernel::new("MAKE_GEOHASH", run, false))))
+    Ok(run.map(|run| Op::Kernel(Kernel::new(run, false))))
 }
 
 fn within(raw: &RawInstr, cx: &Context) -> KernelResult<Option<Op>> {
@@ -295,7 +291,7 @@ fn within(raw: &RawInstr, cx: &Context) -> KernelResult<Option<Op>> {
     }
     let ty = cx.arg_type(raw, 0)?;
     if count == 1 || ty.tag() == tag::NULL {
-        return Ok(Some(Op::Fixed { value: Default::default() }));
+        return Ok(Some(cx.fixed(Default::default())?));
     }
     if ty.geohash_bits().is_none() {
         return Ok(None);
@@ -310,21 +306,14 @@ fn within(raw: &RawInstr, cx: &Context) -> KernelResult<Option<Op>> {
     }
     Ok(if scope == Scope::Row {
         let run = with_storage!(ty, T => within_rows::<T> as KernelFn);
-        run.map(|run| Op::Kernel(Kernel::new("WITHIN_GEOHASH", run, false)))
+        run.map(|run| Op::Kernel(Kernel::new(run, false)))
     } else {
         with_storage!(ty, T => if scope == Scope::Program {
             prepare::<T, true>
         } else {
             prepare::<T, false>
         })
-        .map(|prepare| {
-            Op::Prepared(Preparer {
-                name: "WITHIN_GEOHASH",
-                prepare,
-                setup: SetupArgs::from(1),
-                can_fail: false,
-            })
-        })
+        .map(|prepare| Op::Prepared(Preparer::new(prepare, SetupArgs::from(1))))
     })
 }
 

@@ -955,40 +955,72 @@ public class IODispatcherTest extends AbstractTest {
     public void testExpExplainQueryPlan() throws Exception {
         // the JIT compiles f<0 and the Java filter re-checks the rows it keeps
         final boolean isJit = JitUtil.isJitSupported();
-        testJsonQuery(1, """
-                GET /exp?query=explain+select+1+from+x+where+f>systimestamp()+and+f<0+limit+1 HTTP/1.1\r
-                Host: localhost:9001\r
-                Connection: keep-alive\r
-                Cache-Control: max-age=0\r
-                Upgrade-Insecure-Requests: 1\r
-                User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/74.0.3729.169 Safari/537.36\r
-                Accept: */*\r
-                Accept-Encoding: gzip, deflate, br\r
-                Accept-Language: en-GB,en-US;q=0.9,en;q=0.8\r
-                \r
-                """, """
-                HTTP/1.1 200 OK\r
-                Server: questDB/1.0\r
-                Date: Thu, 1 Jan 1970 00:00:00 GMT\r
-                Transfer-Encoding: chunked\r
-                Content-Type: text/csv; charset=utf-8\r
-                Content-Disposition: attachment; filename="questdb-query-0.csv"\r
-                Keep-Alive: timeout=5, max=10000\r
-                \r
-                %s\r
-                "QUERY PLAN"\r
-                "VirtualRecord"\r
-                "  functions: [1]"\r
-                "    %s workers: 2"\r
-                "      limit: 1"\r
-                "      filter: (systimestamp()<f and f<0)"\r
-                "        PageFrame"\r
-                "            Row forward scan"\r
-                "            Frame forward scan on: x"\r
-                \r
-                00\r
-                \r
-                """.formatted(isJit ? "f1" : "ed", isJit ? "Async JIT Filter" : "Async Filter"), 1);
+        testJsonQuery0(2, (engine, _) -> {
+            createTableX(engine, 1);
+            final String expectedResponse = engine.getConfiguration().getSqlQueryEngine() == QueryEngine.BATCH
+                    ? """
+                    HTTP/1.1 200 OK\r
+                    Server: questDB/1.0\r
+                    Date: Thu, 1 Jan 1970 00:00:00 GMT\r
+                    Transfer-Encoding: chunked\r
+                    Content-Type: text/csv; charset=utf-8\r
+                    Content-Disposition: attachment; filename="questdb-query-0.csv"\r
+                    Keep-Alive: timeout=5, max=10000\r
+                    \r
+                    01f1\r
+                    "QUERY PLAN"\r
+                    "-------------------------------------------"\r
+                    "| Id | Operation        | Table | Workers |"\r
+                    "-------------------------------------------"\r
+                    "|  0 | Limit            |       |       1 |"\r
+                    "|  1 | └─Projection     |       |       1 |"\r
+                    "|* 2 |   └─Filter       |       |       1 |"\r
+                    "|  3 |     └─Table Scan | x     |       1 |"\r
+                    "-------------------------------------------"\r
+                    ""\r
+                    "  0 - limit: 1"\r
+                    "  1 - columns: [1 AS 1]"\r
+                    "  2 - filter: f > systimestamp() AND f < 0"\r
+                    \r
+                    00\r
+                    \r
+                    """
+                    : """
+                    HTTP/1.1 200 OK\r
+                    Server: questDB/1.0\r
+                    Date: Thu, 1 Jan 1970 00:00:00 GMT\r
+                    Transfer-Encoding: chunked\r
+                    Content-Type: text/csv; charset=utf-8\r
+                    Content-Disposition: attachment; filename="questdb-query-0.csv"\r
+                    Keep-Alive: timeout=5, max=10000\r
+                    \r
+                    %s\r
+                    "QUERY PLAN"\r
+                    "VirtualRecord"\r
+                    "  functions: [1]"\r
+                    "    %s workers: 2"\r
+                    "      limit: 1"\r
+                    "      filter: (systimestamp()<f and f<0)"\r
+                    "        PageFrame"\r
+                    "            Row forward scan"\r
+                    "            Frame forward scan on: x"\r
+                    \r
+                    00\r
+                    \r
+                    """.formatted(isJit ? "f1" : "ed", isJit ? "Async JIT Filter" : "Async Filter");
+            sendAndReceive(NetworkFacadeImpl.INSTANCE, """
+                    GET /exp?query=explain+select+1+from+x+where+f>systimestamp()+and+f<0+limit+1 HTTP/1.1\r
+                    Host: localhost:9001\r
+                    Connection: keep-alive\r
+                    Cache-Control: max-age=0\r
+                    Upgrade-Insecure-Requests: 1\r
+                    User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/74.0.3729.169 Safari/537.36\r
+                    Accept: */*\r
+                    Accept-Encoding: gzip, deflate, br\r
+                    Accept-Language: en-GB,en-US;q=0.9,en;q=0.8\r
+                    \r
+                    """, expectedResponse, 1, 0, false);
+        }, false);
     }
 
     @Test
@@ -1066,46 +1098,78 @@ public class IODispatcherTest extends AbstractTest {
     public void testExplainQueryPlan() throws Exception {
         // the JIT compiles f<0 and the Java filter re-checks the rows it keeps
         final boolean isJit = JitUtil.isJitSupported();
-        testJsonQuery(1, """
-                GET /query?query=explain+select+1+from+x+where+f>systimestamp()+and+f<0+limit+1 HTTP/1.1\r
-                Accept: */*\r
-                Accept-Encoding: gzip, deflate, br\r
-                Accept-Language: en-GB,en-US;q=0.9,en;q=0.8\r
-                Connection: keep-alive\r
-                Cookie: _ga=GA1.1.1723668823.1636741549\r
-                Host: localhost:9000\r
-                Referer: http://localhost:9000/\r
-                Sec-Fetch-Dest: empty\r
-                Sec-Fetch-Mode: cors\r
-                Sec-Fetch-Site: same-origin\r
-                User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/100.0.4896.127 Safari/537.36\r
-                sec-ch-ua: " Not A;Brand";v="99", "Chromium";v="100", "Google Chrome";v="100"\r
-                sec-ch-ua-mobile: ?0\r
-                sec-ch-ua-platform: "Windows"\r
-                \r
-                """, """
-                HTTP/1.1 200 OK\r
-                Server: questDB/1.0\r
-                Date: Thu, 1 Jan 1970 00:00:00 GMT\r
-                Transfer-Encoding: chunked\r
-                Content-Type: application/json; charset=utf-8\r
-                Keep-Alive: timeout=5, max=10000\r
-                \r
-                %s\r
-                {"query":"explain select 1 from x where f>systimestamp() and f<0 limit 1","columns":[{"name":"QUERY PLAN","type":"STRING"}],\
-                "timestamp":-1,"dataset":\
-                [["VirtualRecord"],\
-                ["  functions: [1]"],\
-                ["    %s workers: 2"],\
-                ["      limit: 1"],\
-                ["      filter: (systimestamp()<f and f<0)"],\
-                ["        PageFrame"],\
-                ["            Row forward scan"],\
-                ["            Frame forward scan on: x"]],\
-                "count":8}\r
-                00\r
-                \r
-                """.formatted(isJit ? "018c" : "0188", isJit ? "Async JIT Filter" : "Async Filter"), 1);
+        testJsonQuery0(2, (engine, _) -> {
+            createTableX(engine, 1);
+            final String expectedResponse = engine.getConfiguration().getSqlQueryEngine() == QueryEngine.BATCH
+                    ? """
+                    HTTP/1.1 200 OK\r
+                    Server: questDB/1.0\r
+                    Date: Thu, 1 Jan 1970 00:00:00 GMT\r
+                    Transfer-Encoding: chunked\r
+                    Content-Type: application/json; charset=utf-8\r
+                    Keep-Alive: timeout=5, max=10000\r
+                    \r
+                    0291\r
+                    {"query":"explain select 1 from x where f>systimestamp() and f<0 limit 1","columns":[{"name":"QUERY PLAN","type":"STRING"}],\
+                    "timestamp":-1,"dataset":\
+                    [["-------------------------------------------"],\
+                    ["| Id | Operation        | Table | Workers |"],\
+                    ["-------------------------------------------"],\
+                    ["|  0 | Limit            |       |       1 |"],\
+                    ["|  1 | └─Projection     |       |       1 |"],\
+                    ["|* 2 |   └─Filter       |       |       1 |"],\
+                    ["|  3 |     └─Table Scan | x     |       1 |"],\
+                    ["-------------------------------------------"],\
+                    [""],\
+                    ["  0 - limit: 1"],\
+                    ["  1 - columns: [1 AS 1]"],\
+                    ["  2 - filter: f > systimestamp() AND f < 0"]],\
+                    "count":12}\r
+                    00\r
+                    \r
+                    """
+                    : """
+                    HTTP/1.1 200 OK\r
+                    Server: questDB/1.0\r
+                    Date: Thu, 1 Jan 1970 00:00:00 GMT\r
+                    Transfer-Encoding: chunked\r
+                    Content-Type: application/json; charset=utf-8\r
+                    Keep-Alive: timeout=5, max=10000\r
+                    \r
+                    %s\r
+                    {"query":"explain select 1 from x where f>systimestamp() and f<0 limit 1","columns":[{"name":"QUERY PLAN","type":"STRING"}],\
+                    "timestamp":-1,"dataset":\
+                    [["VirtualRecord"],\
+                    ["  functions: [1]"],\
+                    ["    %s workers: 2"],\
+                    ["      limit: 1"],\
+                    ["      filter: (systimestamp()<f and f<0)"],\
+                    ["        PageFrame"],\
+                    ["            Row forward scan"],\
+                    ["            Frame forward scan on: x"]],\
+                    "count":8}\r
+                    00\r
+                    \r
+                    """.formatted(isJit ? "018c" : "0188", isJit ? "Async JIT Filter" : "Async Filter");
+            sendAndReceive(NetworkFacadeImpl.INSTANCE, """
+                    GET /query?query=explain+select+1+from+x+where+f>systimestamp()+and+f<0+limit+1 HTTP/1.1\r
+                    Accept: */*\r
+                    Accept-Encoding: gzip, deflate, br\r
+                    Accept-Language: en-GB,en-US;q=0.9,en;q=0.8\r
+                    Connection: keep-alive\r
+                    Cookie: _ga=GA1.1.1723668823.1636741549\r
+                    Host: localhost:9000\r
+                    Referer: http://localhost:9000/\r
+                    Sec-Fetch-Dest: empty\r
+                    Sec-Fetch-Mode: cors\r
+                    Sec-Fetch-Site: same-origin\r
+                    User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/100.0.4896.127 Safari/537.36\r
+                    sec-ch-ua: " Not A;Brand";v="99", "Chromium";v="100", "Google Chrome";v="100"\r
+                    sec-ch-ua-mobile: ?0\r
+                    sec-ch-ua-platform: "Windows"\r
+                    \r
+                    """, expectedResponse, 1, 0, false);
+        }, false);
     }
 
     @Test
@@ -3431,7 +3495,9 @@ public class IODispatcherTest extends AbstractTest {
 
         getSimpleTester().run((engine, _) -> {
             createTableX(engine, 1000);
-            testHttpClient.assertGet("{\"query\":\"x where d = 1332121950604084704\",\"columns\":[{\"name\":\"a\",\"type\":\"BYTE\"},{\"name\":\"b\",\"type\":\"SHORT\"},{\"name\":\"c\",\"type\":\"INT\"},{\"name\":\"d\",\"type\":\"LONG\"},{\"name\":\"e\",\"type\":\"DATE\"},{\"name\":\"f\",\"type\":\"TIMESTAMP\"},{\"name\":\"g\",\"type\":\"FLOAT\"},{\"name\":\"h\",\"type\":\"DOUBLE\"},{\"name\":\"i\",\"type\":\"STRING\"},{\"name\":\"j\",\"type\":\"SYMBOL\"},{\"name\":\"k\",\"type\":\"BOOLEAN\"},{\"name\":\"l\",\"type\":\"BINARY\"},{\"name\":\"m\",\"type\":\"UUID\"},{\"name\":\"n\",\"type\":\"VARCHAR\"},{\"name\":\"o\",\"type\":\"DECIMAL(2,0)\"},{\"name\":\"p\",\"type\":\"DECIMAL(4,0)\"},{\"name\":\"q\",\"type\":\"DECIMAL(9,0)\"},{\"name\":\"r\",\"type\":\"DECIMAL(18,0)\"},{\"name\":\"s\",\"type\":\"DECIMAL(38,0)\"},{\"name\":\"t\",\"type\":\"DECIMAL(76,0)\"}],\"timestamp\":-1,\"dataset\":[[16,28668,233670179,1332121950604084704,\"165655748-03-31T12:05:13.604Z\",\"174595-05-14T05:21:17.886439Z\",0.5929912,null,\"QSQJG\",\"IHH\",false,[],\"60447c12-3295-174a-b464-0e48e7e7adb2\",\"\uD9A6\uDD42\uDB48\uDC78{ϸ\uD9F4\uDFB9\",\"-98\",\"-6774\",null,null,\"71220628197013168435194612379584452975\",\"5425614538527953932523138465150926130640343441613005161485220609918944482202\"]],\"count\":1,\"explain\":{\"jitCompiled\":true}}", "x where d = 1332121950604084704", new CharSequenceObjHashMap<>() {{
+            // Batch executes filters natively without the legacy AsmJit compiler, so jitCompiled is false.
+            final boolean isJitCompiled = engine.getConfiguration().getSqlQueryEngine() != QueryEngine.BATCH;
+            testHttpClient.assertGet("{\"query\":\"x where d = 1332121950604084704\",\"columns\":[{\"name\":\"a\",\"type\":\"BYTE\"},{\"name\":\"b\",\"type\":\"SHORT\"},{\"name\":\"c\",\"type\":\"INT\"},{\"name\":\"d\",\"type\":\"LONG\"},{\"name\":\"e\",\"type\":\"DATE\"},{\"name\":\"f\",\"type\":\"TIMESTAMP\"},{\"name\":\"g\",\"type\":\"FLOAT\"},{\"name\":\"h\",\"type\":\"DOUBLE\"},{\"name\":\"i\",\"type\":\"STRING\"},{\"name\":\"j\",\"type\":\"SYMBOL\"},{\"name\":\"k\",\"type\":\"BOOLEAN\"},{\"name\":\"l\",\"type\":\"BINARY\"},{\"name\":\"m\",\"type\":\"UUID\"},{\"name\":\"n\",\"type\":\"VARCHAR\"},{\"name\":\"o\",\"type\":\"DECIMAL(2,0)\"},{\"name\":\"p\",\"type\":\"DECIMAL(4,0)\"},{\"name\":\"q\",\"type\":\"DECIMAL(9,0)\"},{\"name\":\"r\",\"type\":\"DECIMAL(18,0)\"},{\"name\":\"s\",\"type\":\"DECIMAL(38,0)\"},{\"name\":\"t\",\"type\":\"DECIMAL(76,0)\"}],\"timestamp\":-1,\"dataset\":[[16,28668,233670179,1332121950604084704,\"165655748-03-31T12:05:13.604Z\",\"174595-05-14T05:21:17.886439Z\",0.5929912,null,\"QSQJG\",\"IHH\",false,[],\"60447c12-3295-174a-b464-0e48e7e7adb2\",\"\uD9A6\uDD42\uDB48\uDC78{ϸ\uD9F4\uDFB9\",\"-98\",\"-6774\",null,null,\"71220628197013168435194612379584452975\",\"5425614538527953932523138465150926130640343441613005161485220609918944482202\"]],\"count\":1,\"explain\":{\"jitCompiled\":" + isJitCompiled + "}}", "x where d = 1332121950604084704", new CharSequenceObjHashMap<>() {{
                 put("explain", "true");
             }});
         });
@@ -5940,7 +6006,9 @@ public class IODispatcherTest extends AbstractTest {
     @Test
     public void testQueryRuntimeExceptionAfterPartialSendReportsErrorInJson() throws Exception {
         // partial socket sends park the request, so the failing row resumes in resumeSend()
+        // (see testQueryRuntimeExceptionAfterPartialSendReportsErrorInJsonOnBatchEngine for BATCH)
         getSimpleTester()
+                .withQueryEngine(QueryEngine.LEGACY)
                 .withForceSendFragmentationChunkSize(128)
                 .withHttpServerConfigBuilder(new HttpServerConfigurationBuilder().withSendBufferSize(SMALL_SEND_BUFFER_SIZE))
                 .run((_, _) -> {
@@ -7758,7 +7826,15 @@ public class IODispatcherTest extends AbstractTest {
     @Test
     public void testTriggerNPE() throws Exception {
         getSimpleTester().run((engine, _) -> {
-            testHttpClient.assertGet("{" + "\"query\":\"select npe()\"," + "\"columns\":[{\"name\":\"npe\",\"type\":\"BOOLEAN\"}]," + "\"timestamp\":-1," + "\"dataset\":[[]]," + "\"count\":1," + "\"error\":\"java.lang.NullPointerException\", " + "\"errorPos\":0" + "}", "select npe()");
+            if (engine.getConfiguration().getSqlQueryEngine() == QueryEngine.BATCH) {
+                testHttpClient.assertGet(
+                        "/exec",
+                        "{\"query\":\"select npe()\",\"error\":\"java.lang.NullPointerException\",\"position\":0}",
+                        "select npe()"
+                );
+            } else {
+                testHttpClient.assertGet("{" + "\"query\":\"select npe()\"," + "\"columns\":[{\"name\":\"npe\",\"type\":\"BOOLEAN\"}]," + "\"timestamp\":-1," + "\"dataset\":[[]]," + "\"count\":1," + "\"error\":\"java.lang.NullPointerException\", " + "\"errorPos\":0" + "}", "select npe()");
+            }
             Assert.assertEquals(1, engine.getMetrics().healthMetrics().unhandledErrorsCount());
         });
     }

@@ -44,7 +44,7 @@ import io.questdb.griffin.batch.BatchOperator;
 import io.questdb.griffin.batch.BatchRecord;
 import io.questdb.griffin.batch.BatchRuntime;
 import io.questdb.griffin.batch.BatchView;
-import io.questdb.griffin.batch.LiveViewWindowKernels;
+import io.questdb.griffin.batch.window.LiveViewWindowKernels;
 import io.questdb.griffin.engine.functions.window.BasePartitionedWindowFunction;
 import io.questdb.griffin.engine.functions.window.LiveViewWindowFunctionPlan;
 import io.questdb.griffin.engine.groupby.GroupByAllocator;

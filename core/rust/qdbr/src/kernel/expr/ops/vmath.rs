@@ -76,7 +76,8 @@ use std::simd::cmp::{SimdPartialEq, SimdPartialOrd};
 use std::simd::num::{SimdFloat, SimdInt, SimdUint};
 use std::simd::{Mask, Select, Simd, StdFloat};
 
-use crate::kernel::expr::ops::cast::{small_d2l, small_l2d};
+use crate::kernel::expr::ops::cast::small_d2l;
+use crate::kernel::expr::ops::division::to_double;
 use crate::kernel::expr::ops::fdlibm::{
     self as scalar, AT, ATANHI, ATANLO, BP, C1, C2, C3, C4, C5, C6, CP, CP_H, CP_L, DP_H, DP_L,
     HUGE, INVLN2, INVPIO2, IVLN10, L1, L2, L3, L4, L5, L6, LG1, LG2, LG2_FULL, LG2_H, LG2_L, LG3,
@@ -227,10 +228,10 @@ fn kernel_tan(x: F, y: F, iy: I) -> F {
     let r = y1 + z * (s * (r + v) + y1);
     let r = r + f(T[0]) * s;
     let w = x1 + r;
-    let iy_f = small_l2d(iy);
+    let iy_f = to_double(iy);
     // the one division of each form: w*w/(w+v) for big, -1/w for iy == -1
     let quotient = big.select(w * w, f(-1.0)) / big.select(w + iy_f, w);
-    let sign = small_l2d(n(1) - ((hx >> 30) & n(2)));
+    let sign = to_double(n(1) - ((hx >> 30) & n(2)));
     let big_value = sign * (iy_f - f(2.0) * (x1 - (quotient - r)));
     // -1/(x+r), accurately
     let z_hi = clear_lo(w);
@@ -666,7 +667,7 @@ fn log_normal(x: F, k0: I) -> F {
     let x = with_hi(x, hx | (i ^ n(0x3ff0_0000)));
     let k = k + (i >> 20);
     let fr = x - f(1.0);
-    let dk = small_l2d(k);
+    let dk = to_double(k);
     let s = fr / (f(2.0) + fr);
     let z = s * s;
     let w = z * z;
@@ -740,7 +741,7 @@ pub fn log10(x: F) -> F {
     // n = ilogb(x), plus one when negative, and x / 2^n
     let i = k.simd_lt(n(0)).select(n(1), n(0));
     let reduced = with_hi(scaled, (hs & n(0x000f_ffff)) | ((n(0x3ff) - i) << 20));
-    let y = small_l2d(k + i);
+    let y = to_double(k + i);
     let z = y * f(LOG10_2LO) + f(IVLN10) * log_normal(reduced, n(0));
     let out = x.is_nan().select(x, z + y * f(LOG10_2HI));
     if rare.any() {
@@ -841,7 +842,7 @@ pub fn pow(x: F, y: F) -> F {
     let p_l = v - (p_h - u);
     let z_h = f(CP_H) * p_h;
     let z_l = f(CP_L) * p_h + p_l * f(CP) + dp_l;
-    let t = small_l2d(exponent);
+    let t = to_double(exponent);
     let t1 = clear_lo(((z_h + z_l) + dp_h) + t);
     let t2 = z_l - (((t1 - t) - dp_h) - z_h);
 

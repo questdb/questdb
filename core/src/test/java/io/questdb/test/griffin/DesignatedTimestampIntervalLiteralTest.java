@@ -133,7 +133,18 @@ public class DesignatedTimestampIntervalLiteralTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM xn WHERE ts != '2014-01-02T12:30'").noLeakCheck().timestamp("ts").returns("ts\tts2\tv\n");
             assertQuery("SELECT * FROM x a JOIN x b ON a.v = b.v WHERE b.ts != '2014-01-02T12:30'").noLeakCheck()
                     .noRandomAccess().returns("ts\tts2\tv\tts1\tts21\tv1\n");
-            assertQuery("SELECT * FROM x WHERE ts != '2014-01-02T12:30'").noLeakCheck().assertsPlan("""
+            assertQuery("SELECT * FROM x WHERE ts != '2014-01-02T12:30'").noLeakCheck().withBatchPlan("""
+                    ----------------------------------------
+                    | Id | Operation     | Table | Workers |
+                    ----------------------------------------
+                    |* 0 | Interval Scan | x     |       1 |
+                    ----------------------------------------
+
+                      0 - intervals: ts in [-inf, 2014-01-02T12:30:00Z), [2014-01-02T12:30:00.000001Z, +inf)
+
+                    Note
+                      - output ordered by ts
+                    """).assertsPlan("""
                     PageFrame
                         Row forward scan
                         Interval forward scan on: x
@@ -236,6 +247,7 @@ public class DesignatedTimestampIntervalLiteralTest extends AbstractCairoTest {
                 }
                 // the designated timestamp scans the one instant the text spells
                 assertQuery("SELECT * FROM " + table + " WHERE ts IN '" + epoch + "'").noLeakCheck()
+                        .withBatchPlanContaining("Interval Scan", "intervals: ts in 2014-01-02T12:30:00Z")
                         .assertsPlanContaining("intervals: [(\"" + row + "\",\"" + row + "\")]");
                 // a parameter bound to such text, or to the PostgreSQL date of the row with a zone name, reads alike,
                 // where the scan reads the intervals of the text when the query runs

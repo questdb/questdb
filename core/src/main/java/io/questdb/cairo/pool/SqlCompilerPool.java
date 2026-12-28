@@ -42,7 +42,8 @@ import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.batch.BatchExecution;
-import io.questdb.griffin.batch.BatchPlan;
+import io.questdb.griffin.batch.plan.PhysicalPlan;
+import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.griffin.engine.ops.Operation;
 import io.questdb.griffin.model.ExecutionModel;
 import io.questdb.griffin.model.ExpressionNode;
@@ -185,8 +186,9 @@ public final class SqlCompilerPool extends AbstractMultiTenantPool<SqlCompilerPo
         }
 
         @Override
-        public BatchExecution newBatchExecution(PreparedBatchPlan plan, BatchPlan descriptors, SqlExecutionContext context) throws SqlException {
-            return delegate.newBatchExecution(plan, descriptors, context);
+        public BatchExecution newBatchExecution(PreparedBatchPlan plan, PhysicalPlan descriptors, SqlExecutionContext context,
+                                                @Nullable PlanAnalysis analysis) throws SqlException {
+            return delegate.newBatchExecution(plan, descriptors, context, analysis);
         }
 
         @Override

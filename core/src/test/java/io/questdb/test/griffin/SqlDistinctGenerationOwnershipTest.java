@@ -28,11 +28,20 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cairo.Overrides;
 import org.junit.Assert;
+import org.junit.Before;
 import org.junit.Test;
 
 public class SqlDistinctGenerationOwnershipTest extends AbstractCairoTest {
     private static final String PAGE_TOO_SMALL = "page size is too small to fit a single key";
+
+    @Before
+    @Override
+    public void setUp() {
+        super.setUp();
+        Overrides.assumeLegacyEngine("Tests legacy SqlCodeGenerator DISTINCT small-map constructor failure ownership");
+    }
 
     @Test
     public void testConstructorFailureClosesInputsExactlyOnce() throws Exception {

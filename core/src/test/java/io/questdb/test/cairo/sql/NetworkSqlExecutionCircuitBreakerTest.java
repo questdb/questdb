@@ -840,6 +840,186 @@ public class NetworkSqlExecutionCircuitBreakerTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testFollowTimerIgnoresSourceCancelSentinel() throws Exception {
+        assertMemoryLeak(() -> {
+            final TestMillisecondClock clock = new TestMillisecondClock(1_000);
+            try (
+                    TestNetworkSqlExecutionCircuitBreaker source = newBreaker(clock, 500);
+                    TestNetworkSqlExecutionCircuitBreaker follower = newBreaker(clock, 500)
+            ) {
+                final AtomicBoolean followerFlag = new AtomicBoolean(false);
+                follower.setCancelledFlag(followerFlag);
+                follower.followTimer(source);
+                source.resetTimer();
+
+                Assert.assertTrue(source.isTimerSet());
+                Assert.assertTrue(follower.isTimerSet());
+                Assert.assertFalse(follower.checkIfTripped());
+                Assert.assertFalse(follower.checkIfTrippedNoThrottle());
+                Assert.assertEquals(SqlExecutionCircuitBreaker.STATE_OK, follower.getState());
+                Assert.assertEquals(500, follower.getRemainingTimeoutMillis());
+
+                clock.millis += 100;
+                Assert.assertEquals(400, follower.getRemainingTimeoutMillis());
+
+                // Cancel the connection's breaker (sets source.powerUpTime = Long.MIN_VALUE):
+                // source itself must report cancelled, while follower (another open cursor with its own
+                // uncancelled cancellation binding) must NOT falsely trip or time out.
+                source.cancel();
+
+                Assert.assertTrue(source.isCancelled());
+                Assert.assertTrue(source.isTimerSet());
+                Assert.assertTrue(source.checkIfTripped());
+                Assert.assertTrue(source.checkIfTrippedNoThrottle());
+                Assert.assertEquals(SqlExecutionCircuitBreaker.STATE_CANCELLED, source.getState());
+                Assert.assertEquals(0, source.getRemainingTimeoutMillis());
+                try {
+                    source.statefulThrowExceptionIfTrippedNoThrottle();
+                    Assert.fail("expected source cancellation");
+                } catch (CairoException e) {
+                    Assert.assertEquals(SqlExecutionCircuitBreaker.STATE_CANCELLED, e.getInterruptionReason());
+                }
+
+                Assert.assertFalse(follower.isCancelled());
+                Assert.assertFalse(follower.isTimerSet());
+                Assert.assertFalse(follower.checkIfTripped());
+                Assert.assertFalse(follower.checkIfTrippedNoThrottle());
+                Assert.assertEquals(SqlExecutionCircuitBreaker.STATE_OK, follower.getState());
+                Assert.assertEquals(SqlExecutionCircuitBreaker.STATE_OK, follower.getState(Long.MIN_VALUE, -1));
+                Assert.assertEquals(Long.MAX_VALUE, follower.getRemainingTimeoutMillis());
+                follower.statefulThrowExceptionIfTrippedNoThrottle();
+                follower.statefulThrowExceptionIfTrippedTimeThrottled();
+
+                // Even after advancing clock far past timeout while source retains cancel sentinel, follower stays OK
+                clock.millis += 10_000;
+                Assert.assertFalse(follower.checkIfTripped());
+                Assert.assertEquals(SqlExecutionCircuitBreaker.STATE_OK, follower.getState());
+                follower.statefulThrowExceptionIfTrippedTimeThrottled();
+
+                // Once source arms a fresh real timer, follower observes normal timeout again
+                source.resetTimer();
+                Assert.assertTrue(follower.isTimerSet());
+                Assert.assertEquals(500, follower.getRemainingTimeoutMillis());
+                clock.millis += 501;
+                Assert.assertTrue(follower.checkIfTripped());
+                Assert.assertTrue(follower.checkIfTrippedNoThrottle());
+                Assert.assertEquals(SqlExecutionCircuitBreaker.STATE_TIMEOUT, follower.getState());
+                try {
+                    follower.statefulThrowExceptionIfTrippedNoThrottle();
+                    Assert.fail("expected follower timeout");
+                } catch (CairoException e) {
+                    Assert.assertEquals(SqlExecutionCircuitBreaker.STATE_TIMEOUT, e.getInterruptionReason());
+                }
+
+                // If follower itself is cancelled while source is timed out, cancellation wins over timeout
+                follower.cancel();
+                Assert.assertEquals(SqlExecutionCircuitBreaker.STATE_CANCELLED, follower.getState());
+                try {
+                    follower.statefulThrowExceptionIfTrippedNoThrottle();
+                    Assert.fail("expected follower cancellation");
+                } catch (CairoException e) {
+                    Assert.assertEquals(SqlExecutionCircuitBreaker.STATE_CANCELLED, e.getInterruptionReason());
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testSourceCancelAndWrapperInitEdgeCases() throws Exception {
+        assertMemoryLeak(() -> {
+            final TestMillisecondClock clock = new TestMillisecondClock(1_000);
+            try (
+                    TestNetworkSqlExecutionCircuitBreaker source = newBreaker(clock, 500);
+                    SqlExecutionCircuitBreakerWrapper wrapper = new SqlExecutionCircuitBreakerWrapper(engine, source.getConfiguration());
+                    SqlExecutionCircuitBreakerWrapper nested = new SqlExecutionCircuitBreakerWrapper(engine, source.getConfiguration())
+            ) {
+                // 1. Fresh source with unset timer (powerUpTime == Long.MAX_VALUE): wrapper falls back
+                //    to its own freshly armed timer while still observing source.cancel() on an unregistered follower.
+                Assert.assertFalse(source.isTimerSet());
+                wrapper.init(source);
+                Assert.assertTrue(wrapper.isTimerSet());
+                Assert.assertFalse(wrapper.checkIfTripped());
+                Assert.assertEquals(SqlExecutionCircuitBreaker.STATE_OK, wrapper.getState());
+                Assert.assertEquals(500, wrapper.getRemainingTimeoutMillis());
+
+                clock.millis += 100;
+                Assert.assertEquals(400, wrapper.getRemainingTimeoutMillis());
+
+                source.cancel();
+                Assert.assertTrue(wrapper.isTimerSet());
+                Assert.assertTrue(wrapper.checkIfTripped());
+                Assert.assertTrue(wrapper.checkIfTrippedNoThrottle());
+                Assert.assertEquals(SqlExecutionCircuitBreaker.STATE_CANCELLED, wrapper.getState());
+                Assert.assertEquals(0, wrapper.getRemainingTimeoutMillis());
+                try {
+                    wrapper.statefulThrowExceptionIfTrippedNoThrottle();
+                    Assert.fail("expected source cancellation to trip unregistered follower");
+                } catch (CairoException e) {
+                    Assert.assertEquals(SqlExecutionCircuitBreaker.STATE_CANCELLED, e.getInterruptionReason());
+                }
+
+                // 2. Post-cancel reuse after unsetTimer() (as in PGConnectionContext.prepareForNewQuery()):
+                //    wrapper starts fresh and observes a subsequent cancel.
+                source.unsetTimer();
+                Assert.assertFalse(source.isTimerSet());
+                wrapper.init(source);
+                Assert.assertFalse(wrapper.checkIfTripped());
+                Assert.assertEquals(SqlExecutionCircuitBreaker.STATE_OK, wrapper.getState());
+                Assert.assertEquals(500, wrapper.getRemainingTimeoutMillis());
+                source.cancel();
+                Assert.assertEquals(SqlExecutionCircuitBreaker.STATE_CANCELLED, wrapper.getState());
+
+                // 3. Idle connection whose prior query exceeded timeout, then unsetTimer() ran between queries:
+                //    wrapper must NOT see a spurious STATE_TIMEOUT from the old timestamp.
+                source.resetTimer();
+                clock.millis += 10_000;
+                Assert.assertEquals(SqlExecutionCircuitBreaker.STATE_TIMEOUT, source.getState());
+                source.unsetTimer();
+                wrapper.init(source);
+                Assert.assertFalse(wrapper.checkIfTripped());
+                Assert.assertEquals(SqlExecutionCircuitBreaker.STATE_OK, wrapper.getState());
+                Assert.assertEquals(500, wrapper.getRemainingTimeoutMillis());
+
+                // 4. Polymorphic wrapper unwrapping: passing wrapper as SqlExecutionCircuitBreaker unwraps
+                //    to its delegate and still follows source cancellation.
+                final SqlExecutionCircuitBreaker polymorphic = wrapper;
+                nested.init(polymorphic);
+                Assert.assertFalse(nested.checkIfTripped());
+                source.cancel();
+                Assert.assertEquals(SqlExecutionCircuitBreaker.STATE_CANCELLED, nested.getState());
+
+                // 5. Explicit cancellation binding isolates follower from source's cancel sentinel.
+                source.unsetTimer();
+                final AtomicBoolean queryFlag = new AtomicBoolean(false);
+                source.setCancelledFlag(queryFlag);
+                wrapper.init(source);
+                source.cancel();
+                // source.cancel() flips queryFlag too because it is currently bound on source;
+                // clear flag on source and bind a separate uncancelled flag on a new follower.
+                source.clearCancelledFlag(queryFlag);
+                source.unsetTimer();
+                final AtomicBoolean otherQueryFlag = new AtomicBoolean(false);
+                source.setCancelledFlag(otherQueryFlag);
+                wrapper.init(source);
+                source.clearCancelledFlag(otherQueryFlag);
+                source.cancel();
+                Assert.assertFalse(otherQueryFlag.get());
+                Assert.assertFalse(wrapper.checkIfTripped());
+                Assert.assertEquals(SqlExecutionCircuitBreaker.STATE_OK, wrapper.getState());
+
+                // 6. Switching wrapper to AtomicBooleanCircuitBreaker and NOOP clears followTimer(null)
+                //    so source cancellation no longer affects the wrapper.
+                final AtomicBooleanCircuitBreaker atomic = new AtomicBooleanCircuitBreaker(engine);
+                wrapper.init(atomic);
+                Assert.assertFalse(wrapper.checkIfTripped());
+                wrapper.init(SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER);
+                Assert.assertFalse(wrapper.checkIfTripped());
+                Assert.assertEquals(Long.MAX_VALUE, wrapper.getRemainingTimeoutMillis());
+            }
+        });
+    }
+
     private static void assertConditionalClearLinearizesWithCancel(SqlExecutionCircuitBreaker breaker) throws Exception {
         FiberCancellationSignal signal = new FiberCancellationSignal();
         breaker.setCancelledFlag(signal);

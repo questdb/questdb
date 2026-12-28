@@ -22,11 +22,12 @@ use common::{
     write_parquet_column, Encoding, Null, COUNT,
 };
 
-use questdbr::allocator::{MemTracking, QdbAllocator};
+use questdbr::allocator::{Accounts, MemTracking, QdbAllocator};
 use questdbr::parquet::qdb_metadata::{QdbMeta, QdbMetaCol, QdbMetaColFormat};
 use questdbr::parquet_metadata::convert::{convert_from_parquet, NoBloomFilterSource};
 use questdbr::parquet_metadata::reader::ParquetMetaReader;
 use questdbr::parquet_metadata::types::{Codec, ColumnFlags, FieldRepetition};
+use questdbr::parquet_read::column_chunk::ColumnChunk;
 use questdbr::parquet_read::decode_column::{
     decode_column_chunk_filtered_with_params, decode_column_chunk_with_params,
     reconstruct_descriptor,
@@ -41,6 +42,7 @@ use parquet2::schema::Repetition as P2Repetition;
 struct TestAlloc {
     _mem_tracking: Box<MemTracking>,
     _tagged_used: Box<AtomicUsize>,
+    _accounts: Box<Accounts>,
     allocator: QdbAllocator,
 }
 
@@ -48,10 +50,17 @@ impl TestAlloc {
     fn new() -> Self {
         let mem_tracking = Box::new(MemTracking::new());
         let tagged_used = Box::new(AtomicUsize::new(0));
-        let allocator = QdbAllocator::new(&*mem_tracking, std::ptr::null(), &*tagged_used, 65);
+        let accounts = Box::new(Accounts::new(
+            &*mem_tracking,
+            std::ptr::null(),
+            &*tagged_used,
+            65,
+        ));
+        let allocator = accounts.allocator();
         Self {
             _mem_tracking: mem_tracking,
             _tagged_used: tagged_used,
+            _accounts: accounts,
             allocator,
         }
     }
@@ -259,10 +268,12 @@ fn run_e2e_pipeline(parquet_bytes: &[u8]) {
             decode_column_chunk_with_params(
                 &mut ctx,
                 &mut bufs,
-                &parquet_bytes[col_start..col_end],
-                compression,
-                descriptor,
-                chunk.num_values as i64,
+                ColumnChunk {
+                    bytes: parquet_bytes[col_start..col_end].into(),
+                    compression,
+                    descriptor,
+                    num_values: chunk.num_values as i64,
+                },
                 col_info,
                 0,
                 rg_rows,
@@ -406,10 +417,12 @@ fn run_e2e_pipeline_multi(parquet_bytes: &[u8]) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) 
             decode_column_chunk_with_params(
                 &mut ctx,
                 &mut bufs,
-                &parquet_bytes[col_start..col_end],
-                compression,
-                descriptor,
-                chunk.num_values as i64,
+                ColumnChunk {
+                    bytes: parquet_bytes[col_start..col_end].into(),
+                    compression,
+                    descriptor,
+                    num_values: chunk.num_values as i64,
+                },
                 col_info,
                 0,
                 rg_rows,
@@ -1075,10 +1088,12 @@ fn e2e_multiple_row_groups() {
         let decoded_rows = decode_column_chunk_with_params(
             &mut ctx,
             &mut bufs,
-            &parquet_bytes[col_start..col_end],
-            compression,
-            descriptor,
-            chunk.num_values as i64,
+            ColumnChunk {
+                bytes: parquet_bytes[col_start..col_end].into(),
+                compression,
+                descriptor,
+                num_values: chunk.num_values as i64,
+            },
             col_info,
             0,
             rg_rows,
@@ -1182,10 +1197,12 @@ fn run_e2e_filtered<const FILL_NULLS: bool>(parquet_bytes: &[u8], rows_filter: &
     decode_column_chunk_filtered_with_params::<FILL_NULLS>(
         &mut ctx,
         &mut bufs,
-        &parquet_bytes[col_start..col_end],
-        compression,
-        descriptor,
-        chunk.num_values as i64,
+        ColumnChunk {
+            bytes: parquet_bytes[col_start..col_end].into(),
+            compression,
+            descriptor,
+            num_values: chunk.num_values as i64,
+        },
         col_info,
         0,
         rg_rows,

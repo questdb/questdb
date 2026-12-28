@@ -1,16 +1,67 @@
+use parquet2::compression::Compression;
 use parquet2::encoding::get_length;
 use parquet2::error::{Error, Result};
 use parquet2::page::DataPageHeaderExt;
+use parquet2::read::SlicedDataPage;
 use parquet2::{encoding::Encoding, metadata::Descriptor, page::DataPageHeader};
+use std::cell::Cell;
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct DataPage<'a> {
     pub header: &'a DataPageHeader,
     pub descriptor: &'a Descriptor,
     pub buffer: &'a [u8],
+    /// Where the last decode of the page stopped, for a page that windows decode one after the
+    /// other.
+    pub position: Option<&'a Cell<PagePosition>>,
+}
+
+/// Where a decode can enter the runs of a page that wants no row before `row`: at the page's first
+/// run, the default, or where the decode of the rows before stopped.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PagePosition {
+    pub row: usize,
+    pub levels: LevelPosition,
+    pub values: ValuePosition,
+}
+
+/// A place in the definition levels of a page: byte `offset`, behind the levels of `rows` rows, of
+/// which `values` have a value. A run starts there, unless `bits` is not 0: the levels of that many
+/// rows are left of a bit-packed run.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LevelPosition {
+    pub rows: usize,
+    pub values: usize,
+    pub offset: usize,
+    pub bits: usize,
+}
+
+/// A place in the encoded values of a page where its decoder can start: byte `offset`, behind
+/// `values` values.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ValuePosition {
+    pub values: usize,
+    pub offset: usize,
 }
 
 impl DataPage<'_> {
+    /// Where a decode of the rows from `row` on enters the page.
+    pub fn start(&self, row: usize) -> PagePosition {
+        match self.position.map(Cell::get) {
+            Some(position) if position.row <= row => position,
+            _ => PagePosition::default(),
+        }
+    }
+
+    /// Tells the decode of the next window that this one stopped behind the rows before `row`, at
+    /// `place`, as long as the page has more rows.
+    pub fn stop(&self, row: usize, place: impl FnOnce() -> (LevelPosition, ValuePosition)) {
+        if let Some(cell) = self.position.filter(|_| row < self.num_values()) {
+            let (levels, values) = place();
+            cell.set(PagePosition { row, levels, values });
+        }
+    }
+
     pub fn encoding(&self) -> Encoding {
         match &self.header {
             DataPageHeader::V1(d) => d.encoding(),
@@ -22,6 +73,41 @@ impl DataPage<'_> {
         self.header.num_values()
     }
 }
+/// A data page as its chunk stores it: `page` has the bytes in the file, which may be compressed.
+#[derive(Clone, Copy)]
+pub struct StoredPage<'a> {
+    pub page: DataPage<'a>,
+    pub compression: Compression,
+    pub uncompressed_size: usize,
+}
+
+impl StoredPage<'_> {
+    pub fn is_compressed(&self) -> bool {
+        if self.compression == Compression::Uncompressed {
+            return false;
+        }
+        match self.page.header {
+            DataPageHeader::V1(_) => true,
+            DataPageHeader::V2(header) => header.is_compressed.unwrap_or(true),
+        }
+    }
+}
+
+impl<'a> From<&'a SlicedDataPage<'_>> for StoredPage<'a> {
+    fn from(page: &'a SlicedDataPage<'_>) -> Self {
+        StoredPage {
+            page: DataPage {
+                header: &page.header,
+                descriptor: &page.descriptor,
+                buffer: page.buffer,
+                position: None,
+            },
+            compression: page.compression,
+            uncompressed_size: page.uncompressed_size,
+        }
+    }
+}
+
 /// An uncompressed, encoded dictionary page.
 #[derive(Debug)]
 pub struct DictPage<'a> {

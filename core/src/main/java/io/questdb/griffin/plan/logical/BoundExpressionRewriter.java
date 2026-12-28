@@ -55,10 +55,14 @@ import org.jetbrains.annotations.Nullable;
  * conversion.
  */
 public final class BoundExpressionRewriter implements Mutable {
+    // Maximum expression node count allowed when an optional substitution expands columns.
+    // Caps exponential AST blowup (e.g. pushing filters through deep computed UNION ALL projections).
+    private static final int MAX_SUBSTITUTED_NODES = 1_024;
     private static final int PROPAGATED_FLAGS = BoundExpression.NON_DETERMINISTIC | BoundExpression.RANDOM
-            | BoundExpression.NO_RANDOM_ACCESS | BoundExpression.NO_PARALLELISM;
+            | BoundExpression.NO_RANDOM_ACCESS | BoundExpression.NO_PARALLELISM | BoundExpression.SERIAL;
     private final ObjList<BoundExpression> tmpArguments;
     private final MonotonicTimestampFunctionFactory.ConstantArguments constantArguments = new MonotonicTimestampFunctionFactory.ConstantArguments();
+    private final CallReplacement callReplacement = new CallReplacement();
     private final ObjectPool<ColumnExpression> columns;
     private final CairoConfiguration configuration;
     private final ColumnRemap columnRemap = new ColumnRemap();
@@ -84,7 +88,12 @@ public final class BoundExpressionRewriter implements Mutable {
 
         @Override
         BoundExpression mapLeaf(BoundExpression leaf) {
-            return leaf instanceof ColumnExpression column ? constants.next().ofNullOfType(column.getDataType(), column.getPosition()) : copyLeaf(leaf);
+            if (leaf instanceof ColumnExpression column) {
+                final ConstantExpression mapped = constants.next().ofNullOfType(column.getDataType(), column.getPosition());
+                mapped.copyFoldedSubqueriesFrom(column);
+                return mapped;
+            }
+            return copyLeaf(leaf);
         }
     };
     private final ObjectPool<OuterColumnExpression> outerColumns;
@@ -111,6 +120,7 @@ public final class BoundExpressionRewriter implements Mutable {
     private final ObjectPool<ObjList<BoundExpression>> rewriteArguments;
     private final RewrittenArguments rewrittenArguments = new RewrittenArguments();
     private final Substitution substitution = new Substitution();
+    private final IntList replacementNodes = new IntList();
     private final IntList substitutedColumnId = new IntList(1);
     private final ObjList<BoundExpression> substitutedValue = new ObjList<>(1);
     private final ObjectPool<TypeExpression> types;
@@ -175,12 +185,14 @@ public final class BoundExpressionRewriter implements Mutable {
     @Override
     public void clear() {
         rewriteArguments.clear();
+        callReplacement.of(null);
         columnRemap.of(null);
         projectionRemap.of(null, false);
         projectionSubstitution.of(null);
         remappedCopy.of(null);
         rewrittenArguments.of(null, null, false);
         substitution.of(null, null);
+        replacementNodes.clear();
         substitutedColumnId.clear();
         substitutedValue.clear();
         foldedSubqueryTarget = null;
@@ -358,11 +370,28 @@ public final class BoundExpressionRewriter implements Mutable {
         return constants.next().ofBoolean(value, position);
     }
 
+    public ConstantExpression newBooleanConstant(boolean value, int position, @Nullable RequirementFact fact) {
+        return constants.next().ofBoolean(value, position).withAdministrativeFact(fact);
+    }
+
     /**
      * The NULL of the type, as a constant, see {@link ConstantExpression#ofNullOfType}.
      */
     public BoundExpression newNullConstant(int type, int position) {
         return constants.next().ofNullOfType(type, position);
+    }
+
+    public ConstantExpression newNullConstant(int type, int position, @Nullable RequirementFact fact) {
+        return constants.next().ofNullOfType(type, position).withAdministrativeFact(fact);
+    }
+
+    public ConstantExpression withAdministrativeFact(ConstantExpression constant, @Nullable RequirementFact fact) {
+        if (constant.getAdministrativeFact() == fact) {
+            return constant;
+        }
+        final ConstantExpression copy = constants.next().of(constant, constant.getSource()).withAdministrativeFact(fact);
+        copy.copyFoldedSubqueriesFrom(constant);
+        return copy;
     }
 
     public BoundExpression newFalseConstant(int position) {
@@ -402,10 +431,10 @@ public final class BoundExpressionRewriter implements Mutable {
     }
 
     /**
-     * The call over its arguments over the NULL row, which the caller rewrote, see {@link #overNullRow(BoundExpression)},
-     * with the flags those arguments give it, see {@link #substitutedFlags}.
+     * The call over {@code arguments}, which the caller rewrote, with the flags those arguments give it, see
+     * {@link #substitutedFlags}.
      */
-    public FunctionExpression overNullRow(FunctionExpression call, ObjList<BoundExpression> arguments) {
+    public FunctionExpression overArguments(FunctionExpression call, ObjList<BoundExpression> arguments) {
         return substituted(call, arguments);
     }
 
@@ -448,6 +477,14 @@ public final class BoundExpressionRewriter implements Mutable {
             return replaceConjunction(call, removeConjunct(call.argumentAt(0), conjunct), removeConjunct(call.argumentAt(1), conjunct));
         }
         return predicate;
+    }
+
+    /**
+     * Returns the expression with what the rule returns in place of each call it replaces, whose arguments it does not
+     * see. Unchanged sub-expressions are shared.
+     */
+    public BoundExpression replaceCalls(BoundExpression expression, CallRule rule) {
+        return map(expression, callReplacement.of(rule), false);
     }
 
     public BoundExpression replaceConjunction(FunctionExpression original, BoundExpression left, BoundExpression right) throws SqlException {
@@ -510,15 +547,21 @@ public final class BoundExpressionRewriter implements Mutable {
      * substitution deepens the expression past the limit, see {@link #isDeepened}.
      */
     public @Nullable BoundExpression trySubstituteColumns(BoundExpression expression, IntList columnIds, ObjList<BoundExpression> replacements) {
+        if (exceedsNodeLimitForColumns(expression, columnIds, replacements)) {
+            return null;
+        }
         final BoundExpression substituted = substituteColumns(expression, columnIds, replacements);
         return isDeepened(expression, substituted) ? null : substituted;
     }
 
     /**
      * Substitutes as {@link #substituteProjection} does; null, for the caller to decline the rewrite, when the
-     * substitution deepens the expression past the limit, see {@link #isDeepened}.
+     * substitution deepens the expression past the limit, see {@link #isDeepened}, or expands it past the node budget.
      */
     public @Nullable BoundExpression trySubstituteProjection(BoundExpression expression, ProjectPlan projection) {
+        if (exceedsNodeLimitForProjection(expression, projection)) {
+            return null;
+        }
         final BoundExpression substituted = substituteProjection(expression, projection);
         return isDeepened(expression, substituted) ? null : substituted;
     }
@@ -556,9 +599,9 @@ public final class BoundExpressionRewriter implements Mutable {
     }
 
     /**
-     * Replaces each column with the expression the projection computes for it: an input column or
-     * a timestamp offset. Each reference reads its own copy of the projected expression, so the projection keeps
-     * its own preparation.
+     * Replaces each column of the projection with the expression the projection computes for it: an input column or
+     * a timestamp offset. A column of another plan stays. Each reference reads its own copy of the projected
+     * expression, so the projection keeps its own preparation.
      */
     public BoundExpression substituteProjection(BoundExpression expression, ProjectPlan projection) {
         return map(expression, projectionSubstitution.of(projection), true);
@@ -621,6 +664,7 @@ public final class BoundExpressionRewriter implements Mutable {
         boolean isNonDeterministic = factory.isNonDeterministic();
         final boolean isArgumentIgnoring = factory.isArgumentIgnoring();
         boolean isParallel = factory.supportsParallelism() && !ColumnType.isSymbol(call.getDataType());
+        int serialFlag = factory.supportsParallelism() ? 0 : BoundExpression.SERIAL;
         for (int i = 0, n = arguments.size(); i < n; i++) {
             final int argumentFlags = arguments.getQuick(i).getFunctionFlags();
             isNonDeterministic |= (argumentFlags & BoundExpression.NON_DETERMINISTIC) != 0;
@@ -628,6 +672,7 @@ public final class BoundExpressionRewriter implements Mutable {
                 continue;
             }
             isParallel &= isArgumentIgnoring || (argumentFlags & BoundExpression.NO_PARALLELISM) == 0;
+            serialFlag |= isArgumentIgnoring ? 0 : argumentFlags & BoundExpression.SERIAL;
             final int originalFlags = call.argumentAt(i).getFunctionFlags();
             flags |= argumentFlags & ~originalFlags & PROPAGATED_FLAGS;
             flags &= argumentFlags | ~BoundExpression.STABLE_WITHIN_EXECUTION;
@@ -654,6 +699,7 @@ public final class BoundExpressionRewriter implements Mutable {
             // as binding derives it: a constant in place of a SYMBOL call, which runs on one thread, lets the call run
             // on several
             flags = isParallel ? flags & ~BoundExpression.NO_PARALLELISM : flags | BoundExpression.NO_PARALLELISM;
+            flags = flags & ~BoundExpression.SERIAL | serialFlag;
         }
         return flags;
     }
@@ -778,6 +824,10 @@ public final class BoundExpressionRewriter implements Mutable {
         if (right instanceof ConstantExpression constant && constant.getLongValue() == 0) {
             return falseConjunction(constant, firstAdministrative(left, right), left, right, position);
         }
+        if (left instanceof ConstantExpression leftConst && right instanceof ConstantExpression rightConst) {
+            final ConstantExpression combined = withAdministrativeFact(rightConst, firstAdministrative(leftConst, rightConst));
+            return trueConjunction(leftConst, combined);
+        }
         if (left instanceof ConstantExpression constant && constant.getAdministrativeFact() == null) {
             return trueConjunction(constant, right);
         }
@@ -816,7 +866,13 @@ public final class BoundExpressionRewriter implements Mutable {
             case BindVariableExpression parameter -> {
                 final BindVariableExpression paramCopy = parameters.next().of(parameter.getName(), parameter.getDataType(),
                         parameter.getFunctionFlags(), parameter.getPosition(), parameter.isDirectReference());
-                yield parameter.isPredefined() ? paramCopy.markPredefined() : paramCopy;
+                if (parameter.isPredefined()) {
+                    paramCopy.markPredefined();
+                }
+                if (parameter.isDynamicType()) {
+                    paramCopy.markDynamicType();
+                }
+                yield paramCopy;
             }
             case TypeExpression type -> types.next().of(type.getDataType(), type.getPosition());
             case CursorExpression cursor -> cursor;
@@ -836,16 +892,188 @@ public final class BoundExpressionRewriter implements Mutable {
         return TreeWalk.CONTINUE;
     }
 
-    private void collectSubqueriesOnto(BoundExpression target, @Nullable BoundExpression source) {
+    public void collectSubqueriesOnto(BoundExpression target, @Nullable BoundExpression source) {
         if (source == null) {
             return;
         }
+        final BoundExpression previousTarget = foldedSubqueryTarget;
         foldedSubqueryTarget = target;
         try {
             source.walk(foldedSubqueryCollector);
         } finally {
-            foldedSubqueryTarget = null;
+            foldedSubqueryTarget = previousTarget;
         }
+    }
+
+    private static int countNodes(BoundExpression expression, int cap) {
+        if (cap <= 0) {
+            return 1;
+        }
+        int total = 1;
+        if (expression instanceof FunctionExpression call) {
+            for (int i = 0, n = call.getArgumentCount(); i < n && total <= cap; i++) {
+                final BoundExpression argument = call.argumentAt(i);
+                if (argument != null) {
+                    total += countNodes(argument, cap - total + 1);
+                }
+            }
+        }
+        return total;
+    }
+
+    private static int countSubstitutedNodesForColumns(
+            BoundExpression expression,
+            IntList columnIds,
+            ObjList<BoundExpression> replacements,
+            IntList replacementSizes,
+            int cap
+    ) {
+        if (cap <= 0) {
+            return 1;
+        }
+        if (expression instanceof ColumnExpression column) {
+            final int index = columnIds.indexOf(column.getColumnId(), 0, columnIds.size());
+            if (index < 0) {
+                return 1;
+            }
+            int size = replacementSizes.getQuick(index);
+            if (size < 0) {
+                size = countNodes(replacements.getQuick(index), MAX_SUBSTITUTED_NODES);
+                replacementSizes.setQuick(index, size);
+            }
+            return size;
+        }
+        int total = 1;
+        if (expression instanceof FunctionExpression call) {
+            for (int i = 0, n = call.getArgumentCount(); i < n && total <= cap; i++) {
+                final BoundExpression argument = call.argumentAt(i);
+                if (argument != null) {
+                    total += countSubstitutedNodesForColumns(argument, columnIds, replacements, replacementSizes, cap - total + 1);
+                }
+            }
+        }
+        return total;
+    }
+
+    private static int countSubstitutedNodesForProjection(
+            BoundExpression expression,
+            OutputSchema output,
+            ObjList<BoundExpression> expressions,
+            IntList replacementSizes,
+            int cap
+    ) {
+        if (cap <= 0) {
+            return 1;
+        }
+        if (expression instanceof ColumnExpression column) {
+            final int index = output.getColumnIndexById(column.getColumnId());
+            if (index < 0) {
+                return 1;
+            }
+            int size = replacementSizes.getQuick(index);
+            if (size < 0) {
+                size = countNodes(expressions.getQuick(index), MAX_SUBSTITUTED_NODES);
+                replacementSizes.setQuick(index, size);
+            }
+            return size;
+        }
+        int total = 1;
+        if (expression instanceof FunctionExpression call) {
+            for (int i = 0, n = call.getArgumentCount(); i < n && total <= cap; i++) {
+                final BoundExpression argument = call.argumentAt(i);
+                if (argument != null) {
+                    total += countSubstitutedNodesForProjection(argument, output, expressions, replacementSizes, cap - total + 1);
+                }
+            }
+        }
+        return total;
+    }
+
+    private static boolean hasExpandingReplacementForColumns(
+            BoundExpression expression,
+            IntList columnIds,
+            ObjList<BoundExpression> replacements,
+            IntList replacementSizes
+    ) {
+        if (expression instanceof ColumnExpression column) {
+            final int index = columnIds.indexOf(column.getColumnId(), 0, columnIds.size());
+            if (index < 0) {
+                return false;
+            }
+            int size = replacementSizes.getQuick(index);
+            if (size < 0) {
+                size = countNodes(replacements.getQuick(index), 1);
+                replacementSizes.setQuick(index, size);
+            }
+            return size > 1;
+        }
+        if (expression instanceof FunctionExpression call) {
+            for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+                final BoundExpression argument = call.argumentAt(i);
+                if (argument != null && hasExpandingReplacementForColumns(argument, columnIds, replacements, replacementSizes)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasExpandingReplacementForProjection(
+            BoundExpression expression,
+            OutputSchema output,
+            ObjList<BoundExpression> expressions,
+            IntList replacementSizes
+    ) {
+        if (expression instanceof ColumnExpression column) {
+            final int index = output.getColumnIndexById(column.getColumnId());
+            if (index < 0) {
+                return false;
+            }
+            int size = replacementSizes.getQuick(index);
+            if (size < 0) {
+                size = countNodes(expressions.getQuick(index), 1);
+                replacementSizes.setQuick(index, size);
+            }
+            return size > 1;
+        }
+        if (expression instanceof FunctionExpression call) {
+            for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+                final BoundExpression argument = call.argumentAt(i);
+                if (argument != null && hasExpandingReplacementForProjection(argument, output, expressions, replacementSizes)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private boolean exceedsNodeLimitForColumns(BoundExpression expression, IntList columnIds, ObjList<BoundExpression> replacements) {
+        replacementNodes.setAll(columnIds.size(), -1);
+        final int estimated = countSubstitutedNodesForColumns(expression, columnIds, replacements, replacementNodes, MAX_SUBSTITUTED_NODES);
+        if (estimated <= MAX_SUBSTITUTED_NODES) {
+            return false;
+        }
+        final int original = countNodes(expression, MAX_SUBSTITUTED_NODES);
+        if (original <= MAX_SUBSTITUTED_NODES) {
+            return true;
+        }
+        // The original expression already exceeds the cap; only decline when a substitution expands it.
+        return hasExpandingReplacementForColumns(expression, columnIds, replacements, replacementNodes);
+    }
+
+    private boolean exceedsNodeLimitForProjection(BoundExpression expression, ProjectPlan projection) {
+        final OutputSchema output = projection.getOutput();
+        final ObjList<BoundExpression> expressions = projection.getExpressions();
+        replacementNodes.setAll(expressions.size(), -1);
+        final int estimated = countSubstitutedNodesForProjection(expression, output, expressions, replacementNodes, MAX_SUBSTITUTED_NODES);
+        if (estimated <= MAX_SUBSTITUTED_NODES) {
+            return false;
+        }
+        final int original = countNodes(expression, MAX_SUBSTITUTED_NODES);
+        if (original <= MAX_SUBSTITUTED_NODES) {
+            return true;
+        }
+        return hasExpandingReplacementForProjection(expression, output, expressions, replacementNodes);
     }
 
     private ConstantExpression falseConjunction(
@@ -867,7 +1095,7 @@ public final class BoundExpressionRewriter implements Mutable {
         return result;
     }
 
-    private boolean hasTrackedSubqueries(@Nullable BoundExpression expression) {
+    public boolean hasTrackedSubqueries(@Nullable BoundExpression expression) {
         if (expression == null) {
             return false;
         }
@@ -938,6 +1166,7 @@ public final class BoundExpressionRewriter implements Mutable {
     }
 
     private BoundExpression substituteColumn0(BoundExpression expression, int columnId, BoundExpression replacement) {
+        replacementNodes.clear();
         substitutedColumnId.clear();
         substitutedColumnId.add(columnId);
         substitutedValue.clear();
@@ -982,6 +1211,15 @@ public final class BoundExpressionRewriter implements Mutable {
     }
 
     /**
+     * Returns the expression in place of a call, the call itself to keep it as it is, or null to go on with its
+     * arguments.
+     */
+    @FunctionalInterface
+    public interface CallRule {
+        BoundExpression replace(FunctionExpression call);
+    }
+
+    /**
      * Decides whether a conjunct of an AND tree passes.
      */
     @FunctionalInterface
@@ -1008,6 +1246,26 @@ public final class BoundExpressionRewriter implements Mutable {
          */
         BoundExpression replaceCall(FunctionExpression call) {
             return null;
+        }
+    }
+
+    // Replaces the calls a rule replaces.
+    private final class CallReplacement extends ExpressionMap {
+        private CallRule rule;
+
+        @Override
+        BoundExpression mapLeaf(BoundExpression leaf) {
+            return leaf;
+        }
+
+        @Override
+        BoundExpression replaceCall(FunctionExpression call) {
+            return rule.replace(call);
+        }
+
+        private CallReplacement of(CallRule rule) {
+            this.rule = rule;
+            return this;
         }
     }
 
@@ -1089,6 +1347,9 @@ public final class BoundExpressionRewriter implements Mutable {
                 return leaf;
             }
             final int index = projection.getOutput().getColumnIndexById(column.getColumnId());
+            if (index < 0) {
+                return leaf;
+            }
             final BoundExpression projected = projection.getExpressions().getQuick(index);
             if (projected instanceof ColumnExpression projectedColumn) {
                 final ColumnExpression mapped = columns.next().of(projectedColumn.getColumnId(), column.getDataType(), column.getPosition(),
@@ -1097,7 +1358,10 @@ public final class BoundExpressionRewriter implements Mutable {
                 mapped.copyFoldedSubqueriesFrom(projectedColumn);
                 return mapped;
             }
-            final FunctionExpression mapped = ((FunctionExpression) copy(projected)).markProjectedOffset();
+            final BoundExpression mapped = copy(projected);
+            if (mapped instanceof FunctionExpression function && TimestampOffsetFunctionFactory.of(function) != null) {
+                function.markProjectedOffset();
+            }
             mapped.copyFoldedSubqueriesFrom(column);
             return mapped;
         }

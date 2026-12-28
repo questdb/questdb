@@ -35,6 +35,7 @@ import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.TextPlanSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.DefaultTestCairoConfiguration;
+import io.questdb.test.cairo.Overrides;
 import io.questdb.test.griffin.SpliceJoinTest.TrackingFactory;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -50,6 +51,7 @@ public class TemporalJoinTest extends AbstractCairoTest {
 
     @Test
     public void testConstructorFailuresConsumeInputsAndPreservePrimary() throws Exception {
+        Overrides.assumeLegacyEngine("tests legacy SqlCodeGenerator small-map constructor failure cleanup");
         assertMemoryLeak(() -> {
             final RuntimeException[] armedFailure = {null};
             try (
@@ -268,7 +270,13 @@ public class TemporalJoinTest extends AbstractCairoTest {
                 try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
                     final SqlException error = Assert.assertThrows(SqlException.class,
                             () -> compiler.compile("SELECT * FROM lp_join_m() m ASOF JOIN lp_join_s() s ON k", sqlExecutionContext));
-                    Assert.assertEquals("left side of time series join has no timestamp", error.getFlyweightMessage().toString());
+                    // BATCH appends a TIMESTAMP(column) hint to the missing-timestamp error.
+                    Assert.assertEquals(
+                            isBatchEngine()
+                                    ? "left side of time series join has no timestamp, name one with TIMESTAMP(column)"
+                                    : "left side of time series join has no timestamp",
+                            error.getFlyweightMessage().toString()
+                    );
                     Assert.assertEquals(28, error.getPosition());
                     Assert.assertEquals(1, master.closeCount);
                     Assert.assertEquals(1, slave.closeCount);
@@ -294,7 +302,11 @@ public class TemporalJoinTest extends AbstractCairoTest {
         try (RecordCursorFactory factory = retained) {
             Assert.assertEquals(2, factory.getMetadata().getTimestampIndex());
             Assert.assertEquals(6, factory.getMetadata().getColumnCount());
-            assertPlanContains(factory, algorithm);
+            // BATCH uses unified Asof/Lt Join Frame Lookup for table-backed slaves and ignores legacy fullFat/asof_* hints.
+            final String expectedPlanAlgorithm = isBatchEngine()
+                    ? (algorithm.startsWith("Lt ") ? "Lt Join Frame Lookup" : "Asof Join Frame Lookup")
+                    : algorithm;
+            assertPlanContains(factory, expectedPlanAlgorithm);
             Assert.assertEquals(RecordCursorFactory.SCAN_DIRECTION_FORWARD, factory.getScanDirection());
             assertFactory(factory).withContext(sqlExecutionContext).inferRandomAccess().inferTimestamp().sizeMayVary().returns(expected);
         }

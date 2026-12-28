@@ -28,32 +28,40 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.BindVariableService;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
-import io.questdb.griffin.batch.BatchArtifactCache;
 import io.questdb.griffin.batch.BatchExecution;
-import io.questdb.griffin.batch.BatchPlan;
-import io.questdb.griffin.model.ExpressionNode;
+import io.questdb.griffin.batch.plan.PhysicalPlan;
+import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.griffin.model.QueryModel;
 import io.questdb.griffin.plan.logical.BindVariableExpression;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.CursorExpression;
+import io.questdb.griffin.plan.logical.FunctionExpression;
+import io.questdb.griffin.plan.logical.FunctionSourcePlan;
+import io.questdb.griffin.plan.logical.LogicalPlan;
+import io.questdb.griffin.plan.logical.PlanExpressionVisitor;
 import io.questdb.griffin.plan.logical.PlanTables;
+import io.questdb.griffin.plan.logical.PlanVisitor;
+import io.questdb.griffin.plan.logical.ReadPlan;
 import io.questdb.griffin.plan.logical.Subquery;
+import io.questdb.griffin.plan.logical.TreeWalk;
+import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.CharSequenceHashSet;
+import io.questdb.std.ObjHashSet;
 import io.questdb.std.ObjList;
-import io.questdb.std.ObjectPool;
-import io.questdb.std.QuietCloseable;
 import org.jetbrains.annotations.Nullable;
 
-public final class PreparedBatchPlan implements QuietCloseable {
+public final class PreparedBatchPlan {
     private final @Nullable ObjList<Parameter> parameters;
-    // the code the plan's generation compiled, which each execution reuses
-    final BatchArtifactCache artifacts;
+    // the classes that the generation of the plan defined, which each execution reuses
+    final BytecodeAssembler.DefinedClasses classes;
     final PlanTables tables;
     final @Nullable TableFunctionSources.Templates sources;
     final ObjList<Subquery> subqueries;
     final ObjList<QueryModel> subqueryModels = new ObjList<>();
 
     PreparedBatchPlan(PlanTables tables, TableFunctionSources functionSources, ObjList<QueryModel> models, ObjList<Subquery> subqueries,
-                      ObjectPool<BindVariableExpression> bindings, BindVariableService bindService, BatchArtifactCache artifacts) throws SqlException {
-        this.artifacts = artifacts;
+                      LogicalPlan root, BindVariableService bindService, BytecodeAssembler.DefinedClasses classes) throws SqlException {
+        this.classes = classes;
         this.tables = tables;
         this.subqueries = new ObjList<>(subqueries);
         for (int i = 0, n = models.size(); i < n; i++) {
@@ -66,41 +74,30 @@ public final class PreparedBatchPlan implements QuietCloseable {
             parameters = null;
         } else {
             final CharSequenceHashSet names = new CharSequenceHashSet();
-            for (int i = 0, n = bindings.getPos(); i < n; i++) {
-                names.add(bindings.peekQuick(i).getName());
-            }
-            if (sources != null) {
-                for (int i = 0, n = sources.expressions.size(); i < n; i++) {
-                    collectParameters(sources.expressions.getQuick(i), names);
-                }
-            }
+            final CharSequenceHashSet strictNames = new CharSequenceHashSet();
+            final ParameterCollector collector = new ParameterCollector(names, strictNames, functionSources);
+            collector.collect(root);
             parameters = new ObjList<>(names.size());
             for (int i = 0, n = names.size(); i < n; i++) {
                 final String name = names.get(i).toString();
                 final int index = name.charAt(0) == ':' ? -1 : FunctionResolver.bindVariableIndex(0, name);
                 final Function value = index < 0 ? bindService.getFunction(name) : bindService.getFunction(index);
                 if (value != null) {
-                    parameters.add(new Parameter(name, index, value.getType()));
+                    final boolean isVarcharAcceptedForString = value.getType() == ColumnType.STRING && !strictNames.contains(name);
+                    parameters.add(new Parameter(name, index, value.getType(), isVarcharAcceptedForString));
                 }
             }
         }
     }
 
     /**
-     * Releases the plan's references on its compiled code; executions still open keep theirs.
+     * Builds another execution of {@code physicalPlan} in a compiler of its own: it instantiates
+     * the physical plan concurrently with other executions, see {@link PhysicalPlan#instantiate}.
+     * {@code analysis}: what the execution measures as EXPLAIN ANALYZE runs it, or null.
      */
-    @Override
-    public void close() {
-        artifacts.close();
-    }
-
-    /**
-     * Builds another execution of the plan, whose descriptors {@code descriptors} are, in a compiler of its own: it
-     * instantiates the descriptors, concurrently with other executions, see {@link BatchPlan#instantiate}.
-     */
-    public BatchExecution newExecution(BatchPlan descriptors, SqlExecutionContext context) throws SqlException {
+    public BatchExecution newExecution(PhysicalPlan physicalPlan, SqlExecutionContext context, @Nullable PlanAnalysis analysis) throws SqlException {
         try (SqlCompiler compiler = context.getCairoEngine().getSqlCompiler()) {
-            return compiler.newBatchExecution(this, descriptors, context);
+            return compiler.newBatchExecution(this, physicalPlan, context, analysis);
         }
     }
 
@@ -117,23 +114,12 @@ public final class PreparedBatchPlan implements QuietCloseable {
         }
     }
 
-    private static void collectParameters(ExpressionNode expression, CharSequenceHashSet names) {
-        if (expression == null) {
-            return;
-        }
-        if (expression.type == ExpressionNode.BIND_VARIABLE) {
-            names.add(expression.token);
-        }
-        collectParameters(expression.lhs, names);
-        collectParameters(expression.rhs, names);
-        for (int i = 0, n = expression.args.size(); i < n; i++) {
-            collectParameters(expression.args.getQuick(i), names);
-        }
-    }
-
-    private record Parameter(String name, int index, int type) {
+    private record Parameter(String name, int index, int type, boolean isVarcharAcceptedForString) {
         boolean accepts(int actual) {
             if (actual == type) {
+                return true;
+            }
+            if (isVarcharAcceptedForString && actual == ColumnType.VARCHAR) {
                 return true;
             }
             if (!ColumnType.isUndefinedArray(type) || !ColumnType.isArray(actual)) {
@@ -150,6 +136,81 @@ public final class PreparedBatchPlan implements QuietCloseable {
             }
             return (element == ColumnType.UNDEFINED || element == actualElement)
                     && ColumnType.decodeWeakArrayDimensionality(type) == ColumnType.decodeWeakArrayDimensionality(actual);
+        }
+    }
+
+    private static final class ParameterCollector implements PlanVisitor, PlanExpressionVisitor {
+        private final TableFunctionSources functionSources;
+        private final CharSequenceHashSet names;
+        private final CharSequenceHashSet strictNames;
+        private final ObjHashSet<LogicalPlan> visitedPlans = new ObjHashSet<>();
+
+        private ParameterCollector(CharSequenceHashSet names, CharSequenceHashSet strictNames, TableFunctionSources functionSources) {
+            this.names = names;
+            this.strictNames = strictNames;
+            this.functionSources = functionSources;
+        }
+
+        void collect(@Nullable LogicalPlan plan) {
+            if (plan != null) {
+                plan.walkTopDown(this);
+            }
+        }
+
+        @Override
+        public TreeWalk visit(LogicalPlan plan) {
+            if (!visitedPlans.add(plan)) {
+                return TreeWalk.SKIP_CHILDREN;
+            }
+            plan.visitReads(this);
+            for (int i = 0, n = plan.getOutput().getColumnCount(); i < n; i++) {
+                plan.visitOutputReads(i, this);
+            }
+            if (plan instanceof ReadPlan read) {
+                collect(read.getTarget());
+            } else if (plan instanceof FunctionSourcePlan source) {
+                collectExpression(functionSources.getCall(source));
+            }
+            return TreeWalk.CONTINUE;
+        }
+
+        @Override
+        public int visitColumnId(int columnId, int position) {
+            return columnId;
+        }
+
+        @Override
+        public BoundExpression visitExpression(BoundExpression expression) {
+            collectExpression(expression);
+            return expression;
+        }
+
+        private void collectExpression(@Nullable BoundExpression expression) {
+            if (expression == null) {
+                return;
+            }
+            if (expression instanceof BindVariableExpression bind) {
+                if (!bind.isDynamicType()) {
+                    final CharSequence name = bind.getName();
+                    names.add(name);
+                    if (bind.isPredefined() || bind.getDataType() != ColumnType.STRING) {
+                        strictNames.add(name);
+                    }
+                }
+                return;
+            }
+            if (expression instanceof CursorExpression cursor) {
+                final Subquery subquery = cursor.getSubquery();
+                if (subquery != null) {
+                    collect(subquery.getRoot());
+                }
+                return;
+            }
+            if (expression instanceof FunctionExpression call) {
+                for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+                    collectExpression(call.argumentAt(i));
+                }
+            }
         }
     }
 }

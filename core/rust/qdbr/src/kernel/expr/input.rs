@@ -37,17 +37,27 @@
 //! exception is VARCHAR_SLICE, whose entries hold addresses of memory the
 //! descriptor does not name.
 
+use crate::allocator::{AcVec, QdbAllocator};
+use crate::kernel::boundary::assert_layout;
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::errors::CellError;
-use crate::kernel::expr::ops::kernels::{splat, LANES, V};
+use crate::kernel::expr::ops::kernels::{boolean, gather as simd_gather, splat, Lane, LANES, V};
+use crate::kernel::expr::ops::pattern::search::{Needle as SearchNeedle, SearchEncoding};
+use crate::kernel::expr::ops::sets::{TextSet, MAX_FEW};
+use crate::kernel::expr::ops::settle;
+use crate::kernel::expr::ops::text::utf::count_chars;
 use crate::kernel::expr::registry::Cx;
 use crate::kernel::expr::symbols::Symbols;
-use crate::kernel::expr::types::{null_bytes, tag, SqlType};
-use crate::kernel::expr::vector::{Sel, Vector};
-use crate::kernel::expr::view::{padded, Utf16, Utf8, View, ASCII_FLAG, NULL_HEAD};
-use crate::kernel::simd::{dispatch, Simd, SimdTask};
-use std::mem::size_of;
-use std::simd::cmp::{SimdOrd, SimdPartialEq, SimdPartialOrd};
+use crate::kernel::expr::types::{null_of, tag, SqlType};
+use crate::kernel::expr::vector::{OwnedVector, Sel, Vector};
+use crate::kernel::expr::view::{padded, Encoding, Utf16, Utf8, View, ASCII_FLAG, NULL_HEAD};
+use crate::kernel::simd::{dispatch, Simd, SimdTask, Tier};
+use alloc_checked::claim::Claim;
+use std::array;
+use std::cell::Cell;
+use std::mem::{align_of, size_of};
+use std::simd::cmp::{SimdPartialEq, SimdPartialOrd};
+use std::simd::num::{SimdInt, SimdUint};
 use std::simd::{Mask, Select};
 use std::slice;
 
@@ -60,6 +70,29 @@ pub mod layout {
     pub const STRING: i32 = 4;
     pub const VARCHAR: i32 = 5;
     pub const VARCHAR_SLICE: i32 = 6;
+    /// A LONG column of the numbers that a scan gives its rows. The physical row `r` holds the
+    /// LONG `r` of `data`, or `r` itself when there is no data, and `aux` more.
+    pub const ROW_ID: i32 = 7;
+    /// A DECIMAL128 or DECIMAL256 column stored as 64-bit signed integers (`i64::MIN` for NULL),
+    /// where every non-NULL value fits in 64 bits.
+    pub const COMPACT: i32 = 8;
+    /// A dictionary-encoded column (Parquet `RLE_DICTIONARY`): `data` holds contiguous `i32`
+    /// local codes (`-1` for SQL NULL, `0..dict_len` indexing into `aux`), `aux` holds the
+    /// row-group dictionary entries (`16 * dict_len` bytes of `VarcharSlice` entries for
+    /// `VARCHAR`, or `width * dict_len` bytes for fixed-width types), and `symbols` carries a
+    /// non-zero 64-bit `dict_id` identifying the dictionary instance.
+    pub const DICT: i32 = 9;
+
+    /// The layout in which the files of a table have the values of a type.
+    pub fn of(ty: super::SqlType) -> i32 {
+        match ty.tag() {
+            super::tag::ARRAY => ARRAY,
+            super::tag::BINARY => BINARY,
+            super::tag::STRING => STRING,
+            super::tag::VARCHAR => VARCHAR,
+            _ => FIXED,
+        }
+    }
 }
 
 /// One column of a batch, as Java writes it from a `ColumnView`.
@@ -88,8 +121,119 @@ pub struct ColumnDesc {
     pub symbols: u64,
 }
 
+// NativeExpressions.java writes or reads it at these places.
+assert_layout!(
+    ColumnDesc,
+    80,
+    layout = 0,
+    ty = 4,
+    data = 8,
+    data_size = 16,
+    aux = 24,
+    aux_size = 32,
+    index = 40,
+    identity_start = 48,
+    identity_step = 52,
+    errors = 56,
+    error_count = 64,
+    symbols = 72
+);
+
+impl Claim for ColumnDesc {}
+
 /// The size Java writes for each [`ColumnDesc`].
 pub const COLUMN_DESC_SIZE: usize = size_of::<ColumnDesc>();
+
+/// Lends `out` the values of input column `column`, in the type of the instruction, fails each
+/// selected row that reads a cell with an error, and tells whether the column can lend them:
+/// those of a fixed width whose rows are a run of aligned ones, as those of most columns are,
+/// or the one of a constant column. Any other is one to [`read`].
+///
+/// # Safety
+/// As for [`load`].
+#[inline(always)]
+pub unsafe fn lend(
+    desc: &ColumnDesc,
+    column: u32,
+    cx: &mut Cx,
+    out: &mut Vector,
+) -> KernelResult<bool> {
+    let (values, rows, is_compact) = if out.is_compactable() && desc.layout == layout::COMPACT {
+        let Some((values, rows)) = run_of_compact(desc, cx.ty, cx.rows) else {
+            return Ok(false);
+        };
+        (values, rows, true)
+    } else {
+        let Some((values, rows)) = run_of(desc, cx.ty, out.room_width(), cx.rows) else {
+            return Ok(false);
+        };
+        (values, rows, false)
+    };
+    // SAFETY: forwarded to the caller. The rows lie in the column's data, at an address
+    // that is aligned for the width.
+    unsafe {
+        if is_compact {
+            out.borrow_compact(values, rows, desc.identity_step == 0);
+        } else {
+            out.borrow(values, rows, desc.identity_step == 0);
+        }
+        if cx.ty.tag() == tag::SYMBOL {
+            out.set_symbols(Symbols::at(desc.symbols)?);
+        }
+        if desc.error_count > 0 {
+            fail_errors(desc, column, cx)?;
+        }
+    }
+    Ok(true)
+}
+
+/// Whether `rows` rows of the column `desc` can [`lend`] their values, of type `ty`.
+pub fn is_lent(desc: &ColumnDesc, ty: SqlType, width: usize, rows: usize) -> bool {
+    is_lent_for(desc, ty, width, rows, false)
+}
+
+/// Whether `rows` rows of the column `desc` can [`lend`] their values, of type `ty`, to a vector
+/// whose readers take compact decimals when `is_compactable`.
+pub fn is_lent_for(
+    desc: &ColumnDesc,
+    ty: SqlType,
+    width: usize,
+    rows: usize,
+    is_compactable: bool,
+) -> bool {
+    if is_compactable && desc.layout == layout::COMPACT {
+        run_of_compact(desc, ty, rows).is_some()
+    } else {
+        run_of(desc, ty, width, rows).is_some()
+    }
+}
+
+/// Reads input column `column` for the selected rows into the room of `out`, which has one
+/// for each row of the batch, see [`load`].
+///
+/// # Safety
+/// As for [`load`].
+pub unsafe fn read(
+    desc: &ColumnDesc,
+    column: u32,
+    cx: &mut Cx,
+    out: &mut Vector,
+) -> KernelResult<()> {
+    if desc.layout == layout::DICT && cx.ty.tag() == tag::SYMBOL {
+        return Err(another_layout(desc, column, cx.ty));
+    }
+    // SAFETY: forwarded to the caller, in this block.
+    unsafe {
+        if cx.ty.tag() == tag::SYMBOL {
+            out.set_symbols(Symbols::at(desc.symbols)?);
+        }
+        read_values(desc, column, cx, out)?;
+        if desc.error_count > 0 {
+            fail_errors(desc, column, cx)?;
+        }
+    }
+    Ok(())
+}
 
 /// Reads input column `column` for the selected rows into `out`, in the type
 /// of the instruction, and fails each of them that reads a cell with an error.
@@ -104,18 +248,45 @@ pub unsafe fn load(
     desc: &ColumnDesc,
     column: u32,
     cx: &mut Cx,
-    out: &mut Vector,
+    out: &mut OwnedVector,
 ) -> KernelResult<()> {
-    let ty = cx.ty;
-    if ty.tag() == tag::SYMBOL {
-        // SAFETY: forwarded to the caller.
-        out.set_symbols(unsafe { Symbols::at(desc.symbols) }?);
-    }
     // SAFETY: forwarded to the caller, in both calls.
     unsafe {
-        if !borrow_run(desc, ty, cx.rows, out) {
-            read(desc, column, cx, out)?;
+        if !lend(desc, column, cx, out.vector_mut())? {
+            read(desc, column, cx, out.with_room(cx.rows.max(1))?)?;
         }
+    }
+    Ok(())
+}
+
+/// Writes -1 to `out` for each selected row whose value of a column of values that vary in
+/// size is NULL, else 0, and fails the rows as [`load`] does.
+///
+/// # Safety
+/// As for [`load`].
+pub unsafe fn load_nulls(
+    desc: &ColumnDesc,
+    column: u32,
+    cx: &mut Cx,
+    out: &mut Vector,
+) -> KernelResult<()> {
+    if desc.layout == layout::ABSENT {
+        return out.set_scalar(-1i8);
+    }
+    // SAFETY: forwarded to the caller, in this block.
+    unsafe {
+        match desc.layout {
+            layout::VARCHAR => read_nulls::<VarcharEntries>(desc, column, cx, out),
+            layout::VARCHAR_SLICE => read_nulls::<SliceEntries>(desc, column, cx, out),
+            layout::STRING => read_nulls::<StringEntries>(desc, column, cx, out),
+            layout::BINARY => read_nulls::<BinaryEntries>(desc, column, cx, out),
+            layout::ARRAY => read_nulls::<ArrayEntries>(desc, column, cx, out),
+            layout::DICT => read_dict_nulls(desc, column, cx, out),
+            layout => Err(KernelError::invalid(format!(
+                "column {column} of {} has layout {layout}",
+                cx.ty
+            ))),
+        }?;
         if desc.error_count > 0 {
             fail_errors(desc, column, cx)?;
         }
@@ -123,33 +294,627 @@ pub unsafe fn load(
     Ok(())
 }
 
-/// Lends `out` the values of a fixed-width column whose rows are a run of
-/// aligned ones, as those of most columns are, and tells whether it did.
+/// Writes to `out` for each selected row whether the value of a column of texts of the
+/// encoding `E` is in `set`, or if `is_negated` whether it is not, and fails the rows as
+/// [`load`] does. The first word of what stores a value tells most of them from the texts of a
+/// small set.
 ///
 /// # Safety
 /// As for [`load`].
+pub unsafe fn load_matches<E: Encoding>(
+    desc: &ColumnDesc,
+    column: u32,
+    cx: &mut Cx,
+    set: &TextSet<E>,
+    is_negated: bool,
+    out: &mut Vector,
+) -> KernelResult<()> {
+    // SAFETY: forwarded to the caller.
+    unsafe { load_matches_cached(desc, column, cx, set, is_negated, None, out) }
+}
+
+/// As [`load_matches`], caching a per-`dict_id` passing-code bitmask in `cache` for
+/// [`layout::DICT`] columns.
+///
+/// # Safety
+/// As for [`load`].
+pub unsafe fn load_matches_cached<E: Encoding>(
+    desc: &ColumnDesc,
+    column: u32,
+    cx: &mut Cx,
+    set: &TextSet<E>,
+    is_negated: bool,
+    cache: Option<&mut DictBitCache>,
+    out: &mut Vector,
+) -> KernelResult<()> {
+    if desc.layout == layout::ABSENT {
+        return out.set_scalar((set.has_null() != is_negated) as u8);
+    }
+    let matching = Matching { desc, column, set, is_negated };
+    // SAFETY: forwarded to the caller, in this block.
+    unsafe {
+        match (E::TYPE.tag(), desc.layout) {
+            _ if desc.ty != E::TYPE.code() => Err(another_type(desc, column, E::TYPE)),
+            (tag::VARCHAR, layout::VARCHAR) => matching.run::<VarcharEntries>(cx, out),
+            (tag::VARCHAR, layout::VARCHAR_SLICE) => matching.run::<SliceEntries>(cx, out),
+            (tag::VARCHAR, layout::DICT) => matching.run_dict(cx, cache, out),
+            (tag::STRING, layout::STRING) => matching.run::<StringEntries>(cx, out),
+            _ => Err(another_layout(desc, column, E::TYPE)),
+        }?;
+        if desc.error_count > 0 {
+            fail_errors(desc, column, cx)?;
+        }
+    }
+    Ok(())
+}
+
+/// Propagates any cell errors of `desc` on the selected rows to `cx.failures`, for a
+/// direct-column kernel that decides every row's value without reading the column's data.
+///
+/// # Safety
+/// As for [`load`].
+pub unsafe fn fail_column_errors(desc: &ColumnDesc, column: u32, cx: &mut Cx) -> KernelResult<()> {
+    if desc.error_count > 0 {
+        // SAFETY: forwarded to the caller.
+        unsafe { fail_errors(desc, column, cx) }?;
+    }
+    Ok(())
+}
+
+/// Writes to `out` the length of each selected row of a `VARCHAR`, `STRING`, or `BINARY` column
+/// in `cx.ty` (`INT` or `LONG`), without building `View` vectors. With `is_chars` on `VARCHAR`,
+/// counts UTF-8 characters (`LENGTH_VARCHAR`); otherwise counts bytes (`LENGTH_BYTES`). Caches
+/// pre-computed dictionary lengths per `dict_id` in `cache` for [`layout::DICT`] columns.
+///
+/// For `VARCHAR` and `VARCHAR_SLICE`, fast-path rows (NULL, empty, ASCII, or `LENGTH_BYTES`)
+/// resolve solely from the 4-byte `aux` header without touching the out-of-line `data` buffer;
+/// only non-ASCII rows in `LENGTH_VARCHAR` follow the `data` pointer and validate `data` bounds.
+/// By contrast, [`read_views`] materializes pointers into `data` for every row and therefore
+/// checks out-of-line `data` bounds unconditionally.
+///
+/// # Safety
+/// As for [`load`].
+pub unsafe fn load_lengths_cached(
+    desc: &ColumnDesc,
+    column: u32,
+    expected: SqlType,
+    is_chars: bool,
+    cx: &mut Cx,
+    cache: Option<&mut DictLengthCache>,
+    out: &mut Vector,
+) -> KernelResult<()> {
+    if desc.layout == layout::ABSENT {
+        if cx.ty.tag() == tag::LONG {
+            out.set_scalar(-1i64)?;
+        } else {
+            out.set_scalar(-1i32)?;
+        }
+        // SAFETY: forwarded to the caller.
+        return unsafe { fail_column_errors(desc, column, cx) };
+    }
+    if desc.ty != expected.code() {
+        return Err(another_type(desc, column, expected));
+    }
+    // SAFETY: forwarded to the caller, in this block.
+    unsafe {
+        let is_long = cx.ty.tag() == tag::LONG;
+        match (expected.tag(), desc.layout, is_chars, is_long) {
+            (tag::VARCHAR, layout::VARCHAR, true, true) => {
+                read_varchar_lengths::<true, i64>(desc, column, cx, out)
+            }
+            (tag::VARCHAR, layout::VARCHAR, true, false) => {
+                read_varchar_lengths::<true, i32>(desc, column, cx, out)
+            }
+            (tag::VARCHAR, layout::VARCHAR, false, true) => {
+                read_varchar_lengths::<false, i64>(desc, column, cx, out)
+            }
+            (tag::VARCHAR, layout::VARCHAR, false, false) => {
+                read_varchar_lengths::<false, i32>(desc, column, cx, out)
+            }
+            (tag::VARCHAR, layout::VARCHAR_SLICE, true, true) => {
+                read_slice_lengths::<true, i64>(desc, column, cx, out)
+            }
+            (tag::VARCHAR, layout::VARCHAR_SLICE, true, false) => {
+                read_slice_lengths::<true, i32>(desc, column, cx, out)
+            }
+            (tag::VARCHAR, layout::VARCHAR_SLICE, false, true) => {
+                read_slice_lengths::<false, i64>(desc, column, cx, out)
+            }
+            (tag::VARCHAR, layout::VARCHAR_SLICE, false, false) => {
+                read_slice_lengths::<false, i32>(desc, column, cx, out)
+            }
+            (tag::VARCHAR, layout::DICT, true, true) => {
+                read_dict_slice_lengths::<true, i64>(desc, column, cx, cache, out)
+            }
+            (tag::VARCHAR, layout::DICT, true, false) => {
+                read_dict_slice_lengths::<true, i32>(desc, column, cx, cache, out)
+            }
+            (tag::VARCHAR, layout::DICT, false, true) => {
+                read_dict_slice_lengths::<false, i64>(desc, column, cx, cache, out)
+            }
+            (tag::VARCHAR, layout::DICT, false, false) => {
+                read_dict_slice_lengths::<false, i32>(desc, column, cx, cache, out)
+            }
+            (tag::STRING, layout::STRING, _, true) => {
+                read_string_lengths::<i64>(desc, column, cx, out)
+            }
+            (tag::STRING, layout::STRING, _, false) => {
+                read_string_lengths::<i32>(desc, column, cx, out)
+            }
+            (tag::BINARY, layout::BINARY, _, true) => {
+                read_binary_lengths::<i64>(desc, column, cx, out)
+            }
+            (tag::BINARY, layout::BINARY, _, false) => {
+                read_binary_lengths::<i32>(desc, column, cx, out)
+            }
+            _ => Err(another_layout(desc, column, expected)),
+        }?;
+        if desc.error_count > 0 {
+            fail_errors(desc, column, cx)?;
+        }
+    }
+    Ok(())
+}
+
+/// What the header and inline prefix bytes of a text column tell about a pattern match.
+/// Lengths are measured in units of the encoding (`u8` for `VARCHAR`, UTF-16 units for `STRING`).
+#[derive(Copy, Clone)]
+pub struct PatternHead {
+    pub min_len: u32,
+    pub max_len: u32,
+    /// Number of prefix bytes in `prefix`, `fold`, and `mask` (0..=6 for `VARCHAR`, 0..=4 for `STRING`).
+    pub prefix_bytes: u8,
+    /// Whether passing the length and inline prefix test decides the match on its own
+    /// (subject to `CHECKED` UTF-8 validation on non-ASCII `VARCHAR` rows).
+    pub is_decided: bool,
+    /// Up to 6 prefix bytes in the low bits (little-endian), already folded.
+    pub prefix: u64,
+    /// Case-fold mask (`0x20` per ASCII letter byte, else `0`) in the low bits.
+    pub fold: u64,
+    /// Bitmask covering the low `prefix_bytes` bytes (`(1 << (8 * prefix_bytes)) - 1`).
+    pub mask: u64,
+}
+
+impl PatternHead {
+    /// Builds a `PatternHead` from length bounds, prefix bytes, fold mask, and decision flag.
+    pub fn new(
+        min_len: usize,
+        max_len: usize,
+        prefix_bytes: usize,
+        is_decided: bool,
+        prefix: u64,
+        fold: u64,
+    ) -> Self {
+        let mask = first_bytes(prefix_bytes);
+        Self {
+            min_len: min_len.min(u32::MAX as usize) as u32,
+            max_len: max_len.min(u32::MAX as usize) as u32,
+            prefix_bytes: prefix_bytes as u8,
+            is_decided,
+            prefix: prefix & mask,
+            fold: fold & mask,
+            mask,
+        }
+    }
+}
+
+/// Evaluates a text pattern directly over a column of encoding `E` without materializing a `View`
+/// vector. `VarcharEntries` checks up to 6 inline prefix bytes in SIMD before touching data memory;
+/// `StringEntries` checks length and up to 2 UTF-16 units in one 8-byte load.
+///
+/// For `VARCHAR` and `VARCHAR_SLICE`, rows decided from the `aux` header alone (NULL, outside
+/// `[min_len, max_len]`, prefix mismatch, or `head.is_decided` with `!CHECKED` / ASCII) never
+/// touch the out-of-line `data` buffer and therefore skip out-of-line `data` bounds validation;
+/// only rows that reach the scalar fallback follow `data` and validate `data` bounds. By contrast,
+/// [`read_views`] materializes pointers into `data` for every row and validates them eagerly.
+///
+/// # Safety
+/// As for [`load`].
+pub unsafe fn load_pattern_matches<E: Encoding, const CHECKED: bool>(
+    desc: &ColumnDesc,
+    column: u32,
+    cx: &mut Cx,
+    head: PatternHead,
+    f: impl Fn(&[E::Unit], bool) -> bool + Copy,
+    is_valid: impl Fn(&[E::Unit]) -> bool + Copy,
+    out: &mut Vector,
+) -> KernelResult<()> {
+    // SAFETY: forwarded to the caller.
+    unsafe {
+        load_pattern_matches_cached::<E, CHECKED>(desc, column, cx, head, f, is_valid, None, out)
+    }
+}
+
+/// As [`load_pattern_matches`], caching a per-`dict_id` passing-code bitmask in `cache` for
+/// [`layout::DICT`] columns.
+///
+/// # Safety
+/// As for [`load`].
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn load_pattern_matches_cached<E: Encoding, const CHECKED: bool>(
+    desc: &ColumnDesc,
+    column: u32,
+    cx: &mut Cx,
+    head: PatternHead,
+    f: impl Fn(&[E::Unit], bool) -> bool + Copy,
+    is_valid: impl Fn(&[E::Unit]) -> bool + Copy,
+    cache: Option<&mut DictBitCache>,
+    out: &mut Vector,
+) -> KernelResult<()> {
+    if desc.layout == layout::ABSENT {
+        out.set_scalar(0u8)?;
+        // SAFETY: forwarded to the caller.
+        return unsafe { fail_column_errors(desc, column, cx) };
+    }
+    if desc.ty != E::TYPE.code() {
+        return Err(another_type(desc, column, E::TYPE));
+    }
+    // SAFETY: forwarded to the caller, in this block.
+    unsafe {
+        match (E::TYPE.tag(), desc.layout) {
+            (tag::VARCHAR, layout::VARCHAR) => {
+                // SAFETY: `E::TYPE` is `VARCHAR`, so `E::Unit` is `u8` (checked via `units_of`).
+                let check = |bytes: &[u8], is_ascii: bool| {
+                    let units = crate::kernel::expr::view::units_of::<E>(bytes);
+                    (head.is_decided || f(units, is_ascii))
+                        && (!CHECKED || is_ascii || is_valid(units))
+                };
+                match head.prefix_bytes {
+                    0 => match_varchar_pattern::<0, CHECKED>(desc, column, cx, head, check, out),
+                    1..=4 => {
+                        match_varchar_pattern::<1, CHECKED>(desc, column, cx, head, check, out)
+                    }
+                    _ => match_varchar_pattern::<2, CHECKED>(desc, column, cx, head, check, out),
+                }
+            }
+            (tag::VARCHAR, layout::VARCHAR_SLICE) => {
+                let is_decided = head.is_decided && head.prefix_bytes == 0;
+                let check = |bytes: &[u8], is_ascii: bool| {
+                    let units = crate::kernel::expr::view::units_of::<E>(bytes);
+                    (is_decided || f(units, is_ascii)) && (!CHECKED || is_ascii || is_valid(units))
+                };
+                match_slice_pattern::<CHECKED>(desc, column, cx, head, is_decided, check, out)
+            }
+            (tag::VARCHAR, layout::DICT) => {
+                let is_decided = head.is_decided && head.prefix_bytes == 0;
+                let check = |bytes: &[u8], is_ascii: bool| {
+                    let units = crate::kernel::expr::view::units_of::<E>(bytes);
+                    (is_decided || f(units, is_ascii)) && (!CHECKED || is_ascii || is_valid(units))
+                };
+                match_dict_slice_pattern::<CHECKED>(
+                    desc, column, cx, head, is_decided, check, cache, out,
+                )
+            }
+            (tag::STRING, layout::STRING) => {
+                let is_decided = head.is_decided && head.prefix_bytes <= 4;
+                let check = |bytes: &[u8]| {
+                    let units = crate::kernel::expr::view::units_of::<E>(bytes);
+                    (is_decided || f(units, false)) && (!CHECKED || is_valid(units))
+                };
+                match_string_pattern::<CHECKED>(desc, column, cx, head, is_decided, check, out)
+            }
+            _ => Err(another_layout(desc, column, E::TYPE)),
+        }?;
+        if desc.error_count > 0 {
+            fail_errors(desc, column, cx)?;
+        }
+    }
+    Ok(())
+}
+
+/// Evaluates a substring-prefiltered pattern directly against column `desc` using a single
+/// contiguous SIMD scan per chunk over native `VARCHAR`, `STRING`, and contiguous `VARCHAR_SLICE`
+/// data buffers.
+///
+/// When `EXACT_CONTAINS` is true, a confirmed `needle` hit inside a row already satisfies the
+/// pattern (leaving only UTF-8 validation under `CHECKED && !is_ascii`). Falls back cleanly to
+/// [`load_pattern_matches`] for non-monotonic offsets, large gaps, sparse selections, or constant /
+/// indexed mappings.
+///
+/// # Safety
+/// As for [`load`].
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn load_substring_matches<
+    E: SearchEncoding,
+    const CHECKED: bool,
+    const EXACT_CONTAINS: bool,
+>(
+    desc: &ColumnDesc,
+    column: u32,
+    cx: &mut Cx,
+    head: PatternHead,
+    needle: &SearchNeedle<E>,
+    f: impl Fn(&[E::Unit], bool) -> bool + Copy,
+    is_valid: impl Fn(&[E::Unit]) -> bool + Copy,
+    out: &mut Vector,
+) -> KernelResult<()> {
+    // SAFETY: forwarded to the caller.
+    unsafe {
+        load_substring_matches_cached::<E, CHECKED, EXACT_CONTAINS>(
+            desc, column, cx, head, needle, f, is_valid, None, out,
+        )
+    }
+}
+
+/// As [`load_substring_matches`], forwarding `cache` to [`load_pattern_matches_cached`] for
+/// [`layout::DICT`] columns.
+///
+/// # Safety
+/// As for [`load`].
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn load_substring_matches_cached<
+    E: SearchEncoding,
+    const CHECKED: bool,
+    const EXACT_CONTAINS: bool,
+>(
+    desc: &ColumnDesc,
+    column: u32,
+    cx: &mut Cx,
+    head: PatternHead,
+    needle: &SearchNeedle<E>,
+    f: impl Fn(&[E::Unit], bool) -> bool + Copy,
+    is_valid: impl Fn(&[E::Unit]) -> bool + Copy,
+    cache: Option<&mut DictBitCache>,
+    out: &mut Vector,
+) -> KernelResult<()> {
+    if desc.layout == layout::ABSENT {
+        out.set_scalar(0u8)?;
+        // SAFETY: forwarded to the caller.
+        return unsafe { fail_column_errors(desc, column, cx) };
+    }
+    if desc.ty != E::TYPE.code() {
+        return Err(another_type(desc, column, E::TYPE));
+    }
+    let Sel::All(rows) = cx.sel else {
+        // SAFETY: forwarded to the caller.
+        return unsafe {
+            load_pattern_matches_cached::<E, CHECKED>(
+                desc, column, cx, head, f, is_valid, cache, out,
+            )
+        };
+    };
+    if rows == 0 {
+        out.dense::<u8>(0)?;
+        return Ok(());
+    }
+    // SAFETY: forwarded to the caller.
+    let handled = unsafe {
+        match (E::TYPE.tag(), desc.layout) {
+            (tag::VARCHAR, layout::VARCHAR) => {
+                let Some(utf8_needle) = E::as_utf8(needle) else {
+                    return Err(another_layout(desc, column, E::TYPE));
+                };
+                match_varchar_buffer::<E, CHECKED, EXACT_CONTAINS>(
+                    desc,
+                    column,
+                    cx,
+                    head,
+                    utf8_needle,
+                    f,
+                    is_valid,
+                    out,
+                )?
+            }
+            (tag::STRING, layout::STRING) => {
+                let Some(utf16_needle) = E::as_utf16(needle) else {
+                    return Err(another_layout(desc, column, E::TYPE));
+                };
+                match_string_buffer::<E, CHECKED, EXACT_CONTAINS>(
+                    desc,
+                    column,
+                    cx,
+                    head,
+                    utf16_needle,
+                    f,
+                    is_valid,
+                    out,
+                )?
+            }
+            (tag::VARCHAR, layout::VARCHAR_SLICE) if desc.data != 0 && desc.data_size > 0 => {
+                let Some(utf8_needle) = E::as_utf8(needle) else {
+                    return Err(another_layout(desc, column, E::TYPE));
+                };
+                match_slice_buffer::<E, CHECKED, EXACT_CONTAINS>(
+                    desc,
+                    column,
+                    cx,
+                    head,
+                    utf8_needle,
+                    f,
+                    is_valid,
+                    out,
+                )?
+            }
+            _ => false,
+        }
+    };
+    if !handled {
+        // SAFETY: forwarded to the caller.
+        return unsafe {
+            load_pattern_matches_cached::<E, CHECKED>(
+                desc, column, cx, head, f, is_valid, cache, out,
+            )
+        };
+    }
+    if desc.error_count > 0 {
+        // SAFETY: forwarded to the caller.
+        unsafe { fail_errors(desc, column, cx)? };
+    }
+    Ok(())
+}
+
+/// Evaluates a regex predicate directly against column `desc`, optionally pre-filtering batches
+/// with a single contiguous SIMD scan for `required` over `VARCHAR`, `STRING`, and contiguous
+/// `VARCHAR_SLICE` data buffers, and caching evaluated dictionary codes per `dict_id` in `cache`
+/// for [`layout::DICT`] columns.
+///
+/// `verify(row, units, is_ascii)` runs in strict ascending row order on candidate rows and
+/// returns `Ok(Some(is_match))`, `Ok(None)` when the row exceeded `MAX_STEPS` (the caller records
+/// `on_out_of_steps`), or `Err(cut)` to suspend the batch.
+///
+/// # Safety
+/// As for [`load`].
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn load_regex_matches_cached<E: SearchEncoding, const NEGATED: bool>(
+    desc: &ColumnDesc,
+    column: u32,
+    cx: &mut Cx,
+    required: Option<&SearchNeedle<E>>,
+    cache: Option<&mut DictRegexCache>,
+    out: &mut Vector,
+    mut verify: impl FnMut(usize, &[E::Unit], bool) -> KernelResult<Option<bool>>,
+    on_out_of_steps: impl Fn() -> crate::kernel::expr::errors::RowError,
+) -> KernelResult<()> {
+    let miss_val = NEGATED as u8;
+    let hit_val = (!NEGATED) as u8;
+    if desc.layout == layout::ABSENT {
+        out.set_scalar(miss_val)?;
+        // SAFETY: forwarded to the caller.
+        return unsafe { fail_column_errors(desc, column, cx) };
+    }
+    if desc.ty != E::TYPE.code() {
+        return Err(another_type(desc, column, E::TYPE));
+    }
+    // SAFETY: forwarded to the caller.
+    unsafe {
+        match (E::TYPE.tag(), desc.layout) {
+            (tag::VARCHAR, layout::VARCHAR) => {
+                let (entries, mapping) = entries_of::<VarcharEntries>(desc, column, cx)?;
+                if desc.error_count > 0 {
+                    fail_errors(desc, column, cx)?;
+                }
+                regex_over_varchar::<E, NEGATED, _>(
+                    desc,
+                    column,
+                    entries,
+                    &mapping,
+                    cx,
+                    required,
+                    out,
+                    miss_val,
+                    hit_val,
+                    &mut verify,
+                    &on_out_of_steps,
+                )?;
+            }
+            (tag::VARCHAR, layout::VARCHAR_SLICE) => {
+                let (entries, mapping) = entries_of::<SliceEntries>(desc, column, cx)?;
+                if desc.error_count > 0 {
+                    fail_errors(desc, column, cx)?;
+                }
+                regex_over_slice::<E, NEGATED, _>(
+                    desc,
+                    column,
+                    entries,
+                    &mapping,
+                    cx,
+                    required,
+                    out,
+                    miss_val,
+                    hit_val,
+                    &mut verify,
+                    &on_out_of_steps,
+                )?;
+            }
+            (tag::VARCHAR, layout::DICT) => {
+                let dict = DictInput::parse(desc, column, E::TYPE, cx.rows, cx.sel)?;
+                if desc.error_count > 0 {
+                    fail_errors(desc, column, cx)?;
+                }
+                regex_over_dict_slice::<E, NEGATED, _>(
+                    desc,
+                    column,
+                    &dict,
+                    cx,
+                    required,
+                    cache,
+                    out,
+                    miss_val,
+                    hit_val,
+                    &mut verify,
+                    &on_out_of_steps,
+                )?;
+            }
+            (tag::STRING, layout::STRING) => {
+                let (entries, mapping) = entries_of::<StringEntries>(desc, column, cx)?;
+                if desc.error_count > 0 {
+                    fail_errors(desc, column, cx)?;
+                }
+                regex_over_string::<E, NEGATED>(
+                    desc,
+                    column,
+                    entries,
+                    &mapping,
+                    cx,
+                    required,
+                    out,
+                    miss_val,
+                    hit_val,
+                    &mut verify,
+                    &on_out_of_steps,
+                )?;
+            }
+            _ => return Err(another_layout(desc, column, E::TYPE)),
+        }
+    }
+    Ok(())
+}
+
+/// The address of the values of the `rows` rows of a column that [`lend`] can lend, and how many
+/// there are: 1 for a constant column.
 #[inline(always)]
-unsafe fn borrow_run(desc: &ColumnDesc, ty: SqlType, rows: usize, out: &mut Vector) -> bool {
+fn run_of(desc: &ColumnDesc, ty: SqlType, width: usize, rows: usize) -> Option<(*const u8, usize)> {
     if desc.layout != layout::FIXED
         || desc.ty != ty.code()
         || ty.is_variable()
         || desc.index != 0
-        || desc.identity_step != 1
+        || !(0..=1).contains(&desc.identity_step)
         || desc.identity_start < 0
         || desc.data == 0
     {
-        return false;
+        return None;
     }
-    let width = out.width();
-    let from = desc.identity_start as u64 * width as u64;
-    let is_run = from + rows as u64 * width as u64 <= desc.data_size
-        && (desc.data + from).is_multiple_of(width.min(8) as u64);
-    if is_run {
-        // SAFETY: the rows lie in the column's data, and their address is aligned
-        // for the width.
-        unsafe { out.borrow((desc.data + from) as *const u8, rows, false) };
+    let rows = if desc.identity_step == 0 { 1 } else { rows };
+    let width_u64 = width as u64;
+    let from = (desc.identity_start as u64).checked_mul(width_u64)?;
+    let bytes = u64::try_from(rows).ok()?.checked_mul(width_u64)?;
+    if bytes > isize::MAX as u64 {
+        return None;
     }
-    is_run
+    let end = from.checked_add(bytes)?;
+    let ptr = desc.data.checked_add(from)?;
+    ptr.checked_add(bytes)?;
+    let is_run = end <= desc.data_size && ptr.is_multiple_of(width.min(8) as u64);
+    is_run.then_some((ptr as *const u8, rows))
+}
+
+/// The address of the compact 64-bit decimal values of the `rows` rows of a [`layout::COMPACT`]
+/// column that [`lend`] can lend, and how many there are: 1 for a constant column.
+#[inline(always)]
+fn run_of_compact(desc: &ColumnDesc, ty: SqlType, rows: usize) -> Option<(*const u8, usize)> {
+    if desc.layout != layout::COMPACT
+        || desc.ty != ty.code()
+        || !matches!(ty.tag(), tag::DECIMAL128 | tag::DECIMAL256)
+        || desc.index != 0
+        || !(0..=1).contains(&desc.identity_step)
+        || desc.identity_start < 0
+        || desc.data == 0
+    {
+        return None;
+    }
+    let width = size_of::<i64>();
+    let width_u64 = width as u64;
+    let rows = if desc.identity_step == 0 { 1 } else { rows };
+    let from = (desc.identity_start as u64).checked_mul(width_u64)?;
+    let bytes = u64::try_from(rows).ok()?.checked_mul(width_u64)?;
+    if bytes > isize::MAX as u64 {
+        return None;
+    }
+    let end = from.checked_add(bytes)?;
+    let ptr = desc.data.checked_add(from)?;
+    ptr.checked_add(bytes)?;
+    let is_run = end <= desc.data_size && ptr.is_multiple_of(width_u64);
+    is_run.then_some((ptr as *const u8, rows))
 }
 
 /// Reads a column of any layout and mapping into `out`, see [`load`], but for the
@@ -158,37 +923,69 @@ unsafe fn borrow_run(desc: &ColumnDesc, ty: SqlType, rows: usize, out: &mut Vect
 /// # Safety
 /// As for [`load`].
 #[inline(never)]
-unsafe fn read(desc: &ColumnDesc, column: u32, cx: &Cx, out: &mut Vector) -> KernelResult<()> {
+unsafe fn read_values(
+    desc: &ColumnDesc,
+    column: u32,
+    cx: &Cx,
+    out: &mut Vector,
+) -> KernelResult<()> {
     let ty = cx.ty;
     if desc.layout == layout::ABSENT {
-        let null = null_bytes(ty)
-            .ok_or_else(|| KernelError::invalid(format!("{ty} has no NULL value")))?;
+        let null = null_of(ty)?;
         let width = out.width();
         return out.set_scalar_bytes(&null[..width]);
     }
     if desc.ty != ty.code() {
-        return Err(KernelError::invalid(format!(
-            "column {column} is a {}, the program reads a {ty}",
-            SqlType::of(desc.ty)
-        )));
+        return Err(another_type(desc, column, ty));
     }
     // SAFETY: forwarded to the caller, in every arm.
     unsafe {
         match (ty.tag(), desc.layout) {
-            (_, layout::FIXED) if !ty.is_variable() => read_fixed(desc, column, cx, out),
+            (_, layout::FIXED) if !ty.is_variable() => {
+                out.clear_compact();
+                read_fixed(desc, column, cx, out)
+            }
+            (tag::DECIMAL128 | tag::DECIMAL256, layout::COMPACT) => {
+                if out.is_compactable() {
+                    out.force_compact();
+                    read_fixed(desc, column, cx, out)
+                } else {
+                    out.clear_compact();
+                    read_compact_widened(desc, column, cx, out)
+                }
+            }
+            (tag::LONG, layout::ROW_ID) => read_row_ids(desc, column, cx, out),
             (tag::VARCHAR, layout::VARCHAR) => read_views::<VarcharEntries>(desc, column, cx, out),
             (tag::VARCHAR, layout::VARCHAR_SLICE) => {
                 read_views::<SliceEntries>(desc, column, cx, out)
             }
+            (tag::VARCHAR, layout::DICT) => read_dict_views(desc, column, cx, out),
+            (_, layout::DICT) if !ty.is_variable() && ty.tag() != tag::SYMBOL => {
+                out.clear_compact();
+                read_dict_fixed(desc, column, cx, out)
+            }
             (tag::STRING, layout::STRING) => read_views::<StringEntries>(desc, column, cx, out),
             (tag::BINARY, layout::BINARY) => read_views::<BinaryEntries>(desc, column, cx, out),
             (tag::ARRAY, layout::ARRAY) => read_views::<ArrayEntries>(desc, column, cx, out),
-            _ => Err(KernelError::invalid(format!(
-                "column {column} of {ty} has layout {}, which holds no {ty}",
-                desc.layout
-            ))),
+            _ => Err(another_layout(desc, column, ty)),
         }
     }
+}
+
+#[cold]
+fn another_type(desc: &ColumnDesc, column: u32, ty: SqlType) -> KernelError {
+    KernelError::invalid(format!(
+        "column {column} is a {}, the program reads a {ty}",
+        SqlType::of(desc.ty)
+    ))
+}
+
+#[cold]
+fn another_layout(desc: &ColumnDesc, column: u32, ty: SqlType) -> KernelError {
+    KernelError::invalid(format!(
+        "column {column} of {ty} has layout {}, which holds no {ty}",
+        desc.layout
+    ))
 }
 
 /// Fails the selected rows that read a cell of `desc` with an error. A column
@@ -221,7 +1018,7 @@ unsafe fn fail_errors(desc: &ColumnDesc, column: u32, cx: &mut Cx) -> KernelResu
 
 /// The physical row each row of the batch reads. Every physical row a
 /// selected row reads lies in the column.
-enum Mapping<'a> {
+pub(crate) enum Mapping<'a> {
     /// The batch has no rows.
     Empty,
     /// Every row reads one physical row: the column is constant.
@@ -259,9 +1056,21 @@ impl<'a> Mapping<'a> {
         }
         if desc.index != 0 {
             check_address::<i32>(desc.index, rows as u64, column, "index")?;
+            check_selection(column, sel, rows)?;
             // SAFETY: Java's index holds an int for every row of the batch.
             let index = unsafe { slice::from_raw_parts(desc.index as *const i32, rows) };
-            sel.try_for_each(|row| check(index[row] as i64).map(|_| ()))?;
+            // the rows of a batch are checked together, and one by one only to find a wrong one
+            let last = index.iter().fold(0, |last, &row| last.max(row as u32));
+            if last as u64 >= physical_rows.min(1 << 31) {
+                sel.try_for_each(|row| {
+                    let &physical = index.get(row).ok_or_else(|| {
+                        KernelError::invalid(format!(
+                            "column {column} selection row {row} exceeds batch rows {rows}"
+                        ))
+                    })?;
+                    check(physical as i64).map(|_| ())
+                })?;
+            }
             return Ok(Mapping::Index(index));
         }
         let (start, step) = (desc.identity_start as i64, desc.identity_step as i64);
@@ -269,13 +1078,47 @@ impl<'a> Mapping<'a> {
         if step == 0 {
             return Ok(Mapping::Shared(first));
         }
-        check(start + step * (rows as i64 - 1))?;
+        let last_row = i64::try_from(rows - 1).map_err(|_| {
+            KernelError::invalid(format!(
+                "column {column} batch rows {rows} exceeds i64 range"
+            ))
+        })?;
+        let end = step
+            .checked_mul(last_row)
+            .and_then(|delta| start.checked_add(delta))
+            .ok_or_else(|| {
+                KernelError::invalid(format!(
+                    "column {column} row mapping overflows [start={start}, step={step}, rows={rows}]"
+                ))
+            })?;
+        check(end)?;
         Ok(Mapping::Run { start, step })
+    }
+
+    /// The mapping of `desc` for `rows` rows of a column with memory at `memory`.
+    ///
+    /// # Safety
+    /// As for [`load_placed`].
+    unsafe fn placed(
+        desc: &ColumnDesc,
+        column: u32,
+        memory: u64,
+        physical_rows: u64,
+        rows: usize,
+    ) -> KernelResult<Mapping<'a>> {
+        if rows == 0 {
+            return Ok(Mapping::Empty);
+        }
+        if memory == 0 {
+            return Err(KernelError::invalid(format!("column {column} has no data")));
+        }
+        // SAFETY: forwarded to the caller.
+        unsafe { Self::of(desc, column, physical_rows, rows, Sel::All(rows)) }
     }
 
     /// The physical row that `row`, a selected row, reads.
     #[inline(always)]
-    fn physical(&self, row: usize) -> usize {
+    pub(crate) fn physical(&self, row: usize) -> usize {
         match self {
             Mapping::Empty => 0,
             Mapping::Shared(physical) => *physical,
@@ -295,7 +1138,28 @@ impl<'a> Mapping<'a> {
     }
 }
 
-/// Reads a fixed-width column whose rows [`borrow_run`] does not lend.
+/// Checks that the selected rows are among the `rows` rows of a batch.
+fn check_selection(column: u32, sel: Sel, rows: usize) -> KernelResult<()> {
+    let Sel::Rows(selected) = sel else {
+        return Ok(());
+    };
+    // no row is larger than the bits of all rows together, which take one instruction for a vector
+    // of rows on every CPU
+    let bits = selected.iter().fold(0, |bits, &row| bits | row);
+    if (bits as usize) < rows
+        || (selected.iter().fold(0, |last, &row| row.max(last)) as usize) < rows
+    {
+        return Ok(());
+    }
+    match selected.iter().find(|&&row| row as usize >= rows) {
+        Some(bad) => Err(KernelError::invalid(format!(
+            "column {column} selection row {bad} exceeds batch rows {rows}"
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Reads a fixed-width column that [`lend`] does not lend.
 ///
 /// # Safety
 /// As for [`load`].
@@ -307,17 +1171,23 @@ unsafe fn read_fixed(
 ) -> KernelResult<()> {
     let &Cx { rows, sel, .. } = cx;
     let width = out.width();
+    if desc.data_size > 0 {
+        check_address::<u8>(desc.data, desc.data_size, column, "data")?;
+    }
     let physical_rows = desc.data_size / width as u64;
     let data = desc.data as *const u8;
-    if physical_rows > 0 && data.is_null() {
-        return Err(KernelError::invalid(format!("column {column} has no data")));
-    }
     // SAFETY: forwarded to the caller.
     let mapping = unsafe { Mapping::of(desc, column, physical_rows, rows, sel) }?;
     match mapping {
         Mapping::Empty => {
             // SAFETY: an empty vector reads nothing.
-            unsafe { out.borrow(data, 0, false) };
+            unsafe {
+                if out.is_compact() {
+                    out.borrow_compact(data, 0, false);
+                } else {
+                    out.borrow(data, 0, false);
+                }
+            }
             Ok(())
         }
         Mapping::Shared(row) => {
@@ -326,12 +1196,376 @@ unsafe fn read_fixed(
             out.set_scalar_bytes(value)
         }
         // SAFETY: the physical row of every selected row is in the column's
-        // data.
+        // data, here and below.
+        Mapping::Index(index) if let Sel::All(count) = sel => unsafe {
+            gather_all(out, rows, index.get(..count).unwrap_or(index), width, data)
+        },
+        Mapping::Index(index) if let Sel::Rows(selected) = sel => unsafe {
+            gather_selected(out, selected, index, width, data)
+        },
         _ => unsafe {
             gather(out, rows, sel, width, |row| {
                 data.add(mapping.physical(row) * width)
             })
         },
+    }
+}
+
+/// Widens a compact 64-bit decimal into the big-endian word layout of DECIMAL128.
+#[inline(always)]
+fn widen_decimal128(value: i64) -> [u64; 2] {
+    if value == i64::MIN {
+        [i64::MIN as u64, 0]
+    } else {
+        [(value >> 63) as u64, value as u64]
+    }
+}
+
+/// Widens a compact 64-bit decimal into the big-endian word layout of DECIMAL256.
+#[inline(always)]
+fn widen_decimal256(value: i64) -> [u64; 4] {
+    if value == i64::MIN {
+        [i64::MIN as u64, 0, 0, 0]
+    } else {
+        let sign = (value >> 63) as u64;
+        [sign, sign, sign, value as u64]
+    }
+}
+
+/// Reads a [`layout::COMPACT`] DECIMAL128 or DECIMAL256 column into a wide vector using
+/// branchless SIMD widening (`simd_eq(NULL)` + arithmetic sign-extend `val >> 63` + `select`).
+///
+/// # Safety
+/// As for [`load`].
+unsafe fn read_compact_widened(
+    desc: &ColumnDesc,
+    column: u32,
+    cx: &Cx,
+    out: &mut Vector,
+) -> KernelResult<()> {
+    let &Cx { rows, sel, ty, tier, .. } = cx;
+    if desc.data_size > 0 {
+        check_address::<u8>(desc.data, desc.data_size, column, "data")?;
+    }
+    let physical_rows = desc.data_size / size_of::<i64>() as u64;
+    let data = desc.data as *const i64;
+    // SAFETY: forwarded to the caller.
+    let mapping = unsafe { Mapping::of(desc, column, physical_rows, rows, sel) }?;
+    // SAFETY: the mapping checked every selected physical row lies in `data`.
+    let read_i64 = |physical: usize| unsafe { data.add(physical).read_unaligned() };
+    match mapping {
+        Mapping::Empty => {
+            // SAFETY: an empty vector reads nothing.
+            unsafe { out.borrow(desc.data as *const u8, 0, false) };
+            Ok(())
+        }
+        Mapping::Shared(row) => {
+            let value = read_i64(row);
+            match ty.tag() {
+                tag::DECIMAL128 => out.set_scalar(widen_decimal128(value)),
+                _ => out.set_scalar(widen_decimal256(value)),
+            }
+        }
+        _ => match ty.tag() {
+            tag::DECIMAL128 => {
+                let target = out.dense::<[u64; 2]>(rows)?;
+                dispatch(
+                    tier,
+                    WidenCompact128 { data, mapping: &mapping, sel, target },
+                );
+                Ok(())
+            }
+            _ => {
+                let target = out.dense::<[u64; 4]>(rows)?;
+                dispatch(
+                    tier,
+                    WidenCompact256 { data, mapping: &mapping, sel, target },
+                );
+                Ok(())
+            }
+        },
+    }
+}
+
+/// Branchless SIMD widening of `LANES` compact `i64` decimals into big-endian `DECIMAL128` words.
+#[inline(always)]
+fn widen_decimal128_simd(v: V<i64>) -> [[u64; 2]; LANES] {
+    let is_null = v.simd_eq(splat(i64::MIN));
+    let sign = (v >> splat(63)).cast::<u64>();
+    let hi = is_null.select(splat(i64::MIN as u64), sign);
+    let lo = is_null.select(splat(0u64), v.cast::<u64>());
+    let (a, b) = hi.interleave(lo);
+    let a = a.to_array();
+    let b = b.to_array();
+    let mut out = [[0u64; 2]; LANES];
+    let half = LANES / 2;
+    for i in 0..half {
+        out[i] = [a[2 * i], a[2 * i + 1]];
+        out[half + i] = [b[2 * i], b[2 * i + 1]];
+    }
+    out
+}
+
+/// Branchless SIMD widening of `LANES` compact `i64` decimals into big-endian `DECIMAL256` words.
+#[inline(always)]
+fn widen_decimal256_simd(v: V<i64>) -> [[u64; 4]; LANES] {
+    let is_null = v.simd_eq(splat(i64::MIN));
+    let sign = (v >> splat(63)).cast::<u64>();
+    let w0 = is_null.select(splat(i64::MIN as u64), sign).to_array();
+    let w12 = is_null.select(splat(0u64), sign).to_array();
+    let w3 = is_null.select(splat(0u64), v.cast::<u64>()).to_array();
+    array::from_fn(|i| [w0[i], w12[i], w12[i], w3[i]])
+}
+
+struct WidenCompact128<'a, 'b> {
+    data: *const i64,
+    mapping: &'a Mapping<'b>,
+    sel: Sel<'a>,
+    target: &'a mut [[u64; 2]],
+}
+
+impl SimdTask for WidenCompact128<'_, '_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _: S) {
+        let Self { data, mapping, sel, target } = self;
+        match (sel, mapping) {
+            (Sel::All(_), &Mapping::Run { start, step: 1 }) => {
+                // SAFETY: `Mapping::of` validated `[start..start + target.len())` lies in `data`.
+                let src = unsafe { data.add(start as usize) };
+                let (chunks, tail) = target.as_chunks_mut::<LANES>();
+                for (i, dst) in chunks.iter_mut().enumerate() {
+                    // SAFETY: `i * LANES + LANES <= target.len()`.
+                    let v = V::from_array(unsafe {
+                        (src.add(i * LANES) as *const [i64; LANES]).read_unaligned()
+                    });
+                    *dst = widen_decimal128_simd(v);
+                }
+                let base = chunks.len() * LANES;
+                for (i, dst) in tail.iter_mut().enumerate() {
+                    // SAFETY: `base + i < target.len()`.
+                    *dst = widen_decimal128(unsafe { src.add(base + i).read_unaligned() });
+                }
+            }
+            (Sel::All(_), &Mapping::Index(index)) => {
+                let (chunks, tail) = target.as_chunks_mut::<LANES>();
+                let (idx_chunks, idx_tail) = index.as_chunks::<LANES>();
+                for (dst, idx) in chunks.iter_mut().zip(idx_chunks) {
+                    let mut vals = [0i64; LANES];
+                    for lane in 0..LANES {
+                        // SAFETY: `Mapping::of` validated every index lies in `data`.
+                        vals[lane] = unsafe { data.add(idx[lane] as usize).read_unaligned() };
+                    }
+                    *dst = widen_decimal128_simd(V::from_array(vals));
+                }
+                for (dst, &idx) in tail.iter_mut().zip(idx_tail) {
+                    // SAFETY: `Mapping::of` validated every index lies in `data`.
+                    *dst = widen_decimal128(unsafe { data.add(idx as usize).read_unaligned() });
+                }
+            }
+            _ => {
+                sel.for_each(|row| {
+                    // SAFETY: `Mapping::of` validated every selected physical row lies in `data`.
+                    target[row] = widen_decimal128(unsafe {
+                        data.add(mapping.physical(row)).read_unaligned()
+                    });
+                });
+            }
+        }
+    }
+}
+
+struct WidenCompact256<'a, 'b> {
+    data: *const i64,
+    mapping: &'a Mapping<'b>,
+    sel: Sel<'a>,
+    target: &'a mut [[u64; 4]],
+}
+
+impl SimdTask for WidenCompact256<'_, '_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _: S) {
+        let Self { data, mapping, sel, target } = self;
+        match (sel, mapping) {
+            (Sel::All(_), &Mapping::Run { start, step: 1 }) => {
+                // SAFETY: `Mapping::of` validated `[start..start + target.len())` lies in `data`.
+                let src = unsafe { data.add(start as usize) };
+                let (chunks, tail) = target.as_chunks_mut::<LANES>();
+                for (i, dst) in chunks.iter_mut().enumerate() {
+                    // SAFETY: `i * LANES + LANES <= target.len()`.
+                    let v = V::from_array(unsafe {
+                        (src.add(i * LANES) as *const [i64; LANES]).read_unaligned()
+                    });
+                    *dst = widen_decimal256_simd(v);
+                }
+                let base = chunks.len() * LANES;
+                for (i, dst) in tail.iter_mut().enumerate() {
+                    // SAFETY: `base + i < target.len()`.
+                    *dst = widen_decimal256(unsafe { src.add(base + i).read_unaligned() });
+                }
+            }
+            (Sel::All(_), &Mapping::Index(index)) => {
+                let (chunks, tail) = target.as_chunks_mut::<LANES>();
+                let (idx_chunks, idx_tail) = index.as_chunks::<LANES>();
+                for (dst, idx) in chunks.iter_mut().zip(idx_chunks) {
+                    let mut vals = [0i64; LANES];
+                    for lane in 0..LANES {
+                        // SAFETY: `Mapping::of` validated every index lies in `data`.
+                        vals[lane] = unsafe { data.add(idx[lane] as usize).read_unaligned() };
+                    }
+                    *dst = widen_decimal256_simd(V::from_array(vals));
+                }
+                for (dst, &idx) in tail.iter_mut().zip(idx_tail) {
+                    // SAFETY: `Mapping::of` validated every index lies in `data`.
+                    *dst = widen_decimal256(unsafe { data.add(idx as usize).read_unaligned() });
+                }
+            }
+            _ => {
+                sel.for_each(|row| {
+                    // SAFETY: `Mapping::of` validated every selected physical row lies in `data`.
+                    target[row] = widen_decimal256(unsafe {
+                        data.add(mapping.physical(row)).read_unaligned()
+                    });
+                });
+            }
+        }
+    }
+}
+
+/// Reads the numbers of rows, see [`layout::ROW_ID`].
+///
+/// # Safety
+/// As for [`load`].
+unsafe fn read_row_ids(
+    desc: &ColumnDesc,
+    column: u32,
+    cx: &Cx,
+    out: &mut Vector,
+) -> KernelResult<()> {
+    // SAFETY: forwarded to the caller.
+    unsafe { write_row_ids(desc, column, cx.sel, cx.tier, out.dense(cx.rows)?) }
+}
+
+/// Writes the numbers that the first rows of a column of layout [`layout::ROW_ID`] have to `ids`.
+///
+/// # Safety
+/// As for [`load`].
+pub unsafe fn load_row_ids(
+    desc: &ColumnDesc,
+    column: u32,
+    tier: Tier,
+    ids: &mut [u64],
+) -> KernelResult<()> {
+    if desc.layout != layout::ROW_ID {
+        return Err(KernelError::invalid(format!(
+            "column {column} has layout {}, which holds no numbers of rows",
+            desc.layout
+        )));
+    }
+    // SAFETY: forwarded to the caller.
+    unsafe { write_row_ids(desc, column, Sel::All(ids.len()), tier, ids) }
+}
+
+/// # Safety
+/// As for [`load`].
+unsafe fn write_row_ids(
+    desc: &ColumnDesc,
+    column: u32,
+    sel: Sel,
+    tier: Tier,
+    ids: &mut [u64],
+) -> KernelResult<()> {
+    let physical_rows = match desc.data {
+        // a mapping can name any row that an int can
+        0 => 1 << 31,
+        _ => desc.data_size / size_of::<u64>() as u64,
+    };
+    // SAFETY: forwarded to the caller.
+    let mapping = unsafe { Mapping::of(desc, column, physical_rows, ids.len(), sel) }?;
+    let first = desc.aux;
+    match desc.data {
+        0 => dispatch(tier, RowIds { mapping, first, ids }),
+        data => {
+            let held = data as *const u64;
+            dispatch(tier, HeldRowIds { mapping, held, first, sel, ids });
+        }
+    }
+    Ok(())
+}
+
+/// Writes the number at `held` of the physical row of each selected row, plus `first`. The rows
+/// that `mapping` gives them lie there.
+struct HeldRowIds<'a, 'b> {
+    mapping: Mapping<'b>,
+    held: *const u64,
+    first: u64,
+    sel: Sel<'b>,
+    ids: &'a mut [u64],
+}
+
+impl SimdTask for HeldRowIds<'_, '_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _: S) {
+        let Self { mapping, held, first, sel, ids } = self;
+        // SAFETY: the mapping's rows lie in the column; the read tolerates any alignment.
+        let id = |row: usize| unsafe { held.add(row).read_unaligned() }.wrapping_add(first);
+        match (mapping, sel) {
+            (Mapping::Run { start, step: 1 }, _) => {
+                for (row, to) in ids.iter_mut().enumerate() {
+                    *to = id(start as usize + row);
+                }
+            }
+            (Mapping::Index(index), Sel::All(_)) => {
+                for (to, &row) in ids.iter_mut().zip(index) {
+                    *to = id(row as usize);
+                }
+            }
+            (mapping, sel) => sel.for_each(|row| ids[row] = id(mapping.physical(row))),
+        }
+    }
+}
+
+/// Adds `first` to the physical row of each row.
+struct RowIds<'a, 'b> {
+    mapping: Mapping<'b>,
+    first: u64,
+    ids: &'a mut [u64],
+}
+
+impl SimdTask for RowIds<'_, '_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _: S) {
+        let Self { mapping, first, ids } = self;
+        let (start, step) = match mapping {
+            Mapping::Empty => return,
+            Mapping::Shared(row) => (row as u64, 0),
+            Mapping::Run { start, step } => (start as u64, step as u64),
+            Mapping::Index(index) => {
+                for (id, &row) in ids.iter_mut().zip(index) {
+                    *id = first.wrapping_add(row as i64 as u64);
+                }
+                return;
+            }
+        };
+        let first = first.wrapping_add(start);
+        // left to itself, the compiler multiplies in each row
+        let row_of = |lane| first.wrapping_add(step.wrapping_mul(lane as u64));
+        let mut next = V::from_array(array::from_fn(row_of));
+        let (chunks, rest) = ids.as_chunks_mut();
+        for ids in chunks {
+            *ids = next.to_array();
+            next += splat(step.wrapping_mul(LANES as u64));
+        }
+        for (id, next) in rest.iter_mut().zip(next.to_array()) {
+            *id = next;
+        }
     }
 }
 
@@ -341,8 +1575,8 @@ trait Entries: Copy {
     /// The size of an entry.
     const SIZE: usize;
 
-    /// The entries of the column `desc`, whose sizes the reads check.
-    fn of(desc: &ColumnDesc) -> Self;
+    /// The entries of a page, whose sizes the reads check.
+    fn of(page: Page) -> Self;
 
     /// The value of the physical row `row`, or `None` when its entry points
     /// outside the column.
@@ -350,6 +1584,17 @@ trait Entries: Copy {
     /// # Safety
     /// The entries hold the row, and as for [`load`].
     unsafe fn view(self, row: usize) -> Option<View>;
+
+    /// Whether the value of the physical row `row` is NULL, or `None` when its entry points
+    /// outside the column.
+    ///
+    /// # Safety
+    /// As for [`Entries::view`].
+    #[inline(always)]
+    unsafe fn is_null(self, row: usize) -> Option<bool> {
+        // SAFETY: forwarded to the caller.
+        unsafe { self.view(row) }.map(|view| view.is_null())
+    }
 
     /// The values of the physical rows `rows`, or `None` when an entry of
     /// theirs points outside the column.
@@ -377,15 +1622,8 @@ unsafe fn read_views<E: Entries>(
     cx: &Cx,
     out: &mut Vector,
 ) -> KernelResult<()> {
-    let physical_rows = desc.aux_size / E::SIZE as u64;
-    if physical_rows > 0 && desc.aux == 0 {
-        return Err(KernelError::invalid(format!(
-            "column {column} has no entries"
-        )));
-    }
     // SAFETY: forwarded to the caller.
-    let mapping = unsafe { Mapping::of(desc, column, physical_rows, cx.rows, cx.sel) }?;
-    let entries = E::of(desc);
+    let (entries, mapping) = unsafe { entries_of::<E>(desc, column, cx) }?;
     let read = |physical: usize| {
         // SAFETY: the mapping's rows lie in the column; the rest is forwarded
         // to the caller.
@@ -394,7 +1632,7 @@ unsafe fn read_views<E: Entries>(
     if let Mapping::Shared(physical) = mapping {
         return out.set_scalar(read(physical)?);
     }
-    let (views, _) = out.views(cx.rows)?;
+    let views = out.dense::<View>(cx.rows)?;
     let task = ReadViews { entries, mapping: &mapping, sel: cx.sel, views };
     if !dispatch(cx.tier, task) {
         // an entry is malformed: find it
@@ -402,6 +1640,105 @@ unsafe fn read_views<E: Entries>(
             .try_for_each(|row| read(mapping.physical(row)).map(|_| ()))?;
     }
     Ok(())
+}
+
+/// [`load_nulls`] for a column that the batch has, but for the errors of its cells.
+///
+/// # Safety
+/// As for [`load`].
+unsafe fn read_nulls<E: Entries>(
+    desc: &ColumnDesc,
+    column: u32,
+    cx: &Cx,
+    out: &mut Vector,
+) -> KernelResult<()> {
+    // SAFETY: forwarded to the caller.
+    let (entries, mapping) = unsafe { entries_of::<E>(desc, column, cx) }?;
+    let is_null = |physical: usize| {
+        // SAFETY: the mapping's rows lie in the column; the rest is forwarded
+        // to the caller.
+        unsafe { entries.is_null(physical) }.ok_or_else(|| outside(desc, column, physical))
+    };
+    if let Mapping::Shared(physical) = mapping {
+        return out.set_scalar(-(is_null(physical)? as i8));
+    }
+    let nulls = out.dense::<i8>(cx.rows)?;
+    let task = ReadNulls { entries, mapping: &mapping, sel: cx.sel, nulls };
+    if !dispatch(cx.tier, task) {
+        // an entry is malformed: find it
+        cx.sel
+            .try_for_each(|row| is_null(mapping.physical(row)).map(|_| ()))?;
+    }
+    Ok(())
+}
+
+/// The entries of a column, and the ones of them that the rows of a batch read.
+///
+/// # Safety
+/// As for [`load`].
+unsafe fn entries_of<'a, E: Entries>(
+    desc: &ColumnDesc,
+    column: u32,
+    cx: &Cx,
+) -> KernelResult<(E, Mapping<'a>)> {
+    let physical_rows = desc.aux_size / E::SIZE as u64;
+    if physical_rows > 0 && desc.aux == 0 {
+        return Err(KernelError::invalid(format!(
+            "column {column} has no entries"
+        )));
+    }
+    // SAFETY: forwarded to the caller.
+    let mapping = unsafe { Mapping::of(desc, column, physical_rows, cx.rows, cx.sel) }?;
+    let entries = E::of(Page {
+        data: Data { address: desc.data, size: desc.data_size },
+        aux: desc.aux,
+        aux_size: desc.aux_size,
+    });
+    Ok((entries, mapping))
+}
+
+/// Writes whether the value of each selected row is NULL, and tells whether every entry
+/// points into the column. Only [`read_nulls`] makes one, from a mapping whose rows lie in
+/// the column.
+struct ReadNulls<'a, 'b, E> {
+    entries: E,
+    mapping: &'a Mapping<'b>,
+    sel: Sel<'a>,
+    nulls: &'a mut [i8],
+}
+
+impl<E: Entries> SimdTask for ReadNulls<'_, '_, E> {
+    type Output = bool;
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _: S) -> bool {
+        let Self { entries, mapping, sel, nulls } = self;
+        let mut is_inside = true;
+        let mut read = |null: &mut i8, physical: usize| {
+            // SAFETY: the rows of the mapping lie in the column.
+            let is_null = unsafe { entries.is_null(physical) };
+            is_inside &= is_null.is_some();
+            *null = -(is_null.unwrap_or(true) as i8);
+        };
+        match (sel, mapping) {
+            (Sel::All(_), &Mapping::Run { start, step: 1 }) => {
+                for (row, null) in (start as usize..).zip(nulls) {
+                    read(null, row);
+                }
+            }
+            (Sel::All(_), &Mapping::Index(index)) => {
+                for (&row, null) in index.iter().zip(nulls) {
+                    read(null, row as usize);
+                }
+            }
+            _ => sel.for_each(|row| {
+                if let Some(null) = nulls.get_mut(row) {
+                    read(null, mapping.physical(row));
+                }
+            }),
+        }
+        is_inside
+    }
 }
 
 /// Writes the value of each selected row, and tells whether every entry
@@ -457,6 +1794,2434 @@ fn read_one<E: Entries>(entries: E, mapping: &Mapping, row: usize, out: &mut Vie
     }
 }
 
+/// What the first word that stores a value tells about one text.
+#[derive(Copy, Clone)]
+struct Needle {
+    /// The bits of the word that the text decides.
+    mask: u64,
+    /// Those bits of the text.
+    bits: u64,
+    /// Whether a value of these bits may be another text.
+    is_open: bool,
+}
+
+/// The needle of a VARCHAR that is not ASCII, in either layout.
+const NOT_ASCII_VARCHAR: Needle = Needle {
+    mask: VARCHAR_ASCII | VARCHAR_NULL,
+    bits: 0,
+    is_open: true,
+};
+
+impl Needle {
+    /// The needle of a NULL, which has the bits `flag` and is the only value that does.
+    fn null(flag: u64) -> Self {
+        Self { mask: flag, bits: flag, is_open: false }
+    }
+}
+
+/// The entries of texts, whose first word tells most texts apart.
+trait TextEntries: Entries {
+    /// The first word of what stores the value of the physical row `row`, or `None` when its
+    /// entry points outside the column.
+    ///
+    /// # Safety
+    /// As for [`Entries::view`].
+    unsafe fn word(self, row: usize) -> Option<u64>;
+
+    /// What this word tells about the text of `bytes`, or about NULL.
+    fn needle(bytes: Option<&[u8]>) -> Needle;
+
+    /// What it tells about a text that is not ASCII: such a VARCHAR may be one of the
+    /// [spellings](TextSet::of_spellings) of a STRING, and a STRING has one spelling.
+    const NOT_ASCII: Needle = Needle { mask: 0, bits: 1, is_open: false };
+}
+
+/// The bits of the first `count` bytes of a word.
+fn first_bytes(count: usize) -> u64 {
+    u64::MAX
+        .checked_shl(8 * count as u32)
+        .map_or(u64::MAX, |rest| !rest)
+}
+
+/// The first bytes of a text as a word, zero-padded.
+fn first_word(bytes: &[u8]) -> u64 {
+    let mut word = [0; 8];
+    for (to, &from) in word.iter_mut().zip(bytes) {
+        *to = from;
+    }
+    u64::from_le_bytes(word)
+}
+
+/// What [`load_matches`] looks for, and where.
+struct Matching<'a, E> {
+    desc: &'a ColumnDesc,
+    column: u32,
+    set: &'a TextSet<E>,
+    is_negated: bool,
+}
+
+impl<E: Encoding> Matching<'_, E> {
+    /// Tests the rows of the column, which has the layout of `L`.
+    ///
+    /// # Safety
+    /// As for [`load`], and the texts of `L` have the encoding `E`.
+    unsafe fn run<L: TextEntries>(&self, cx: &Cx, out: &mut Vector) -> KernelResult<()> {
+        let &Self { desc, column, set, is_negated } = self;
+        if set.is_empty() {
+            return out.set_scalar(is_negated as u8);
+        }
+        // SAFETY: forwarded to the caller.
+        let (entries, mapping) = unsafe { entries_of::<L>(desc, column, cx) }?;
+        // SAFETY: forwarded to the caller.
+        unsafe { self.run_entries(cx, entries, &mapping, out) }
+    }
+
+    /// Tests the rows of a `VARCHAR` [`layout::DICT`] column against `set`, evaluating `0..dict_len`
+    /// once per `dict_id` when `cache` is provided.
+    ///
+    /// # Safety
+    /// As for [`load`].
+    unsafe fn run_dict(
+        &self,
+        cx: &Cx,
+        cache: Option<&mut DictBitCache>,
+        out: &mut Vector,
+    ) -> KernelResult<()> {
+        let &Self { desc, column, set, is_negated } = self;
+        // Validate dictionary descriptor before returning early on an empty set.
+        // SAFETY: forwarded to the caller.
+        let dict = unsafe { DictInput::parse(desc, column, E::TYPE, cx.rows, cx.sel) }?;
+        if set.is_empty() {
+            return out.set_scalar(is_negated as u8);
+        }
+        if let Some(cache) = cache {
+            let slices = SliceEntries { aux: dict.aux };
+            let null_bit = set.has_null() != is_negated;
+            let built = cache.ensure_ready(&dict, cx.sel.len(), null_bit, |code| {
+                // SAFETY: `code < dict.dict_len`; lifetime forwarded to caller.
+                let view = unsafe { slices.view(code as usize) }?;
+                let matched = if !set.few().is_empty() {
+                    // SAFETY: `view` is a valid UTF-8 `VARCHAR` view from `slices`.
+                    unsafe { set.is_one_of_few(&view) }
+                } else {
+                    // SAFETY: as above.
+                    unsafe { set.contains(&[view; LANES]) }.test(0)
+                };
+                Some(matched != is_negated)
+            })?;
+            if built {
+                return cache.lookup(&dict, column, cx, out);
+            }
+        }
+        let entries = DictSliceEntries::of_dict(&dict);
+        // SAFETY: forwarded to the caller.
+        unsafe { self.run_entries(cx, entries, &dict.mapping, out) }
+    }
+
+    /// Shared matching driver over pre-validated `entries` and `mapping`.
+    ///
+    /// # Safety
+    /// As for [`Matching::run`].
+    unsafe fn run_entries<L: TextEntries>(
+        &self,
+        cx: &Cx,
+        entries: L,
+        mapping: &Mapping,
+        out: &mut Vector,
+    ) -> KernelResult<()> {
+        let &Self { desc, column, set, .. } = self;
+        let is_inside = match set.few() {
+            [] => self.test(
+                cx,
+                mapping,
+                out,
+                #[inline(always)]
+                |rows| {
+                    // SAFETY: the rows lie in the column; the rest is forwarded to the caller.
+                    unsafe { entries.views(rows).map(|views| set.contains(&views)) }
+                },
+            ),
+            // SAFETY: forwarded to the caller, here and below.
+            [_] if !set.has_spellings() => unsafe {
+                self.test_few::<L, 1>(cx, entries, mapping, out)
+            },
+            [_] | [_, _] => unsafe { self.test_few::<L, 2>(cx, entries, mapping, out) },
+            _ => unsafe { self.test_few::<L, MAX_FEW>(cx, entries, mapping, out) },
+        }?;
+        if !is_inside {
+            // an entry is malformed: find it
+            cx.sel.try_for_each(|row| {
+                let physical = mapping.physical(row);
+                // SAFETY: as above.
+                let view = unsafe { entries.view(physical) };
+                view.map(|_| ())
+                    .ok_or_else(|| outside(desc, column, physical))
+            })?;
+        }
+        Ok(())
+    }
+
+    /// [`Matching::run`] for a set of at most `N` texts.
+    ///
+    /// # Safety
+    /// As there.
+    unsafe fn test_few<L: TextEntries, const N: usize>(
+        &self,
+        cx: &Cx,
+        entries: L,
+        mapping: &Mapping,
+        out: &mut Vector,
+    ) -> KernelResult<bool> {
+        let set = self.set;
+        let needles: [Needle; N] = array::from_fn(|at| {
+            if at > 0 && set.has_spellings() {
+                return L::NOT_ASCII;
+            }
+            // the last text takes the places that are left
+            let text = set.few().get(at).or(set.few().last());
+            L::needle(text.filter(|text| !text.is_null()).map(|text| {
+                // SAFETY: the set owns its texts.
+                E::bytes(unsafe { text.units::<E>() })
+            }))
+        });
+        let is_open = needles.iter().any(|needle| needle.is_open);
+        self.test(
+            cx,
+            mapping,
+            out,
+            #[inline(always)]
+            |rows| {
+                let mut words = [0; LANES];
+                for (word, &row) in words.iter_mut().zip(rows) {
+                    // SAFETY: the rows lie in the column; the rest is forwarded to the caller,
+                    // here and below.
+                    *word = unsafe { entries.word(row) }?;
+                }
+                let words = V::from_array(words);
+                let mut found = Mask::<i64, LANES>::splat(false);
+                let mut open = Mask::splat(false);
+                for needle in needles {
+                    let is_equal = (words & splat(needle.mask)).simd_eq(splat(needle.bits));
+                    found |= is_equal;
+                    open |= is_equal & Mask::splat(needle.is_open);
+                }
+                if !is_open || !open.any() {
+                    return Some(found.cast());
+                }
+                let is_inside = Cell::new(true);
+                let found = settle(
+                    found.to_bitmask(),
+                    open.to_bitmask(),
+                    #[inline(always)]
+                    |lane| {
+                        // SAFETY: as above.
+                        let view = unsafe { entries.view(rows[lane]) };
+                        is_inside.set(is_inside.get() & view.is_some());
+                        // SAFETY: the view points at the text of the row.
+                        view.is_some_and(|view| unsafe { set.is_one_of_few(&view) })
+                    },
+                );
+                is_inside.get().then(|| Mask::from_bitmask(found))
+            },
+        )
+    }
+
+    /// Writes what `matches` tells about the physical rows of the selected rows, and tells
+    /// whether it knew all: it does not where an entry points outside the column.
+    fn test<F>(
+        &self,
+        cx: &Cx,
+        mapping: &Mapping,
+        out: &mut Vector,
+        matches: F,
+    ) -> KernelResult<bool>
+    where
+        F: Fn(&[usize; LANES]) -> Option<Mask<i8, LANES>>,
+    {
+        let is_negated = self.is_negated;
+        if let &Mapping::Shared(row) = mapping {
+            let found = matches(&[row; LANES]);
+            let is_match = found.is_some_and(|found| found.test(0));
+            out.set_scalar((is_match != is_negated) as u8)?;
+            return Ok(found.is_some());
+        }
+        let values = out.dense::<u8>(cx.rows)?;
+        let is_negated = Mask::splat(is_negated);
+        let task = ChunkedMap::new(
+            mapping,
+            cx.sel,
+            #[inline(always)]
+            |rows: &[usize; LANES]| {
+                matches(rows).map(|found| boolean(found ^ is_negated).to_array())
+            },
+            values,
+        );
+        Ok(dispatch(cx.tier, task))
+    }
+}
+
+/// Runs a [`LANES`]-wide chunked mapping loop over `mapping` and `sel`, writing `[T; LANES]` per
+/// step and returning `false` as soon as `step` encounters a malformed entry.
+struct ChunkedMap<'a, 'b, T, F> {
+    mapping: &'a Mapping<'b>,
+    sel: Sel<'a>,
+    step: F,
+    values: &'a mut [T],
+}
+
+impl<'a, 'b, T, F> ChunkedMap<'a, 'b, T, F> {
+    #[inline(always)]
+    fn new(mapping: &'a Mapping<'b>, sel: Sel<'a>, step: F, values: &'a mut [T]) -> Self {
+        Self { mapping, sel, step, values }
+    }
+}
+
+impl<T: Copy, F: Fn(&[usize; LANES]) -> Option<[T; LANES]>> SimdTask for ChunkedMap<'_, '_, T, F> {
+    type Output = bool;
+
+    #[inline(always)]
+    fn run<S: Simd>(mut self, _: S) -> bool {
+        match self.sel {
+            Sel::All(rows) => {
+                let is_inside = match *self.mapping {
+                    Mapping::Run { start, step: 1 } => self.whole(
+                        #[inline(always)]
+                        |row| array::from_fn(|lane| start as usize + row + lane),
+                    ),
+                    Mapping::Index(index) => self.whole(
+                        #[inline(always)]
+                        |row| {
+                            array::from_fn(|lane| {
+                                index.get(row + lane).map_or(0, |&row| row as usize)
+                            })
+                        },
+                    ),
+                    _ => {
+                        let mapping = self.mapping;
+                        self.whole(
+                            #[inline(always)]
+                            |row| mapping.lanes(row),
+                        )
+                    }
+                };
+                is_inside && self.some(rows - rows % LANES..rows)
+            }
+            Sel::Rows(rows) => rows
+                .chunks(LANES)
+                .all(|rows| self.some(rows.iter().map(|&row| row as usize))),
+        }
+    }
+}
+
+impl<T: Copy, F: Fn(&[usize; LANES]) -> Option<[T; LANES]>> ChunkedMap<'_, '_, T, F> {
+    /// Processes every full [`LANES`]-row chunk, reading physical rows from `physical(row)`.
+    #[inline(always)]
+    fn whole(&mut self, physical: impl Fn(usize) -> [usize; LANES]) -> bool {
+        let Self { step, values, .. } = self;
+        let chunks = values.as_chunks_mut::<LANES>().0;
+        chunks.iter_mut().enumerate().all(|(chunk, out)| {
+            let chunk_values = step(&physical(chunk * LANES));
+            if let Some(chunk_values) = chunk_values {
+                *out = chunk_values;
+            }
+            chunk_values.is_some()
+        })
+    }
+
+    /// Processes at most [`LANES`] rows, repeating the first physical row in unused lanes.
+    #[inline(always)]
+    fn some(&mut self, rows: impl Iterator<Item = usize> + Clone) -> bool {
+        let Self { step, values, mapping, .. } = self;
+        let Some(first) = rows.clone().next() else {
+            return true;
+        };
+        // a lane without a row reads the first one again
+        let mut physical = [mapping.physical(first); LANES];
+        for (physical, row) in physical.iter_mut().zip(rows.clone()) {
+            *physical = mapping.physical(row);
+        }
+        let Some(chunk_values) = step(&physical) else {
+            return false;
+        };
+        for (row, val) in rows.zip(chunk_values) {
+            if let Some(slot) = values.get_mut(row) {
+                *slot = val;
+            }
+        }
+        true
+    }
+}
+
+/// Output integer width for direct-column length readers (`INT` or `LONG`).
+trait LengthOut: Lane {
+    fn from_i32(values: V<i32>) -> V<Self>;
+    fn from_i64(values: V<i64>) -> V<Self>;
+    fn scalar_i64(value: i64) -> Self;
+}
+
+impl LengthOut for i32 {
+    #[inline(always)]
+    fn from_i32(values: V<i32>) -> V<Self> {
+        values
+    }
+
+    #[inline(always)]
+    fn from_i64(values: V<i64>) -> V<Self> {
+        values.cast::<i32>()
+    }
+
+    #[inline(always)]
+    fn scalar_i64(value: i64) -> Self {
+        value as i32
+    }
+}
+
+impl LengthOut for i64 {
+    #[inline(always)]
+    fn from_i32(values: V<i32>) -> V<Self> {
+        values.cast::<i64>()
+    }
+
+    #[inline(always)]
+    fn from_i64(values: V<i64>) -> V<Self> {
+        values
+    }
+
+    #[inline(always)]
+    fn scalar_i64(value: i64) -> Self {
+        value
+    }
+}
+
+/// Runs `measure` over `mapping`, handling scalar shared rows and reporting the first malformed row.
+fn run_lengths<T: LengthOut>(
+    desc: &ColumnDesc,
+    column: u32,
+    cx: &Cx,
+    mapping: &Mapping,
+    out: &mut Vector,
+    measure: impl Fn(&[usize; LANES]) -> Option<V<T>>,
+    check_one: impl Fn(usize) -> Option<i64>,
+) -> KernelResult<()> {
+    if let &Mapping::Shared(physical) = mapping {
+        let len = check_one(physical).ok_or_else(|| outside(desc, column, physical))?;
+        return out.set_scalar(T::scalar_i64(len));
+    }
+    let values = out.dense::<T>(cx.rows)?;
+    let task = ChunkedMap::new(
+        mapping,
+        cx.sel,
+        #[inline(always)]
+        |rows: &[usize; LANES]| measure(rows).map(V::to_array),
+        values,
+    );
+    if !dispatch(cx.tier, task) {
+        cx.sel.try_for_each(|row| {
+            let physical = mapping.physical(row);
+            check_one(physical)
+                .map(|_| ())
+                .ok_or_else(|| outside(desc, column, physical))
+        })?;
+    }
+    Ok(())
+}
+
+/// Finalizes a `VARCHAR` or `VARCHAR_SLICE` length chunk, falling back to `count_lane` only for
+/// non-ASCII non-empty lanes when counting UTF-8 characters (`CHARS == true`).
+#[inline(always)]
+fn finalize_varchar_lengths<const CHARS: bool, T: LengthOut>(
+    first: V<u32>,
+    is_null: Mask<i32, LANES>,
+    size: V<u32>,
+    count_lane: impl Fn(usize) -> Option<i32>,
+) -> Option<V<T>> {
+    let mut lens = is_null.select(splat(-1i32), size.cast::<i32>());
+    if CHARS {
+        let is_ascii = (first & splat(VARCHAR_ASCII as u32)).simd_ne(splat(0));
+        let is_known = is_null | is_ascii | size.simd_eq(splat(0));
+        if !is_known.all() {
+            let mut arr = lens.to_array();
+            let mut open = (!is_known).to_bitmask();
+            while open != 0 {
+                let lane = open.trailing_zeros() as usize;
+                open &= open - 1;
+                arr[lane] = count_lane(lane)?;
+            }
+            lens = V::from_array(arr);
+        }
+    }
+    Some(T::from_i32(lens))
+}
+
+/// Reads lengths directly from a native `VARCHAR` column's 4-byte aux headers.
+/// Fast-path rows (NULL, empty, ASCII, or `CHARS == false`) skip out-of-line `data` buffer touches;
+/// see [`load_lengths_cached`].
+///
+/// # Safety
+/// As for [`load`].
+unsafe fn read_varchar_lengths<const CHARS: bool, T: LengthOut>(
+    desc: &ColumnDesc,
+    column: u32,
+    cx: &Cx,
+    out: &mut Vector,
+) -> KernelResult<()> {
+    // SAFETY: forwarded to the caller.
+    let (entries, mapping) = unsafe { entries_of::<VarcharEntries>(desc, column, cx) }?;
+    let one = |physical: usize| -> Option<i64> {
+        // SAFETY: `mapping` guarantees `physical` lies in `entries`.
+        let first = unsafe { read_at::<u32>(entries.aux, physical * VarcharEntries::SIZE) };
+        if first & VARCHAR_NULL as u32 != 0 {
+            return Some(-1);
+        }
+        let is_inlined = first & VARCHAR_INLINED as u32 != 0;
+        let size = if is_inlined {
+            (first >> 4) & 0xF
+        } else {
+            first >> 4
+        };
+        if !CHARS || size == 0 || first & VARCHAR_ASCII as u32 != 0 {
+            return Some(size as i64);
+        }
+        // SAFETY: as above.
+        let (bytes, _) = unsafe { entries.text(physical) }?;
+        Some(count_chars(bytes) as i64)
+    };
+    run_lengths(
+        desc,
+        column,
+        cx,
+        &mapping,
+        out,
+        #[inline(always)]
+        |rows| {
+            let mut firsts = [0u32; LANES];
+            for (word, &row) in firsts.iter_mut().zip(rows) {
+                // SAFETY: `mapping` guarantees `row` lies in `entries`.
+                *word = unsafe { read_at::<u32>(entries.aux, row * VarcharEntries::SIZE) };
+            }
+            let first = V::from_array(firsts);
+            let is_null = (first & splat(VARCHAR_NULL as u32)).simd_ne(splat(0));
+            let is_inlined = (first & splat(VARCHAR_INLINED as u32)).simd_ne(splat(0));
+            let raw = first >> splat(4);
+            let size = is_inlined.select(raw & splat(0xF), raw);
+            finalize_varchar_lengths::<CHARS, T>(
+                first,
+                is_null,
+                size,
+                #[inline(always)]
+                |lane| {
+                    // SAFETY: `mapping` guarantees `rows[lane]` lies in `entries`.
+                    let (bytes, _) = unsafe { entries.text(rows[lane]) }?;
+                    Some(count_chars(bytes) as i32)
+                },
+            )
+        },
+        one,
+    )
+}
+
+/// Reads lengths directly from a `VARCHAR_SLICE` column's 4-byte aux headers.
+/// Fast-path rows (NULL, empty, ASCII, or `CHARS == false`) skip `data` pointer dereferences;
+/// see [`load_lengths_cached`].
+///
+/// # Safety
+/// As for [`load`].
+unsafe fn read_slice_lengths<const CHARS: bool, T: LengthOut>(
+    desc: &ColumnDesc,
+    column: u32,
+    cx: &Cx,
+    out: &mut Vector,
+) -> KernelResult<()> {
+    // SAFETY: forwarded to the caller.
+    let (entries, mapping) = unsafe { entries_of::<SliceEntries>(desc, column, cx) }?;
+    let one = |physical: usize| -> Option<i64> {
+        // SAFETY: `mapping` guarantees `physical` lies in `entries`.
+        let first = unsafe { read_at::<u32>(entries.aux, physical * SliceEntries::SIZE) };
+        if first & VARCHAR_NULL as u32 != 0 {
+            return Some(-1);
+        }
+        let size = first >> 4;
+        if !CHARS || size == 0 || first & VARCHAR_ASCII as u32 != 0 {
+            return Some(size as i64);
+        }
+        // SAFETY: as above.
+        let (bytes, _) = unsafe { entries.text(physical) }?;
+        Some(count_chars(bytes) as i64)
+    };
+    run_lengths(
+        desc,
+        column,
+        cx,
+        &mapping,
+        out,
+        #[inline(always)]
+        |rows| {
+            let mut firsts = [0u32; LANES];
+            for (word, &row) in firsts.iter_mut().zip(rows) {
+                // SAFETY: `mapping` guarantees `row` lies in `entries`.
+                *word = unsafe { read_at::<u32>(entries.aux, row * SliceEntries::SIZE) };
+            }
+            let first = V::from_array(firsts);
+            let is_null = (first & splat(VARCHAR_NULL as u32)).simd_ne(splat(0));
+            let size = first >> splat(4);
+            finalize_varchar_lengths::<CHARS, T>(
+                first,
+                is_null,
+                size,
+                #[inline(always)]
+                |lane| {
+                    // SAFETY: `mapping` guarantees `rows[lane]` lies in `entries`.
+                    let (bytes, _) = unsafe { entries.text(rows[lane]) }?;
+                    Some(count_chars(bytes) as i32)
+                },
+            )
+        },
+        one,
+    )
+}
+
+/// Reads lengths directly from a `STRING` column's 4-byte length headers.
+///
+/// # Safety
+/// As for [`load`].
+unsafe fn read_string_lengths<T: LengthOut>(
+    desc: &ColumnDesc,
+    column: u32,
+    cx: &Cx,
+    out: &mut Vector,
+) -> KernelResult<()> {
+    // SAFETY: forwarded to the caller.
+    let (entries, mapping) = unsafe { entries_of::<StringEntries>(desc, column, cx) }?;
+    let one = |physical: usize| -> Option<i32> {
+        // SAFETY: `mapping` guarantees `physical` lies in `entries`, and `at` checks `data`.
+        let offset = unsafe { offset_at(entries.aux, physical) };
+        let at = entries.data.at(offset, 4)?;
+        let len = unsafe { read_at::<i32>(at, 0) };
+        if len < 0 {
+            return (len == -1).then_some(-1);
+        }
+        entries.data.at(offset + 4, len as u64 * 2)?;
+        Some(len)
+    };
+    run_lengths(
+        desc,
+        column,
+        cx,
+        &mapping,
+        out,
+        #[inline(always)]
+        |rows| {
+            let mut lens = [0i32; LANES];
+            for (len, &row) in lens.iter_mut().zip(rows) {
+                *len = one(row)?;
+            }
+            Some(T::from_i32(V::from_array(lens)))
+        },
+        |physical| one(physical).map(i64::from),
+    )
+}
+
+/// Reads lengths directly from a `BINARY` column's 8-byte length headers.
+///
+/// # Safety
+/// As for [`load`].
+unsafe fn read_binary_lengths<T: LengthOut>(
+    desc: &ColumnDesc,
+    column: u32,
+    cx: &Cx,
+    out: &mut Vector,
+) -> KernelResult<()> {
+    // SAFETY: forwarded to the caller.
+    let (entries, mapping) = unsafe { entries_of::<BinaryEntries>(desc, column, cx) }?;
+    let one = |physical: usize| -> Option<i64> {
+        // SAFETY: `mapping` guarantees `physical` lies in `entries`, and `at` checks `data`.
+        let offset = unsafe { offset_at(entries.aux, physical) };
+        let at = entries.data.at(offset, 8)?;
+        let len = unsafe { read_at::<i64>(at, 0) };
+        if len < 0 {
+            return (len == -1).then_some(-1);
+        }
+        entries.data.at(offset + 8, len as u64)?;
+        Some(len)
+    };
+    run_lengths(
+        desc,
+        column,
+        cx,
+        &mapping,
+        out,
+        #[inline(always)]
+        |rows| {
+            let mut lens = [0i64; LANES];
+            for (len, &row) in lens.iter_mut().zip(rows) {
+                *len = one(row)?;
+            }
+            Some(T::from_i64(V::from_array(lens)))
+        },
+        one,
+    )
+}
+
+/// Runs `matches` over `mapping`, writing BOOLEAN outputs and reporting the first malformed row.
+fn run_pattern<E: Entries>(
+    desc: &ColumnDesc,
+    column: u32,
+    entries: E,
+    cx: &Cx,
+    mapping: &Mapping,
+    out: &mut Vector,
+    matches: impl Fn(&[usize; LANES]) -> Option<Mask<i8, LANES>>,
+) -> KernelResult<()> {
+    if let &Mapping::Shared(row) = mapping {
+        let Some(found) = matches(&[row; LANES]) else {
+            return Err(outside(desc, column, row));
+        };
+        return out.set_scalar(found.test(0) as u8);
+    }
+    let values = out.dense::<u8>(cx.rows)?;
+    let task = ChunkedMap::new(
+        mapping,
+        cx.sel,
+        #[inline(always)]
+        |rows: &[usize; LANES]| matches(rows).map(|found| boolean(found).to_array()),
+        values,
+    );
+    if !dispatch(cx.tier, task) {
+        cx.sel.try_for_each(|row| {
+            let physical = mapping.physical(row);
+            // SAFETY: `mapping` guarantees `physical` lies in `entries`.
+            unsafe { entries.view(physical) }
+                .map(|_| ())
+                .ok_or_else(|| outside(desc, column, physical))
+        })?;
+    }
+    Ok(())
+}
+
+/// Settles undecided lanes of a `VARCHAR` or `VARCHAR_SLICE` pattern chunk against `load_text` and
+/// `check`. Lanes already resolved by header/prefix checks skip `data` touches; see
+/// [`load_pattern_matches`].
+#[inline(always)]
+fn settle_varchar_pattern<'a, const CHECKED: bool>(
+    first: V<u32>,
+    found: Mask<i32, LANES>,
+    is_decided: bool,
+    load_text: impl Fn(usize) -> Option<(&'a [u8], bool)>,
+    check: impl Fn(&[u8], bool) -> bool,
+) -> Option<Mask<i8, LANES>> {
+    if is_decided && !CHECKED {
+        return Some(found.cast::<i8>());
+    }
+    let open = if is_decided {
+        let is_ascii = (first & splat(VARCHAR_ASCII as u32)).simd_ne(splat(0));
+        found & !is_ascii
+    } else {
+        found
+    };
+    if !open.any() {
+        return Some(found.cast::<i8>());
+    }
+    let is_inside = Cell::new(true);
+    let bits = settle(
+        found.to_bitmask(),
+        open.to_bitmask(),
+        #[inline(always)]
+        |lane| {
+            let text = load_text(lane);
+            is_inside.set(is_inside.get() & text.is_some());
+            text.is_some_and(|(bytes, is_ascii)| check(bytes, is_ascii))
+        },
+    );
+    is_inside.get().then(|| Mask::from_bitmask(bits))
+}
+
+/// Evaluates a pattern directly over `VarcharEntries`.
+/// `PREFIX_MODE == 0`: no prefix bytes (4-byte header load only).
+/// `PREFIX_MODE == 1`: 1..=4 prefix bytes (8-byte `low` load only).
+/// `PREFIX_MODE == 2`: 5..=6 prefix bytes (16-byte `low`+`high` load, full 6-byte prefix).
+///
+/// Header-resolved rows skip out-of-line `data` buffer bounds validation; see
+/// [`load_pattern_matches`].
+///
+/// # Safety
+/// As for [`load`].
+unsafe fn match_varchar_pattern<const PREFIX_MODE: u8, const CHECKED: bool>(
+    desc: &ColumnDesc,
+    column: u32,
+    cx: &Cx,
+    head: PatternHead,
+    check: impl Fn(&[u8], bool) -> bool + Copy,
+    out: &mut Vector,
+) -> KernelResult<()> {
+    // SAFETY: forwarded to the caller.
+    let (entries, mapping) = unsafe { entries_of::<VarcharEntries>(desc, column, cx) }?;
+    let min_len = splat(head.min_len);
+    let max_len = splat(head.max_len);
+    let prefix6 = splat(head.prefix);
+    let fold6 = splat(head.fold);
+    let mask6 = splat(head.mask);
+    let prefix4 = splat(head.prefix as u32);
+    let fold4 = splat(head.fold as u32);
+    let mask4 = splat(head.mask as u32);
+    run_pattern(
+        desc,
+        column,
+        entries,
+        cx,
+        &mapping,
+        out,
+        #[inline(always)]
+        |rows| {
+            let (first, prefix_ok): (V<u32>, Mask<i32, LANES>) = match PREFIX_MODE {
+                0 => {
+                    let mut firsts = [0u32; LANES];
+                    for (word, &row) in firsts.iter_mut().zip(rows) {
+                        // SAFETY: `mapping` guarantees `row` lies in `entries`.
+                        *word = unsafe { read_at::<u32>(entries.aux, row * VarcharEntries::SIZE) };
+                    }
+                    (V::from_array(firsts), Mask::splat(true))
+                }
+                1 => {
+                    let mut lows = [0u64; LANES];
+                    for (word, &row) in lows.iter_mut().zip(rows) {
+                        // SAFETY: `mapping` guarantees `row` lies in `entries`.
+                        *word = unsafe { read_at::<u64>(entries.aux, row * VarcharEntries::SIZE) };
+                    }
+                    let low = V::from_array(lows);
+                    let first = low.cast::<u32>();
+                    let is_inlined = (first & splat(VARCHAR_INLINED as u32)).simd_ne(splat(0));
+                    let inlined = (low >> splat(8)).cast::<u32>();
+                    let split = (low >> splat(32)).cast::<u32>();
+                    let head4 = is_inlined.select(inlined, split);
+                    (first, ((head4 | fold4) & mask4).simd_eq(prefix4))
+                }
+                _ => {
+                    let mut raw = [[0u64; 2]; LANES];
+                    for (entry, &row) in raw.iter_mut().zip(rows) {
+                        // SAFETY: `mapping` guarantees `row` lies in `entries`.
+                        *entry =
+                            unsafe { read_at::<[u64; 2]>(entries.aux, row * VarcharEntries::SIZE) };
+                    }
+                    let (a, b) = raw.as_flattened().split_at(LANES);
+                    let (low, high) = V::from_slice(a).deinterleave(V::from_slice(b));
+                    let first = low.cast::<u32>();
+                    let is_inlined = (first & splat(VARCHAR_INLINED as u32)).simd_ne(splat(0));
+                    // For out-of-line rows, bytes 4..=9 sit in `low >> 32` and `high & 0xFFFF`;
+                    // `mask6` clears bits 48..64 so `high << 32` needs no extra mask.
+                    let inlined = low >> splat(8);
+                    let split = (low >> splat(32)) | (high << splat(32));
+                    let head6 = is_inlined.cast::<i64>().select(inlined, split);
+                    (
+                        first,
+                        ((head6 | fold6) & mask6).simd_eq(prefix6).cast::<i32>(),
+                    )
+                }
+            };
+            let is_null = (first & splat(VARCHAR_NULL as u32)).simd_ne(splat(0));
+            let is_inlined = (first & splat(VARCHAR_INLINED as u32)).simd_ne(splat(0));
+            let raw_len = first >> splat(4);
+            let len = is_inlined.select(raw_len & splat(0xF), raw_len);
+            let found = !is_null & len.simd_ge(min_len) & len.simd_le(max_len) & prefix_ok;
+            settle_varchar_pattern::<CHECKED>(
+                first,
+                found,
+                head.is_decided,
+                #[inline(always)]
+                |lane| {
+                    // SAFETY: `mapping` guarantees `rows[lane]` lies in `entries`, and the slice
+                    // only lives for the duration of `check`.
+                    unsafe { entries.text(rows[lane]) }
+                },
+                check,
+            )
+        },
+    )
+}
+
+/// Evaluates a pattern directly over `SliceEntries`, filtering NULLs and length bounds in SIMD.
+/// Header-resolved rows skip `data` pointer dereferences; see [`load_pattern_matches`].
+///
+/// # Safety
+/// As for [`load`].
+unsafe fn match_slice_pattern<const CHECKED: bool>(
+    desc: &ColumnDesc,
+    column: u32,
+    cx: &Cx,
+    head: PatternHead,
+    is_decided: bool,
+    check: impl Fn(&[u8], bool) -> bool + Copy,
+    out: &mut Vector,
+) -> KernelResult<()> {
+    // SAFETY: forwarded to the caller.
+    let (entries, mapping) = unsafe { entries_of::<SliceEntries>(desc, column, cx) }?;
+    let min_len = splat(head.min_len);
+    let max_len = splat(head.max_len);
+    run_pattern(
+        desc,
+        column,
+        entries,
+        cx,
+        &mapping,
+        out,
+        #[inline(always)]
+        |rows| {
+            let mut firsts = [0u32; LANES];
+            for (word, &row) in firsts.iter_mut().zip(rows) {
+                // SAFETY: `mapping` guarantees `row` lies in `entries`.
+                *word = unsafe { read_at::<u32>(entries.aux, row * SliceEntries::SIZE) };
+            }
+            let first = V::from_array(firsts);
+            let is_null = (first & splat(VARCHAR_NULL as u32)).simd_ne(splat(0));
+            let len = first >> splat(4);
+            let found = !is_null & len.simd_ge(min_len) & len.simd_le(max_len);
+            settle_varchar_pattern::<CHECKED>(
+                first,
+                found,
+                is_decided,
+                #[inline(always)]
+                |lane| {
+                    // SAFETY: `mapping` guarantees `rows[lane]` lies in `entries`, and the slice
+                    // only lives for the duration of `check`.
+                    unsafe { entries.text(rows[lane]) }
+                },
+                check,
+            )
+        },
+    )
+}
+
+/// Evaluates a pattern directly over `StringEntries`, checking length and up to 2 UTF-16 units in
+/// one 8-byte load per lane.
+///
+/// # Safety
+/// As for [`load`].
+unsafe fn match_string_pattern<const CHECKED: bool>(
+    desc: &ColumnDesc,
+    column: u32,
+    cx: &Cx,
+    head: PatternHead,
+    is_decided: bool,
+    check: impl Fn(&[u8]) -> bool + Copy,
+    out: &mut Vector,
+) -> KernelResult<()> {
+    // SAFETY: forwarded to the caller.
+    let (entries, mapping) = unsafe { entries_of::<StringEntries>(desc, column, cx) }?;
+    let min_len = splat(head.min_len);
+    let max_len = splat(head.max_len);
+    let prefix4 = splat(head.prefix as u32);
+    let fold4 = splat(head.fold as u32);
+    let mask4 = splat(head.mask as u32);
+    run_pattern(
+        desc,
+        column,
+        entries,
+        cx,
+        &mapping,
+        out,
+        #[inline(always)]
+        |rows| {
+            let mut lens = [0i32; LANES];
+            let mut heads4 = [0u32; LANES];
+            let mut offsets = [0u64; LANES];
+            for lane in 0..LANES {
+                // SAFETY: `mapping` guarantees `rows[lane]` lies in `entries`.
+                let offset = unsafe { offset_at(entries.aux, rows[lane]) };
+                offsets[lane] = offset;
+                let word = match entries.data.at(offset, 8) {
+                    // SAFETY: `at` guarantees 8 readable bytes.
+                    Some(at) => unsafe { read_at::<u64>(at, 0) },
+                    None => {
+                        let at = entries.data.at(offset, 4)?;
+                        let rest = (entries.data.size - offset) as usize;
+                        // SAFETY: `rest` bytes from `at` lie in `entries.data`.
+                        first_word(unsafe { slice::from_raw_parts(at as *const u8, rest) })
+                    }
+                };
+                let len = word as i32;
+                if len < 0 {
+                    if len != -1 {
+                        return None;
+                    }
+                } else {
+                    entries.data.at(offset + 4, len as u64 * 2)?;
+                }
+                lens[lane] = len;
+                heads4[lane] = (word >> 32) as u32;
+            }
+            let v_lens = V::from_array(lens);
+            let is_null = v_lens.simd_lt(splat(0));
+            let u_lens = v_lens.cast::<u32>();
+            let prefix_ok = if head.prefix_bytes > 0 {
+                ((V::from_array(heads4) | fold4) & mask4).simd_eq(prefix4)
+            } else {
+                Mask::splat(true)
+            };
+            let found = !is_null & u_lens.simd_ge(min_len) & u_lens.simd_le(max_len) & prefix_ok;
+            if is_decided && !CHECKED {
+                return Some(found.cast::<i8>());
+            }
+            if !found.any() {
+                return Some(Mask::splat(false));
+            }
+            let bits = settle(
+                found.to_bitmask(),
+                found.to_bitmask(),
+                #[inline(always)]
+                |lane| {
+                    let len = lens[lane] as usize;
+                    let bytes = if len == 0 {
+                        &[]
+                    } else {
+                        let addr = entries.data.address + offsets[lane] + 4;
+                        // SAFETY: checked `entries.data.at(offset + 4, len * 2)` above.
+                        unsafe { slice::from_raw_parts(addr as *const u8, len * 2) }
+                    };
+                    check(bytes)
+                },
+            );
+            Some(Mask::from_bitmask(bits))
+        },
+    )
+}
+
+/// Chunk size (in rows) for contiguous batch-buffer substring scanning so stack arrays stay in L1.
+const BUFFER_CHUNK: usize = 1024;
+const CANDIDATE_WORDS: usize = BUFFER_CHUNK / 64;
+
+enum BufferChunkStatus {
+    /// All rows in the chunk were handled (either resolved directly or recorded in `candidates`).
+    Done,
+    /// Offsets in this chunk were non-monotonic or had excessive gaps; run per-row fallback.
+    Fallback,
+    /// Physical row `usize` had a malformed out-of-bounds entry.
+    Malformed(usize),
+}
+
+/// Advances `row_idx` to the first entry with `ool_ends[row_idx] > hit`, using binary search
+/// when the hit jumped far ahead.
+#[inline(always)]
+fn advance_ool_row(ool_ends: &[u32], mut row_idx: usize, hit: usize) -> usize {
+    let count = ool_ends.len();
+    if row_idx + 8 < count && (ool_ends[row_idx + 8] as usize) <= hit {
+        row_idx += ool_ends[row_idx..count].partition_point(|&end| (end as usize) <= hit);
+    } else {
+        while row_idx < count && (ool_ends[row_idx] as usize) <= hit {
+            row_idx += 1;
+        }
+    }
+    row_idx
+}
+
+/// SIMD task that scans one chunk of native `VARCHAR` entries for `needle`.
+///
+/// When `DIRECT_WRITE` is true (`EXACT_CONTAINS && !CHECKED`), writes `1` directly into
+/// `direct_out[i]` on a hit and leaves `candidates` untouched. Otherwise sets bit `i` in
+/// `candidates` for every row containing `needle` so the caller can verify in ascending row order.
+struct VarcharBufferScan<'a, const DIRECT_WRITE: bool, const HAS_FOLD: bool> {
+    entries: VarcharEntries,
+    start: usize,
+    n: usize,
+    min_len: usize,
+    max_len: usize,
+    needle: &'a SearchNeedle<Utf8>,
+    direct_out: &'a mut [u8],
+    candidates: &'a mut [u64; CANDIDATE_WORDS],
+}
+
+impl<const DIRECT_WRITE: bool, const HAS_FOLD: bool> SimdTask
+    for VarcharBufferScan<'_, DIRECT_WRITE, HAS_FOLD>
+{
+    type Output = BufferChunkStatus;
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _: S) -> BufferChunkStatus {
+        let Self {
+            entries,
+            start,
+            n,
+            min_len,
+            max_len,
+            needle,
+            direct_out,
+            candidates,
+        } = self;
+        let readable = entries.data.readable();
+        let needle_len = needle.len();
+        if needle_len == 0 {
+            return BufferChunkStatus::Fallback;
+        }
+        let mut ool_rows = [0u16; BUFFER_CHUNK];
+        let mut ool_offs = [0u32; BUFFER_CHUNK];
+        let mut ool_ends = [0u32; BUFFER_CHUNK];
+        let mut ool_count = 0usize;
+        let mut first_off = 0u64;
+        let mut prev_end = 0u64;
+        let mut total_bytes = 0u64;
+        let mut has_ool = false;
+
+        for i in 0..n {
+            let physical = start + i;
+            // SAFETY: caller verified `start + n` lies within `entries.aux`.
+            let [low, high] =
+                unsafe { read_at::<[u64; 2]>(entries.aux, physical * VarcharEntries::SIZE) };
+            if low & VARCHAR_NULL != 0 {
+                continue;
+            }
+            if low & VARCHAR_INLINED != 0 {
+                let size = (low >> 4 & 0xF) as usize;
+                if size < min_len || size > max_len {
+                    continue;
+                }
+                if needle.find_inlined_varchar(low, high, size) {
+                    if DIRECT_WRITE {
+                        direct_out[i] = 1;
+                    } else {
+                        candidates[i >> 6] |= 1u64 << (i & 63);
+                    }
+                }
+                continue;
+            }
+            let size = (low >> 4) as usize & VARCHAR_MAX_SIZE;
+            if size < min_len || size > max_len || size == 0 {
+                continue;
+            }
+            let off = high >> 16;
+            let Some(end) = off.checked_add(size as u64).filter(|&end| end <= readable) else {
+                return BufferChunkStatus::Malformed(physical);
+            };
+            if !has_ool {
+                first_off = off;
+                prev_end = end;
+                has_ool = true;
+            } else if off < prev_end || end - first_off > u32::MAX as u64 {
+                return BufferChunkStatus::Fallback;
+            } else {
+                prev_end = end;
+            }
+            ool_rows[ool_count] = i as u16;
+            ool_offs[ool_count] = (off - first_off) as u32;
+            ool_ends[ool_count] = (end - first_off) as u32;
+            ool_count += 1;
+            total_bytes += size as u64;
+        }
+
+        if ool_count == 0 {
+            return BufferChunkStatus::Done;
+        }
+        let span = prev_end - first_off;
+        if entries.data.address == 0
+            || span == 0
+            || span > total_bytes.saturating_mul(2).saturating_add(4096)
+        {
+            return BufferChunkStatus::Fallback;
+        }
+
+        // SAFETY: `first_off <= prev_end <= readable <= entries.data.size` and `entries.data.address != 0`.
+        let buf = unsafe {
+            slice::from_raw_parts(
+                (entries.data.address + first_off) as *const u8,
+                span as usize,
+            )
+        };
+        let ool_ends_slice = &ool_ends[..ool_count];
+        let mut search_pos = 0usize;
+        let mut row_idx = 0usize;
+        while let Some(hit) = needle.find_in_buffer::<HAS_FOLD>(buf, search_pos) {
+            row_idx = advance_ool_row(ool_ends_slice, row_idx, hit);
+            if row_idx >= ool_count {
+                break;
+            }
+            let r_off = ool_offs[row_idx] as usize;
+            let r_end = ool_ends[row_idx] as usize;
+            if hit < r_off {
+                search_pos = r_off;
+                continue;
+            }
+            if hit + needle_len > r_end {
+                // Boundary-crossing hit: advance to the start of the next row.
+                row_idx += 1;
+                if row_idx >= ool_count {
+                    break;
+                }
+                search_pos = ool_offs[row_idx] as usize;
+                continue;
+            }
+            let i = ool_rows[row_idx] as usize;
+            if DIRECT_WRITE {
+                direct_out[i] = 1;
+            } else {
+                candidates[i >> 6] |= 1u64 << (i & 63);
+            }
+            row_idx += 1;
+            if row_idx >= ool_count {
+                break;
+            }
+            search_pos = ool_offs[row_idx] as usize;
+        }
+        BufferChunkStatus::Done
+    }
+}
+
+/// SIMD task that scans one chunk of native `STRING` entries (UTF-16) for `needle`.
+struct StringBufferScan<'a, const DIRECT_WRITE: bool, const HAS_FOLD: bool> {
+    entries: StringEntries,
+    start: usize,
+    n: usize,
+    min_len: usize,
+    max_len: usize,
+    needle: &'a SearchNeedle<Utf16>,
+    direct_out: &'a mut [u8],
+    candidates: &'a mut [u64; CANDIDATE_WORDS],
+}
+
+impl<const DIRECT_WRITE: bool, const HAS_FOLD: bool> SimdTask
+    for StringBufferScan<'_, DIRECT_WRITE, HAS_FOLD>
+{
+    type Output = BufferChunkStatus;
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _: S) -> BufferChunkStatus {
+        let Self {
+            entries,
+            start,
+            n,
+            min_len,
+            max_len,
+            needle,
+            direct_out,
+            candidates,
+        } = self;
+        let readable = entries.data.readable();
+        let needle_len = needle.len();
+        if needle_len == 0 {
+            return BufferChunkStatus::Fallback;
+        }
+        let mut ool_rows = [0u16; BUFFER_CHUNK];
+        let mut ool_offs = [0u32; BUFFER_CHUNK];
+        let mut ool_ends = [0u32; BUFFER_CHUNK];
+        let mut ool_count = 0usize;
+        let mut first_off = 0u64;
+        let mut prev_end = 0u64;
+        let mut total_bytes = 0u64;
+        let mut has_ool = false;
+
+        for i in 0..n {
+            let physical = start + i;
+            // SAFETY: caller verified `start + n` lies within `entries.aux`.
+            let offset = unsafe { offset_at(entries.aux, physical) };
+            let Some(len_addr) = entries.data.at(offset, 4) else {
+                return BufferChunkStatus::Malformed(physical);
+            };
+            // SAFETY: `entries.data.at` confirmed 4 readable bytes.
+            let len = unsafe { read_at::<i32>(len_addr, 0) };
+            if len < 0 {
+                if len != -1 {
+                    return BufferChunkStatus::Malformed(physical);
+                }
+                continue;
+            }
+            let len_usize = len as usize;
+            let byte_len = (len as u64) * 2;
+            let text_off = offset + 4;
+            let Some(end) = text_off
+                .checked_add(byte_len)
+                .filter(|&end| end <= readable)
+            else {
+                return BufferChunkStatus::Malformed(physical);
+            };
+            if len_usize < min_len || len_usize > max_len || len_usize == 0 {
+                continue;
+            }
+            if !has_ool {
+                first_off = text_off;
+                prev_end = end;
+                has_ool = true;
+            } else if text_off < prev_end
+                || ((text_off - first_off) & 1) != 0
+                || ((end - first_off) >> 1) > u32::MAX as u64
+            {
+                return BufferChunkStatus::Fallback;
+            } else {
+                prev_end = end;
+            }
+            ool_rows[ool_count] = i as u16;
+            ool_offs[ool_count] = ((text_off - first_off) >> 1) as u32;
+            ool_ends[ool_count] = ((end - first_off) >> 1) as u32;
+            ool_count += 1;
+            total_bytes += byte_len;
+        }
+
+        if ool_count == 0 {
+            return BufferChunkStatus::Done;
+        }
+        let span = prev_end - first_off;
+        if entries.data.address == 0
+            || span == 0
+            || span
+                > total_bytes
+                    .saturating_mul(2)
+                    .saturating_add(4096 + (n as u64) * 4)
+        {
+            return BufferChunkStatus::Fallback;
+        }
+
+        // SAFETY: `first_off <= prev_end <= readable <= entries.data.size` and `entries.data.address != 0`.
+        let buf_bytes = unsafe {
+            slice::from_raw_parts(
+                (entries.data.address + first_off) as *const u8,
+                span as usize,
+            )
+        };
+        let buf = crate::kernel::expr::view::units_of::<Utf16>(buf_bytes);
+        let ool_ends_slice = &ool_ends[..ool_count];
+        let mut search_pos = 0usize;
+        let mut row_idx = 0usize;
+        while let Some(hit) = needle.find_in_buffer::<HAS_FOLD>(buf, search_pos) {
+            row_idx = advance_ool_row(ool_ends_slice, row_idx, hit);
+            if row_idx >= ool_count {
+                break;
+            }
+            let r_off = ool_offs[row_idx] as usize;
+            let r_end = ool_ends[row_idx] as usize;
+            if hit < r_off {
+                search_pos = r_off;
+                continue;
+            }
+            if hit + needle_len > r_end {
+                row_idx += 1;
+                if row_idx >= ool_count {
+                    break;
+                }
+                search_pos = ool_offs[row_idx] as usize;
+                continue;
+            }
+            let i = ool_rows[row_idx] as usize;
+            if DIRECT_WRITE {
+                direct_out[i] = 1;
+            } else {
+                candidates[i >> 6] |= 1u64 << (i & 63);
+            }
+            row_idx += 1;
+            if row_idx >= ool_count {
+                break;
+            }
+            search_pos = ool_offs[row_idx] as usize;
+        }
+        BufferChunkStatus::Done
+    }
+}
+
+/// SIMD task that scans one chunk of contiguous `VARCHAR_SLICE` entries whose pointers lie inside
+/// `[data.address, data.address + data.size)`.
+struct SliceBufferScan<'a, const DIRECT_WRITE: bool, const HAS_FOLD: bool> {
+    entries: SliceEntries,
+    data: Data,
+    start: usize,
+    n: usize,
+    min_len: usize,
+    max_len: usize,
+    needle: &'a SearchNeedle<Utf8>,
+    direct_out: &'a mut [u8],
+    candidates: &'a mut [u64; CANDIDATE_WORDS],
+}
+
+impl<const DIRECT_WRITE: bool, const HAS_FOLD: bool> SimdTask
+    for SliceBufferScan<'_, DIRECT_WRITE, HAS_FOLD>
+{
+    type Output = BufferChunkStatus;
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _: S) -> BufferChunkStatus {
+        let Self {
+            entries,
+            data,
+            start,
+            n,
+            min_len,
+            max_len,
+            needle,
+            direct_out,
+            candidates,
+        } = self;
+        let data_start = data.address;
+        let Some(data_end) = data_start.checked_add(data.readable()) else {
+            return BufferChunkStatus::Fallback;
+        };
+        let needle_len = needle.len();
+        if needle_len == 0 {
+            return BufferChunkStatus::Fallback;
+        }
+        let mut ool_rows = [0u16; BUFFER_CHUNK];
+        let mut ool_offs = [0u32; BUFFER_CHUNK];
+        let mut ool_ends = [0u32; BUFFER_CHUNK];
+        let mut ool_count = 0usize;
+        let mut first_off = 0u64;
+        let mut prev_end = 0u64;
+        let mut total_bytes = 0u64;
+        let mut has_ool = false;
+
+        for i in 0..n {
+            let physical = start + i;
+            // SAFETY: caller verified `start + n` lies within `entries.aux`.
+            let [low, address] =
+                unsafe { read_at::<[u64; 2]>(entries.aux, physical * SliceEntries::SIZE) };
+            if low & VARCHAR_NULL != 0 {
+                continue;
+            }
+            let size = (low as u32 >> 4) as usize;
+            if size < min_len || size > max_len || size == 0 {
+                continue;
+            }
+            if address == 0 {
+                return BufferChunkStatus::Malformed(physical);
+            }
+            let Some(addr_end) = address.checked_add(size as u64) else {
+                return BufferChunkStatus::Malformed(physical);
+            };
+            if address < data_start || addr_end > data_end {
+                return BufferChunkStatus::Fallback;
+            }
+            let off = address - data_start;
+            let end = addr_end - data_start;
+            if !has_ool {
+                first_off = off;
+                prev_end = end;
+                has_ool = true;
+            } else if off < prev_end || end - first_off > u32::MAX as u64 {
+                return BufferChunkStatus::Fallback;
+            } else {
+                prev_end = end;
+            }
+            ool_rows[ool_count] = i as u16;
+            ool_offs[ool_count] = (off - first_off) as u32;
+            ool_ends[ool_count] = (end - first_off) as u32;
+            ool_count += 1;
+            total_bytes += size as u64;
+        }
+
+        if ool_count == 0 {
+            return BufferChunkStatus::Done;
+        }
+        let span = prev_end - first_off;
+        if data_start == 0 || span == 0 || span > total_bytes.saturating_mul(2).saturating_add(4096)
+        {
+            return BufferChunkStatus::Fallback;
+        }
+
+        // SAFETY: `first_off <= prev_end <= data.readable()` inside `data`.
+        let buf =
+            unsafe { slice::from_raw_parts((data_start + first_off) as *const u8, span as usize) };
+        let ool_ends_slice = &ool_ends[..ool_count];
+        let mut search_pos = 0usize;
+        let mut row_idx = 0usize;
+        while let Some(hit) = needle.find_in_buffer::<HAS_FOLD>(buf, search_pos) {
+            row_idx = advance_ool_row(ool_ends_slice, row_idx, hit);
+            if row_idx >= ool_count {
+                break;
+            }
+            let r_off = ool_offs[row_idx] as usize;
+            let r_end = ool_ends[row_idx] as usize;
+            if hit < r_off {
+                search_pos = r_off;
+                continue;
+            }
+            if hit + needle_len > r_end {
+                row_idx += 1;
+                if row_idx >= ool_count {
+                    break;
+                }
+                search_pos = ool_offs[row_idx] as usize;
+                continue;
+            }
+            let i = ool_rows[row_idx] as usize;
+            if DIRECT_WRITE {
+                direct_out[i] = 1;
+            } else {
+                candidates[i >> 6] |= 1u64 << (i & 63);
+            }
+            row_idx += 1;
+            if row_idx >= ool_count {
+                break;
+            }
+            search_pos = ool_offs[row_idx] as usize;
+        }
+        BufferChunkStatus::Done
+    }
+}
+
+/// Visits every set bit `i` in `candidates` in ascending order.
+#[inline(always)]
+fn for_each_candidate(
+    candidates: &[u64; CANDIDATE_WORDS],
+    mut f: impl FnMut(usize) -> KernelResult<()>,
+) -> KernelResult<()> {
+    for (word_idx, &word) in candidates.iter().enumerate() {
+        let mut bits = word;
+        let base = word_idx << 6;
+        while bits != 0 {
+            let bit = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            f(base + bit)?;
+        }
+    }
+    Ok(())
+}
+
+/// Evaluates `load_substring_matches` over native `VarcharEntries`. Returns `Ok(false)` when
+/// the mapping is not a unit-stride run so the caller falls back to `load_pattern_matches`.
+///
+/// # Safety
+/// As for [`load`].
+#[allow(clippy::too_many_arguments)]
+unsafe fn match_varchar_buffer<
+    E: SearchEncoding,
+    const CHECKED: bool,
+    const EXACT_CONTAINS: bool,
+>(
+    desc: &ColumnDesc,
+    column: u32,
+    cx: &Cx,
+    head: PatternHead,
+    needle: &SearchNeedle<Utf8>,
+    f: impl Fn(&[E::Unit], bool) -> bool + Copy,
+    is_valid: impl Fn(&[E::Unit]) -> bool + Copy,
+    out: &mut Vector,
+) -> KernelResult<bool> {
+    // SAFETY: forwarded to the caller.
+    let (entries, mapping) = unsafe { entries_of::<VarcharEntries>(desc, column, cx) }?;
+    let Mapping::Run { start, step: 1 } = mapping else {
+        return Ok(false);
+    };
+    let start = start as usize;
+    let rows = cx.rows;
+    let values = out.dense::<u8>(rows)?;
+    values.fill(0);
+    let min_len = head.min_len as usize;
+    let max_len = head.max_len as usize;
+    let mut chunk_start = 0usize;
+    while chunk_start < rows {
+        let n = (rows - chunk_start).min(BUFFER_CHUNK);
+        let mut candidates = [0u64; CANDIDATE_WORDS];
+        let direct_out = &mut values[chunk_start..chunk_start + n];
+        let status = match (EXACT_CONTAINS && !CHECKED, needle.has_fold()) {
+            (true, false) => dispatch(
+                cx.tier,
+                VarcharBufferScan::<true, false> {
+                    entries,
+                    start: start + chunk_start,
+                    n,
+                    min_len,
+                    max_len,
+                    needle,
+                    direct_out,
+                    candidates: &mut candidates,
+                },
+            ),
+            (true, true) => dispatch(
+                cx.tier,
+                VarcharBufferScan::<true, true> {
+                    entries,
+                    start: start + chunk_start,
+                    n,
+                    min_len,
+                    max_len,
+                    needle,
+                    direct_out,
+                    candidates: &mut candidates,
+                },
+            ),
+            (false, false) => dispatch(
+                cx.tier,
+                VarcharBufferScan::<false, false> {
+                    entries,
+                    start: start + chunk_start,
+                    n,
+                    min_len,
+                    max_len,
+                    needle,
+                    direct_out,
+                    candidates: &mut candidates,
+                },
+            ),
+            (false, true) => dispatch(
+                cx.tier,
+                VarcharBufferScan::<false, true> {
+                    entries,
+                    start: start + chunk_start,
+                    n,
+                    min_len,
+                    max_len,
+                    needle,
+                    direct_out,
+                    candidates: &mut candidates,
+                },
+            ),
+        };
+        match status {
+            BufferChunkStatus::Malformed(physical) => return Err(outside(desc, column, physical)),
+            BufferChunkStatus::Fallback => {
+                direct_out.fill(0);
+                for (i, slot) in direct_out.iter_mut().enumerate() {
+                    let physical = start + chunk_start + i;
+                    // SAFETY: `mapping` guarantees `physical` lies in `entries`.
+                    let first =
+                        unsafe { read_at::<u32>(entries.aux, physical * VarcharEntries::SIZE) };
+                    if first & (VARCHAR_NULL as u32) != 0 {
+                        continue;
+                    }
+                    let is_inlined = first & (VARCHAR_INLINED as u32) != 0;
+                    let len = if is_inlined {
+                        (first >> 4) & 0xF
+                    } else {
+                        first >> 4
+                    } as usize;
+                    if len < min_len || len > max_len {
+                        continue;
+                    }
+                    // SAFETY: `physical` lies in `entries`.
+                    let Some((bytes, is_ascii)) = (unsafe { entries.text(physical) }) else {
+                        return Err(outside(desc, column, physical));
+                    };
+                    let units = crate::kernel::expr::view::units_of::<E>(bytes);
+                    let matched = f(units, is_ascii) && (!CHECKED || is_ascii || is_valid(units));
+                    *slot = matched as u8;
+                }
+            }
+            BufferChunkStatus::Done if !(EXACT_CONTAINS && !CHECKED) => {
+                for_each_candidate(&candidates, |i| {
+                    let physical = start + chunk_start + i;
+                    // SAFETY: `physical` lies in `entries` and passed bounds check in Sub-pass 1.
+                    let Some((bytes, is_ascii)) = (unsafe { entries.text(physical) }) else {
+                        return Err(outside(desc, column, physical));
+                    };
+                    let units = crate::kernel::expr::view::units_of::<E>(bytes);
+                    let matched = (EXACT_CONTAINS || f(units, is_ascii))
+                        && (!CHECKED || is_ascii || is_valid(units));
+                    direct_out[i] = matched as u8;
+                    Ok(())
+                })?;
+            }
+            BufferChunkStatus::Done => {}
+        }
+        chunk_start += n;
+    }
+    Ok(true)
+}
+
+/// Evaluates `load_substring_matches` over native `StringEntries`.
+///
+/// # Safety
+/// As for [`load`].
+#[allow(clippy::too_many_arguments)]
+unsafe fn match_string_buffer<
+    E: SearchEncoding,
+    const CHECKED: bool,
+    const EXACT_CONTAINS: bool,
+>(
+    desc: &ColumnDesc,
+    column: u32,
+    cx: &Cx,
+    head: PatternHead,
+    needle: &SearchNeedle<Utf16>,
+    f: impl Fn(&[E::Unit], bool) -> bool + Copy,
+    is_valid: impl Fn(&[E::Unit]) -> bool + Copy,
+    out: &mut Vector,
+) -> KernelResult<bool> {
+    // SAFETY: forwarded to the caller.
+    let (entries, mapping) = unsafe { entries_of::<StringEntries>(desc, column, cx) }?;
+    let Mapping::Run { start, step: 1 } = mapping else {
+        return Ok(false);
+    };
+    let start = start as usize;
+    let rows = cx.rows;
+    let values = out.dense::<u8>(rows)?;
+    values.fill(0);
+    let min_len = head.min_len as usize;
+    let max_len = head.max_len as usize;
+    let mut chunk_start = 0usize;
+    while chunk_start < rows {
+        let n = (rows - chunk_start).min(BUFFER_CHUNK);
+        let mut candidates = [0u64; CANDIDATE_WORDS];
+        let direct_out = &mut values[chunk_start..chunk_start + n];
+        let status = match (EXACT_CONTAINS && !CHECKED, needle.has_fold()) {
+            (true, false) => dispatch(
+                cx.tier,
+                StringBufferScan::<true, false> {
+                    entries,
+                    start: start + chunk_start,
+                    n,
+                    min_len,
+                    max_len,
+                    needle,
+                    direct_out,
+                    candidates: &mut candidates,
+                },
+            ),
+            (true, true) => dispatch(
+                cx.tier,
+                StringBufferScan::<true, true> {
+                    entries,
+                    start: start + chunk_start,
+                    n,
+                    min_len,
+                    max_len,
+                    needle,
+                    direct_out,
+                    candidates: &mut candidates,
+                },
+            ),
+            (false, false) => dispatch(
+                cx.tier,
+                StringBufferScan::<false, false> {
+                    entries,
+                    start: start + chunk_start,
+                    n,
+                    min_len,
+                    max_len,
+                    needle,
+                    direct_out,
+                    candidates: &mut candidates,
+                },
+            ),
+            (false, true) => dispatch(
+                cx.tier,
+                StringBufferScan::<false, true> {
+                    entries,
+                    start: start + chunk_start,
+                    n,
+                    min_len,
+                    max_len,
+                    needle,
+                    direct_out,
+                    candidates: &mut candidates,
+                },
+            ),
+        };
+        match status {
+            BufferChunkStatus::Malformed(physical) => return Err(outside(desc, column, physical)),
+            BufferChunkStatus::Fallback => {
+                direct_out.fill(0);
+                for (i, slot) in direct_out.iter_mut().enumerate() {
+                    let physical = start + chunk_start + i;
+                    // SAFETY: `physical` lies in `entries`.
+                    let offset = unsafe { offset_at(entries.aux, physical) };
+                    let Some(at) = entries.data.at(offset, 4) else {
+                        return Err(outside(desc, column, physical));
+                    };
+                    // SAFETY: 4 readable bytes at `at`.
+                    let len = unsafe { read_at::<i32>(at, 0) };
+                    if len < 0 {
+                        if len != -1 {
+                            return Err(outside(desc, column, physical));
+                        }
+                        continue;
+                    }
+                    let Some(units_addr) = entries.data.at(offset + 4, (len as u64) * 2) else {
+                        return Err(outside(desc, column, physical));
+                    };
+                    let len_usize = len as usize;
+                    if len_usize < min_len || len_usize > max_len {
+                        continue;
+                    }
+                    // SAFETY: `entries.data.at` confirmed `len * 2` bytes.
+                    let bytes =
+                        unsafe { slice::from_raw_parts(units_addr as *const u8, len_usize * 2) };
+                    let units = crate::kernel::expr::view::units_of::<E>(bytes);
+                    let matched = f(units, false) && (!CHECKED || is_valid(units));
+                    *slot = matched as u8;
+                }
+            }
+            BufferChunkStatus::Done if !(EXACT_CONTAINS && !CHECKED) => {
+                for_each_candidate(&candidates, |i| {
+                    let physical = start + chunk_start + i;
+                    // SAFETY: validated in Sub-pass 1.
+                    let offset = unsafe { offset_at(entries.aux, physical) };
+                    let Some(at) = entries.data.at(offset, 4) else {
+                        return Err(outside(desc, column, physical));
+                    };
+                    let len = unsafe { read_at::<i32>(at, 0) } as usize;
+                    let Some(units_addr) = entries.data.at(offset + 4, (len as u64) * 2) else {
+                        return Err(outside(desc, column, physical));
+                    };
+                    let bytes = unsafe { slice::from_raw_parts(units_addr as *const u8, len * 2) };
+                    let units = crate::kernel::expr::view::units_of::<E>(bytes);
+                    let matched =
+                        (EXACT_CONTAINS || f(units, false)) && (!CHECKED || is_valid(units));
+                    direct_out[i] = matched as u8;
+                    Ok(())
+                })?;
+            }
+            BufferChunkStatus::Done => {}
+        }
+        chunk_start += n;
+    }
+    Ok(true)
+}
+
+/// Evaluates `load_substring_matches` over contiguous `SliceEntries` pointing into `desc.data`.
+///
+/// # Safety
+/// As for [`load`].
+#[allow(clippy::too_many_arguments)]
+unsafe fn match_slice_buffer<E: SearchEncoding, const CHECKED: bool, const EXACT_CONTAINS: bool>(
+    desc: &ColumnDesc,
+    column: u32,
+    cx: &Cx,
+    head: PatternHead,
+    needle: &SearchNeedle<Utf8>,
+    f: impl Fn(&[E::Unit], bool) -> bool + Copy,
+    is_valid: impl Fn(&[E::Unit]) -> bool + Copy,
+    out: &mut Vector,
+) -> KernelResult<bool> {
+    // SAFETY: forwarded to the caller.
+    let (entries, mapping) = unsafe { entries_of::<SliceEntries>(desc, column, cx) }?;
+    let Mapping::Run { start, step: 1 } = mapping else {
+        return Ok(false);
+    };
+    let data = Data { address: desc.data, size: desc.data_size };
+    let start = start as usize;
+    let rows = cx.rows;
+    let values = out.dense::<u8>(rows)?;
+    values.fill(0);
+    let min_len = head.min_len as usize;
+    let max_len = head.max_len as usize;
+    let mut chunk_start = 0usize;
+    while chunk_start < rows {
+        let n = (rows - chunk_start).min(BUFFER_CHUNK);
+        let mut candidates = [0u64; CANDIDATE_WORDS];
+        let direct_out = &mut values[chunk_start..chunk_start + n];
+        let status = match (EXACT_CONTAINS && !CHECKED, needle.has_fold()) {
+            (true, false) => dispatch(
+                cx.tier,
+                SliceBufferScan::<true, false> {
+                    entries,
+                    data,
+                    start: start + chunk_start,
+                    n,
+                    min_len,
+                    max_len,
+                    needle,
+                    direct_out,
+                    candidates: &mut candidates,
+                },
+            ),
+            (true, true) => dispatch(
+                cx.tier,
+                SliceBufferScan::<true, true> {
+                    entries,
+                    data,
+                    start: start + chunk_start,
+                    n,
+                    min_len,
+                    max_len,
+                    needle,
+                    direct_out,
+                    candidates: &mut candidates,
+                },
+            ),
+            (false, false) => dispatch(
+                cx.tier,
+                SliceBufferScan::<false, false> {
+                    entries,
+                    data,
+                    start: start + chunk_start,
+                    n,
+                    min_len,
+                    max_len,
+                    needle,
+                    direct_out,
+                    candidates: &mut candidates,
+                },
+            ),
+            (false, true) => dispatch(
+                cx.tier,
+                SliceBufferScan::<false, true> {
+                    entries,
+                    data,
+                    start: start + chunk_start,
+                    n,
+                    min_len,
+                    max_len,
+                    needle,
+                    direct_out,
+                    candidates: &mut candidates,
+                },
+            ),
+        };
+        match status {
+            BufferChunkStatus::Malformed(physical) => return Err(outside(desc, column, physical)),
+            BufferChunkStatus::Fallback => {
+                direct_out.fill(0);
+                for (i, slot) in direct_out.iter_mut().enumerate() {
+                    let physical = start + chunk_start + i;
+                    // SAFETY: `physical` lies in `entries`.
+                    let first =
+                        unsafe { read_at::<u32>(entries.aux, physical * SliceEntries::SIZE) };
+                    if first & (VARCHAR_NULL as u32) != 0 {
+                        continue;
+                    }
+                    let len = (first >> 4) as usize;
+                    if len < min_len || len > max_len {
+                        continue;
+                    }
+                    let Some((bytes, is_ascii)) = (unsafe { entries.text(physical) }) else {
+                        return Err(outside(desc, column, physical));
+                    };
+                    let units = crate::kernel::expr::view::units_of::<E>(bytes);
+                    let matched = f(units, is_ascii) && (!CHECKED || is_ascii || is_valid(units));
+                    *slot = matched as u8;
+                }
+            }
+            BufferChunkStatus::Done if !(EXACT_CONTAINS && !CHECKED) => {
+                for_each_candidate(&candidates, |i| {
+                    let physical = start + chunk_start + i;
+                    let Some((bytes, is_ascii)) = (unsafe { entries.text(physical) }) else {
+                        return Err(outside(desc, column, physical));
+                    };
+                    let units = crate::kernel::expr::view::units_of::<E>(bytes);
+                    let matched = (EXACT_CONTAINS || f(units, is_ascii))
+                        && (!CHECKED || is_ascii || is_valid(units));
+                    direct_out[i] = matched as u8;
+                    Ok(())
+                })?;
+            }
+            BufferChunkStatus::Done => {}
+        }
+        chunk_start += n;
+    }
+    Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn regex_over_varchar<
+    E: SearchEncoding,
+    const NEGATED: bool,
+    F: FnMut(usize, &[E::Unit], bool) -> KernelResult<Option<bool>>,
+>(
+    desc: &ColumnDesc,
+    column: u32,
+    entries: VarcharEntries,
+    mapping: &Mapping,
+    cx: &mut Cx,
+    required: Option<&SearchNeedle<E>>,
+    out: &mut Vector,
+    miss_val: u8,
+    hit_val: u8,
+    verify: &mut F,
+    on_out_of_steps: &impl Fn() -> crate::kernel::expr::errors::RowError,
+) -> KernelResult<()> {
+    let eval_row = |row: usize,
+                    physical: usize,
+                    verify: &mut F,
+                    failures: &mut crate::kernel::expr::errors::Failures|
+     -> KernelResult<u8> {
+        let entry_offset = physical * VarcharEntries::SIZE;
+        // SAFETY: `mapping` guarantees `physical` lies in `entries`.
+        let [low, high] = unsafe { read_at::<[u64; 2]>(entries.aux, entry_offset) };
+        if low & VARCHAR_NULL != 0 {
+            return Ok(miss_val);
+        }
+        let is_ascii = low & VARCHAR_ASCII != 0;
+        let bytes = if low & VARCHAR_INLINED != 0 {
+            let size = (low >> 4 & 0xF) as usize;
+            let addr = (entries.aux + entry_offset as u64 + 1) as *const u8;
+            // SAFETY: inlined text sits inside bytes 1..=15 of the 16-byte aux entry.
+            unsafe { slice::from_raw_parts(addr, size) }
+        } else {
+            let size = (low >> 4) as usize & VARCHAR_MAX_SIZE;
+            if size == 0 {
+                &[]
+            } else {
+                let Some(addr) = entries.data.at(high >> 16, size as u64) else {
+                    return Err(outside(desc, column, physical));
+                };
+                // SAFETY: `entries.data.at` confirmed `size` bytes lie in `data`.
+                unsafe { slice::from_raw_parts(addr as *const u8, size) }
+            }
+        };
+        let units = crate::kernel::expr::view::units_of::<E>(bytes);
+        if let Some(needle) = required {
+            if needle.find(units, 0).is_none() {
+                return Ok(miss_val);
+            }
+        }
+        match verify(row, units, is_ascii)? {
+            Some(is_match) => Ok(if is_match { hit_val } else { miss_val }),
+            None => {
+                failures.fail(row, on_out_of_steps())?;
+                Ok(0)
+            }
+        }
+    };
+
+    if let &Mapping::Shared(physical) = mapping {
+        if cx.sel.is_empty() {
+            return out.set_scalar(miss_val);
+        }
+        let first = unsafe { read_at::<u32>(entries.aux, physical * VarcharEntries::SIZE) };
+        if first & (VARCHAR_NULL as u32) != 0 {
+            return out.set_scalar(miss_val);
+        }
+        let Some((bytes, is_ascii)) = (unsafe { entries.text(physical) }) else {
+            return Err(outside(desc, column, physical));
+        };
+        let units = crate::kernel::expr::view::units_of::<E>(bytes);
+        if let Some(needle) = required {
+            if needle.find(units, 0).is_none() {
+                return out.set_scalar(miss_val);
+            }
+        }
+        return match verify(0, units, is_ascii)? {
+            Some(is_match) => out.set_scalar(if is_match { hit_val } else { miss_val }),
+            None => {
+                out.set_scalar(0u8)?;
+                let failures = &mut *cx.failures;
+                cx.sel
+                    .try_for_each(|row| failures.fail(row, on_out_of_steps()))
+            }
+        };
+    }
+
+    let values = out.dense::<u8>(cx.rows)?;
+    if let (Some(needle), Sel::All(rows), &Mapping::Run { start, step: 1 }) =
+        (required.and_then(E::as_utf8), cx.sel, mapping)
+    {
+        values.fill(miss_val);
+        let start = start as usize;
+        let min_len = needle.len();
+        let max_len = usize::MAX;
+        let mut chunk_start = 0usize;
+        let failures = &mut *cx.failures;
+        while chunk_start < rows {
+            let n = (rows - chunk_start).min(BUFFER_CHUNK);
+            let mut candidates = [0u64; CANDIDATE_WORDS];
+            let chunk_out = &mut values[chunk_start..chunk_start + n];
+            let status = if needle.has_fold() {
+                dispatch(
+                    cx.tier,
+                    VarcharBufferScan::<false, true> {
+                        entries,
+                        start: start + chunk_start,
+                        n,
+                        min_len,
+                        max_len,
+                        needle,
+                        direct_out: chunk_out,
+                        candidates: &mut candidates,
+                    },
+                )
+            } else {
+                dispatch(
+                    cx.tier,
+                    VarcharBufferScan::<false, false> {
+                        entries,
+                        start: start + chunk_start,
+                        n,
+                        min_len,
+                        max_len,
+                        needle,
+                        direct_out: chunk_out,
+                        candidates: &mut candidates,
+                    },
+                )
+            };
+            match status {
+                BufferChunkStatus::Malformed(physical) => {
+                    return Err(outside(desc, column, physical));
+                }
+                BufferChunkStatus::Fallback => {
+                    for (i, slot) in chunk_out.iter_mut().enumerate() {
+                        let row = chunk_start + i;
+                        *slot = eval_row(row, start + row, verify, failures)?;
+                    }
+                }
+                BufferChunkStatus::Done => {
+                    for_each_candidate(&candidates, |i| {
+                        let row = chunk_start + i;
+                        let physical = start + row;
+                        let Some((bytes, is_ascii)) = (unsafe { entries.text(physical) }) else {
+                            return Err(outside(desc, column, physical));
+                        };
+                        let units = crate::kernel::expr::view::units_of::<E>(bytes);
+                        match verify(row, units, is_ascii)? {
+                            Some(is_match) => {
+                                chunk_out[i] = if is_match { hit_val } else { miss_val };
+                            }
+                            None => {
+                                chunk_out[i] = 0;
+                                failures.fail(row, on_out_of_steps())?;
+                            }
+                        }
+                        Ok(())
+                    })?;
+                }
+            }
+            chunk_start += n;
+        }
+        return Ok(());
+    }
+
+    let failures = &mut *cx.failures;
+    cx.sel.try_for_each(|row| {
+        values[row] = eval_row(row, mapping.physical(row), verify, failures)?;
+        Ok(())
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn regex_over_slice<
+    E: SearchEncoding,
+    const NEGATED: bool,
+    F: FnMut(usize, &[E::Unit], bool) -> KernelResult<Option<bool>>,
+>(
+    desc: &ColumnDesc,
+    column: u32,
+    entries: SliceEntries,
+    mapping: &Mapping,
+    cx: &mut Cx,
+    required: Option<&SearchNeedle<E>>,
+    out: &mut Vector,
+    miss_val: u8,
+    hit_val: u8,
+    verify: &mut F,
+    on_out_of_steps: &impl Fn() -> crate::kernel::expr::errors::RowError,
+) -> KernelResult<()> {
+    let eval_row = |row: usize,
+                    physical: usize,
+                    verify: &mut F,
+                    failures: &mut crate::kernel::expr::errors::Failures|
+     -> KernelResult<u8> {
+        // SAFETY: `mapping` guarantees `physical` lies in `entries`.
+        let [low, address] =
+            unsafe { read_at::<[u64; 2]>(entries.aux, physical * SliceEntries::SIZE) };
+        if low & VARCHAR_NULL != 0 {
+            return Ok(miss_val);
+        }
+        let size = (low as u32 >> 4) as usize;
+        let (bytes, is_ascii) = if size == 0 {
+            (&[][..], true)
+        } else {
+            if address == 0 {
+                return Err(outside(desc, column, physical));
+            }
+            // SAFETY: caller guarantees the slice entry points to `size` readable bytes.
+            (
+                unsafe { slice::from_raw_parts(address as *const u8, size) },
+                low & VARCHAR_ASCII != 0,
+            )
+        };
+        let units = crate::kernel::expr::view::units_of::<E>(bytes);
+        if let Some(needle) = required {
+            if needle.find(units, 0).is_none() {
+                return Ok(miss_val);
+            }
+        }
+        match verify(row, units, is_ascii)? {
+            Some(is_match) => Ok(if is_match { hit_val } else { miss_val }),
+            None => {
+                failures.fail(row, on_out_of_steps())?;
+                Ok(0)
+            }
+        }
+    };
+
+    if let &Mapping::Shared(physical) = mapping {
+        if cx.sel.is_empty() {
+            return out.set_scalar(miss_val);
+        }
+        let first = unsafe { read_at::<u32>(entries.aux, physical * SliceEntries::SIZE) };
+        if first & (VARCHAR_NULL as u32) != 0 {
+            return out.set_scalar(miss_val);
+        }
+        let Some((bytes, is_ascii)) = (unsafe { entries.text(physical) }) else {
+            return Err(outside(desc, column, physical));
+        };
+        let units = crate::kernel::expr::view::units_of::<E>(bytes);
+        if let Some(needle) = required {
+            if needle.find(units, 0).is_none() {
+                return out.set_scalar(miss_val);
+            }
+        }
+        return match verify(0, units, is_ascii)? {
+            Some(is_match) => out.set_scalar(if is_match { hit_val } else { miss_val }),
+            None => {
+                out.set_scalar(0u8)?;
+                let failures = &mut *cx.failures;
+                cx.sel
+                    .try_for_each(|row| failures.fail(row, on_out_of_steps()))
+            }
+        };
+    }
+
+    let values = out.dense::<u8>(cx.rows)?;
+    if let (Some(needle), Sel::All(rows), &Mapping::Run { start, step: 1 }) =
+        (required.and_then(E::as_utf8), cx.sel, mapping)
+    {
+        if desc.data != 0 && desc.data_size > 0 {
+            values.fill(miss_val);
+            let data = Data { address: desc.data, size: desc.data_size };
+            let start = start as usize;
+            let min_len = needle.len();
+            let max_len = usize::MAX;
+            let mut chunk_start = 0usize;
+            let failures = &mut *cx.failures;
+            while chunk_start < rows {
+                let n = (rows - chunk_start).min(BUFFER_CHUNK);
+                let mut candidates = [0u64; CANDIDATE_WORDS];
+                let chunk_out = &mut values[chunk_start..chunk_start + n];
+                let status = if needle.has_fold() {
+                    dispatch(
+                        cx.tier,
+                        SliceBufferScan::<false, true> {
+                            entries,
+                            data,
+                            start: start + chunk_start,
+                            n,
+                            min_len,
+                            max_len,
+                            needle,
+                            direct_out: chunk_out,
+                            candidates: &mut candidates,
+                        },
+                    )
+                } else {
+                    dispatch(
+                        cx.tier,
+                        SliceBufferScan::<false, false> {
+                            entries,
+                            data,
+                            start: start + chunk_start,
+                            n,
+                            min_len,
+                            max_len,
+                            needle,
+                            direct_out: chunk_out,
+                            candidates: &mut candidates,
+                        },
+                    )
+                };
+                match status {
+                    BufferChunkStatus::Malformed(physical) => {
+                        return Err(outside(desc, column, physical));
+                    }
+                    BufferChunkStatus::Fallback => {
+                        for (i, slot) in chunk_out.iter_mut().enumerate() {
+                            let row = chunk_start + i;
+                            *slot = eval_row(row, start + row, verify, failures)?;
+                        }
+                    }
+                    BufferChunkStatus::Done => {
+                        for_each_candidate(&candidates, |i| {
+                            let row = chunk_start + i;
+                            let physical = start + row;
+                            let Some((bytes, is_ascii)) = (unsafe { entries.text(physical) })
+                            else {
+                                return Err(outside(desc, column, physical));
+                            };
+                            let units = crate::kernel::expr::view::units_of::<E>(bytes);
+                            match verify(row, units, is_ascii)? {
+                                Some(is_match) => {
+                                    chunk_out[i] = if is_match { hit_val } else { miss_val };
+                                }
+                                None => {
+                                    chunk_out[i] = 0;
+                                    failures.fail(row, on_out_of_steps())?;
+                                }
+                            }
+                            Ok(())
+                        })?;
+                    }
+                }
+                chunk_start += n;
+            }
+            return Ok(());
+        }
+    }
+
+    let failures = &mut *cx.failures;
+    cx.sel.try_for_each(|row| {
+        values[row] = eval_row(row, mapping.physical(row), verify, failures)?;
+        Ok(())
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn regex_over_string<E: SearchEncoding, const NEGATED: bool>(
+    desc: &ColumnDesc,
+    column: u32,
+    entries: StringEntries,
+    mapping: &Mapping,
+    cx: &mut Cx,
+    required: Option<&SearchNeedle<E>>,
+    out: &mut Vector,
+    miss_val: u8,
+    hit_val: u8,
+    verify: &mut impl FnMut(usize, &[E::Unit], bool) -> KernelResult<Option<bool>>,
+    on_out_of_steps: &impl Fn() -> crate::kernel::expr::errors::RowError,
+) -> KernelResult<()> {
+    let read_str = |physical: usize| -> KernelResult<Option<&[E::Unit]>> {
+        // SAFETY: `mapping` guarantees `physical` lies in `entries`.
+        let offset = unsafe { offset_at(entries.aux, physical) };
+        let Some(at) = entries.data.at(offset, 4) else {
+            return Err(outside(desc, column, physical));
+        };
+        let len = unsafe { read_at::<i32>(at, 0) };
+        if len < 0 {
+            return if len == -1 {
+                Ok(None)
+            } else {
+                Err(outside(desc, column, physical))
+            };
+        }
+        let len_usize = len as usize;
+        let Some(units_addr) = entries.data.at(offset + 4, (len as u64) * 2) else {
+            return Err(outside(desc, column, physical));
+        };
+        let bytes = unsafe { slice::from_raw_parts(units_addr as *const u8, len_usize * 2) };
+        Ok(Some(crate::kernel::expr::view::units_of::<E>(bytes)))
+    };
+
+    if let &Mapping::Shared(physical) = mapping {
+        if cx.sel.is_empty() {
+            return out.set_scalar(miss_val);
+        }
+        let Some(units) = read_str(physical)? else {
+            return out.set_scalar(miss_val);
+        };
+        if let Some(needle) = required {
+            if needle.find(units, 0).is_none() {
+                return out.set_scalar(miss_val);
+            }
+        }
+        return match verify(0, units, false)? {
+            Some(is_match) => out.set_scalar(if is_match { hit_val } else { miss_val }),
+            None => {
+                out.set_scalar(0u8)?;
+                let failures = &mut *cx.failures;
+                cx.sel
+                    .try_for_each(|row| failures.fail(row, on_out_of_steps()))
+            }
+        };
+    }
+
+    let values = out.dense::<u8>(cx.rows)?;
+    if let (Some(needle), Sel::All(rows), &Mapping::Run { start, step: 1 }) =
+        (required.and_then(E::as_utf16), cx.sel, mapping)
+    {
+        values.fill(miss_val);
+        let start = start as usize;
+        let min_len = needle.len();
+        let max_len = usize::MAX;
+        let mut chunk_start = 0usize;
+        let failures = &mut *cx.failures;
+        while chunk_start < rows {
+            let n = (rows - chunk_start).min(BUFFER_CHUNK);
+            let mut candidates = [0u64; CANDIDATE_WORDS];
+            let chunk_out = &mut values[chunk_start..chunk_start + n];
+            let status = if needle.has_fold() {
+                dispatch(
+                    cx.tier,
+                    StringBufferScan::<false, true> {
+                        entries,
+                        start: start + chunk_start,
+                        n,
+                        min_len,
+                        max_len,
+                        needle,
+                        direct_out: chunk_out,
+                        candidates: &mut candidates,
+                    },
+                )
+            } else {
+                dispatch(
+                    cx.tier,
+                    StringBufferScan::<false, false> {
+                        entries,
+                        start: start + chunk_start,
+                        n,
+                        min_len,
+                        max_len,
+                        needle,
+                        direct_out: chunk_out,
+                        candidates: &mut candidates,
+                    },
+                )
+            };
+            match status {
+                BufferChunkStatus::Malformed(physical) => {
+                    return Err(outside(desc, column, physical));
+                }
+                BufferChunkStatus::Fallback => {
+                    for (i, slot) in chunk_out.iter_mut().enumerate() {
+                        let row = chunk_start + i;
+                        let Some(units) = read_str(start + row)? else {
+                            *slot = miss_val;
+                            continue;
+                        };
+                        if let Some(req) = required {
+                            if req.find(units, 0).is_none() {
+                                *slot = miss_val;
+                                continue;
+                            }
+                        }
+                        match verify(row, units, false)? {
+                            Some(is_match) => {
+                                *slot = if is_match { hit_val } else { miss_val };
+                            }
+                            None => {
+                                *slot = 0;
+                                failures.fail(row, on_out_of_steps())?;
+                            }
+                        }
+                    }
+                }
+                BufferChunkStatus::Done => {
+                    for_each_candidate(&candidates, |i| {
+                        let row = chunk_start + i;
+                        let Some(units) = read_str(start + row)? else {
+                            return Ok(());
+                        };
+                        match verify(row, units, false)? {
+                            Some(is_match) => {
+                                chunk_out[i] = if is_match { hit_val } else { miss_val };
+                            }
+                            None => {
+                                chunk_out[i] = 0;
+                                failures.fail(row, on_out_of_steps())?;
+                            }
+                        }
+                        Ok(())
+                    })?;
+                }
+            }
+            chunk_start += n;
+        }
+        return Ok(());
+    }
+
+    let failures = &mut *cx.failures;
+    cx.sel.try_for_each(|row| {
+        let Some(units) = read_str(mapping.physical(row))? else {
+            values[row] = miss_val;
+            return Ok(());
+        };
+        if let Some(needle) = required {
+            if needle.find(units, 0).is_none() {
+                values[row] = miss_val;
+                return Ok(());
+            }
+        }
+        match verify(row, units, false)? {
+            Some(is_match) => values[row] = if is_match { hit_val } else { miss_val },
+            None => {
+                values[row] = 0;
+                failures.fail(row, on_out_of_steps())?;
+            }
+        }
+        Ok(())
+    })
+}
+
 #[cold]
 #[inline(never)]
 fn outside(desc: &ColumnDesc, column: u32, row: usize) -> KernelError {
@@ -477,20 +4242,48 @@ unsafe fn read_at<T: Copy>(address: u64, offset: usize) -> T {
     unsafe { ((address as *const u8).add(offset) as *const T).read_unaligned() }
 }
 
-/// The value of a column's data memory that an entry points at.
+/// The data memory of a column, at which its entries point.
 #[derive(Copy, Clone)]
-struct Data {
-    address: u64,
-    size: u64,
+pub struct Data {
+    pub address: u64,
+    pub size: u64,
+}
+
+/// The memory of a column.
+#[derive(Copy, Clone)]
+pub struct Page {
+    pub data: Data,
+    /// The address of the entries of a column of values that vary in size.
+    pub aux: u64,
+    /// The size in bytes of the auxiliary entries memory.
+    pub aux_size: u64,
 }
 
 impl Data {
+    /// The bytes that are readable: none without an address.
+    #[inline(always)]
+    fn readable(self) -> u64 {
+        if self.address == 0 {
+            0
+        } else {
+            self.size
+        }
+    }
+
     /// The address of the `size` bytes at `offset`, when they lie in the
-    /// data.
+    /// data without overflowing `u64` or `isize::MAX`.
     #[inline(always)]
     fn at(self, offset: u64, size: u64) -> Option<u64> {
-        (offset <= self.size && size <= self.size - offset && self.address != 0)
-            .then(|| self.address + offset)
+        if self.address == 0
+            || offset > self.size
+            || size > self.size - offset
+            || size > isize::MAX as u64
+        {
+            return None;
+        }
+        let start = self.address.checked_add(offset)?;
+        start.checked_add(size)?;
+        Some(start)
     }
 }
 
@@ -510,7 +4303,7 @@ struct VarcharEntries {
     data: Data,
 }
 
-const VARCHAR_INLINED: u64 = 1;
+pub const VARCHAR_INLINED: u64 = 1;
 pub const VARCHAR_ASCII: u64 = 2;
 pub const VARCHAR_NULL: u64 = 4;
 /// Turns [`VARCHAR_ASCII`] into [`ASCII_FLAG`].
@@ -518,14 +4311,40 @@ const ASCII_SHIFT: u64 = (ASCII_FLAG / VARCHAR_ASCII).trailing_zeros() as u64;
 /// The largest size of a VARCHAR, whose sizes take 28 bits.
 pub const VARCHAR_MAX_SIZE: usize = (1 << 28) - 1;
 
+impl VarcharEntries {
+    /// Returns the raw UTF-8 bytes and ASCII flag of non-NULL physical row `row`, or `None` when
+    /// an out-of-line entry points past `data`.
+    ///
+    /// # Safety
+    /// `row` lies within `aux` and `data` stays valid for the lifetime of the returned slice.
+    #[inline(always)]
+    unsafe fn text<'a>(self, row: usize) -> Option<(&'a [u8], bool)> {
+        let entry_offset = row * Self::SIZE;
+        // SAFETY: the entry is readable.
+        let [low, high] = unsafe { read_at::<[u64; 2]>(self.aux, entry_offset) };
+        let is_ascii = low & VARCHAR_ASCII != 0;
+        if low & VARCHAR_INLINED != 0 {
+            let size = (low >> 4 & 0xF) as usize;
+            let addr = (self.aux + entry_offset as u64 + 1) as *const u8;
+            // SAFETY: inlined text sits inside bytes 1..=15 of the 16-byte aux entry.
+            return Some((unsafe { slice::from_raw_parts(addr, size) }, is_ascii));
+        }
+        let size = (low >> 4) as usize & VARCHAR_MAX_SIZE;
+        if size == 0 {
+            return Some((&[], is_ascii));
+        }
+        let addr = self.data.at(high >> 16, size as u64)? as *const u8;
+        // SAFETY: `self.data.at` confirmed `size` bytes lie in `data`.
+        Some((unsafe { slice::from_raw_parts(addr, size) }, is_ascii))
+    }
+}
+
 impl Entries for VarcharEntries {
     const SIZE: usize = 16;
 
-    fn of(desc: &ColumnDesc) -> Self {
-        Self {
-            aux: desc.aux,
-            data: Data { address: desc.data, size: desc.data_size },
-        }
+    #[inline(always)]
+    fn of(page: Page) -> Self {
+        Self { aux: page.aux, data: page.data }
     }
 
     #[inline(always)]
@@ -561,6 +4380,12 @@ impl Entries for VarcharEntries {
         ))
     }
 
+    #[inline(always)]
+    unsafe fn is_null(self, row: usize) -> Option<bool> {
+        // SAFETY: the entry is readable.
+        Some(unsafe { read_at::<u32>(self.aux, row * Self::SIZE) } & VARCHAR_NULL as u32 != 0)
+    }
+
     /// What [`Self::view`] computes for each lane.
     #[inline(always)]
     unsafe fn views(self, rows: &[usize; LANES]) -> Option<[View; LANES]> {
@@ -573,30 +4398,77 @@ impl Entries for VarcharEntries {
         }
         let (first, second) = entries.as_flattened().split_at(LANES);
         let (low, high) = V::from_slice(first).deinterleave(V::from_slice(second));
-        let is_null = (low & splat(VARCHAR_NULL)).simd_ne(splat(0));
-        let is_inlined = (low & splat(VARCHAR_INLINED)).simd_ne(splat(0));
-        let size =
-            low >> splat(4) & is_inlined.select(splat(0xF), splat::<u64>(VARCHAR_MAX_SIZE as u64));
-        let is_empty = size.simd_eq(splat(0));
+        // all but the offset is computed in words of 32 bits: twice the lanes
+        let (first, second) = (low.cast::<u32>(), (low >> splat(32)).cast::<u32>());
+        let has = |flag: u64| (first & splat(flag as u32)).simd_ne(splat(0));
+        let (is_null, is_inlined) = (has(VARCHAR_NULL), has(VARCHAR_INLINED));
+        let size = first >> splat(4);
+        let inlined_size = size & splat(0xF);
+        let inlined_text = first >> splat(8) | second << splat(24);
+        let inlined_address = V::from_array(addresses) + splat(1);
+        let views =
+            |size: V<u32>, text: V<u32>, address: V<u64>, has_no_address: Mask<i32, LANES>| {
+                // a shift by 32 bits or more wraps
+                let start = (splat::<u32, LANES>(1) << (size << splat(3))) - splat(1);
+                let prefix = text & size.simd_ge(splat(4)).select(splat(u32::MAX), start);
+                let ascii = (first & splat(VARCHAR_ASCII as u32)) << splat(ASCII_SHIFT as u32);
+                let start = is_null.select(splat(NULL_HEAD as u32), size | ascii);
+                let end = is_null.select(splat(0), prefix);
+                View::of_words(
+                    start.cast::<u64>() | end.cast::<u64>() << splat(32),
+                    has_no_address.cast::<i64>().select(splat(0), address),
+                )
+            };
+        if (is_null | is_inlined).all() {
+            return Some(views(inlined_size, inlined_text, inlined_address, is_null));
+        }
+        let size = is_inlined.select(inlined_size, size);
+        let has_no_address = is_null | (!is_inlined & size.simd_eq(splat(0)));
         let offset = high >> splat(16);
-        let is_inside = offset.simd_le(splat(self.data.size))
-            & size.simd_le(splat::<u64>(self.data.size) - offset)
-            & Mask::splat(self.data.address != 0);
-        if !(is_null | is_inlined | is_empty | is_inside).all() {
+        // the sum has 49 bits at most
+        let is_outside = (offset + size.cast::<u64>()).simd_gt(splat(self.data.readable()));
+        if (is_outside.cast::<i32>() & !(has_no_address | is_inlined)).any() {
             return None;
         }
-        let bytes = is_inlined.select(low >> splat(8), low >> splat(32));
-        let padding = splat::<u64>(32) - (size.simd_min(splat(4)) << splat(3));
-        let prefix = bytes & splat::<u64>(u32::MAX as u64) >> padding;
-        let ascii = (low & splat(VARCHAR_ASCII)) << splat(ASCII_SHIFT);
-        let address = is_inlined.select(
-            V::from_array(addresses) + splat(1),
-            is_empty.select(splat(0), splat::<u64>(self.data.address) + offset),
-        );
-        Some(View::of_words(
-            is_null.select(splat(NULL_HEAD), size | ascii | prefix << splat(32)),
-            is_null.select(splat(0), address),
+        let address = splat::<u64, LANES>(self.data.address) + offset;
+        Some(views(
+            size,
+            is_inlined.select(inlined_text, second),
+            is_inlined.cast::<i64>().select(inlined_address, address),
+            has_no_address,
         ))
+    }
+}
+
+impl TextEntries for VarcharEntries {
+    #[inline(always)]
+    unsafe fn word(self, row: usize) -> Option<u64> {
+        // SAFETY: the entry is readable.
+        Some(unsafe { read_at(self.aux, row * Self::SIZE) })
+    }
+
+    const NOT_ASCII: Needle = NOT_ASCII_VARCHAR;
+
+    fn needle(bytes: Option<&[u8]>) -> Needle {
+        const FLAGS: u64 = VARCHAR_INLINED | VARCHAR_NULL;
+        const MAX_INLINED: usize = 9;
+        let Some(bytes) = bytes else {
+            return Needle::null(VARCHAR_NULL);
+        };
+        let size = (bytes.len() as u64) << 4;
+        if bytes.len() <= MAX_INLINED {
+            let shown = bytes.len().min(7);
+            return Needle {
+                mask: FLAGS | 0xF0 | first_bytes(shown) << 8,
+                bits: VARCHAR_INLINED | size | first_word(&bytes[..shown]) << 8,
+                is_open: bytes.len() > shown,
+            };
+        }
+        Needle {
+            mask: FLAGS | (VARCHAR_MAX_SIZE as u64) << 4 | first_bytes(4) << 32,
+            bits: size | first_word(&bytes[..4]) << 32,
+            is_open: true,
+        }
     }
 }
 
@@ -608,11 +4480,43 @@ struct SliceEntries {
     aux: u64,
 }
 
+impl SliceEntries {
+    /// Returns the raw UTF-8 bytes and ASCII flag of non-NULL physical row `row`, or `None` when a
+    /// non-empty entry holds a null address.
+    ///
+    /// # Safety
+    /// `row` lies within `aux` and the slice memory stays valid for the returned lifetime.
+    #[inline(always)]
+    unsafe fn text<'a>(self, row: usize) -> Option<(&'a [u8], bool)> {
+        // SAFETY: the entry is readable.
+        let [low, address] = unsafe { read_at::<[u64; 2]>(self.aux, row * Self::SIZE) };
+        let size = (low as u32 >> 4) as usize;
+        if size == 0 {
+            return Some((&[], true));
+        }
+        if address == 0 {
+            return None;
+        }
+        // SAFETY: caller guarantees the slice entry points to `size` readable bytes.
+        Some((
+            unsafe { slice::from_raw_parts(address as *const u8, size) },
+            low & VARCHAR_ASCII != 0,
+        ))
+    }
+}
+
 impl Entries for SliceEntries {
     const SIZE: usize = 16;
 
-    fn of(desc: &ColumnDesc) -> Self {
-        Self { aux: desc.aux }
+    #[inline(always)]
+    fn of(page: Page) -> Self {
+        Self { aux: page.aux }
+    }
+
+    #[inline(always)]
+    unsafe fn is_null(self, row: usize) -> Option<bool> {
+        // SAFETY: the entry is readable.
+        Some(unsafe { read_at::<u32>(self.aux, row * Self::SIZE) } & VARCHAR_NULL as u32 != 0)
     }
 
     #[inline(always)]
@@ -632,6 +4536,27 @@ impl Entries for SliceEntries {
         // SAFETY: the caller guarantees that the entry points at its text.
         let text = unsafe { slice::from_raw_parts(address as *const u8, size) };
         View::text::<Utf8>(text, low & VARCHAR_ASCII != 0).ok()
+    }
+}
+
+impl TextEntries for SliceEntries {
+    #[inline(always)]
+    unsafe fn word(self, row: usize) -> Option<u64> {
+        // SAFETY: the entry is readable.
+        Some(unsafe { read_at(self.aux, row * Self::SIZE) })
+    }
+
+    const NOT_ASCII: Needle = NOT_ASCII_VARCHAR;
+
+    fn needle(bytes: Option<&[u8]>) -> Needle {
+        let Some(bytes) = bytes else {
+            return Needle::null(VARCHAR_NULL);
+        };
+        Needle {
+            mask: VARCHAR_NULL | (VARCHAR_MAX_SIZE as u64) << 4,
+            bits: (bytes.len() as u64) << 4,
+            is_open: !bytes.is_empty(),
+        }
     }
 }
 
@@ -658,10 +4583,17 @@ struct StringEntries {
 impl Entries for StringEntries {
     const SIZE: usize = 8;
 
-    fn of(desc: &ColumnDesc) -> Self {
-        Self {
-            aux: desc.aux,
-            data: Data { address: desc.data, size: desc.data_size },
+    #[inline(always)]
+    fn of(page: Page) -> Self {
+        Self { aux: page.aux, data: page.data }
+    }
+
+    #[inline(always)]
+    unsafe fn is_null(self, row: usize) -> Option<bool> {
+        // SAFETY: the entry is readable, and the 4 bytes lie in the data.
+        unsafe {
+            let at = self.data.at(offset_at(self.aux, row), 4)?;
+            Some(read_at::<i32>(at, 0) == -1)
         }
     }
 
@@ -682,6 +4614,39 @@ impl Entries for StringEntries {
     }
 }
 
+impl TextEntries for StringEntries {
+    /// The length and the first two units, or what follows a shorter text.
+    #[inline(always)]
+    unsafe fn word(self, row: usize) -> Option<u64> {
+        // SAFETY: the entry is readable, and what `at` returns lies in the data.
+        unsafe {
+            let offset = offset_at(self.aux, row);
+            let word = match self.data.at(offset, 8) {
+                Some(at) => read_at::<u64>(at, 0),
+                // the column ends before
+                None => {
+                    let at = self.data.at(offset, 4)?;
+                    let rest = (self.data.size - offset) as usize;
+                    first_word(slice::from_raw_parts(at as *const u8, rest))
+                }
+            };
+            (word as i32 >= -1).then_some(word)
+        }
+    }
+
+    fn needle(bytes: Option<&[u8]>) -> Needle {
+        let Some(bytes) = bytes else {
+            return Needle::null(first_bytes(4));
+        };
+        let shown = bytes.len().min(4);
+        Needle {
+            mask: first_bytes(4 + shown),
+            bits: (bytes.len() / 2) as u64 | first_word(&bytes[..shown]) << 32,
+            is_open: bytes.len() > shown,
+        }
+    }
+}
+
 /// The entries of a BINARY column: the offset of an i64 length, -1 for NULL,
 /// which the bytes follow.
 #[derive(Copy, Clone)]
@@ -693,10 +4658,17 @@ struct BinaryEntries {
 impl Entries for BinaryEntries {
     const SIZE: usize = 8;
 
-    fn of(desc: &ColumnDesc) -> Self {
-        Self {
-            aux: desc.aux,
-            data: Data { address: desc.data, size: desc.data_size },
+    #[inline(always)]
+    fn of(page: Page) -> Self {
+        Self { aux: page.aux, data: page.data }
+    }
+
+    #[inline(always)]
+    unsafe fn is_null(self, row: usize) -> Option<bool> {
+        // SAFETY: the entry is readable, and the 8 bytes lie in the data.
+        unsafe {
+            let at = self.data.at(offset_at(self.aux, row), 8)?;
+            Some(read_at::<i64>(at, 0) == -1)
         }
     }
 
@@ -737,11 +4709,15 @@ struct ArrayEntries {
 impl Entries for ArrayEntries {
     const SIZE: usize = 16;
 
-    fn of(desc: &ColumnDesc) -> Self {
-        Self {
-            aux: desc.aux,
-            data: Data { address: desc.data, size: desc.data_size },
-        }
+    #[inline(always)]
+    fn of(page: Page) -> Self {
+        Self { aux: page.aux, data: page.data }
+    }
+
+    #[inline(always)]
+    unsafe fn is_null(self, row: usize) -> Option<bool> {
+        // SAFETY: the entry is readable.
+        Some(unsafe { read_at::<i32>(self.aux, row * Self::SIZE + 8) } == 0)
     }
 
     #[inline(always)]
@@ -769,7 +4745,7 @@ pub fn load_constants(
     ty: SqlType,
     bytes: &[u8],
     count: usize,
-    out: &mut Vector,
+    out: &mut OwnedVector,
 ) -> KernelResult<()> {
     let unit = match ty.tag() {
         tag::VARCHAR => 1,
@@ -790,7 +4766,7 @@ pub fn load_constants(
     if bytes.len() / size_of::<i32>() < count {
         return Err(short_list(ty, count, bytes));
     }
-    let (views, _) = out.views(count)?;
+    let views = out.dense::<View>(count)?;
     let mut rest = bytes;
     for view in views {
         let (&length, after) = rest
@@ -819,13 +4795,405 @@ fn short_list(ty: SqlType, count: usize, bytes: &[u8]) -> KernelError {
     ))
 }
 
-/// Checks that `address` can hold `count` values of `T`.
+/// Checks that `address` can hold `count` values of `T` without overflowing `isize::MAX` or the
+/// address space.
 fn check_address<T>(address: u64, count: u64, column: u32, what: &str) -> KernelResult<()> {
-    if address == 0 || !(address as usize).is_multiple_of(size_of::<T>()) {
+    if address == 0 || !(address as usize).is_multiple_of(align_of::<T>()) {
         return Err(KernelError::invalid(format!(
             "column {column} has {what} at a null or misaligned address [address={address:#x}, \
              count={count}]"
         )));
+    }
+    let valid = usize::try_from(count)
+        .ok()
+        .and_then(|n| n.checked_mul(size_of::<T>()))
+        .is_some_and(|bytes| {
+            bytes <= isize::MAX as usize
+                && (address as usize).checked_add(bytes).is_some()
+                && address.checked_add(bytes as u64).is_some()
+        });
+    if !valid {
+        return Err(KernelError::invalid(format!(
+            "column {column} has {what} exceeding addressable memory [address={address:#x}, \
+             count={count}]"
+        )));
+    }
+    Ok(())
+}
+
+/// Runs `$body` with `$t` for the unsigned type of values that are `$width` bytes wide.
+macro_rules! of_width {
+    ($width:expr, $t:ident => $body:block) => {
+        match $width {
+            1 => {
+                type $t = u8;
+                $body
+            }
+            2 => {
+                type $t = u16;
+                $body
+            }
+            4 => {
+                type $t = u32;
+                $body
+            }
+            8 => {
+                type $t = u64;
+                $body
+            }
+            16 => {
+                type $t = [u64; 2];
+                $body
+            }
+            32 => {
+                type $t = [u64; 4];
+                $body
+            }
+            width => {
+                return Err(KernelError::invalid(format!(
+                    "no value is {width} bytes wide"
+                )))
+            }
+        }
+    };
+}
+
+/// Copies the values of the physical rows `index` of `data` into the dense storage of `out`, for
+/// the first of a batch of `rows` rows: the loop that reads a column of filtered or joined rows.
+/// It takes two loads and a store for a value, 0.39 ns where [`gather`] takes 0.76.
+///
+/// # Safety
+/// `data` holds the rows, which are not negative, with values that are `width` bytes wide.
+unsafe fn gather_all(
+    out: &mut Vector,
+    rows: usize,
+    index: &[i32],
+    width: usize,
+    data: *const u8,
+) -> KernelResult<()> {
+    of_width!(width, T => {
+        let values = out.dense::<T>(rows)?;
+        for (value, &row) in values.iter_mut().zip(index) {
+            // SAFETY: forwarded to the caller; the read tolerates any alignment.
+            *value = unsafe { (data as *const T).add(row as usize).read_unaligned() };
+        }
+    });
+    Ok(())
+}
+
+/// Copies the values of the physical rows `index` of `data` into the dense storage of `out`, for
+/// the rows `selected` alone: the loop that reads a column of a batch that a filter or a join made
+/// and a later filter thinned out. It takes a load each for the row, its physical row and the
+/// value, and a store.
+///
+/// # Safety
+/// As for [`gather_all`], and `selected` are rows of the index.
+unsafe fn gather_selected(
+    out: &mut Vector,
+    selected: &[u32],
+    index: &[i32],
+    width: usize,
+    data: *const u8,
+) -> KernelResult<()> {
+    of_width!(width, T => {
+        let values = out.dense::<T>(index.len())?;
+        let values = values.get_mut(..index.len()).ok_or_else(|| {
+            KernelError::invalid("a vector without room for its rows")
+        })?;
+        let mut copy = |&row: &u32| {
+            let row = row as usize;
+            // SAFETY: forwarded to the caller; the read tolerates any alignment.
+            unsafe {
+                let physical = *index.get_unchecked(row) as u32 as usize;
+                let value = (data as *const T).add(physical).read_unaligned();
+                *values.get_unchecked_mut(row) = value;
+            }
+        };
+        // eight at a time, so that the steps of the loop cost next to nothing
+        let (chunks, rest) = selected.as_chunks::<8>();
+        chunks.iter().for_each(|rows| rows.iter().for_each(&mut copy));
+        rest.iter().for_each(&mut copy);
+    });
+    Ok(())
+}
+
+/// Reads a column of type `ty` whose rows lie on many pages, each as a file of a table has
+/// it: row `row` of the batch is a row of a page, as `at` tells. A page without memory has
+/// NULL in its rows.
+///
+/// # Safety
+/// The pages hold the rows, and as for [`load`].
+pub unsafe fn load_apart(
+    ty: SqlType,
+    rows: usize,
+    at: impl Fn(usize) -> (Page, usize),
+    out: &mut Vector,
+) -> KernelResult<()> {
+    /// # Safety
+    /// As for [`load_apart`].
+    unsafe fn views<E: Entries>(
+        rows: usize,
+        at: impl Fn(usize) -> (Page, usize),
+        out: &mut Vector,
+    ) -> KernelResult<()> {
+        let views = out.dense::<View>(rows)?;
+        for (row, view) in views.iter_mut().enumerate() {
+            let (page, physical) = at(row);
+            if page.aux == 0 {
+                *view = View::NULL;
+                continue;
+            }
+            let valid_aux = (physical as u64)
+                .checked_add(1)
+                .and_then(|n| n.checked_mul(E::SIZE as u64))
+                .is_some_and(|end| {
+                    end <= page.aux_size
+                        && end <= isize::MAX as u64
+                        && page.aux.checked_add(end).is_some()
+                });
+            if !valid_aux {
+                return Err(KernelError::invalid(format!(
+                    "a row outside its auxiliary page [physicalRow={physical}, auxSize={}]",
+                    page.aux_size
+                )));
+            }
+            // SAFETY: `physical` was validated against `page.aux_size` and address wrap above;
+            // the rest is forwarded to the caller.
+            *view = unsafe { E::of(page).view(physical) }.ok_or_else(|| {
+                KernelError::invalid(format!(
+                    "a malformed value or one outside its data [physicalRow={physical}, \
+                     dataSize={}]",
+                    page.data.size
+                ))
+            })?;
+        }
+        Ok(())
+    }
+
+    // SAFETY: forwarded to the caller, in every arm.
+    unsafe {
+        match ty.tag() {
+            tag::VARCHAR => views::<VarcharEntries>(rows, at, out),
+            tag::STRING => views::<StringEntries>(rows, at, out),
+            tag::BINARY => views::<BinaryEntries>(rows, at, out),
+            tag::ARRAY => views::<ArrayEntries>(rows, at, out),
+            _ => {
+                let null = null_of(ty)?;
+                let width = out.width();
+                let width_u64 = width as u64;
+                of_width!(width, T => {
+                    // SAFETY: `null` has `MAX_WIDTH >= width` bytes.
+                    let null_val = (null.as_ptr() as *const T).read_unaligned();
+                    let values = out.dense::<T>(rows)?;
+                    for (row, value) in values.iter_mut().enumerate() {
+                        let (page, physical) = at(row);
+                        if page.data.address == 0 {
+                            *value = null_val;
+                            continue;
+                        }
+                        let Some(addr) = (physical as u64)
+                            .checked_mul(width_u64)
+                            .and_then(|offset| page.data.at(offset, width_u64))
+                        else {
+                            return Err(KernelError::invalid(format!(
+                                "a row outside its data page [physicalRow={physical}, \
+                                 dataSize={}, width={width}]",
+                                page.data.size
+                            )));
+                        };
+                        // SAFETY: `page.data.at` confirmed `width` bytes lie in `page.data`
+                        // without address wrap; `read_unaligned` tolerates any alignment.
+                        *value = (addr as *const T).read_unaligned();
+                    }
+                });
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Which rows of a batch read which rows of a column of `rows` rows: each of `moves` is a row of the
+/// batch, and the one of the column that it reads. Those that read the same one follow each other.
+/// The batch has all its values after the one that `is_last`.
+pub struct Placed<I> {
+    pub moves: I,
+    pub rows: usize,
+    pub is_last: bool,
+}
+
+/// Reads the column of type `ty` that `desc` describes into some rows of a batch of `rows` rows, as
+/// `placed` tells. The others keep the values they have. With `copies_texts` the texts go to the
+/// arena of `out`, each once; otherwise the views point into the column.
+///
+/// A value of 8 bytes takes 3 loads and a store: its move, the entry of the row in the index of the
+/// column, the value, and where it goes.
+///
+/// # Safety
+/// As for [`load`]. The moves of `placed` name rows of the batch and of the column.
+pub unsafe fn load_placed<I: Iterator<Item = (usize, usize)> + Clone>(
+    desc: &ColumnDesc,
+    column: u32,
+    placed: &Placed<I>,
+    ty: SqlType,
+    rows: usize,
+    copies_texts: bool,
+    out: &mut OwnedVector,
+) -> KernelResult<()> {
+    let null = null_of(ty)?;
+    let width = out.width();
+    if desc.layout == layout::ABSENT {
+        // SAFETY: a value is as wide as those of its type.
+        return unsafe { place_fixed(out, rows, width, placed, |_| null.as_ptr()) };
+    }
+    if desc.ty != ty.code() {
+        return Err(KernelError::invalid(format!(
+            "column {column} is a {}, not a {ty}",
+            SqlType::of(desc.ty)
+        )));
+    }
+    let views = match (ty.tag(), desc.layout) {
+        (_, layout::FIXED) if !ty.is_variable() => {
+            let physical_rows = desc.data_size / width as u64;
+            let data = desc.data as *const u8;
+            // SAFETY: the mapping's rows lie in the column, and the rest is forwarded to the caller,
+            // here and below.
+            return unsafe {
+                match Mapping::placed(desc, column, desc.data, physical_rows, placed.rows)? {
+                    Mapping::Index(index) => place_fixed(out, rows, width, placed, |row| {
+                        data.add(*index.get_unchecked(row) as usize * width)
+                    }),
+                    mapping => place_fixed(out, rows, width, placed, |row| {
+                        data.add(mapping.physical(row) * width)
+                    }),
+                }
+            };
+        }
+        (tag::DECIMAL128 | tag::DECIMAL256, layout::COMPACT) => {
+            let physical_rows = desc.data_size / size_of::<i64>() as u64;
+            let data = desc.data as *const i64;
+            // SAFETY: the mapping's rows lie in the column, and the rest is forwarded to the caller.
+            let mapping =
+                unsafe { Mapping::placed(desc, column, desc.data, physical_rows, placed.rows) }?;
+            let read_i64 = |row: usize| unsafe { data.add(mapping.physical(row)).read_unaligned() };
+            return match ty.tag() {
+                tag::DECIMAL128 => {
+                    let values = out.dense::<[u64; 2]>(rows)?;
+                    for (to, from) in placed.moves.clone() {
+                        // SAFETY: forwarded to the caller.
+                        unsafe { *values.get_unchecked_mut(to) = widen_decimal128(read_i64(from)) };
+                    }
+                    Ok(())
+                }
+                _ => {
+                    let values = out.dense::<[u64; 4]>(rows)?;
+                    for (to, from) in placed.moves.clone() {
+                        // SAFETY: forwarded to the caller.
+                        unsafe { *values.get_unchecked_mut(to) = widen_decimal256(read_i64(from)) };
+                    }
+                    Ok(())
+                }
+            };
+        }
+        (tag::VARCHAR, layout::VARCHAR) => place_views::<VarcharEntries, I>,
+        (tag::VARCHAR, layout::VARCHAR_SLICE) => place_views::<SliceEntries, I>,
+        (tag::VARCHAR, layout::DICT) => {
+            // SAFETY: forwarded to the caller.
+            return unsafe { place_dict_views(desc, column, placed, ty, rows, copies_texts, out) };
+        }
+        (_, layout::DICT) if !ty.is_variable() && ty.tag() != tag::SYMBOL => {
+            // SAFETY: forwarded to the caller.
+            return unsafe { place_dict_fixed(desc, column, placed, ty, rows, out) };
+        }
+        (tag::STRING, layout::STRING) => place_views::<StringEntries, I>,
+        (tag::BINARY, layout::BINARY) => place_views::<BinaryEntries, I>,
+        (tag::ARRAY, layout::ARRAY) => place_views::<ArrayEntries, I>,
+        _ => {
+            return Err(KernelError::invalid(format!(
+                "column {column} of {ty} has layout {}, which holds no {ty}",
+                desc.layout
+            )))
+        }
+    };
+    // SAFETY: forwarded to the caller.
+    unsafe { views(desc, column, placed, ty, rows, copies_texts, out) }
+}
+
+/// Copies the value at `address(row)`, for each row of a column that `placed` names, to its place
+/// among `rows` values.
+///
+/// # Safety
+/// As for [`load_placed`], and `address(row)` points at `width` readable bytes.
+unsafe fn place_fixed<I: Iterator<Item = (usize, usize)> + Clone>(
+    out: &mut OwnedVector,
+    rows: usize,
+    width: usize,
+    placed: &Placed<I>,
+    address: impl Fn(usize) -> *const u8,
+) -> KernelResult<()> {
+    of_width!(width, T => {
+        let values = out.dense::<T>(rows)?;
+        for (to, from) in placed.moves.clone() {
+            // SAFETY: forwarded to the caller; the read tolerates any alignment.
+            unsafe {
+                let value = (address(from) as *const T).read_unaligned();
+                *values.get_unchecked_mut(to) = value;
+            }
+        }
+    });
+    Ok(())
+}
+
+/// Reads values that vary in size, see [`load_placed`].
+///
+/// # Safety
+/// As for [`load_placed`].
+unsafe fn place_views<E: Entries, I: Iterator<Item = (usize, usize)> + Clone>(
+    desc: &ColumnDesc,
+    column: u32,
+    placed: &Placed<I>,
+    ty: SqlType,
+    rows: usize,
+    copies_texts: bool,
+    out: &mut OwnedVector,
+) -> KernelResult<()> {
+    let physical_rows = desc.aux_size / E::SIZE as u64;
+    // SAFETY: forwarded to the caller, here and below. The mapping's rows lie in the column.
+    let mapping = unsafe { Mapping::placed(desc, column, desc.aux, physical_rows, placed.rows) }?;
+    let entries = E::of(Page {
+        data: Data { address: desc.data, size: desc.data_size },
+        aux: desc.aux,
+        aux_size: desc.aux_size,
+    });
+    let (views, arena) = out.views(rows)?;
+    let mut last = (usize::MAX, View::NULL);
+    let mut bytes = 0usize;
+    for (to, from) in placed.moves.clone() {
+        if from != last.0 {
+            let physical = mapping.physical(from);
+            let view =
+                unsafe { entries.view(physical) }.ok_or_else(|| outside(desc, column, physical))?;
+            bytes = bytes.saturating_add(view.size(ty));
+            last = (from, view);
+        }
+        unsafe { *views.get_unchecked_mut(to) = last.1 };
+    }
+    if !copies_texts {
+        return Ok(());
+    }
+    // the texts of these rows take one chunk, and while others follow, chunks grow by half
+    let known = arena.taken().saturating_add(bytes);
+    arena.expect(if placed.is_last {
+        known
+    } else {
+        known.saturating_add(known / 2)
+    });
+    last = (usize::MAX, View::NULL);
+    for (to, from) in placed.moves.clone() {
+        let view = unsafe { views.get_unchecked_mut(to) };
+        if from != last.0 {
+            last = (from, unsafe { view.copy_to(ty, arena) }?);
+        }
+        *view = last.1;
     }
     Ok(())
 }
@@ -842,35 +5210,2308 @@ unsafe fn gather(
     width: usize,
     address: impl Fn(usize) -> *const u8,
 ) -> KernelResult<()> {
-    macro_rules! typed {
-        ($t:ty) => {{
-            let values = out.dense::<$t>(rows)?;
-            sel.for_each(|row| {
-                // SAFETY: forwarded to the caller; the read tolerates any
-                // alignment.
-                values[row] = unsafe { (address(row) as *const $t).read_unaligned() };
-            });
-        }};
-    }
-    match width {
-        1 => typed!(u8),
-        2 => typed!(u16),
-        4 => typed!(u32),
-        8 => typed!(u64),
-        16 => typed!([u64; 2]),
-        32 => typed!([u64; 4]),
-        _ => {
-            return Err(KernelError::invalid(format!(
-                "no value is {width} bytes wide"
-            )))
+    of_width!(width, T => {
+        let values = out.dense::<T>(rows)?;
+        sel.for_each(|row| {
+            // SAFETY: forwarded to the caller; the read tolerates any
+            // alignment.
+            values[row] = unsafe { (address(row) as *const T).read_unaligned() };
+        });
+    });
+    Ok(())
+}
+
+/// Validated metadata and row mapping of a [`layout::DICT`] column.
+pub(crate) struct DictInput<'a> {
+    codes_base: u64,
+    codes_len: usize,
+    pub aux: u64,
+    pub dict_len: u32,
+    pub dict_id: u64,
+    pub aux_size: u64,
+    pub entry_size: usize,
+    pub mapping: Mapping<'a>,
+}
+
+impl<'a> DictInput<'a> {
+    /// Entry size and required alignment for a supported [`layout::DICT`] type.
+    fn entry_layout(ty: SqlType) -> Option<(usize, usize)> {
+        match ty.tag() {
+            tag::VARCHAR => Some((SliceEntries::SIZE, align_of::<u64>())),
+            tag::SYMBOL | tag::RECORD | tag::NULL => None,
+            _ if ty.is_variable() => None,
+            _ => {
+                let width = ty.fixed_width()?;
+                Some((width, width.min(align_of::<u64>())))
+            }
         }
     }
+
+    /// Cheap eligibility pre-check for dictionary caches (`DictGroupCache`, `DictHashCache`)
+    /// without running full `Mapping::of` validation.
+    ///
+    /// Returns `false` for oversized dictionaries (`dict_len > max_entries`) or any descriptor
+    /// with obvious header issues (`dict_id == 0`, unsupported type, misaligned or overflowing
+    /// `aux_size`), letting the standard `DictInput::parse` path report the exact error once.
+    #[inline]
+    pub(crate) fn is_cache_eligible(
+        desc: &ColumnDesc,
+        expected: SqlType,
+        max_entries: u32,
+    ) -> bool {
+        if desc.layout != layout::DICT
+            || desc.error_count != 0
+            || desc.ty != expected.code()
+            || desc.symbols == 0
+            || desc.data_size > isize::MAX as u64
+            || desc.aux_size > isize::MAX as u64
+        {
+            return false;
+        }
+        let Some((entry_size, _)) = Self::entry_layout(expected) else {
+            return false;
+        };
+        let entry_size = entry_size as u64;
+        desc.aux_size.is_multiple_of(entry_size)
+            && (desc.aux_size / entry_size) <= max_entries as u64
+    }
+
+    /// Validates a [`layout::DICT`] descriptor and builds its row mapping.
+    ///
+    /// # Safety
+    /// As for [`load`].
+    pub(crate) unsafe fn parse(
+        desc: &ColumnDesc,
+        column: u32,
+        expected: SqlType,
+        rows: usize,
+        sel: Sel,
+    ) -> KernelResult<Self> {
+        if desc.layout != layout::DICT {
+            return Err(another_layout(desc, column, expected));
+        }
+        if desc.ty != expected.code() {
+            return Err(another_type(desc, column, expected));
+        }
+        let Some((entry_size, entry_align)) = Self::entry_layout(expected) else {
+            return Err(another_layout(desc, column, expected));
+        };
+        if desc.symbols == 0 {
+            return Err(KernelError::invalid(format!(
+                "column {column} has layout DICT with dict_id 0"
+            )));
+        }
+        if desc.data_size > isize::MAX as u64 {
+            return Err(KernelError::invalid(format!(
+                "column {column} has dict codes size {} exceeding isize::MAX",
+                desc.data_size
+            )));
+        }
+        if desc.aux_size > isize::MAX as u64 {
+            return Err(KernelError::invalid(format!(
+                "column {column} has dict aux size {} exceeding isize::MAX",
+                desc.aux_size
+            )));
+        }
+        if !desc.data_size.is_multiple_of(size_of::<i32>() as u64) {
+            return Err(KernelError::invalid(format!(
+                "column {column} has unaligned dict codes size {}",
+                desc.data_size
+            )));
+        }
+        if !desc.aux_size.is_multiple_of(entry_size as u64) {
+            return Err(KernelError::invalid(format!(
+                "column {column} has unaligned dict aux size {} [entrySize={entry_size}]",
+                desc.aux_size
+            )));
+        }
+        let dict_len_u64 = desc.aux_size / entry_size as u64;
+        // Local codes are signed `i32` with `-1` for NULL and `0..dict_len` for entries,
+        // so at most 2^31 entries (`0..=i32::MAX`) are addressable.
+        if dict_len_u64 > (1u64 << 31) {
+            return Err(KernelError::invalid(format!(
+                "column {column} has dict length {dict_len_u64} exceeding i32 code space"
+            )));
+        }
+        let dict_len = dict_len_u64 as u32;
+        if dict_len > 0 {
+            if desc.aux == 0 || !(desc.aux as usize).is_multiple_of(entry_align) {
+                return Err(KernelError::invalid(format!(
+                    "column {column} has dict entries at a null or misaligned address \
+                     [address={:#x}, dictLen={dict_len}, align={entry_align}]",
+                    desc.aux
+                )));
+            }
+            let aux_size_usize = usize::try_from(desc.aux_size).map_err(|_| {
+                KernelError::invalid(format!(
+                    "column {column} has dict aux size {} exceeding usize",
+                    desc.aux_size
+                ))
+            })?;
+            if desc.aux.checked_add(desc.aux_size).is_none()
+                || (desc.aux as usize).checked_add(aux_size_usize).is_none()
+            {
+                return Err(KernelError::invalid(format!(
+                    "column {column} has dict aux address overflow \
+                     [address={:#x}, auxSize={}]",
+                    desc.aux, desc.aux_size
+                )));
+            }
+        }
+        let physical_rows = desc.data_size / size_of::<i32>() as u64;
+        if physical_rows > 0 {
+            check_address::<i32>(desc.data, physical_rows, column, "dict codes")?;
+            let data_size_usize = usize::try_from(desc.data_size).map_err(|_| {
+                KernelError::invalid(format!(
+                    "column {column} has dict codes size {} exceeding usize",
+                    desc.data_size
+                ))
+            })?;
+            if desc.data.checked_add(desc.data_size).is_none()
+                || (desc.data as usize).checked_add(data_size_usize).is_none()
+            {
+                return Err(KernelError::invalid(format!(
+                    "column {column} has dict codes address overflow \
+                     [address={:#x}, dataSize={}]",
+                    desc.data, desc.data_size
+                )));
+            }
+        }
+        // SAFETY: forwarded to the caller.
+        let mapping = unsafe { Mapping::of(desc, column, physical_rows, rows, sel) }?;
+        Ok(Self {
+            codes_base: desc.data,
+            codes_len: physical_rows as usize,
+            aux: desc.aux,
+            dict_len,
+            dict_id: desc.symbols,
+            aux_size: desc.aux_size,
+            entry_size,
+            mapping,
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn invalid_code(
+        column: u32,
+        physical: usize,
+        code: i32,
+        dict_len: u32,
+    ) -> KernelError {
+        KernelError::invalid(format!(
+            "column {column} has out-of-range dict code {code} \
+             [physicalRow={physical}, dictLen={dict_len}]"
+        ))
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn malformed_entry(column: u32, physical: usize, code: u32) -> KernelError {
+        KernelError::invalid(format!(
+            "column {column} has a malformed dict entry [physicalRow={physical}, code={code}]"
+        ))
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn malformed_dict_entry(column: u32, code: u32) -> KernelError {
+        KernelError::invalid(format!(
+            "column {column} has a malformed dict entry [dictEntry={code}]"
+        ))
+    }
+
+    /// Reads the `i32` code at `physical`, which `mapping` validated lies in `codes`.
+    #[inline(always)]
+    pub(crate) fn code_at_physical(&self, physical: usize) -> i32 {
+        debug_assert!(physical < self.codes_len);
+        // SAFETY: `Mapping::of` validated every physical row lies in `0..self.codes_len`,
+        // and the caller guarantees every mapped physical row points to readable memory
+        // (even when `codes_base` is frame-row-shifted before a Parquet decode window).
+        unsafe { read_at::<i32>(self.codes_base, physical * size_of::<i32>()) }
+    }
+
+    /// Borrows the contiguous slice of `len` codes starting at `start`, which `mapping`
+    /// validated lies within the readable rows of this batch.
+    #[inline(always)]
+    pub(crate) fn codes_slice(&self, start: usize, len: usize) -> &'a [i32] {
+        debug_assert!(start
+            .checked_add(len)
+            .is_some_and(|end| end <= self.codes_len));
+        if len == 0 {
+            &[]
+        } else {
+            // SAFETY: `Mapping::of` validated `[start..start + len)` lies in `0..self.codes_len`
+            // without address overflow, `codes_base` is 4-byte aligned, and the caller guarantees
+            // mapped rows `[start..start + len)` point to readable `i32` codes for `'a`.
+            unsafe {
+                let ptr = (self.codes_base + (start * size_of::<i32>()) as u64) as *const i32;
+                slice::from_raw_parts(ptr, len)
+            }
+        }
+    }
+
+    /// Decodes a `VARCHAR` dictionary entry at `code < self.dict_len` into a [`View`].
+    ///
+    /// # Safety
+    /// `self` describes a `VARCHAR` dictionary column with `code < self.dict_len`, and its
+    /// underlying memory stays valid for the lifetime of the returned [`View`].
+    #[inline(always)]
+    pub(crate) unsafe fn view_of_code(
+        &self,
+        code: u32,
+        column: u32,
+        physical: usize,
+    ) -> KernelResult<View> {
+        debug_assert!(code < self.dict_len);
+        // SAFETY: forwarded to the caller.
+        unsafe { SliceEntries { aux: self.aux }.view(code as usize) }
+            .ok_or_else(|| Self::malformed_entry(column, physical, code))
+    }
+
+    /// Decodes a `VARCHAR` dictionary entry at `code < self.dict_len` into a [`View`] without
+    /// tying errors to a specific batch row (used by deduplicated unseen-code consumers).
+    ///
+    /// # Safety
+    /// As for [`DictInput::view_of_code`].
+    #[inline(always)]
+    pub(crate) unsafe fn view_of_entry(&self, code: u32, column: u32) -> KernelResult<View> {
+        debug_assert!(code < self.dict_len);
+        // SAFETY: forwarded to the caller.
+        unsafe { SliceEntries { aux: self.aux }.view(code as usize) }
+            .ok_or_else(|| Self::malformed_dict_entry(column, code))
+    }
+
+    /// Returns a pointer to the fixed-width dictionary entry at `code < self.dict_len`.
+    ///
+    /// # Safety
+    /// `code < self.dict_len` and `self` describes a fixed-width dictionary column.
+    #[inline(always)]
+    pub(crate) unsafe fn fixed_ptr_of_code(&self, code: u32) -> *const u8 {
+        debug_assert!(code < self.dict_len);
+        // SAFETY: `code < self.dict_len`, so `code * entry_size < aux_size`.
+        unsafe { (self.aux as *const u8).add(code as usize * self.entry_size) }
+    }
+}
+
+/// [`Entries`] / [`TextEntries`] adapter over a validated `VARCHAR` [`layout::DICT`] column.
+#[derive(Copy, Clone)]
+struct DictSliceEntries {
+    codes: u64,
+    aux: u64,
+    dict_len: u32,
+}
+
+impl DictSliceEntries {
+    #[inline(always)]
+    fn of_dict(dict: &DictInput) -> Self {
+        Self {
+            codes: dict.codes_base,
+            aux: dict.aux,
+            dict_len: dict.dict_len,
+        }
+    }
+
+    /// Reads the physical row's dictionary code.
+    ///
+    /// # Safety
+    /// `row` lies within `codes`.
+    #[inline(always)]
+    unsafe fn code(self, row: usize) -> i32 {
+        // SAFETY: forwarded to the caller.
+        unsafe { read_at::<i32>(self.codes, row * size_of::<i32>()) }
+    }
+}
+
+impl Entries for DictSliceEntries {
+    const SIZE: usize = size_of::<i32>();
+
+    fn of(page: Page) -> Self {
+        Self {
+            codes: page.data.address,
+            aux: page.aux,
+            dict_len: 0,
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn is_null(self, row: usize) -> Option<bool> {
+        // SAFETY: forwarded to the caller.
+        let code = unsafe { self.code(row) };
+        if (code as u32) < self.dict_len {
+            // SAFETY: `code < dict_len` lies in `aux`.
+            unsafe { SliceEntries { aux: self.aux }.is_null(code as usize) }
+        } else if code == -1 {
+            Some(true)
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn view(self, row: usize) -> Option<View> {
+        // SAFETY: forwarded to the caller.
+        let code = unsafe { self.code(row) };
+        if (code as u32) < self.dict_len {
+            // SAFETY: `code < dict_len` lies in `aux`.
+            unsafe { SliceEntries { aux: self.aux }.view(code as usize) }
+        } else if code == -1 {
+            Some(View::NULL)
+        } else {
+            None
+        }
+    }
+}
+
+impl TextEntries for DictSliceEntries {
+    #[inline(always)]
+    unsafe fn word(self, row: usize) -> Option<u64> {
+        // SAFETY: forwarded to the caller.
+        let code = unsafe { self.code(row) };
+        if (code as u32) < self.dict_len {
+            // SAFETY: `code < dict_len` lies in `aux`.
+            unsafe { SliceEntries { aux: self.aux }.word(code as usize) }
+        } else if code == -1 {
+            Some(VARCHAR_NULL)
+        } else {
+            None
+        }
+    }
+
+    const NOT_ASCII: Needle = NOT_ASCII_VARCHAR;
+
+    fn needle(bytes: Option<&[u8]>) -> Needle {
+        SliceEntries::needle(bytes)
+    }
+}
+
+/// Materializes a `VARCHAR` [`layout::DICT`] column into [`View`]s, validating every accessed code.
+///
+/// # Safety
+/// As for [`load`].
+unsafe fn read_dict_views(
+    desc: &ColumnDesc,
+    column: u32,
+    cx: &Cx,
+    out: &mut Vector,
+) -> KernelResult<()> {
+    // SAFETY: forwarded to the caller.
+    let dict = unsafe { DictInput::parse(desc, column, cx.ty, cx.rows, cx.sel) }?;
+    let decode = |physical: usize| -> KernelResult<View> {
+        let code = dict.code_at_physical(physical);
+        if (code as u32) < dict.dict_len {
+            // SAFETY: `code < dict_len`; lifetime forwarded to caller.
+            unsafe { dict.view_of_code(code as u32, column, physical) }
+        } else if code == -1 {
+            Ok(View::NULL)
+        } else {
+            Err(DictInput::invalid_code(
+                column,
+                physical,
+                code,
+                dict.dict_len,
+            ))
+        }
+    };
+    if let Mapping::Shared(physical) = dict.mapping {
+        return out.set_scalar(decode(physical)?);
+    }
+    let views = out.dense::<View>(cx.rows)?;
+    match (cx.sel, &dict.mapping) {
+        (Sel::All(rows), Mapping::Run { start, step: 1 }) => {
+            let start = *start as usize;
+            let codes = dict.codes_slice(start, rows);
+            for (i, (slot, &code)) in views.iter_mut().zip(codes).enumerate() {
+                if (code as u32) < dict.dict_len {
+                    // SAFETY: `code < dict_len`; lifetime forwarded to caller.
+                    *slot = unsafe { dict.view_of_code(code as u32, column, start + i) }?;
+                } else if code == -1 {
+                    *slot = View::NULL;
+                } else {
+                    return Err(DictInput::invalid_code(
+                        column,
+                        start + i,
+                        code,
+                        dict.dict_len,
+                    ));
+                }
+            }
+        }
+        _ => {
+            cx.sel.try_for_each(|row| {
+                views[row] = decode(dict.mapping.physical(row))?;
+                Ok(())
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// Parses a `VARCHAR` [`layout::DICT`] column once and materializes both dense [`View`]s into
+/// `out` and dense `i32` codes into `codes_out` in a single pass.
+///
+/// Returns `(dict_id, dict_len)` on success. Callers must ensure `desc.error_count == 0`.
+///
+/// # Safety
+/// As for [`load`].
+pub(crate) unsafe fn read_dict_varchar_with_codes(
+    desc: &ColumnDesc,
+    column: u32,
+    rows: usize,
+    out: &mut Vector,
+    codes_out: &mut crate::allocator::AcVec<i32>,
+) -> KernelResult<(u64, u32)> {
+    debug_assert_eq!(desc.error_count, 0);
+    // SAFETY: forwarded to the caller.
+    let dict = unsafe { DictInput::parse(desc, column, SqlType::VARCHAR, rows, Sel::All(rows)) }?;
+    codes_out.clear();
+    codes_out.resize(rows, -1)?;
+    let dst_codes = &mut codes_out[..];
+    match &dict.mapping {
+        Mapping::Empty => {
+            // SAFETY: an empty vector reads nothing.
+            unsafe { out.borrow(desc.data as *const u8, 0, false) };
+        }
+        &Mapping::Shared(physical) => {
+            let code = dict.code_at_physical(physical);
+            let view = if (code as u32) < dict.dict_len {
+                // SAFETY: `code < dict_len`; lifetime forwarded to caller.
+                unsafe { dict.view_of_code(code as u32, column, physical) }?
+            } else if code == -1 {
+                View::NULL
+            } else {
+                return Err(DictInput::invalid_code(
+                    column,
+                    physical,
+                    code,
+                    dict.dict_len,
+                ));
+            };
+            let views = out.dense::<View>(rows)?;
+            views.fill(view);
+            dst_codes.fill(code);
+        }
+        &Mapping::Run { start, step: 1 } => {
+            let start = start as usize;
+            let src_codes = dict.codes_slice(start, rows);
+            let views = out.dense::<View>(rows)?;
+            for (i, ((slot, dst_code), &code)) in views
+                .iter_mut()
+                .zip(dst_codes.iter_mut())
+                .zip(src_codes)
+                .enumerate()
+            {
+                *dst_code = code;
+                if (code as u32) < dict.dict_len {
+                    // SAFETY: `code < dict_len`; lifetime forwarded to caller.
+                    *slot = unsafe { dict.view_of_code(code as u32, column, start + i) }?;
+                } else if code == -1 {
+                    *slot = View::NULL;
+                } else {
+                    return Err(DictInput::invalid_code(
+                        column,
+                        start + i,
+                        code,
+                        dict.dict_len,
+                    ));
+                }
+            }
+        }
+        _ => {
+            let views = out.dense::<View>(rows)?;
+            for row in 0..rows {
+                let physical = dict.mapping.physical(row);
+                let code = dict.code_at_physical(physical);
+                dst_codes[row] = code;
+                views[row] = if (code as u32) < dict.dict_len {
+                    // SAFETY: `code < dict_len`; lifetime forwarded to caller.
+                    unsafe { dict.view_of_code(code as u32, column, physical) }?
+                } else if code == -1 {
+                    View::NULL
+                } else {
+                    return Err(DictInput::invalid_code(
+                        column,
+                        physical,
+                        code,
+                        dict.dict_len,
+                    ));
+                };
+            }
+        }
+    }
+    Ok((dict.dict_id, dict.dict_len))
+}
+
+/// Maximum dictionary entry count cached per `dict_id` in direct-column caches (1M entries = 128 KB
+/// bitset or 4 MB length table).
+const MAX_DICT_CACHE_LEN: u32 = 1 << 20;
+/// Small dictionaries at or below this size are cached eagerly on the first batch regardless of
+/// batch row count.
+const EAGER_DICT_CACHE_LEN: u32 = 64;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum DictBitMode {
+    Empty,
+    All(u8),
+    Single { slot: u32, hit: u8, miss: u8 },
+    Bits,
+}
+
+/// Incremental summary while streaming bits into [`DictBitCache`] without a temporary byte buffer.
+pub(crate) struct DictBitSummary {
+    ones: usize,
+    first_one: u32,
+    first_zero: u32,
+    saw_zero: bool,
+}
+
+/// Per-`dict_id` cached predicate bitmask over dictionary entries (`0..dict_len`) plus the NULL
+/// slot (`slot = 0`, `code = -1`). Entry `code` sits at `slot = code + 1`.
+pub struct DictBitCache {
+    dict_id: u64,
+    dict_len: u32,
+    aux: u64,
+    seen_rows: usize,
+    given_up_id: u64,
+    mode: DictBitMode,
+    words: AcVec<u64>,
+}
+
+impl DictBitCache {
+    pub fn new(allocator: QdbAllocator) -> Self {
+        Self {
+            dict_id: 0,
+            dict_len: 0,
+            aux: 0,
+            seen_rows: 0,
+            given_up_id: 0,
+            mode: DictBitMode::Empty,
+            words: AcVec::new_in(allocator),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.dict_id = 0;
+        self.dict_len = 0;
+        self.aux = 0;
+        self.seen_rows = 0;
+        self.given_up_id = 0;
+        self.mode = DictBitMode::Empty;
+        self.words.clear();
+    }
+
+    pub fn renew(&mut self, excess: &mut crate::kernel::lists::Excess) -> bool {
+        use crate::kernel::lists::Renew;
+        self.clear();
+        self.words.renew(excess);
+        !excess.takes(size_of::<Self>())
+    }
+
+    #[inline(always)]
+    fn is_ready(&self, dict: &DictInput) -> bool {
+        self.mode != DictBitMode::Empty
+            && self.dict_id == dict.dict_id
+            && self.dict_len == dict.dict_len
+            && self.aux == dict.aux
+    }
+
+    /// Evaluates `0..dict.dict_len` once per `dict_id` when worth caching and stores the compact
+    /// bitmask / single-slot / constant summary. Returns `Ok(true)` when ready to serve `lookup`.
+    /// If `eval_entry` returns `None` (malformed unreferenced entry), marks `given_up_id` and
+    /// returns `Ok(false)` so the caller falls back to per-row validation.
+    fn ensure_ready(
+        &mut self,
+        dict: &DictInput,
+        sel_rows: usize,
+        null_bit: bool,
+        mut eval_entry: impl FnMut(u32) -> Option<bool>,
+    ) -> KernelResult<bool> {
+        if self.is_ready(dict) {
+            return Ok(true);
+        }
+        if dict.dict_len > MAX_DICT_CACHE_LEN || self.given_up_id == dict.dict_id {
+            return Ok(false);
+        }
+        if self.dict_id != dict.dict_id || self.dict_len != dict.dict_len || self.aux != dict.aux {
+            self.dict_id = dict.dict_id;
+            self.dict_len = dict.dict_len;
+            self.aux = dict.aux;
+            self.seen_rows = 0;
+            self.mode = DictBitMode::Empty;
+        }
+        self.seen_rows = self.seen_rows.saturating_add(sel_rows);
+        if dict.dict_len > EAGER_DICT_CACHE_LEN && self.seen_rows < dict.dict_len as usize {
+            return Ok(false);
+        }
+        let total = dict.dict_len as usize + 1;
+        let word_count = total.div_ceil(64);
+        self.mode = DictBitMode::Empty;
+        self.words.clear();
+        self.words.resize(word_count, 0)?;
+        let mut ones = 0usize;
+        let mut first_one = 0u32;
+        let mut first_zero = 0u32;
+        let mut saw_zero = false;
+        if null_bit {
+            self.words[0] = 1;
+            ones = 1;
+            first_one = 0;
+        } else {
+            first_zero = 0;
+            saw_zero = true;
+        }
+        for code in 0..dict.dict_len {
+            let Some(matched) = eval_entry(code) else {
+                self.mode = DictBitMode::Empty;
+                self.given_up_id = dict.dict_id;
+                return Ok(false);
+            };
+            let slot = code + 1;
+            if matched {
+                self.words[(slot >> 6) as usize] |= 1u64 << (slot & 63);
+                if ones == 0 {
+                    first_one = slot;
+                }
+                ones += 1;
+            } else if !saw_zero {
+                first_zero = slot;
+                saw_zero = true;
+            }
+        }
+        self.finalize_mode(total, ones, first_one, first_zero);
+        Ok(true)
+    }
+
+    /// Resets the bitset and reserves zeroed words for `dict_len + 1` slots (`slot 0` for NULL,
+    /// `slot = code + 1` for entry `code`). On OOM, leaves the cache empty with `dict_id == 0`.
+    pub(crate) fn begin_words(&mut self, dict_len: u32) -> KernelResult<DictBitSummary> {
+        self.clear();
+        let word_count = (dict_len as usize + 1).div_ceil(64);
+        self.words.resize(word_count, 0)?;
+        Ok(DictBitSummary {
+            ones: 0,
+            first_one: 0,
+            first_zero: 0,
+            saw_zero: false,
+        })
+    }
+
+    /// Writes a single resolved slot bit directly into `self.words` during streaming construction.
+    #[inline(always)]
+    pub(crate) fn record_bit(&mut self, summary: &mut DictBitSummary, slot: u32, is_true: bool) {
+        if is_true {
+            self.words[(slot >> 6) as usize] |= 1u64 << (slot & 63);
+            if summary.ones == 0 {
+                summary.first_one = slot;
+            }
+            summary.ones += 1;
+        } else if !summary.saw_zero {
+            summary.first_zero = slot;
+            summary.saw_zero = true;
+        }
+    }
+
+    /// Commits a streamed bitset once every slot `0..=dict.dict_len` has been written.
+    pub(crate) fn finish_words(&mut self, dict: &DictInput, summary: DictBitSummary) {
+        self.dict_id = dict.dict_id;
+        self.dict_len = dict.dict_len;
+        self.aux = dict.aux;
+        self.finalize_mode(
+            dict.dict_len as usize + 1,
+            summary.ones,
+            summary.first_one,
+            summary.first_zero,
+        );
+    }
+
+    /// Populates the bitmask from a resolved per-entry slice (`0` or `1`, length `dict.dict_len`).
+    pub(crate) fn populate_from_bytes(
+        &mut self,
+        dict: &DictInput,
+        null_bit: bool,
+        entries: &[u8],
+    ) -> KernelResult<()> {
+        let mut summary = self.begin_words(dict.dict_len)?;
+        self.record_bit(&mut summary, 0, null_bit);
+        for (code, &v) in entries.iter().enumerate() {
+            self.record_bit(&mut summary, code as u32 + 1, v != 0);
+        }
+        self.finish_words(dict, summary);
+        Ok(())
+    }
+
+    fn finalize_mode(&mut self, total: usize, ones: usize, first_one: u32, first_zero: u32) {
+        self.mode = if ones == 0 {
+            DictBitMode::All(0)
+        } else if ones == total {
+            DictBitMode::All(1)
+        } else if ones == 1 {
+            DictBitMode::Single { slot: first_one, hit: 1, miss: 0 }
+        } else if ones + 1 == total {
+            DictBitMode::Single { slot: first_zero, hit: 0, miss: 1 }
+        } else {
+            DictBitMode::Bits
+        };
+    }
+
+    #[inline(always)]
+    fn value_for_slot(&self, slot: u32) -> u8 {
+        match self.mode {
+            DictBitMode::All(v) => v,
+            DictBitMode::Single { slot: target, hit, miss } => {
+                if slot == target {
+                    hit
+                } else {
+                    miss
+                }
+            }
+            DictBitMode::Bits => ((self.words[(slot >> 6) as usize] >> (slot & 63)) & 1) as u8,
+            DictBitMode::Empty => 0,
+        }
+    }
+
+    /// Evaluates every selected row in `dict` against the cached predicate in SIMD, validating
+    /// every accessed dictionary code.
+    pub(crate) fn lookup(
+        &self,
+        dict: &DictInput,
+        column: u32,
+        cx: &Cx,
+        out: &mut Vector,
+    ) -> KernelResult<()> {
+        if dict.dict_len != self.dict_len {
+            return Err(KernelError::invalid(format!(
+                "column {column} dict bit cache length mismatch [expected={}, actual={}]",
+                self.dict_len, dict.dict_len
+            )));
+        }
+        if self.mode == DictBitMode::Bits
+            && self.words.len() < (dict.dict_len as usize + 1).div_ceil(64)
+        {
+            return Err(KernelError::invalid(format!(
+                "column {column} dict bit cache storage is truncated [words={}, dictLen={}]",
+                self.words.len(),
+                dict.dict_len
+            )));
+        }
+        match &dict.mapping {
+            Mapping::Empty => {
+                out.dense::<u8>(0)?;
+                Ok(())
+            }
+            &Mapping::Shared(physical) => {
+                let code = dict.code_at_physical(physical);
+                let slot = code.wrapping_add(1) as u32;
+                if slot > dict.dict_len {
+                    return Err(DictInput::invalid_code(
+                        column,
+                        physical,
+                        code,
+                        dict.dict_len,
+                    ));
+                }
+                out.set_scalar(self.value_for_slot(slot))
+            }
+            _ => match self.mode {
+                DictBitMode::All(val) => {
+                    validate_dict_codes(dict, column, cx)?;
+                    out.set_scalar(val)
+                }
+                DictBitMode::Single { slot: target_slot, hit, miss } => {
+                    let target = out.dense::<u8>(cx.rows)?;
+                    if !dispatch(
+                        cx.tier,
+                        DictLookupSingle { dict, sel: cx.sel, target_slot, hit, miss, target },
+                    ) {
+                        return Err(find_invalid_dict_code(dict, column, cx.sel));
+                    }
+                    Ok(())
+                }
+                DictBitMode::Bits => {
+                    let target = out.dense::<u8>(cx.rows)?;
+                    if !dispatch(
+                        cx.tier,
+                        DictLookupBits {
+                            dict,
+                            sel: cx.sel,
+                            words: self.words.as_slice(),
+                            target,
+                        },
+                    ) {
+                        return Err(find_invalid_dict_code(dict, column, cx.sel));
+                    }
+                    Ok(())
+                }
+                DictBitMode::Empty => Err(KernelError::invalid("dict bit cache is empty")),
+            },
+        }
+    }
+}
+
+/// Validates every accessed dictionary code in `dict` via SIMD `(code + 1) as u32 <= dict_len`.
+pub(crate) fn validate_dict_codes(dict: &DictInput, column: u32, cx: &Cx) -> KernelResult<()> {
+    if !dispatch(cx.tier, ValidateDictCodes { dict, sel: cx.sel }) {
+        return Err(find_invalid_dict_code(dict, column, cx.sel));
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn find_invalid_dict_code(dict: &DictInput, column: u32, sel: Sel) -> KernelError {
+    let mut found = None;
+    sel.for_each(|row| {
+        if found.is_none() {
+            let physical = dict.mapping.physical(row);
+            let code = dict.code_at_physical(physical);
+            if code.wrapping_add(1) as u32 > dict.dict_len {
+                found = Some(DictInput::invalid_code(
+                    column,
+                    physical,
+                    code,
+                    dict.dict_len,
+                ));
+            }
+        }
+    });
+    found.unwrap_or_else(|| DictInput::invalid_code(column, 0, -2, dict.dict_len))
+}
+
+struct ValidateDictCodes<'a, 'b> {
+    dict: &'a DictInput<'b>,
+    sel: Sel<'a>,
+}
+
+impl SimdTask for ValidateDictCodes<'_, '_> {
+    type Output = bool;
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _: S) -> bool {
+        let Self { dict, sel } = self;
+        let limit = splat(dict.dict_len);
+        match (sel, &dict.mapping) {
+            (Sel::All(rows), &Mapping::Run { start, step: 1 }) => {
+                let codes = dict.codes_slice(start as usize, rows);
+                let (chunks, tail) = codes.as_chunks::<LANES>();
+                for chunk in chunks {
+                    let slots = (V::from_array(*chunk) + splat(1)).cast::<u32>();
+                    if !slots.simd_le(limit).all() {
+                        return false;
+                    }
+                }
+                tail.iter()
+                    .all(|&c| c.wrapping_add(1) as u32 <= dict.dict_len)
+            }
+            (Sel::All(_), &Mapping::Index(index)) => {
+                let (chunks, tail) = index.as_chunks::<LANES>();
+                for chunk in chunks {
+                    let mut c = [0i32; LANES];
+                    for lane in 0..LANES {
+                        c[lane] = dict.code_at_physical(chunk[lane] as usize);
+                    }
+                    let slots = (V::from_array(c) + splat(1)).cast::<u32>();
+                    if !slots.simd_le(limit).all() {
+                        return false;
+                    }
+                }
+                tail.iter().all(|&idx| {
+                    dict.code_at_physical(idx as usize).wrapping_add(1) as u32 <= dict.dict_len
+                })
+            }
+            _ => {
+                let mut ok = true;
+                sel.for_each(|row| {
+                    let c = dict.code_at_physical(dict.mapping.physical(row));
+                    ok &= c.wrapping_add(1) as u32 <= dict.dict_len;
+                });
+                ok
+            }
+        }
+    }
+}
+
+struct DictLookupSingle<'a, 'b> {
+    dict: &'a DictInput<'b>,
+    sel: Sel<'a>,
+    target_slot: u32,
+    hit: u8,
+    miss: u8,
+    target: &'a mut [u8],
+}
+
+impl SimdTask for DictLookupSingle<'_, '_> {
+    type Output = bool;
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _: S) -> bool {
+        let Self { dict, sel, target_slot, hit, miss, target } = self;
+        let limit = splat(dict.dict_len);
+        let want = splat(target_slot);
+        let hit_v = splat(hit);
+        let miss_v = splat(miss);
+        match (sel, &dict.mapping) {
+            (Sel::All(rows), &Mapping::Run { start, step: 1 }) => {
+                let codes = dict.codes_slice(start as usize, rows);
+                let (code_chunks, code_tail) = codes.as_chunks::<LANES>();
+                let (out_chunks, out_tail) = target.as_chunks_mut::<LANES>();
+                for (chunk, out) in code_chunks.iter().zip(out_chunks) {
+                    let slots = (V::from_array(*chunk) + splat(1)).cast::<u32>();
+                    if !slots.simd_le(limit).all() {
+                        return false;
+                    }
+                    *out = slots
+                        .simd_eq(want)
+                        .cast::<i8>()
+                        .select(hit_v, miss_v)
+                        .to_array();
+                }
+                for (&code, out) in code_tail.iter().zip(out_tail) {
+                    let slot = code.wrapping_add(1) as u32;
+                    if slot > dict.dict_len {
+                        return false;
+                    }
+                    *out = if slot == target_slot { hit } else { miss };
+                }
+                true
+            }
+            (Sel::All(_), &Mapping::Index(index)) => {
+                let (idx_chunks, idx_tail) = index.as_chunks::<LANES>();
+                let (out_chunks, out_tail) = target.as_chunks_mut::<LANES>();
+                for (chunk, out) in idx_chunks.iter().zip(out_chunks) {
+                    let mut c = [0i32; LANES];
+                    for lane in 0..LANES {
+                        c[lane] = dict.code_at_physical(chunk[lane] as usize);
+                    }
+                    let slots = (V::from_array(c) + splat(1)).cast::<u32>();
+                    if !slots.simd_le(limit).all() {
+                        return false;
+                    }
+                    *out = slots
+                        .simd_eq(want)
+                        .cast::<i8>()
+                        .select(hit_v, miss_v)
+                        .to_array();
+                }
+                for (&idx, out) in idx_tail.iter().zip(out_tail) {
+                    let slot = dict.code_at_physical(idx as usize).wrapping_add(1) as u32;
+                    if slot > dict.dict_len {
+                        return false;
+                    }
+                    *out = if slot == target_slot { hit } else { miss };
+                }
+                true
+            }
+            _ => {
+                let mut ok = true;
+                sel.for_each(|row| {
+                    let slot = dict
+                        .code_at_physical(dict.mapping.physical(row))
+                        .wrapping_add(1) as u32;
+                    if slot > dict.dict_len {
+                        ok = false;
+                    } else {
+                        target[row] = if slot == target_slot { hit } else { miss };
+                    }
+                });
+                ok
+            }
+        }
+    }
+}
+
+struct DictLookupBits<'a, 'b> {
+    dict: &'a DictInput<'b>,
+    sel: Sel<'a>,
+    words: &'a [u64],
+    target: &'a mut [u8],
+}
+
+impl SimdTask for DictLookupBits<'_, '_> {
+    type Output = bool;
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _: S) -> bool {
+        let Self { dict, sel, words, target } = self;
+        let limit = splat(dict.dict_len);
+        match (sel, &dict.mapping) {
+            (Sel::All(rows), &Mapping::Run { start, step: 1 }) => {
+                let codes = dict.codes_slice(start as usize, rows);
+                let (code_chunks, code_tail) = codes.as_chunks::<LANES>();
+                let (out_chunks, out_tail) = target.as_chunks_mut::<LANES>();
+                for (chunk, out) in code_chunks.iter().zip(out_chunks) {
+                    let slots = (V::from_array(*chunk) + splat(1)).cast::<u32>();
+                    if !slots.simd_le(limit).all() {
+                        return false;
+                    }
+                    let word_idx = (slots >> splat(6)).cast::<usize>();
+                    let bit_idx = (slots & splat(63)).cast::<u64>();
+                    let w = simd_gather(words, word_idx, Mask::splat(true));
+                    *out = ((w >> bit_idx) & splat(1u64)).cast::<u8>().to_array();
+                }
+                for (&code, out) in code_tail.iter().zip(out_tail) {
+                    let slot = code.wrapping_add(1) as u32;
+                    if slot > dict.dict_len {
+                        return false;
+                    }
+                    *out = ((words[(slot >> 6) as usize] >> (slot & 63)) & 1) as u8;
+                }
+                true
+            }
+            (Sel::All(_), &Mapping::Index(index)) => {
+                let (idx_chunks, idx_tail) = index.as_chunks::<LANES>();
+                let (out_chunks, out_tail) = target.as_chunks_mut::<LANES>();
+                for (chunk, out) in idx_chunks.iter().zip(out_chunks) {
+                    let mut c = [0i32; LANES];
+                    for lane in 0..LANES {
+                        c[lane] = dict.code_at_physical(chunk[lane] as usize);
+                    }
+                    let slots = (V::from_array(c) + splat(1)).cast::<u32>();
+                    if !slots.simd_le(limit).all() {
+                        return false;
+                    }
+                    let word_idx = (slots >> splat(6)).cast::<usize>();
+                    let bit_idx = (slots & splat(63)).cast::<u64>();
+                    let w = simd_gather(words, word_idx, Mask::splat(true));
+                    *out = ((w >> bit_idx) & splat(1u64)).cast::<u8>().to_array();
+                }
+                for (&idx, out) in idx_tail.iter().zip(out_tail) {
+                    let slot = dict.code_at_physical(idx as usize).wrapping_add(1) as u32;
+                    if slot > dict.dict_len {
+                        return false;
+                    }
+                    *out = ((words[(slot >> 6) as usize] >> (slot & 63)) & 1) as u8;
+                }
+                true
+            }
+            _ => {
+                let mut ok = true;
+                sel.for_each(|row| {
+                    let slot = dict
+                        .code_at_physical(dict.mapping.physical(row))
+                        .wrapping_add(1) as u32;
+                    if slot > dict.dict_len {
+                        ok = false;
+                    } else {
+                        target[row] = ((words[(slot >> 6) as usize] >> (slot & 63)) & 1) as u8;
+                    }
+                });
+                ok
+            }
+        }
+    }
+}
+
+/// Per-`dict_id` cached pre-computed lengths (`slot = 0` is `-1` for NULL, `slot = code + 1` is
+/// length of entry `code`) for `VARCHAR` [`layout::DICT`] columns.
+pub struct DictLengthCache {
+    dict_id: u64,
+    dict_len: u32,
+    aux: u64,
+    seen_rows: usize,
+    given_up_id: u64,
+    is_ready: bool,
+    lengths: AcVec<i32>,
+}
+
+impl DictLengthCache {
+    pub fn new(allocator: QdbAllocator) -> Self {
+        Self {
+            dict_id: 0,
+            dict_len: 0,
+            aux: 0,
+            seen_rows: 0,
+            given_up_id: 0,
+            is_ready: false,
+            lengths: AcVec::new_in(allocator),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.dict_id = 0;
+        self.dict_len = 0;
+        self.aux = 0;
+        self.seen_rows = 0;
+        self.given_up_id = 0;
+        self.is_ready = false;
+        self.lengths.clear();
+    }
+
+    pub fn renew(&mut self, excess: &mut crate::kernel::lists::Excess) -> bool {
+        use crate::kernel::lists::Renew;
+        self.clear();
+        self.lengths.renew(excess);
+        !excess.takes(size_of::<Self>())
+    }
+
+    #[inline(always)]
+    fn is_cached(&self, dict: &DictInput) -> bool {
+        self.is_ready
+            && self.dict_id == dict.dict_id
+            && self.dict_len == dict.dict_len
+            && self.aux == dict.aux
+    }
+
+    fn ensure_ready<const CHARS: bool>(
+        &mut self,
+        dict: &DictInput,
+        sel_rows: usize,
+    ) -> KernelResult<bool> {
+        if self.is_cached(dict) {
+            return Ok(true);
+        }
+        if dict.dict_len > MAX_DICT_CACHE_LEN || self.given_up_id == dict.dict_id {
+            return Ok(false);
+        }
+        if self.dict_id != dict.dict_id || self.dict_len != dict.dict_len || self.aux != dict.aux {
+            self.dict_id = dict.dict_id;
+            self.dict_len = dict.dict_len;
+            self.aux = dict.aux;
+            self.seen_rows = 0;
+            self.is_ready = false;
+        }
+        self.seen_rows = self.seen_rows.saturating_add(sel_rows);
+        if dict.dict_len > EAGER_DICT_CACHE_LEN && self.seen_rows < dict.dict_len as usize {
+            return Ok(false);
+        }
+        let slices = SliceEntries { aux: dict.aux };
+        self.is_ready = false;
+        self.lengths.clear();
+        self.lengths.resize(dict.dict_len as usize + 1, -1)?;
+        for code in 0..dict.dict_len as usize {
+            // SAFETY: `code < dict_len` lies in `dict.aux`.
+            let first = unsafe { read_at::<u32>(slices.aux, code * SliceEntries::SIZE) };
+            let len = if first & VARCHAR_NULL as u32 != 0 {
+                -1
+            } else {
+                let size = first >> 4;
+                if !CHARS || size == 0 || first & VARCHAR_ASCII as u32 != 0 {
+                    size as i32
+                } else {
+                    // SAFETY: as above.
+                    let Some((bytes, _)) = (unsafe { slices.text(code) }) else {
+                        self.is_ready = false;
+                        self.given_up_id = dict.dict_id;
+                        return Ok(false);
+                    };
+                    count_chars(bytes) as i32
+                }
+            };
+            self.lengths[code + 1] = len;
+        }
+        self.is_ready = true;
+        Ok(true)
+    }
+
+    fn lookup<T: LengthOut>(
+        &self,
+        dict: &DictInput,
+        column: u32,
+        cx: &Cx,
+        out: &mut Vector,
+    ) -> KernelResult<()> {
+        if dict.dict_len != self.dict_len || self.lengths.len() <= dict.dict_len as usize {
+            return Err(KernelError::invalid(format!(
+                "column {column} dict length cache mismatch [expected={}, actual={}]",
+                self.dict_len, dict.dict_len
+            )));
+        }
+        match &dict.mapping {
+            Mapping::Empty => {
+                out.dense::<T>(0)?;
+                Ok(())
+            }
+            &Mapping::Shared(physical) => {
+                let code = dict.code_at_physical(physical);
+                let slot = code.wrapping_add(1) as u32;
+                if slot > dict.dict_len {
+                    return Err(DictInput::invalid_code(
+                        column,
+                        physical,
+                        code,
+                        dict.dict_len,
+                    ));
+                }
+                out.set_scalar(T::scalar_i64(self.lengths[slot as usize] as i64))
+            }
+            _ => {
+                let target = out.dense::<T>(cx.rows)?;
+                if !dispatch(
+                    cx.tier,
+                    DictLookupLengths::<T> {
+                        dict,
+                        sel: cx.sel,
+                        lengths: self.lengths.as_slice(),
+                        target,
+                    },
+                ) {
+                    return Err(find_invalid_dict_code(dict, column, cx.sel));
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+struct DictLookupLengths<'a, 'b, T> {
+    dict: &'a DictInput<'b>,
+    sel: Sel<'a>,
+    lengths: &'a [i32],
+    target: &'a mut [T],
+}
+
+impl<T: LengthOut> SimdTask for DictLookupLengths<'_, '_, T> {
+    type Output = bool;
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _: S) -> bool {
+        let Self { dict, sel, lengths, target } = self;
+        let limit = splat(dict.dict_len);
+        match (sel, &dict.mapping) {
+            (Sel::All(rows), &Mapping::Run { start, step: 1 }) => {
+                let codes = dict.codes_slice(start as usize, rows);
+                let (code_chunks, code_tail) = codes.as_chunks::<LANES>();
+                let (out_chunks, out_tail) = target.as_chunks_mut::<LANES>();
+                for (chunk, out) in code_chunks.iter().zip(out_chunks) {
+                    let slots = (V::from_array(*chunk) + splat(1)).cast::<u32>();
+                    if !slots.simd_le(limit).all() {
+                        return false;
+                    }
+                    let lens = simd_gather(lengths, slots.cast::<usize>(), Mask::splat(true));
+                    *out = T::from_i32(lens).to_array();
+                }
+                for (&code, out) in code_tail.iter().zip(out_tail) {
+                    let slot = code.wrapping_add(1) as u32;
+                    if slot > dict.dict_len {
+                        return false;
+                    }
+                    *out = T::scalar_i64(lengths[slot as usize] as i64);
+                }
+                true
+            }
+            (Sel::All(_), &Mapping::Index(index)) => {
+                let (idx_chunks, idx_tail) = index.as_chunks::<LANES>();
+                let (out_chunks, out_tail) = target.as_chunks_mut::<LANES>();
+                for (chunk, out) in idx_chunks.iter().zip(out_chunks) {
+                    let mut c = [0i32; LANES];
+                    for lane in 0..LANES {
+                        c[lane] = dict.code_at_physical(chunk[lane] as usize);
+                    }
+                    let slots = (V::from_array(c) + splat(1)).cast::<u32>();
+                    if !slots.simd_le(limit).all() {
+                        return false;
+                    }
+                    let lens = simd_gather(lengths, slots.cast::<usize>(), Mask::splat(true));
+                    *out = T::from_i32(lens).to_array();
+                }
+                for (&idx, out) in idx_tail.iter().zip(out_tail) {
+                    let slot = dict.code_at_physical(idx as usize).wrapping_add(1) as u32;
+                    if slot > dict.dict_len {
+                        return false;
+                    }
+                    *out = T::scalar_i64(lengths[slot as usize] as i64);
+                }
+                true
+            }
+            _ => {
+                let mut ok = true;
+                sel.for_each(|row| {
+                    let slot = dict
+                        .code_at_physical(dict.mapping.physical(row))
+                        .wrapping_add(1) as u32;
+                    if slot > dict.dict_len {
+                        ok = false;
+                    } else {
+                        target[row] = T::scalar_i64(lengths[slot as usize] as i64);
+                    }
+                });
+                ok
+            }
+        }
+    }
+}
+
+/// Per-`dict_id` lazy-promoting cache for regex evaluation over `VARCHAR` [`layout::DICT`] columns.
+/// Evaluates only accessed dict codes at most once (preserving exact error/cut semantics), and
+/// promotes to a SIMD [`DictBitCache`] once all entries resolve cleanly without step-limit failures.
+pub struct DictRegexCache {
+    dict_id: u64,
+    dict_len: u32,
+    aux: u64,
+    resolved: u32,
+    has_failure: bool,
+    entries: AcVec<u8>,
+    bits: DictBitCache,
+}
+
+const REGEX_UNSEEN: u8 = 0xFF;
+const REGEX_OUT_OF_STEPS: u8 = 2;
+
+impl DictRegexCache {
+    pub fn new(allocator: QdbAllocator) -> Self {
+        Self {
+            dict_id: 0,
+            dict_len: 0,
+            aux: 0,
+            resolved: 0,
+            has_failure: false,
+            entries: AcVec::new_in(allocator.clone()),
+            bits: DictBitCache::new(allocator),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.dict_id = 0;
+        self.dict_len = 0;
+        self.aux = 0;
+        self.resolved = 0;
+        self.has_failure = false;
+        self.entries.clear();
+        self.bits.clear();
+    }
+
+    pub fn renew(&mut self, excess: &mut crate::kernel::lists::Excess) {
+        use crate::kernel::lists::Renew;
+        self.clear();
+        self.entries.renew(excess);
+        self.bits.renew(excess);
+    }
+
+    fn prepare(&mut self, dict: &DictInput) -> KernelResult<bool> {
+        if dict.dict_len > MAX_DICT_CACHE_LEN {
+            return Ok(false);
+        }
+        if self.dict_id != dict.dict_id
+            || self.dict_len != dict.dict_len
+            || self.aux != dict.aux
+            || self.entries.len() != dict.dict_len as usize
+        {
+            self.clear();
+            self.entries.resize(dict.dict_len as usize, REGEX_UNSEEN)?;
+            self.dict_id = dict.dict_id;
+            self.dict_len = dict.dict_len;
+            self.aux = dict.aux;
+        }
+        Ok(true)
+    }
+}
+
+struct ReadDictFixedLanes<'a, 'b, T> {
+    dict: &'a DictInput<'b>,
+    aux: &'a [T],
+    null_val: T,
+    sel: Sel<'a>,
+    target: &'a mut [T],
+}
+
+impl<T: Lane> SimdTask for ReadDictFixedLanes<'_, '_, T> {
+    type Output = bool;
+
+    #[inline(always)]
+    fn run<S: Simd>(self, simd: S) -> bool {
+        let Self { dict, aux, null_val, sel, target } = self;
+        let limit = splat(dict.dict_len);
+        let null_v = splat(null_val);
+        if dict.dict_len == 0 {
+            if !(ValidateDictCodes { dict, sel }).run(simd) {
+                return false;
+            }
+            match sel {
+                Sel::All(_) => target.fill(null_val),
+                Sel::Rows(rows) => {
+                    for &row in rows {
+                        target[row as usize] = null_val;
+                    }
+                }
+            }
+            return true;
+        }
+        match (sel, &dict.mapping) {
+            (Sel::All(rows), &Mapping::Run { start, step: 1 }) => {
+                let codes = dict.codes_slice(start as usize, rows);
+                let (code_chunks, code_tail) = codes.as_chunks::<LANES>();
+                let (out_chunks, out_tail) = target.as_chunks_mut::<LANES>();
+                for (chunk, out) in code_chunks.iter().zip(out_chunks) {
+                    let c = V::from_array(*chunk);
+                    let slots = (c + splat(1)).cast::<u32>();
+                    if !slots.simd_le(limit).all() {
+                        return false;
+                    }
+                    let is_null = slots.simd_eq(splat(0));
+                    let safe_idx = is_null.select(splat(0u32), c.cast::<u32>()).cast::<usize>();
+                    let gathered = simd_gather(aux, safe_idx, Mask::splat(true));
+                    *out = is_null
+                        .cast::<T::Mask>()
+                        .select(null_v, gathered)
+                        .to_array();
+                }
+                for (&code, out) in code_tail.iter().zip(out_tail) {
+                    if (code as u32) < dict.dict_len {
+                        *out = aux[code as usize];
+                    } else if code == -1 {
+                        *out = null_val;
+                    } else {
+                        return false;
+                    }
+                }
+                true
+            }
+            (Sel::All(_), &Mapping::Index(index)) => {
+                let (idx_chunks, idx_tail) = index.as_chunks::<LANES>();
+                let (out_chunks, out_tail) = target.as_chunks_mut::<LANES>();
+                for (chunk, out) in idx_chunks.iter().zip(out_chunks) {
+                    let mut raw = [0i32; LANES];
+                    for lane in 0..LANES {
+                        raw[lane] = dict.code_at_physical(chunk[lane] as usize);
+                    }
+                    let c = V::from_array(raw);
+                    let slots = (c + splat(1)).cast::<u32>();
+                    if !slots.simd_le(limit).all() {
+                        return false;
+                    }
+                    let is_null = slots.simd_eq(splat(0));
+                    let safe_idx = is_null.select(splat(0u32), c.cast::<u32>()).cast::<usize>();
+                    let gathered = simd_gather(aux, safe_idx, Mask::splat(true));
+                    *out = is_null
+                        .cast::<T::Mask>()
+                        .select(null_v, gathered)
+                        .to_array();
+                }
+                for (&idx, out) in idx_tail.iter().zip(out_tail) {
+                    let code = dict.code_at_physical(idx as usize);
+                    if (code as u32) < dict.dict_len {
+                        *out = aux[code as usize];
+                    } else if code == -1 {
+                        *out = null_val;
+                    } else {
+                        return false;
+                    }
+                }
+                true
+            }
+            _ => {
+                let mut ok = true;
+                sel.for_each(|row| {
+                    let code = dict.code_at_physical(dict.mapping.physical(row));
+                    if (code as u32) < dict.dict_len {
+                        target[row] = aux[code as usize];
+                    } else if code == -1 {
+                        target[row] = null_val;
+                    } else {
+                        ok = false;
+                    }
+                });
+                ok
+            }
+        }
+    }
+}
+
+/// Materializes a fixed-width [`layout::DICT`] column into `out`, validating every accessed code
+/// in SIMD and gathering values from `dict.aux`.
+///
+/// # Safety
+/// As for [`load`].
+unsafe fn read_dict_fixed(
+    desc: &ColumnDesc,
+    column: u32,
+    cx: &Cx,
+    out: &mut Vector,
+) -> KernelResult<()> {
+    // SAFETY: forwarded to the caller.
+    let dict = unsafe { DictInput::parse(desc, column, cx.ty, cx.rows, cx.sel) }?;
+    let null = null_of(cx.ty)?;
+    let width = out.width();
+    if width != dict.entry_size {
+        return Err(KernelError::invalid(format!(
+            "column {column} dict entry width {} does not match vector width {width}",
+            dict.entry_size
+        )));
+    }
+    match dict.mapping {
+        Mapping::Empty => {
+            // SAFETY: an empty vector reads nothing.
+            unsafe { out.borrow(desc.data as *const u8, 0, false) };
+            Ok(())
+        }
+        Mapping::Shared(physical) => {
+            let code = dict.code_at_physical(physical);
+            if (code as u32) < dict.dict_len {
+                // SAFETY: `code < dict_len` lies in `dict.aux`.
+                let bytes =
+                    unsafe { slice::from_raw_parts(dict.fixed_ptr_of_code(code as u32), width) };
+                out.set_scalar_bytes(bytes)
+            } else if code == -1 {
+                out.set_scalar_bytes(&null[..width])
+            } else {
+                Err(DictInput::invalid_code(
+                    column,
+                    physical,
+                    code,
+                    dict.dict_len,
+                ))
+            }
+        }
+        _ => {
+            macro_rules! read_lanes {
+                ($t:ty) => {{
+                    // SAFETY: `null` has `MAX_WIDTH >= size_of::<$t>()` bytes.
+                    let null_val = unsafe { (null.as_ptr() as *const $t).read_unaligned() };
+                    let target = out.dense::<$t>(cx.rows)?;
+                    let aux = if dict.dict_len == 0 {
+                        &[]
+                    } else {
+                        // SAFETY: `DictInput::parse` validated alignment, size <= isize::MAX, and
+                        // non-wrapping bounds for `dict_len` entries of `size_of::<$t>()` bytes.
+                        unsafe {
+                            slice::from_raw_parts(dict.aux as *const $t, dict.dict_len as usize)
+                        }
+                    };
+                    if !dispatch(
+                        cx.tier,
+                        ReadDictFixedLanes::<$t> {
+                            dict: &dict,
+                            aux,
+                            null_val,
+                            sel: cx.sel,
+                            target,
+                        },
+                    ) {
+                        return Err(find_invalid_dict_code(&dict, column, cx.sel));
+                    }
+                }};
+            }
+            macro_rules! read_wide {
+                ($t:ty) => {{
+                    validate_dict_codes(&dict, column, cx)?;
+                    // SAFETY: `null` has `MAX_WIDTH >= size_of::<$t>()` bytes.
+                    let null_val = unsafe { (null.as_ptr() as *const $t).read_unaligned() };
+                    let target = out.dense::<$t>(cx.rows)?;
+                    let aux = dict.aux as *const $t;
+                    match (cx.sel, &dict.mapping) {
+                        (Sel::All(rows), Mapping::Run { start, step: 1 }) => {
+                            let codes = dict.codes_slice(*start as usize, rows);
+                            for (slot, &code) in target.iter_mut().zip(codes) {
+                                *slot = if code == -1 {
+                                    null_val
+                                } else {
+                                    // SAFETY: `validate_dict_codes` proved `0 <= code < dict_len`.
+                                    unsafe { aux.add(code as usize).read_unaligned() }
+                                };
+                            }
+                        }
+                        _ => {
+                            cx.sel.for_each(|row| {
+                                let code = dict.code_at_physical(dict.mapping.physical(row));
+                                target[row] = if code == -1 {
+                                    null_val
+                                } else {
+                                    // SAFETY: `validate_dict_codes` proved `0 <= code < dict_len`.
+                                    unsafe { aux.add(code as usize).read_unaligned() }
+                                };
+                            });
+                        }
+                    }
+                }};
+            }
+            match width {
+                1 => read_lanes!(u8),
+                2 => read_lanes!(u16),
+                4 => read_lanes!(u32),
+                8 => read_lanes!(u64),
+                16 => read_wide!([u64; 2]),
+                32 => read_wide!([u64; 4]),
+                _ => {
+                    return Err(KernelError::invalid(format!(
+                        "no value is {width} bytes wide"
+                    )));
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+struct ReadDictNullsSimd<'a, 'b> {
+    dict: &'a DictInput<'b>,
+    sel: Sel<'a>,
+    nulls: &'a mut [i8],
+}
+
+impl SimdTask for ReadDictNullsSimd<'_, '_> {
+    type Output = bool;
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _: S) -> bool {
+        let Self { dict, sel, nulls } = self;
+        let limit = splat(dict.dict_len);
+        match (sel, &dict.mapping) {
+            (Sel::All(rows), &Mapping::Run { start, step: 1 }) => {
+                let codes = dict.codes_slice(start as usize, rows);
+                let (code_chunks, code_tail) = codes.as_chunks::<LANES>();
+                let (out_chunks, out_tail) = nulls.as_chunks_mut::<LANES>();
+                for (chunk, out) in code_chunks.iter().zip(out_chunks) {
+                    let slots = (V::from_array(*chunk) + splat(1)).cast::<u32>();
+                    if !slots.simd_le(limit).all() {
+                        return false;
+                    }
+                    *out = slots.simd_eq(splat(0)).cast::<i8>().to_simd().to_array();
+                }
+                for (&code, out) in code_tail.iter().zip(out_tail) {
+                    let slot = code.wrapping_add(1) as u32;
+                    if slot > dict.dict_len {
+                        return false;
+                    }
+                    *out = -((slot == 0) as i8);
+                }
+                true
+            }
+            (Sel::All(_), &Mapping::Index(index)) => {
+                let (idx_chunks, idx_tail) = index.as_chunks::<LANES>();
+                let (out_chunks, out_tail) = nulls.as_chunks_mut::<LANES>();
+                for (chunk, out) in idx_chunks.iter().zip(out_chunks) {
+                    let mut c = [0i32; LANES];
+                    for lane in 0..LANES {
+                        c[lane] = dict.code_at_physical(chunk[lane] as usize);
+                    }
+                    let slots = (V::from_array(c) + splat(1)).cast::<u32>();
+                    if !slots.simd_le(limit).all() {
+                        return false;
+                    }
+                    *out = slots.simd_eq(splat(0)).cast::<i8>().to_simd().to_array();
+                }
+                for (&idx, out) in idx_tail.iter().zip(out_tail) {
+                    let slot = dict.code_at_physical(idx as usize).wrapping_add(1) as u32;
+                    if slot > dict.dict_len {
+                        return false;
+                    }
+                    *out = -((slot == 0) as i8);
+                }
+                true
+            }
+            _ => {
+                let mut ok = true;
+                sel.for_each(|row| {
+                    let slot = dict
+                        .code_at_physical(dict.mapping.physical(row))
+                        .wrapping_add(1) as u32;
+                    if slot > dict.dict_len {
+                        ok = false;
+                    } else {
+                        nulls[row] = -((slot == 0) as i8);
+                    }
+                });
+                ok
+            }
+        }
+    }
+}
+
+/// Checks whether any `VARCHAR` dictionary entry in `0..dict.dict_len` carries the `VARCHAR_NULL`
+/// flag in `dict.aux`.
+#[inline]
+unsafe fn dict_aux_has_null(dict: &DictInput) -> bool {
+    let mut i = 0usize;
+    let n = dict.dict_len as usize;
+    while i + 4 <= n {
+        // SAFETY: `i + 3 < dict_len` lies in `dict.aux`.
+        let bits = unsafe {
+            read_at::<u32>(dict.aux, i * SliceEntries::SIZE)
+                | read_at::<u32>(dict.aux, (i + 1) * SliceEntries::SIZE)
+                | read_at::<u32>(dict.aux, (i + 2) * SliceEntries::SIZE)
+                | read_at::<u32>(dict.aux, (i + 3) * SliceEntries::SIZE)
+        };
+        if bits & VARCHAR_NULL as u32 != 0 {
+            return true;
+        }
+        i += 4;
+    }
+    while i < n {
+        // SAFETY: `i < dict_len` lies in `dict.aux`.
+        if unsafe { read_at::<u32>(dict.aux, i * SliceEntries::SIZE) } & VARCHAR_NULL as u32 != 0 {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Writes `-1i8` for NULL rows and `0i8` for non-NULL rows of a `VARCHAR` [`layout::DICT`] column.
+/// When no dictionary entry itself holds `VARCHAR_NULL`, runs a pure SIMD `code == -1` check with
+/// zero dictionary memory loads per row.
+///
+/// # Safety
+/// As for [`load`].
+unsafe fn read_dict_nulls(
+    desc: &ColumnDesc,
+    column: u32,
+    cx: &Cx,
+    out: &mut Vector,
+) -> KernelResult<()> {
+    if cx.ty.tag() != tag::VARCHAR {
+        return Err(another_layout(desc, column, cx.ty));
+    }
+    // SAFETY: forwarded to the caller.
+    let dict = unsafe { DictInput::parse(desc, column, cx.ty, cx.rows, cx.sel) }?;
+    if let Mapping::Empty = dict.mapping {
+        out.dense::<i8>(0)?;
+        return Ok(());
+    }
+    if let Mapping::Shared(physical) = dict.mapping {
+        let code = dict.code_at_physical(physical);
+        return if (code as u32) < dict.dict_len {
+            // SAFETY: `code < dict_len` lies in `dict.aux`.
+            let is_null =
+                unsafe { SliceEntries { aux: dict.aux }.is_null(code as usize) }.unwrap_or(true);
+            out.set_scalar(-(is_null as i8))
+        } else if code == -1 {
+            out.set_scalar(-1i8)
+        } else {
+            Err(DictInput::invalid_code(
+                column,
+                physical,
+                code,
+                dict.dict_len,
+            ))
+        };
+    }
+    if dict.dict_len == 0 {
+        validate_dict_codes(&dict, column, cx)?;
+        return out.set_scalar(-1i8);
+    }
+    // Check once whether any dict entry carries VARCHAR_NULL; in Parquet RLE_DICTIONARY, NULLs are
+    // represented by code == -1 so this unlocks a pure SIMD code == -1 pass with zero aux loads.
+    // Gate strictly on touching at most half as many aux entries as selected rows.
+    let can_scan_aux =
+        cx.sel.len() >= 64 && (dict.dict_len as usize).saturating_mul(2) <= cx.sel.len();
+    // SAFETY: `dict.aux` holds `dict.dict_len` entries.
+    if can_scan_aux && !unsafe { dict_aux_has_null(&dict) } {
+        let nulls = out.dense::<i8>(cx.rows)?;
+        if !dispatch(
+            cx.tier,
+            ReadDictNullsSimd { dict: &dict, sel: cx.sel, nulls },
+        ) {
+            return Err(find_invalid_dict_code(&dict, column, cx.sel));
+        }
+        return Ok(());
+    }
+    let slices = SliceEntries { aux: dict.aux };
+    let nulls = out.dense::<i8>(cx.rows)?;
+    cx.sel.try_for_each(|row| {
+        let physical = dict.mapping.physical(row);
+        let code = dict.code_at_physical(physical);
+        nulls[row] = if (code as u32) < dict.dict_len {
+            // SAFETY: `code < dict_len` lies in `dict.aux`.
+            let is_null = unsafe { slices.is_null(code as usize) }.unwrap_or(true);
+            -(is_null as i8)
+        } else if code == -1 {
+            -1
+        } else {
+            return Err(DictInput::invalid_code(
+                column,
+                physical,
+                code,
+                dict.dict_len,
+            ));
+        };
+        Ok(())
+    })
+}
+
+/// Reads lengths directly from a `VARCHAR` [`layout::DICT`] column, caching pre-computed dictionary
+/// lengths per `dict_id` when `cache` is provided.
+///
+/// # Safety
+/// As for [`load`].
+unsafe fn read_dict_slice_lengths<const CHARS: bool, T: LengthOut>(
+    desc: &ColumnDesc,
+    column: u32,
+    cx: &Cx,
+    cache: Option<&mut DictLengthCache>,
+    out: &mut Vector,
+) -> KernelResult<()> {
+    // SAFETY: forwarded to the caller.
+    let dict = unsafe { DictInput::parse(desc, column, SqlType::VARCHAR, cx.rows, cx.sel) }?;
+    if let Some(cache) = cache {
+        if cache.ensure_ready::<CHARS>(&dict, cx.sel.len())? {
+            return cache.lookup::<T>(&dict, column, cx, out);
+        }
+    }
+    let slices = SliceEntries { aux: dict.aux };
+    let one = |physical: usize| -> Option<i64> {
+        let code = dict.code_at_physical(physical);
+        if code == -1 {
+            return Some(-1);
+        }
+        if (code as u32) >= dict.dict_len {
+            return None;
+        }
+        // SAFETY: `code < dict_len` lies in `dict.aux`.
+        let first = unsafe { read_at::<u32>(slices.aux, code as usize * SliceEntries::SIZE) };
+        if first & VARCHAR_NULL as u32 != 0 {
+            return Some(-1);
+        }
+        let size = first >> 4;
+        if !CHARS || size == 0 || first & VARCHAR_ASCII as u32 != 0 {
+            return Some(size as i64);
+        }
+        // SAFETY: as above.
+        let (bytes, _) = unsafe { slices.text(code as usize) }?;
+        Some(count_chars(bytes) as i64)
+    };
+    run_lengths(
+        desc,
+        column,
+        cx,
+        &dict.mapping,
+        out,
+        #[inline(always)]
+        |rows| {
+            let mut lens = [0i64; LANES];
+            for (len, &row) in lens.iter_mut().zip(rows) {
+                *len = one(row)?;
+            }
+            Some(T::from_i64(V::from_array(lens)))
+        },
+        one,
+    )
+}
+
+/// Evaluates a text pattern directly over a `VARCHAR` [`layout::DICT`] column, caching a
+/// per-`dict_id` passing-code bitmask in `cache` when provided.
+///
+/// # Safety
+/// As for [`load`].
+#[allow(clippy::too_many_arguments)]
+unsafe fn match_dict_slice_pattern<const CHECKED: bool>(
+    desc: &ColumnDesc,
+    column: u32,
+    cx: &Cx,
+    head: PatternHead,
+    is_decided: bool,
+    check: impl Fn(&[u8], bool) -> bool + Copy,
+    cache: Option<&mut DictBitCache>,
+    out: &mut Vector,
+) -> KernelResult<()> {
+    // SAFETY: forwarded to the caller.
+    let dict = unsafe { DictInput::parse(desc, column, SqlType::VARCHAR, cx.rows, cx.sel) }?;
+    let slices = SliceEntries { aux: dict.aux };
+    if let Some(cache) = cache {
+        let built = cache.ensure_ready(&dict, cx.sel.len(), false, |code| {
+            // SAFETY: `code < dict_len` lies in `dict.aux`.
+            let first = unsafe { read_at::<u32>(slices.aux, code as usize * SliceEntries::SIZE) };
+            if first & VARCHAR_NULL as u32 != 0 {
+                return Some(false);
+            }
+            let len = first >> 4;
+            if len < head.min_len || len > head.max_len {
+                return Some(false);
+            }
+            let is_ascii = first & VARCHAR_ASCII as u32 != 0;
+            if is_decided && (!CHECKED || is_ascii) {
+                return Some(true);
+            }
+            // SAFETY: as above.
+            let (bytes, is_ascii) = unsafe { slices.text(code as usize) }?;
+            Some(check(bytes, is_ascii))
+        })?;
+        if built {
+            return cache.lookup(&dict, column, cx, out);
+        }
+    }
+    let entries = DictSliceEntries::of_dict(&dict);
+    let min_len = splat(head.min_len);
+    let max_len = splat(head.max_len);
+    run_pattern(
+        desc,
+        column,
+        entries,
+        cx,
+        &dict.mapping,
+        out,
+        #[inline(always)]
+        |rows| {
+            let mut firsts = [0u32; LANES];
+            let mut codes = [0i32; LANES];
+            for lane in 0..LANES {
+                let code = dict.code_at_physical(rows[lane]);
+                codes[lane] = code;
+                if (code as u32) < dict.dict_len {
+                    // SAFETY: `code < dict_len` lies in `dict.aux`.
+                    firsts[lane] =
+                        unsafe { read_at::<u32>(slices.aux, code as usize * SliceEntries::SIZE) };
+                } else if code == -1 {
+                    firsts[lane] = VARCHAR_NULL as u32;
+                } else {
+                    return None;
+                }
+            }
+            let first = V::from_array(firsts);
+            let is_null = (first & splat(VARCHAR_NULL as u32)).simd_ne(splat(0));
+            let len = first >> splat(4);
+            let found = !is_null & len.simd_ge(min_len) & len.simd_le(max_len);
+            settle_varchar_pattern::<CHECKED>(
+                first,
+                found,
+                is_decided,
+                #[inline(always)]
+                |lane| {
+                    // SAFETY: non-null lane has `codes[lane] >= 0 && (codes[lane] as u32) < dict_len`.
+                    unsafe { slices.text(codes[lane] as usize) }
+                },
+                check,
+            )
+        },
+    )
+}
+
+/// Evaluates a regex predicate over a `VARCHAR` [`layout::DICT`] column, caching evaluated dict
+/// codes per `dict_id` and promoting to SIMD bitmask lookup once all entries resolve cleanly.
+///
+/// # Safety
+/// As for [`load`].
+#[allow(clippy::too_many_arguments)]
+unsafe fn regex_over_dict_slice<
+    E: SearchEncoding,
+    const NEGATED: bool,
+    F: FnMut(usize, &[E::Unit], bool) -> KernelResult<Option<bool>>,
+>(
+    desc: &ColumnDesc,
+    column: u32,
+    dict: &DictInput,
+    cx: &mut Cx,
+    required: Option<&SearchNeedle<E>>,
+    cache: Option<&mut DictRegexCache>,
+    out: &mut Vector,
+    miss_val: u8,
+    hit_val: u8,
+    verify: &mut F,
+    on_out_of_steps: &impl Fn() -> crate::kernel::expr::errors::RowError,
+) -> KernelResult<()> {
+    let slices = SliceEntries { aux: dict.aux };
+    let read_entry = |code: u32, physical: usize| -> KernelResult<Option<(&[u8], bool)>> {
+        // SAFETY: `code < dict_len` lies in `dict.aux`.
+        let first = unsafe { read_at::<u32>(slices.aux, code as usize * SliceEntries::SIZE) };
+        if first & (VARCHAR_NULL as u32) != 0 {
+            return Ok(None);
+        }
+        // SAFETY: as above.
+        let Some(text) = (unsafe { slices.text(code as usize) }) else {
+            return Err(outside(desc, column, physical));
+        };
+        Ok(Some(text))
+    };
+
+    if let Some(cache) = cache {
+        if cache.bits.is_ready(dict) {
+            return cache.bits.lookup(dict, column, cx, out);
+        }
+        if cache.prepare(dict)? {
+            if let Mapping::Shared(physical) = dict.mapping {
+                if cx.sel.is_empty() {
+                    return out.set_scalar(miss_val);
+                }
+                let code = dict.code_at_physical(physical);
+                if code == -1 {
+                    return out.set_scalar(miss_val);
+                }
+                if (code as u32) >= dict.dict_len {
+                    return Err(DictInput::invalid_code(
+                        column,
+                        physical,
+                        code,
+                        dict.dict_len,
+                    ));
+                }
+                let entry_idx = code as usize;
+                let state = if cache.entries[entry_idx] != REGEX_UNSEEN {
+                    cache.entries[entry_idx]
+                } else {
+                    let s = match read_entry(code as u32, physical)? {
+                        None => miss_val,
+                        Some((bytes, is_ascii)) => {
+                            let units = crate::kernel::expr::view::units_of::<E>(bytes);
+                            if required.is_some_and(|n| n.find(units, 0).is_none()) {
+                                miss_val
+                            } else {
+                                match verify(0, units, is_ascii)? {
+                                    Some(is_match) => {
+                                        if is_match {
+                                            hit_val
+                                        } else {
+                                            miss_val
+                                        }
+                                    }
+                                    None => {
+                                        cache.has_failure = true;
+                                        REGEX_OUT_OF_STEPS
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    cache.entries[entry_idx] = s;
+                    cache.resolved += 1;
+                    if cache.resolved == dict.dict_len && !cache.has_failure {
+                        cache
+                            .bits
+                            .populate_from_bytes(dict, miss_val != 0, &cache.entries)?;
+                    }
+                    s
+                };
+                return if state == REGEX_OUT_OF_STEPS {
+                    out.set_scalar(0u8)?;
+                    let failures = &mut *cx.failures;
+                    cx.sel
+                        .try_for_each(|row| failures.fail(row, on_out_of_steps()))
+                } else {
+                    out.set_scalar(state)
+                };
+            }
+
+            let values = out.dense::<u8>(cx.rows)?;
+            let failures = &mut *cx.failures;
+            cx.sel.try_for_each(|row| {
+                let physical = dict.mapping.physical(row);
+                let code = dict.code_at_physical(physical);
+                if code == -1 {
+                    values[row] = miss_val;
+                    return Ok(());
+                }
+                if (code as u32) >= dict.dict_len {
+                    return Err(DictInput::invalid_code(
+                        column,
+                        physical,
+                        code,
+                        dict.dict_len,
+                    ));
+                }
+                let entry_idx = code as usize;
+                let state = if cache.entries[entry_idx] != REGEX_UNSEEN {
+                    cache.entries[entry_idx]
+                } else {
+                    let s = match read_entry(code as u32, physical)? {
+                        None => miss_val,
+                        Some((bytes, is_ascii)) => {
+                            let units = crate::kernel::expr::view::units_of::<E>(bytes);
+                            if required.is_some_and(|n| n.find(units, 0).is_none()) {
+                                miss_val
+                            } else {
+                                match verify(row, units, is_ascii)? {
+                                    Some(is_match) => {
+                                        if is_match {
+                                            hit_val
+                                        } else {
+                                            miss_val
+                                        }
+                                    }
+                                    None => {
+                                        cache.has_failure = true;
+                                        REGEX_OUT_OF_STEPS
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    cache.entries[entry_idx] = s;
+                    cache.resolved += 1;
+                    s
+                };
+                if state == REGEX_OUT_OF_STEPS {
+                    values[row] = 0;
+                    failures.fail(row, on_out_of_steps())?;
+                } else {
+                    values[row] = state;
+                }
+                Ok(())
+            })?;
+            if cache.resolved == dict.dict_len && !cache.has_failure {
+                cache
+                    .bits
+                    .populate_from_bytes(dict, miss_val != 0, &cache.entries)?;
+            }
+            return Ok(());
+        }
+    }
+
+    let read_text = |physical: usize| -> KernelResult<Option<(&[u8], bool)>> {
+        let code = dict.code_at_physical(physical);
+        if code == -1 {
+            return Ok(None);
+        }
+        if (code as u32) >= dict.dict_len {
+            return Err(DictInput::invalid_code(
+                column,
+                physical,
+                code,
+                dict.dict_len,
+            ));
+        }
+        read_entry(code as u32, physical)
+    };
+
+    if let Mapping::Shared(physical) = dict.mapping {
+        if cx.sel.is_empty() {
+            return out.set_scalar(miss_val);
+        }
+        let Some((bytes, is_ascii)) = read_text(physical)? else {
+            return out.set_scalar(miss_val);
+        };
+        let units = crate::kernel::expr::view::units_of::<E>(bytes);
+        if let Some(needle) = required {
+            if needle.find(units, 0).is_none() {
+                return out.set_scalar(miss_val);
+            }
+        }
+        return match verify(0, units, is_ascii)? {
+            Some(is_match) => out.set_scalar(if is_match { hit_val } else { miss_val }),
+            None => {
+                out.set_scalar(0u8)?;
+                let failures = &mut *cx.failures;
+                cx.sel
+                    .try_for_each(|row| failures.fail(row, on_out_of_steps()))
+            }
+        };
+    }
+
+    let values = out.dense::<u8>(cx.rows)?;
+    let failures = &mut *cx.failures;
+    cx.sel.try_for_each(|row| {
+        let Some((bytes, is_ascii)) = read_text(dict.mapping.physical(row))? else {
+            values[row] = miss_val;
+            return Ok(());
+        };
+        let units = crate::kernel::expr::view::units_of::<E>(bytes);
+        if let Some(needle) = required {
+            if needle.find(units, 0).is_none() {
+                values[row] = miss_val;
+                return Ok(());
+            }
+        }
+        match verify(row, units, is_ascii)? {
+            Some(is_match) => values[row] = if is_match { hit_val } else { miss_val },
+            None => {
+                values[row] = 0;
+                failures.fail(row, on_out_of_steps())?;
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Places rows of a `VARCHAR` [`layout::DICT`] column into `out`, see [`load_placed`].
+///
+/// # Safety
+/// As for [`load_placed`].
+unsafe fn place_dict_views<I: Iterator<Item = (usize, usize)> + Clone>(
+    desc: &ColumnDesc,
+    column: u32,
+    placed: &Placed<I>,
+    ty: SqlType,
+    rows: usize,
+    copies_texts: bool,
+    out: &mut OwnedVector,
+) -> KernelResult<()> {
+    // SAFETY: forwarded to the caller.
+    let dict = unsafe { DictInput::parse(desc, column, ty, placed.rows, Sel::All(placed.rows)) }?;
+    let (views, arena) = out.views(rows)?;
+    let mut last = (usize::MAX, View::NULL);
+    let mut bytes = 0usize;
+    for (to, from) in placed.moves.clone() {
+        if from != last.0 {
+            let physical = dict.mapping.physical(from);
+            let code = dict.code_at_physical(physical);
+            let view = if (code as u32) < dict.dict_len {
+                // SAFETY: `code < dict_len`; forwarded to caller.
+                unsafe { dict.view_of_code(code as u32, column, physical) }?
+            } else if code == -1 {
+                View::NULL
+            } else {
+                return Err(DictInput::invalid_code(
+                    column,
+                    physical,
+                    code,
+                    dict.dict_len,
+                ));
+            };
+            bytes = bytes.saturating_add(view.size(ty));
+            last = (from, view);
+        }
+        // SAFETY: forwarded to the caller.
+        unsafe { *views.get_unchecked_mut(to) = last.1 };
+    }
+    if !copies_texts {
+        return Ok(());
+    }
+    let known = arena.taken().saturating_add(bytes);
+    arena.expect(if placed.is_last {
+        known
+    } else {
+        known.saturating_add(known / 2)
+    });
+    last = (usize::MAX, View::NULL);
+    for (to, from) in placed.moves.clone() {
+        // SAFETY: forwarded to the caller.
+        let view = unsafe { views.get_unchecked_mut(to) };
+        if from != last.0 {
+            // SAFETY: the text stays live for the call.
+            last = (from, unsafe { view.copy_to(ty, arena) }?);
+        }
+        *view = last.1;
+    }
+    Ok(())
+}
+
+/// Places rows of a fixed-width [`layout::DICT`] column into `out`, see [`load_placed`].
+///
+/// # Safety
+/// As for [`load_placed`].
+unsafe fn place_dict_fixed<I: Iterator<Item = (usize, usize)> + Clone>(
+    desc: &ColumnDesc,
+    column: u32,
+    placed: &Placed<I>,
+    ty: SqlType,
+    rows: usize,
+    out: &mut OwnedVector,
+) -> KernelResult<()> {
+    // SAFETY: forwarded to the caller.
+    let dict = unsafe { DictInput::parse(desc, column, ty, placed.rows, Sel::All(placed.rows)) }?;
+    let null = null_of(ty)?;
+    let width = out.width();
+    if width != dict.entry_size {
+        return Err(KernelError::invalid(format!(
+            "column {column} dict entry width {} does not match vector width {width}",
+            dict.entry_size
+        )));
+    }
+    of_width!(width, T => {
+        // SAFETY: `null` has `MAX_WIDTH >= width` bytes.
+        let null_val = unsafe { (null.as_ptr() as *const T).read_unaligned() };
+        let values = out.dense::<T>(rows)?;
+        let aux = dict.aux as *const T;
+        for (to, from) in placed.moves.clone() {
+            let physical = dict.mapping.physical(from);
+            let code = dict.code_at_physical(physical);
+            let val = if (code as u32) < dict.dict_len {
+                // SAFETY: `code < dict_len` lies in `dict.aux`.
+                unsafe { aux.add(code as usize).read_unaligned() }
+            } else if code == -1 {
+                null_val
+            } else {
+                return Err(DictInput::invalid_code(column, physical, code, dict.dict_len));
+            };
+            // SAFETY: forwarded to the caller.
+            unsafe { *values.get_unchecked_mut(to) = val };
+        }
+    });
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::allocator::TestAllocatorState;
+    use crate::kernel::row_store::ColumnReader;
+    use crate::kernel::simd::{Isa, Tier};
     use std::array;
 
     /// Entries of a VARCHAR column whose data holds `size` bytes: inlined
@@ -925,5 +7566,1707 @@ mod tests {
                 assert_eq!(malformed > 0, is_malformed || address == 0);
             }
         }
+    }
+
+    #[test]
+    fn the_numbers_of_rows_read_through_every_mapping() {
+        const FIRST: u64 = 0u64.wrapping_sub(1 << 44);
+        let tas = TestAllocatorState::new();
+        let ids: Vec<u64> = (0..40)
+            .map(|row| ((row * row + 1) << 44) | (row * 3))
+            .collect();
+        let index: Vec<i32> = (0..35).map(|row| (row * 7 + 3) % 40).collect();
+        for (data, aux) in [(0, 1 << 45), (ids.as_ptr() as u64, FIRST)] {
+            let value = |row: i64| {
+                let held = if data == 0 {
+                    row as u64
+                } else {
+                    ids[row as usize]
+                };
+                held.wrapping_add(aux)
+            };
+            let column = ColumnDesc {
+                layout: layout::ROW_ID,
+                ty: SqlType::LONG.code(),
+                data,
+                data_size: if data == 0 { 0 } else { ids.len() as u64 * 8 },
+                aux,
+                identity_step: 1,
+                ..ColumnDesc::default()
+            };
+            let mut reader = ColumnReader::new(SqlType::LONG, &tas.allocator()).unwrap();
+            for tier in Isa::ALL.iter().filter_map(|&isa| Tier::new(isa).ok()) {
+                for (start, step) in [(0, 1), (5, 1), (39, -1), (7, 0)] {
+                    let desc = ColumnDesc {
+                        identity_start: start,
+                        identity_step: step,
+                        ..column
+                    };
+                    for rows in [0, 1, 7, 34] {
+                        // SAFETY: the column holds the rows of the mapping.
+                        unsafe { reader.read(&desc, 0, rows, tier) }.unwrap();
+                        let expected = (0..rows as i64)
+                            .map(|row| value(start as i64 + step as i64 * row))
+                            .collect::<Vec<_>>();
+                        assert_eq!(reader.vector().values::<u64>().unwrap(), expected);
+                    }
+                }
+                let desc = ColumnDesc { index: index.as_ptr() as u64, ..column };
+                // SAFETY: as above.
+                unsafe { reader.read(&desc, 0, index.len(), tier) }.unwrap();
+                let expected: Vec<_> = index.iter().map(|&row| value(row as i64)).collect();
+                assert_eq!(reader.vector().values::<u64>().unwrap(), expected);
+            }
+            let desc = ColumnDesc { identity_start: -1, ..column };
+            // SAFETY: the read checks the mapping first.
+            assert!(unsafe { reader.read(&desc, 0, 3, Tier::detect()) }.is_err());
+        }
+    }
+
+    fn varchar_dict_entries(values: &[Option<&str>]) -> Vec<[u64; 2]> {
+        values
+            .iter()
+            .map(|opt| match opt {
+                None => [VARCHAR_NULL, 0],
+                Some(s) => {
+                    let len = s.len() as u64;
+                    let flags = if s.is_ascii() || len == 0 {
+                        VARCHAR_ASCII | 1
+                    } else {
+                        1
+                    };
+                    [
+                        (len << 4) | flags,
+                        if len == 0 { 0 } else { s.as_ptr() as u64 },
+                    ]
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn dict_layout_transparent_fallback_and_expressions() {
+        use crate::kernel::expr::errors::Failures;
+        use crate::kernel::expr::ops::sets::TextSet;
+        use crate::kernel::expr::services::Services;
+        use crate::kernel::expr::tests::{state, Writer};
+
+        let utf16 = |s: &str| -> Vec<u8> { s.encode_utf16().flat_map(u16::to_le_bytes).collect() };
+
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+
+        // Short (<=4B, 5..=9B), medium (10..=16B), long (>16B, >64B), empty, 4-byte UTF-8, NULL entry.
+        let long_str = "x".repeat(80);
+        let dict_vals: Vec<Option<&str>> = vec![
+            Some(""),
+            Some("a"),
+            Some("abcd"),
+            Some("hello_x"),
+            Some("0123456789abcdef"),
+            Some("🔥🚀🌍"),
+            Some(long_str.as_str()),
+            None,
+        ];
+        let aux = varchar_dict_entries(&dict_vals);
+        let codes: Vec<i32> = vec![0, 1, 2, 3, 4, 5, 6, 7, -1, 3, 5, -1];
+        let base_desc = ColumnDesc {
+            layout: layout::DICT,
+            ty: SqlType::VARCHAR.code(),
+            data: codes.as_ptr() as u64,
+            data_size: (codes.len() * 4) as u64,
+            aux: aux.as_ptr() as u64,
+            aux_size: (aux.len() * 16) as u64,
+            identity_step: 1,
+            symbols: 42,
+            ..ColumnDesc::default()
+        };
+
+        let expected_at = |phys: usize| -> Option<&[u8]> {
+            match codes[phys] {
+                -1 => None,
+                c => dict_vals[c as usize].map(|s| s.as_bytes()),
+            }
+        };
+
+        // 1. ColumnReader::read + ColumnReader::of_nulls across Run, reverse Run, Shared, Index, Empty
+        let mut reader = ColumnReader::new(SqlType::VARCHAR, &alloc).unwrap();
+        let mut null_reader = ColumnReader::of_nulls(SqlType::VARCHAR, &alloc);
+        let index: Vec<i32> = vec![5, 8, 0, 6, 3, 7, 11];
+        for tier in Isa::ALL.iter().filter_map(|&isa| Tier::new(isa).ok()) {
+            for (desc, rows, phys_of) in [
+                (
+                    base_desc,
+                    codes.len(),
+                    Box::new(|r: usize| r) as Box<dyn Fn(usize) -> usize>,
+                ),
+                (
+                    ColumnDesc { identity_start: 2, identity_step: 1, ..base_desc },
+                    codes.len() - 2,
+                    Box::new(|r: usize| r + 2),
+                ),
+                (
+                    ColumnDesc {
+                        identity_start: (codes.len() - 1) as i32,
+                        identity_step: -1,
+                        ..base_desc
+                    },
+                    codes.len(),
+                    Box::new(|r: usize| codes.len() - 1 - r),
+                ),
+                (
+                    ColumnDesc { identity_start: 5, identity_step: 0, ..base_desc },
+                    7,
+                    Box::new(|_: usize| 5),
+                ),
+                (
+                    ColumnDesc { identity_start: 8, identity_step: 0, ..base_desc },
+                    4,
+                    Box::new(|_: usize| 8),
+                ),
+                (
+                    ColumnDesc { index: index.as_ptr() as u64, ..base_desc },
+                    index.len(),
+                    Box::new(|r: usize| index[r] as usize),
+                ),
+                (base_desc, 0, Box::new(|r: usize| r)),
+            ] {
+                unsafe { reader.read(&desc, 0, rows, tier) }.unwrap();
+                let views = reader.vector().values::<View>().unwrap();
+                assert_eq!(views.len(), rows);
+                for (r, view) in views.iter().enumerate() {
+                    let want = expected_at(phys_of(r));
+                    let got = (!view.is_null()).then(|| unsafe { view.bytes(SqlType::VARCHAR) });
+                    assert_eq!(got, want, "row {r}");
+                }
+
+                unsafe { null_reader.read(&desc, 0, rows, tier) }.unwrap();
+                let nulls = null_reader.vector().values::<i8>().unwrap();
+                for (r, &n) in nulls.iter().enumerate() {
+                    let want = if expected_at(phys_of(r)).is_none() {
+                        -1
+                    } else {
+                        0
+                    };
+                    assert_eq!(n, want, "null row {r}");
+                }
+            }
+        }
+
+        // 2. Empty dict (`dict_len == 0`) with all `-1` NULL codes + zero-row null pointers
+        let all_null_codes = [-1i32; 5];
+        let empty_dict_desc = ColumnDesc {
+            layout: layout::DICT,
+            ty: SqlType::VARCHAR.code(),
+            data: all_null_codes.as_ptr() as u64,
+            data_size: (all_null_codes.len() * 4) as u64,
+            aux: 0,
+            aux_size: 0,
+            identity_step: 1,
+            symbols: 77,
+            ..ColumnDesc::default()
+        };
+        unsafe { reader.read(&empty_dict_desc, 0, 5, Tier::detect()) }.unwrap();
+        assert!(reader
+            .vector()
+            .values::<View>()
+            .unwrap()
+            .iter()
+            .all(|v| v.is_null()));
+
+        let zero_rows_desc = ColumnDesc { data: 0, data_size: 0, ..empty_dict_desc };
+        unsafe { reader.read(&zero_rows_desc, 0, 0, Tier::detect()) }.unwrap();
+        assert_eq!(reader.vector().rows(), 0);
+
+        // 3. Direct-column expression operators: `length`, `length_bytes`, `LIKE`, `ILIKE`, `IN`, `~`
+        {
+            let mut w = Writer::default();
+            let c0 = w.column(0, SqlType::VARCHAR);
+            let len_chars = w.call("LENGTH_VARCHAR", SqlType::INT, &[c0]);
+            let c1 = w.column(0, SqlType::VARCHAR);
+            let len_bytes = w.call("LENGTH_BYTES", SqlType::INT, &[c1]);
+            let c2 = w.column(0, SqlType::VARCHAR);
+            let pat0 = w.constant(SqlType::STRING, &utf16("%x%"));
+            let like_x = w.call("LIKE", SqlType::BOOLEAN, &[c2, pat0]);
+            let c3 = w.column(0, SqlType::VARCHAR);
+            let pat1 = w.constant(SqlType::STRING, &utf16("%x%"));
+            let ilike_x = w.call("ILIKE", SqlType::BOOLEAN, &[c3, pat1]);
+            let c4 = w.column(0, SqlType::VARCHAR);
+            let rx = w.constant(SqlType::STRING, &utf16("^[a-z_]+$"));
+            let regex_m = w.instr(
+                "MATCH",
+                0,
+                SqlType::BOOLEAN,
+                &[c4, rx],
+                &[
+                    SqlType::VARCHAR.code() as i64,
+                    SqlType::STRING.code() as i64,
+                    0,
+                ],
+            );
+            w.root(len_chars);
+            w.root(len_bytes);
+            w.root(like_x);
+            w.root(ilike_x);
+            w.root(regex_m);
+
+            let mut set_vec = OwnedVector::new(16, alloc.clone());
+            let mut list_bytes = Vec::new();
+            for s in ["a", "🔥🚀🌍"] {
+                list_bytes.extend_from_slice(&(s.len() as i32).to_le_bytes());
+                list_bytes.extend_from_slice(s.as_bytes());
+            }
+            load_constants(SqlType::VARCHAR, &list_bytes, 2, &mut set_vec).unwrap();
+            let text_set =
+                unsafe { TextSet::<Utf8>::new(set_vec.values::<View>().unwrap(), &alloc) }.unwrap();
+
+            let mut st = state(&w, &tas);
+            st.open().unwrap();
+            for (desc, rows, phys_of) in [
+                (
+                    base_desc,
+                    codes.len(),
+                    Box::new(|r: usize| r) as Box<dyn Fn(usize) -> usize>,
+                ),
+                (
+                    ColumnDesc { index: index.as_ptr() as u64, ..base_desc },
+                    index.len(),
+                    Box::new(|r: usize| index[r] as usize),
+                ),
+                (
+                    ColumnDesc { identity_start: 5, identity_step: 0, ..base_desc },
+                    4,
+                    Box::new(|_: usize| 5),
+                ),
+                (
+                    ColumnDesc { identity_start: 8, identity_step: 0, ..base_desc },
+                    4,
+                    Box::new(|_: usize| 8),
+                ),
+            ] {
+                unsafe { st.evaluate(&[desc], rows) }.unwrap();
+                let read_i32 = |out: &crate::kernel::expr::output::OutputDesc| -> Vec<i32> {
+                    if out.rows == 1 {
+                        let v = unsafe { *(out.data as *const i32) };
+                        vec![v; rows]
+                    } else {
+                        unsafe { slice::from_raw_parts(out.data as *const i32, rows) }.to_vec()
+                    }
+                };
+                let read_bool = |out: &crate::kernel::expr::output::OutputDesc| -> Vec<u8> {
+                    if out.rows == 1 {
+                        let v = unsafe { *(out.data as *const u8) };
+                        vec![v; rows]
+                    } else {
+                        unsafe { slice::from_raw_parts(out.data as *const u8, rows) }.to_vec()
+                    }
+                };
+
+                let got_chars = read_i32(&st.outputs()[0]);
+                let got_bytes = read_i32(&st.outputs()[1]);
+                let got_like = read_bool(&st.outputs()[2]);
+                let got_ilike = read_bool(&st.outputs()[3]);
+                let got_regex = read_bool(&st.outputs()[4]);
+
+                // Also test `load_matches` (`IN`) directly on `layout::DICT`
+                let mut in_out = OwnedVector::new(1, alloc.clone());
+                let mut failures = Failures::new(alloc.clone());
+                failures.begin_root(0).unwrap();
+                let mut cx = Cx {
+                    tier: Tier::detect(),
+                    rows,
+                    sel: Sel::All(rows),
+                    failures: &mut failures,
+                    ty: SqlType::BOOLEAN,
+                    imms: &[],
+                    services: Services::NONE,
+                    texts: None,
+                };
+                unsafe {
+                    load_matches::<Utf8>(
+                        &desc,
+                        0,
+                        &mut cx,
+                        &text_set,
+                        false,
+                        in_out.with_room(rows.max(1)).unwrap(),
+                    )
+                }
+                .unwrap();
+                if in_out.is_scalar() {
+                    in_out.materialize(rows).unwrap();
+                }
+                let got_in = in_out.values::<u8>().unwrap();
+
+                for r in 0..rows {
+                    let text = expected_at(phys_of(r)).map(|b| std::str::from_utf8(b).unwrap());
+                    assert_eq!(
+                        got_chars[r],
+                        text.map_or(-1, |s| s.chars().count() as i32),
+                        "chars row {r}"
+                    );
+                    assert_eq!(
+                        got_bytes[r],
+                        text.map_or(-1, |s| s.len() as i32),
+                        "bytes row {r}"
+                    );
+                    assert_eq!(
+                        got_like[r],
+                        u8::from(text.is_some_and(|s| s.contains('x'))),
+                        "like row {r}"
+                    );
+                    assert_eq!(
+                        got_ilike[r],
+                        u8::from(text.is_some_and(|s| s.to_ascii_lowercase().contains('x'))),
+                        "ilike row {r}"
+                    );
+                    assert_eq!(
+                        got_regex[r],
+                        u8::from(text.is_some_and(|s| !s.is_empty()
+                            && s.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'))),
+                        "regex row {r}"
+                    );
+                    assert_eq!(
+                        got_in[r],
+                        u8::from(matches!(text, Some("a" | "🔥🚀🌍"))),
+                        "in row {r}"
+                    );
+                }
+            }
+        }
+
+        // 4. Fixed-width DICT (`INT`, `LONG`, `DOUBLE`, `UUID`) + `load_placed`
+        {
+            let longs = [10i64, -99, i64::MAX, i64::MIN + 1];
+            let l_codes = [0i32, -1, 3, 2, 1, -1];
+            let l_desc = ColumnDesc {
+                layout: layout::DICT,
+                ty: SqlType::LONG.code(),
+                data: l_codes.as_ptr() as u64,
+                data_size: (l_codes.len() * 4) as u64,
+                aux: longs.as_ptr() as u64,
+                aux_size: (longs.len() * 8) as u64,
+                identity_step: 1,
+                symbols: 99,
+                ..ColumnDesc::default()
+            };
+            let mut lr = ColumnReader::new(SqlType::LONG, &alloc).unwrap();
+            unsafe { lr.read(&l_desc, 0, l_codes.len(), Tier::detect()) }.unwrap();
+            assert_eq!(
+                lr.vector().values::<i64>().unwrap(),
+                &[10, i64::MIN, i64::MIN + 1, i64::MAX, -99, i64::MIN]
+            );
+
+            // `load_placed` for fixed-width LONG and VARCHAR (copies_texts = true/false)
+            let mut out_l = OwnedVector::new(8, alloc.clone());
+            let moves = [(0usize, 2usize), (1, 1), (2, 4)];
+            let placed = Placed {
+                moves: moves.iter().copied(),
+                rows: l_codes.len(),
+                is_last: true,
+            };
+            unsafe { load_placed(&l_desc, 0, &placed, SqlType::LONG, 3, false, &mut out_l) }
+                .unwrap();
+            assert_eq!(
+                out_l.values::<i64>().unwrap(),
+                &[i64::MIN + 1, i64::MIN, -99]
+            );
+
+            let mut out_v = OwnedVector::new(16, alloc.clone());
+            let v_moves = [(0usize, 5usize), (1, 8), (2, 3), (3, 3)];
+            let v_placed = Placed {
+                moves: v_moves.iter().copied(),
+                rows: codes.len(),
+                is_last: true,
+            };
+            unsafe {
+                load_placed(
+                    &base_desc,
+                    0,
+                    &v_placed,
+                    SqlType::VARCHAR,
+                    4,
+                    true,
+                    &mut out_v,
+                )
+            }
+            .unwrap();
+            let got: Vec<Option<Vec<u8>>> = out_v
+                .values::<View>()
+                .unwrap()
+                .iter()
+                .map(|v| (!v.is_null()).then(|| unsafe { v.bytes(SqlType::VARCHAR) }.to_vec()))
+                .collect();
+            assert_eq!(
+                got,
+                vec![
+                    Some("🔥🚀🌍".as_bytes().to_vec()),
+                    None,
+                    Some(b"hello_x".to_vec()),
+                    Some(b"hello_x".to_vec()),
+                ]
+            );
+
+            let uuids = [[1u64, 2u64], [3, 4]];
+            let u_codes = [1i32, -1, 0];
+            let u_desc = ColumnDesc {
+                layout: layout::DICT,
+                ty: SqlType::UUID.code(),
+                data: u_codes.as_ptr() as u64,
+                data_size: 12,
+                aux: uuids.as_ptr() as u64,
+                aux_size: 32,
+                identity_step: 1,
+                symbols: 100,
+                ..ColumnDesc::default()
+            };
+            let mut ur = ColumnReader::new(SqlType::UUID, &alloc).unwrap();
+            unsafe { ur.read(&u_desc, 0, 3, Tier::detect()) }.unwrap();
+            assert_eq!(
+                ur.vector().values::<[u64; 2]>().unwrap(),
+                &[[3, 4], [i64::MIN as u64, i64::MIN as u64], [1, 2]]
+            );
+        }
+    }
+
+    #[test]
+    fn dict_layout_hostile_inputs_return_invalid_error() {
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+        let vals = [Some("ok"), Some("fine")];
+        let aux = varchar_dict_entries(&vals);
+        let good_codes = [0i32, 1, -1];
+        let good = ColumnDesc {
+            layout: layout::DICT,
+            ty: SqlType::VARCHAR.code(),
+            data: good_codes.as_ptr() as u64,
+            data_size: 12,
+            aux: aux.as_ptr() as u64,
+            aux_size: 32,
+            identity_step: 1,
+            symbols: 7,
+            ..ColumnDesc::default()
+        };
+
+        let mut reader = ColumnReader::new(SqlType::VARCHAR, &alloc).unwrap();
+
+        // 1. `dict_id == 0` (even for 0 rows!)
+        let zero_id = ColumnDesc { symbols: 0, ..good };
+        assert!(unsafe { reader.read(&zero_id, 0, 3, Tier::detect()) }.is_err());
+        assert!(unsafe { reader.read(&zero_id, 0, 0, Tier::detect()) }.is_err());
+
+        // 2. Out-of-range and corrupt negative codes
+        for bad_code in [2i32, 3, 999, i32::MAX, -2, i32::MIN] {
+            let bad_codes = [0i32, bad_code, 1];
+            let bad = ColumnDesc {
+                data: bad_codes.as_ptr() as u64,
+                data_size: 12,
+                ..good
+            };
+            assert!(
+                unsafe { reader.read(&bad, 0, 3, Tier::detect()) }.is_err(),
+                "code {bad_code} must fail"
+            );
+        }
+
+        // 3. Code 0 against empty dict (`dict_len == 0`)
+        let zero_code = [0i32];
+        let empty_bad = ColumnDesc {
+            data: zero_code.as_ptr() as u64,
+            data_size: 4,
+            aux: 0,
+            aux_size: 0,
+            ..good
+        };
+        assert!(unsafe { reader.read(&empty_bad, 0, 1, Tier::detect()) }.is_err());
+
+        // 4. Truncated / unaligned `data_size`, `aux_size`, null or misaligned pointers
+        for bad in [
+            ColumnDesc { data_size: 6, ..good },
+            ColumnDesc { aux_size: 18, ..good },
+            ColumnDesc { data: 0, data_size: 12, ..good },
+            ColumnDesc { data: good.data + 1, ..good },
+            ColumnDesc { aux: 0, aux_size: 32, ..good },
+            ColumnDesc { aux: good.aux + 4, ..good },
+        ] {
+            assert!(unsafe { reader.read(&bad, 0, 1, Tier::detect()) }.is_err());
+        }
+
+        // 5. Malformed VarcharSlice entry inside `aux` (non-zero size with null address)
+        let bad_aux: [[u64; 2]; 1] = [[(5u64 << 4) | VARCHAR_ASCII | 1, 0]];
+        let bad_slice = ColumnDesc {
+            aux: bad_aux.as_ptr() as u64,
+            aux_size: 16,
+            data: zero_code.as_ptr() as u64,
+            data_size: 4,
+            ..good
+        };
+        assert!(unsafe { reader.read(&bad_slice, 0, 1, Tier::detect()) }.is_err());
+
+        // 6. Unsupported types for `layout::DICT`: SYMBOL must NOT dereference `symbols` as pointer!
+        let mut sym_reader = ColumnReader::new(SqlType::SYMBOL, &alloc).unwrap();
+        let sym_desc = ColumnDesc {
+            ty: SqlType::SYMBOL.code(),
+            symbols: 0xDEAD_BEEF,
+            ..good
+        };
+        assert!(unsafe { sym_reader.read(&sym_desc, 0, 3, Tier::detect()) }.is_err());
+
+        let mut str_reader = ColumnReader::new(SqlType::STRING, &alloc).unwrap();
+        let str_desc = ColumnDesc { ty: SqlType::STRING.code(), ..good };
+        assert!(unsafe { str_reader.read(&str_desc, 0, 3, Tier::detect()) }.is_err());
+
+        // 7. Wrong type mismatch
+        let mut long_reader = ColumnReader::new(SqlType::LONG, &alloc).unwrap();
+        assert!(unsafe { long_reader.read(&good, 0, 3, Tier::detect()) }.is_err());
+
+        // 8. `data_size > isize::MAX` (with `rows == 0` AND `rows > 0`), `aux_size > isize::MAX`,
+        //    and address-wrapping `desc.data` / `desc.aux` must return `Err` with zero UB/panic.
+        let over_isize = (isize::MAX as u64) + 1;
+        for (bad, rows) in [
+            (ColumnDesc { data_size: over_isize, ..good }, 0usize),
+            (ColumnDesc { data_size: over_isize, ..good }, 1),
+            (ColumnDesc { aux_size: over_isize, ..good }, 0),
+            (ColumnDesc { aux_size: over_isize, ..good }, 1),
+            (
+                ColumnDesc {
+                    data: u64::MAX - 3, // aligned to 4, wraps with data_size = 8
+                    data_size: 8,
+                    ..good
+                },
+                0,
+            ),
+            (ColumnDesc { data: u64::MAX - 3, data_size: 8, ..good }, 1),
+            (
+                ColumnDesc {
+                    aux: u64::MAX - 15, // aligned to 16, wraps with aux_size = 32
+                    aux_size: 32,
+                    ..good
+                },
+                0,
+            ),
+            (ColumnDesc { aux: u64::MAX - 15, aux_size: 32, ..good }, 1),
+        ] {
+            assert!(
+                unsafe { reader.read(&bad, 0, rows, Tier::detect()) }.is_err(),
+                "hostile size/address wrap must fail [data={:#x}, data_size={:#x}, aux={:#x}, aux_size={:#x}, rows={rows}]",
+                bad.data,
+                bad.data_size,
+                bad.aux,
+                bad.aux_size
+            );
+        }
+
+        drop(reader);
+        drop(sym_reader);
+        drop(str_reader);
+        drop(long_reader);
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn hostile_mapping_and_run_bounds_return_invalid_error() {
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+        let mut reader = ColumnReader::new(SqlType::LONG, &alloc).unwrap();
+        let data = [10i64, 20, 30, 40];
+
+        // 1. `check_address` rejects `len * size_of::<T>() > isize::MAX` and address wraparound.
+        let dummy_addr = data.as_ptr() as u64;
+        assert!(check_address::<u64>(dummy_addr, (isize::MAX as u64 / 8) + 1, 0, "data").is_err());
+        assert!(check_address::<u64>(u64::MAX - 7, 2, 0, "data").is_err());
+
+        // 2. `Mapping::of` rejects `identity_start + step * (rows - 1)` overflow and negative physical rows.
+        let overflow_step = ColumnDesc {
+            layout: layout::FIXED,
+            ty: SqlType::LONG.code(),
+            data: dummy_addr,
+            data_size: 32,
+            identity_start: i32::MAX,
+            identity_step: 1,
+            ..ColumnDesc::default()
+        };
+        assert!(unsafe { reader.read(&overflow_step, 0, 4, Tier::detect()) }.is_err());
+
+        let underflow_step = ColumnDesc {
+            identity_start: 1,
+            identity_step: -1,
+            ..overflow_step
+        };
+        assert!(unsafe { reader.read(&underflow_step, 0, 4, Tier::detect()) }.is_err());
+
+        // 3. `Mapping::of` rejects out-of-bounds `Sel::Rows` index into `index`.
+        let idx = [0i32, 1];
+        let indexed_desc = ColumnDesc {
+            layout: layout::FIXED,
+            ty: SqlType::LONG.code(),
+            data: dummy_addr,
+            data_size: 32,
+            index: idx.as_ptr() as u64,
+            ..ColumnDesc::default()
+        };
+        assert!(unsafe { Mapping::of(&indexed_desc, 0, 4, 2, Sel::Rows(&[0, 5])) }.is_err());
+
+        // 4. `run_of` / `run_of_compact` + `read_fixed` / `read_compact_widened` reject wrapping data address.
+        let wrap_fixed = ColumnDesc {
+            layout: layout::FIXED,
+            ty: SqlType::LONG.code(),
+            data: u64::MAX - 7,
+            data_size: 16,
+            identity_step: 1,
+            ..ColumnDesc::default()
+        };
+        assert!(unsafe { reader.read(&wrap_fixed, 0, 2, Tier::detect()) }.is_err());
+
+        let wrap_compact = ColumnDesc {
+            layout: layout::COMPACT,
+            ty: SqlType::decimal(20, 0).code(),
+            data: u64::MAX - 7,
+            data_size: 16,
+            identity_step: 1,
+            ..ColumnDesc::default()
+        };
+        let mut d128_reader = ColumnReader::new(SqlType::decimal(20, 0), &alloc).unwrap();
+        assert!(unsafe { d128_reader.read(&wrap_compact, 0, 2, Tier::detect()) }.is_err());
+
+        drop(reader);
+        drop(d128_reader);
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    /// Every selected row of an index gets its own value, whatever the width of the values, where
+    /// they lie, and how many rows are selected.
+    #[test]
+    fn selected_rows_of_an_index_get_their_values() {
+        use crate::kernel::expr::errors::Failures;
+        use crate::kernel::expr::services::Services;
+        const ROWS: usize = 67;
+        const PHYSICAL: usize = 90;
+        let types = [
+            SqlType::BYTE,
+            SqlType::SHORT,
+            SqlType::INT,
+            SqlType::LONG,
+            SqlType::UUID,
+            SqlType::LONG256,
+        ];
+        let tas = TestAllocatorState::new();
+        // no two values of a width of more than a byte are the same
+        let data: Vec<u8> = (0..PHYSICAL * 32 + 1)
+            .map(|at| if at % 2 == 0 { at / 2 } else { at / 500 } as u8)
+            .collect();
+        let index: Vec<i32> = (0..ROWS).map(|row| (row * 37 % PHYSICAL) as i32).collect();
+        let all: Vec<u32> = (0..ROWS as u32).collect();
+        let mut selections: Vec<Vec<u32>> = (0..=20).map(|count| all[..count].to_vec()).collect();
+        selections.push(all.iter().copied().step_by(3).collect());
+        selections.push(vec![0, 66]);
+        selections.push(all.clone());
+        let load = |ty: SqlType, from: usize, sel: Sel, index: &[i32]| {
+            let desc = ColumnDesc {
+                layout: layout::FIXED,
+                ty: ty.code(),
+                data: data[from..].as_ptr() as u64,
+                data_size: (PHYSICAL * ty.fixed_width().unwrap()) as u64,
+                index: index.as_ptr() as u64,
+                ..ColumnDesc::default()
+            };
+            let mut failures = Failures::new(tas.allocator());
+            failures.begin_root(0)?;
+            let mut cx = Cx {
+                ty,
+                rows: ROWS,
+                sel,
+                tier: Tier::detect(),
+                failures: &mut failures,
+                imms: &[],
+                texts: None,
+                services: Services::NONE,
+            };
+            let width = ty.fixed_width().unwrap();
+            let mut out = OwnedVector::new(width, tas.allocator());
+            // SAFETY: the column and its index are there.
+            out.with_room(ROWS)?;
+            unsafe { load(&desc, 7, &mut cx, &mut out) }?;
+            KernelResult::Ok(out.bytes().to_vec())
+        };
+        for ty in types {
+            let width = ty.fixed_width().unwrap();
+            for from in [0, 1] {
+                for selected in &selections {
+                    let values = load(ty, from, Sel::Rows(selected), &index).unwrap();
+                    for &row in selected {
+                        let (row, at) = (row as usize, from + index[row as usize] as usize * width);
+                        assert_eq!(
+                            values[row * width..][..width],
+                            data[at..][..width],
+                            "row {row} of {} in {ty}",
+                            selected.len()
+                        );
+                    }
+                }
+            }
+        }
+        // a row behind the batch, one whose bits a row of the batch has too, and a physical row
+        // behind the column are errors; the last one is none where no row reads it
+        let message = |sel: &[u32], index: &[i32]| {
+            let error = load(SqlType::LONG, 0, Sel::Rows(sel), index).err();
+            error.map(|error| error.to_string()).unwrap_or_default()
+        };
+        assert_eq!(message(&[64, 3], &index), "");
+        for bad in [67, 68, 127, 128, u32::MAX] {
+            assert_eq!(
+                message(&[1, bad, 200], &index),
+                format!("column 7 selection row {bad} exceeds batch rows 67")
+            );
+        }
+        for bad in [PHYSICAL as i32, i32::MAX, -1, i32::MIN] {
+            let mut index = index.clone();
+            index[5] = bad;
+            assert_eq!(message(&[1, 2, 66], &index), "");
+            assert_eq!(
+                message(&[1, 5, 66], &index),
+                format!("column 7 has no physical row {bad} [rows=90]")
+            );
+        }
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn vectorized_compact_widened_and_dict_caches_match_oracle() {
+        use crate::kernel::expr::tests::{state_on, tiers, values, Writer};
+        use crate::kernel::expr::types::nulls;
+
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+
+        // 1. Vectorized `read_compact_widened` for DECIMAL128 and DECIMAL256 across edge values,
+        //    all mappings (Run forward, Run backward, Shared, Index), and all SIMD tiers.
+        let compact_vals: Vec<i64> = (0..73)
+            .map(|i| match i % 7 {
+                0 => nulls::LONG,
+                1 => 0,
+                2 => 1,
+                3 => -1,
+                4 => i64::MAX,
+                5 => i64::MIN + 1,
+                _ => -(i as i64 * 1_000_000_000_000),
+            })
+            .collect();
+        let idx_map: Vec<i32> = (0..compact_vals.len()).rev().map(|i| i as i32).collect();
+        for ty in [SqlType::decimal(38, 2), SqlType::decimal(76, 4)] {
+            let base = ColumnDesc {
+                layout: layout::COMPACT,
+                ty: ty.code(),
+                data: compact_vals.as_ptr() as u64,
+                data_size: (compact_vals.len() * 8) as u64,
+                identity_step: 1,
+                ..ColumnDesc::default()
+            };
+            let backward = ColumnDesc {
+                identity_start: (compact_vals.len() - 1) as i32,
+                identity_step: -1,
+                ..base
+            };
+            let shared = ColumnDesc { identity_start: 5, identity_step: 0, ..base };
+            let indexed = ColumnDesc {
+                index: idx_map.as_ptr() as u64,
+                identity_step: 0,
+                ..base
+            };
+            for tier in tiers() {
+                let mut reader = ColumnReader::new(ty, &alloc).unwrap();
+                let d128_null: [u64; 2] = [i64::MIN as u64, 0];
+                let d256_null: [u64; 4] = [i64::MIN as u64, 0, 0, 0];
+                for (name, desc, expected_phys) in [
+                    ("run_fwd", base, (0..compact_vals.len()).collect::<Vec<_>>()),
+                    ("run_bwd", backward, (0..compact_vals.len()).rev().collect()),
+                    ("shared", shared, vec![5; compact_vals.len()]),
+                    ("indexed", indexed, (0..compact_vals.len()).rev().collect()),
+                ] {
+                    unsafe { reader.read(&desc, 0, compact_vals.len(), tier) }.unwrap();
+                    if ty.vector_width() == Some(16) {
+                        let got = reader
+                            .vector()
+                            .per_row::<[u64; 2]>(compact_vals.len())
+                            .unwrap();
+                        for (row, &phys) in expected_phys.iter().enumerate() {
+                            let v = compact_vals[phys];
+                            let exp = if v == nulls::LONG {
+                                d128_null
+                            } else {
+                                [if v < 0 { u64::MAX } else { 0 }, v as u64]
+                            };
+                            assert_eq!(got.at(row), exp, "d128 {name} row {row} tier {tier:?}");
+                        }
+                    } else {
+                        let got = reader
+                            .vector()
+                            .per_row::<[u64; 4]>(compact_vals.len())
+                            .unwrap();
+                        for (row, &phys) in expected_phys.iter().enumerate() {
+                            let v = compact_vals[phys];
+                            let exp = if v == nulls::LONG {
+                                d256_null
+                            } else {
+                                let s = if v < 0 { u64::MAX } else { 0 };
+                                [s, s, s, v as u64]
+                            };
+                            assert_eq!(got.at(row), exp, "d256 {name} row {row} tier {tier:?}");
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Vectorized `read_dict_fixed` across 1B/2B/4B/8B/16B/32B + NULL (-1) + invalid code!
+        let codes: Vec<i32> = (0..75)
+            .map(|i| if i % 6 == 0 { -1 } else { i % 5 })
+            .collect();
+        macro_rules! check_dict_fixed {
+            ($ty:expr, $elem:ty, $dict:expr, $null:expr) => {{
+                let dict_arr: [$elem; 5] = $dict;
+                let desc = ColumnDesc {
+                    layout: layout::DICT,
+                    ty: $ty.code(),
+                    data: codes.as_ptr() as u64,
+                    data_size: (codes.len() * 4) as u64,
+                    aux: dict_arr.as_ptr() as u64,
+                    aux_size: (dict_arr.len() * size_of::<$elem>()) as u64,
+                    identity_step: 1,
+                    symbols: 101,
+                    ..ColumnDesc::default()
+                };
+                for tier in tiers() {
+                    let mut reader = ColumnReader::new($ty, &alloc).unwrap();
+                    unsafe { reader.read(&desc, 0, codes.len(), tier) }.unwrap();
+                    let got = reader.vector().values::<$elem>().unwrap();
+                    for (r, &c) in codes.iter().enumerate() {
+                        let exp: $elem = if c == -1 { $null } else { dict_arr[c as usize] };
+                        assert_eq!(got[r], exp, "dict fixed {:?} row {r} tier {tier:?}", $ty);
+                    }
+                    // Invalid code must fail cleanly.
+                    let bad_codes = [0i32, 5, 1];
+                    let bad = ColumnDesc {
+                        data: bad_codes.as_ptr() as u64,
+                        data_size: 12,
+                        ..desc
+                    };
+                    assert!(unsafe { reader.read(&bad, 0, 3, tier) }.is_err());
+                }
+            }};
+        }
+        check_dict_fixed!(SqlType::BYTE, i8, [1i8, -2, 3, 0, 127], 0i8);
+        check_dict_fixed!(SqlType::SHORT, i16, [10i16, -20, 300, 0, i16::MAX], 0i16);
+        check_dict_fixed!(
+            SqlType::INT,
+            i32,
+            [100i32, -200, 0, i32::MAX, i32::MIN + 1],
+            nulls::INT
+        );
+        check_dict_fixed!(
+            SqlType::LONG,
+            i64,
+            [1000i64, -2000, 0, i64::MAX, i64::MIN + 1],
+            nulls::LONG
+        );
+        check_dict_fixed!(
+            SqlType::UUID,
+            [u64; 2],
+            [[1u64, 2], [3, 4], [5, 6], [7, 8], [9, 10]],
+            [nulls::LONG as u64, nulls::LONG as u64]
+        );
+        check_dict_fixed!(
+            SqlType::LONG256,
+            [u64; 4],
+            [
+                [1u64, 2, 3, 4],
+                [5, 6, 7, 8],
+                [9, 10, 11, 12],
+                [13, 14, 15, 16],
+                [17, 18, 19, 20]
+            ],
+            [nulls::LONG as u64; 4]
+        );
+
+        // 3. Per-`dict_id` cached VARCHAR predicates (`IS NULL`, `IN`, `LIKE`, `ILIKE`, `GLOB`,
+        //    `STARTS_WITH`, `LENGTH`, `OCTET_LENGTH`, `~`) + `DictKeyTable` (`col < 'gamma'`,
+        //    `upper(col) = 'BETA'`) + fixed-width `DictKeyTable` (`col * 2 + 1 > 100`) across
+        //    two batches with same `dict_id` (cache hit!) and a third batch with a new `dict_id`!
+        let make_dict_entries = |words: &[Option<&[u8]>]| -> Vec<[u64; 2]> {
+            words
+                .iter()
+                .map(|w| match w {
+                    None => [VARCHAR_NULL, 0],
+                    Some(b) => {
+                        let ascii = if b.is_ascii() { VARCHAR_ASCII } else { 0 };
+                        [((b.len() as u64) << 4) | ascii | 1, b.as_ptr() as u64]
+                    }
+                })
+                .collect()
+        };
+        let words1: [Option<&[u8]>; 5] = [
+            Some(b"alpha"),
+            Some(b"beta"),
+            Some(b"gamma_tail"),
+            Some("café".as_bytes()),
+            None, // aux NULL entry!
+        ];
+        let words2: [Option<&[u8]>; 3] = [Some(b"BETA"), Some(b"delta"), Some(b"alpha_2")];
+        let aux1 = make_dict_entries(&words1);
+        let aux2 = make_dict_entries(&words2);
+        let codes1: Vec<i32> = (0..130)
+            .map(|i| if i % 11 == 0 { -1 } else { i % 5 })
+            .collect();
+        let codes2: Vec<i32> = (0..90)
+            .map(|i| if i % 7 == 0 { -1 } else { i % 3 })
+            .collect();
+        let desc1 = ColumnDesc {
+            layout: layout::DICT,
+            ty: SqlType::VARCHAR.code(),
+            data: codes1.as_ptr() as u64,
+            data_size: (codes1.len() * 4) as u64,
+            aux: aux1.as_ptr() as u64,
+            aux_size: (aux1.len() * 16) as u64,
+            identity_step: 1,
+            symbols: 501,
+            ..ColumnDesc::default()
+        };
+        let desc2 = ColumnDesc {
+            data: codes2.as_ptr() as u64,
+            data_size: (codes2.len() * 4) as u64,
+            aux: aux2.as_ptr() as u64,
+            aux_size: (aux2.len() * 16) as u64,
+            symbols: 502,
+            ..desc1
+        };
+
+        // Build a multi-root program exercising every cached dict path + DictKeyTable!
+        let mut w = Writer::default();
+        let c = w.column(0, SqlType::VARCHAR);
+        let null_c = w.constant(SqlType::NULL, &[0]);
+        let r_null = w.call("EQ_STR", SqlType::BOOLEAN, &[c, null_c]);
+
+        let c = w.column(0, SqlType::VARCHAR);
+        let p_like = w.constant(
+            SqlType::STRING,
+            &crate::kernel::expr::tests::layouts::utf16("%a%"),
+        );
+        let r_like = w.call("LIKE", SqlType::BOOLEAN, &[c, p_like]);
+
+        let c = w.column(0, SqlType::VARCHAR);
+        let p_ilike = w.constant(
+            SqlType::STRING,
+            &crate::kernel::expr::tests::layouts::utf16("beta"),
+        );
+        let r_ilike = w.call("ILIKE", SqlType::BOOLEAN, &[c, p_ilike]);
+
+        let c = w.column(0, SqlType::VARCHAR);
+        let p_sw = w.constant(SqlType::VARCHAR, b"alp");
+        let r_sw = w.call("STARTS_WITH", SqlType::BOOLEAN, &[c, p_sw]);
+
+        let c = w.column(0, SqlType::VARCHAR);
+        let r_len = w.call("LENGTH_VARCHAR", SqlType::INT, &[c]);
+
+        let c = w.column(0, SqlType::VARCHAR);
+        let p_re = w.constant(
+            SqlType::STRING,
+            &crate::kernel::expr::tests::layouts::utf16("^gam.*tail$"),
+        );
+        let r_re = w.instr(
+            "MATCH",
+            0,
+            SqlType::BOOLEAN,
+            &[c, p_re],
+            &[
+                SqlType::VARCHAR.code() as i64,
+                SqlType::STRING.code() as i64,
+                0,
+            ],
+        );
+
+        // DictKeyTable root: `col < 'gamma'` (direct comparison over layout::DICT VARCHAR!)
+        let c = w.column(0, SqlType::VARCHAR);
+        let rhs = w.constant(SqlType::VARCHAR, b"gamma");
+        let r_lt = w.call("LT_VARCHAR", SqlType::BOOLEAN, &[c, rhs]);
+
+        for r in [r_null, r_like, r_ilike, r_sw, r_len, r_re, r_lt] {
+            w.root(r);
+        }
+
+        for tier in tiers() {
+            let mut st = state_on(&w, tier, &tas);
+            st.open().unwrap();
+            // Evaluate batch 1 TWICE (second run exercises hot cache hit!), then batch 2 (dict switch!).
+            for (batch_idx, (desc, codes_ref, words_ref)) in [
+                (&desc1, &codes1, &words1[..]),
+                (&desc1, &codes1, &words1[..]),
+                (&desc2, &codes2, &words2[..]),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let n = codes_ref.len();
+                unsafe { st.evaluate(&[*desc], n) }.unwrap();
+                assert!(st.errors().is_empty(), "batch {batch_idx} tier {tier:?}");
+                let o_null = values::<u8>(&st.outputs()[0], n);
+                let o_like = values::<u8>(&st.outputs()[1], n);
+                let o_ilike = values::<u8>(&st.outputs()[2], n);
+                let o_sw = values::<u8>(&st.outputs()[3], n);
+                let o_len = values::<i32>(&st.outputs()[4], n);
+                let o_re = values::<u8>(&st.outputs()[5], n);
+                let o_lt = values::<u8>(&st.outputs()[6], n);
+                for (row, &code) in codes_ref.iter().enumerate() {
+                    let s = if code == -1 {
+                        None
+                    } else {
+                        words_ref[code as usize].map(|b| std::str::from_utf8(b).unwrap())
+                    };
+                    assert_eq!(o_null[row], s.is_none() as u8, "null b{batch_idx} r{row}");
+                    assert_eq!(
+                        o_like[row],
+                        s.is_some_and(|v| v.contains('a')) as u8,
+                        "like b{batch_idx} r{row}"
+                    );
+                    assert_eq!(
+                        o_ilike[row],
+                        s.is_some_and(|v| v.eq_ignore_ascii_case("beta")) as u8,
+                        "ilike b{batch_idx} r{row}"
+                    );
+                    assert_eq!(
+                        o_sw[row],
+                        s.is_some_and(|v| v.starts_with("alp")) as u8,
+                        "sw b{batch_idx} r{row}"
+                    );
+                    assert_eq!(
+                        o_len[row],
+                        s.map_or(-1, |v| v.chars().count() as i32),
+                        "len b{batch_idx} r{row}"
+                    );
+                    assert_eq!(
+                        o_re[row],
+                        s.is_some_and(|v| v.starts_with("gam") && v.ends_with("tail")) as u8,
+                        "re b{batch_idx} r{row}"
+                    );
+                    assert_eq!(
+                        o_lt[row],
+                        s.is_some_and(|v| v < "gamma") as u8,
+                        "lt b{batch_idx} r{row}"
+                    );
+                }
+            }
+            // Mixed-layout transition: evaluating the same state on a plain `layout::VARCHAR_SLICE`
+            // batch right after `layout::DICT` must deactivate `DictKeyTable` and match the oracle!
+            let slice_desc = ColumnDesc {
+                layout: layout::VARCHAR_SLICE,
+                ty: SqlType::VARCHAR.code(),
+                aux: aux1.as_ptr() as u64,
+                aux_size: (aux1.len() * 16) as u64,
+                identity_step: 1,
+                symbols: 0,
+                ..ColumnDesc::default()
+            };
+            unsafe { st.evaluate(&[slice_desc], words1.len()) }.unwrap();
+            assert!(st.errors().is_empty());
+            let o_lt = values::<u8>(&st.outputs()[6], words1.len());
+            for (row, word) in words1.iter().enumerate() {
+                let s = word.map(|b| std::str::from_utf8(b).unwrap());
+                assert_eq!(
+                    o_lt[row],
+                    s.is_some_and(|v| v < "gamma") as u8,
+                    "mixed slice fallback row {row}"
+                );
+            }
+        }
+
+        // 4. `DictKeyTable` on fixed-width `LONG` `layout::DICT`: `col * 2 + 1 > 100`.
+        let long_dict = [10i64, 50, 100, -5, nulls::LONG];
+        let long_codes: Vec<i32> = (0..130)
+            .map(|i| if i % 9 == 0 { -1 } else { i % 5 })
+            .collect();
+        let long_desc = ColumnDesc {
+            layout: layout::DICT,
+            ty: SqlType::LONG.code(),
+            data: long_codes.as_ptr() as u64,
+            data_size: (long_codes.len() * 4) as u64,
+            aux: long_dict.as_ptr() as u64,
+            aux_size: (long_dict.len() * 8) as u64,
+            identity_step: 1,
+            symbols: 601,
+            ..ColumnDesc::default()
+        };
+        let mut w_long = Writer::default();
+        let c = w_long.column(0, SqlType::LONG);
+        let two = w_long.long(2);
+        let mul = w_long.call("MUL_LONG", SqlType::LONG, &[c, two]);
+        let one = w_long.long(1);
+        let add = w_long.call("ADD_LONG", SqlType::LONG, &[mul, one]);
+        let hundred = w_long.long(100);
+        let gt = w_long.call("LT_LONG", SqlType::BOOLEAN, &[hundred, add]);
+        w_long.root(gt);
+        for tier in tiers() {
+            let mut st = state_on(&w_long, tier, &tas);
+            st.open().unwrap();
+            for _ in 0..2 {
+                unsafe { st.evaluate(&[long_desc], long_codes.len()) }.unwrap();
+                let out = values::<u8>(&st.outputs()[0], long_codes.len());
+                for (row, &code) in long_codes.iter().enumerate() {
+                    let v = if code == -1 {
+                        nulls::LONG
+                    } else {
+                        long_dict[code as usize]
+                    };
+                    let exp = (v != nulls::LONG && v * 2 + 1 > 100) as u8;
+                    assert_eq!(out[row], exp, "dict long row {row} tier {tier:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dict_cache_oom_leaves_no_torn_state_and_recovers() {
+        use crate::allocator::TestAllocatorState;
+        use crate::kernel::expr::errors::Failures;
+        use crate::kernel::expr::services::Services;
+        use crate::kernel::expr::vector::OwnedVector;
+        use crate::kernel::lists::Excess;
+        use crate::kernel::simd::Tier;
+
+        let make_slices = |entries: &[Option<&[u8]>]| -> Vec<[u64; 2]> {
+            entries
+                .iter()
+                .map(|item| match item {
+                    None => [VARCHAR_NULL, 0],
+                    Some(bytes) => {
+                        let ascii = if bytes.is_ascii() { VARCHAR_ASCII } else { 0 };
+                        let header = ((bytes.len() as u64) << 4) | ascii;
+                        let addr = if bytes.is_empty() {
+                            0
+                        } else {
+                            bytes.as_ptr() as u64
+                        };
+                        [header, addr]
+                    }
+                })
+                .collect()
+        };
+
+        let small_aux = make_slices(&[Some(b"alpha"), Some(b"beta")]);
+        let big_words: Vec<Option<&[u8]>> = vec![Some(b"word"); 2048];
+        let big_aux = make_slices(&big_words);
+        let codes_small = [0i32, 1, -1, 0];
+        let codes_big = [0i32, 1, 2047, -1];
+
+        let desc_small = ColumnDesc {
+            layout: layout::DICT,
+            ty: SqlType::VARCHAR.code(),
+            data: codes_small.as_ptr() as u64,
+            data_size: (codes_small.len() * 4) as u64,
+            aux: small_aux.as_ptr() as u64,
+            aux_size: (small_aux.len() * 16) as u64,
+            identity_step: 1,
+            symbols: 101,
+            ..ColumnDesc::default()
+        };
+        let desc_big = ColumnDesc {
+            layout: layout::DICT,
+            ty: SqlType::VARCHAR.code(),
+            data: codes_big.as_ptr() as u64,
+            data_size: (codes_big.len() * 4) as u64,
+            aux: big_aux.as_ptr() as u64,
+            aux_size: (big_aux.len() * 16) as u64,
+            identity_step: 1,
+            symbols: 102,
+            ..ColumnDesc::default()
+        };
+
+        let dict_small = unsafe {
+            DictInput::parse(
+                &desc_small,
+                0,
+                SqlType::VARCHAR,
+                codes_small.len(),
+                Sel::All(codes_small.len()),
+            )
+        }
+        .unwrap();
+        let dict_big = unsafe {
+            DictInput::parse(
+                &desc_big,
+                0,
+                SqlType::VARCHAR,
+                codes_big.len(),
+                Sel::All(codes_big.len()),
+            )
+        }
+        .unwrap();
+
+        // 1. DictRegexCache::prepare OOM leaves zero torn state and recovers cleanly.
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+        let mut regex_cache = DictRegexCache::new(alloc.clone());
+        assert!(regex_cache.prepare(&dict_small).unwrap());
+        assert_eq!(regex_cache.entries.len(), 2);
+        // Tight cap causes resize(2048) to OOM; cache must clear cleanly rather than retain dict_id=102.
+        tas.set_mem_rss_limit(tas.rss_mem_used() + 64);
+        let err = regex_cache.prepare(&dict_big).unwrap_err();
+        assert!(err.is_out_of_memory());
+        assert_eq!(regex_cache.dict_id, 0);
+        assert_eq!(regex_cache.dict_len, 0);
+        assert!(regex_cache.entries.is_empty());
+        // Lift limit: both retrying dict_big AND reusing previous dict_small must succeed with exact lengths.
+        tas.set_mem_rss_limit(1 << 24);
+        assert!(regex_cache.prepare(&dict_big).unwrap());
+        assert_eq!(regex_cache.entries.len(), 2048);
+        assert!(regex_cache.prepare(&dict_small).unwrap());
+        assert_eq!(regex_cache.entries.len(), 2);
+        let before_cap = regex_cache.entries.capacity();
+        regex_cache.renew(&mut Excess::new(0));
+        assert_eq!(regex_cache.dict_id, 0);
+        assert_eq!(regex_cache.entries.capacity(), before_cap);
+        regex_cache.renew(&mut Excess::new(usize::MAX));
+        assert_eq!(regex_cache.entries.capacity(), 0);
+
+        // 2. DictBitCache::populate_from_bytes OOM leaves cache empty (neither old nor new dict ready).
+        let mut bit_cache = DictBitCache::new(alloc.clone());
+        bit_cache
+            .populate_from_bytes(&dict_small, false, &[1, 0])
+            .unwrap();
+        assert!(bit_cache.is_ready(&dict_small));
+        let big_flags = vec![1u8; 2048];
+        tas.set_mem_rss_limit(tas.rss_mem_used() + 32);
+        let err = bit_cache
+            .populate_from_bytes(&dict_big, false, &big_flags)
+            .unwrap_err();
+        assert!(err.is_out_of_memory());
+        assert!(!bit_cache.is_ready(&dict_small));
+        assert!(!bit_cache.is_ready(&dict_big));
+        assert_eq!(bit_cache.dict_id, 0);
+        tas.set_mem_rss_limit(1 << 24);
+        bit_cache
+            .populate_from_bytes(&dict_big, true, &big_flags)
+            .unwrap();
+        assert!(bit_cache.is_ready(&dict_big));
+
+        // 3. Mismatched dict_len in DictBitCache::lookup and DictLengthCache::lookup returns Invalid (no panic).
+        let mut failures = Failures::new(alloc.clone());
+        let mut out = OwnedVector::new(4, alloc.clone());
+        out.with_room(codes_small.len()).unwrap();
+        let cx = Cx {
+            ty: SqlType::BOOLEAN,
+            rows: codes_small.len(),
+            sel: Sel::All(codes_small.len()),
+            tier: Tier::detect(),
+            failures: &mut failures,
+            imms: &[],
+            texts: None,
+            services: Services::NONE,
+        };
+        let err = bit_cache
+            .lookup(&dict_small, 0, &cx, out.vector_mut())
+            .unwrap_err();
+        assert!(!err.is_out_of_memory());
+
+        let mut len_cache = DictLengthCache::new(alloc.clone());
+        assert!(len_cache.ensure_ready::<false>(&dict_small, 128).unwrap());
+        let err = len_cache
+            .lookup::<i32>(&dict_big, 0, &cx, out.vector_mut())
+            .unwrap_err();
+        assert!(!err.is_out_of_memory());
+        // Renew with Excess(0) keeps allocation; Excess(usize::MAX) drops it.
+        let len_cap = len_cache.lengths.capacity();
+        assert!(len_cache.renew(&mut Excess::new(0)));
+        assert_eq!(len_cache.lengths.capacity(), len_cap);
+        assert!(!len_cache.renew(&mut Excess::new(usize::MAX)));
+        assert_eq!(len_cache.lengths.capacity(), 0);
+        assert!(bit_cache.renew(&mut Excess::new(0)));
+        assert!(!bit_cache.renew(&mut Excess::new(usize::MAX)));
+    }
+
+    #[test]
+    fn dict_key_table_hostile_aux_size_oom_fallback_direct_sites_and_load_nulls() {
+        use crate::allocator::TestAllocatorState;
+        use crate::kernel::expr::errors::Failures;
+        use crate::kernel::expr::filter::Outcome;
+        use crate::kernel::expr::program::flags;
+        use crate::kernel::expr::services::Services;
+        use crate::kernel::expr::tests::{state_on, tiers, values, Writer};
+        use crate::kernel::expr::vector::OwnedVector;
+        use crate::kernel::lists::{Excess, Renew};
+
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+
+        let make_slices = |entries: &[Option<&[u8]>]| -> Vec<[u64; 2]> {
+            entries
+                .iter()
+                .map(|item| match item {
+                    None => [VARCHAR_NULL, 0],
+                    Some(bytes) => {
+                        let ascii = if bytes.is_ascii() { VARCHAR_ASCII } else { 0 };
+                        let header = ((bytes.len() as u64) << 4) | ascii;
+                        let addr = if bytes.is_empty() {
+                            0
+                        } else {
+                            bytes.as_ptr() as u64
+                        };
+                        [header, addr]
+                    }
+                })
+                .collect()
+        };
+
+        // 1. Standalone `.on_column` VARCHAR kernels stay out of `dict_sites`, while composite
+        // trees (`NOT (v LIKE '%a%')`, `upper(v)`) fuse into a `DictSite`.
+        let standalone_checks = |w: &Writer| {
+            let p =
+                crate::kernel::expr::program::Program::parse(&w.bytes(), alloc.clone()).unwrap();
+            assert!(
+                p.dict_sites().unwrap().is_empty(),
+                "standalone .on_column VARCHAR kernel should use its direct dict cache"
+            );
+        };
+        {
+            let mut w = Writer::default();
+            let c = w.column(0, SqlType::VARCHAR);
+            let pat = w.constant(
+                SqlType::STRING,
+                &crate::kernel::expr::tests::layouts::utf16("%a%"),
+            );
+            let r = w.call("LIKE", SqlType::BOOLEAN, &[c, pat]);
+            w.root(r);
+            standalone_checks(&w);
+        }
+        {
+            let mut w = Writer::default();
+            let c = w.column(0, SqlType::VARCHAR);
+            let pat = w.constant(SqlType::VARCHAR, b"alp");
+            let r = w.call("STARTS_WITH", SqlType::BOOLEAN, &[c, pat]);
+            w.root(r);
+            standalone_checks(&w);
+        }
+        {
+            let mut w = Writer::default();
+            let c = w.column(0, SqlType::VARCHAR);
+            let pat = w.constant(
+                SqlType::STRING,
+                &crate::kernel::expr::tests::layouts::utf16("^a.*$"),
+            );
+            let r = w.instr(
+                "MATCH",
+                0,
+                SqlType::BOOLEAN,
+                &[c, pat],
+                &[
+                    SqlType::VARCHAR.code() as i64,
+                    SqlType::STRING.code() as i64,
+                    0,
+                ],
+            );
+            w.root(r);
+            standalone_checks(&w);
+        }
+        {
+            let mut w = Writer::default();
+            let c = w.column(0, SqlType::VARCHAR);
+            let r = w.call("LENGTH_VARCHAR", SqlType::INT, &[c]);
+            w.root(r);
+            standalone_checks(&w);
+        }
+        {
+            let mut w = Writer::default();
+            let c = w.column(0, SqlType::VARCHAR);
+            let pat = w.constant(
+                SqlType::STRING,
+                &crate::kernel::expr::tests::layouts::utf16("%a%"),
+            );
+            let like = w.call("LIKE", SqlType::BOOLEAN, &[c, pat]);
+            let not_like = w.call("NOT", SqlType::BOOLEAN, &[like]);
+            w.root(not_like);
+            let p =
+                crate::kernel::expr::program::Program::parse(&w.bytes(), alloc.clone()).unwrap();
+            assert_eq!(p.dict_sites().unwrap().len(), 1);
+        }
+
+        // 2. Hostile `aux_size` growth with identical `(dict_id, aux)` must NOT panic, and
+        // `State::test_conjunct` after `State::evaluate` must not observe stale `dict_tables`.
+        let entries_4 = [
+            Some(b"alpha".as_slice()),
+            Some(b"beta"),
+            Some(b"gamma"),
+            Some(b"delta"),
+        ];
+        let aux_4 = make_slices(&entries_4);
+        let codes_2 = [0i32, 1, -1, 0, 1];
+        let codes_4 = [0i32, 1, 2, 3, -1];
+        let desc_small_aux = ColumnDesc {
+            layout: layout::DICT,
+            ty: SqlType::VARCHAR.code(),
+            data: codes_2.as_ptr() as u64,
+            data_size: (codes_2.len() * 4) as u64,
+            aux: aux_4.as_ptr() as u64,
+            aux_size: (2 * 16) as u64,
+            identity_step: 1,
+            symbols: 777,
+            ..ColumnDesc::default()
+        };
+        // Same `(dict_id=777, aux=aux_4.as_ptr())`, grown `aux_size = 4 * 16` referencing code 3.
+        let desc_grown_aux = ColumnDesc {
+            data: codes_4.as_ptr() as u64,
+            data_size: (codes_4.len() * 4) as u64,
+            aux_size: (4 * 16) as u64,
+            ..desc_small_aux
+        };
+
+        let mut w_comp = Writer::default();
+        let c = w_comp.column(0, SqlType::VARCHAR);
+        let pat = w_comp.constant(
+            SqlType::STRING,
+            &crate::kernel::expr::tests::layouts::utf16("%a%"),
+        );
+        let like = w_comp.call("LIKE", SqlType::BOOLEAN, &[c, pat]);
+        let not_like = w_comp.call("NOT", SqlType::BOOLEAN, &[like]);
+        w_comp.root(not_like);
+        for tier in tiers() {
+            let mut st = state_on(&w_comp, tier, &tas);
+            st.open().unwrap();
+            unsafe { st.evaluate(&[desc_small_aux], codes_2.len()) }.unwrap();
+            let o1 = values::<u8>(&st.outputs()[0], codes_2.len());
+            assert_eq!(o1, &[0, 0, 1, 0, 0]);
+            // Grown aux_size with identical (dict_id, aux) must rebuild cleanly and never panic.
+            unsafe { st.evaluate(&[desc_grown_aux], codes_4.len()) }.unwrap();
+            let o2 = values::<u8>(&st.outputs()[0], codes_4.len());
+            assert_eq!(o2, &[0, 0, 0, 0, 1]);
+            // `test_conjunct` immediately afterwards must deactivate stale dict_tables cleanly.
+            let plain_desc = ColumnDesc {
+                layout: layout::VARCHAR_SLICE,
+                ty: SqlType::VARCHAR.code(),
+                aux: aux_4.as_ptr() as u64,
+                aux_size: (aux_4.len() * 16) as u64,
+                identity_step: 1,
+                ..ColumnDesc::default()
+            };
+            let mut outcomes = [Outcome::Fails; 4];
+            let done = unsafe { st.test_conjunct(0, &[plain_desc], 4, 0, &mut outcomes) }.unwrap();
+            assert!(done);
+            assert_eq!(outcomes, [Outcome::Drops; 4]);
+        }
+
+        // 3. Optional `DictKeyTable` OOM mid-build releases partial memory and falls back cleanly
+        // to normal row evaluation without killing the query.
+        let oom_tas = TestAllocatorState::new();
+        let mut w_upper = Writer::default();
+        let c = w_upper.column(0, SqlType::VARCHAR);
+        let up = w_upper.call("UPPER", SqlType::STRING, &[c]);
+        w_upper.root(up);
+        let mut st_oom = state_on(&w_upper, crate::kernel::simd::Tier::detect(), &oom_tas);
+        st_oom.open().unwrap();
+        // Prime normal state buffers on a tiny 2-row plain slice batch first.
+        let small_prime = make_slices(&[Some(b"ab"), Some(b"cd")]);
+        let prime_desc = ColumnDesc {
+            layout: layout::VARCHAR_SLICE,
+            ty: SqlType::VARCHAR.code(),
+            aux: small_prime.as_ptr() as u64,
+            aux_size: (small_prime.len() * 16) as u64,
+            identity_step: 1,
+            ..ColumnDesc::default()
+        };
+        unsafe { st_oom.evaluate(&[prime_desc], 2) }.unwrap();
+        // Now present an eager 64-entry `layout::DICT` where each entry is 2 KiB UTF-8
+        // (4 KiB UTF-16 -> 256 KiB total), while the batch itself only reads 2 rows (8 KiB).
+        // Cap RSS headroom at 48 KiB so the optional `DictKeyTable` build OOMs mid-build,
+        // calls `give_up` freeing its partial arena, and normal 2-row evaluation succeeds!
+        let large_entries: Vec<Vec<u8>> =
+            (0..64).map(|i| vec![b'a' + (i % 26) as u8; 2048]).collect();
+        let large_refs: Vec<Option<&[u8]>> =
+            large_entries.iter().map(|v| Some(v.as_slice())).collect();
+        let large_aux = make_slices(&large_refs);
+        let two_codes = [0i32, 1];
+        let oom_dict_desc = ColumnDesc {
+            layout: layout::DICT,
+            ty: SqlType::VARCHAR.code(),
+            data: two_codes.as_ptr() as u64,
+            data_size: (two_codes.len() * 4) as u64,
+            aux: large_aux.as_ptr() as u64,
+            aux_size: (large_aux.len() * 16) as u64,
+            identity_step: 1,
+            symbols: 888,
+            ..ColumnDesc::default()
+        };
+        let head_rss = oom_tas.rss_mem_used();
+        oom_tas.set_mem_rss_limit(head_rss + 49_152);
+        unsafe { st_oom.evaluate(&[oom_dict_desc], two_codes.len()) }.unwrap();
+        assert!(st_oom.errors().is_empty());
+        let out_desc = &st_oom.outputs()[0];
+        assert_eq!(out_desc.rows, 2);
+        let offsets = unsafe { std::slice::from_raw_parts(out_desc.aux as *const i64, 2) };
+        for (row, &code) in two_codes.iter().enumerate() {
+            let off = offsets[row] as usize;
+            let len = unsafe { *((out_desc.data as *const u8).add(off) as *const i32) };
+            assert_eq!(len, 2048);
+            let units = unsafe {
+                std::slice::from_raw_parts(
+                    (out_desc.data as *const u8).add(off + 4) as *const u16,
+                    len as usize,
+                )
+            };
+            let expected_unit = (b'A' + (code % 26) as u8) as u16;
+            assert!(units.iter().all(|&u| u == expected_unit));
+        }
+
+        // 4. Direct `load_nulls` / `read_dict_nulls` tests: SIMD non-null aux, null-in-aux fallback,
+        // small selection fallback, and invalid dict code rejection.
+        let aux_no_null = make_slices(&[Some(b"a"), Some(b"b"), Some(b"c")]);
+        let aux_with_null = make_slices(&[Some(b"a"), None, Some(b"c")]);
+        let codes_128: Vec<i32> = (0..128)
+            .map(|i| if i % 5 == 0 { -1 } else { i % 3 })
+            .collect();
+        for tier in tiers() {
+            let mut failures = Failures::new(alloc.clone());
+            let mut out = OwnedVector::new(1, alloc.clone());
+            out.with_room(codes_128.len()).unwrap();
+            // 4a. SIMD path (`sel.len() == 128 >= 64`, `dict_len * 2 == 6 <= 128`, no aux NULLs).
+            let desc_simd = ColumnDesc {
+                layout: layout::DICT,
+                ty: SqlType::VARCHAR.code(),
+                data: codes_128.as_ptr() as u64,
+                data_size: (codes_128.len() * 4) as u64,
+                aux: aux_no_null.as_ptr() as u64,
+                aux_size: (aux_no_null.len() * 16) as u64,
+                identity_step: 1,
+                symbols: 901,
+                ..ColumnDesc::default()
+            };
+            let mut cx = Cx {
+                ty: SqlType::VARCHAR,
+                rows: codes_128.len(),
+                sel: Sel::All(codes_128.len()),
+                tier,
+                failures: &mut failures,
+                imms: &[],
+                texts: None,
+                services: Services::NONE,
+            };
+            unsafe { load_nulls(&desc_simd, 0, &mut cx, out.vector_mut()) }.unwrap();
+            let got = out.values::<i8>().unwrap();
+            for (row, &code) in codes_128.iter().enumerate() {
+                assert_eq!(
+                    got[row],
+                    if code == -1 { -1 } else { 0 },
+                    "simd null row {row}"
+                );
+            }
+            // 4b. Fallback path (`aux_with_null` has VARCHAR_NULL at code 1).
+            let desc_aux_null = ColumnDesc {
+                aux: aux_with_null.as_ptr() as u64,
+                aux_size: (aux_with_null.len() * 16) as u64,
+                symbols: 902,
+                ..desc_simd
+            };
+            unsafe { load_nulls(&desc_aux_null, 0, &mut cx, out.vector_mut()) }.unwrap();
+            let got = out.values::<i8>().unwrap();
+            for (row, &code) in codes_128.iter().enumerate() {
+                let is_null = code == -1 || code == 1;
+                assert_eq!(got[row], if is_null { -1 } else { 0 }, "aux null row {row}");
+            }
+            // 4c. Small selection (`sel.len() == 5 < 64` -> skips aux scan, uses fallback).
+            let small_sel = [0u32, 1, 2, 5, 10];
+            cx.sel = Sel::Rows(&small_sel);
+            unsafe { load_nulls(&desc_aux_null, 0, &mut cx, out.vector_mut()) }.unwrap();
+            let got = out.values::<i8>().unwrap();
+            for &row in &small_sel {
+                let code = codes_128[row as usize];
+                let is_null = code == -1 || code == 1;
+                assert_eq!(got[row as usize], if is_null { -1 } else { 0 });
+            }
+            // 4d. Invalid code rejected on both SIMD and fallback paths.
+            let mut bad_codes = codes_128.clone();
+            bad_codes[77] = 99;
+            let desc_bad = ColumnDesc {
+                data: bad_codes.as_ptr() as u64,
+                data_size: (bad_codes.len() * 4) as u64,
+                ..desc_simd
+            };
+            cx.sel = Sel::All(bad_codes.len());
+            assert!(unsafe { load_nulls(&desc_bad, 0, &mut cx, out.vector_mut()) }.is_err());
+        }
+
+        // 5. `Match::renew` preserves NULL-pattern semantics (`None` stays `None`) and reuses
+        // scratch cleanly across `State::renew` with `Excess(0)` and `Excess(usize::MAX)`.
+        let mut w_re = Writer::default();
+        let c1 = w_re.column(0, SqlType::VARCHAR);
+        let null_pat = w_re.instr("CONSTANT", flags::CONSTANT, SqlType::STRING, &[], &[0, -1]);
+        let r_null = w_re.instr(
+            "MATCH",
+            0,
+            SqlType::BOOLEAN,
+            &[c1, null_pat],
+            &[
+                SqlType::VARCHAR.code() as i64,
+                SqlType::STRING.code() as i64,
+                0,
+            ],
+        );
+        let c2 = w_re.column(0, SqlType::VARCHAR);
+        let pat = w_re.constant(
+            SqlType::STRING,
+            &crate::kernel::expr::tests::layouts::utf16("^a.*$"),
+        );
+        let r_real = w_re.instr(
+            "MATCH",
+            0,
+            SqlType::BOOLEAN,
+            &[c2, pat],
+            &[
+                SqlType::VARCHAR.code() as i64,
+                SqlType::STRING.code() as i64,
+                0,
+            ],
+        );
+        w_re.root(r_null);
+        w_re.root(r_real);
+        let mut st_re = state_on(&w_re, crate::kernel::simd::Tier::detect(), &tas);
+        st_re.open().unwrap();
+        let desc_re = ColumnDesc {
+            layout: layout::DICT,
+            ty: SqlType::VARCHAR.code(),
+            data: codes_4.as_ptr() as u64,
+            data_size: (codes_4.len() * 4) as u64,
+            aux: aux_4.as_ptr() as u64,
+            aux_size: (aux_4.len() * 16) as u64,
+            identity_step: 1,
+            symbols: 950,
+            ..ColumnDesc::default()
+        };
+        unsafe { st_re.evaluate(&[desc_re], codes_4.len()) }.unwrap();
+        assert_eq!(
+            values::<u8>(&st_re.outputs()[0], codes_4.len()),
+            &[0, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            values::<u8>(&st_re.outputs()[1], codes_4.len()),
+            &[1, 0, 0, 0, 0]
+        );
+        st_re.renew(&mut Excess::new(0));
+        st_re.open().unwrap();
+        unsafe { st_re.evaluate(&[desc_re], codes_4.len()) }.unwrap();
+        assert_eq!(
+            values::<u8>(&st_re.outputs()[0], codes_4.len()),
+            &[0, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            values::<u8>(&st_re.outputs()[1], codes_4.len()),
+            &[1, 0, 0, 0, 0]
+        );
+        st_re.renew(&mut Excess::new(usize::MAX));
+        st_re.open().unwrap();
+        unsafe { st_re.evaluate(&[desc_re], codes_4.len()) }.unwrap();
+        assert_eq!(
+            values::<u8>(&st_re.outputs()[0], codes_4.len()),
+            &[0, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            values::<u8>(&st_re.outputs()[1], codes_4.len()),
+            &[1, 0, 0, 0, 0]
+        );
     }
 }

@@ -26,18 +26,19 @@
 //! because it delegates comparison and bloom filter probing to
 //! `crate::parquet_read::row_groups::ParquetDecoder`.
 
+use std::ops::Range;
 use std::slice;
 
 use crate::parquet::error::{fmt_err, ParquetResult};
 use crate::parquet_metadata::reader::ParquetMetaReader;
 use crate::parquet_metadata::types::{decode_stat_sizes, StatFlags};
-use crate::parquet_read::row_groups::ParquetDecoder;
-use crate::parquet_read::{
-    ColumnFilterPacked, ColumnFilterValues, FILTER_OP_BETWEEN, FILTER_OP_EQ, FILTER_OP_GE,
-    FILTER_OP_GT, FILTER_OP_IS_NOT_NULL, FILTER_OP_IS_NULL, FILTER_OP_LE, FILTER_OP_LT,
+use crate::parquet_read::page_index::{
+    can_skip_by_stats, compute_rg_page_slices, parse_and_validate_column_index,
+    prune_row_group_pages_with_rf, slice_from_buffers, ColumnPagePruneContext, FilePageIndex,
+    RfPageFilterDesc, RowRangeResult, StatsInput,
 };
+use crate::parquet_read::{ColumnFilterPacked, FILTER_OP_EQ};
 use parquet2::schema::types::PhysicalType;
-use qdb_core::col_type::ColumnTypeTag;
 
 /// Row group filter pushdown using `_pm` metadata for both statistics and
 /// bloom filters. Bloom filter bitsets are stored inline in the `_pm`
@@ -60,6 +61,7 @@ pub fn can_skip_row_group(
 
     let rg_block = reader.row_group(row_group_index)?;
     let col_count = reader.column_count() as usize;
+    let written_by_qdb = reader.footer().feature_flags().is_written_by_questdb();
 
     for packed_filter in filters {
         let count = packed_filter.count();
@@ -91,34 +93,20 @@ pub fn can_skip_row_group(
         let num_values = Some(chunk.num_values as i64);
         let qdb_column_type = packed_filter.qdb_column_type();
 
-        if op == FILTER_OP_IS_NOT_NULL {
-            // See ParquetDecoder::is_null_free_type: a row group wholly inside a BYTE or SHORT
-            // column top reports every value null, but those rows decode to 0 and IS NOT NULL is a
-            // constant TRUE over them.
-            if !ParquetDecoder::is_null_free_type(qdb_column_type) {
-                if let (Some(nc), Some(nv)) = (null_count, num_values) {
-                    if nc == nv {
-                        return Ok(true);
-                    }
-                }
+        let col_desc = reader.column_descriptor(column_idx)?;
+        let Some(physical_type) =
+            decode_pm_physical_type(col_desc.physical_type, col_desc.fixed_byte_len)
+        else {
+            // Still honor IS NOT NULL all-null skipping even if physical type code is unrecognized.
+            if op == crate::parquet_read::FILTER_OP_IS_NOT_NULL
+                && !crate::parquet_read::row_groups::ParquetDecoder::is_null_free_type(
+                    qdb_column_type,
+                )
+                && matches!((null_count, num_values), (Some(nc), Some(nv)) if nc == nv)
+            {
+                return Ok(true);
             }
             continue;
-        }
-        if op == FILTER_OP_IS_NULL && null_count != Some(0) {
-            continue;
-        }
-
-        let col_desc = reader.column_descriptor(column_idx)?;
-        let physical_type = match col_desc.physical_type {
-            0 => PhysicalType::Boolean,
-            1 => PhysicalType::Int32,
-            2 => PhysicalType::Int64,
-            3 => PhysicalType::Int96,
-            4 => PhysicalType::Float,
-            5 => PhysicalType::Double,
-            6 => PhysicalType::ByteArray,
-            7 => PhysicalType::FixedLenByteArray(col_desc.fixed_byte_len as usize),
-            _ => continue,
         };
 
         // Inline stats hold parquet bytes verbatim at parquet physical type
@@ -197,155 +185,255 @@ pub fn can_skip_row_group(
             None
         };
 
-        let has_no_sql_nulls = ParquetDecoder::has_no_sql_nulls(
-            qdb_column_type,
-            &physical_type,
-            null_count,
-            min_bytes,
-            max_bytes,
-            reader.footer().feature_flags().is_written_by_questdb(),
-        );
-        if op == FILTER_OP_IS_NULL {
-            if has_no_sql_nulls {
-                return Ok(true);
-            }
-            continue;
-        }
-        if packed_filter.is_null_matching() && !has_no_sql_nulls {
-            continue;
-        }
-
-        let filter_desc = ColumnFilterValues {
-            count,
-            ptr: packed_filter.ptr,
-            buf_end: filter_buf_end,
-        };
-        let has_parquet_nulls = null_count.is_none_or(|c| c > 0);
-        let has_sql_nulls = !has_no_sql_nulls;
-        let col_type_tag = qdb_column_type & 0xFF;
-        let decimal_size = ParquetDecoder::decimal_filter_size(qdb_column_type);
-
-        // See ParquetDecoder::has_matchable_zero_nulls: a BYTE, SHORT or CHAR column top decodes
-        // back to a plain 0 that neither the statistics nor the bloom set record.
-        let has_implicit_zeros =
-            ParquetDecoder::has_matchable_zero_nulls(qdb_column_type, has_parquet_nulls);
-        let mut zero_widened_min = [0u8; 4];
-        let mut zero_widened_max = [0u8; 4];
-        let (min_bytes, max_bytes) = if has_implicit_zeros {
-            ParquetDecoder::widen_int32_stats_to_include_zero(
-                min_bytes,
-                max_bytes,
-                &mut zero_widened_min,
-                &mut zero_widened_max,
-            )
-        } else {
-            (min_bytes, max_bytes)
-        };
-
-        let is_ipv4 = col_type_tag == ColumnTypeTag::IPv4 as i32;
-        let is_date = col_type_tag == ColumnTypeTag::Date as i32;
-        let is_qdb_unsigned = is_ipv4 || col_type_tag == ColumnTypeTag::Char as i32;
-        // Skip min/max filtering for third-party unsigned types (not IPv4 or Char).
-        // QuestDB doesn't support unsigned integers, so filter values are signed
-        // but third-party Parquet statistics are unsigned - comparison would be incorrect.
-        let is_third_party_unsigned = !is_qdb_unsigned && col_desc.flags().is_unsigned_int();
-
-        match op {
-            FILTER_OP_EQ => {
-                // Bloom filter bitset lookup via footer feature section.
-                let bitset: &[u8] = if reader.has_bloom_filters() {
-                    if let Some(pos) = reader.bloom_filter_position(column_idx as u32) {
-                        if reader.has_bloom_filters_external() {
-                            // External mode: bitsets are in the parquet file, not
-                            // available from the _pm reader alone. Skip.
-                            &[]
-                        } else {
-                            let off = reader
-                                .bloom_filter_offset_in_pm(row_group_index, pos)
-                                .unwrap_or(0);
-                            if off > 0 && (off as usize) + 4 <= reader.data().len() {
-                                let bf_data = &reader.data()[off as usize..];
-                                let bf_len_raw =
-                                    i32::from_le_bytes(bf_data[..4].try_into().unwrap_or_default());
-                                // A split-block bloom filter is a whole number of 32-byte blocks,
-                                // and `is_in_set` indexes one whole block without bounds checks -
-                                // a shorter or unaligned bitset panics, which aborts the JVM
-                                // through JNI. parquet2's `read_from_slice_at_offset` rejects the
-                                // same lengths on the parquet-file path; a `_pm` sidecar reaches
-                                // the probe without passing through it, and its writer records
-                                // whatever length it was handed. Decline the bloom for this row
-                                // group instead: pruning is an optimisation, so dropping it only
-                                // costs a scan.
-                                match usize::try_from(bf_len_raw) {
-                                    Ok(bf_len) if bf_len >= 32 && bf_len.is_multiple_of(32) => {
-                                        bf_data.get(4..4 + bf_len).unwrap_or(&[])
-                                    }
-                                    _ => &[],
-                                }
-                            } else {
-                                &[]
+        let bloom_bitset: &[u8] = if op == FILTER_OP_EQ && reader.has_bloom_filters() {
+            if let Some(pos) = reader.bloom_filter_position(column_idx as u32) {
+                if reader.has_bloom_filters_external() {
+                    &[]
+                } else {
+                    let off = reader
+                        .bloom_filter_offset_in_pm(row_group_index, pos)
+                        .unwrap_or(0);
+                    if off > 0 && (off as usize) + 4 <= reader.data().len() {
+                        let bf_data = &reader.data()[off as usize..];
+                        let bf_len_raw =
+                            i32::from_le_bytes(bf_data[..4].try_into().unwrap_or_default());
+                        // Reject misaligned or short bitsets before `is_in_set` indexes a 32-byte block.
+                        match usize::try_from(bf_len_raw) {
+                            Ok(bf_len) if bf_len >= 32 && bf_len.is_multiple_of(32) => {
+                                bf_data.get(4..4 + bf_len).unwrap_or(&[])
                             }
+                            _ => &[],
                         }
                     } else {
                         &[]
                     }
-                } else {
-                    &[]
-                };
-                if !bitset.is_empty() {
-                    let all_absent = ParquetDecoder::all_values_absent_from_bloom(
-                        bitset,
-                        &physical_type,
-                        &filter_desc,
-                        has_sql_nulls,
-                        has_implicit_zeros,
-                        qdb_column_type,
-                    )?;
-                    if all_absent {
-                        return Ok(true);
-                    }
                 }
+            } else {
+                &[]
+            }
+        } else {
+            &[]
+        };
 
-                if !is_third_party_unsigned {
-                    if let (Some(min_b), Some(max_b)) = (min_bytes, max_bytes) {
-                        if ParquetDecoder::all_values_outside_min_max_with_stats(
-                            &physical_type,
-                            &filter_desc,
-                            has_sql_nulls,
-                            decimal_size,
-                            is_ipv4,
-                            is_date,
-                            Some(min_b),
-                            Some(max_b),
-                        )? {
-                            return Ok(true);
-                        }
-                    }
-                }
-            }
-            FILTER_OP_LT | FILTER_OP_LE | FILTER_OP_GT | FILTER_OP_GE | FILTER_OP_BETWEEN
-                if !is_third_party_unsigned =>
-            {
-                if let (Some(min_b), Some(max_b)) = (min_bytes, max_bytes) {
-                    if ParquetDecoder::value_outside_range(
-                        &physical_type,
-                        &filter_desc,
-                        decimal_size,
-                        is_ipv4,
-                        is_date,
-                        op,
-                        Some(min_b),
-                        Some(max_b),
-                    )? {
-                        return Ok(true);
-                    }
-                }
-            }
-            _ => {}
+        let stats = StatsInput {
+            physical_type: &physical_type,
+            qdb_column_type,
+            is_written_by_questdb: written_by_qdb,
+            is_unsigned_parquet_int: col_desc.flags().is_unsigned_int(),
+            null_count,
+            num_values,
+            is_all_null_page: false,
+            min_bytes,
+            max_bytes,
+            bloom_bitset,
+        };
+        if can_skip_by_stats(packed_filter, filter_buf_end, &stats)? {
+            return Ok(true);
         }
     }
 
     Ok(false)
+}
+
+#[inline]
+pub(crate) fn decode_pm_physical_type(code: u8, fixed_byte_len: i32) -> Option<PhysicalType> {
+    match code {
+        0 => Some(PhysicalType::Boolean),
+        1 => Some(PhysicalType::Int32),
+        2 => Some(PhysicalType::Int64),
+        3 => Some(PhysicalType::Int96),
+        4 => Some(PhysicalType::Float),
+        5 => Some(PhysicalType::Double),
+        6 => Some(PhysicalType::ByteArray),
+        7 if fixed_byte_len >= 0 => Some(PhysicalType::FixedLenByteArray(fixed_byte_len as usize)),
+        _ => None,
+    }
+}
+
+/// Evaluates page-level `ColumnIndex` + `OffsetIndex` pruning for a `_pm`-backed row group using
+/// both static `filters` and dynamic [`RfPageFilterDesc`] runtime filters, recording per-RF
+/// `(pruned_pages, total_pages)` in `out_rf_page_stats`.
+#[allow(clippy::too_many_arguments)]
+pub fn prune_row_group_pages_in_meta_with_rf(
+    reader: &ParquetMetaReader<'_>,
+    page_index: &FilePageIndex,
+    row_group_index: usize,
+    file_size: u64,
+    buffers: &[(u64, &[u8])],
+    filters: &[ColumnFilterPacked],
+    filter_buf_end: u64,
+    rf_filters: &[RfPageFilterDesc],
+    out_rf_page_stats: &mut [i64],
+) -> ParquetResult<RowRangeResult> {
+    out_rf_page_stats.fill(0);
+    if row_group_index >= reader.row_group_count() as usize {
+        return Err(fmt_err!(
+            InvalidType,
+            "row group index {} out of range [0,{})",
+            row_group_index,
+            reader.row_group_count()
+        ));
+    }
+    let rg_block = reader.row_group(row_group_index)?;
+    let rg_row_count = rg_block.num_rows() as usize;
+    if rg_row_count == 0 {
+        return Ok(RowRangeResult::Empty);
+    }
+    if (filters.is_empty() && rf_filters.is_empty())
+        || !page_index.directory().has_any_column_index()
+        || !page_index.directory().has_any_offset_index()
+    {
+        return Ok(RowRangeResult::All);
+    }
+    let col_count = reader.column_count() as usize;
+    let written_by_qdb = reader.footer().feature_flags().is_written_by_questdb();
+
+    prune_row_group_pages_with_rf(
+        rg_row_count,
+        filters,
+        filter_buf_end,
+        rf_filters,
+        out_rf_page_stats,
+        |col_idx| {
+            if col_idx >= col_count {
+                return None;
+            }
+            let col_desc = reader.column_descriptor(col_idx).ok()?;
+            let physical_type =
+                decode_pm_physical_type(col_desc.physical_type, col_desc.fixed_byte_len)?;
+            let loc = page_index.directory().get(row_group_index, col_idx)?;
+            let ci_range = loc.column_index_range(file_size)?;
+            let ci_bytes = slice_from_buffers(buffers, ci_range)?;
+            let offset_index = match page_index.get_cached_offset_index(row_group_index, col_idx) {
+                Some(oi) => oi,
+                None => {
+                    let chunk = rg_block.column_chunk(col_idx).ok()?;
+                    page_index.load_offset_indexes_from_buffers(
+                        row_group_index,
+                        &[col_idx],
+                        file_size,
+                        rg_row_count,
+                        buffers,
+                        |_| Some((chunk.byte_range_start, chunk.total_compressed)),
+                    );
+                    page_index.get_cached_offset_index(row_group_index, col_idx)?
+                }
+            };
+            let column_index = parse_and_validate_column_index(ci_bytes, offset_index.pages.len())?;
+            Some(ColumnPagePruneContext {
+                physical_type,
+                is_written_by_questdb: written_by_qdb,
+                is_unsigned_parquet_int: col_desc.flags().is_unsigned_int(),
+                is_flat: col_desc.max_rep_level == 0,
+                offset_index,
+                column_index,
+            })
+        },
+    )
+}
+
+/// Computes page-boundary-aligned intra-row-group slices over `[row_lo, row_hi)` of a `_pm`
+/// row group, choosing the projected column with the largest compressed byte size that carries
+/// a valid `OffsetIndex` (falling back to the designated timestamp or first column with one).
+///
+/// Works in both `mmap` mode (`file_data = Some(slice)`) and explicit `io`/`direct_io` mode
+/// (`file_data = None`, using `OffsetIndex`es already pre-loaded into `page_index`).
+#[allow(clippy::too_many_arguments)]
+pub fn compute_rg_page_slices_in_meta(
+    reader: &ParquetMetaReader<'_>,
+    page_index: &FilePageIndex,
+    row_group_index: usize,
+    file_size: u64,
+    file_data: Option<&[u8]>,
+    projected_cols: &[i32],
+    row_lo: usize,
+    row_hi: usize,
+    target_slices: usize,
+    min_slice_rows: usize,
+    out: &mut Vec<Range<usize>>,
+) -> ParquetResult<()> {
+    out.clear();
+    if row_group_index >= reader.row_group_count() as usize {
+        return Err(fmt_err!(
+            InvalidType,
+            "row group index {} out of range [0,{})",
+            row_group_index,
+            reader.row_group_count()
+        ));
+    }
+    if row_lo >= row_hi {
+        return Ok(());
+    }
+    let rg_block = reader.row_group(row_group_index)?;
+    let rg_row_count = rg_block.num_rows() as usize;
+    let col_count = reader.column_count() as usize;
+
+    let mut best_col: Option<(usize, u64)> = None;
+    let try_col = |col_idx: usize, best: &mut Option<(usize, u64)>| {
+        if col_idx >= col_count {
+            return;
+        }
+        let has_oi = if file_data.is_some() {
+            page_index
+                .directory()
+                .get(row_group_index, col_idx)
+                .and_then(|l| l.offset_index_range(file_size))
+                .is_some()
+        } else {
+            page_index
+                .get_cached_offset_index(row_group_index, col_idx)
+                .is_some()
+        };
+        if !has_oi {
+            return;
+        }
+        let Ok(chunk) = rg_block.column_chunk(col_idx) else {
+            return;
+        };
+        if best.is_none_or(|(_, best_sz)| chunk.total_compressed > best_sz) {
+            *best = Some((col_idx, chunk.total_compressed));
+        }
+    };
+
+    for &c in projected_cols {
+        if let Ok(col_idx) = usize::try_from(c) {
+            try_col(col_idx, &mut best_col);
+        }
+    }
+    if best_col.is_none() {
+        if let Some(ts) = reader.designated_timestamp() {
+            try_col(ts as usize, &mut best_col);
+        }
+    }
+    if best_col.is_none() {
+        for col_idx in 0..col_count {
+            try_col(col_idx, &mut best_col);
+        }
+    }
+
+    if let Some((col_idx, _)) = best_col {
+        let oi = match file_data {
+            Some(data) => {
+                let chunk = rg_block.column_chunk(col_idx)?;
+                page_index.get_or_load_offset_index_from_file(
+                    row_group_index,
+                    col_idx,
+                    data,
+                    chunk.byte_range_start,
+                    chunk.total_compressed,
+                    rg_row_count,
+                )
+            }
+            None => page_index.get_cached_offset_index(row_group_index, col_idx),
+        };
+        if let Some(oi) = oi {
+            compute_rg_page_slices(row_lo, row_hi, target_slices, min_slice_rows, &oi, out);
+            return Ok(());
+        }
+    }
+
+    out.push(row_lo..row_hi);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -355,8 +443,11 @@ mod tests {
     use crate::parquet_metadata::row_group::RowGroupBlockBuilder;
     use crate::parquet_metadata::types::{encode_stat_sizes, Codec, ColumnFlags, FieldRepetition};
     use crate::parquet_metadata::writer::ParquetMetaWriter;
-    use crate::parquet_read::FILTER_OP_NULL_MATCHING_FLAG;
-    use qdb_core::col_type::ColumnType;
+    use crate::parquet_read::{
+        ParquetDecoder, FILTER_OP_BETWEEN, FILTER_OP_GE, FILTER_OP_GT, FILTER_OP_IS_NOT_NULL,
+        FILTER_OP_IS_NULL, FILTER_OP_LE, FILTER_OP_LT, FILTER_OP_NULL_MATCHING_FLAG,
+    };
+    use qdb_core::col_type::{ColumnType, ColumnTypeTag};
 
     /// Physical type ordinal for Int32 in the `_pm` format.
     const PHYS_INT32: u8 = 1;

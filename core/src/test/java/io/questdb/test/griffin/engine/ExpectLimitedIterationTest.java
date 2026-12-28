@@ -35,6 +35,7 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.VirtualRecordNoRowid;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.LimitBounds;
 import io.questdb.griffin.engine.LimitRecordCursorFactory;
@@ -62,7 +63,8 @@ public class ExpectLimitedIterationTest extends AbstractCairoTest {
 
     @Test
     public void testAsOfJoinPassesCallToMaster() throws Exception {
-        assertMemoryLeak(() -> {
+        // AsOfJoinNoKeyFastRecordCursorFactory requires a legacy slave supporting TimeFrameCursor.
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             execute("CREATE TABLE q (v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             final GenericRecordMetadata masterMetadata = new GenericRecordMetadata();
             masterMetadata.add(new TableColumnMetadata("ts", ColumnType.TIMESTAMP));
@@ -78,7 +80,7 @@ public class ExpectLimitedIterationTest extends AbstractCairoTest {
                     Assert.assertEquals(1, master.cursor.callCount);
                 }
             }
-        });
+        }));
     }
 
     @Test

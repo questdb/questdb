@@ -47,7 +47,7 @@ import io.questdb.griffin.batch.BatchSource;
 import io.questdb.griffin.batch.BatchSourceProvider;
 import io.questdb.griffin.batch.BatchView;
 import io.questdb.griffin.batch.ColumnBuffer;
-import io.questdb.griffin.batch.ExplainNode;
+import io.questdb.griffin.batch.plan.ExplainNode;
 import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.griffin.engine.functions.table.TableFunctionArguments;
 import io.questdb.mp.continuation.FiberWaitCoordinator;

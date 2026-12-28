@@ -31,6 +31,7 @@ import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.sql.TableMetadata;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.std.datetime.Clock;
 import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.datetime.microtime.MicrosFormatUtils;
@@ -147,6 +148,7 @@ public class StaleParquetColumnTopCompactionTest extends AbstractCairoTest {
             assertQuery("select ts, x, v, s from compacted_absent where s = 'a'")
                     .timestamp("ts")
                     .withPlanContaining("Index forward scan on: s")
+                    .withBatchPlanContaining("Index Scan", "keys: s = 'a'")
                     .returns(ROW_A);
         });
     }
@@ -223,16 +225,19 @@ public class StaleParquetColumnTopCompactionTest extends AbstractCairoTest {
             assertQuery("select ts, x, v from t where b = 'a'")
                     .timestamp("ts")
                     .withPlanContaining("Index forward scan on: b")
+                    .withBatchPlanContaining("Index Scan", "keys: b = 'a'")
                     .returns(expected);
             assertQuery("select ts, x, v from t where p = 'a'")
                     .timestamp("ts")
                     .withPlanContaining("Index forward scan on: p")
+                    .withBatchPlanContaining("Index Scan", "keys: p = 'a'")
                     .returns(expected);
             assertQuery("select ts, v from t where c = 'a'")
                     .timestamp("ts")
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("CoveringIndex on: c")
+                    .withBatchPlanContaining("Index Scan", "keys: c = 'a'", "covering index: c")
                     .returns("""
                             ts\tv
                             2024-01-02T08:00:00.000000Z\t7
@@ -240,6 +245,7 @@ public class StaleParquetColumnTopCompactionTest extends AbstractCairoTest {
                             """);
             assertQuery("select count() from t where b is null")
                     .withPlanContaining("Index forward scan on: b")
+                    .withBatchPlanContaining("Group By", "Frame Scan", "filter: b = null", "selectivity:")
                     .expectSize()
                     .noRandomAccess()
                     .returns("count\n25\n");
@@ -391,10 +397,21 @@ public class StaleParquetColumnTopCompactionTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             loadFixture(fixture);
 
-            assertQuery(indexQuery)
-                    .noLeakCheck()
-                    .assertsPlanContaining(covering ? "CoveringIndex on: s" : "Index forward scan on: s");
-            assertExceptionNoLeakCheck(indexQuery, -1, staleIndexError(table, staleColumn), sqlExecutionContext);
+            final String expectedError = staleIndexError(table, staleColumn);
+            if (covering) {
+                assertQuery(indexQuery)
+                        .noLeakCheck()
+                        .withBatchPlanContaining("Index Scan", "covering index: s")
+                        .assertsPlanContaining("CoveringIndex on: s");
+            } else if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                // BATCH EXPLAIN samples adaptive index selectivity and validates the stale parquet index immediately.
+                assertExceptionNoLeakCheck("EXPLAIN " + indexQuery, -1, expectedError, sqlExecutionContext);
+            } else {
+                assertQuery(indexQuery)
+                        .noLeakCheck()
+                        .assertsPlanContaining("Index forward scan on: s");
+            }
+            assertExceptionNoLeakCheck(indexQuery, -1, expectedError, sqlExecutionContext);
             // the data is intact: a scan sees the merged row
             assertQuery("select ts, x, v, s from " + table + " where ts in '2024-01-01T05:05'")
                     .timestamp("ts")

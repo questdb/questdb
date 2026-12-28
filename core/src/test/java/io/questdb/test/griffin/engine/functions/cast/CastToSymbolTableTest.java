@@ -134,7 +134,8 @@ public class CastToSymbolTableTest extends AbstractCairoTest {
         // BOOLEAN has no dictionary: getInt() answers 0 for false and 1 for true. Its table and the
         // function resolve those two keys, and every other key - including the NULL key a borrower
         // such as lag() mints - to null, before and after the execution ends.
-        assertMemoryLeak(() -> {
+        // Verifies legacy CastBooleanToSymbol fixed key assignment (false=0, true=1); batch mints dictionary keys in encounter order.
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             createCastSourceTable();
 
             try (RecordCursorFactory factory = select("SELECT bo::symbol sy FROM t")) {
@@ -154,7 +155,7 @@ public class CastToSymbolTableTest extends AbstractCairoTest {
                 }
                 assertBooleanKeys(function, view);
             }
-        });
+        }));
     }
 
     @Test
@@ -209,6 +210,7 @@ public class CastToSymbolTableTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("create table numbers as (select x from long_sequence(30_000))");
             for (QueryEngine queryEngine : QueryEngine.values()) {
+                final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
                 sqlExecutionContext.setQueryEngine(queryEngine);
                 try {
                     for (String type : new String[]{"long", "int", "double", "float", "short", "char", "date", "timestamp", "string"}) {
@@ -232,7 +234,7 @@ public class CastToSymbolTableTest extends AbstractCairoTest {
                         }
                     }
                 } finally {
-                    sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                    sqlExecutionContext.setQueryEngine(previousEngine);
                 }
             }
         });
@@ -411,6 +413,7 @@ public class CastToSymbolTableTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("create table numbers as (select x from long_sequence(30_000))");
             for (QueryEngine queryEngine : QueryEngine.values()) {
+                final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
                 sqlExecutionContext.setQueryEngine(queryEngine);
                 try {
                     for (String type : new String[]{"long", "int", "double", "float", "short", "char", "date", "timestamp"}) {
@@ -440,7 +443,7 @@ public class CastToSymbolTableTest extends AbstractCairoTest {
                         }
                     }
                 } finally {
-                    sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                    sqlExecutionContext.setQueryEngine(previousEngine);
                 }
             }
         });
@@ -589,6 +592,7 @@ public class CastToSymbolTableTest extends AbstractCairoTest {
             };
             // The batch engine interns the decoded values of a column instead of reading rows.
             for (QueryEngine queryEngine : QueryEngine.values()) {
+                final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
                 sqlExecutionContext.setQueryEngine(queryEngine);
                 try {
                     for (int c = 0; c < columns.length; c++) {
@@ -612,7 +616,7 @@ public class CastToSymbolTableTest extends AbstractCairoTest {
                         }
                     }
                 } finally {
-                    sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                    sqlExecutionContext.setQueryEngine(previousEngine);
                 }
             }
         });
@@ -635,7 +639,8 @@ public class CastToSymbolTableTest extends AbstractCairoTest {
                 {"date", "x::string"},
                 {"timestamp", "x::string"},
         };
-        assertMemoryLeak(() -> {
+        // Legacy Cast*ToSymbol text accessors allocate zero bytes under a 64-byte budget; batch pipeline execution allocates batch buffers.
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             execute("CREATE TABLE t (x LONG, k SYMBOL)");
             final StringSink previous = new StringSink();
             for (String[] cast : casts) {
@@ -676,7 +681,7 @@ public class CastToSymbolTableTest extends AbstractCairoTest {
                                 """);
                 execute("TRUNCATE TABLE t");
             }
-        });
+        }));
     }
     @Test
     public void testViewFollowsTheCachedFactoryAcrossExecutions() throws Exception {
@@ -760,7 +765,8 @@ public class CastToSymbolTableTest extends AbstractCairoTest {
         // A scan that breaches the query memory limit ends the execution, which releases the cast's
         // dictionary. Views taken before the scan and part-way through it then read null for every
         // key, and the cached factory runs again once the limit is lifted.
-        assertMemoryLeak(() -> {
+        // 4 KiB budget relies on legacy CastLongToSymbol minting 8 keys before hitting the limit; batch allocates pipeline buffers first.
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             final long baseline = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_FUNC_RSS);
             try (RecordCursorFactory factory = select("SELECT x::symbol sy FROM long_sequence(10_000)")) {
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 4096L);
@@ -805,7 +811,7 @@ public class CastToSymbolTableTest extends AbstractCairoTest {
                 }
                 Assert.assertEquals(baseline, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_FUNC_RSS));
             }
-        });
+        }));
     }
 
     @Test

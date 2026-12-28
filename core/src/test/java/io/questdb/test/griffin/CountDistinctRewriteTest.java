@@ -49,9 +49,24 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
             final ObjList<String> notNull = new ObjList<>("i!=null", "l!=null", "d is not null", "s is not null", "v is not null", "ip!='null'");
             for (int i = 0, n = columns.size(); i < n; i++) {
                 final String column = columns.getQuick(i);
-                assertCountDistinct("SELECT count_distinct(" + column + ") c FROM cd_types", "c\n2\n", countPlan(column, notNull.getQuick(i)));
-                assertCountDistinct("SELECT count(DISTINCT " + column + ") c FROM cd_types WHERE i<0", "c\n0\n", countPlan(column, "(i<0 and " + notNull.getQuick(i) + ")"));
-                assertCountDistinct("SELECT count_distinct(" + column + ") c FROM cd_types WHERE i=null", "c\n0\n", countPlan(column, "(i=null and " + notNull.getQuick(i) + ")"));
+                assertCountDistinct(
+                        "SELECT count_distinct(" + column + ") c FROM cd_types",
+                        "c\n2\n",
+                        countPlan(column, notNull.getQuick(i)),
+                        countBatchPlan(column, "null != " + column)
+                );
+                assertCountDistinct(
+                        "SELECT count(DISTINCT " + column + ") c FROM cd_types WHERE i<0",
+                        "c\n0\n",
+                        countPlan(column, "(i<0 and " + notNull.getQuick(i) + ")"),
+                        countBatchPlan(column, "i < 0 AND null != " + column)
+                );
+                assertCountDistinct(
+                        "SELECT count_distinct(" + column + ") c FROM cd_types WHERE i=null",
+                        "c\n0\n",
+                        countPlan(column, "(i=null and " + notNull.getQuick(i) + ")"),
+                        countBatchPlan(column, "i IS NULL AND null != " + column)
+                );
             }
         });
     }
@@ -61,6 +76,20 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE cd_expr (x LONG,s STRING,substring STRING)");
             execute("INSERT INTO cd_expr VALUES (1,'ab','present'),(1,'ac','present'),(2,'bc',null),(null,null,null)");
+            final String exprGtZeroBatchPlan = """
+                    -------------------------------------------
+                    | Id | Operation      | Table   | Workers |
+                    -------------------------------------------
+                    |  0 | Group By       |         |       1 |
+                    |  1 | └─Group By     |         |       1 |
+                    |* 2 |   └─Table Scan | cd_expr |       1 |
+                    -------------------------------------------
+
+                      0 - values: [count() AS c]
+                      1 - keys: [x + 1 AS column]
+                          values: []
+                      2 - filter: x > 0 AND null != x + 1
+                    """;
             assertCountDistinct("SELECT count_distinct(x+1) c FROM cd_expr WHERE x>0", "c\n2\n", """
                     Count
                         Async Group By workers: 1
@@ -70,7 +99,7 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                             PageFrame
                                 Row forward scan
                                 Frame forward scan on: cd_expr
-                    """);
+                    """, exprGtZeroBatchPlan);
             assertCountDistinct("SELECT count_distinct(x+1) c FROM cd_expr WHERE x>0 ORDER BY 1", "c\n2\n", """
                     Count
                         Async Group By workers: 1
@@ -80,7 +109,7 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                             PageFrame
                                 Row forward scan
                                 Frame forward scan on: cd_expr
-                    """);
+                    """, exprGtZeroBatchPlan);
             assertCountDistinct("SELECT count_distinct(x+1) c FROM cd_expr WHERE x>0 ORDER BY c DESC LIMIT 1", "c\n2\n", """
                     Limit value: 1 skip-rows: 0 take-rows: 1
                         Count
@@ -91,6 +120,21 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                                 PageFrame
                                     Row forward scan
                                     Frame forward scan on: cd_expr
+                    """, """
+                    ---------------------------------------------
+                    | Id | Operation        | Table   | Workers |
+                    ---------------------------------------------
+                    |  0 | Limit            |         |       1 |
+                    |  1 | └─Group By       |         |       1 |
+                    |  2 |   └─Group By     |         |       1 |
+                    |* 3 |     └─Table Scan | cd_expr |       1 |
+                    ---------------------------------------------
+
+                      0 - limit: 1
+                      1 - values: [count() AS c]
+                      2 - keys: [x + 1 AS column]
+                          values: []
+                      3 - filter: x > 0 AND null != x + 1
                     """);
             assertCountDistinct("SELECT count_distinct(substring(s,1,1)) c FROM cd_expr", "c\n2\n", """
                     Count
@@ -101,6 +145,19 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                             PageFrame
                                 Row forward scan
                                 Frame forward scan on: cd_expr
+                    """, """
+                    -------------------------------------------
+                    | Id | Operation      | Table   | Workers |
+                    -------------------------------------------
+                    |  0 | Group By       |         |       1 |
+                    |  1 | └─Group By     |         |       1 |
+                    |* 2 |   └─Table Scan | cd_expr |       1 |
+                    -------------------------------------------
+
+                      0 - values: [count() AS c]
+                      1 - keys: [substring(s, 1, 1)]
+                          values: []
+                      2 - filter: null != substring(s, 1, 1)
                     """);
             assertCountDistinct("SELECT count_distinct(x) c FROM cd_expr ORDER BY count_distinct(x)", "c\n2\n", """
                     Count
@@ -110,6 +167,19 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                             PageFrame
                                 Row forward scan
                                 Frame forward scan on: cd_expr
+                    """, """
+                    -------------------------------------------
+                    | Id | Operation      | Table   | Workers |
+                    -------------------------------------------
+                    |  0 | Group By       |         |       1 |
+                    |  1 | └─Group By     |         |       1 |
+                    |* 2 |   └─Table Scan | cd_expr |       1 |
+                    -------------------------------------------
+
+                      0 - values: [count() AS c]
+                      1 - keys: [x]
+                          values: []
+                      2 - filter: null != x
                     """);
             assertCountDistinct("SELECT count_distinct(x)+1 c FROM cd_expr", "c\n3\n", """
                     VirtualRecord
@@ -121,6 +191,21 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                                 PageFrame
                                     Row forward scan
                                     Frame forward scan on: cd_expr
+                    """, """
+                    ---------------------------------------------
+                    | Id | Operation        | Table   | Workers |
+                    ---------------------------------------------
+                    |  0 | Projection       |         |       1 |
+                    |  1 | └─Group By       |         |       1 |
+                    |  2 |   └─Group By     |         |       1 |
+                    |* 3 |     └─Table Scan | cd_expr |       1 |
+                    ---------------------------------------------
+
+                      0 - columns: [count_distinct + 1 AS c]
+                      1 - values: [count() AS count_distinct]
+                      2 - keys: [x]
+                          values: []
+                      3 - filter: null != x
                     """);
             assertCountDistinct("SELECT count_distinct(x) c,42 k FROM cd_expr", "c\tk\n2\t42\n", """
                     VirtualRecord
@@ -132,6 +217,21 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                                 PageFrame
                                     Row forward scan
                                     Frame forward scan on: cd_expr
+                    """, """
+                    ---------------------------------------------
+                    | Id | Operation        | Table   | Workers |
+                    ---------------------------------------------
+                    |  0 | Projection       |         |       1 |
+                    |  1 | └─Group By       |         |       1 |
+                    |  2 |   └─Group By     |         |       1 |
+                    |* 3 |     └─Table Scan | cd_expr |       1 |
+                    ---------------------------------------------
+
+                      0 - columns: [c, 42 AS k]
+                      1 - values: [count() AS c]
+                      2 - keys: [x]
+                          values: []
+                      3 - filter: null != x
                     """);
             assertCountDistinct("SELECT count_distinct(x) a,count_distinct(x) b FROM cd_expr ORDER BY 2", "a\tb\n2\t2\n", """
                     SelectedRecord
@@ -142,6 +242,21 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                                 PageFrame
                                     Row forward scan
                                     Frame forward scan on: cd_expr
+                    """, """
+                    ---------------------------------------------
+                    | Id | Operation        | Table   | Workers |
+                    ---------------------------------------------
+                    |  0 | Projection       |         |       1 |
+                    |  1 | └─Group By       |         |       1 |
+                    |  2 |   └─Group By     |         |       1 |
+                    |* 3 |     └─Table Scan | cd_expr |       1 |
+                    ---------------------------------------------
+
+                      0 - columns: [a, a AS b]
+                      1 - values: [count() AS a]
+                      2 - keys: [x]
+                          values: []
+                      3 - filter: null != x
                     """);
             assertCountDistinct("SELECT count_distinct(substring(s,1,1)) c FROM cd_expr WHERE substring!=null", "c\n1\n", """
                     Count
@@ -152,6 +267,19 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                             PageFrame
                                 Row forward scan
                                 Frame forward scan on: cd_expr
+                    """, """
+                    -------------------------------------------
+                    | Id | Operation      | Table   | Workers |
+                    -------------------------------------------
+                    |  0 | Group By       |         |       1 |
+                    |  1 | └─Group By     |         |       1 |
+                    |* 2 |   └─Table Scan | cd_expr |       1 |
+                    -------------------------------------------
+
+                      0 - values: [count() AS c]
+                      1 - keys: [substring(s, 1, 1)]
+                          values: []
+                      2 - filter: substring IS NOT NULL AND null != substring(s, 1, 1)
                     """);
             assertCountDistinct("SELECT count_distinct('M'::CHAR) a0 FROM cd_expr ORDER BY 1", "a0\n1\n", """
                     Count
@@ -162,12 +290,38 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                             PageFrame
                                 Row forward scan
                                 Frame forward scan on: cd_expr
+                    """, """
+                    ---------------------------------------------
+                    | Id | Operation        | Table   | Workers |
+                    ---------------------------------------------
+                    |  0 | Group By         |         |       1 |
+                    |  1 | └─Group By       |         |       1 |
+                    |* 2 |   └─Filter       |         |       1 |
+                    |  3 |     └─Table Scan | cd_expr |       1 |
+                    ---------------------------------------------
+
+                      0 - values: [count() AS a0]
+                      1 - keys: ['M' AS cast]
+                          values: []
+                      2 - filter: true
                     """);
             assertCountDistinct("SELECT count_distinct(null::LONG) a0 FROM cd_expr ORDER BY 1", "a0\n0\n", """
                     Count
                         GroupBy vectorized: false
                           keys: [cast]
                             Empty table
+                    """, """
+                    -------------------------------------------
+                    | Id | Operation      | Table   | Workers |
+                    -------------------------------------------
+                    |  0 | Group By       |         |       1 |
+                    |  1 | └─Group By     |         |       1 |
+                    |  2 |   └─Empty Scan | cd_expr |       1 |
+                    -------------------------------------------
+
+                      0 - values: [count() AS a0]
+                      1 - keys: [null AS cast]
+                          values: []
                     """);
         });
     }
@@ -185,6 +339,15 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                         PageFrame
                             Row forward scan
                             Frame forward scan on: cd_a
+                    """, """
+                    ---------------------------------------
+                    | Id | Operation    | Table | Workers |
+                    ---------------------------------------
+                    |  0 | Group By     |       |       1 |
+                    |  1 | └─Table Scan | cd_a  |       1 |
+                    ---------------------------------------
+
+                      0 - values: [count_distinct(s) AS c]
                     """);
             assertCountDistinct("SELECT count_distinct(10) c FROM cd_a", "c\n1\n", """
                     Async Group By workers: 1
@@ -194,6 +357,15 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                         PageFrame
                             Row forward scan
                             Frame forward scan on: cd_a
+                    """, """
+                    ---------------------------------------
+                    | Id | Operation    | Table | Workers |
+                    ---------------------------------------
+                    |  0 | Group By     |       |       1 |
+                    |  1 | └─Table Scan | cd_a  |       1 |
+                    ---------------------------------------
+
+                      0 - values: [count_distinct(10) AS c]
                     """);
             assertCountDistinct("SELECT count_distinct(x) a,count_distinct(s) b FROM cd_a", "a\tb\n2\t2\n", """
                     Async Group By workers: 1
@@ -203,6 +375,15 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                         PageFrame
                             Row forward scan
                             Frame forward scan on: cd_a
+                    """, """
+                    ---------------------------------------
+                    | Id | Operation    | Table | Workers |
+                    ---------------------------------------
+                    |  0 | Group By     |       |       1 |
+                    |  1 | └─Table Scan | cd_a  |       1 |
+                    ---------------------------------------
+
+                      0 - values: [count_distinct(x) AS a, count_distinct(s) AS b]
                     """);
             assertCountDistinct("SELECT s,count_distinct(x) c FROM cd_a GROUP BY s ORDER BY s", """
                     s	c
@@ -219,6 +400,18 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                             PageFrame
                                 Row forward scan
                                 Frame forward scan on: cd_a
+                    """, """
+                    -----------------------------------------
+                    | Id | Operation      | Table | Workers |
+                    -----------------------------------------
+                    |  0 | Sort           |       |       1 |
+                    |  1 | └─Group By     |       |       1 |
+                    |  2 |   └─Table Scan | cd_a  |       1 |
+                    -----------------------------------------
+
+                      0 - keys: [s]
+                      1 - keys: [s]
+                          values: [count_distinct(x) AS c]
                     """);
             assertCountDistinct("SELECT count_distinct(x) c FROM (SELECT x FROM cd_a LIMIT 2)", "c\n1\n", """
                     GroupBy vectorized: false
@@ -227,6 +420,17 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                             PageFrame
                                 Row forward scan
                                 Frame forward scan on: cd_a
+                    """, """
+                    -----------------------------------------
+                    | Id | Operation      | Table | Workers |
+                    -----------------------------------------
+                    |  0 | Group By       |       |       1 |
+                    |  1 | └─Limit        |       |       1 |
+                    |  2 |   └─Table Scan | cd_a  |       1 |
+                    -----------------------------------------
+
+                      0 - values: [count_distinct(x) AS c]
+                      1 - limit: 2
                     """);
             assertCountDistinct("SELECT count_distinct(x) c FROM (SELECT x FROM cd_a)", "c\n2\n", """
                     Async Group By workers: 1
@@ -236,6 +440,15 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                         PageFrame
                             Row forward scan
                             Frame forward scan on: cd_a
+                    """, """
+                    ---------------------------------------
+                    | Id | Operation    | Table | Workers |
+                    ---------------------------------------
+                    |  0 | Group By     |       |       1 |
+                    |  1 | └─Table Scan | cd_a  |       1 |
+                    ---------------------------------------
+
+                      0 - values: [count_distinct(x) AS c]
                     """);
             assertCountDistinct("SELECT count_distinct(a.x) c FROM cd_a a CROSS JOIN cd_b b", "c\n2\n", """
                     GroupBy vectorized: false
@@ -247,6 +460,20 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                             PageFrame
                                 Row forward scan
                                 Frame forward scan on: cd_b
+                    """, """
+                    -----------------------------------------
+                    | Id | Operation      | Table | Workers |
+                    -----------------------------------------
+                    |  0 | Group By       |       |       1 |
+                    |  1 | └─Cross Join   |       |       1 |
+                    |  2 |   ├─Table Scan | cd_a  |       1 |
+                    |  3 |   └─Table Scan | cd_b  |       1 |
+                    -----------------------------------------
+
+                      0 - values: [count_distinct(a.x) AS c]
+
+                    Note
+                      - operation 1 builds the input that reports fewer rows when it executes and probes the other
                     """);
             assertCountDistinct("SELECT count_distinct(x) c FROM long_sequence(4)", "c\n4\n", """
                     Count
@@ -254,6 +481,21 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                           keys: [x]
                             Filter filter: x!=null
                                 long_sequence count: 4
+                    """, """
+                    ------------------------------------------------------
+                    | Id | Operation           | Table         | Workers |
+                    ------------------------------------------------------
+                    |  0 | Group By            |               |       1 |
+                    |  1 | └─Stream Group By   |               |       1 |
+                    |* 2 |   └─Filter          |               |       1 |
+                    |  3 |     └─Function Scan | long_sequence |       1 |
+                    ------------------------------------------------------
+
+                      0 - values: [count() AS c]
+                      1 - keys: [x]
+                          values: []
+                      2 - filter: null != x
+                      3 - count: 4
                     """);
         });
     }
@@ -281,6 +523,19 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                             PageFrame
                                 Row forward scan
                                 Frame forward scan on: cd_array
+                    """, """
+                    --------------------------------------------
+                    | Id | Operation      | Table    | Workers |
+                    --------------------------------------------
+                    |  0 | Group By       |          |       1 |
+                    |  1 | └─Group By     |          |       1 |
+                    |* 2 |   └─Table Scan | cd_array |       1 |
+                    --------------------------------------------
+
+                      0 - values: [count() AS c]
+                      1 - keys: [[](arr, 2)]
+                          values: []
+                      2 - filter: null != [](arr, 2)
                     """);
         });
     }
@@ -333,6 +588,20 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                                 PageFrame
                                     Row forward scan
                                     Frame forward scan on: cd_param
+                    """, """
+                    ----------------------------------------------
+                    | Id | Operation        | Table    | Workers |
+                    ----------------------------------------------
+                    |  0 | Group By         |          |       1 |
+                    |  1 | └─Group By       |          |       1 |
+                    |* 2 |   └─Filter       |          |       1 |
+                    |  3 |     └─Table Scan | cd_param |       1 |
+                    ----------------------------------------------
+
+                      0 - values: [count() AS c]
+                      1 - keys: [$1 AS $1]
+                          values: []
+                      2 - filter: null != $1
                     """);
         });
     }
@@ -350,6 +619,24 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                                 LatestByAllFiltered
                                     Row backward scan
                                     Frame backward scan on: cd_latest_null
+                    """, """
+                    ------------------------------------------------------
+                    | Id | Operation          | Table          | Workers |
+                    ------------------------------------------------------
+                    |  0 | Group By           |                |       1 |
+                    |  1 | └─Group By         |                |       1 |
+                    |* 2 |   └─Filter         |                |       1 |
+                    |  3 |     └─Latest By    |                |       1 |
+                    |  4 |       └─Table Scan | cd_latest_null |       1 |
+                    ------------------------------------------------------
+
+                      0 - values: [count() AS c]
+                      1 - keys: [x]
+                          values: []
+                      2 - filter: null != x
+                      3 - keys: [k]
+                          timestamp: ts
+                      4 - order: ts desc
                     """);
             assertCountDistinct("SELECT count_distinct(x) c FROM cd_latest_null WHERE k!=3 LATEST ON ts PARTITION BY k", "c\n0\n", """
                     Count
@@ -360,6 +647,25 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                                     Row backward scan
                                       filter: k!=3
                                     Frame backward scan on: cd_latest_null
+                    """, """
+                    ------------------------------------------------------
+                    | Id | Operation          | Table          | Workers |
+                    ------------------------------------------------------
+                    |  0 | Group By           |                |       1 |
+                    |  1 | └─Group By         |                |       1 |
+                    |* 2 |   └─Filter         |                |       1 |
+                    |  3 |     └─Latest By    |                |       1 |
+                    |* 4 |       └─Table Scan | cd_latest_null |       1 |
+                    ------------------------------------------------------
+
+                      0 - values: [count() AS c]
+                      1 - keys: [x]
+                          values: []
+                      2 - filter: null != x
+                      3 - keys: [k]
+                          timestamp: ts
+                      4 - filter: k != 3
+                          order: ts desc
                     """);
         });
     }
@@ -379,6 +685,24 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                             Filter filter: x!=null
                                 LatestByDeferredListValuesFiltered
                                     Frame backward scan on: cd_latest
+                    """, """
+                    -------------------------------------------------
+                    | Id | Operation          | Table     | Workers |
+                    -------------------------------------------------
+                    |  0 | Group By           |           |       1 |
+                    |  1 | └─Group By         |           |       1 |
+                    |* 2 |   └─Filter         |           |       1 |
+                    |  3 |     └─Latest By    |           |       1 |
+                    |  4 |       └─Table Scan | cd_latest |       1 |
+                    -------------------------------------------------
+
+                      0 - values: [count() AS c]
+                      1 - keys: [x]
+                          values: []
+                      2 - filter: null != x
+                      3 - keys: [k]
+                          timestamp: ts
+                      4 - order: ts desc
                     """);
             assertCountDistinct("SELECT count_distinct(x) c FROM cd_latest WHERE k='a' LATEST ON ts PARTITION BY k", """
                     c
@@ -391,6 +715,25 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                                 LatestByValueDeferredFiltered
                                   symbolFilter: k='a'
                                     Frame backward scan on: cd_latest
+                    """, """
+                    -------------------------------------------------
+                    | Id | Operation          | Table     | Workers |
+                    -------------------------------------------------
+                    |  0 | Group By           |           |       1 |
+                    |  1 | └─Group By         |           |       1 |
+                    |* 2 |   └─Filter         |           |       1 |
+                    |* 3 |     └─Latest By    |           |       1 |
+                    |  4 |       └─Table Scan | cd_latest |       1 |
+                    -------------------------------------------------
+
+                      0 - values: [count() AS c]
+                      1 - keys: [x]
+                          values: []
+                      2 - filter: null != x
+                      3 - keys: [k]
+                          timestamp: ts
+                          filter: k IN ('a')
+                      4 - order: ts desc
                     """);
             assertCountDistinct("SELECT count_distinct(x) c FROM cd_latest UNION ALL SELECT count_distinct(x) c FROM cd_latest WHERE x=1",
                     "c\n2\n1\n", """
@@ -409,6 +752,27 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: cd_latest
+                            """, """
+                            -----------------------------------------------
+                            | Id | Operation        | Table     | Workers |
+                            -----------------------------------------------
+                            |  0 | Union All        |           |       1 |
+                            |  1 | ├─Group By       |           |       1 |
+                            |  2 | │ └─Group By     |           |       1 |
+                            |* 3 | │   └─Table Scan | cd_latest |       1 |
+                            |  4 | └─Group By       |           |       1 |
+                            |  5 |   └─Group By     |           |       1 |
+                            |* 6 |     └─Table Scan | cd_latest |       1 |
+                            -----------------------------------------------
+
+                              1 - values: [count() AS c]
+                              2 - keys: [x]
+                                  values: []
+                              3 - filter: null != x
+                              4 - values: [count() AS c]
+                              5 - keys: [x]
+                                  values: []
+                              6 - filter: x = 1 AND null != x
                             """);
             assertCountDistinct("WITH q AS (SELECT * FROM cd_latest) SELECT count_distinct(x) c FROM q UNION ALL SELECT count_distinct(x) c FROM q WHERE x=1",
                     "c\n2\n1\n", """
@@ -427,6 +791,20 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: cd_latest
+                            """, """
+                            ---------------------------------------------
+                            | Id | Operation      | Table     | Workers |
+                            ---------------------------------------------
+                            |  0 | Union All      |           |       1 |
+                            |  1 | ├─Group By     |           |       1 |
+                            |  2 | │ └─Table Scan | cd_latest |       1 |
+                            |  3 | └─Group By     |           |       1 |
+                            |* 4 |   └─Table Scan | cd_latest |       1 |
+                            ---------------------------------------------
+
+                              1 - values: [count_distinct(x) AS c]
+                              3 - values: [count_distinct(x) AS c]
+                              4 - filter: x = 1
                             """);
             assertCountDistinct("WITH q AS (SELECT * FROM cd_latest) SELECT count_distinct(x) c FROM q "
                             + "WHERE lower(CASE WHEN x IN (1,2) THEN x::STRING ELSE '' END)='1'",
@@ -438,6 +816,16 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                                 PageFrame
                                     Row forward scan
                                     Frame forward scan on: cd_latest
+                            """, """
+                            -------------------------------------------
+                            | Id | Operation    | Table     | Workers |
+                            -------------------------------------------
+                            |  0 | Group By     |           |       1 |
+                            |* 1 | └─Table Scan | cd_latest |       1 |
+                            -------------------------------------------
+
+                              0 - values: [count_distinct(x) AS c]
+                              1 - filter: lower(case(x IN (1, 2), x::STRING, '')) = '1'
                             """);
         });
     }
@@ -457,9 +845,34 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                                 Row forward scan
                                 Frame forward scan on: cd_jit
                     """;
-            assertCountDistinct("SELECT count_distinct(x) c FROM cd_jit", "c\n2\n", groupByPlan, SqlJitMode.JIT_MODE_ENABLED);
-            assertCountDistinct("SELECT count() c FROM (SELECT x FROM cd_jit WHERE x != null GROUP BY x)", "c\n2\n", groupByPlan,
-                    SqlJitMode.JIT_MODE_ENABLED);
+            assertCountDistinct("SELECT count_distinct(x) c FROM cd_jit", "c\n2\n", groupByPlan, """
+                    ------------------------------------------
+                    | Id | Operation      | Table  | Workers |
+                    ------------------------------------------
+                    |  0 | Group By       |        |       1 |
+                    |  1 | └─Group By     |        |       1 |
+                    |* 2 |   └─Table Scan | cd_jit |       1 |
+                    ------------------------------------------
+
+                      0 - values: [count() AS c]
+                      1 - keys: [x]
+                          values: []
+                      2 - filter: null != x
+                    """, SqlJitMode.JIT_MODE_ENABLED);
+            assertCountDistinct("SELECT count() c FROM (SELECT x FROM cd_jit WHERE x != null GROUP BY x)", "c\n2\n", groupByPlan, """
+                    ------------------------------------------
+                    | Id | Operation      | Table  | Workers |
+                    ------------------------------------------
+                    |  0 | Group By       |        |       1 |
+                    |  1 | └─Group By     |        |       1 |
+                    |* 2 |   └─Table Scan | cd_jit |       1 |
+                    ------------------------------------------
+
+                      0 - values: [count() AS c]
+                      1 - keys: [x]
+                          values: []
+                      2 - filter: x IS NOT NULL
+                    """, SqlJitMode.JIT_MODE_ENABLED);
             assertCountDistinct("SELECT count_distinct(x) c FROM cd_jit LATEST ON ts PARTITION BY k", "c\n1\n", """
                     Count
                         GroupBy vectorized: false
@@ -467,6 +880,24 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                             Filter filter: x!=null
                                 LatestByDeferredListValuesFiltered
                                     Frame backward scan on: cd_jit
+                    """, """
+                    ----------------------------------------------
+                    | Id | Operation          | Table  | Workers |
+                    ----------------------------------------------
+                    |  0 | Group By           |        |       1 |
+                    |  1 | └─Group By         |        |       1 |
+                    |* 2 |   └─Filter         |        |       1 |
+                    |  3 |     └─Latest By    |        |       1 |
+                    |  4 |       └─Table Scan | cd_jit |       1 |
+                    ----------------------------------------------
+
+                      0 - values: [count() AS c]
+                      1 - keys: [x]
+                          values: []
+                      2 - filter: null != x
+                      3 - keys: [k]
+                          timestamp: ts
+                      4 - order: ts desc
                     """, SqlJitMode.JIT_MODE_ENABLED);
             assertCountDistinct("SELECT count_distinct(x) c FROM cd_jit WHERE k='a' LATEST ON ts PARTITION BY k", "c\n0\n", """
                     Count
@@ -476,6 +907,25 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                                 LatestByValueDeferredFiltered
                                   symbolFilter: k='a'
                                     Frame backward scan on: cd_jit
+                    """, """
+                    ----------------------------------------------
+                    | Id | Operation          | Table  | Workers |
+                    ----------------------------------------------
+                    |  0 | Group By           |        |       1 |
+                    |  1 | └─Group By         |        |       1 |
+                    |* 2 |   └─Filter         |        |       1 |
+                    |* 3 |     └─Latest By    |        |       1 |
+                    |  4 |       └─Table Scan | cd_jit |       1 |
+                    ----------------------------------------------
+
+                      0 - values: [count() AS c]
+                      1 - keys: [x]
+                          values: []
+                      2 - filter: null != x
+                      3 - keys: [k]
+                          timestamp: ts
+                          filter: k IN ('a')
+                      4 - order: ts desc
                     """, SqlJitMode.JIT_MODE_ENABLED);
         });
     }
@@ -507,6 +957,8 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                     .sizeMayVary()
                     .withPlanContaining("values: [count_distinct(rnd_int(0,1,1))]")
                     .withPlanNotContaining("Count\n")
+                    .withBatchPlanContaining("values: [count_distinct(rnd_int(0, 1, 1)) AS c]")
+                    .withBatchPlanNotContaining("count()")
                     .returns("""
                             c
                             2
@@ -517,6 +969,8 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                     .sizeMayVary()
                     .withPlanContaining("values: [count_distinct(rnd_int(0,1,1))]")
                     .withPlanNotContaining("Count\n")
+                    .withBatchPlanContaining("values: [count_distinct(rnd_int(0, 1, 1)) AS c]")
+                    .withBatchPlanNotContaining("count()")
                     .returns("""
                             c
                             2
@@ -527,6 +981,8 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                     .sizeMayVary()
                     .withPlanContaining("values: [count_distinct(")
                     .withPlanNotContaining("Count\n")
+                    .withBatchPlanContaining("values: [count_distinct(")
+                    .withBatchPlanNotContaining("count()")
                     .returns("""
                             c
                             1
@@ -557,6 +1013,21 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
         });
     }
 
+    private static String countBatchPlan(String key, String filter) {
+        return "--------------------------------------------\n"
+                + "| Id | Operation      | Table    | Workers |\n"
+                + "--------------------------------------------\n"
+                + "|  0 | Group By       |          |       1 |\n"
+                + "|  1 | └─Group By     |          |       1 |\n"
+                + "|* 2 |   └─Table Scan | cd_types |       1 |\n"
+                + "--------------------------------------------\n"
+                + "\n"
+                + "  0 - values: [count() AS c]\n"
+                + "  1 - keys: [" + key + "]\n"
+                + "      values: []\n"
+                + "  2 - filter: " + filter + "\n";
+    }
+
     private static String countPlan(String key, String filter) {
         return "Count\n"
                 + "    Async Group By workers: 1\n"
@@ -567,13 +1038,20 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                 + "            Frame forward scan on: cd_types\n";
     }
 
-    private void assertCountDistinct(String sql, String expectedRows, String expectedPlan) throws Exception {
-        assertCountDistinct(sql, expectedRows, expectedPlan, SqlJitMode.JIT_MODE_DISABLED);
+    private void assertCountDistinct(String sql, String expectedRows, String expectedPlan, String expectedBatchPlan) throws Exception {
+        assertCountDistinct(sql, expectedRows, expectedPlan, expectedBatchPlan, SqlJitMode.JIT_MODE_DISABLED);
     }
 
-    private void assertCountDistinct(String sql, String expectedRows, String expectedPlan, int jitMode) throws Exception {
+    private void assertCountDistinct(String sql, String expectedRows, String expectedPlan, String expectedBatchPlan, int jitMode) throws Exception {
         sqlExecutionContext.setJitMode(jitMode);
-        assertQuery(sql).noLeakCheck().inferTimestamp().inferRandomAccess().sizeMayVary().withPlan(expectedPlan).returns(expectedRows);
+        assertQuery(sql)
+                .noLeakCheck()
+                .inferTimestamp()
+                .inferRandomAccess()
+                .sizeMayVary()
+                .withPlan(expectedPlan)
+                .withBatchPlan(expectedBatchPlan)
+                .returns(expectedRows);
     }
 
     private void assertErrorRecovers(SqlCompilerImpl compiler, String sql, int position, String message) throws Exception {

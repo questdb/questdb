@@ -24,6 +24,8 @@
 
 package io.questdb.griffin.batch;
 
+import io.questdb.griffin.batch.scan.RowFetch;
+import io.questdb.griffin.batch.scan.TableScan;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import org.jetbrains.annotations.Nullable;
@@ -31,11 +33,11 @@ import org.jetbrains.annotations.Nullable;
 /**
  * How a consumer keeps rows of a scan by locator and publishes their columns once it emits them, rather than keeping
  * their values: the scan names each row it serves with a row id while a consumer retains its rows, see
- * {@link RetainedRows#locator(BatchView, int)}, and reads the columns of the rows back on request, see
+ * {@link RetainedRows#LOCATOR_OFFSET}, and reads the columns of the rows back on request, see
  * {@link RowFetch}. A scan of mapped frames keeps the frame of each row, see {@link TableScan#retainRows}; a scan of
  * explicit reads reads the rows back from the column files of the snapshot of its execution.
  */
-interface RowRetention {
+public interface RowRetention {
     /**
      * Keeps the rows of the scan for one consumer, which names them by locator and publishes the {@code columns} of
      * them later; the scan owns the returned rows and frees them as it closes. A scan keeps the rows of one consumer,
@@ -45,7 +47,19 @@ interface RowRetention {
      * @param earlyColumns the scan columns the scan reads first, which a consumer reads to choose and order its rows,
      *                     the others reading as the consumer publishes, or null for every column, see
      *                     {@link RetainedRows#getEarlyColumns()}
-     * @param isScanOrder  the consumer publishes its rows in scan order
+     * @param publishing   which of the rows the consumer publishes, and in which order
      */
-    RetainedRows retainRows(@Nullable IntList columns, @Nullable IntHashSet earlyColumns, boolean isScanOrder);
+    RetainedRows retainRows(@Nullable IntList columns, @Nullable IntHashSet earlyColumns, Publishing publishing);
+
+    /**
+     * How a consumer publishes the rows that it keeps.
+     */
+    enum Publishing {
+        /** In any order, and maybe few of them or those that lie together one after the other. */
+        ANY_ORDER,
+        /** In scan order, once the consumer took them all. */
+        SCAN_ORDER,
+        /** Every row once, in an order that scatters them over the scan. */
+        SORTED
+    }
 }

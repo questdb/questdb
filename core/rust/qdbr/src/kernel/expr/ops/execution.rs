@@ -59,25 +59,23 @@ fn resolve(
     let (target, op) = match raw.name {
         // a clock never fails, but only its readers' rows make it tick
         "SYSTEM_CLOCK" if count == 1 && matches!(ty, tag::LONG | tag::DATE | tag::TIMESTAMP) => {
-            let clock = Kernel::new("SYSTEM_CLOCK", system_clock, false);
+            let clock = Kernel::new(system_clock, false);
             (SqlType::LONG, Op::Kernel(clock))
         }
         "LATERAL_LIMIT" if count == 2 && ty == tag::LONG => (
             SqlType::LONG,
             Op::Guarded {
-                kernel: Kernel::new("LATERAL_LIMIT", lateral_limit, true),
+                kernel: Kernel::new(lateral_limit, true),
                 first: 0,
                 guard: keep_null_long,
             },
         ),
         "TIMESTAMP_SEQUENCE" if count == 2 && ty == tag::TIMESTAMP => (
             SqlType::LONG,
-            Op::Prepared(Preparer {
-                name: "TIMESTAMP_SEQUENCE",
-                prepare: |cx, _| Ok(Prepared::new(Sequence, cx.allocator)?),
-                setup: SetupArgs::NONE,
-                can_fail: true,
-            }),
+            Op::Prepared(Preparer::failing(
+                |cx, _| Ok(Prepared::new(Sequence, cx.allocator)?),
+                SetupArgs::NONE,
+            )),
         ),
         "PIVOT_SNAP" if count > 0 && matches!(ty, tag::DOUBLE | tag::FLOAT) => {
             for index in 1..count {
@@ -87,12 +85,7 @@ fn resolve(
             }
             (
                 SqlType::DOUBLE,
-                Op::Prepared(Preparer {
-                    name: "PIVOT_SNAP",
-                    prepare: prepare_snap,
-                    setup: SetupArgs::from(1),
-                    can_fail: false,
-                }),
+                Op::Prepared(Preparer::new(prepare_snap, SetupArgs::from(1))),
             )
         }
         _ => return Ok(None),
@@ -174,6 +167,10 @@ impl PreparedKernel for Sequence {
     fn to_top(&self, sum: &mut i64) -> KernelResult<()> {
         *sum = 0;
         Ok(())
+    }
+
+    fn count<'a>(&self, sum: &'a mut i64) -> Option<&'a mut i64> {
+        Some(sum)
     }
 
     fn run(&self, cx: &mut Cx, args: &Args, sum: &mut i64, out: &mut Vector) -> KernelResult<()> {

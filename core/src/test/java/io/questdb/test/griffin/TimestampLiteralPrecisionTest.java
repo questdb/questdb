@@ -161,10 +161,12 @@ public class TimestampLiteralPrecisionTest extends AbstractCairoTest {
             assertQuery("SELECT id FROM p WHERE ts = '1970-01-01T00:00:00.000001500Z'")
                     .noLeakCheck()
                     .withPlanContaining("Empty table")
+                    .withBatchPlanContaining("Empty Scan")
                     .returns("id\n");
             assertQuery("SELECT id FROM p WHERE ts < '1970-01-01T00:00:00.000001500Z'")
                     .noLeakCheck()
                     .withPlanContaining("intervals: [(\"MIN\",\"1970-01-01T00:00:00.000001Z\")]")
+                    .withBatchPlanContaining("Interval Scan", "intervals: ts in [-inf, 1970-01-01T00:00:00.000002Z)")
                     .returns("""
                             id
                             0
@@ -173,6 +175,7 @@ public class TimestampLiteralPrecisionTest extends AbstractCairoTest {
             assertQuery("SELECT id FROM p WHERE ts > '1969-12-31T23:59:59.999999500Z'")
                     .noLeakCheck()
                     .withPlanContaining("intervals: [(\"1970-01-01T00:00:00.000000Z\",\"MAX\")]")
+                    .withBatchPlanContaining("Interval Scan", "intervals: ts in [1970-01-01, +inf)")
                     .returns("""
                             id
                             0
@@ -184,6 +187,7 @@ public class TimestampLiteralPrecisionTest extends AbstractCairoTest {
             assertQuery("SELECT id FROM p WHERE ts = '1970-01-01T00:00:00.000001000Z' OR ts = '1970-01-01T00:00:00.000002500Z'")
                     .noLeakCheck()
                     .withPlanContaining("intervals: [(\"1970-01-01T00:00:00.000001Z\",\"1970-01-01T00:00:00.000001Z\")]")
+                    .withBatchPlanContaining("Interval Scan", "intervals: ts in 1970-01-01T00:00:00.000001Z")
                     .returns("""
                             id
                             1
@@ -191,6 +195,7 @@ public class TimestampLiteralPrecisionTest extends AbstractCairoTest {
             assertQuery("SELECT id FROM p WHERE t2 < '1970-01-01T00:00:00.000002000Z' AND id > 0")
                     .noLeakCheck()
                     .withPlanContaining("Async JIT Filter")
+                    .withBatchPlanContaining("Table Scan", "filter: t2 < '1970-01-01T00:00:00.000002000Z'::TIMESTAMP AND id > 0")
                     .returns("""
                             id
                             1
@@ -198,6 +203,7 @@ public class TimestampLiteralPrecisionTest extends AbstractCairoTest {
             assertQuery("SELECT id FROM p WHERE t2 < '1970-01-01T00:00:00.000001500Z' AND id > 0")
                     .noLeakCheck()
                     .withPlanContaining("Async JIT Filter", "filter: (t2<1970-01-01T00:00:00.000002Z and 0<id)")
+                    .withBatchPlanContaining("Table Scan", "filter: t2 < 2::TIMESTAMP AND id > 0")
                     .returns("""
                             id
                             1
@@ -205,6 +211,7 @@ public class TimestampLiteralPrecisionTest extends AbstractCairoTest {
             assertQuery("SELECT id FROM p WHERE t2 = '1970-01-01T00:00:00.000001500Z' OR id > 3")
                     .noLeakCheck()
                     .withPlanContaining("Async JIT Filter")
+                    .withBatchPlanContaining("Table Scan", "filter: id > 3")
                     .returns("""
                             id
                             4

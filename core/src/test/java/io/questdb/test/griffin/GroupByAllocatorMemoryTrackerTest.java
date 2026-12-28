@@ -38,9 +38,11 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.CompiledQuery;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.TextPlanSink;
 import io.questdb.griffin.engine.EmptyTableRecordCursorFactory;
 import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.functions.columns.IntColumn;
@@ -166,6 +168,7 @@ public class GroupByAllocatorMemoryTrackerTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .noRandomAccess()
                     .withPlanContaining("Sample By\n")
+                    .withBatchPlanContaining("Fill", "Sample By", "fill: [PREV")
                     .returns(expected);
         });
     }
@@ -225,8 +228,14 @@ public class GroupByAllocatorMemoryTrackerTest extends AbstractCairoTest {
             sqlExecutionContext.setParallelGroupByEnabled(false);
             execute("CREATE TABLE tab AS (SELECT x % 2 AS k, x AS v FROM long_sequence(100_000))");
             drainWalQueue();
+            final String sql = "SELECT k, count_distinct(v) FROM tab GROUP BY k";
+            final long batchLimit = 128 * 1024L;
+            if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                // BATCH uses a dense 1-byte-per-value set for small positive LONGs (~256 KiB for two groups of 1..100_000).
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, batchLimit);
+            }
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                final CompiledQuery cq = compiler.compile("SELECT k, count_distinct(v) FROM tab GROUP BY k", sqlExecutionContext);
+                final CompiledQuery cq = compiler.compile(sql, sqlExecutionContext);
                 try (RecordCursorFactory factory = cq.getRecordCursorFactory();
                      RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                     assertInTree(factory, GroupByRecordCursorFactory.class);
@@ -240,7 +249,10 @@ public class GroupByAllocatorMemoryTrackerTest extends AbstractCairoTest {
                     TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
                     TestUtils.assertContains(e.getFlyweightMessage(), "workload=QUERY");
                 }
+            } finally {
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 512 * 1024L);
             }
+            assertBatchMemoryLimit(sql, batchLimit);
         });
     }
 
@@ -275,8 +287,9 @@ public class GroupByAllocatorMemoryTrackerTest extends AbstractCairoTest {
             sqlExecutionContext.setParallelGroupByEnabled(false);
             execute("CREATE TABLE tab AS (SELECT x AS v FROM long_sequence(50_000))");
             drainWalQueue();
+            final String sql = "SELECT count_distinct(v) FROM tab";
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                final CompiledQuery cq = compiler.compile("SELECT count_distinct(v) FROM tab", sqlExecutionContext);
+                final CompiledQuery cq = compiler.compile(sql, sqlExecutionContext);
                 try (RecordCursorFactory factory = cq.getRecordCursorFactory();
                      RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                     assertInTree(factory, GroupByRecordCursorFactory.class);
@@ -291,6 +304,7 @@ public class GroupByAllocatorMemoryTrackerTest extends AbstractCairoTest {
                     TestUtils.assertContains(e.getFlyweightMessage(), "workload=QUERY");
                 }
             }
+            assertBatchMemoryLimit(sql, 512 * 1024L);
         });
     }
 
@@ -298,15 +312,23 @@ public class GroupByAllocatorMemoryTrackerTest extends AbstractCairoTest {
     public void testNotKeyedCountDistinctOpenFailureReleasesAllocations() throws Exception {
         // getCursor() must null cursor.baseCursor on a breach so a reused open does not read a freed
         // cursor. A tiny limit breaches the first open at allocator.reopen(); raising it must recover.
-        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 64L);
         assertMemoryLeak(() -> {
             sqlExecutionContext.setParallelGroupByEnabled(false);
             execute("CREATE TABLE tab AS (SELECT x % 1_000 AS v FROM long_sequence(10_000))");
             drainWalQueue();
+            final String sql = "SELECT count_distinct(v) FROM tab";
+            // Arm the 64-byte limit after CREATE TABLE AS so BATCH DDL execution does not trip it first.
+            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 64L);
             try (SqlCompiler compiler = engine.getSqlCompiler();
-                 RecordCursorFactory factory = compiler.compile("SELECT count_distinct(v) FROM tab", sqlExecutionContext).getRecordCursorFactory()) {
+                 RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
                 assertInTree(factory, GroupByRecordCursorFactory.class);
-                try (RecordCursor _ = factory.getCursor(sqlExecutionContext)) {
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                        // BATCH allocates aggregation hash tables lazily on cursor pull rather than at open.
+                        //noinspection StatementWithEmptyBody
+                        while (cursor.hasNext()) {
+                        }
+                    }
                     Assert.fail("expected a per-query memory breach during cursor open");
                 } catch (CairoException e) {
                     Assert.assertTrue("expected isOutOfMemory(), got: " + e.getFlyweightMessage(), e.isOutOfMemory());
@@ -318,7 +340,10 @@ public class GroupByAllocatorMemoryTrackerTest extends AbstractCairoTest {
                     Assert.assertTrue(cursor.hasNext());
                     Assert.assertEquals(1_000, cursor.getRecord().getLong(0));
                 }
+            } finally {
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 512 * 1024L);
             }
+            assertBatchMemoryLimit(sql, 64L);
         });
     }
 
@@ -415,7 +440,15 @@ public class GroupByAllocatorMemoryTrackerTest extends AbstractCairoTest {
     public void testVectorisedSharedCursorClosedByItsOpener() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE tab AS (SELECT (x % 3)::INT k FROM long_sequence(9))");
-            final OpenCountingFactory base = new OpenCountingFactory(select("tab"));
+            // LEGACY vect.GroupByRecordCursorFactory requires a LEGACY page-frame base factory.
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+            final OpenCountingFactory base;
+            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+            try {
+                base = new OpenCountingFactory(select("tab"));
+            } finally {
+                sqlExecutionContext.setQueryEngine(previousEngine);
+            }
             final ArrayColumnTypes columnTypes = new ArrayColumnTypes();
             columnTypes.add(ColumnType.INT);
             final ObjList<VectorAggregateFunction> functions = new ObjList<>();
@@ -553,6 +586,13 @@ public class GroupByAllocatorMemoryTrackerTest extends AbstractCairoTest {
     }
 
     private static void assertInTree(RecordCursorFactory factory, Class<?> factoryClass) {
+        if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+            // BATCH wraps the compiled Rust pipeline in BatchRecordCursorFactory; pin the operator via TextPlanSink.
+            final TextPlanSink sink = new TextPlanSink();
+            sink.of(factory, sqlExecutionContext);
+            TestUtils.assertContains(sink.getSink(), "Group By");
+            return;
+        }
         RecordCursorFactory cur = factory;
         while (cur != null) {
             if (factoryClass.isInstance(cur)) {

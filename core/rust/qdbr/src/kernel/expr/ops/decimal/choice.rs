@@ -26,23 +26,21 @@
 
 use crate::allocator::AcVec;
 use crate::kernel::error::KernelResult;
-use crate::kernel::expr::ops::blocks::equal;
-use crate::kernel::expr::ops::kernels::{dense_values, splat, ALL_LANES, V};
+use crate::kernel::expr::ops::blocks::{equal, Cell, Words};
+use crate::kernel::expr::ops::extreme::{fold, Extreme};
+use crate::kernel::expr::ops::kernels::{dense_values, splat, LANES, V};
 use crate::kernel::expr::ops::{convert_arg, Family};
 use crate::kernel::expr::program::{Context, RawInstr};
 use crate::kernel::expr::registry::{Args, Conversion, Cx, Kernel, KernelFn, Mode, Op};
 use crate::kernel::expr::types::tag;
 use crate::kernel::expr::vector::Vector;
-use crate::kernel::simd::{dispatch, Simd as Isa, SimdTask};
 use std::simd::cmp::SimdPartialEq;
 use std::simd::Select;
 
-use super::compare::{compare_at, digits, scaled};
-use super::operand::{
-    lanes2, reading, rows, storing, unscaled, width_at, Class, Formula, Operand, Read, Stored,
-    Width, NULL,
-};
-use super::vectors::{or_null, wide};
+use super::compare::{compare_at, digits};
+use super::operand::{storing, unscaled, width_at, Class, Operand, Stored, Width, NULL};
+use super::strips::{compute_all, compute_pairs, compute_rows};
+use super::vectors::{self, compare, is_null, or_null};
 use super::wide::{I256, MAX_DIGITS};
 use super::{cast, decimal_arg, guarded};
 
@@ -56,10 +54,10 @@ fn resolve(
     if !raw.ty.is_decimal() {
         return Ok(None);
     }
-    let (name, run): (_, KernelFn) = match raw.name {
+    let run: KernelFn = match raw.name {
         "NULLIF" => return null_if_equal(raw, cx, conversions),
-        "GREATEST" => ("GREATEST_DECIMAL", extreme::<true>),
-        "LEAST" => ("LEAST_DECIMAL", extreme::<false>),
+        "GREATEST" => extreme::<true>,
+        "LEAST" => extreme::<false>,
         _ => return Ok(None),
     };
     if raw.args.is_empty() {
@@ -71,7 +69,7 @@ fn resolve(
         // are the most a decimal has: Java then fails the values it lacks the
         // room for, as a cast does
         let is_widened = matches!(from.tag(), tag::NULL | tag::DATE | tag::TIMESTAMP)
-            || from == raw.ty
+            || from.is_stored_as(raw.ty)
             || cast::widens(from, raw.ty)
                 .is_some_and(|is_exact| is_exact || raw.ty.decimal_precision() == MAX_DIGITS);
         if !is_widened {
@@ -79,7 +77,7 @@ fn resolve(
         }
         convert_arg(raw, cx, index, raw.ty, Mode::Candidate, conversions)?;
     }
-    Ok(Some(Op::Kernel(Kernel::new(name, run, false))))
+    Ok(Some(Op::Kernel(Kernel::new(run, false))))
 }
 
 fn null_if_equal(
@@ -87,18 +85,19 @@ fn null_if_equal(
     cx: &Context,
     conversions: &mut AcVec<Option<Conversion>>,
 ) -> KernelResult<Option<Op>> {
-    if raw.args.len() != 2 || cx.arg_type(raw, 0)? != raw.ty {
+    if raw.args.len() != 2 || decimal_arg(raw, cx, 1, conversions)?.is_none() {
         return Ok(None);
     }
-    let right = cx.arg_type(raw, 1)?;
-    if decimal_arg(raw, cx, 1, conversions)?.is_none() {
+    let (left, right) = (cx.arg(raw, 0)?.declared, cx.arg(raw, 1)?.declared);
+    if left != raw.declared {
         return Ok(None);
     }
-    let kernel = Kernel::new("NULLIF_DECIMAL", null_if, false);
+    convert_arg(raw, cx, 0, raw.ty, Mode::Implicit, conversions)?;
+    let kernel = Kernel::new(null_if, false);
     // Java reads the second argument of a NULL first one only where both have
     // one storage and one scale
     let is_same = right.tag() == tag::NULL
-        || right.tag() == raw.ty.tag() && right.decimal_scale() == raw.ty.decimal_scale();
+        || right.tag() == left.tag() && right.decimal_scale() == left.decimal_scale();
     Ok(Some(if is_same {
         Op::Kernel(kernel)
     } else {
@@ -106,190 +105,172 @@ fn null_if_equal(
     }))
 }
 
-/// NULLIF of the 64-bit class, whose operands compare times powers of ten.
-#[derive(Copy, Clone)]
-struct NullIf(i64, i64);
-
-impl Formula<2> for NullIf {
-    type R = i64;
-
-    #[inline(always)]
-    fn apply(self, [a, b]: [V<i64>; 2]) -> (V<i64>, u64) {
-        let is_equal = scaled(a, self.0).simd_eq(scaled(b, self.1));
-        (is_equal.select(splat(NULL), a), ALL_LANES)
-    }
-}
-
 fn null_if(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
-    let (a, b) = (Operand::of(cx, args, 0)?, Operand::of(cx, args, 1)?);
+    let operands = [Operand::of(cx, args, 0)?, Operand::of(cx, args, 1)?];
+    let [a, b] = operands;
     let scale = a.scale.max(b.scale);
     let (up_a, up_b) = (scale - a.scale, scale - b.scale);
     let width = width_at(&[(a, digits(args, 0)?), (b, digits(args, 1)?)], scale);
-    if width == Width::W64 && out.width() <= 8 {
-        // the first operand keeps its own scale, in which NULLIF returns it
-        let (b, up_b) = b.at_scale(scale);
-        let formula = NullIf(i64::pow10(up_a), i64::pow10(up_b));
-        return lanes2(cx, a, b, out, false, formula);
-    }
-    // the first operand keeps its own scale
-    if let Some(operands) = unscaled([a, b], scale).filter(|_| up_a == 0) {
-        let is_done = storing!(out.width(), S => if width <= Width::W128 {
-            wide::<S, 2, 2>(
+    // the first operand keeps its own scale, in which NULLIF returns it
+    let unscaled = unscaled(operands, scale).filter(|_| up_a == 0);
+    match (width, unscaled) {
+        (Width::W32, Some(operands)) => compute_pairs::<i32, i32>(
+            cx,
+            operands,
+            out,
+            #[inline(always)]
+            move |a, b| a.simd_eq(b).select(splat(i32::MIN), a),
+        ),
+        (Width::W64, Some(operands)) => compute_pairs::<i64, i64>(
+            cx,
+            operands,
+            out,
+            #[inline(always)]
+            move |a, b| a.simd_eq(b).select(splat(NULL), a),
+        ),
+        (Width::W128, Some(operands)) => compute_all::<i128, i128, 2>(
+            cx,
+            operands,
+            out,
+            #[inline(always)]
+            move |[a, b]| or_null(equal(a, b), a),
+        ),
+        (Width::W256, Some(operands)) => compute_all::<I256, I256, 2>(
+            cx,
+            operands,
+            out,
+            #[inline(always)]
+            move |[a, b]| or_null(equal(a, b), a),
+        ),
+        (Width::W32 | Width::W64, None) => {
+            let (b, up_b) = b.at_scale(scale);
+            let (power_a, power_b) = (splat(i64::pow10(up_a)), splat(i64::pow10(up_b)));
+            compute_pairs::<i64, i64>(
                 cx,
-                operands,
+                [a, b],
                 out,
                 #[inline(always)]
-                |[a, b]| S::of_words(or_null(equal(a, b), a)),
+                move |a: V<i64>, b: V<i64>| {
+                    // a NULL first operand is NULL either way
+                    let is_equal = (a * power_a).simd_eq(b * power_b) & b.simd_ne(splat(NULL));
+                    is_equal.select(splat(NULL), a)
+                },
             )
-        } else {
-            wide::<S, 4, 2>(
-                cx,
-                operands,
-                out,
-                #[inline(always)]
-                |[a, b]| S::of_words(or_null(equal(a, b), a)),
-            )
-        })?;
-        if is_done {
-            return Ok(());
+        }
+        (Width::W128 | Width::W256, None) => {
+            compute_rows::<I256, I256, 2>(cx, operands, out, move |[a, b]| {
+                let is_equal = !a.is_null() && !b.is_null() && compare_at(a, up_a, b, up_b).is_eq();
+                Ok(if is_equal { I256::NULL } else { a })
+            })
         }
     }
-    let is_scalar = a.is_scalar() && b.is_scalar();
-    storing!(out.width(), S => reading!(a, I256, [W128, W256], |a| {
-        rows::<S>(cx, out, is_scalar, |row| {
-            let a: I256 = a.read(row);
-            let b: I256 = b.cells.at(row);
-            let is_equal = !a.is_null() && !b.is_null() && compare_at(a, up_a, b, up_b).is_eq();
-            Ok(S::of(if is_equal { I256::NULL } else { a }))
-        })
-    }))
 }
 
-/// The greatest or the least of two decimals of one type, NULL only when
-/// both are.
-trait Extreme: Stored {
-    fn pick<const IS_GREATEST: bool>(self, other: Self) -> Self;
-}
-
-/// [`Extreme::pick`] of integers, of which NULL is the smallest: no value is
-/// less, and an order that starts one above it puts NULL last.
-macro_rules! pick {
-    ($a:expr, $b:expr, $rank:expr) => {{
-        let (a, b) = ($a, $b);
-        let is_first = if IS_GREATEST {
-            a >= b
-        } else {
-            $rank(a) <= $rank(b)
-        };
-        is_first
-    }};
-}
-
-macro_rules! narrow_extreme {
-    ($($t:ty),*) => {$(
-        impl Extreme for $t {
+macro_rules! wide_extreme {
+    ($($w:literal),*) => {$(
+        impl Extreme for [u64; $w] {
             #[inline(always)]
-            fn pick<const IS_GREATEST: bool>(self, other: Self) -> Self {
-                if pick!(self, other, |v: $t| v.wrapping_sub(1)) {
-                    self
+            fn start<const IS_GREATEST: bool>() -> Words<$w> {
+                <Self as Cell>::load(&[Stored::of(I256::NULL); LANES])
+            }
+
+            #[inline(always)]
+            fn rank<const IS_GREATEST: bool>(value: Words<$w>) -> Words<$w> {
+                value
+            }
+
+            #[inline(always)]
+            fn better<const IS_GREATEST: bool>(a: Words<$w>, b: Words<$w>) -> Words<$w> {
+                let (is_less, _) = compare(a, b);
+                // NULL is the smallest value
+                let is_first = if IS_GREATEST {
+                    !is_less
                 } else {
-                    other
-                }
+                    is_less & !is_null(a) | is_null(b)
+                };
+                <Self as Cell>::select(is_first, a, b)
+            }
+
+            #[inline(always)]
+            fn value<const IS_GREATEST: bool>(rank: Words<$w>) -> Words<$w> {
+                rank
             }
         }
     )*};
 }
 
-narrow_extreme!(i8, i16, i32, i64);
+wide_extreme!(2, 4);
 
-impl Extreme for [u64; 2] {
-    #[inline(always)]
-    fn pick<const IS_GREATEST: bool>(self, other: Self) -> Self {
-        let (a, b): (i128, i128) = (self.to(), other.to());
-        if pick!(a, b, |v: i128| v.wrapping_sub(1)) {
-            self
-        } else {
-            other
-        }
-    }
-}
-
-impl Extreme for [u64; 4] {
-    #[inline(always)]
-    fn pick<const IS_GREATEST: bool>(self, other: Self) -> Self {
-        let (a, b): (I256, I256) = (self.to(), other.to());
-        if pick!(a, b, |v: I256| v.sub(I256::of(1))) {
-            self
-        } else {
-            other
-        }
-    }
-}
-
-/// Folds the values of an argument, or one value for every row, into the
-/// result.
-struct Fold<'a, S, const IS_GREATEST: bool> {
-    out: &'a mut [S],
-    values: &'a [S],
-    is_same: bool,
-}
-
-impl<S: Extreme, const IS_GREATEST: bool> SimdTask for Fold<'_, S, IS_GREATEST> {
-    type Output = ();
-
-    #[inline(always)]
-    fn run<I: Isa>(self, _: I) {
-        if self.is_same {
-            if let Some(&value) = self.values.first() {
-                for slot in self.out.iter_mut() {
-                    *slot = slot.pick::<IS_GREATEST>(value);
-                }
-            }
-            return;
-        }
-        for (slot, &value) in self.out.iter_mut().zip(self.values) {
-            *slot = slot.pick::<IS_GREATEST>(value);
-        }
-    }
-}
-
+/// GREATEST or LEAST of decimals of one type, NULL only when all are.
 fn extreme<const IS_GREATEST: bool>(
     cx: &mut Cx,
     args: &Args,
     out: &mut Vector,
 ) -> KernelResult<()> {
-    storing!(out.width(), S => {
-        let mut same = S::of(I256::NULL);
-        let mut first = None;
-        for index in 0..args.len() {
-            let vector = args.get(index)?;
-            if vector.is_scalar() {
-                same = same.pick::<IS_GREATEST>(vector.first::<S>()?);
-            } else if first.is_none() {
-                first = Some(index);
+    if out.width() == size_of::<i128>() && !vectors::orders_words(cx.tier) {
+        return extreme_by_row::<IS_GREATEST>(cx, args, out);
+    }
+    storing!(out.width(), S => fold::<IS_GREATEST, S, S>(cx, args, out))
+}
+
+/// [`extreme`] of 128 bits in the scalar registers, which compare them in two
+/// instructions and choose in two more.
+fn extreme_by_row<const IS_GREATEST: bool>(
+    cx: &mut Cx,
+    args: &Args,
+    out: &mut Vector,
+) -> KernelResult<()> {
+    let pick = {
+        #[inline(always)]
+        |a: [u64; 2], b: [u64; 2]| {
+            let (rank_a, rank_b): (i128, i128) = (a.to(), b.to());
+            // one below NULL wraps to the largest value
+            let is_first = if IS_GREATEST {
+                rank_a >= rank_b
+            } else {
+                rank_a.wrapping_sub(1) <= rank_b.wrapping_sub(1)
+            };
+            if is_first {
+                a
+            } else {
+                b
             }
         }
-        let Some(first) = first else {
-            return out.set_scalar(same);
-        };
-        let values = out.dense::<S>(cx.rows)?;
-        values.copy_from_slice(dense_values::<S>(cx, args.get(first)?)?);
-        for index in first + 1..args.len() {
-            let vector = args.get(index)?;
-            if !vector.is_scalar() {
-                let other = dense_values::<S>(cx, vector)?;
-                dispatch(
-                    cx.tier,
-                    Fold::<S, IS_GREATEST> { out: values, values: other, is_same: false },
-                );
-            }
+    };
+    let null: [u64; 2] = Stored::of(I256::NULL);
+    let mut shared = null;
+    for index in 0..args.len() {
+        let vector = args.get(index)?;
+        if vector.is_scalar() {
+            shared = pick(shared, vector.first()?);
         }
-        if same != S::of(I256::NULL) {
-            dispatch(
-                cx.tier,
-                Fold::<S, IS_GREATEST> { out: values, values: &[same], is_same: true },
-            );
+    }
+    let mut columns = (0..args.len())
+        .filter_map(|index| args.get(index).ok())
+        .filter(|vector| !vector.is_scalar());
+    let Some(first) = columns.next() else {
+        return out.set_scalar(shared);
+    };
+    let first = dense_values::<[u64; 2]>(cx, first)?;
+    let out = out.dense::<[u64; 2]>(cx.rows)?;
+    let Some(second) = columns.next() else {
+        for (slot, &a) in out.iter_mut().zip(first) {
+            *slot = pick(a, shared);
         }
-        Ok(())
-    })
+        return Ok(());
+    };
+    for ((slot, &a), &b) in out.iter_mut().zip(first).zip(dense_values(cx, second)?) {
+        *slot = pick(a, b);
+    }
+    for column in columns {
+        for (slot, &b) in out.iter_mut().zip(dense_values(cx, column)?) {
+            *slot = pick(*slot, b);
+        }
+    }
+    if shared != null {
+        for slot in out {
+            *slot = pick(*slot, shared);
+        }
+    }
+    Ok(())
 }

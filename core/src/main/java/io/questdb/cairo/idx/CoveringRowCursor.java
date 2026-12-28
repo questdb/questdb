@@ -25,17 +25,45 @@
 package io.questdb.cairo.idx;
 
 import io.questdb.cairo.sql.RowCursor;
-import io.questdb.std.DirectIntList;
 
 public interface CoveringRowCursor extends RowCursor, CoveringIndexCursor {
 
-    /** Reads a contiguous run of sidecar ordinals within one generation, returning its relative row ids in cursor order. */
-    int readRun(DirectIntList rowIds, int maxRows);
+    /**
+     * Locates the texts, or the bytes of BINARY values, of column {@code includeIdx} of rows from {@code first} on, at most
+     * {@code count}, of the run that {@link #readRun} read last. The rows count in the order of the cursor.
+     */
+    void locateTexts(int includeIdx, int first, int count, CoveredValues target);
 
-    /** Lowest address of the current run in a fixed-width column, or zero when the column needs a point read. */
-    long getFixedRunAddress(int includeIdx, int type);
+    /**
+     * Locates the values of fixed-size column {@code includeIdx} of rows {@code [first, first + count)} of the run that
+     * {@link #readRun} read last. The rows count in the order of the cursor.
+     */
+    void locateValues(int includeIdx, int first, int count, CoveredValues target);
 
+    /**
+     * Moves to row {@code row} of the run that {@link #readRun} read last, for a read of its values one at a time.
+     */
     void positionInRun(int row);
+
+    /**
+     * Writes the next rows, at most {@code count}, as INTs at {@code address}, each plus {@code rowOffset}, and returns
+     * their number, or 0 after the last one. They are a run: the index has their values side by side.
+     */
+    int readRun(long address, int count, int rowOffset);
+
+    /**
+     * Reads at most one row, returning its offset from {@code minValue} or -1 when exhausted,
+     * and sets the single-row run state for covered column accessors without writing to a buffer.
+     */
+    int readSingle();
+
+    /**
+     * Repositions an already-configured detached single-row cursor to {@code key} in {@code [minValue, maxValue]}
+     * and returns its first (newest) matching row offset from {@code minValue}, or -1 when none exists.
+     */
+    default int readSingleForKey(int key, long minValue, long maxValue) {
+        throw new UnsupportedOperationException();
+    }
 
     long seekToLast();
 }

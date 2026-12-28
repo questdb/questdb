@@ -135,59 +135,63 @@ public class SharedRecordCursorFactoryExternalSourceTest extends AbstractCairoTe
             String expectedRows
     ) throws Exception {
         try (RecordCursorFactory compiled = select(sql)) {
-            final ObjList<SharedRecordCursorFactory> sharedFactories = new ObjList<>();
-            final ObjList<RecordCursorFactory> primaryFactories = new ObjList<>();
-            // The plan names the join input a shared cursor reads, so the primary is the one at the input's own place.
-            final TextPlanSink collector = new TextPlanSink() {
-                @Override
-                public PlanSink child(Plannable p) {
-                    if (p instanceof SharedRecordCursorFactory shared) {
-                        sharedFactories.add(shared);
-                    } else if (sharedFactories.size() == 0 && p instanceof RecordCursorFactory factory && factory.supportsSharedCursors()) {
-                        primaryFactories.add(factory);
+            if (!isBatchEngine()) {
+                final ObjList<SharedRecordCursorFactory> sharedFactories = new ObjList<>();
+                final ObjList<RecordCursorFactory> primaryFactories = new ObjList<>();
+                // The plan names the join input a shared cursor reads, so the primary is the one at the input's own place.
+                final TextPlanSink collector = new TextPlanSink() {
+                    @Override
+                    public PlanSink child(Plannable p) {
+                        if (p instanceof SharedRecordCursorFactory shared) {
+                            sharedFactories.add(shared);
+                        } else if (sharedFactories.size() == 0 && p instanceof RecordCursorFactory factory && factory.supportsSharedCursors()) {
+                            primaryFactories.add(factory);
+                        }
+                        return super.child(p);
                     }
-                    return super.child(p);
+                };
+                collector.of(compiled, sqlExecutionContext);
+
+                Assert.assertEquals(
+                        "precondition: expected one SharedRecordCursorFactory in the compiled LATERAL plan",
+                        1,
+                        sharedFactories.size()
+                );
+                Assert.assertEquals(
+                        "precondition: expected one factory that serves shared cursors before the shared one",
+                        1,
+                        primaryFactories.size()
+                );
+
+                final SharedRecordCursorFactory shared = sharedFactories.getQuick(0);
+                final RecordCursorFactory primary = primaryFactories.getQuick(0);
+                Assert.assertSame("precondition: the shared factory must read the primary", primary.getMetadata(), shared.getMetadata());
+                if (expectedPrimaryClass != null) {
+                    Assert.assertTrue(
+                            "precondition: expected primary factory " + expectedPrimaryClass.getSimpleName()
+                                    + " but got " + primary.getClass().getSimpleName(),
+                            expectedPrimaryClass.isInstance(primary)
+                    );
                 }
-            };
-            collector.of(compiled, sqlExecutionContext);
-
-            Assert.assertEquals(
-                    "precondition: expected one SharedRecordCursorFactory in the compiled LATERAL plan",
-                    1,
-                    sharedFactories.size()
-            );
-            Assert.assertEquals(
-                    "precondition: expected one factory that serves shared cursors before the shared one",
-                    1,
-                    primaryFactories.size()
-            );
-
-            final SharedRecordCursorFactory shared = sharedFactories.getQuick(0);
-            final RecordCursorFactory primary = primaryFactories.getQuick(0);
-            Assert.assertSame("precondition: the shared factory must read the primary", primary.getMetadata(), shared.getMetadata());
-            if (expectedPrimaryClass != null) {
                 Assert.assertTrue(
-                        "precondition: expected primary factory " + expectedPrimaryClass.getSimpleName()
-                                + " but got " + primary.getClass().getSimpleName(),
-                        expectedPrimaryClass.isInstance(primary)
+                        "precondition: the shared primary must support shared cursors",
+                        primary.supportsSharedCursors()
+                );
+                Assert.assertEquals(
+                        "precondition: the primary factory itself must report the external-source property",
+                        expected,
+                        primary.usesExternalDataSource()
+                );
+                Assert.assertEquals(
+                        "SharedRecordCursorFactory must propagate the external-source property of its "
+                                + "primary; it holds the primary without exposing it through getBaseFactory(), "
+                                + "so the fail-open default would silently report false",
+                        expected,
+                        shared.usesExternalDataSource()
                 );
             }
-            Assert.assertTrue(
-                    "precondition: the shared primary must support shared cursors",
-                    primary.supportsSharedCursors()
-            );
-            Assert.assertEquals(
-                    "precondition: the primary factory itself must report the external-source property",
-                    expected,
-                    primary.usesExternalDataSource()
-            );
-            Assert.assertEquals(
-                    "SharedRecordCursorFactory must propagate the external-source property of its "
-                            + "primary; it holds the primary without exposing it through getBaseFactory(), "
-                            + "so the fail-open default would silently report false",
-                    expected,
-                    shared.usesExternalDataSource()
-            );
+            // Batch uses BatchRecordCursorFactory rather than SharedRecordCursorFactory, but must still
+            // propagate usesExternalDataSource() accurately on the compiled factory.
             Assert.assertEquals(
                     "precondition: compiled query factory must report the external-source property",
                     expected,

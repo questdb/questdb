@@ -44,18 +44,6 @@ fn array(dims: usize) -> SqlType {
     SqlType::double_array(dims)
 }
 
-fn tiers() -> Vec<Tier> {
-    Isa::ALL
-        .iter()
-        .filter_map(|&isa| Tier::new(isa).ok())
-        .collect()
-}
-
-fn state_on(writer: &Writer, tier: Tier, tas: &TestAllocatorState) -> State {
-    let program = parse(writer, tas).unwrap_or_else(|e| panic!("{e}"));
-    State::new(shared(program, tas), tier, tas.allocator()).unwrap()
-}
-
 impl Writer {
     /// A call whose immediates past the declared types are `extra`.
     fn array_call(&mut self, name: &str, ty: SqlType, args: &[u16], extra: &[i64]) -> u16 {
@@ -1076,4 +1064,1011 @@ fn rejects_malformed_calls() {
         w.array_call("ARRAY_LITERAL", array(2), &args, &[2, 2])
     });
     assert!(message.contains("ARRAY_LITERAL"), "{message}");
+}
+
+/// Verifies `ARRAY_LITERAL` fused fast paths (`count = 1..=4`, 1D/2D) and general path (`count = 5`,
+/// 3D, mixed `BOOLEAN`+`DOUBLE`, `is_shared`, sparse selections, failed cells, and `OutputBuffer::arrays`
+/// contiguous/aligned/NULL-mixed output paths).
+#[test]
+fn array_literal_fast_and_general_paths_match_expected_values() {
+    let tas = TestAllocatorState::new();
+    let d0 = vec![
+        0.0,
+        -0.0,
+        1.5,
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        -42.25,
+        99.0,
+        3.0,
+    ];
+    let d1 = vec![10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0, 90.0];
+    let b0: Vec<u8> = vec![0, 1, 1, 0, 1, 0, 0, 1, 1];
+    let rows = d0.len();
+    let cols = [
+        fixed(SqlType::DOUBLE, &d0),
+        fixed(SqlType::DOUBLE, &d1),
+        fixed(SqlType::BOOLEAN, &b0),
+    ];
+
+    let mut w = Writer::default();
+    let d_col = |w: &mut Writer, col: u32| w.column(col, SqlType::DOUBLE);
+    let b_col = |w: &mut Writer| w.column(2, SqlType::BOOLEAN);
+    // Fast paths: 1D count=1, 2, 3, 4 and 2D (2x2)
+    let a = [d_col(&mut w, 0)];
+    let lit1 = w.array_call("ARRAY_LITERAL", array(1), &a, &[1]);
+    let a = [d_col(&mut w, 0), d_col(&mut w, 1)];
+    let lit2 = w.array_call("ARRAY_LITERAL", array(1), &a, &[2]);
+    let a = [d_col(&mut w, 0), w.double(2.0), w.double(3.0)];
+    let lit3 = w.array_call("ARRAY_LITERAL", array(1), &a, &[3]);
+    let a = [
+        d_col(&mut w, 0),
+        d_col(&mut w, 1),
+        w.double(2.0),
+        w.double(3.0),
+    ];
+    let lit4 = w.array_call("ARRAY_LITERAL", array(1), &a, &[4]);
+    let a = [
+        d_col(&mut w, 0),
+        d_col(&mut w, 1),
+        w.double(2.0),
+        w.double(3.0),
+    ];
+    let lit2d = w.array_call("ARRAY_LITERAL", array(2), &a, &[2, 2]);
+    // General paths: count=5, 3D (1x2x2), mixed BOOLEAN+DOUBLE, all-constant (is_shared)
+    let a = [
+        d_col(&mut w, 0),
+        d_col(&mut w, 1),
+        w.double(2.0),
+        w.double(3.0),
+        w.double(4.0),
+    ];
+    let lit5 = w.array_call("ARRAY_LITERAL", array(1), &a, &[5]);
+    let a = [
+        d_col(&mut w, 0),
+        d_col(&mut w, 1),
+        w.double(2.0),
+        w.double(3.0),
+    ];
+    let lit3d = w.array_call("ARRAY_LITERAL", array(3), &a, &[1, 2, 2]);
+    let a = [d_col(&mut w, 0), b_col(&mut w), w.double(3.0)];
+    let lit_bool = w.array_call("ARRAY_LITERAL", array(1), &a, &[3]);
+    let a = [w.double(2.0), w.double(3.0), w.double(4.0)];
+    let lit_const = w.array_call("ARRAY_LITERAL", array(1), &a, &[3]);
+    // Sparse selection via CASE (exercises non-contiguous aligned + NULLs in OutputBuffer::arrays)
+    let cond = b_col(&mut w);
+    let a = [d_col(&mut w, 0), w.double(2.0), w.double(3.0)];
+    let lit3_sparse = w.array_call("ARRAY_LITERAL", array(1), &a, &[3]);
+    let null_arr = w.null(array(1));
+    let lit_sparse = w.call("CASE", array(1), &[cond, lit3_sparse, null_arr]);
+    for root in [
+        lit1, lit2, lit3, lit4, lit2d, lit5, lit3d, lit_bool, lit_const, lit_sparse,
+    ] {
+        w.root(root);
+    }
+    let types = [
+        array(1),
+        array(1),
+        array(1),
+        array(1),
+        array(2),
+        array(1),
+        array(3),
+        array(1),
+        array(1),
+        array(1),
+    ];
+
+    for tier in tiers() {
+        let mut st = state_on(&w, tier, &tas);
+        st.open().unwrap();
+        let actual = cells(&mut st, &types, &cols, rows);
+        let mk = |shape: &[i32], vals: &[f64]| {
+            Cell::Array(
+                shape.to_vec(),
+                vals.iter()
+                    .map(|&v| {
+                        if v.is_nan() {
+                            f64::NAN.to_bits()
+                        } else {
+                            v.to_bits()
+                        }
+                    })
+                    .collect(),
+            )
+        };
+        for r in 0..rows {
+            assert_eq!(actual[0][r], mk(&[1], &[d0[r]]), "lit1 row {r}");
+            assert_eq!(actual[1][r], mk(&[2], &[d0[r], d1[r]]), "lit2 row {r}");
+            assert_eq!(actual[2][r], mk(&[3], &[d0[r], 2.0, 3.0]), "lit3 row {r}");
+            assert_eq!(
+                actual[3][r],
+                mk(&[4], &[d0[r], d1[r], 2.0, 3.0]),
+                "lit4 row {r}"
+            );
+            assert_eq!(
+                actual[4][r],
+                mk(&[2, 2], &[d0[r], d1[r], 2.0, 3.0]),
+                "lit2d row {r}"
+            );
+            assert_eq!(
+                actual[5][r],
+                mk(&[5], &[d0[r], d1[r], 2.0, 3.0, 4.0]),
+                "lit5 row {r}"
+            );
+            assert_eq!(
+                actual[6][r],
+                mk(&[1, 2, 2], &[d0[r], d1[r], 2.0, 3.0]),
+                "lit3d row {r}"
+            );
+            assert_eq!(
+                actual[7][r],
+                mk(&[3], &[d0[r], b0[r] as f64, 3.0]),
+                "lit_bool row {r}"
+            );
+            assert_eq!(
+                actual[8][r],
+                mk(&[3], &[2.0, 3.0, 4.0]),
+                "lit_const row {r}"
+            );
+            let want_sparse = if b0[r] != 0 {
+                mk(&[3], &[d0[r], 2.0, 3.0])
+            } else {
+                Cell::Null
+            };
+            assert_eq!(actual[9][r], want_sparse, "lit_sparse row {r}");
+        }
+    }
+}
+
+/// Covers M3 edge cases for `array/build.rs` (empty `ARRAY[]`, failed input rows producing NULL
+/// array views) and `OutputBuffer::arrays` multi-piece evaluation with interleaved NULLs across
+/// contiguous aligned, non-contiguous aligned, derived, and unaligned entries.
+#[test]
+fn array_literal_empty_failed_and_multi_piece_outputs() {
+    use crate::kernel::expr::errors::{CellError, ErrorKind};
+    use crate::kernel::expr::input::{layout, ColumnDesc};
+    use crate::kernel::expr::state::Options;
+
+    let tas = TestAllocatorState::new();
+
+    // 1. Empty ARRAY[] literal (0 elements, shape [0]) and failed input rows in ARRAY_LITERAL.
+    let d0 = vec![1.0, 2.0, 3.0, 4.0, 5.0];
+    let err = CellError {
+        row: 2,
+        kind: ErrorKind::InconvertibleDouble as u16,
+        ..CellError::default()
+    };
+    let d0_err = ColumnDesc {
+        errors: &raw const err as u64,
+        error_count: 1,
+        ..fixed(SqlType::DOUBLE, &d0)
+    };
+    let mut w = Writer::default();
+    let empty_arr = w.array_call("ARRAY_LITERAL", array(1), &[], &[0]);
+    let c0 = w.column(0, SqlType::DOUBLE);
+    let args3 = [c0, w.double(10.0), w.double(20.0)];
+    let lit3 = w.array_call("ARRAY_LITERAL", array(1), &args3, &[3]);
+    let c1 = w.column(0, SqlType::DOUBLE);
+    let args5 = [
+        c1,
+        w.double(1.0),
+        w.double(2.0),
+        w.double(3.0),
+        w.double(4.0),
+    ];
+    let lit5 = w.array_call("ARRAY_LITERAL", array(1), &args5, &[5]);
+    w.root(empty_arr);
+    w.root(lit3);
+    w.root(lit5);
+    for tier in tiers() {
+        let mut st = state_on(&w, tier, &tas);
+        st.open().unwrap();
+        // SAFETY: `err` and `d0` outlive evaluation.
+        unsafe { st.evaluate(&[d0_err], d0.len()) }.unwrap();
+        let read_cell = |root: usize| -> Vec<Cell> {
+            read_arrays(&st.outputs()[root], d0.len(), 1)
+                .into_iter()
+                .map(shaped)
+                .collect()
+        };
+        let out_empty = read_cell(0);
+        let out_lit3 = read_cell(1);
+        let out_lit5 = read_cell(2);
+        for r in 0..d0.len() {
+            assert_eq!(out_empty[r], doubles(&[0], &[]));
+            if r == 2 {
+                assert_eq!(out_lit3[r], Cell::Null);
+                assert_eq!(out_lit5[r], Cell::Null);
+            } else {
+                assert_eq!(out_lit3[r], doubles(&[3], &[d0[r], 10.0, 20.0]));
+                assert_eq!(out_lit5[r], doubles(&[5], &[d0[r], 1.0, 2.0, 3.0, 4.0]));
+            }
+        }
+        assert!(st.errors().iter().any(|e| e.row == 2));
+    }
+
+    // 2. Multi-piece OutputBuffer::arrays with interleaved NULLs across:
+    //    (a) contiguous aligned (`ARRAY_LITERAL`),
+    //    (b) non-contiguous aligned (`CASE WHEN ... THEN ARRAY[...] ELSE col END`),
+    //    (c) derived arrays (`ARRAY_SLICE`),
+    //    (d) unaligned source entries (entries at 4-byte-only data offsets).
+    let n = 256;
+    let xs: Vec<f64> = (0..n).map(|i| i as f64).collect();
+    let flags: Vec<u8> = (0..n).map(|i| (i % 3 != 0) as u8).collect();
+    let alt_flags: Vec<u8> = (0..n).map(|i| (i % 2 == 0) as u8).collect();
+    let aligned_arrs: Vec<Option<Vec<f64>>> = (0..n)
+        .map(|i| (i % 4 != 0).then(|| vec![100.0 + i as f64, 200.0 + i as f64, 300.0 + i as f64]))
+        .collect();
+    let aligned_col = Column::arrays(&aligned_arrs, array(1));
+    let mat_arrs: Vec<Shaped> = (0..n)
+        .map(|i| {
+            (i % 4 != 0).then(|| {
+                (
+                    vec![2, 2],
+                    vec![i as f64, 10.0 + i as f64, 20.0 + i as f64, 30.0 + i as f64],
+                )
+            })
+        })
+        .collect();
+    let mat_col = Column::shaped_arrays(&mat_arrs, array(2));
+
+    // Build an unaligned array column: prepend 4 padding bytes so every entry starts at offset 4 mod 8.
+    // Wait: ArrayEntries requires data.address % 8 == 0; make entry offsets 4 mod 8 inside an 8-byte-aligned buffer!
+    let mut unaligned_data_words = vec![0u64; 1 + n * 4];
+    let unaligned_bytes = unsafe {
+        std::slice::from_raw_parts_mut(
+            unaligned_data_words.as_mut_ptr().cast::<u8>(),
+            unaligned_data_words.len() * 8,
+        )
+    };
+    let mut unaligned_aux = Vec::<[u64; 2]>::with_capacity(n);
+    let mut off = 4usize; // non-8-byte-aligned offset for entry 0!
+    for i in 0..n {
+        if i % 5 == 0 {
+            unaligned_aux.push([off as u64, 0]);
+        } else {
+            // 1D length = 2 (4 bytes) + 4 bytes alignment padding -> 2 elements at offset + 8 ( Wait:
+            // in QuestDB ArrayTypeDriver, elements sit at end - len*8; with entry_len = 4 + 2*8 = 20 bytes
+            // at offset 4, entry ends at 24 (aligned to 8!) and entry_len = 20 is NOT a multiple of 8!)
+            let entry_len = 4 + 2 * 8;
+            unaligned_bytes[off..off + 4].copy_from_slice(&2u32.to_le_bytes());
+            unaligned_bytes[off + 4..off + 12].copy_from_slice(&(i as f64).to_le_bytes());
+            unaligned_bytes[off + 12..off + 20].copy_from_slice(&((i + 1) as f64).to_le_bytes());
+            unaligned_aux.push([
+                off as u64,
+                entry_len as u64 | (array(1).code() as u32 as u64) << 32,
+            ]);
+            off += entry_len + 4; // keep next entry at 4 mod 8
+        }
+    }
+    let unaligned_desc = ColumnDesc {
+        layout: layout::ARRAY,
+        ty: array(1).code(),
+        data: unaligned_data_words.as_ptr() as u64,
+        data_size: (unaligned_data_words.len() * 8) as u64,
+        aux: unaligned_aux.as_ptr() as u64,
+        aux_size: (unaligned_aux.len() * 16) as u64,
+        identity_step: 1,
+        ..ColumnDesc::default()
+    };
+
+    let mut w_mp = Writer::default();
+    let f_col = w_mp.column(0, SqlType::BOOLEAN);
+    let x_col = w_mp.column(1, SqlType::DOUBLE);
+    let lit_args = [x_col, w_mp.double(1.0), w_mp.double(2.0)];
+    let lit = w_mp.array_call("ARRAY_LITERAL", array(1), &lit_args, &[3]);
+    let n_arr = w_mp.null(array(1));
+    // Root 0: contiguous aligned with interleaved NULLs
+    let root0 = w_mp.call("CASE", array(1), &[f_col, lit, n_arr]);
+    // Root 1: non-contiguous aligned (mixes ARRAY_LITERAL and source array column + NULLs)
+    let af = w_mp.column(2, SqlType::BOOLEAN);
+    let x2 = w_mp.column(1, SqlType::DOUBLE);
+    let lit2_args = [x2, w_mp.double(5.0), w_mp.double(6.0)];
+    let lit2 = w_mp.array_call("ARRAY_LITERAL", array(1), &lit2_args, &[3]);
+    let src_arr = w_mp.column(3, array(1));
+    let root1 = w_mp.call("CASE", array(1), &[af, lit2, src_arr]);
+    // Root 2: derived arrays (`ARRAY_TRANSPOSE` of 2D matrix column, interleaved NULLs)
+    let src_mat = w_mp.column(5, array(2));
+    let root2 = w_mp.array_call("ARRAY_TRANSPOSE", array(2), &[src_mat], &[]);
+    // Root 3: unaligned entries (pass-through via COALESCE to force OutputBuffer::arrays)
+    let u_arr1 = w_mp.column(4, array(1));
+    let u_arr2 = w_mp.column(4, array(1));
+    let root3 = w_mp.call("COALESCE", array(1), &[u_arr1, u_arr2]);
+    for r in [root0, root1, root2, root3] {
+        w_mp.root(r);
+    }
+
+    let descs = [
+        fixed(SqlType::BOOLEAN, &flags),
+        fixed(SqlType::DOUBLE, &xs),
+        fixed(SqlType::BOOLEAN, &alt_flags),
+        aligned_col.desc(),
+        unaligned_desc,
+        mat_col.desc(),
+    ];
+    let mut st_mp = state(&w_mp, &tas);
+    st_mp.open().unwrap();
+    // Small `share` forces `evaluate_own` to split `n = 256` rows across multiple pieces internally,
+    // exercising `OutputBuffer::arrays` with `piece.first > 0` on all four array output categories.
+    let opts = Options { share: 256, ..Options::default() };
+    // SAFETY: columns outlive evaluation.
+    let done = unsafe { st_mp.evaluate_own(&descs, n, opts) }.unwrap();
+    assert_eq!(done, n);
+    let read_mp = |root: usize, dims: usize| -> Vec<Cell> {
+        read_arrays(&st_mp.outputs()[root], n, dims)
+            .into_iter()
+            .map(shaped)
+            .collect()
+    };
+    let out0 = read_mp(0, 1);
+    let out1 = read_mp(1, 1);
+    let out2 = read_mp(2, 2);
+    let out3 = read_mp(3, 1);
+    for i in 0..n {
+        assert_eq!(
+            out0[i],
+            if flags[i] != 0 {
+                doubles(&[3], &[i as f64, 1.0, 2.0])
+            } else {
+                Cell::Null
+            },
+            "root0 row {i}"
+        );
+        assert_eq!(
+            out1[i],
+            if alt_flags[i] != 0 {
+                doubles(&[3], &[i as f64, 5.0, 6.0])
+            } else if let Some(v) = &aligned_arrs[i] {
+                doubles(&[3], v)
+            } else {
+                Cell::Null
+            },
+            "root1 row {i}"
+        );
+        assert_eq!(
+            out2[i],
+            if i % 4 != 0 {
+                doubles(
+                    &[2, 2],
+                    &[i as f64, 20.0 + i as f64, 10.0 + i as f64, 30.0 + i as f64],
+                )
+            } else {
+                Cell::Null
+            },
+            "root2 row {i}"
+        );
+        assert_eq!(
+            out3[i],
+            if i % 5 == 0 {
+                Cell::Null
+            } else {
+                doubles(&[2], &[i as f64, (i + 1) as f64])
+            },
+            "root3 row {i}"
+        );
+    }
+}
+
+#[test]
+fn one_dimensional_fast_paths_and_derived_fallback() {
+    let tas = TestAllocatorState::new();
+    // Rows covering empty, len 1, 4, 7, 8, 9, 17, NULL, NaN, +/-Inf, -0.0/+0.0, and Kahan overflow.
+    let a_rows: Vec<Option<Vec<f64>>> = vec![
+        None,
+        Some(vec![]),
+        Some(vec![42.0]),
+        Some(vec![1.0, 2.0, 3.0, 4.0]),
+        Some(vec![1.5, -2.5, f64::NAN, 4.0, f64::INFINITY, -0.0, 0.0]),
+        Some(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]),
+        Some(vec![9.0, 8.0, 7.0, 6.0, 5.0, 4.0, 3.0, 2.0, 1.0]),
+        Some((0..17).map(|i| (i as f64) * 0.25 - 2.0).collect()),
+        Some(vec![f64::NAN, f64::INFINITY, f64::NEG_INFINITY]),
+        Some(vec![1e308, 1e308, 5.0]),
+        Some(vec![-0.0, 0.0]),
+        Some(vec![0.0, -0.0]),
+    ];
+    let b_rows: Vec<Option<Vec<f64>>> = vec![
+        Some(vec![1.0, 2.0]),
+        Some(vec![10.0]),          // broadcast 1-elem with empty!
+        Some(vec![3.0, 4.0, 5.0]), // broadcast 1-elem left with len 3 right!
+        Some(vec![10.0, 20.0, 30.0, 40.0]),
+        Some(vec![2.0]), // broadcast 1-elem right with len 7 left!
+        Some(vec![8.0, 7.0, 6.0, 5.0, 4.0, 3.0, 2.0, 1.0]),
+        Some(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0]),
+        Some((0..17).map(|i| (i as f64) + 1.0).collect()),
+        None,
+        Some(vec![1.0, 2.0, 3.0]),
+        Some(vec![-0.0, 0.0]),
+        Some(vec![0.0, -0.0]),
+    ];
+    let n = a_rows.len();
+    let a_col = Column::arrays(&a_rows, array(1));
+    let b_col = Column::arrays(&b_rows, array(1));
+
+    // Compare stored 1D column (hits fast path) vs derived 1D column (`ARRAY_TRANSPOSE` of 1D,
+    // hits `at_1d -> None` fallback path!) across reductions, arithmetic, compare, elementwise,
+    // subscript, cum_sum, reverse, and sort!
+    let mut w = Writer::default();
+    let mut root_idx = 0usize;
+    let mut add_root = |w: &mut Writer, instr: u16| -> usize {
+        w.root(instr);
+        let idx = root_idx;
+        root_idx += 1;
+        idx
+    };
+    let mut pairs_f64 = Vec::new();
+    let mut pairs_i32 = Vec::new();
+    let mut pairs_u8 = Vec::new();
+    let mut pairs_arr = Vec::new();
+
+    for op in [
+        "ARRAY_SUM",
+        "ARRAY_AVG",
+        "ARRAY_MAX",
+        "ARRAY_MIN",
+        "ARRAY_STDDEV_SAMP",
+        "ARRAY_STDDEV_POP",
+    ] {
+        let a = w.column(0, array(1));
+        let fast = w.array_call(op, SqlType::DOUBLE, &[a], &[]);
+        let a2 = w.column(0, array(1));
+        let derived = w.array_call("ARRAY_TRANSPOSE", array(1), &[a2], &[]);
+        let slow = w.array_call(op, SqlType::DOUBLE, &[derived], &[]);
+        let rf = add_root(&mut w, fast);
+        let rs = add_root(&mut w, slow);
+        pairs_f64.push((op, rf, rs));
+    }
+    {
+        let a = w.column(0, array(1));
+        let fast = w.array_call("ARRAY_COUNT", SqlType::INT, &[a], &[]);
+        let a2 = w.column(0, array(1));
+        let derived = w.array_call("ARRAY_TRANSPOSE", array(1), &[a2], &[]);
+        let slow = w.array_call("ARRAY_COUNT", SqlType::INT, &[derived], &[]);
+        let rf = add_root(&mut w, fast);
+        let rs = add_root(&mut w, slow);
+        pairs_i32.push(("ARRAY_COUNT", rf, rs));
+    }
+    // ARRAY_SUBSCRIPT (1D element access)
+    for idx in [1i64, 2, -1, 100] {
+        let a = w.column(0, array(1));
+        let k = w.long(idx);
+        let fast = w.array_call("ARRAY_SUBSCRIPT", SqlType::DOUBLE, &[a, k], &[7]);
+        let a2 = w.column(0, array(1));
+        let derived = w.array_call("ARRAY_TRANSPOSE", array(1), &[a2], &[]);
+        let k2 = w.long(idx);
+        let slow = w.array_call("ARRAY_SUBSCRIPT", SqlType::DOUBLE, &[derived, k2], &[7]);
+        let rf = add_root(&mut w, fast);
+        let rs = add_root(&mut w, slow);
+        pairs_f64.push(("ARRAY_SUBSCRIPT", rf, rs));
+    }
+    // ARRAY_EQ
+    {
+        let a = w.column(0, array(1));
+        let b = w.column(1, array(1));
+        let fast = w.call("ARRAY_EQ", SqlType::BOOLEAN, &[a, b]);
+        let a2 = w.column(0, array(1));
+        let b2 = w.column(1, array(1));
+        let da = w.array_call("ARRAY_TRANSPOSE", array(1), &[a2], &[]);
+        let db = w.array_call("ARRAY_TRANSPOSE", array(1), &[b2], &[]);
+        let slow = w.call("ARRAY_EQ", SqlType::BOOLEAN, &[da, db]);
+        let rf = add_root(&mut w, fast);
+        let rs = add_root(&mut w, slow);
+        pairs_u8.push(("ARRAY_EQ", rf, rs));
+    }
+    // Binary ops (including 1-element broadcasting), ARRAY_NEG, ARRAY_ROUND,
+    // ARRAY_CUM_SUM, ARRAY_REVERSE, ARRAY_SORT, and ARRAY_ELEMENTWISE
+    for op in ["ARRAY_ADD", "ARRAY_SUB", "ARRAY_MUL", "ARRAY_DIV"] {
+        let a = w.column(0, array(1));
+        let b = w.column(1, array(1));
+        let fast = w.array_call(op, array(1), &[a, b], &[0, 1024]);
+        let a2 = w.column(0, array(1));
+        let b2 = w.column(1, array(1));
+        let da = w.array_call("ARRAY_TRANSPOSE", array(1), &[a2], &[]);
+        let db = w.array_call("ARRAY_TRANSPOSE", array(1), &[b2], &[]);
+        let slow = w.array_call(op, array(1), &[da, db], &[0, 1024]);
+        let rf = add_root(&mut w, fast);
+        let rs = add_root(&mut w, slow);
+        pairs_arr.push((op, rf, rs));
+    }
+    for op in ["ARRAY_NEG", "ARRAY_CUM_SUM", "ARRAY_REVERSE", "ARRAY_SORT"] {
+        let a = w.column(0, array(1));
+        let fast = w.array_call(op, array(1), &[a], &[1024]);
+        let a2 = w.column(0, array(1));
+        let da = w.array_call("ARRAY_TRANSPOSE", array(1), &[a2], &[]);
+        let slow = w.array_call(op, array(1), &[da], &[1024]);
+        let rf = add_root(&mut w, fast);
+        let rs = add_root(&mut w, slow);
+        pairs_arr.push((op, rf, rs));
+    }
+    for func in [0i64, 1, 2, 3] {
+        let a = w.column(0, array(1));
+        let b = w.column(1, array(1));
+        let fast = w.array_call("ARRAY_ELEMENTWISE", array(1), &[a, b], &[func, 0, 1024]);
+        let a2 = w.column(0, array(1));
+        let b2 = w.column(1, array(1));
+        let da = w.array_call("ARRAY_TRANSPOSE", array(1), &[a2], &[]);
+        let db = w.array_call("ARRAY_TRANSPOSE", array(1), &[b2], &[]);
+        let slow = w.array_call("ARRAY_ELEMENTWISE", array(1), &[da, db], &[func, 0, 1024]);
+        let rf = add_root(&mut w, fast);
+        let rs = add_root(&mut w, slow);
+        pairs_arr.push(("ARRAY_ELEMENTWISE", rf, rs));
+    }
+
+    let mut st = state(&w, &tas);
+    st.open().unwrap();
+    // SAFETY: columns outlive evaluation.
+    unsafe { st.evaluate(&[a_col.desc(), b_col.desc()], n) }.unwrap();
+    assert!(st.errors().is_empty(), "errors: {:?}", st.errors());
+
+    for (name, r_fast, r_slow) in pairs_f64 {
+        let fast = values::<f64>(&st.outputs()[r_fast], n);
+        let slow = values::<f64>(&st.outputs()[r_slow], n);
+        for i in 0..n {
+            assert_eq!(
+                fast[i].to_bits(),
+                slow[i].to_bits(),
+                "{name} row {i}: fast={} slow={}",
+                fast[i],
+                slow[i]
+            );
+        }
+    }
+    for (name, r_fast, r_slow) in pairs_i32 {
+        assert_eq!(
+            values::<i32>(&st.outputs()[r_fast], n),
+            values::<i32>(&st.outputs()[r_slow], n),
+            "{name}"
+        );
+    }
+    for (name, r_fast, r_slow) in pairs_u8 {
+        assert_eq!(
+            values::<u8>(&st.outputs()[r_fast], n),
+            values::<u8>(&st.outputs()[r_slow], n),
+            "{name}"
+        );
+    }
+    for (name, r_fast, r_slow) in pairs_arr {
+        let fast: Vec<Cell> = read_arrays(&st.outputs()[r_fast], n, 1)
+            .into_iter()
+            .map(shaped)
+            .collect();
+        let slow: Vec<Cell> = read_arrays(&st.outputs()[r_slow], n, 1)
+            .into_iter()
+            .map(shaped)
+            .collect();
+        assert_eq!(fast, slow, "{name}");
+    }
+}
+
+/// Covers Review Round-1 Test Gap #25 for 1D array fast paths & fallbacks:
+/// - Non-contiguous strided 1D fallback (`arr2d[:, 1]`, `stride > 1`) across all `tiers()`
+/// - Missing fast-path ops: `ARRAY_ROUND` (incl. NULL array + fallible `places` under `Op::Guarded`),
+///   scalar-array arith (`scalar op arr` and `arr op scalar`), `ARRAY_DOT_PRODUCT` (equal + mismatch error),
+///   `ARRAY_SCALAR_DOT_PRODUCT`, `L2PRICE_ARRAY` (incl. mismatch error), `ARRAY_EQ` negated (`!=`),
+///   `ARRAY_SORT` with `(desc, nulls_first)` combinations
+/// - `ARRAY_SUBSCRIPT` 1D errors (`0`, `LONG_NULL`, `i64` overflow, `-100`)
+/// - Malformed 1D entries & `Limit::check_1d` (`ArrayTooLarge`)
+#[test]
+fn review_round1_1d_array_edge_cases() {
+    let tas = TestAllocatorState::new();
+
+    // 1. Non-contiguous strided 1D fallback (`arr2d[:, 1]`, stride == 3) across all `tiers()`!
+    {
+        // Build 2D arrays of shape [4, 3]: column 1 is `[1.0, 4.0, 7.0, 10.0]` with stride 3!
+        let m_col = Column::shaped_arrays(
+            &[
+                Some((
+                    vec![4, 3],
+                    vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0],
+                )),
+                Some((
+                    vec![4, 3],
+                    vec![
+                        10.0,
+                        f64::NAN,
+                        20.0,
+                        30.0,
+                        -2.5,
+                        40.0,
+                        50.0,
+                        6.5,
+                        60.0,
+                        70.0,
+                        1.0,
+                        80.0,
+                    ],
+                )),
+                None,
+            ],
+            array(2),
+        );
+        // Expected contiguous 1D column matching `m[:, 2]` (1-based index 2 -> 0-based col 1):
+        let c1_rows: Vec<Option<Vec<f64>>> = vec![
+            Some(vec![1.0, 4.0, 7.0, 10.0]),
+            Some(vec![f64::NAN, -2.5, 6.5, 1.0]),
+            None,
+        ];
+        let c1_col = Column::arrays(&c1_rows, array(1));
+        let b_rows: Vec<Option<Vec<f64>>> = vec![
+            Some(vec![2.0, 3.0, 4.0, 5.0]),
+            Some(vec![1.0, 2.0, 3.0, 4.0]),
+            Some(vec![1.0, 2.0, 3.0, 4.0]),
+        ];
+        let b_col = Column::arrays(&b_rows, array(1));
+        let targets: Vec<f64> = vec![5.0, 5.0, 5.0];
+        let scalars: Vec<f64> = vec![2.5, -1.5, 3.0];
+        let places: Vec<i32> = vec![1, 2, 0];
+
+        let mut w = Writer::default();
+        let make_strided = |w: &mut Writer| -> u16 {
+            let m = w.column(0, array(2));
+            let all = w.range(1, i64::MAX);
+            let col2 = w.long(2);
+            w.array_call("ARRAY_SUBSCRIPT", array(1), &[m, all, col2], &[1, 2])
+        };
+
+        let mut f64_pairs = Vec::new();
+        let mut u8_pairs = Vec::new();
+        let mut arr_pairs = Vec::new();
+        let mut root_id = 0usize;
+        let mut add = |w: &mut Writer, instr: u16| -> usize {
+            w.root(instr);
+            let r = root_id;
+            root_id += 1;
+            r
+        };
+
+        for op in [
+            "ARRAY_SUM",
+            "ARRAY_AVG",
+            "ARRAY_MAX",
+            "ARRAY_MIN",
+            "ARRAY_STDDEV_POP",
+        ] {
+            let s = make_strided(&mut w);
+            let c = w.column(1, array(1));
+            let i1 = w.array_call(op, SqlType::DOUBLE, &[s], &[]);
+            let i2 = w.array_call(op, SqlType::DOUBLE, &[c], &[]);
+            let r1 = add(&mut w, i1);
+            let r2 = add(&mut w, i2);
+            f64_pairs.push((op, r1, r2));
+        }
+        {
+            let s = make_strided(&mut w);
+            let c = w.column(1, array(1));
+            let b1 = w.column(2, array(1));
+            let b2 = w.column(2, array(1));
+            let i1 = w.array_call("ARRAY_DOT_PRODUCT", SqlType::DOUBLE, &[s, b1], &[1]);
+            let i2 = w.array_call("ARRAY_DOT_PRODUCT", SqlType::DOUBLE, &[c, b2], &[1]);
+            let r1 = add(&mut w, i1);
+            let r2 = add(&mut w, i2);
+            f64_pairs.push(("ARRAY_DOT_PRODUCT", r1, r2));
+        }
+        {
+            let s = make_strided(&mut w);
+            let c = w.column(1, array(1));
+            let sc1 = w.column(4, SqlType::DOUBLE);
+            let sc2 = w.column(4, SqlType::DOUBLE);
+            let i1 = w.array_call("ARRAY_SCALAR_DOT_PRODUCT", SqlType::DOUBLE, &[s, sc1], &[]);
+            let i2 = w.array_call("ARRAY_SCALAR_DOT_PRODUCT", SqlType::DOUBLE, &[c, sc2], &[]);
+            let r1 = add(&mut w, i1);
+            let r2 = add(&mut w, i2);
+            f64_pairs.push(("ARRAY_SCALAR_DOT_PRODUCT", r1, r2));
+        }
+        {
+            let t1 = w.column(3, SqlType::DOUBLE);
+            let s = make_strided(&mut w);
+            let p1 = w.column(2, array(1));
+            let t2 = w.column(3, SqlType::DOUBLE);
+            let c = w.column(1, array(1));
+            let p2 = w.column(2, array(1));
+            let i1 = w.array_call("L2PRICE_ARRAY", SqlType::DOUBLE, &[t1, s, p1], &[1, 2]);
+            let i2 = w.array_call("L2PRICE_ARRAY", SqlType::DOUBLE, &[t2, c, p2], &[1, 2]);
+            let r1 = add(&mut w, i1);
+            let r2 = add(&mut w, i2);
+            f64_pairs.push(("L2PRICE_ARRAY", r1, r2));
+        }
+        // ARRAY_EQ negated (!=)
+        {
+            let s = make_strided(&mut w);
+            let b1 = w.column(2, array(1));
+            let c = w.column(1, array(1));
+            let b2 = w.column(2, array(1));
+            let i1 = w.instr(
+                "ARRAY_EQ",
+                flags::NEGATED,
+                SqlType::BOOLEAN,
+                &[s, b1],
+                &[array(1).code() as i64, array(1).code() as i64],
+            );
+            let i2 = w.instr(
+                "ARRAY_EQ",
+                flags::NEGATED,
+                SqlType::BOOLEAN,
+                &[c, b2],
+                &[array(1).code() as i64, array(1).code() as i64],
+            );
+            let r1 = add(&mut w, i1);
+            let r2 = add(&mut w, i2);
+            u8_pairs.push(("ARRAY_NEQ", r1, r2));
+        }
+        // Scalar-array arith (both orders) + ARRAY_ROUND (const & col) + ARRAY_SORT (all 4 combos) + ARRAY_CUM_SUM
+        for op in ["ARRAY_ADD", "ARRAY_SUB", "ARRAY_MUL", "ARRAY_DIV"] {
+            let s = make_strided(&mut w);
+            let sc1 = w.column(4, SqlType::DOUBLE);
+            let c = w.column(1, array(1));
+            let sc2 = w.column(4, SqlType::DOUBLE);
+            let i1 = w.array_call(op, array(1), &[s, sc1], &[1, LIMIT]);
+            let i2 = w.array_call(op, array(1), &[c, sc2], &[1, LIMIT]);
+            let r1 = add(&mut w, i1);
+            let r2 = add(&mut w, i2);
+            arr_pairs.push((op, r1, r2));
+
+            let sc3 = w.column(4, SqlType::DOUBLE);
+            let s2 = make_strided(&mut w);
+            let sc4 = w.column(4, SqlType::DOUBLE);
+            let c2 = w.column(1, array(1));
+            let i3 = w.array_call(op, array(1), &[sc3, s2], &[1, LIMIT]);
+            let i4 = w.array_call(op, array(1), &[sc4, c2], &[1, LIMIT]);
+            let r3 = add(&mut w, i3);
+            let r4 = add(&mut w, i4);
+            arr_pairs.push((op, r3, r4));
+        }
+        {
+            let s = make_strided(&mut w);
+            let k1 = w.int(1);
+            let c = w.column(1, array(1));
+            let k2 = w.int(1);
+            let i1 = w.array_call("ARRAY_ROUND", array(1), &[s, k1], &[LIMIT]);
+            let i2 = w.array_call("ARRAY_ROUND", array(1), &[c, k2], &[LIMIT]);
+            let r1 = add(&mut w, i1);
+            let r2 = add(&mut w, i2);
+            arr_pairs.push(("ARRAY_ROUND_const", r1, r2));
+
+            let s2 = make_strided(&mut w);
+            let p1 = w.column(5, SqlType::INT);
+            let c2 = w.column(1, array(1));
+            let p2 = w.column(5, SqlType::INT);
+            let i3 = w.array_call("ARRAY_ROUND", array(1), &[s2, p1], &[LIMIT]);
+            let i4 = w.array_call("ARRAY_ROUND", array(1), &[c2, p2], &[LIMIT]);
+            let r3 = add(&mut w, i3);
+            let r4 = add(&mut w, i4);
+            arr_pairs.push(("ARRAY_ROUND_col", r3, r4));
+        }
+        for (desc, nulls_first) in [(true, true), (true, false), (false, true), (false, false)] {
+            let s = make_strided(&mut w);
+            let d1 = w.flag(desc);
+            let nf1 = w.flag(nulls_first);
+            let c = w.column(1, array(1));
+            let d2 = w.flag(desc);
+            let nf2 = w.flag(nulls_first);
+            let i1 = w.array_call("ARRAY_SORT", array(1), &[s, d1, nf1], &[LIMIT]);
+            let i2 = w.array_call("ARRAY_SORT", array(1), &[c, d2, nf2], &[LIMIT]);
+            let r1 = add(&mut w, i1);
+            let r2 = add(&mut w, i2);
+            arr_pairs.push(("ARRAY_SORT_flags", r1, r2));
+        }
+        {
+            let s = make_strided(&mut w);
+            let c = w.column(1, array(1));
+            let i1 = w.array_call("ARRAY_CUM_SUM", array(1), &[s], &[LIMIT]);
+            let i2 = w.array_call("ARRAY_CUM_SUM", array(1), &[c], &[LIMIT]);
+            let r1 = add(&mut w, i1);
+            let r2 = add(&mut w, i2);
+            arr_pairs.push(("ARRAY_CUM_SUM", r1, r2));
+        }
+
+        let descs = [
+            m_col.desc(),
+            c1_col.desc(),
+            b_col.desc(),
+            fixed(SqlType::DOUBLE, &targets),
+            fixed(SqlType::DOUBLE, &scalars),
+            fixed(SqlType::INT, &places),
+        ];
+        for tier in tiers() {
+            let mut st = state_on(&w, tier, &tas);
+            st.open().unwrap();
+            // SAFETY: columns outlive evaluation.
+            unsafe { st.evaluate(&descs, 3) }.unwrap();
+            assert!(
+                st.errors().is_empty(),
+                "strided 1D errors: {:?}",
+                st.errors()
+            );
+            for &(name, r1, r2) in &f64_pairs {
+                let v1 = values::<f64>(&st.outputs()[r1], 3);
+                let v2 = values::<f64>(&st.outputs()[r2], 3);
+                for i in 0..3 {
+                    assert_eq!(v1[i].to_bits(), v2[i].to_bits(), "{name} row={i}");
+                }
+            }
+            for &(name, r1, r2) in &u8_pairs {
+                assert_eq!(
+                    values::<u8>(&st.outputs()[r1], 3),
+                    values::<u8>(&st.outputs()[r2], 3),
+                    "{name}"
+                );
+            }
+            for &(name, r1, r2) in &arr_pairs {
+                let v1: Vec<Cell> = read_arrays(&st.outputs()[r1], 3, 1)
+                    .into_iter()
+                    .map(shaped)
+                    .collect();
+                let v2: Vec<Cell> = read_arrays(&st.outputs()[r2], 3, 1)
+                    .into_iter()
+                    .map(shaped)
+                    .collect();
+                assert_eq!(v1, v2, "{name}");
+            }
+        }
+    }
+
+    // 2. Finding #12 regression: ARRAY_ROUND with NULL 1D array + fallible `places` under Op::Guarded
+    //    must NOT trigger the `places` error on the NULL array row!
+    {
+        use crate::kernel::expr::tests::layouts::utf16;
+        let a_col = Column::arrays(&[None, Some(vec![1.25, 2.75])], array(1));
+        let bad_txt = Column::strings(&[Some(utf16("not_an_int")), Some(utf16("0"))]);
+        let mut w = Writer::default();
+        let a = w.column(0, array(1));
+        let txt = w.column(1, SqlType::STRING);
+        let places = w.instr(
+            "CAST",
+            0,
+            SqlType::INT,
+            &[txt],
+            &[SqlType::STRING.code() as i64],
+        );
+        let rnd = w.array_call("ARRAY_ROUND", array(1), &[a, places], &[LIMIT]);
+        w.root(rnd);
+        let mut st = state(&w, &tas);
+        st.open().unwrap();
+        // SAFETY: columns outlive evaluation.
+        unsafe { st.evaluate(&[a_col.desc(), bad_txt.desc()], 2) }.unwrap();
+        assert!(
+            st.errors().is_empty(),
+            "ARRAY_ROUND must guard fallible places when array is NULL, got: {:?}",
+            st.errors()
+        );
+        let out: Vec<Cell> = read_arrays(&st.outputs()[0], 2, 1)
+            .into_iter()
+            .map(shaped)
+            .collect();
+        assert_eq!(out[0], Cell::Null);
+        assert_eq!(out[1], doubles(&[2], &[1.0, 3.0]));
+    }
+
+    // 3. Error paths on 1D fast paths:
+    //    - ARRAY_DOT_PRODUCT length mismatch (`ArrayShapesDiffer`)
+    //    - L2PRICE_ARRAY length mismatch (`ArrayPriceCount`)
+    //    - ARRAY_SUBSCRIPT (`0` -> `ArrayIndexZero`, `LONG_NULL` -> NaN, `1 << 40` -> `ArrayIndexOverflow`, `-100` -> NaN)
+    //    - `Limit::check_1d` (`ArrayTooLarge`)
+    {
+        let a = Column::arrays(&[Some(vec![1.0, 2.0, 3.0])], array(1));
+        let b_short = Column::arrays(&[Some(vec![1.0, 2.0])], array(1));
+        let t = fixed(SqlType::DOUBLE, &[1.0f64]);
+
+        // ARRAY_DOT_PRODUCT mismatch
+        let mut w_dp = Writer::default();
+        let ca = w_dp.column(0, array(1));
+        let cb = w_dp.column(1, array(1));
+        let dp = w_dp.array_call("ARRAY_DOT_PRODUCT", SqlType::DOUBLE, &[ca, cb], &[17]);
+        w_dp.root(dp);
+        let mut st = state(&w_dp, &tas);
+        st.open().unwrap();
+        unsafe { st.evaluate(&[a.desc(), b_short.desc()], 1) }.unwrap();
+        assert_eq!(st.errors().len(), 1);
+        assert_eq!(st.errors()[0].kind, ErrorKind::ArrayShapesDiffer as u16);
+
+        // L2PRICE_ARRAY mismatch
+        let mut w_l2 = Writer::default();
+        let ct = w_l2.column(0, SqlType::DOUBLE);
+        let cs = w_l2.column(1, array(1));
+        let cp = w_l2.column(2, array(1));
+        let l2 = w_l2.array_call("L2PRICE_ARRAY", SqlType::DOUBLE, &[ct, cs, cp], &[21, 29]);
+        w_l2.root(l2);
+        let mut st_l2 = state(&w_l2, &tas);
+        st_l2.open().unwrap();
+        unsafe { st_l2.evaluate(&[t, a.desc(), b_short.desc()], 1) }.unwrap();
+        assert_eq!(st_l2.errors().len(), 1);
+        assert_eq!(st_l2.errors()[0].kind, ErrorKind::ArrayPriceCount as u16);
+
+        // ARRAY_SUBSCRIPT 1D errors & edge indices
+        let a4 = Column::arrays(
+            &[
+                Some(vec![10.0, 20.0]),
+                Some(vec![10.0, 20.0]),
+                Some(vec![10.0, 20.0]),
+                Some(vec![10.0, 20.0]),
+            ],
+            array(1),
+        );
+        let idxs = vec![0i64, LONG_NULL, 1i64 << 40, -100];
+        let mut w_sub = Writer::default();
+        let ca = w_sub.column(0, array(1));
+        let ci = w_sub.column(1, SqlType::LONG);
+        let sub = w_sub.array_call("ARRAY_SUBSCRIPT", SqlType::DOUBLE, &[ca, ci], &[33]);
+        w_sub.root(sub);
+        let mut st_sub = state(&w_sub, &tas);
+        st_sub.open().unwrap();
+        unsafe { st_sub.evaluate(&[a4.desc(), fixed(SqlType::LONG, &idxs)], 4) }.unwrap();
+        let sub_vals = values::<f64>(&st_sub.outputs()[0], 4);
+        assert!(sub_vals[1].is_nan());
+        assert!(sub_vals[3].is_nan());
+        assert_eq!(st_sub.errors().len(), 2);
+        assert_eq!(
+            (st_sub.errors()[0].row, st_sub.errors()[0].kind),
+            (0, ErrorKind::ArrayIndexZero as u16)
+        );
+        assert_eq!(
+            (st_sub.errors()[1].row, st_sub.errors()[1].kind),
+            (2, ErrorKind::ArrayIndexOverflow as u16)
+        );
+
+        // Limit::check_1d (`ArrayTooLarge`) with limit = 2 on a 3-element 1D array!
+        for op in ["ARRAY_NEG", "ARRAY_CUM_SUM", "ARRAY_REVERSE", "ARRAY_SORT"] {
+            let mut w_lim = Writer::default();
+            let ca = w_lim.column(0, array(1));
+            let res = w_lim.array_call(op, array(1), &[ca], &[2]);
+            w_lim.root(res);
+            let mut st_lim = state(&w_lim, &tas);
+            st_lim.open().unwrap();
+            unsafe { st_lim.evaluate(&[a.desc()], 1) }.unwrap();
+            assert_eq!(st_lim.errors().len(), 1, "Limit::check_1d {op}");
+            assert_eq!(
+                st_lim.errors()[0].kind,
+                ErrorKind::ArrayTooLarge as u16,
+                "Limit::check_1d {op}"
+            );
+        }
+    }
+
+    // 4. Malformed 1D entries (size < 4, huge len overflowing size, start < 4, negative len)
+    //    must pass 8-byte alignment in `ArrayEntries::view`, fall back from `Array::read_1d_entry`
+    //    to `Array::read`, and return a `"malformed array"` `KernelError`.
+    {
+        let make_aligned_buf = |len: i32| -> [u64; 4] {
+            let b = len.to_le_bytes();
+            let w0 = u64::from_ne_bytes([b[0], b[1], b[2], b[3], 0, 0, 0, 0]);
+            [w0, 0, 0, 0]
+        };
+        let cases: [(&str, [u64; 4], u64); 4] = [
+            // Truncated entry: size = 2 (< 4)
+            ("size < 4", make_aligned_buf(0), 2),
+            // Huge element count (`len = 1_000_000`, `size = 16`): `elem_bytes > size`
+            ("huge len", make_aligned_buf(1_000_000), 16),
+            // `len = 1`, `size = 11`: `elem_bytes = 8 <= 11`, `start = 3 < 4`
+            ("start < 4", make_aligned_buf(1), 11),
+            // Negative element count (`len = -1`, `size = 16`)
+            ("negative len", make_aligned_buf(-1), 16),
+        ];
+        let mut w = Writer::default();
+        let c = w.column(0, array(1));
+        let sum = w.array_call("ARRAY_SUM", SqlType::DOUBLE, &[c], &[]);
+        w.root(sum);
+        let mut st = state(&w, &tas);
+        st.open().unwrap();
+        for (label, data_words, entry_size) in &cases {
+            let aux: [u64; 2] = [0u64, *entry_size];
+            let desc = ColumnDesc {
+                layout: layout::ARRAY,
+                ty: array(1).code(),
+                data: data_words.as_ptr() as u64,
+                data_size: (data_words.len() * 8) as u64,
+                aux: aux.as_ptr() as u64,
+                aux_size: 16,
+                identity_step: 1,
+                ..ColumnDesc::default()
+            };
+            // SAFETY: 8-byte aligned malformed buffers are readable up to `data_size` / `aux_size`.
+            let err = unsafe { st.evaluate(&[desc], 1) }.unwrap_err();
+            assert!(
+                err.to_string().contains("malformed array"),
+                "expected malformed array error for {label}, got: {err}"
+            );
+        }
+    }
 }

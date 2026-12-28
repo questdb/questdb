@@ -2211,6 +2211,7 @@ public class ColumnPurgeJobTest extends AbstractCairoTest {
                                         .noRandomAccess()
                                         .expectSize()
                                         .withPlanContaining("CoveringIndex on: " + sName)
+                                        .withBatchPlanContaining("Group By", "Index Scan", "keys: " + sName + " = 'x'", "covering index: " + sName)
                                         .returns("c\tsd\n3\t14.5\n");
                             }
                             execute("DROP TABLE t_z");
@@ -2485,6 +2486,19 @@ public class ColumnPurgeJobTest extends AbstractCairoTest {
                                 .expectSize()
                                 .timestamp("ts")
                                 .withPlanContaining("CoveringIndex on: s2 with: ts, x")
+                                .withBatchPlan("""
+                                        -------------------------------------
+                                        | Id | Operation  | Table | Workers |
+                                        -------------------------------------
+                                        |* 0 | Index Scan | t_pci |       1 |
+                                        -------------------------------------
+
+                                          0 - keys: s2 = 'A'
+                                              covering index: s2
+
+                                        Note
+                                          - output ordered by ts
+                                        """)
                                 .returns(replaceTimestampSuffix("""
                                         ts\ts2\tx
                                         1970-01-01T02:00:00.000000Z\tA\t1
@@ -3455,6 +3469,7 @@ public class ColumnPurgeJobTest extends AbstractCairoTest {
                     .expectSize()
                     .timestamp("ts")
                     .withPlanContaining("CoveringIndex on: " + col + " with: ts, d, vc, l")
+                    .withBatchPlanContaining("Index Scan", "keys: " + col + " = 'y'", "covering index: " + col)
                     .returns("ts\t" + col + "\td\tvc\tl\n" + timestamps(rowsOfY));
             assertSqlCursors("SELECT " + projection + " FROM pt WHERE " + col + "::STRING = 'y'", query);
             assertSqlCursors(query.replace("FROM pt", "FROM tw"), query);
@@ -3465,6 +3480,7 @@ public class ColumnPurgeJobTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("CoveringIndex on: " + col)
+                    .withBatchPlanContaining("Group By", "Index Scan", "keys: " + col + " = 'y'", "covering index: " + col)
                     .returns("c\tsd\n" + countAndSumOfY + "\n");
         } catch (AssertionError e) {
             throw new AssertionError(context, e);
@@ -5077,11 +5093,24 @@ public class ColumnPurgeJobTest extends AbstractCairoTest {
      * filters on s read its POSTING index.
      */
     private void assertRowsOfSameMicrosecondTable() throws Exception {
+        // BATCH falls back to Frame Scan when selectivity exceeds the 1/4 threshold (122 of 125 rows match 'a').
         assertQuery("SELECT count(), sum(c2) FROM t_same_us WHERE s = 'a'")
                 .noLeakCheck()
                 .noRandomAccess()
                 .expectSize()
                 .withPlanContaining("Index")
+                .withBatchPlan("""
+                        -------------------------------------------
+                        | Id | Operation    | Table     | Workers |
+                        -------------------------------------------
+                        |  0 | Group By     |           |       1 |
+                        |* 1 | └─Frame Scan | t_same_us |       1 |
+                        -------------------------------------------
+
+                          0 - values: [count(), sum(c2)]
+                          1 - filter: s = 'a'
+                              selectivity: at least 100 of 100 sampled rows, threshold 1/4
+                        """)
                 .returns("""
                         count\tsum
                         122\t10260
@@ -5091,6 +5120,17 @@ public class ColumnPurgeJobTest extends AbstractCairoTest {
                 .noRandomAccess()
                 .expectSize()
                 .withPlanContaining("Index")
+                .withBatchPlan("""
+                        -------------------------------------------
+                        | Id | Operation    | Table     | Workers |
+                        -------------------------------------------
+                        |  0 | Group By     |           |       1 |
+                        |* 1 | └─Index Scan | t_same_us |       1 |
+                        -------------------------------------------
+
+                          0 - values: [count(), sum(c2)]
+                          1 - keys: s = 'b'
+                        """)
                 .returns("""
                         count\tsum
                         3\t0
@@ -5269,6 +5309,19 @@ public class ColumnPurgeJobTest extends AbstractCairoTest {
                 .expectSize()
                 .timestamp("ts")
                 .withPlanContaining("CoveringIndex on: sym with: ts, x")
+                .withBatchPlan("""
+                        ----------------------------------------
+                        | Id | Operation  | Table    | Workers |
+                        ----------------------------------------
+                        |* 0 | Index Scan | t_orphan |       1 |
+                        ----------------------------------------
+
+                          0 - keys: sym = 'Z'
+                              covering index: sym
+
+                        Note
+                          - output ordered by ts
+                        """)
                 .returns(replaceTimestampSuffix("""
                         ts\tsym\tx
                         1970-01-03T02:00:00.000000Z\tZ\t3

@@ -115,16 +115,6 @@ public final class CarrierIdentity {
         }
     }
 
-    public static void creditMemoryTracker(long trackerAddress, long bytes) {
-        try {
-            MemoryTrackerSymbols.CREDIT.invokeExact(trackerAddress, bytes);
-        } catch (RuntimeException | Error e) {
-            throw e;
-        } catch (Throwable t) {
-            throw new AssertionError(t);
-        }
-    }
-
     /**
      * Publishes and drops the current thread's Resource Group delta. A zero
      * tracker address detaches whatever binding the thread holds; otherwise
@@ -143,6 +133,20 @@ public final class CarrierIdentity {
     public static void publishMemoryTracker() {
         try {
             MemoryTrackerSymbols.PUBLISH.invokeExact();
+        } catch (RuntimeException | Error e) {
+            throw e;
+        } catch (Throwable t) {
+            throw new AssertionError(t);
+        }
+    }
+
+    /**
+     * Adds bytes to a Resource Group tracker, whatever its limits, or takes
+     * them off, through the OS-thread-local delta, when they are negative.
+     */
+    public static void settleMemoryTracker(long trackerAddress, long bytes) {
+        try {
+            MemoryTrackerSymbols.SETTLE.invokeExact(trackerAddress, bytes);
         } catch (RuntimeException | Error e) {
             throw e;
         } catch (Throwable t) {
@@ -204,24 +208,24 @@ public final class CarrierIdentity {
      */
     private static final class MemoryTrackerSymbols {
         private static final MethodHandle CHARGE;
-        private static final MethodHandle CREDIT;
         private static final MethodHandle DETACH;
         private static final MethodHandle PUBLISH;
+        private static final MethodHandle SETTLE;
 
         static {
             CHARGE = downcall(
                     "qdb_memory_tracker_try_charge",
                     FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG)
             );
-            CREDIT = downcall(
-                    "qdb_memory_tracker_credit",
-                    FunctionDescriptor.ofVoid(ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG)
-            );
             DETACH = downcall(
                     "qdb_memory_tracker_detach",
                     FunctionDescriptor.ofVoid(ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG)
             );
             PUBLISH = downcall("qdb_memory_tracker_publish", FunctionDescriptor.ofVoid());
+            SETTLE = downcall(
+                    "qdb_memory_tracker_settle",
+                    FunctionDescriptor.ofVoid(ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG)
+            );
         }
 
         private static MethodHandle downcall(String symbol, FunctionDescriptor descriptor) {

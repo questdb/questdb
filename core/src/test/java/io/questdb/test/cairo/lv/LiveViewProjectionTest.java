@@ -579,6 +579,7 @@ public class LiveViewProjectionTest extends AbstractLiveViewTest {
             // clearing the engine out from under the live view the rest of the test drives.
             assertQuery(viewSql)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Projection", "json_extract(j, '$.px'", "Window", "avg(px)")
                     .assertsPlanContaining("memoize(");
             insertJsonRowsWithExactAverages();
             refresh();
@@ -622,6 +623,7 @@ public class LiveViewProjectionTest extends AbstractLiveViewTest {
             execute("CREATE LIVE VIEW lv FLUSH EVERY 100ms START FROM BEGINNING AS " + viewSql);
             assertQuery(viewSql)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Projection", "json_extract(j, '$.px'", "Window", "avg(px)")
                     .assertsPlanContaining("memoize(");
             insertJsonRowsWithExactAverages();
             refresh();
@@ -703,6 +705,7 @@ public class LiveViewProjectionTest extends AbstractLiveViewTest {
             // live view the surrounding test is still driving.
             assertQuery("SELECT ts, sym, json_extract(j, '$.px')::double - avg(px) OVER (" + FRAME + ") AS dev FROM base")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Projection", "json_extract(j, '$.px'", "Window", "avg(px)")
                     .assertsPlanContaining("memoize(");
             // j.px mirrors px, so `dev` is the same moving deviation
             // testOutOfOrderRowReplaysThroughTheProjection asserts - the memoizer is the only
@@ -810,6 +813,7 @@ public class LiveViewProjectionTest extends AbstractLiveViewTest {
             // under the live view the rest of the test drives.
             assertQuery("SELECT ts, sym, json_extract(j, '$.px')::double - avg(px) OVER (PARTITION BY sym ORDER BY ts ROWS 1 PRECEDING) AS dev FROM base")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Projection", "json_extract(j, '$.px'", "Window", "avg(px)")
                     .assertsPlanContaining("memoize(");
             for (int i = 1; i <= 12; i++) {
                 final long seconds = i * 10L;

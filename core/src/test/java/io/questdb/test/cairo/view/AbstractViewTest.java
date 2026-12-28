@@ -334,23 +334,33 @@ class AbstractViewTest extends AbstractCairoTest {
         assertViewState(VIEW1);
     }
 
-    void assertQueryAndPlan(String expected, String query, String expectedPlan, String... expectedReferencedViews) throws Exception {
-        assertQueryAndPlan(expected, query, null, true, true, expectedPlan, expectedReferencedViews);
+    void assertQueryAndDualPlan(String expected, String query, String expectedPlan, String expectedBatchPlan, String... expectedReferencedViews) throws Exception {
+        assertQueryAndDualPlan(expected, query, null, true, true, expectedPlan, expectedBatchPlan, expectedReferencedViews);
     }
 
-    void assertQueryAndPlan(String expected, String query, String expectedTimestamp, boolean supportsRandomAccess, boolean expectSize, String expectedPlan, String... expectedReferencedViews) throws Exception {
+    void assertQueryAndDualPlan(
+            String expected,
+            String query,
+            String expectedTimestamp,
+            boolean supportsRandomAccess,
+            boolean expectSize,
+            String expectedPlan,
+            String expectedBatchPlan,
+            String... expectedReferencedViews
+    ) throws Exception {
         assertQuery(query)
                 .noLeakCheck()
                 .timestamp(expectedTimestamp)
                 .supportsRandomAccess(supportsRandomAccess)
                 .expectSize(expectSize)
+                .withPlan(stripQueryPlanHeader(expectedPlan))
+                .withBatchPlan(stripQueryPlanHeader(expectedBatchPlan))
                 .returns(expected);
         assertReferencedViews(query, expectedReferencedViews);
-        assertQuery("explain " + query)
-                .noLeakCheck()
-                .noRandomAccess()
-                .expectSize()
-                .returns(expectedPlan);
+    }
+
+    private static String stripQueryPlanHeader(String plan) {
+        return plan.startsWith("QUERY PLAN\n") ? plan.substring("QUERY PLAN\n".length()) : plan;
     }
 
     void assertView1AlterFailure(String newViewQuery) {

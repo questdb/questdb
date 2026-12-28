@@ -28,7 +28,9 @@ import io.questdb.griffin.SqlException;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 import io.questdb.std.str.StringSink;
+import io.questdb.test.griffin.fuzz.types.BooleanType;
 import io.questdb.test.griffin.fuzz.types.ColumnKind;
+import io.questdb.test.griffin.fuzz.types.DoubleArrayType;
 import io.questdb.test.griffin.fuzz.types.FuzzColumnType;
 import io.questdb.test.griffin.fuzz.types.FuzzColumnTypes;
 import io.questdb.test.griffin.fuzz.types.IntKeyType;
@@ -76,7 +78,9 @@ import java.time.format.DateTimeFormatter;
  * exercised. Independent draws on the shadow mean a query that reads
  * from the primary (random storage) and the same query rewritten to
  * read from the shadow (different random storage) must agree -- any
- * silent storage divergence surfaces as a row-set mismatch.
+ * silent storage divergence surfaces as a row-set mismatch. The parquet
+ * partitions of either sibling store every other column with a dictionary,
+ * the primary's those that the shadow's do not.
  * <p>
  * With {@link #COMPOSITE_PARTITION_CHANCE} probability the primary backdates
  * a handful of rows into one of its own non-active days, landing between
@@ -165,8 +169,8 @@ public final class FuzzTableFactory {
 
         // Convert statements are queued behind the shadow insert in the WAL
         // queue and processed by the second drain.
-        ParquetConversion primaryParquet = applyParquetConversion(rnd, primaryName, executor);
-        ParquetConversion shadowParquet = applyParquetConversion(rnd, shadowName, executor);
+        ParquetConversion primaryParquet = applyParquetConversion(rnd, primaryName, primaryColumns, 0, executor);
+        ParquetConversion shadowParquet = applyParquetConversion(rnd, shadowName, shadowColumns, 1, executor);
         drainWal.run();
 
         // Retype after the conversion, so that a parquet partition keeps the column in its old type.
@@ -178,6 +182,20 @@ public final class FuzzTableFactory {
                 shadowParquet.mode, shadowParquet.partitions, null, null);
         return new FuzzTable(primaryName, primaryColumns, TS_COLUMN,
                 primaryParquet.mode, primaryParquet.partitions, compositeDay, shadow);
+    }
+
+    /**
+     * Has the Parquet partitions of the table store every other of its columns, those with an index of parity
+     * {@code parity}, with a dictionary where the type allows one that is not its default. A filter may then read the
+     * dictionary, while on the sibling, which encodes the other columns, it reads the rows.
+     */
+    private static void applyDictionaryEncoding(String tableName, ObjList<FuzzColumn> columns, int parity, SqlExecutor executor) throws SqlException {
+        for (int i = parity, n = columns.size(); i < n; i += 2) {
+            final FuzzColumnType type = columns.getQuick(i).getType();
+            if (type != SymbolType.INSTANCE && type != BooleanType.INSTANCE && !(type instanceof DoubleArrayType)) {
+                executor.execute("ALTER TABLE " + tableName + " ALTER COLUMN " + columns.getQuick(i).getName() + " SET PARQUET(RLE_DICTIONARY)");
+            }
+        }
     }
 
     private static boolean isCovered(ObjList<FuzzColumn> columns, String columnName) {
@@ -222,17 +240,27 @@ public final class FuzzTableFactory {
         return day;
     }
 
-    private ParquetConversion applyParquetConversion(Rnd rnd, String tableName, SqlExecutor executor) throws SqlException {
+    private ParquetConversion applyParquetConversion(
+            Rnd rnd,
+            String tableName,
+            ObjList<FuzzColumn> columns,
+            int dictionaryParity,
+            SqlExecutor executor
+    ) throws SqlException {
         ParquetMode mode = pickParquetMode(rnd);
         String partitions = null;
         switch (mode) {
             case NONE -> {
             }
-            case ALL -> executor.execute("ALTER TABLE " + tableName
-                    + " CONVERT PARTITION TO PARQUET WHERE " + TS_COLUMN + " >= 0");
+            case ALL -> {
+                applyDictionaryEncoding(tableName, columns, dictionaryParity, executor);
+                executor.execute("ALTER TABLE " + tableName
+                        + " CONVERT PARTITION TO PARQUET WHERE " + TS_COLUMN + " >= 0");
+            }
             case PARTIAL -> {
                 partitions = pickPartialPartitionList(rnd);
                 if (partitions != null) {
+                    applyDictionaryEncoding(tableName, columns, dictionaryParity, executor);
                     executor.execute("ALTER TABLE " + tableName
                             + " CONVERT PARTITION TO PARQUET LIST " + partitions);
                 } else {

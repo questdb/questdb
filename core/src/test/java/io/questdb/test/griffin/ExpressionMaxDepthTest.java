@@ -65,16 +65,20 @@ public class ExpressionMaxDepthTest extends AbstractCairoTest {
             createTable();
             final StringBuilder chain = new StringBuilder("x = 0");
             final StringBuilder filter = new StringBuilder("(".repeat(MAX_DEPTH - 1)).append("x=0");
+            final StringBuilder batchIn = new StringBuilder("x IN (0");
             for (int i = 1; i < MAX_DEPTH; i++) {
                 chain.append(" OR x = ").append(i);
                 filter.append(" or x=").append(i).append(')');
+                batchIn.append(", ").append(i);
             }
+            batchIn.append(')');
             runOnWorkerStack(() -> assertQuery("SELECT x FROM t WHERE " + chain)
                     .noLeakCheck()
                     .inferRandomAccess()
                     .inferTimestamp()
                     .sizeMayVary()
                     .withPlanContaining("filter: " + filter + '\n')
+                    .withBatchPlanContaining("Table Scan", "filter: " + batchIn)
                     .returns("x\n1\n3\n"));
         });
     }
@@ -97,6 +101,20 @@ public class ExpressionMaxDepthTest extends AbstractCairoTest {
                         .inferTimestamp()
                         .sizeMayVary()
                         .withPlanContaining("partition by [((x=1 or x=3) or (x=5 or x=7))]")
+                        .withBatchPlan("""
+                                ------------------------------------------
+                                | Id | Operation       | Table | Workers |
+                                ------------------------------------------
+                                |  0 | Projection      |       |       1 |
+                                |  1 | └─Cached Window |       |       1 |
+                                |  2 |   └─Table Scan  | t     |       1 |
+                                ------------------------------------------
+
+                                  0 - columns: [x, y]
+                                  1 - functions: [sum(x) AS y]
+                                      partition by: [x IN (1, 3, 5, 7)]
+                                      frame: range between unbounded preceding and current row
+                                """)
                         .returns("x\ty\n1\t4.0\n-2\t-2.0\n3\t4.0\n");
             }
             final String pastLimit = chain + " OR x = 9";
@@ -124,6 +142,15 @@ public class ExpressionMaxDepthTest extends AbstractCairoTest {
                     .inferTimestamp()
                     .sizeMayVary()
                     .withPlanContaining("filter: ((x=1 or x=3) or x=5)\n")
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Table Scan | t     |       1 |
+                            -------------------------------------
+
+                              0 - filter: x IN (1, 3, 5)
+                            """)
                     .returns("x\n1\n3\n");
             assertQuery("SELECT x FROM t WHERE x = 1 OR x = 3 OR x = 5 OR x < 0")
                     .noLeakCheck()
@@ -131,6 +158,15 @@ public class ExpressionMaxDepthTest extends AbstractCairoTest {
                     .inferTimestamp()
                     .sizeMayVary()
                     .withPlanContaining("filter: ((x=1 or x=3) or (x=5 or x<0))\n")
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Table Scan | t     |       1 |
+                            -------------------------------------
+
+                              0 - filter: x IN (1, 3, 5) OR x < 0
+                            """)
                     .returns("x\n1\n-2\n3\n");
             assertRowsOnly("SELECT x FROM t WHERE x > 0 AND x < 5 AND x != 3 AND b", "x\n1\n");
             // five operands nest four deep however they group: the operator that joins the fifth exceeds the limit
@@ -430,14 +466,31 @@ public class ExpressionMaxDepthTest extends AbstractCairoTest {
                         .inferRandomAccess()
                         .inferTimestamp()
                         .sizeMayVary()
+                        // BoundExpressionRewriter declines expanding substitutions above MAX_SUBSTITUTED_NODES (1024),
+                        // keeping Filter above Projection/VirtualRecord on both LEGACY and BATCH
                         .withPlan("""
                                 SelectedRecord
-                                    Async Filter workers: 1
-                                      filter: %d<hour(dateadd('h',1,ts))%s
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: t
+                                    Filter filter: %d<hour(ts2)%s
+                                        VirtualRecord
+                                          functions: [x,dateadd('h',1,ts)]
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: t
                                 """.formatted(pushedTerms + 1, "+x".repeat(pushedTerms)))
+                        .withBatchPlan("""
+                                -------------------------------------------
+                                | Id | Operation        | Table | Workers |
+                                -------------------------------------------
+                                |  0 | Projection       |       |       1 |
+                                |* 1 | └─Filter         |       |       1 |
+                                |  2 |   └─Projection   |       |       1 |
+                                |  3 |     └─Table Scan | t     |       1 |
+                                -------------------------------------------
+
+                                  0 - columns: [x]
+                                  1 - filter: hour(ts2)%s > %d
+                                  2 - columns: [x, dateadd('h', 1, ts) AS ts2]
+                                """.formatted(" + x".repeat(pushedTerms), pushedTerms + 1))
                         .returns("x\n3\n");
                 final int keptTerms = MAX_DEPTH - 2;
                 assertQuery(offsetFilter(keptTerms))
@@ -454,6 +507,20 @@ public class ExpressionMaxDepthTest extends AbstractCairoTest {
                                                 Row forward scan
                                                 Frame forward scan on: t
                                 """.formatted(keptTerms + 1, "+x".repeat(keptTerms)))
+                        .withBatchPlan("""
+                                -------------------------------------------
+                                | Id | Operation        | Table | Workers |
+                                -------------------------------------------
+                                |  0 | Projection       |       |       1 |
+                                |* 1 | └─Filter         |       |       1 |
+                                |  2 |   └─Projection   |       |       1 |
+                                |  3 |     └─Table Scan | t     |       1 |
+                                -------------------------------------------
+
+                                  0 - columns: [x]
+                                  1 - filter: hour(ts2)%s > %d
+                                  2 - columns: [x, dateadd('h', 1, ts) AS ts2]
+                                """.formatted(" + x".repeat(keptTerms), keptTerms + 1))
                         .returns("x\n3\n");
             });
         });
@@ -480,13 +547,17 @@ public class ExpressionMaxDepthTest extends AbstractCairoTest {
             final int projectedDepth = 600;
             final String projected = chain("q.w", " + ", projectedDepth + 1);
             runOnWorkerStack(() -> {
+                // BoundExpressionRewriter declines expanding substitutions above MAX_SUBSTITUTED_NODES (1024)
+                // (projected has 1,201 AST nodes), so neither depth fuses Hash Join with Group By.
                 final int atLimit = MAX_DEPTH - projectedDepth;
                 assertQuery("SELECT g, sum(u" + " + 1".repeat(atLimit - 1) + ") s FROM (SELECT p.g, " + projected + " u FROM p JOIN q ON p.k = q.k) GROUP BY g ORDER BY g")
                         .noLeakCheck()
                         .inferRandomAccess()
                         .inferTimestamp()
                         .sizeMayVary()
-                        .withPlanContaining("Hash Join Group By")
+                        .withPlanContaining("GroupBy", "Hash Join Light")
+                        .withPlanNotContaining("Hash Join Group By")
+                        .withBatchPlanContaining("Group By", "Projection", "Hash Join", "condition: p.k = q.k")
                         .returns("g\ts\n10\t" + (601 * (5 + 6) + 2 * (atLimit - 1)) + "\n20\t" + (601 * 7 + atLimit - 1) + "\n");
                 final int pastLimit = atLimit + 1;
                 assertQuery("SELECT g, sum(u" + " + 1".repeat(pastLimit - 1) + ") s FROM (SELECT p.g, " + projected + " u FROM p JOIN q ON p.k = q.k) GROUP BY g ORDER BY g")
@@ -496,6 +567,7 @@ public class ExpressionMaxDepthTest extends AbstractCairoTest {
                         .sizeMayVary()
                         .withPlanContaining("GroupBy", "Hash Join Light")
                         .withPlanNotContaining("Hash Join Group By")
+                        .withBatchPlanContaining("Group By", "Projection", "Hash Join", "condition: p.k = q.k")
                         .returns("g\ts\n10\t" + (601 * (5 + 6) + 2 * (pastLimit - 1)) + "\n20\t" + (601 * 7 + pastLimit - 1) + "\n");
             });
         });
@@ -512,6 +584,7 @@ public class ExpressionMaxDepthTest extends AbstractCairoTest {
                         .inferTimestamp()
                         .sizeMayVary()
                         .withPlanContaining("VirtualRecord", "x+x+x")
+                        .withBatchPlanContaining("Projection", "x + x + x")
                         .returns("y\n1001\n-2002\n3003\n");
                 assertRowsOnly("SELECT " + nestRight("x", " + ", MAX_DEPTH + 1) + " y FROM t", "y\n1001\n-2002\n3003\n");
                 assertRowsOnly("SELECT " + nest("abs(", "x", ")", MAX_DEPTH) + " y FROM t", "y\n1\n2\n3\n");

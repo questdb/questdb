@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.batch;
 
+import io.questdb.griffin.batch.join.RuntimeFilter;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.RecordMetadata;
@@ -33,7 +34,6 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
-import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
 
 /**
@@ -88,13 +88,28 @@ final class FanOutInput implements SegmentInput {
     }
 
     @Override
+    public void collectUnbuiltProducedFilters(io.questdb.std.ObjList<RuntimeFilter> out) {
+        input.collectUnbuiltProducedFilters(out);
+    }
+
+    @Override
+    public boolean hasUnreadyRuntimeFilter(io.questdb.std.ObjList<RuntimeFilter> candidates) {
+        return input.hasUnreadyRuntimeFilter(candidates);
+    }
+
+    @Override
+    public long preDynamicFilterReportedSize() {
+        return input.preDynamicFilterReportedSize();
+    }
+
+    @Override
     public long reportedSize() {
         return input.reportedSize();
     }
 
-    // Each claim reads a batch of the probing input, before the probe expands its rows.
-    long smallJoinProbeSize() {
-        return input instanceof HashJoinStep join ? join.smallProbeSize() : -1;
+    @Override
+    public long rowBound() {
+        return input.rowBound();
     }
 
     @Override
@@ -111,18 +126,14 @@ final class FanOutInput implements SegmentInput {
         private final BufferPool pool = new BufferPool();
         private final BatchView copied = new BatchView(columns, 1, pool);
         private final BatchLease lease = new BatchLease(null, columns);
-        private final ObjList<SymbolTable> symbols = new ObjList<>();
+        private final SegmentSymbols symbols = new SegmentSymbols(input, false);
         private boolean ready;
-
-        @Override
-        public void addDecodeEvidence(ExchangeEvidence sink) {
-        }
 
         /**
          * Claims the next batch of the input, as many rows as it has.
          */
         @Override
-        public boolean claimNext(int maxRows) {
+        public boolean claimNext(int phase, int maxRows) {
             CairoException.rethrowCleanupFailure(lease.releaseOwners(null));
             if (error.hasError()) {
                 error.throwError();
@@ -142,55 +153,25 @@ final class FanOutInput implements SegmentInput {
                 }
                 lease.accept(copied);
             }
-            for (int i = 0; i < symbolColumns.size(); i++) {
-                final int col = symbolColumns.getQuick(i);
-                lease.getView().getColumn(col).setSymbolTable(symbols.getQuick(col));
-            }
+            symbols.apply(lease.getView(), symbolColumns);
             ready = true;
             return true;
         }
 
         @Override
-        public int claimedRows() {
-            return 0;
-        }
-
-        @Override
         public void close() {
-            final Throwable failure = Misc.freeBestEffort(Misc.freeBestEffort(null, lease), copied);
+            final Throwable failure = Misc.freeBestEffort(Misc.freeBestEffort(symbols.release(null), lease), copied);
             CairoException.rethrowCleanupFailure(pool.release(failure));
         }
 
         @Override
-        public void finishFrame() {
-        }
-
-        @Override
-        public void forgetPages() {
-        }
-
-        @Override
-        public int getBatchRows() {
-            return BatchRuntime.BATCH_ROW_COUNT;
-        }
-
-        @Override
         public SymbolTable getSymbolTable(int columnIndex) {
-            return symbols.getQuiet(columnIndex);
-        }
-
-        @Override
-        public boolean isHeld() {
-            return false;
-        }
-
-        @Override
-        public void limitWindow(int rows) {
+            return symbols.getSymbolTable(columnIndex);
         }
 
         @Override
         public SymbolTable newSymbolTable(int columnIndex) {
-            return input.newSymbolTable(columnIndex);
+            return symbols.newSymbolTable(columnIndex);
         }
 
         @Override
@@ -206,69 +187,17 @@ final class FanOutInput implements SegmentInput {
         public void beginOpen(BatchOpen batchOpen) {
             final SqlExecutionContext context = batchOpen.getExecutionContext();
             ready = false;
-            pool.open(context.getMemoryTracker());
+            pool.open(context);
             copied.open(context.getMemoryTracker());
-            for (int i = 0; i < symbolColumns.size(); i++) {
-                final int col = symbolColumns.getQuick(i);
-                symbols.extendAndSet(col, input.newSymbolTable(col));
-            }
-        }
-
-        @Override
-        public void openMorsel() {
-        }
-
-        @Override
-        public long pendingPageBytes(int rows) {
-            return 0;
-        }
-
-        @Override
-        public int pendingWindowRows() {
-            return 0;
-        }
-
-        /**
-         * None: the lane reads no table.
-         */
-        @Override
-        public long readWindowBytes(long windowBytes) {
-            return 0;
+            symbols.open(symbolColumns);
         }
 
         @Override
         public @Nullable Throwable release(@Nullable Throwable failure) {
             ready = false;
-            failure = Misc.freeObjListIfCloseableBestEffort(failure, symbols);
-            symbols.clear();
+            failure = symbols.release(failure);
             failure = lease.releaseOwners(failure);
             return pool.release(copied.release(failure));
-        }
-
-        @Override
-        public void releaseSpareMemory() {
-        }
-
-        @Override
-        public void rewindFilter() {
-        }
-
-        @Override
-        public void setBatchRows(int rows) {
-        }
-
-        @Override
-        public void setWindowByteLimit(long bytes) {
-        }
-
-        @Override
-        public long takeServedRows() {
-            return 0;
-        }
-
-        @Override
-        public long windowRowBytes() {
-            return 0;
         }
     }
 }

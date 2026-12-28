@@ -281,15 +281,23 @@ public class SqlValidationProcessor implements HttpRequestProcessor, HttpRequest
             } finally {
                 sqlExecutionContext.setQueryVariables(null, null);
             }
-            sqlExecutionContext.storeTelemetry(cc.getType(), TelemetryOrigin.HTTP_QUERY_VALIDATE);
-            state.setCompilerNanos(nanosecondClock.getTicks() - compilationStart);
-            state.setQueryType(cc.getType());
-            // Only SELECT hands the record cursor factory to executeNewSelect/state.of, which
-            // closes it. Every other statement type just confirms its kind and ignores the
-            // factory, so free any factory now to avoid leaking pseudo-select (COPY, BACKUP
-            // DATABASE, CREATE TOKEN, ...), EXPLAIN, or EMPTY factories during validation.
-            if (cc.getType() != CompiledQuery.SELECT) {
-                Misc.free(cc.getRecordCursorFactory());
+            try {
+                sqlExecutionContext.storeTelemetry(cc.getType(), TelemetryOrigin.HTTP_QUERY_VALIDATE);
+                state.setCompilerNanos(nanosecondClock.getTicks() - compilationStart);
+                state.setQueryType(cc.getType());
+                // Only SELECT hands the record cursor factory to executeNewSelect/state.of, which
+                // closes it. Every other statement type just confirms its kind and ignores the
+                // compiled operations and factories, so free them now to avoid leaking INSERT AS
+                // SELECT, UPDATE, ALTER, CREATE AS SELECT, pseudo-select, EXPLAIN, or EMPTY
+                // resources during validation.
+                if (cc.getType() != CompiledQuery.SELECT) {
+                    cc.closeAllButSelect();
+                    Misc.free(cc.getOperation());
+                    Misc.free(cc.getRecordCursorFactory());
+                }
+            } catch (Throwable th) {
+                cc.freeAfterOwnerStartFailure(th);
+                throw th;
             }
             try {
                 switch (state.getQueryType()) {

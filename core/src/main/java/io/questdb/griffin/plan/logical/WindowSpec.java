@@ -24,7 +24,9 @@
 
 package io.questdb.griffin.plan.logical;
 
+import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.model.WindowExpression;
+import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectFactory;
@@ -50,6 +52,7 @@ public final class WindowSpec implements PlanFactSource {
     private int framingMode;
     private boolean isEncoded;
     private boolean isIgnoreNulls;
+    private boolean isOfCurrentRow;
     private boolean isSubsampleKeepFlag;
     private int nullsDescPos;
     private OrderSource orderSource;
@@ -99,6 +102,7 @@ public final class WindowSpec implements PlanFactSource {
         framingMode = 0;
         isEncoded = false;
         isIgnoreNulls = false;
+        isOfCurrentRow = false;
         isSubsampleKeepFlag = false;
         nullsDescPos = 0;
         orderSource = null;
@@ -206,6 +210,25 @@ public final class WindowSpec implements PlanFactSource {
     }
 
     /**
+     * The last row of the frame over rows whose designated timestamp is of {@code timestampType}, see
+     * {@link #getFrameLo}: {@link Long#MAX_VALUE} for UNBOUNDED FOLLOWING. A frame up to the current row that excludes
+     * it ends one unit before: one row, or one timestamp tick, which excludes the rows of the current timestamp.
+     */
+    public long getFrameHi(int timestampType) {
+        final long hi = inTimestampUnits(rowsHi, rowsHiExprTimeUnit, timestampType);
+        return hi == 0 && exclusionKind == WindowExpression.EXCLUDE_CURRENT_ROW ? -1 : hi;
+    }
+
+    /**
+     * The first row of the frame over rows whose designated timestamp is of {@code timestampType}, as a distance from
+     * the current row, below 0 before it: in rows, or for RANGE in the units of that timestamp, as the binder converted
+     * the bound to validate it. {@link Long#MIN_VALUE} for UNBOUNDED PRECEDING.
+     */
+    public long getFrameLo(int timestampType) {
+        return inTimestampUnits(rowsLo, rowsLoExprTimeUnit, timestampType);
+    }
+
+    /**
      * The PARTITION BY of the window as written, which a live-view checkpoint identity carries; null outside a live
      * view.
      */
@@ -307,13 +330,29 @@ public final class WindowSpec implements PlanFactSource {
     }
 
     /**
+     * Whether the call reads its own row alone, see {@link #ofCurrentRow}: neither an order nor a partition changes it.
+     */
+    public boolean isOfCurrentRow() {
+        return isOfCurrentRow;
+    }
+
+    /**
+     * True when the input of the window delivers the rows in this window's ORDER BY on the legacy engine too, see
+     * {@link OrderSource#INPUT}.
+     */
+    public boolean isLegacyOrderDelivered() {
+        PlanFacts.checkDecided(orderSource != null, "WindowSpec.orderSource");
+        return orderSource == OrderSource.INPUT;
+    }
+
+    /**
      * True when the input of the window delivers the rows in this window's ORDER BY, so the window need not order
      * them; operator planning decides it, see {@link OrderSource}, before which a read fails under
      * {@link io.questdb.ParanoiaState#PLAN_PARANOIA_MODE}.
      */
     public boolean isOrderDelivered() {
         PlanFacts.checkDecided(orderSource != null, "WindowSpec.orderSource");
-        return orderSource == OrderSource.INPUT;
+        return orderSource != OrderSource.WINDOW;
     }
 
     /**
@@ -344,8 +383,35 @@ public final class WindowSpec implements PlanFactSource {
         return rowsLo == Long.MIN_VALUE && (rowsHi == Long.MAX_VALUE || framingMode == WindowExpression.FRAMING_RANGE && rowsHi == 0);
     }
 
+    /**
+     * Whether the other window has the frame of this one, and orders by as many columns in the same directions: what the
+     * two windows compare apart from their columns and expressions.
+     */
+    public boolean isSameFrame(WindowSpec other) {
+        return framingMode == other.framingMode && rowsLo == other.rowsLo && rowsHi == other.rowsHi
+                && rowsLoExprTimeUnit == other.rowsLoExprTimeUnit && rowsHiExprTimeUnit == other.rowsHiExprTimeUnit
+                && exclusionKind == other.exclusionKind && isIgnoreNulls == other.isIgnoreNulls
+                && isSubsampleKeepFlag == other.isSubsampleKeepFlag
+                && anchorKind == other.anchorKind && anchorDailyTimeUs == other.anchorDailyTimeUs
+                && Chars.equalsNullable(anchorDailyTimeZone, other.anchorDailyTimeZone)
+                && orderByDirections.equals(other.orderByDirections);
+    }
+
     public boolean isSubsampleKeepFlag() {
         return isSubsampleKeepFlag;
+    }
+
+    /**
+     * Takes the frame of the spec, see {@link #ofFrame(WindowSpec)}, and its keys.
+     */
+    public WindowSpec of(WindowSpec spec) {
+        ofFrame(spec);
+        partitionBy.addAll(spec.partitionBy);
+        orderByColumnIds.addAll(spec.orderByColumnIds);
+        orderByDirections.addAll(spec.orderByDirections);
+        orderByNames.addAll(spec.orderByNames);
+        orderByPositions.addAll(spec.orderByPositions);
+        return this;
     }
 
     public void ofAnchor(
@@ -369,6 +435,20 @@ public final class WindowSpec implements PlanFactSource {
         this.checkpointWindowName = checkpointWindowName;
         this.partitionSignature = partitionSignature;
         this.orderSignature = orderSignature;
+    }
+
+    /**
+     * Takes the null handling of the spec, over a frame of the current row alone and no keys.
+     */
+    public WindowSpec ofCurrentRow(WindowSpec spec) {
+        exclusionKind = WindowExpression.EXCLUDE_NO_OTHERS;
+        framingMode = WindowExpression.FRAMING_ROWS;
+        isIgnoreNulls = spec.isIgnoreNulls;
+        isOfCurrentRow = true;
+        nullsDescPos = spec.nullsDescPos;
+        rowsHiKind = WindowExpression.CURRENT;
+        rowsLoKind = WindowExpression.CURRENT;
+        return this;
     }
 
     public WindowSpec ofFrame(
@@ -425,6 +505,7 @@ public final class WindowSpec implements PlanFactSource {
         exclusionKindPos = spec.exclusionKindPos;
         framingMode = spec.framingMode;
         isIgnoreNulls = spec.isIgnoreNulls;
+        isOfCurrentRow = spec.isOfCurrentRow;
         isSubsampleKeepFlag = spec.isSubsampleKeepFlag;
         nullsDescPos = spec.nullsDescPos;
         orderSignature = spec.orderSignature;
@@ -464,6 +545,10 @@ public final class WindowSpec implements PlanFactSource {
         orderSource = isOrderDelivered ? OrderSource.INPUT : OrderSource.WINDOW;
     }
 
+    public void setOrderSource(OrderSource orderSource) {
+        this.orderSource = orderSource;
+    }
+
     @Override
     public void visitFacts(PlanFactRecorder visitor) {
         visitor.facts("orderByDirections", orderByDirections);
@@ -479,6 +564,7 @@ public final class WindowSpec implements PlanFactSource {
         visitor.fact("framingMode", framingMode);
         visitor.fact("isEncoded", isEncoded);
         visitor.fact("isIgnoreNulls", isIgnoreNulls);
+        visitor.fact("isOfCurrentRow", isOfCurrentRow);
         visitor.fact("isSubsampleKeepFlag", isSubsampleKeepFlag);
         visitor.fact("nullsDescPos", nullsDescPos);
         visitor.fact("orderSignature", orderSignature);
@@ -502,6 +588,10 @@ public final class WindowSpec implements PlanFactSource {
         PlanReads.expressions(partitionBy, visitor);
         PlanReads.columnIds(orderByColumnIds, orderByPositions, visitor);
         anchor = PlanReads.expression(anchor, visitor);
+    }
+
+    private static long inTimestampUnits(long bound, char unit, int timestampType) {
+        return unit != 0 && ColumnType.isTimestamp(timestampType) ? ColumnType.getTimestampDriver(timestampType).from(bound, unit) : bound;
     }
 
     private boolean isPartitionColumn(int columnId) {
@@ -530,9 +620,13 @@ public final class WindowSpec implements PlanFactSource {
      */
     public enum OrderSource {
         /**
-         * The input of the window delivers the order.
+         * The input of the window delivers the order on both engines.
          */
         INPUT,
+        /**
+         * The input of the window delivers the order on the batch engine alone.
+         */
+        BATCH_INPUT,
         /**
          * The window orders the rows itself.
          */

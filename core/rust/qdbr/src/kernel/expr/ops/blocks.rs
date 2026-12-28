@@ -33,7 +33,6 @@
 //! [`map`] applies a formula that cannot fail, [`try_map`] one that can, and
 //! [`run`] one that leaves some rows to scalar code.
 
-use std::array;
 use std::simd::cmp::SimdPartialEq;
 use std::simd::{simd_swizzle, Mask, MaskElement, Select};
 
@@ -184,10 +183,26 @@ fn select_words<M: MaskElement, const N: usize>(
     b: Words<N>,
 ) -> Words<N> {
     let mask = mask.cast::<i64>();
-    array::from_fn(
+    let mut words = b;
+    each_word::<N>(
         #[inline(always)]
-        |word| mask.select(a[word], b[word]),
-    )
+        |word| words[word] = mask.select(a[word], b[word]),
+    );
+    words
+}
+
+/// Calls `f` with the index of each word of a value, from the last one down. A
+/// loop over vectors, which the compiler takes for a large one and leaves as it
+/// is, would keep the words in memory and expand a mask once for each.
+#[inline(always)]
+pub fn each_word<const N: usize>(mut f: impl FnMut(usize)) {
+    const { assert!(N == 2 || N == 4) };
+    if N == 4 {
+        f(3);
+        f(2);
+    }
+    f(1);
+    f(0);
 }
 
 /// The lanes of a mask over 64-bit words.
@@ -204,9 +219,10 @@ pub fn is_null<const N: usize>(words: Words<N>) -> Lanes64 {
 #[inline(always)]
 pub fn equal<const N: usize>(a: Words<N>, b: Words<N>) -> Lanes64 {
     let mut differences = splat(0);
-    for (a, b) in a.into_iter().zip(b) {
-        differences |= a ^ b;
-    }
+    each_word::<N>(
+        #[inline(always)]
+        |word| differences |= a[word] ^ b[word],
+    );
     differences.simd_eq(splat(0))
 }
 
@@ -220,6 +236,12 @@ pub trait Source: Copy {
     /// The values of the rows from `block * LANES`; the lanes past the last
     /// row hold zeros.
     fn block(&self, block: usize) -> Self::Lanes;
+    /// [`Self::block`] in a loop, which would check the rows of every operand at
+    /// every step, in more instructions than most formulas take.
+    ///
+    /// # Safety
+    /// The operand has [`LANES`] rows from `block * LANES`, or one value for all.
+    unsafe fn whole_block(&self, block: usize) -> Self::Lanes;
     /// The values of at most [`LANES`] `rows`.
     fn pick(&self, rows: &[u32]) -> Self::Lanes;
 }
@@ -278,6 +300,17 @@ impl<A: Cell> Source for Operand<'_, A> {
                     None => A::load(&padded(tail)),
                 }
             }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn whole_block(&self, block: usize) -> A::Lanes {
+        match self {
+            Self::Shared(_, lanes) => *lanes,
+            // SAFETY: the caller guarantees that the values have the block.
+            Self::Each(values) => unsafe {
+                A::load(values.as_chunks::<LANES>().0.get_unchecked(block))
+            },
         }
     }
 
@@ -471,7 +504,9 @@ where
                     let (value, ok) = f(load(
                         operands,
                         #[inline(always)]
-                        |operand| operand.block(block),
+                        // SAFETY: every operand has a value for each row, as
+                        // `values` does.
+                        |operand| unsafe { operand.whole_block(block) },
                     ));
                     *out = R::store(value);
                     let left = !ok & ALL_LANES;

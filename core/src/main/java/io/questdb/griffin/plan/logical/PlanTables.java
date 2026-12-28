@@ -88,6 +88,7 @@ public final class PlanTables implements Mutable {
     }
 
     public PlanTables detach() {
+        peakTableCount = Math.max(peakTableCount, tableCount);
         final PlanTables copy = new PlanTables();
         for (int i = 0; i < tableCount; i++) {
             copy.tables.add(tables.getQuick(i));

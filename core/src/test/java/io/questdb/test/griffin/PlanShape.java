@@ -30,8 +30,11 @@ import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.TextPlanSink;
+import io.questdb.griffin.plan.logical.JoinInput;
 import io.questdb.griffin.plan.logical.JoinPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
+import io.questdb.griffin.plan.logical.OutputSchema;
+import io.questdb.std.ObjList;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -70,6 +73,20 @@ final class PlanShape {
             Assert.assertNotNull(found);
             assertion.check(found);
         }
+    }
+
+    /**
+     * The names of the columns of its own input that {@code step} puts out.
+     */
+    static String columnNames(JoinInput step) {
+        final OutputSchema output = step.getOutput();
+        final ObjList<CharSequence> names = new ObjList<>();
+        for (int i = 0, n = output.getColumnCount(); i < n; i++) {
+            if (step.getInput().getOutput().getColumnIndexById(output.getColumnId(i)) >= 0) {
+                names.add(output.getColumnName(i));
+            }
+        }
+        return names.toString();
     }
 
     static <T extends LogicalPlan> T find(LogicalPlan plan, Class<T> type) {

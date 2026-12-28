@@ -196,29 +196,14 @@ public final class ConcurrentTimeFrameCursorImpl implements ConcurrentTimeFrameC
 
     @Override
     public long open() {
-        return openFrame(false);
-    }
-
-    @Override
-    public long tryOpen() {
-        return openFrame(true);
-    }
-
-    private long openFrame(boolean canWait) {
         final int frameIndex = timeFrame.getFrameIndex();
         final int frameCount = sharedState.getFrameCount();
         if (frameIndex < 0 || frameIndex >= frameCount) {
             throw CairoException.nonCritical().put("open call on uninitialized time frame");
         }
+        // Ensure the partition is opened (column addresses patched)
         final int partitionIndex = sharedState.getFramePartitionIndexes().get(frameIndex);
-        if (canWait && lastOpenedPartitionIndex != partitionIndex) {
-            if (!sharedState.tryEnsurePartitionOpened(partitionIndex)) {
-                return FRAME_PENDING;
-            }
-            lastOpenedPartitionIndex = partitionIndex;
-        } else {
-            ensurePartitionOpened(partitionIndex);
-        }
+        ensurePartitionOpened(partitionIndex);
 
         final int cacheOffset = frameIndex * FRAME_CACHE_LONGS;
         long rowCount = frameTimestampCache.get(cacheOffset + 2);

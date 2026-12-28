@@ -30,9 +30,17 @@ use super::automaton::{Form, Goal};
 use super::machine::{Machine, OutOfSteps};
 use super::matcher::{compile, Group, Matcher, Regex, Source, Subject};
 use super::program::Program;
+use super::scan::ByteSet;
 use super::syntax::{Names, Node, ParseError, Tree};
 use super::text::{Bytes, Text, Units};
 use crate::allocator::TestAllocatorState;
+use crate::kernel::expr::services::Services;
+#[cfg(unix)]
+use crate::kernel::fixtures::Guarded;
+use crate::kernel::simd::{dispatch, Isa, Simd, SimdTask, Tier};
+use crate::kernel::test_seed;
+use rand::rngs::StdRng;
+use rand::{RngExt, SeedableRng};
 
 type Unit = [u8; 2];
 
@@ -65,15 +73,42 @@ impl Spans {
     }
 }
 
+fn tiers() -> impl Iterator<Item = Tier> {
+    Isa::ALL.iter().filter_map(|&isa| Tier::new(isa).ok())
+}
+
+/// The matches that the machine finds on every tier, and also with its stack for a pattern
+/// that needs none.
 fn run_machine(tree: &Tree, text: impl Text, steps: u64) -> Result<String, OutOfSteps> {
-    let program = Program::new(tree);
+    let mut program = Program::new(tree);
+    let expected = find_all(tree, &program, text, steps, Tier::detect());
+    let check = |program: &Program| {
+        for tier in tiers() {
+            let actual = find_all(tree, program, text, steps, tier);
+            assert_eq!(actual, expected, "{}", tier.isa().name());
+        }
+    };
+    check(&program);
+    if program.direct.take().is_some() {
+        check(&program);
+    }
+    expected
+}
+
+fn find_all(
+    tree: &Tree,
+    program: &Program,
+    text: impl Text,
+    steps: u64,
+    tier: Tier,
+) -> Result<String, OutOfSteps> {
     let tas = TestAllocatorState::new();
     let mut machine = Machine::new(&tas.allocator());
     machine.allow(steps);
     machine.reset(text.len(), false);
     let mut spans = Spans::default();
     let mut from = 0;
-    while machine.find(&program, text, from).unwrap()? {
+    while machine.find(tier, program, text, from).unwrap()? {
         spans.push((0..=tree.group_count).map(|group| machine.group(group)));
         let (start, end) = machine.group(0).unwrap();
         from = end + (start == end) as usize;
@@ -93,7 +128,7 @@ fn run_matcher(
     let tas = TestAllocatorState::new();
     let regex = Regex::new(tree, Goal::Find(groups), Form::Chars, &tas.allocator()).unwrap();
     let mut matcher = Matcher::new(&regex);
-    matcher.begin(&regex);
+    matcher.begin(&regex, Tier::detect());
     let is_automaton = runs_automaton && matcher.run_automaton(&regex);
     let mut matches = matcher.open(&regex, subject).unwrap().unwrap();
     let source = matches.source();
@@ -121,7 +156,7 @@ fn test(tree: &Tree, text: &[Unit]) -> bool {
     let tas = TestAllocatorState::new();
     let regex = Regex::new(tree, Goal::Test, Form::Chars, &tas.allocator()).unwrap();
     let mut matcher = Matcher::new(&regex);
-    matcher.begin(&regex);
+    matcher.begin(&regex, Tier::detect());
     let mut test = |subject| {
         let is_match = matcher.test(&regex, subject).unwrap().unwrap();
         // the table of a small pattern agrees with the other engines
@@ -260,6 +295,238 @@ fn engines_agree_on_long_texts() {
     }
 }
 
+/// The matcher without a stack finds what the machine finds with one, which the table of
+/// Java checks.
+#[test]
+fn patterns_that_need_no_stack_match_as_with_one() {
+    // with a text that each matches
+    const DIRECT: [(&str, &str); 29] = [
+        (
+            r"^https?://(?:www\.)?([^/]+)/.*$",
+            "https://www.example.com/a/b?c=d&e=f",
+        ),
+        (r"^https?://(?:www\.)?([^/]+)/.*", "http://www./"),
+        (r"^(https?)://([^/]+)(/.*)$", "https://a.b/"),
+        (r"^(?:https?|ftp)://([^/:]+)", "ftp://example.com:80"),
+        (r"^(?:(?:www|m)\.)?([^/.]+)\.com", "m.example.com/a"),
+        (r"^(?:a|ab|)([^b]*)b", "aab"),
+        (r"^(?:a|ab)(?:b|bc)c*$", "abccc"),
+        (r"^(?:ab)??([a-c]*)$", "abcab"),
+        (r"^(?:a|b|c|ab)(?:x|y)([^\n]*)\z", "aby123"),
+        (r"^(?:a|ab)a?b([/w]*)$", "ababww/"),
+        (
+            r"^https://www\.example\.com/a?b(\w+)",
+            "https://www.example.com/abcd",
+        ),
+        (r"^[^/]*/([^/]*)/", "/a/"),
+        (r"^(\w+)\W*\z", "Az09_ -\u{e9}-"),
+        (r"^(\d*)", "0123456789"),
+        (r"^([^a-z0-9.]*)\z", "--ABC--"),
+        (r"^([acegikmoqsuwy]+)\W", "ace-"),
+        (r"^(\S+)\s", "abc\u{e9}/\t"),
+        (r"^[a-z][0-9]", "a1"),
+        (r"^([\x{80}-\x{10FFFF}]*)a", "\u{e9}\u{20ac}\u{1F600}a"),
+        ("^([\u{e9}a-z]*)$", "a\u{e9}b"),
+        (r"^((?s).*)\z", "a\nb"),
+        (r"(?d)^(\w*)([\r,]*)$", "aa,\r,\n"),
+        (r"(?m)\A(.*)$", "a\r\nb"),
+        (r"^(.*)$", "a\u{85}"),
+        (r"(?d)^(.*)$", "a\r\n"),
+        (r"^()a?$", "a"),
+        (r"^", "b"),
+        (r"^$", "\r\n"),
+        (r"^(.*)\z", "abc\u{e9}"),
+    ];
+    // runs that may give back, three of them line ends, two choices that may, a zero, a run
+    // and a group in a choice, a run and a choice that never give back, a run with another
+    // limit, and too many literals
+    const OTHERS: [&str; 13] = [
+        "^(.*)/(.*)$",
+        "^((?s).*)$",
+        r"^(\w+)\W*$",
+        r"^(\w+)[\r,]*$",
+        r"^(?:https?|ftp)://([^/:]+)(?::\d+)?",
+        "^(?:a|ab)()(?:b|bc)c*$",
+        r"^\x00a$",
+        "^(www)?a",
+        "^s?+s",
+        "^(?:a|b)?+$",
+        "^a{2,3}$",
+        "^(?:a|b|c|d|e)$",
+        "a",
+    ];
+    const PARTS: [&[u8]; 24] = [
+        b"https://",
+        b"http://",
+        b"www.",
+        b"m.",
+        b"example.com",
+        b"/",
+        b"/",
+        b"a",
+        b"b",
+        b"ab",
+        b"x",
+        b"abcabcabcdefghijklmnopqrstuvw0123456789",
+        b" ",
+        b"\n",
+        b"\r",
+        b"\r\n",
+        b"\t",
+        b"\0",
+        b"\x7F",
+        b"\xC2\x85",
+        b"\xE2\x80\xA8",
+        b"\xC3\xA9",
+        b"\xF0\x9F\x98\x80",
+        b"\xFF",
+    ];
+    for pattern in OTHERS {
+        assert!(Program::new(&tree(pattern)).direct.is_none(), "{pattern}");
+    }
+    let mut random = StdRng::seed_from_u64(test_seed());
+    for (pattern, sample) in DIRECT {
+        let tree = tree(pattern);
+        assert!(Program::new(&tree).direct.is_some(), "{pattern}");
+        let found = run_machine(&tree, Units(&units(sample)), 1 << 20).unwrap();
+        assert!(!found.is_empty(), "{pattern}");
+        let sample = sample.as_bytes();
+        for _ in 0..400 {
+            // parts between the start of a match and the end of one
+            let mut text = sample[..random.random_range(0..=sample.len())].to_vec();
+            for _ in 0..random.random_range(0..5) {
+                text.extend(PARTS[random.random_range(0..PARTS.len())]);
+            }
+            text.extend(&sample[random.random_range(0..=sample.len())..]);
+            run_machine(&tree, Bytes(&text), 1 << 20).unwrap();
+            let of_units = units(&String::from_utf8_lossy(&text));
+            run_machine(&tree, Units(&of_units), 1 << 20).unwrap();
+        }
+    }
+}
+
+struct Search<'a, T> {
+    set: &'a ByteSet,
+    text: T,
+    from: usize,
+    to: usize,
+}
+
+impl<T: Text> SimdTask for Search<'_, T> {
+    type Output = (usize, usize, u64);
+
+    #[inline(always)]
+    fn run<S: Simd>(self, simd: S) -> Self::Output {
+        let Self { set, text, from, to } = self;
+        let members = if from < text.len() {
+            set.members(simd, text, from)
+        } else {
+            0
+        };
+        (
+            set.first(simd, text, from),
+            set.last(simd, text, from, to),
+            members,
+        )
+    }
+}
+
+fn search_as_unit_by_unit(
+    set: &ByteSet,
+    text: impl Text,
+    is_in: impl Fn(u32) -> bool,
+    from: usize,
+    to: usize,
+) {
+    let is_in = |&at: &usize| is_in(text.unit(at));
+    let expected = (
+        (from..text.len()).find(is_in).unwrap_or(text.len()),
+        (from..to).rev().find(is_in).map_or(from, |at| at + 1),
+        (from..text.len().min(from + 64))
+            .filter(is_in)
+            .fold(0, |bits, at| bits | 1 << (at - from)),
+    );
+    for tier in tiers() {
+        let actual = dispatch(tier, Search { set, text, from, to });
+        let name = tier.isa().name();
+        assert_eq!(
+            actual,
+            expected,
+            "{set:?} {from}..{to} of {} on {name}",
+            text.len()
+        );
+    }
+}
+
+/// Each kind of set, in texts of all lengths around the blocks, which end where the memory
+/// does.
+#[cfg(unix)]
+#[test]
+fn a_search_finds_what_a_look_at_each_unit_finds() {
+    let bit = |text: &str| text.bytes().fold(0u128, |bits, byte| bits | 1 << byte);
+    let letters = bit("abcdefghijklmnopqrstuvwxyz");
+    let capitals = letters >> 32;
+    let digits = bit("0123456789");
+    let sets = [
+        0,
+        u128::MAX,
+        bit("/"),
+        !bit("/"),
+        bit("\n\r"),
+        bit("ab"),
+        !bit("\n\r"),
+        digits,
+        !digits,
+        letters | capitals | digits | bit("_"),
+        !(letters | capitals | digits | bit("_")),
+        letters | capitals | digits | bit("_.%+-"),
+        bit("acegikmoqsuwy"),
+        1,
+        1 | 1 << 127,
+        u128::MAX - 1,
+    ];
+    let mut guarded = Guarded::new();
+    let mut random = StdRng::seed_from_u64(test_seed());
+    for ascii in sets {
+        for has_others in [false, true] {
+            let set = ByteSet::new([ascii as u64, (ascii >> 64) as u64], has_others);
+            let is_in = |unit: u32| {
+                if unit < 0x80 {
+                    ascii >> unit & 1 != 0
+                } else {
+                    has_others
+                }
+            };
+            for len in (0..140).chain([255, 256, 257]) {
+                // units in the set, or not in it, are rare, or neither
+                let share = [0.02, 0.5, 0.98][random.random_range(0..3)];
+                let mut unit = |bound: u32| loop {
+                    let unit = random.random_range(0..bound);
+                    if is_in(unit) == random.random_bool(share) || random.random_bool(0.01) {
+                        break unit;
+                    }
+                };
+                let bytes: Vec<u8> = (0..len).map(|_| unit(0x100) as u8).collect();
+                let wide: Vec<Unit> = (0..len)
+                    .map(|at| {
+                        (unit(if at % 2 == 0 { 0x1_0000 } else { 0x100 }) as u16).to_le_bytes()
+                    })
+                    .collect();
+                for _ in 0..4 {
+                    let from = random.random_range(0..=len);
+                    let to = random.random_range(from..=len);
+                    for text in guarded.copies(&bytes) {
+                        search_as_unit_by_unit(&set, Bytes(text), is_in, from, to);
+                    }
+                    for text in guarded.copies(wide.as_flattened()) {
+                        search_as_unit_by_unit(&set, Units(text.as_chunks().0), is_in, from, to);
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn malformed_patterns_fail_as_in_java() {
     let name = |name: &str| name.chars().map(u32::from).collect::<Vec<_>>();
@@ -343,11 +610,31 @@ fn a_match_ends_with_its_steps() {
     let tree = tree("(?=((a|aa)+)+b)c");
     let text = units(&"a".repeat(64));
     assert_eq!(run_machine(&tree, Units(&text), 100_000), Err(OutOfSteps));
-    // short texts take none of the budget
+    // a short text needs no more steps than it comes with
     assert_eq!(
         run_machine(&tree, Units(&units("aaab")), 0),
         Ok(String::new())
     );
+}
+
+#[test]
+fn the_table_of_a_small_pattern_answers_short_texts_alone() {
+    let tas = TestAllocatorState::new().with_memory_tracker();
+    let tree = tree("9.*1.*2.*3");
+    let regex = Regex::new(&tree, Goal::Test, Form::Chars, &tas.allocator()).unwrap();
+    let pattern = tas.tracker_used();
+    let mut matcher = Matcher::new(&regex);
+    let mut test = |text: &str| {
+        matcher.begin(&regex, Tier::detect());
+        let is_match = matcher.test(&regex, Subject::Utf8(text.as_bytes(), true));
+        matcher.end(&Services::NONE).unwrap();
+        (is_match.unwrap().unwrap(), tas.tracker_used() - pattern)
+    };
+    assert_eq!(test("8 9 123"), (true, 0));
+    assert_eq!(test("1 9"), (false, 0));
+    let (is_match, memory) = test(&format!("9{}123", " ".repeat(1000)));
+    assert!(is_match);
+    assert_ne!(memory, 0);
 }
 
 #[test]

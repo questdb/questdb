@@ -112,7 +112,9 @@ public class ReadParquetFunctionFactory implements FunctionFactory {
         } catch (CairoException e) {
             throw SqlException.$(argPos.getQuick(0), "error reading parquet file ").put('[').put(e.getErrno()).put("]: ").put(e.getFlyweightMessage());
         } catch (Throwable e) {
-            throw SqlException.$(argPos.getQuick(0), "failed to read parquet file: ").put(filePath).put(": ").put(e.getMessage());
+            // Capture the message before SqlException.$() resets the thread-local singleton under -da.
+            final String message = e.getMessage();
+            throw SqlException.$(argPos.getQuick(0), "failed to read parquet file: ").put(filePath).put(": ").put(message);
         }
     }
 

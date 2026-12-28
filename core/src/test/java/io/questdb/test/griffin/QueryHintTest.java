@@ -25,6 +25,7 @@
 package io.questdb.test.griffin;
 
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.std.Misc;
 import io.questdb.test.AbstractCairoTest;
@@ -128,9 +129,15 @@ public class QueryHintTest extends AbstractCairoTest {
                 try {
                     retained = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory();
                     explain = compiler.compile("EXPLAIN " + sql, sqlExecutionContext).getRecordCursorFactory();
-                    TestUtils.assertContains(printFactory(explain), "driveByCache: true");
+                    // LEGACY asof_memoized_driveby hint is ignored by BATCH; BATCH hints are covered in PlanHintsTest.
+                    if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                        TestUtils.assertContains(printFactory(explain), "driveByCache: true");
+                    }
                     try (RecordCursorFactory factory = compiler.compile("SELECT l.id lid,r.id rid FROM lp_hint_m l ASOF JOIN lp_hint_s r ON(sym)", sqlExecutionContext).getRecordCursorFactory()) {
-                        TestUtils.assertContains(planText(factory), "AsOf Join Fast");
+                        // AsOf Join Fast is LEGACY's unhinted ASOF operator name; BATCH uses Asof Join Frame Lookup.
+                        if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                            TestUtils.assertContains(planText(factory), "AsOf Join Fast");
+                        }
                         assertRowsOnly(factory, ASOF_ROWS);
                     }
                     compiler.clear();
@@ -141,21 +148,24 @@ public class QueryHintTest extends AbstractCairoTest {
                 }
             }
             try (RecordCursorFactory factory = retained; RecordCursorFactory explanation = explain) {
-                TestUtils.assertContains(planText(factory), "driveByCache: true");
                 assertRowsOnly(factory, ASOF_ROWS);
-                TestUtils.assertEquals("""
-                        QUERY PLAN
-                        SelectedRecord
-                            AsOf Join Memoized Scan
-                              condition: r.sym=l.sym
-                              driveByCache: true
-                                PageFrame
-                                    Row forward scan
-                                    Frame forward scan on: lp_hint_m
-                                PageFrame
-                                    Row forward scan
-                                    Frame forward scan on: lp_hint_s
-                        """, printFactory(explanation));
+                // LEGACY asof_memoized_driveby hint and PageFrame EXPLAIN format are LEGACY-specific.
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    TestUtils.assertContains(planText(factory), "driveByCache: true");
+                    TestUtils.assertEquals("""
+                            QUERY PLAN
+                            SelectedRecord
+                                AsOf Join Memoized Scan
+                                  condition: r.sym=l.sym
+                                  driveByCache: true
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: lp_hint_m
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: lp_hint_s
+                            """, printFactory(explanation));
+                }
             }
         });
     }
@@ -273,10 +283,13 @@ public class QueryHintTest extends AbstractCairoTest {
 
     private void assertHintPlan(String sql, String algorithm, String property, String expected) throws Exception {
         try (RecordCursorFactory factory = select(sql)) {
-            final String plan = planText(factory);
-            TestUtils.assertContains(plan, algorithm);
-            if (property != null) {
-                TestUtils.assertContains(plan, property);
+            // LEGACY ASOF/scan hints are ignored by BATCH; BATCH hints are tested in PlanHintsTest.
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                final String plan = planText(factory);
+                TestUtils.assertContains(plan, algorithm);
+                if (property != null) {
+                    TestUtils.assertContains(plan, property);
+                }
             }
             assertRowsOnly(factory, expected);
         }

@@ -256,7 +256,9 @@ public class CompositeFrameCacheTest extends AbstractCairoTest {
                 }
 
                 TestUtils.assertSqlCursors(engine, sqlExecutionContext, "ref", "t", LOG);
-                assertQuery("SELECT ts, v FROM t WHERE s = 'k0'").assertsPlanContaining("Index");
+                assertQuery("SELECT ts, v FROM t WHERE s = 'k0'")
+                        .withBatchPlanContaining("Index Scan", "keys: s = 'k0'")
+                        .assertsPlanContaining("Index");
                 for (int k = 0; k < 5; k++) {
                     TestUtils.assertSqlCursors(
                             engine,

@@ -26,7 +26,6 @@ package io.questdb.test.cairo.crash;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.ColumnPurgeJob;
-import io.questdb.cairo.CommitMode;
 import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.RecoveryCoordinator;
 import io.questdb.cairo.TableReader;
@@ -45,7 +44,6 @@ import io.questdb.cairo.wal.WalPurgeJob;
 import io.questdb.cairo.wal.WalWriter;
 import io.questdb.cairo.wal.seq.SeqTxnTracker;
 import io.questdb.griffin.SqlException;
-import io.questdb.log.Log;
 import io.questdb.mp.SCSequence;
 import io.questdb.std.Chars;
 import io.questdb.std.NumericException;
@@ -1478,9 +1476,16 @@ public class RandomizedAdaptiveCrashFuzzTest extends AbstractAdaptiveCrashSweepT
             assertBaselinePartitionIsParquet(IPQ_TABLE);
             if (iteration == 0) {
                 // The index serves the oracle's lookups on the Parquet table; the twin's lookups bypass any index.
+                // On BATCH, non-covering bitmap lookup over 3 symbols (~35% > 1/4 threshold) adapts to Frame Scan.
                 assertQuery(indexedSymbolLookup(IPQ_TABLE, "s1")).noLeakCheck()
+                        .withBatchPlanContaining(
+                                isCoveringIndex ? "Index Scan" : "Frame Scan",
+                                isCoveringIndex ? "covering index: sym" : "selectivity:"
+                        )
                         .assertsPlanContaining(isCoveringIndex ? "CoveringIndex on: sym" : "Index forward scan on: sym");
-                assertQuery(plainSymbolLookup(IPQ_TABLE, "s1")).noLeakCheck().assertsPlanNotContaining("Index");
+                assertQuery(plainSymbolLookup(IPQ_TABLE, "s1")).noLeakCheck()
+                        .withBatchPlanNotContaining("Index Scan", "Frame Scan")
+                        .assertsPlanNotContaining("Index");
                 keyFilesBefore = parquetDayIndexKeyFiles();
                 try (TableReader reader = engine.getReader(token)) {
                     baselineSymNameTxn = parquetDaySymNameTxn(reader);

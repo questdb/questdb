@@ -24,19 +24,21 @@
 
 package io.questdb.test.griffin.batch;
 
+import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.arr.DirectArray;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.AggregateLowering;
 import io.questdb.griffin.BuiltinFunctionLowerings;
 import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
-import io.questdb.griffin.batch.AggregateKernelFactory;
 import io.questdb.griffin.batch.BatchTestHooks;
+import io.questdb.griffin.engine.functions.test.TestSumStringGroupByFunctionFactory;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
@@ -58,6 +60,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 /** Checks the aggregate declarations of the registered factories and their SQL results. */
 public class AggregateLoweringTest extends AbstractCairoTest {
+    // the tests that share the calls of the routed signatures, which run for minutes
+    private static final int ROUTED_PARTS = 4;
     // a column of each physical type the routed signatures read, with NULL, zero, both signs, the extremes, one step
     // inside them, and the special values of the floating types, DECIMALs of each width at their extremes, SYMBOL and
     // text values with empty, non-ASCII and long values, a UUID and a LONG256 at their extremes and with few distinct
@@ -110,21 +114,26 @@ public class AggregateLoweringTest extends AbstractCairoTest {
             FROM long_sequence(5_000)) TIMESTAMP(ts)""";
 
     @Test
-    public void testGroupStoresDoNotBindLegacyAggregateCallbacks() throws Exception {
+    public void testGroupByDoesNotBindLegacyAggregateCallbacks() throws Exception {
         final String function = "io/questdb/griffin/engine/functions/GroupByFunction";
         final String updater = "io/questdb/griffin/engine/groupby/GroupByFunctionsUpdater";
         final String generator = updater + "Factory";
-        for (String name : new String[]{"GroupStore", "BatchAggregate", "BatchGroupMerge", "BatchPartialAggregate", "BatchPartitionAggregate"}) {
-            assertNoAggregateDependency(Class.forName("io.questdb.griffin.batch." + name), function, updater, generator);
+        for (String name : new String[]{
+                "io.questdb.griffin.batch.agg.BatchDistinct",
+                "io.questdb.griffin.batch.agg.GroupSpec",
+                "io.questdb.griffin.batch.agg.HashGroupBy",
+                "io.questdb.griffin.batch.agg.HashGroups",
+                "io.questdb.griffin.batch.agg.StreamGroupBy",
+                "io.questdb.griffin.batch.agg.StreamGroups"
+        }) {
+            assertNoAggregateDependency(Class.forName(name), function, updater, generator);
         }
-        // AggregateState names the borrowed functions in its public constructor and accessor.
-        assertNoAggregateDependency(Class.forName("io.questdb.griffin.batch.AggregateState"), updater, generator);
     }
 
     @Test
     public void testWindowJoinDoesNotBindLegacyAggregateCallbacks() throws Exception {
         final String updater = "io/questdb/griffin/engine/groupby/GroupByFunctionsUpdater";
-        assertNoAggregateDependency(Class.forName("io.questdb.griffin.batch.BatchWindowJoin"),
+        assertNoAggregateDependency(Class.forName("io.questdb.griffin.batch.join.BatchWindowJoin"),
                 "io/questdb/griffin/engine/functions/GroupByFunction", updater, updater + "Factory");
     }
 
@@ -163,25 +172,80 @@ public class AggregateLoweringTest extends AbstractCairoTest {
             for (int i = 0, n = overloads.size(); i < n; i++) {
                 final FunctionFactoryDescriptor overload = overloads.getQuick(i);
                 final String className = overload.getImplementation().getClass().getName();
-                if (!overload.getFactory().isGroupBy() || overload.getImplementation() instanceof AggregateKernelFactory) {
+                if (!overload.getFactory().isGroupBy()) {
                     continue;
                 }
                 final AggregateLowering.Family family = overload.getAggregateLowering();
                 if (family == null) {
-                    unrouted.add(className);
+                    unrouted.add(overload.getFactory().getSignature() + " (" + className + ")");
                 } else if (overload.getSigArgCount() > 0 && !overload.isArgumentReadForEveryRow() && !conditional.contains(family)) {
                     unsupportedDemand.add(overload.getFactory().getSignature() + " (" + className + ")");
                 }
             }
         });
-        Assert.assertEquals("", String.join("\n", unrouted));
+        // it reads its texts as numbers, adds these up and returns NULL, for the tests of LEGACY's row callbacks alone
+        Assert.assertEquals("sum_t(S) (" + TestSumStringGroupByFunctionFactory.class.getName() + ")", String.join("\n", unrouted));
         Assert.assertEquals("", String.join("\n", unsupportedDemand));
     }
 
     @Test
-    public void testRoutedAggregatesRunOnKernelsAndMatchLegacy() throws Exception {
-        // Run each declared signature over its physical input types, computed arguments and execution parameters.
-        // Each accepted ordinary aggregate, SAMPLE BY and WINDOW JOIN must use kernels and match legacy's rows.
+    public void testRoutedAggregatesRunOnKernelsAndMatchLegacyPart0() throws Exception {
+        assertRoutedAggregates(0);
+    }
+
+    @Test
+    public void testRoutedAggregatesRunOnKernelsAndMatchLegacyPart1() throws Exception {
+        assertRoutedAggregates(1);
+    }
+
+    @Test
+    public void testRoutedAggregatesRunOnKernelsAndMatchLegacyPart2() throws Exception {
+        assertRoutedAggregates(2);
+    }
+
+    @Test
+    public void testRoutedAggregatesRunOnKernelsAndMatchLegacyPart3() throws Exception {
+        assertRoutedAggregates(3);
+    }
+
+    @Test
+    public void testStringDistinctAggOfComputedSymbolCopiesOnlyItsTexts() throws Exception {
+        // the kernel copies the texts of a computed SYMBOL, which has no files: those of the keys its rows hold, whatever
+        // the other inputs and the rows a FILTER leaves out hold, and those of the keys that later batches add; a copy of
+        // more keys passes the memory limit
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE keys AS (SELECT x v, x % 3 k, (x * 1_000_000)::TIMESTAMP ts FROM long_sequence(9_000)) TIMESTAMP(ts)");
+            final String call = "string_distinct_agg(('s' || v % 7_000)::SYMBOL, ',')";
+            final StringSink expected = new StringSink();
+            expected.put("d\n");
+            for (int v = 1; v <= 7_000; v++) {
+                expected.put(v > 1 ? "," : "").put('s').put(v % 7_000);
+            }
+            expected.put('\n');
+            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 8L << 20);
+            try {
+                TestUtils.assertEquals(expected, print("SELECT " + call + " d FROM keys", QueryEngine.BATCH));
+                for (String sql : new String[]{
+                        "SELECT k, " + call + " FROM keys",
+                        "SELECT " + call + " FILTER (WHERE v % 5 = 2) FROM keys",
+                        "SELECT k, " + call + " FILTER (WHERE v > 6_000) FROM keys",
+                        "SELECT ts, " + call + " FROM keys SAMPLE BY 1s ALIGN TO FIRST OBSERVATION",
+                        "SELECT ts, k, " + call + " FROM keys SAMPLE BY 1h ALIGN TO FIRST OBSERVATION"
+                }) {
+                    assertBatchMatchesLegacy(sql, false);
+                }
+            } finally {
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
+            }
+        });
+    }
+
+    /**
+     * Runs each declared signature over its physical input types, computed arguments and execution parameters: each
+     * accepted ordinary aggregate, SAMPLE BY and WINDOW JOIN must use kernels and match legacy's rows. A test runs every
+     * {@link #ROUTED_PARTS}th call from call {@code part} on, so that the tests of all parts run every call.
+     */
+    private void assertRoutedAggregates(int part) throws Exception {
         assertMemoryLeak(() -> {
             execute(TYPES);
             execute("CREATE TABLE probes (probe_time TIMESTAMP) TIMESTAMP(probe_time)");
@@ -192,14 +256,6 @@ public class AggregateLoweringTest extends AbstractCairoTest {
             hooks.setCompileObserver(new BatchTestHooks.CompileObserver() {
                 @Override
                 public void onGenerate() {
-                }
-
-                @Override
-                public void onJitCompile() {
-                }
-
-                @Override
-                public void onJitSerialize() {
                 }
 
                 @Override
@@ -219,7 +275,8 @@ public class AggregateLoweringTest extends AbstractCairoTest {
                 engine.getFunctionFactoryCache().getFactories().forEach((name, overloads) -> {
                     for (int i = 0, n = overloads.size(); i < n; i++) {
                         final FunctionFactoryDescriptor overload = overloads.getQuick(i);
-                        if (overload.getAggregateLowering() == null) {
+                        // the factories of the tests have parameters of their own
+                        if (overload.getAggregateLowering() == null || overload.getFactory().getClass().getName().contains(".functions.test.")) {
                             continue;
                         }
                         if (overload.getSigArgCount() == 0) {
@@ -247,7 +304,11 @@ public class AggregateLoweringTest extends AbstractCairoTest {
                         }
                     }
                 });
+                int index = 0;
                 for (Map.Entry<String, AggregateLowering.Family> entry : calls.entrySet()) {
+                    if (index++ % ROUTED_PARTS != part) {
+                        continue;
+                    }
                     final String call = entry.getKey();
                     for (String sql : new String[]{
                             "SELECT " + call + " FROM types",
@@ -260,7 +321,7 @@ public class AggregateLoweringTest extends AbstractCairoTest {
                             "SELECT ts, k, " + call + " FROM types SAMPLE BY 3s ALIGN TO FIRST OBSERVATION"
                     }) {
                         legacyCalls.set(0);
-                        assertBatchMatchesLegacy(sql);
+                        assertBatchMatchesLegacy(sql, isAdding(entry.getValue()));
                         Assert.assertEquals(sql, 0, legacyCalls.get());
                     }
                     final String window = "SELECT probe_time, " + call + " q FROM probes WINDOW JOIN types "
@@ -270,19 +331,19 @@ public class AggregateLoweringTest extends AbstractCairoTest {
                         case SPARKLINE -> assertRejected(window, call, "sparkline() requires the base query to provide ascending designated timestamp order");
                         // A WINDOW JOIN designates the master's time. The aggregate takes the slave's timestamp.
                         case TWAP -> assertRejected(window, call, "twap() requires the table's designated timestamp as the second argument");
-                        default -> assertBatchMatchesLegacy(window);
+                        default -> assertBatchMatchesLegacy(window, isAdding(entry.getValue()));
                     }
                     Assert.assertEquals(window, 0, legacyCalls.get());
                 }
                 // GROUPING() and GROUPING_ID() under each kind of grouping sets, over all rows and over none
-                for (String sql : new String[]{
+                for (String sql : part != 0 ? new String[0] : new String[]{
                         "SELECT k, b, grouping(k) gk, grouping(b) gb, grouping_id(k, b) gkb, grouping_id(b, k) gbk, count() FROM types GROUP BY ROLLUP(k, b)",
                         "SELECT k, b, grouping_id(k, b) gkb, grouping(k) gk, sum(i) FROM types GROUP BY CUBE(k, b)",
                         "SELECT k, b, e, grouping_id(e, k, b) g, count() FROM types GROUP BY GROUPING SETS ((k, b), (e), ())",
                         "SELECT k, b, grouping_id(k, b) g, count() FROM types WHERE id < 0 GROUP BY ROLLUP(k, b)"
                 }) {
                     legacyCalls.set(0);
-                    assertBatchMatchesLegacy(sql);
+                    assertBatchMatchesLegacy(sql, false);
                     Assert.assertEquals(sql, 0, legacyCalls.get());
                 }
             } finally {
@@ -337,7 +398,12 @@ public class AggregateLoweringTest extends AbstractCairoTest {
         engine.getFunctionFactoryCache().getFactories().forEach((name, overloads) -> {
             for (int i = 0, n = overloads.size(); i < n; i++) {
                 final FunctionFactoryDescriptor overload = overloads.getQuick(i);
-                final AggregateLowering.Family lowering = BuiltinFunctionLowerings.aggregateLowering(overload.getImplementation().getClass());
+                final Class<?> implementation = overload.getImplementation().getClass();
+                if (implementation.getPackage() == TestSumStringGroupByFunctionFactory.class.getPackage()) {
+                    // the functions of the tests declare their family themselves
+                    continue;
+                }
+                final AggregateLowering.Family lowering = BuiltinFunctionLowerings.aggregateLowering(implementation);
                 final String signature = overload.getFactory().getSignature();
                 Assert.assertEquals(signature, lowering, overload.getAggregateLowering());
                 if (lowering != null) {
@@ -351,20 +417,85 @@ public class AggregateLoweringTest extends AbstractCairoTest {
     }
 
     /**
-     * Compares the batch rows with legacy's serial plan, which updates its functions row by row and lays its groups out
-     * as one map: its parallel and vectorized plans lay out the groups by worker, and its vectorized functions sum
-     * otherwise, so they are no reference for the order or the bits of a result.
+     * Compares the batch rows with legacy's serial plan, which updates its functions row by row: its vectorized functions
+     * sum otherwise, so they are no reference for the bits of a result. The kernels add a long run of rows of one
+     * group in lanes, so a result of a function that is {@code isAdding} DOUBLE or FLOAT values may differ in its last
+     * digits.
      */
-    private static void assertBatchMatchesLegacy(String sql) throws Exception {
+    private static void assertBatchMatchesLegacy(String sql, boolean isAdding) throws Exception {
         final boolean isParallel = sqlExecutionContext.isParallelGroupByEnabled();
         sqlExecutionContext.setParallelGroupByEnabled(false);
         final String legacy;
         try {
-            legacy = printOrFailure(sql, QueryEngine.LEGACY);
+            legacy = inGroupOrder(sql, printOrFailure(sql, QueryEngine.LEGACY));
         } finally {
             sqlExecutionContext.setParallelGroupByEnabled(isParallel);
         }
-        TestUtils.assertEquals(sql, legacy, printOrFailure(sql, QueryEngine.BATCH));
+        final String batch = inGroupOrder(sql, printOrFailure(sql, QueryEngine.BATCH));
+        if (!isAdding || !isSumOfOtherOrder(sql, legacy, batch)) {
+            TestUtils.assertEquals(sql, legacy, batch);
+        }
+    }
+
+    /**
+     * The groups that {@code sql} printed as {@code rows}: a SAMPLE BY and a WINDOW JOIN put theirs out in the order of time, and
+     * a GROUP BY its groups in any order, of which this is that of their text.
+     */
+    private static String inGroupOrder(String sql, String rows) {
+        if (sql.contains("SAMPLE BY") || sql.contains("WINDOW JOIN")) {
+            return rows;
+        }
+        final String[] lines = rows.split("\n", -1);
+        Arrays.sort(lines, 1, Math.max(1, lines.length - 1));
+        return String.join("\n", lines);
+    }
+
+    /**
+     * Whether {@code family} adds up floating-point numbers, whose sum depends on the order of the additions.
+     */
+    private static boolean isAdding(AggregateLowering.Family family) {
+        return switch (family) {
+            case AVG, CORR, COVAR_POP, COVAR_SAMP, GEOMEAN, KSUM, KURTOSIS_POP, KURTOSIS_SAMP, NSUM, REGR_INTERCEPT, REGR_R2, REGR_SLOPE,
+                 SKEWNESS_POP, SKEWNESS_SAMP, STDDEV_POP, STDDEV_SAMP, SUM, VAR_POP, VAR_SAMP, VWAP, WEIGHTED_AVG -> true;
+            default -> false;
+        };
+    }
+
+    /**
+     * Whether the rows of {@code legacy} and {@code batch} differ in nothing but the last digits of DOUBLE and FLOAT
+     * values.
+     */
+    private static boolean isSumOfOtherOrder(String sql, String legacy, String batch) throws Exception {
+        final String[] legacyRows = legacy.split("\n", -1);
+        final String[] batchRows = batch.split("\n", -1);
+        if (legacyRows.length != batchRows.length || !legacyRows[0].equals(batchRows[0])) {
+            return false;
+        }
+        try (RecordCursorFactory factory = select(sql)) {
+            final RecordMetadata metadata = factory.getMetadata();
+            for (int row = 1; row < legacyRows.length; row++) {
+                final String[] legacyCells = legacyRows[row].split("\t", -1);
+                final String[] batchCells = batchRows[row].split("\t", -1);
+                if (legacyCells.length != batchCells.length) {
+                    return false;
+                }
+                for (int i = 0; i < legacyCells.length; i++) {
+                    if (legacyCells[i].equals(batchCells[i])) {
+                        continue;
+                    }
+                    final int type = ColumnType.tagOf(metadata.getColumnType(i));
+                    if (type != ColumnType.DOUBLE && type != ColumnType.FLOAT || legacyCells[i].equals("null") || batchCells[i].equals("null")) {
+                        return false;
+                    }
+                    final double expected = Double.parseDouble(legacyCells[i]);
+                    final double error = Math.abs(expected) * (type == ColumnType.DOUBLE ? 1e-13 : 1e-5);
+                    if (Math.abs(expected - Double.parseDouble(batchCells[i])) > error) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
     }
 
     private static void assertRejected(String sql, String call, String message) {
@@ -509,6 +640,7 @@ public class AggregateLoweringTest extends AbstractCairoTest {
      * executions return the same rows.
      */
     private static String print(String sql, QueryEngine queryEngine) throws Exception {
+        final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
         sqlExecutionContext.setQueryEngine(queryEngine);
         try (RecordCursorFactory factory = select(sql)) {
             final StringSink first = new StringSink();
@@ -525,7 +657,7 @@ public class AggregateLoweringTest extends AbstractCairoTest {
             }
             return first.toString();
         } finally {
-            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+            sqlExecutionContext.setQueryEngine(previousEngine);
         }
     }
 }

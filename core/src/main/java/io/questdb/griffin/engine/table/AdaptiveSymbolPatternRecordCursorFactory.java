@@ -399,6 +399,15 @@ public class AdaptiveSymbolPatternRecordCursorFactory extends AbstractRecordCurs
         return dfcFactory.getTableToken();
     }
 
+    @Override
+    public boolean hasNonNullTimestamp() {
+        final int timestampIndex = getMetadata().getTimestampIndex();
+        return timestampIndex >= 0
+                && indexDelegate.hasNonNullTimestamp()
+                && scanDelegate.hasNonNullTimestamp()
+                && (coveringDelegate == null || coveringDelegate.hasNonNullTimestamp());
+    }
+
     // Each open hands out the rows of one delegate, so the answer must hold for every delegate it could open, as
     // getScanDirection()'s does.
     @Override

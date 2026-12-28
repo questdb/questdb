@@ -33,7 +33,15 @@ public interface PlanLines {
 
     CharSequence getLine(int idx);
 
+    default CharSequence getLineB(int idx) {
+        return getLine(idx);
+    }
+
     int getLineCount();
+
+    default int getLineLength(int idx) {
+        return getLine(idx).length();
+    }
 
     void of(RecordCursorFactory factory, SqlExecutionContext executionContext);
 }

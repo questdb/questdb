@@ -64,19 +64,14 @@ fn resolve(
     // Java returns NULL without a look at the other operands
     let is_null_char = declared_type(raw, 1)?.tag() == tag::CHAR && is_null_constant(raw, cx, 1)?;
     if is_null_char || is_null_constant(raw, cx, 2)? {
-        return Ok(Some(Op::Fixed { value: View::NULL.to_value_bytes() }));
+        return Ok(Some(cx.fixed(View::NULL.to_value_bytes())?));
     }
     // a CHAR delimiter reads as the text of it, and 0 as NULL
     if !text_arg(raw, cx, 0, raw.ty, conversions)? || !text_arg(raw, cx, 1, raw.ty, conversions)? {
         return Ok(None);
     }
     convert_arg(raw, cx, 2, SqlType::INT, Mode::Implicit, conversions)?;
-    Ok(Some(Op::Prepared(Preparer {
-        name: "SPLIT_PART",
-        prepare,
-        setup: SetupArgs::at(2),
-        can_fail: false,
-    })))
+    Ok(Some(Op::Prepared(Preparer::new(prepare, SetupArgs::at(2)))))
 }
 
 /// The position of the field in the query is the first immediate after the

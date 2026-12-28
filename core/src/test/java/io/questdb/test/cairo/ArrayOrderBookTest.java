@@ -84,6 +84,16 @@ public class ArrayOrderBookTest extends AbstractCairoTest {
                     "FROM order_book";
             assertQuery(sql)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation    | Table      | Workers |
+                            --------------------------------------------
+                            |  0 | Projection   |            |       1 |
+                            |  1 | └─Table Scan | order_book |       1 |
+                            --------------------------------------------
+
+                              0 - columns: [array_sum([](asks, 2, 1 : 4)) AS ask_vol, array_sum([](bids, 2, 1 : 4)) AS bid_vol, bid_vol / ask_vol AS ratio]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [memoize(array_sum(asks[2,1:4])),memoize(array_sum(bids[2,1:4])),bid_vol/ask_vol]
@@ -138,6 +148,16 @@ public class ArrayOrderBookTest extends AbstractCairoTest {
                     "FROM order_book";
             assertQuery(sql)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation    | Table      | Workers |
+                            --------------------------------------------
+                            |  0 | Projection   |            |       1 |
+                            |  1 | └─Table Scan | order_book |       1 |
+                            --------------------------------------------
+
+                              0 - columns: [round(([]([](asks, 1), 1) + []([](bids, 1), 1)) / 2, 2) AS mid_price, ([](asks, 1) - mid_price) * [](asks, 2) AS weighted_ask_pressure, (mid_price - [](bids, 1)) * [](bids, 2) AS weighted_bid_pressure]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [memoize(round(asks[1,1]+bids[1,1]/2,2)),asks[1]-mid_price*asks[2],mid_price-bids[1]*bids[2]]
@@ -245,6 +265,17 @@ public class ArrayOrderBookTest extends AbstractCairoTest {
                     "WHERE top > 3 * deep";
             assertQuery(sql)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation    | Table      | Workers |
+                            --------------------------------------------
+                            |  0 | Projection   |            |       1 |
+                            |* 1 | └─Table Scan | order_book |       1 |
+                            --------------------------------------------
+
+                              0 - columns: [array_avg([](asks, 2, 1 : 3)) AS top, array_avg([](asks, 2, 3 : 6)) AS deep]
+                              1 - filter: array_avg([](asks, 2, 1 : 3)) > 3 * array_avg([](asks, 2, 3 : 6))
+                            """)
                     .assertsPlan("""
                             Filter filter: 3*deep<top
                                 VirtualRecord

@@ -421,6 +421,16 @@ public interface RecordCursorFactory extends Closeable, Sinkable, Plannable {
     }
 
     /**
+     * Returns true when the column that this factory's metadata marks as its timestamp is guaranteed
+     * never to hold NULL (for example a table's designated timestamp, a SAMPLE BY bucket, a series,
+     * or an explicit TIMESTAMP declaration), rather than a nullable timestamp column promoted to the
+     * metadata's timestamp index solely by {@code ORDER BY}.
+     */
+    default boolean hasNonNullTimestamp() {
+        return getMetadata().getTimestampIndex() >= 0;
+    }
+
+    /**
      * Returns true when the column that this factory's metadata marks as its timestamp holds, in every row, the
      * designated timestamp of the table row that the factory read, unchanged, and the rows follow the direction that
      * {@link #getScanDirection()} reports: ascending for {@link #SCAN_DIRECTION_FORWARD}, descending for

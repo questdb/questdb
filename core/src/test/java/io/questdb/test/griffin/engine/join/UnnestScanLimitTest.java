@@ -121,6 +121,7 @@ public class UnnestScanLimitTest extends AbstractCairoTest {
             Assert.assertEquals(unlimitedError, getError(sql + " LIMIT -2"));
             assertQuery(sql + " LIMIT -2")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Limit", "limit: -2", "Unnest", "expressions: [matmul(t.m, t.n)]", "filter: t.x > 1")
                     .assertsPlanContaining("fan-out limit: 2");
             // the table answers once the row is fixed
             execute("UPDATE tc SET n = ARRAY[[1.0], [1.0]] WHERE id = 3");
@@ -204,6 +205,22 @@ public class UnnestScanLimitTest extends AbstractCairoTest {
                                                 Row backward scan
                                                 Frame backward scan on: ta
                             """)
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Limit            |       |       1 |
+                            |  1 | └─Projection     |       |       1 |
+                            |  2 |   └─Unnest       |       |       1 |
+                            |* 3 |     └─Table Scan | ta    |       1 |
+                            -------------------------------------------
+
+                              0 - limit: -2
+                              1 - columns: [t.id, u.val]
+                              2 - expressions: [t.arr]
+                                  columns: [val]
+                              3 - filter: t.x > 1
+                            """)
                     .returns(HEADER + rows(5, 7));
             // a positive LIMIT stops the forward scan from above, through UNNEST
             assertQuery(SQL + " LIMIT 2")
@@ -221,6 +238,22 @@ public class UnnestScanLimitTest extends AbstractCairoTest {
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: ta
+                            """)
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Limit            |       |       1 |
+                            |  1 | └─Projection     |       |       1 |
+                            |  2 |   └─Unnest       |       |       1 |
+                            |* 3 |     └─Table Scan | ta    |       1 |
+                            -------------------------------------------
+
+                              0 - limit: 2
+                              1 - columns: [t.id, u.val]
+                              2 - expressions: [t.arr]
+                                  columns: [val]
+                              3 - filter: t.x > 1
                             """)
                     .returns(HEADER + rows(0, 2));
         });
@@ -433,6 +466,22 @@ public class UnnestScanLimitTest extends AbstractCairoTest {
                                             + "                    Row backward scan\n"
                                             + "                    Frame backward scan on: tj\n"
                             )
+                            .withBatchPlan("""
+                                    -------------------------------------------
+                                    | Id | Operation        | Table | Workers |
+                                    -------------------------------------------
+                                    |  0 | Limit            |       |       1 |
+                                    |  1 | └─Projection     |       |       1 |
+                                    |  2 |   └─Unnest       |       |       1 |
+                                    |* 3 |     └─Table Scan | tj    |       1 |
+                                    -------------------------------------------
+
+                                      0 - limit: -3
+                                      1 - columns: [t.id, u.v]
+                                      2 - expressions: [json_extract(t.d, '$.a')]
+                                          columns: [v]
+                                      3 - filter: t.x > 0
+                                    """)
                             .returns(expectedNeg3);
 
                     assertQuery(sql + " LIMIT 3")
@@ -451,6 +500,22 @@ public class UnnestScanLimitTest extends AbstractCairoTest {
                                             + "                    Row forward scan\n"
                                             + "                    Frame forward scan on: tj\n"
                             )
+                            .withBatchPlan("""
+                                    -------------------------------------------
+                                    | Id | Operation        | Table | Workers |
+                                    -------------------------------------------
+                                    |  0 | Limit            |       |       1 |
+                                    |  1 | └─Projection     |       |       1 |
+                                    |  2 |   └─Unnest       |       |       1 |
+                                    |* 3 |     └─Table Scan | tj    |       1 |
+                                    -------------------------------------------
+
+                                      0 - limit: 3
+                                      1 - columns: [t.id, u.v]
+                                      2 - expressions: [json_extract(t.d, '$.a')]
+                                          columns: [v]
+                                      3 - filter: t.x > 0
+                                    """)
                             .returns(expectedPos3);
 
                     bindVariableService.clear();
@@ -472,6 +537,22 @@ public class UnnestScanLimitTest extends AbstractCairoTest {
                                             + "                    Row backward scan\n"
                                             + "                    Frame backward scan on: tj\n"
                             )
+                            .withBatchPlan("""
+                                    -------------------------------------------
+                                    | Id | Operation        | Table | Workers |
+                                    -------------------------------------------
+                                    |  0 | Limit            |       |       1 |
+                                    |  1 | └─Projection     |       |       1 |
+                                    |  2 |   └─Unnest       |       |       1 |
+                                    |* 3 |     └─Table Scan | tj    |       1 |
+                                    -------------------------------------------
+
+                                      0 - limit: $1
+                                      1 - columns: [t.id, u.v]
+                                      2 - expressions: [json_extract(t.d, '$.a')]
+                                          columns: [v]
+                                      3 - filter: t.x > 0
+                                    """)
                             .returns(expectedNeg3);
 
                     bindVariableService.setLong(0, 3);
@@ -491,6 +572,22 @@ public class UnnestScanLimitTest extends AbstractCairoTest {
                                             + "                    Row forward scan\n"
                                             + "                    Frame forward scan on: tj\n"
                             )
+                            .withBatchPlan("""
+                                    -------------------------------------------
+                                    | Id | Operation        | Table | Workers |
+                                    -------------------------------------------
+                                    |  0 | Limit            |       |       1 |
+                                    |  1 | └─Projection     |       |       1 |
+                                    |  2 |   └─Unnest       |       |       1 |
+                                    |* 3 |     └─Table Scan | tj    |       1 |
+                                    -------------------------------------------
+
+                                      0 - limit: $1
+                                      1 - columns: [t.id, u.v]
+                                      2 - expressions: [json_extract(t.d, '$.a')]
+                                          columns: [v]
+                                      3 - filter: t.x > 0
+                                    """)
                             .returns(expectedPos3);
 
                     assertQuery(wrappedSql + " LIMIT -3")
@@ -510,6 +607,22 @@ public class UnnestScanLimitTest extends AbstractCairoTest {
                                             + "                    Row backward scan\n"
                                             + "                    Frame backward scan on: tj\n"
                             )
+                            .withBatchPlan("""
+                                    -------------------------------------------
+                                    | Id | Operation        | Table | Workers |
+                                    -------------------------------------------
+                                    |  0 | Limit            |       |       1 |
+                                    |  1 | └─Projection     |       |       1 |
+                                    |  2 |   └─Unnest       |       |       1 |
+                                    |* 3 |     └─Table Scan | tj    |       1 |
+                                    -------------------------------------------
+
+                                      0 - limit: -3
+                                      1 - columns: [t.id, u.v]
+                                      2 - expressions: [case(t.x > 0, json_extract(t.d, '$.a'), '[]')]
+                                          columns: [v]
+                                      3 - filter: t.x > 0
+                                    """)
                             .returns(expectedNeg3);
 
                     // The JIT compiles 0<x alone and the async Java filter re-checks json_extract() on the rows it
@@ -531,6 +644,22 @@ public class UnnestScanLimitTest extends AbstractCairoTest {
                                             + "                    Row backward scan\n"
                                             + "                    Frame backward scan on: tj\n"
                             )
+                            .withBatchPlan("""
+                                    -------------------------------------------
+                                    | Id | Operation        | Table | Workers |
+                                    -------------------------------------------
+                                    |  0 | Limit            |       |       1 |
+                                    |  1 | └─Projection     |       |       1 |
+                                    |  2 |   └─Unnest       |       |       1 |
+                                    |* 3 |     └─Table Scan | tj    |       1 |
+                                    -------------------------------------------
+
+                                      0 - limit: -3
+                                      1 - columns: [t.id, u.v]
+                                      2 - expressions: [json_extract(t.d, '$.a')]
+                                          columns: [v]
+                                      3 - filter: t.x > 0 AND json_extract(t.d, '$.k') = 'hit'
+                                    """)
                             .returns(expectedNeg3);
                 }
             } finally {
@@ -554,6 +683,8 @@ public class UnnestScanLimitTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanNotContaining("limit:")
+                    .withBatchPlanContaining("Top K", "limit: -2", "Latest By", "Filter")
+                    .withBatchPlanMatching("\\|  \\d+ \\| [^|]*Table Scan\\s+\\|\\s+ta\\s+\\|")
                     .returns("id\n9\n10\n");
         });
     }
@@ -568,10 +699,12 @@ public class UnnestScanLimitTest extends AbstractCairoTest {
             assertRows(SQL + " LIMIT -3", rows(4, 7));
             assertQuery(SQL + " LIMIT -3")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Limit", "limit: -3", "Unnest")
                     .assertsPlanNotContaining("limit:");
             assertRows(SQL + " LIMIT -2", rows(5, 7));
             assertQuery(SQL + " LIMIT -2")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Limit", "limit: -2", "Unnest")
                     .assertsPlanContaining("fan-out limit: 2", "Row backward scan");
         });
     }
@@ -587,11 +720,19 @@ public class UnnestScanLimitTest extends AbstractCairoTest {
             bindVariableService.setLong(0, -2);
             try (RecordCursorFactory factory = select(sql)) {
                 planSink.of(factory, sqlExecutionContext);
-                TestUtils.assertContains(planSink.getSink(), "fan-out limit: 2");
-                bindVariableService.clear();
-                planSink.of(factory, sqlExecutionContext);
-                TestUtils.assertNotContains(planSink.getSink(), "limit:");
-                TestUtils.assertContains(planSink.getSink(), "Row forward scan");
+                if (isBatchEngine()) {
+                    // BATCH keeps the parameterized LIMIT symbolic in toPlan() and evaluates it when opening the cursor.
+                    TestUtils.assertContains(planSink.getSink(), "limit: $1");
+                    bindVariableService.clear();
+                    planSink.of(factory, sqlExecutionContext);
+                    TestUtils.assertContains(planSink.getSink(), "limit: $1");
+                } else {
+                    TestUtils.assertContains(planSink.getSink(), "fan-out limit: 2");
+                    bindVariableService.clear();
+                    planSink.of(factory, sqlExecutionContext);
+                    TestUtils.assertNotContains(planSink.getSink(), "limit:");
+                    TestUtils.assertContains(planSink.getSink(), "Row forward scan");
+                }
                 try (RecordCursor ignored = factory.getCursor(sqlExecutionContext)) {
                     Assert.fail("the LIMIT has no value");
                 } catch (SqlException e) {
@@ -680,6 +821,7 @@ public class UnnestScanLimitTest extends AbstractCairoTest {
             );
             assertQuery("SELECT t.id, u.val FROM ta t, UNNEST(rnd_double_array(1, 0, 0, 3)) u(val) WHERE t.x > 1 LIMIT -2")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Limit", "limit: -2", "Unnest", "rnd_double_array(1, 0, 0, 3)")
                     .assertsPlanNotContaining("limit:");
         });
     }
@@ -880,10 +1022,12 @@ public class UnnestScanLimitTest extends AbstractCairoTest {
                             final String filter = jitMode == SqlJitMode.JIT_MODE_ENABLED ? "Async JIT Filter" : "Async Filter";
                             assertQuery(SQL + " LIMIT -2")
                                     .noLeakCheck()
+                                    .withBatchPlanContaining("Limit", "limit: -2", "Unnest", "filter: t.x > 1")
                                     .assertsPlanContaining(filter, "fan-out limit: 2", "Row backward scan");
                             // a positive LIMIT stops the scan from above, through UNNEST
                             assertQuery(SQL + " LIMIT 2")
                                     .noLeakCheck()
+                                    .withBatchPlanContaining("Limit", "limit: 2", "Unnest", "filter: t.x > 1")
                                     .assertsPlanNotContaining("limit:");
                             // a parent that steals the filter of a table, as GROUP BY does, finds no fan-out limit
                             assertQuery("SELECT sum(x) FROM ta WHERE x > 1")
@@ -891,6 +1035,7 @@ public class UnnestScanLimitTest extends AbstractCairoTest {
                                     .noRandomAccess()
                                     .expectSize()
                                     .withPlanContaining("Group By", "filter: 1<x")
+                                    .withBatchPlanContaining("Group By", "values: [sum(x)]", "filter: x > 1")
                                     .returns("sum\n81\n");
                             // without UNNEST, the filter keeps the LIMIT of its own rows, and so it does ahead of
                             // joins that keep its rows
@@ -899,6 +1044,7 @@ public class UnnestScanLimitTest extends AbstractCairoTest {
                                     .expectSize()
                                     .withPlanContaining(filter, "limit: 2")
                                     .withPlanNotContaining("fan-out limit")
+                                    .withBatchPlanContaining("Limit", "limit: -2", "filter: x > 1")
                                     .returns("id\n9\n10\n");
                             assertQuery("SELECT t.id FROM ta t ASOF JOIN ta u WHERE t.x > 1 LIMIT -2")
                                     .noLeakCheck()
@@ -907,13 +1053,16 @@ public class UnnestScanLimitTest extends AbstractCairoTest {
                                     .sizeMayVary()
                                     .withPlanContaining(filter, "limit: 2")
                                     .withPlanNotContaining("fan-out limit")
+                                    .withBatchPlanContaining("Limit", "limit: -2", "Asof Join Frame Lookup", "filter: t.x > 1")
                                     .returns("id\n9\n10\n");
                             assertQuery(SQL.replace("t.x > 1", "t.x > 1 AND t.s ~ '^n'") + " LIMIT -2")
                                     .noLeakCheck()
+                                    .withBatchPlanContaining("Limit", "limit: -2", "Unnest", "filter: t.x > 1 AND t.s ~ '^n'")
                                     .assertsPlanContaining(filter, "fan-out limit: 2", "Row backward scan");
                         } else {
                             assertQuery(SQL + " LIMIT -2")
                                     .noLeakCheck()
+                                    .withBatchPlanContaining("Limit", "limit: -2", "Unnest", "filter: t.x > 1")
                                     .assertsPlanContaining("""
                                             Filter filter: 1<x
                                                             Last Rows
@@ -937,6 +1086,7 @@ public class UnnestScanLimitTest extends AbstractCairoTest {
                 .expectSize()
                 .sizeMayVary()
                 .withPlanContaining("fan-out limit:", "Row backward scan")
+                .withBatchPlanContaining("Limit", "Unnest")
                 .returns(expected);
     }
 
@@ -959,6 +1109,7 @@ public class UnnestScanLimitTest extends AbstractCairoTest {
                 .sizeMayVary()
                 .withPlanContaining(" limit: ", "Row backward scan")
                 .withPlanNotContaining("fan-out limit:")
+                .withBatchPlanContaining("Limit", "Unnest")
                 .returns(expected);
     }
 
@@ -982,6 +1133,7 @@ public class UnnestScanLimitTest extends AbstractCairoTest {
                 .expectSize()
                 .sizeMayVary()
                 .withPlanNotContaining("limit:")
+                .withBatchPlanContaining("Limit", "Unnest", "Hash Right Join", "Empty Scan")
                 .returns(expected);
     }
 

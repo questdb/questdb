@@ -58,18 +58,24 @@ public class HashJoinGroupByPushdownTest extends AbstractCairoTest {
                             .noLeakCheck()
                             .withPlanContaining("filter: 0<x", "Hash Right Outer Join Light")
                             .withPlanNotContaining("Filter filter: 0<b.x", "Hash Join Group By")
+                            .withBatchPlanContaining("Hash Right Join", "filter: b.x > 0")
+                            .withBatchPlanNotContaining("└─Filter")
                             .returns(POSITIVE);
                     // A sub-query side takes the same route.
                     assertQuery(CHAIN_OVER_SUB_QUERY + "b.x > 0 ORDER BY bk")
                             .noLeakCheck()
                             .withPlanContaining("filter: 0<x", "Hash Right Outer Join Light")
                             .withPlanNotContaining("Filter filter: 0<b.x", "Hash Join Group By")
+                            .withBatchPlanContaining("Hash Right Join", "filter: x > 0")
+                            .withBatchPlanNotContaining("└─Filter")
                             .returns(POSITIVE);
                     // Column and constant equalities follow the same pushdown rule.
                     assertQuery(CHAIN + "b.x = b.y ORDER BY bk")
                             .noLeakCheck()
                             .withPlanContaining("filter: x=y")
                             .withPlanNotContaining("Filter filter: b.x=b.y", "Hash Join Group By")
+                            .withBatchPlanContaining("Hash Right Join", "filter: b.x = b.y")
+                            .withBatchPlanNotContaining("└─Filter")
                             .returns("""
                                     ak\tbk\tx\tck
                                     1\t1\t100\t1
@@ -79,6 +85,8 @@ public class HashJoinGroupByPushdownTest extends AbstractCairoTest {
                             .noLeakCheck()
                             .withPlanContaining("filter: x=400")
                             .withPlanNotContaining("Filter filter: b.x=400", "Hash Join Group By")
+                            .withBatchPlanContaining("Hash Right Join", "filter: b.x = 400")
+                            .withBatchPlanNotContaining("└─Filter")
                             .returns("""
                                     ak\tbk\tx\tck
                                     null\t4\t400\t4
@@ -88,6 +96,8 @@ public class HashJoinGroupByPushdownTest extends AbstractCairoTest {
                             .noLeakCheck()
                             .withPlanContaining("Interval forward scan on: b")
                             .withPlanNotContaining("Filter filter: b.ts>=", "Hash Join Group By")
+                            .withBatchPlanContaining("Hash Right Join", "Interval Scan", "intervals: ts in [2024-01-03, +inf)")
+                            .withBatchPlanNotContaining("└─Filter")
                             .returns("""
                                     ak\tbk\tx\tck
                                     null\t3\t300\t3
@@ -99,6 +109,8 @@ public class HashJoinGroupByPushdownTest extends AbstractCairoTest {
                             .expectSize()
                             .withPlanContaining("filter: 0<x")
                             .withPlanNotContaining("Filter filter: 0<b.x", "Hash Join Group By")
+                            .withBatchPlanContaining("Hash Right Join", "filter: b.x > 0")
+                            .withBatchPlanNotContaining("└─Filter")
                             .returns("""
                                     k\tn\tw
                                     1\t1\t1000
@@ -139,6 +151,8 @@ public class HashJoinGroupByPushdownTest extends AbstractCairoTest {
                             .noLeakCheck()
                             .withPlanContaining("Hash Right Outer Join Light", "filter: 0<x")
                             .withPlanNotContaining("Hash Join Group By", "Filter filter: 0<")
+                            .withBatchPlanContaining("Hash Right Join", "filter: b.x > 0")
+                            .withBatchPlanNotContaining("└─Filter")
                             .returns(expected);
                 } finally {
                     sqlExecutionContext.setParallelHashJoinGroupByEnabled(true);

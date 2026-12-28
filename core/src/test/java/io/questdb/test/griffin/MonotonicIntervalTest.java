@@ -25,6 +25,7 @@
 package io.questdb.test.griffin;
 
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.TextPlanSink;
@@ -393,10 +394,21 @@ public class MonotonicIntervalTest extends AbstractCairoTest {
         final TextPlanSink sink = new TextPlanSink();
         sink.of(factory, sqlExecutionContext);
         final String plan = sink.getSink().toString();
-        Assert.assertEquals(plan, scan.charAt(0) == 'E', plan.contains("Empty table"));
-        Assert.assertEquals(plan, scan.charAt(0) == 'I', plan.contains("Interval "));
-        Assert.assertEquals(plan, scan.indexOf('F') > 0, plan.contains("Filter"));
-        Assert.assertEquals(plan, scan.indexOf('O') > 0, plan.contains("sort"));
+        // BATCH emits Empty Scan / Interval Scan rather than LEGACY Empty table / Interval forward scan.
+        if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+            Assert.assertEquals(plan, scan.charAt(0) == 'E', plan.contains("Empty Scan"));
+            Assert.assertEquals(plan, scan.charAt(0) == 'I', plan.contains("Interval Scan"));
+            Assert.assertEquals(plan, scan.indexOf('F') > 0, plan.contains("filter: "));
+            // BATCH does not attach a redundant Sort over Empty Scan.
+            if (scan.charAt(0) != 'E') {
+                Assert.assertEquals(plan, scan.indexOf('O') > 0, plan.contains("Sort"));
+            }
+        } else {
+            Assert.assertEquals(plan, scan.charAt(0) == 'E', plan.contains("Empty table"));
+            Assert.assertEquals(plan, scan.charAt(0) == 'I', plan.contains("Interval "));
+            Assert.assertEquals(plan, scan.indexOf('F') > 0, plan.contains("Filter"));
+            Assert.assertEquals(plan, scan.indexOf('O') > 0, plan.contains("sort"));
+        }
         assertFactory(factory).withContext(sqlExecutionContext).inferTimestamp().inferRandomAccess().sizeMayVary().returns(expected);
     }
 

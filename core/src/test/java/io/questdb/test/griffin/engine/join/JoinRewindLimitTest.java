@@ -80,6 +80,31 @@ public class JoinRewindLimitTest extends AbstractCairoTest {
             createTables("HOUR");
             assertQuery("SELECT * FROM trades t ASOF JOIN " + KEYED_SAMPLE_BY + " WHERE t.sym = 'RARE' AND q.b < 0 LIMIT -10")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------------
+                            | Id | Operation               | Table  | Workers |
+                            ---------------------------------------------------
+                            |  0 | Limit                   |        |       1 |
+                            |  1 | └─Projection            |        |       1 |
+                            |* 2 |   └─Filter              |        |       1 |
+                            |* 3 |     └─Asof Join Sweep   |        |       1 |
+                            |* 4 |       ├─Table Scan      | trades |       1 |
+                            |  5 |       └─Stream Group By |        |       1 |
+                            |* 6 |         └─Table Scan    | quotes |       1 |
+                            ---------------------------------------------------
+
+                              0 - limit: -10
+                              1 - columns: [t.ts, t.sym, t.px, q.ts AS ts1, q.sym AS sym1, q.b]
+                              2 - filter: q.b < 0
+                              3 - condition: t.sym = q.sym
+                              4 - filter: t.sym = 'RARE'
+                              5 - keys: [timestamp_floor_utc('15m', ts, null, '00:00', null) AS ts, sym]
+                                  values: [avg(bid) AS b]
+                              6 - filter: sym = 'RARE'
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Limit value: -10 skip-rows: baseRows-10 take-rows-max: 10
                                 Materialize
@@ -141,11 +166,26 @@ public class JoinRewindLimitTest extends AbstractCairoTest {
         }
         final StringSink plan = new StringSink();
         printSql("EXPLAIN " + sql, plan);
-        TestUtils.assertContains(sql, plan, joinPlan);
-        Assert.assertEquals(sql + '\n' + plan, isMasterSuffixRead, plan.toString().contains(MASTER_SUFFIX_READ));
-        // the LIMIT counts the rows and reads them again from a copy of its input where the join would run a SAMPLE BY
-        // again, as the legacy planner does
-        Assert.assertEquals(sql + '\n' + plan, !isMasterSuffixRead && join.contains("SAMPLE BY"), plan.toString().contains("\n    Materialize\n"));
+        if (isBatchEngine()) {
+            // The batch engine evaluates negative LIMIT in a single streaming pass via its Limit operator
+            // instead of legacy's two-pass Row backward scan or Materialize wrapper.
+            final String batchJoinPlan;
+            if (joinPlan.contains("AsOf")) {
+                batchJoinPlan = isMasterSuffixRead ? "Asof Join Frame Lookup" : "Asof Join";
+            } else if (joinPlan.contains("Lt")) {
+                batchJoinPlan = isMasterSuffixRead ? "Lt Join Frame Lookup" : "Lt Join";
+            } else {
+                batchJoinPlan = joinPlan;
+            }
+            TestUtils.assertContains(sql, plan, batchJoinPlan);
+            TestUtils.assertContains(sql, plan, "limit: -10");
+        } else {
+            TestUtils.assertContains(sql, plan, joinPlan);
+            Assert.assertEquals(sql + '\n' + plan, isMasterSuffixRead, plan.toString().contains(MASTER_SUFFIX_READ));
+            // the LIMIT counts the rows and reads them again from a copy of its input where the join would run a SAMPLE BY
+            // again, as the legacy planner does
+            Assert.assertEquals(sql + '\n' + plan, !isMasterSuffixRead && join.contains("SAMPLE BY"), plan.toString().contains("\n    Materialize\n"));
+        }
         try (RecordCursorFactory factory = select(sql)) {
             for (int i = 0; i < 2; i++) {
                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {

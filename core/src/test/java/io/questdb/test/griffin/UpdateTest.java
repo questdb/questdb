@@ -55,6 +55,8 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.ops.UpdateOperation;
 import io.questdb.mp.SCSequence;
+import io.questdb.mp.WorkerPool;
+import io.questdb.mp.WorkerPoolMode;
 import io.questdb.std.ObjList;
 import io.questdb.std.Os;
 import io.questdb.std.Rnd;
@@ -63,6 +65,7 @@ import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.cairo.TableModel;
 import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.TestUtils;
@@ -1431,44 +1434,53 @@ public class UpdateTest extends AbstractCairoTest {
     @Test
     public void testUpdateDoesNotRegisterPageFrameSequences() throws Exception {
         assertMemoryLeak(() -> {
-            execute("""
-                    CREATE TABLE up AS (
-                        SELECT x, timestamp_sequence(0, 3_600_000_000) ts FROM long_sequence(100)
-                    ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
-                    """);
-            final ObjList<PageFrameSequence<?>> registered = new ObjList<>();
-            try (
-                    SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 2) {
-                        @Override
-                        public void registerPageFrameSequence(PageFrameSequence<?> frameSequence) {
-                            registered.add(frameSequence);
-                            super.registerPageFrameSequence(frameSequence);
-                        }
-                    }.with(AllowAllSecurityContext.INSTANCE)
-            ) {
-                TestUtils.printSql(engine, context, "EXPLAIN UPDATE up SET x = 0 WHERE x % 2 = 0", sink);
-                final boolean batch = context.getQueryEngine() == QueryEngine.BATCH;
-                TestUtils.assertContains(sink, batch ? "Ordered Gather" : "Async Filter");
-                Assert.assertEquals(batch ? 0 : 1, registered.size());
-                registered.clear();
+            final WorkerPool pool = new TestWorkerPool(2, WorkerPoolMode.FIBER_HOST);
+            TestUtils.execute(
+                    pool,
+                    (eng, compiler, poolContext) -> {
+                        eng.execute("""
+                                CREATE TABLE up AS (
+                                    SELECT x, timestamp_sequence(0, 3_600_000_000) ts FROM long_sequence(100)
+                                ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
+                                """, poolContext);
+                        final ObjList<PageFrameSequence<?>> registered = new ObjList<>();
+                        try (
+                                SqlExecutionContextImpl context = new SqlExecutionContextImpl(eng, 2) {
+                                    @Override
+                                    public void registerPageFrameSequence(PageFrameSequence<?> frameSequence) {
+                                        registered.add(frameSequence);
+                                        super.registerPageFrameSequence(frameSequence);
+                                    }
+                                }.with(AllowAllSecurityContext.INSTANCE)
+                        ) {
+                            context.setQueryEngine(poolContext.getQueryEngine());
+                            TestUtils.printSql(eng, context, "EXPLAIN UPDATE up SET x = 0 WHERE x % 2 = 0", sink);
+                            final boolean batch = context.getQueryEngine() == QueryEngine.BATCH;
+                            TestUtils.assertContains(sink, batch ? "Ordered Gather" : "Async Filter");
+                            Assert.assertEquals(batch ? 0 : 1, registered.size());
+                            registered.clear();
 
-                try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                    final CompiledQuery query = compiler.compile("UPDATE up SET x = 0 WHERE x % 2 = 0", context);
-                    try (UpdateOperation update = query.getUpdateOperation(); OperationFuture future = query.execute(null)) {
-                        future.await();
-                        Assert.assertEquals(50, future.getAffectedRowsCount());
-                    }
-                }
-                Assert.assertEquals(0, registered.size());
-            }
-            assertQuery("SELECT count() FROM up WHERE x = 0")
-                    .noLeakCheck()
-                    .expectSize()
-                    .noRandomAccess()
-                    .returns("""
-                            count
-                            50
-                            """);
+                            final CompiledQuery query = compiler.compile("UPDATE up SET x = 0 WHERE x % 2 = 0", context);
+                            try (UpdateOperation update = query.getUpdateOperation(); OperationFuture future = query.execute(null)) {
+                                future.await();
+                                Assert.assertEquals(50, future.getAffectedRowsCount());
+                            }
+                            Assert.assertEquals(0, registered.size());
+                        }
+                        assertQuery("SELECT count() FROM up WHERE x = 0")
+                                .withEngine(eng)
+                                .withContext(poolContext)
+                                .noLeakCheck()
+                                .expectSize()
+                                .noRandomAccess()
+                                .returns("""
+                                        count
+                                        50
+                                        """);
+                    },
+                    configuration,
+                    LOG
+            );
         });
     }
 

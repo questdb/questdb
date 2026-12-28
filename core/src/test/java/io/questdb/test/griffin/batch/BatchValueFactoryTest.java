@@ -43,7 +43,7 @@ import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
-import io.questdb.griffin.batch.HostFunctionFactory;
+import io.questdb.griffin.batch.expr.HostFunctionFactory;
 import io.questdb.griffin.engine.functions.IntFunction;
 import io.questdb.griffin.engine.functions.VarcharFunction;
 import io.questdb.griffin.engine.functions.str.LowerFunctionFactory;
@@ -70,7 +70,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 public class BatchValueFactoryTest extends AbstractCairoTest {
     @Test
-    public void testAggregateKernelArgumentsKeepDemandAcrossWalWait() throws Exception {
+    public void testAggregateKernelArgumentsResumeAtTheWaitingValue() throws Exception {
         assertMemoryLeak(() -> {
             final BranchProbe probe = new BranchProbe();
             // the polls count the values read up to the WAL wait: the scan reads the column on the driver, whose window the
@@ -98,7 +98,8 @@ public class BatchValueFactoryTest extends AbstractCairoTest {
                             // the first poll suspends at the WAL wait
                             Assert.assertThrows(QueryPendingException.class, cursor::hasNext);
                             Assert.assertNotNull(wait.get());
-                            final List<String> prefix = List.of("1:1", "2:1", "2:2");
+                            // the arguments of each row are computed once, also those that first() does not need
+                            final List<String> prefix = List.of("1:1", "2:1", "1:2", "2:2");
                             Assert.assertEquals(prefix, probe.reads());
                             Assert.assertThrows(QueryPendingException.class, cursor::hasNext);
                             Assert.assertEquals(prefix, probe.reads());
@@ -107,7 +108,7 @@ public class BatchValueFactoryTest extends AbstractCairoTest {
                             Assert.assertEquals(1, cursor.getRecord().getInt(0));
                             Assert.assertEquals(20, cursor.getRecord().getLong(1));
                             Assert.assertFalse(cursor.hasNext());
-                            Assert.assertEquals(List.of("1:1", "2:1", "2:2", "2:3", "2:4"), probe.reads());
+                            Assert.assertEquals(List.of("1:1", "2:1", "1:2", "2:2", "1:3", "2:3", "1:4", "2:4"), probe.reads());
                         } finally {
                             TaskWait.enter(previous);
                         }
@@ -122,7 +123,7 @@ public class BatchValueFactoryTest extends AbstractCairoTest {
         node1.setProperty(PropertyKey.DEV_MODE_ENABLED, true);
         assertMemoryLeak(() -> {
             execute("create table admin_target (v int)");
-            try (SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1)) {
+            try (SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 0)) {
                 for (QueryEngine mode : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
                     context.setQueryEngine(mode);
                     for (String action : new String[]{

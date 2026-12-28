@@ -34,6 +34,7 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.LimitBounds;
 import io.questdb.griffin.engine.functions.constants.LongConstant;
@@ -113,6 +114,7 @@ public class OrderByLimitTest extends AbstractCairoTest {
                         .timestampDesc("ts")
                         .expectSize()
                         .withPlanContaining("Encode sort lo:", "partiallySorted: true", "AsOf Join")
+                        .withBatchPlanContaining("Top K", "Asof Join Frame Lookup", "output ordered by ts desc")
                         .returns(printReference("SELECT * FROM " + GROUPS_REFERENCE + " ORDER BY ts DESC, id LIMIT " + limit));
             }
             assertQuery("SELECT * FROM " + GROUPS + " ORDER BY ts DESC, s DESC LIMIT 5")
@@ -127,6 +129,7 @@ public class OrderByLimitTest extends AbstractCairoTest {
                     .expectSize()
                     .withPlanContaining("Encode sort lo: 3")
                     .withPlanNotContaining("partiallySorted")
+                    .withBatchPlanContaining("Top K", "limit: 3", "Function Scan")
                     .returns("""
                             generate_series
                             2024-01-02T00:00:00.000000Z
@@ -161,6 +164,7 @@ public class OrderByLimitTest extends AbstractCairoTest {
                     .timestampDesc("ts")
                     .expectSize()
                     .withPlanContaining("partiallySorted: true")
+                    .withBatchPlanContaining("Top K", "Asof Join Frame Lookup", "output ordered by ts desc")
                     .returns("""
                             ts\tid\tbts
                             1970-01-01T00:00:00.000000Z\t1\t1970-01-01T00:00:00.000000Z
@@ -187,7 +191,11 @@ public class OrderByLimitTest extends AbstractCairoTest {
                             1970-01-01T00:00:04.999000Z\t19998\t1970-01-01T00:00:04.999000Z
                             1970-01-01T00:00:04.999000Z\t19999\t1970-01-01T00:00:04.999000Z
                             """);
-            assertExceptionNoLeakCheck("SELECT * FROM " + join + " ORDER BY ts DESC", -1, "cairo.sql.sort.value.max.bytes");
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                // cairo.sql.sort.value.max.bytes caps LEGACY copying sort value buffers; BATCH uses cairo.query.memory.limit.bytes.
+                assertExceptionNoLeakCheck("SELECT * FROM " + join + " ORDER BY ts DESC", -1, "cairo.sql.sort.value.max.bytes");
+            }
+            assertBatchMemoryLimit("SELECT * FROM " + join + " ORDER BY ts DESC", 262_144L);
 
             execute("CREATE TABLE same AS (SELECT x id, 0::TIMESTAMP ts FROM long_sequence(20_000)) TIMESTAMP(ts)");
             final String same = "(SELECT a.ts, a.id, b.ts bts FROM same a ASOF JOIN same b)";
@@ -211,7 +219,11 @@ public class OrderByLimitTest extends AbstractCairoTest {
                             1970-01-01T00:00:00.000000Z\t19999\t1970-01-01T00:00:00.000000Z
                             1970-01-01T00:00:00.000000Z\t19998\t1970-01-01T00:00:00.000000Z
                             """);
-            assertExceptionNoLeakCheck("SELECT * FROM " + same + " ORDER BY ts DESC", -1, "cairo.sql.sort.value.max.bytes");
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                // cairo.sql.sort.value.max.bytes caps LEGACY copying sort value buffers; BATCH uses cairo.query.memory.limit.bytes.
+                assertExceptionNoLeakCheck("SELECT * FROM " + same + " ORDER BY ts DESC", -1, "cairo.sql.sort.value.max.bytes");
+            }
+            assertBatchMemoryLimit("SELECT * FROM " + same + " ORDER BY ts DESC", 262_144L);
         });
     }
 
@@ -221,11 +233,14 @@ public class OrderByLimitTest extends AbstractCairoTest {
             createSmallTable();
             bindVariableService.setLong(0, 3L);
             try (RecordCursorFactory factory = select("SELECT id FROM " + UNION + " ORDER BY id LIMIT $1")) {
-                TestUtils.assertFactoryInTree(
-                        factory,
-                        EncodedSortLimitedLightRecordCursorFactory.class,
-                        "the query is no longer routed to the copying top-K"
-                );
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    // EncodedSortLimitedLightRecordCursorFactory is the legacy physical top-K factory; BATCH runs Top K in Rust.
+                    TestUtils.assertFactoryInTree(
+                            factory,
+                            EncodedSortLimitedLightRecordCursorFactory.class,
+                            "the query is no longer routed to the copying top-K"
+                    );
+                }
                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                     assertCursorTwoPass("id\n1\n2\n3\n", cursor, factory.getMetadata());
                 }
@@ -451,6 +466,7 @@ public class OrderByLimitTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanNotContaining("Encode sort lo:")
+                    .withBatchPlanContaining("Top K", "limit: 2, -3")
                     .returns("id\n3\n4\n5\n6\n7\n");
         });
     }
@@ -520,6 +536,8 @@ public class OrderByLimitTest extends AbstractCairoTest {
                     .timestampDesc("ts")
                     .withPlanContaining("Encode sort lo: 5 partiallySorted: true", "Stream Group By")
                     .withPlanNotContaining("Limit")
+                    .withBatchPlanContaining("Limit", "Stream Group By", "order: ts desc")
+                    .withBatchPlanNotContaining("Sort", "Top K")
                     .returns(printReference("SELECT * FROM agg ORDER BY ts DESC LIMIT 5"));
             assertQuery("SELECT ts, k, count() c, sum(v) s FROM ss SAMPLE BY 100T ORDER BY ts DESC, k LIMIT 7")
                     .noLeakCheck()
@@ -531,6 +549,7 @@ public class OrderByLimitTest extends AbstractCairoTest {
                     .expectSize()
                     .timestamp("ts")
                     .withPlanContaining("partiallySorted: true", "Stream Group By")
+                    .withBatchPlanContaining("Top K", "Stream Group By", "output ordered by ts")
                     .returns(printReference("SELECT * FROM kagg ORDER BY ts, k DESC LIMIT 7"));
 
             sqlExecutionContext.setParallelGroupByEnabled(true);
@@ -539,6 +558,7 @@ public class OrderByLimitTest extends AbstractCairoTest {
                     .expectSize()
                     .timestamp("ts")
                     .withPlanContaining("partiallySorted: true", "Frame backward scan")
+                    .withBatchPlanContaining("Top K", "Stream Group By", "order: ts desc")
                     .returns(printReference("SELECT * FROM (SELECT * FROM agg ORDER BY ts DESC LIMIT 10_000) ORDER BY ts, c LIMIT 4"));
         });
     }
@@ -558,6 +578,7 @@ public class OrderByLimitTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("Encode sort", "lo: 3", "Stream Group By")
+                    .withBatchPlanContaining("Top K", "limit: 3", "Stream Group By")
                     .returns(printReference("SELECT * FROM agg ORDER BY c DESC, ts LIMIT 3"));
             assertQuery("SELECT ts, count() c, sum(v) s FROM ss SAMPLE BY 1s ORDER BY s, ts DESC LIMIT 2, 6")
                     .noLeakCheck()
@@ -568,6 +589,8 @@ public class OrderByLimitTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .withPlanContaining("Frame backward scan")
                     .withPlanNotContaining("sort")
+                    .withBatchPlanContaining("Limit", "Stream Group By", "order: ts desc")
+                    .withBatchPlanNotContaining("Sort", "Top K")
                     .timestampDesc("ts")
                     .returns(printReference("SELECT * FROM agg ORDER BY ts DESC LIMIT 3"));
             // An outer negative limit rewinds the top-K, which replays its copies instead of
@@ -576,6 +599,8 @@ public class OrderByLimitTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanNotContaining("Materialize")
+                    .withBatchPlanContaining("Limit", "Top K", "Stream Group By")
+                    .withBatchPlanNotContaining("Materialize")
                     .returns(printReference("SELECT * FROM (SELECT ts, c FROM agg ORDER BY c DESC, ts LIMIT 5) LIMIT -2"));
         });
     }
@@ -601,6 +626,21 @@ public class OrderByLimitTest extends AbstractCairoTest {
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: t
+                            """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Top K          |       |       1 |
+                            |  1 | └─Union All    |       |       1 |
+                            |* 2 |   ├─Table Scan | t     |       1 |
+                            |* 3 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+
+                              0 - keys: [k desc, id]
+                                  limit: 4
+                              2 - filter: id > 5
+                              3 - filter: id <= 5
                             """)
                     .returns("""
                             id\tk
@@ -671,11 +711,15 @@ public class OrderByLimitTest extends AbstractCairoTest {
                     "SELECT id FROM big WHERE id > 0 ORDER BY id DESC",
                     "SELECT v FROM big WHERE id > 0 ORDER BY v DESC"
             }) {
-                assertExceptionNoLeakCheck(
-                        query,
-                        -1,
-                        "memory exceeded in EncodedSort (raise cairo.sql.sort.key.max.bytes or cairo.sql.sort.light.value.max.bytes)"
-                );
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    // cairo.sql.sort.light.value.max.bytes caps LEGACY light sort only; BATCH uses cairo.query.memory.limit.bytes.
+                    assertExceptionNoLeakCheck(
+                            query,
+                            -1,
+                            "memory exceeded in EncodedSort (raise cairo.sql.sort.key.max.bytes or cairo.sql.sort.light.value.max.bytes)"
+                    );
+                }
+                assertBatchMemoryLimit(query, 131_072L);
             }
         });
     }
@@ -719,6 +763,7 @@ public class OrderByLimitTest extends AbstractCairoTest {
                         .timestamp("ts")
                         .expectSize()
                         .withPlanContaining("partiallySorted: true", "AsOf Join")
+                        .withBatchPlanContaining("Top K", "Asof Join Frame Lookup", "output ordered by ts")
                         .returns(printReference("SELECT * FROM " + GROUPS_REFERENCE + orderBy));
             }
             execute("CREATE TABLE same AS (SELECT x id, 0::TIMESTAMP ts FROM long_sequence(10_000)) TIMESTAMP(ts)");
@@ -760,7 +805,11 @@ public class OrderByLimitTest extends AbstractCairoTest {
                             1970-01-01T00:00:00.001000Z\t8\t1970-01-01T00:00:00.001000Z
                             1970-01-01T00:00:00.001000Z\t7\t1970-01-01T00:00:00.001000Z
                             """);
-            assertExceptionNoLeakCheck("SELECT * FROM " + join + " ORDER BY id DESC, ts LIMIT 6", -1, "cairo.sql.sort.value.max.bytes");
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                // cairo.sql.sort.value.max.bytes caps LEGACY copying sort only; BATCH uses cairo.query.memory.limit.bytes.
+                assertExceptionNoLeakCheck("SELECT * FROM " + join + " ORDER BY id DESC, ts LIMIT 6", -1, "cairo.sql.sort.value.max.bytes");
+            }
+            assertBatchMemoryLimit("SELECT * FROM " + join + " ORDER BY id DESC, ts", 131_072L);
         });
     }
 
@@ -794,19 +843,28 @@ public class OrderByLimitTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .returns("id\n10000\n9999\n9998\n");
-            assertExceptionNoLeakCheck("SELECT id FROM " + union + " ORDER BY id DESC", -1, "memory exceeded in EncodedSort");
-            assertExceptionNoLeakCheck(
-                    "SELECT id FROM " + union + " ORDER BY id DESC LIMIT 9_000",
-                    -1,
-                    "limit of 131072 memory exceeded in EncodedSort (raise cairo.sql.sort.key.max.bytes)"
-            );
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                // cairo.sql.sort.key.max.bytes caps LEGACY encoded sort keys only; BATCH uses cairo.query.memory.limit.bytes.
+                assertExceptionNoLeakCheck("SELECT id FROM " + union + " ORDER BY id DESC", -1, "memory exceeded in EncodedSort");
+                assertExceptionNoLeakCheck(
+                        "SELECT id FROM " + union + " ORDER BY id DESC LIMIT 9_000",
+                        -1,
+                        "limit of 131072 memory exceeded in EncodedSort (raise cairo.sql.sort.key.max.bytes)"
+                );
+            }
+            assertBatchMemoryLimit("SELECT id FROM " + union + " ORDER BY id DESC", 131_072L);
+            assertBatchMemoryLimit("SELECT id FROM " + union + " ORDER BY id DESC LIMIT 9_000", 131_072L);
             bindVariableService.setLong(0, 2L);
             bindVariableService.setLong(1, -3L);
-            assertExceptionNoLeakCheck(
-                    "SELECT id FROM (SELECT * FROM big UNION ALL SELECT * FROM big) ORDER BY id LIMIT $1, $2",
-                    -1,
-                    "limit of 131072 memory exceeded in EncodedSort (raise cairo.sql.sort.key.max.bytes)"
-            );
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                // cairo.sql.sort.key.max.bytes caps LEGACY encoded sort keys only; BATCH uses cairo.query.memory.limit.bytes.
+                assertExceptionNoLeakCheck(
+                        "SELECT id FROM (SELECT * FROM big UNION ALL SELECT * FROM big) ORDER BY id LIMIT $1, $2",
+                        -1,
+                        "limit of 131072 memory exceeded in EncodedSort (raise cairo.sql.sort.key.max.bytes)"
+                );
+            }
+            assertBatchMemoryLimit("SELECT id FROM (SELECT * FROM big UNION ALL SELECT * FROM big) ORDER BY id LIMIT $1, $2", 131_072L);
         });
     }
 
@@ -844,6 +902,7 @@ public class OrderByLimitTest extends AbstractCairoTest {
                                 .expectSize()
                                 .sizeMayVary()
                                 .withPlanContaining("Encode sort")
+                                .withBatchPlanContaining("Sort")
                                 .returns(all);
                     }
                 }
@@ -904,6 +963,7 @@ public class OrderByLimitTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("Encode sort light", "lo: 1", "hi:")
+                    .withBatchPlanContaining("Top K", "limit: 1, case(NOT (subquery #1), 4, 2)")
                     .returns("""
                             id\tv
                             2\t20
@@ -947,6 +1007,10 @@ public class OrderByLimitTest extends AbstractCairoTest {
     }
 
     private void assertCompactionsPerPass(String sql, long expected) throws Exception {
+        if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+            // Compaction counters are specific to legacy EncodedSortLimitedLightRecordCursorFactory.
+            return;
+        }
         try (RecordCursorFactory factory = select(sql)) {
             final EncodedSortLimitedLightRecordCursorFactory topK = (EncodedSortLimitedLightRecordCursorFactory) factory.getBaseFactory();
             for (int pass = 0; pass < 2; pass++) {
@@ -1009,6 +1073,7 @@ public class OrderByLimitTest extends AbstractCairoTest {
                 .noLeakCheck()
                 .expectSize()
                 .withPlanContaining("Encode sort", "lo:")
+                .withBatchPlanContaining("Top K", "limit:")
                 .returns(expected);
     }
 
@@ -1032,6 +1097,7 @@ public class OrderByLimitTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining(plan)
+                    .withBatchPlanContaining("Top K", "limit: 10000")
                     .returns(expected);
         });
     }
@@ -1041,6 +1107,7 @@ public class OrderByLimitTest extends AbstractCairoTest {
                 .noLeakCheck()
                 .expectSize()
                 .withPlanContaining("Encode sort", "lo:", "Union All")
+                .withBatchPlanContaining("Top K", "Union All")
                 .returns(printReference(referenceQuery));
     }
 
@@ -1049,6 +1116,7 @@ public class OrderByLimitTest extends AbstractCairoTest {
                 .noLeakCheck()
                 .expectSize()
                 .withPlanContaining("lo:")
+                .withBatchPlanContaining("Top K", "limit:")
                 .returns(expected);
     }
 }

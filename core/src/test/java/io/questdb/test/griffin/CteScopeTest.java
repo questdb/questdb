@@ -75,7 +75,8 @@ public class CteScopeTest extends AbstractCairoTest {
                 Assert.assertNotNull(compiler.getPlanForTesting());
                 assertExplain(compiler, "EXPLAIN WITH q AS (SELECT id FROM lp_with) SELECT * FROM q", "lp_with");
                 assertExplain(compiler, "EXPLAIN WITH q AS (SELECT id,value FROM lp_with) "
-                        + "INSERT INTO lp_with_insert (id,value) SELECT * FROM q", "Insert into table: lp_with_insert");
+                        + "INSERT INTO lp_with_insert (id,value) SELECT * FROM q",
+                        isBatchEngine() ? "|  0 | Insert       | lp_with_insert |" : "Insert into table: lp_with_insert");
             }
             assertQuery("SELECT id,value FROM lp_with_insert ORDER BY id").expectSize()
                     .returns("id\tvalue\n1\t10\n3\t30\n4\t40\n");

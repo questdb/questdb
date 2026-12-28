@@ -81,12 +81,19 @@ public class SubStringFromFunctionFactoryTest extends AbstractFunctionFactoryTes
             // the result sinks belong to the function, so each worker reads a clone
             Assert.assertFalse(function.isThreadSafe());
         }
-        assertQuery("EXPLAIN SELECT substring(s FROM 2) FROM t")
+        assertQuery("SELECT substring(s FROM 2) FROM t")
                 .ddl("CREATE TABLE t (s STRING)")
-                .noRandomAccess()
-                .expectSize()
-                .returns("""
-                        QUERY PLAN
+                .withBatchPlan("""
+                        ---------------------------------------
+                        | Id | Operation    | Table | Workers |
+                        ---------------------------------------
+                        |  0 | Projection   |       |       1 |
+                        |  1 | └─Table Scan | t     |       1 |
+                        ---------------------------------------
+
+                          0 - columns: [substring(s, 2)]
+                        """)
+                .assertsPlan("""
                         VirtualRecord
                           functions: [substring(s,2)]
                             PageFrame

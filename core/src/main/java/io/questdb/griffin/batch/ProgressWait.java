@@ -45,26 +45,26 @@ import org.jetbrains.annotations.Nullable;
  * the circuit breaker and waits in place, see {@link TaskWait#awaitInPlace}, until the progress, the query's
  * cancellation or the periodic control check fires the wait. One registration serves every wait of its owner.
  */
-final class ProgressWait implements QuietCloseable {
+public final class ProgressWait implements QuietCloseable {
     // the longest an owner whose tasks may progress without a signal waits before it looks again, see #awaitBriefly
     private static final long BRIEF_WAIT_MILLIS = 1;
     private final AsyncQueryProgressState progress;
-    private final TaskWaitRegistration registration = new TaskWaitRegistration(this::register);
-    private final Runnable signal;
     private SqlExecutionContext context;
     private boolean isRegistered;
     private long observedVersion;
+    // made for the first wait: most owners never wait
+    private @Nullable TaskWaitRegistration registration;
+    private @Nullable Runnable signal;
 
-    ProgressWait() {
+    public ProgressWait() {
         this(new AsyncQueryProgressState());
     }
 
     /**
      * A wait for {@code progress}, which other owners can wait for too, each through a wait of its own.
      */
-    ProgressWait(AsyncQueryProgressState progress) {
+    public ProgressWait(AsyncQueryProgressState progress) {
         this.progress = progress;
-        this.signal = progress::signalProgress;
     }
 
     /**
@@ -73,7 +73,7 @@ final class ProgressWait implements QuietCloseable {
      * {@code sink}, it may register a wait with the sink and throw {@link QueryPendingException}, which the caller
      * resumes from as from any other wait at that point.
      */
-    static void injectPending(@Nullable BatchTestHooks.PendingInjection injection, @Nullable StageChain pipeline, @Nullable TaskWait.Sink sink,
+    public static void injectPending(@Nullable BatchTestHooks.PendingInjection injection, @Nullable StageChain pipeline, @Nullable TaskWait.Sink sink,
                               int stage) {
         if (injection != null && sink != null) {
             injection.beforeStep(pipeline, sink, stage);
@@ -85,24 +85,34 @@ final class ProgressWait implements QuietCloseable {
      */
     @Override
     public void close() {
-        isRegistered = false;
-        registration.close();
+        // a wait in place ended its registration itself
+        if (isRegistered) {
+            isRegistered = false;
+            registration.close();
+        }
     }
 
     /**
      * Waits for progress after the version {@link #observe} read. With a task-wait sink in scope, registers the wait with
      * it and throws {@link QueryPendingException}; otherwise waits in place, and fails when the query was cancelled.
      */
-    void await() {
+    public void await() {
+        await(QueryPendingException.INSTANCE);
+    }
+
+    /**
+     * As above, a wait that {@code pending} tells of.
+     */
+    private void await(QueryPendingException pending) {
         final TaskWait.Sink sink = TaskWait.current();
         if (sink != null) {
-            context.bindTaskWait(registration);
+            bindRegistration();
             isRegistered = true;
             sink.accept(registration);
-            throw QueryPendingException.INSTANCE;
+            throw pending;
         }
         context.getCircuitBreaker().statefulThrowExceptionIfTrippedNoThrottle();
-        context.bindTaskWait(registration);
+        bindRegistration();
         throwIfCancelled(awaitInPlace());
     }
 
@@ -113,7 +123,7 @@ final class ProgressWait implements QuietCloseable {
      */
     void awaitBriefly() {
         context.getCircuitBreaker().statefulThrowExceptionIfTrippedNoThrottle();
-        context.bindTaskWait(registration);
+        bindRegistration();
         registration.capWakeInterval(BRIEF_WAIT_MILLIS);
         throwIfCancelled(awaitInPlace());
     }
@@ -125,7 +135,7 @@ final class ProgressWait implements QuietCloseable {
     void yieldToSink() {
         // a version the progress has passed fires the wait at once
         observedVersion = progress.getVersion() - 1;
-        await();
+        await(QueryPendingException.FOR_OTHERS);
     }
 
     /**
@@ -135,44 +145,50 @@ final class ProgressWait implements QuietCloseable {
     void drain() {
         final CairoEngine engine = context.getCairoEngine();
         final CairoConfiguration configuration = engine.getConfiguration();
-        registration.of(engine.getTimerShards(), configuration.getMillisecondClock(),
+        registration().of(engine.getTimerShards(), configuration.getMillisecondClock(),
                 Math.max(1, configuration.getQueryContinuationWakeIntervalMillis()),
                 null, CancellationBinding.NO_GENERATION, null, CancellationBinding.NO_GENERATION);
         awaitInPlace();
     }
 
+    boolean isRegistered() {
+        return isRegistered;
+    }
+
     /**
      * Reads the progress version, which the owner does before it checks whether it can go on.
      */
-    void observe() {
+    public void observe() {
         observedVersion = progress.getVersion();
     }
 
     /**
      * Prepares the waits of an execution in {@code context}.
      */
-    void of(SqlExecutionContext context) {
+    public void of(SqlExecutionContext context) {
         close();
         this.context = context;
     }
 
     /**
      * Ends the wait the owner registered before it returned with saved state, if any, and fails when the query was
-     * cancelled meanwhile.
+     * cancelled, ran out of time or lost its client meanwhile: the wait also fires at each control check for that, as the
+     * tasks may make no progress.
      */
-    void resume() {
+    public void resume() {
         if (isRegistered) {
             isRegistered = false;
             final int reason = registration.isCancelled() ? FiberWaitCoordinator.REASON_CANCEL : registration.getReason();
             registration.close();
             throwIfCancelled(reason);
+            context.getCircuitBreaker().statefulThrowExceptionIfTrippedTimeThrottled();
         }
     }
 
     /**
      * Signals progress, from any thread.
      */
-    void signal() {
+    public void signal() {
         progress.signalProgress();
     }
 
@@ -180,19 +196,33 @@ final class ProgressWait implements QuietCloseable {
      * The wake that signals progress, for a wait to arm.
      */
     Runnable signaller() {
+        if (signal == null) {
+            signal = progress::signalProgress;
+        }
         return signal;
     }
 
     private int awaitInPlace() {
         try {
-            return TaskWait.awaitInPlace(registration);
+            return PlanAnalysis.awaitInPlace(registration, context);
         } finally {
             registration.close();
         }
     }
 
+    private void bindRegistration() {
+        context.bindTaskWait(registration());
+    }
+
     private boolean register(FiberWaitCoordinator coordinator, long token) {
         return progress.register(coordinator, token, observedVersion);
+    }
+
+    private TaskWaitRegistration registration() {
+        if (registration == null) {
+            registration = new TaskWaitRegistration(this::register);
+        }
+        return registration;
     }
 
     private void throwIfCancelled(int reason) {

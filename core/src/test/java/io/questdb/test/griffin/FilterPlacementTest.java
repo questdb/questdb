@@ -62,6 +62,7 @@ public class FilterPlacementTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("Filtered AsOf Join Fast")
+                    .withBatchPlanContaining("Asof Join Frame Lookup", "filter: v > 10")
                     .returns(expected);
             final String projected = "SELECT a.ts, a.k, b.v FROM a ASOF JOIN (SELECT v, ts FROM b WHERE v > 10) b";
             assertJoinAlgorithm(JoinInput.Algorithm.TEMPORAL_STOLEN_FILTER, projected);
@@ -70,6 +71,7 @@ public class FilterPlacementTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("Filtered AsOf Join Fast")
+                    .withBatchPlanContaining("Asof Join Frame Lookup", "filter: v > 10")
                     .returns(expected);
             final String linear = "SELECT /*+ asof_linear(a b) */ a.ts, a.k, b.v FROM a ASOF JOIN (SELECT * FROM b WHERE v > 10) b";
             assertJoinAlgorithm(JoinInput.Algorithm.TEMPORAL, linear);
@@ -86,6 +88,8 @@ public class FilterPlacementTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("Filtered AsOf Join Fast")
+                    // BATCH keeps the runtime-constant gate in a Filter node above b rather than stealing it into the scan.
+                    .withBatchPlanContaining("Asof Join Sweep", "Filter", "filter: now() < '2100-01-01'::TIMESTAMP")
                     .returns("""
                             ts\tk\tv
                             1970-01-01T00:00:01.000000Z\t1\t10
@@ -98,6 +102,7 @@ public class FilterPlacementTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("Filtered AsOf Join Fast")
+                    .withBatchPlanContaining("Asof Join Frame Lookup", "condition: a.k = b.k", "filter: v > 10")
                     .returns("""
                             ts\tk\tv
                             1970-01-01T00:00:01.000000Z\t1\tnull
@@ -124,6 +129,20 @@ public class FilterPlacementTest extends AbstractCairoTest {
                                     CoveringIndex on: sym with: price
                                       filter: sym='a'
                             """)
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Top K        |       |       1 |
+                            |* 1 | └─Index Scan | c     |       1 |
+                            ---------------------------------------
+
+                              0 - keys: [price desc]
+                                  limit: 2
+                              1 - keys: sym = 'a'
+                                  covering index: sym
+                                  filter: price > 1
+                            """)
                     .returns("""
                             sym\tprice
                             a\t4.0
@@ -147,6 +166,20 @@ public class FilterPlacementTest extends AbstractCairoTest {
                                 CoveringIndex on: sym with: price
                                   filter: sym='a'
                             """)
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Top K        |       |       1 |
+                            |* 1 | └─Index Scan | c     |       1 |
+                            ---------------------------------------
+
+                              0 - keys: [price desc]
+                                  limit: 2
+                              1 - keys: sym = 'a'
+                                  covering index: sym
+                                  filter: price > 1
+                            """)
                     .returns("""
                             sym\tprice
                             a\t4.0
@@ -166,6 +199,7 @@ public class FilterPlacementTest extends AbstractCairoTest {
                 assertQuery(sql)
                         .expectSize()
                         .withPlanContaining(jitMode == SqlJitMode.JIT_MODE_DISABLED ? "Async Group By" : "Async JIT Group By")
+                        .withBatchPlanContaining("Group By", "Table Scan", "filter: x > 1")
                         .returns("""
                                 k\tc
                                 0\t2
@@ -186,6 +220,7 @@ public class FilterPlacementTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("Async Group By")
+                    .withBatchPlanContaining("Group By", "Table Scan", "filter: s ~ '[13]'")
                     .returns("""
                             s
                             4
@@ -226,6 +261,7 @@ public class FilterPlacementTest extends AbstractCairoTest {
             assertQuery(sql)
                     .expectSize()
                     .withPlanContaining("Async JIT Horizon Join")
+                    .withBatchPlanContaining("Horizon Join", "filter: t.price > 150")
                     .returns("""
                             sym\ta
                             b\t2.0
@@ -279,6 +315,7 @@ public class FilterPlacementTest extends AbstractCairoTest {
                 assertQuery(sql)
                         .expectSize()
                         .withPlanContaining(jitMode == SqlJitMode.JIT_MODE_DISABLED ? "Async Top K" : "Async JIT Top K")
+                        .withBatchPlanContaining("Top K", "Table Scan", "filter: x > 1")
                         .returns("""
                                 ts\tx\ts
                                 2024-01-02T00:00:00.000000Z\t4\t4
@@ -297,6 +334,7 @@ public class FilterPlacementTest extends AbstractCairoTest {
             assertQuery(computed)
                     .expectSize()
                     .withPlanContaining("VirtualRecord")
+                    .withBatchPlanContaining("Projection", "Top K", "filter: x > 1", "operation 0 computes the rows the sort below it emits")
                     .returns("""
                             xp\tx
                             5\t4
@@ -343,6 +381,7 @@ public class FilterPlacementTest extends AbstractCairoTest {
             assertQuery(sql)
                     .expectSize()
                     .withPlanContaining("filter: 1<x")
+                    .withBatchPlanContaining("Top K", "Interval Scan", "filter: x > 1")
                     .returns("""
                             ts\tx\ts
                             2024-01-01T02:00:00.000000Z\t3\t3

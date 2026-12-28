@@ -26,6 +26,7 @@ package io.questdb.test.griffin;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -76,25 +77,33 @@ public class GroupByFilterCompilationLeakTest extends AbstractCairoTest {
                     SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(engine, 4);
                     SqlCompilerImpl compiler = new SqlCompilerImpl(engine)
             ) {
-                // The owner filter and the first worker clone succeed; the second clone the GROUP BY prepares
-                // for the filter it steals fails.
-                TestThrowingFilterFunctionFactory.reset(3);
-                try {
-                    try (RecordCursorFactory ignored = compiler.compile(query, ctx).getRecordCursorFactory()) {
-                        Assert.fail("expected worker filter compilation to fail");
-                    } catch (SqlException e) {
-                        TestUtils.assertContains(e.getFlyweightMessage(), "configured to throw on call 3");
+                // Per-worker Java filter cloning is a LEGACY AsyncGroupBy mechanism; BATCH compiles filters once into its Rust plan.
+                if (ctx.getQueryEngine() != QueryEngine.BATCH) {
+                    // The owner filter and the first worker clone succeed; the second clone the GROUP BY prepares
+                    // for the filter it steals fails.
+                    TestThrowingFilterFunctionFactory.reset(3);
+                    try {
+                        try (RecordCursorFactory ignored = compiler.compile(query, ctx).getRecordCursorFactory()) {
+                            Assert.fail("expected worker filter compilation to fail");
+                        } catch (SqlException e) {
+                            TestUtils.assertContains(e.getFlyweightMessage(), "configured to throw on call 3");
+                        }
+                        Assert.assertEquals(3, TestThrowingFilterFunctionFactory.CONSTRUCT_COUNT.get());
+                        Assert.assertEquals(2, TestThrowingFilterFunctionFactory.CLOSE_COUNT.get());
+                    } finally {
+                        TestThrowingFilterFunctionFactory.reset(-1);
                     }
-                    Assert.assertEquals(3, TestThrowingFilterFunctionFactory.CONSTRUCT_COUNT.get());
-                    Assert.assertEquals(2, TestThrowingFilterFunctionFactory.CLOSE_COUNT.get());
-                } finally {
+                    compiler.clear();
+                } else {
                     TestThrowingFilterFunctionFactory.reset(-1);
                 }
-                compiler.clear();
                 try (RecordCursorFactory factory = compiler.compile(query, ctx).getRecordCursorFactory()) {
-                    final String plan = planText(factory);
-                    for (String fragment : planFragments) {
-                        TestUtils.assertContains(plan, fragment);
+                    if (ctx.getQueryEngine() != QueryEngine.BATCH) {
+                        // planFragments name LEGACY Java filter/group-by factory strings not emitted by BatchRecordCursorFactory.
+                        final String plan = planText(factory);
+                        for (String fragment : planFragments) {
+                            TestUtils.assertContains(plan, fragment);
+                        }
                     }
                     assertFactory(factory).withContext(ctx).inferRandomAccess().inferTimestamp().sizeMayVary().returns(expected);
                 }

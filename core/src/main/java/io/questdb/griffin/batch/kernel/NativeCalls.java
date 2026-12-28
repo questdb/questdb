@@ -50,8 +50,10 @@ final class NativeCalls {
     private static final int FAILURE_BACKTRACE_OFFSET = 16;
     private static final int FAILURE_BACKTRACE_SIZE_OFFSET = 24;
     private static final int FAILURE_IS_OUT_OF_MEMORY_OFFSET = 32;
+    private static final int FAILURE_IS_QUERY_ERROR_OFFSET = 48;
     private static final int FAILURE_MESSAGE_OFFSET = 0;
     private static final int FAILURE_MESSAGE_SIZE_OFFSET = 8;
+    private static final int FAILURE_POSITION_OFFSET = 40;
     // what a call that failed returns, which is the result of no other
     private static final long FAILED = Long.MIN_VALUE;
     private static final MethodHandle FAILURE;
@@ -119,13 +121,18 @@ final class NativeCalls {
         final StringSink message = new StringSink();
         putText(address + FAILURE_MESSAGE_OFFSET, address + FAILURE_MESSAGE_SIZE_OFFSET, message);
         final StringSink backtrace = new StringSink();
-        putText(address + FAILURE_BACKTRACE_OFFSET, address + FAILURE_BACKTRACE_SIZE_OFFSET, backtrace);
+        final boolean isQueryError = Unsafe.getLong(address + FAILURE_IS_QUERY_ERROR_OFFSET) != 0;
+        final boolean isOutOfMemory = Unsafe.getLong(address + FAILURE_IS_OUT_OF_MEMORY_OFFSET) != 0;
+        if (!isQueryError) {
+            // the data of the query is not at fault, so where the engine failed matters
+            putText(address + FAILURE_BACKTRACE_OFFSET, address + FAILURE_BACKTRACE_SIZE_OFFSET, backtrace);
+        }
         return CairoException.paramInstance(
-                CairoException.NON_CRITICAL,
-                Unsafe.getLong(address + FAILURE_IS_OUT_OF_MEMORY_OFFSET) != 0,
+                isQueryError || isOutOfMemory ? CairoException.NON_CRITICAL : CairoException.KERNEL_DEFECT,
+                isOutOfMemory,
                 message,
                 backtrace.length() > 0 ? backtrace : null
-        );
+        ).position((int) Unsafe.getLong(address + FAILURE_POSITION_OFFSET));
     }
 
     private static void putText(long address, long size, StringSink sink) {

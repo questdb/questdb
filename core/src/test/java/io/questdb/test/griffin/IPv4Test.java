@@ -24,6 +24,7 @@
 
 package io.questdb.test.griffin;
 
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.std.Chars;
 import io.questdb.std.str.Utf8String;
@@ -2683,6 +2684,23 @@ public class IPv4Test extends AbstractCairoTest {
 
     @Test
     public void testIPv4Explain() throws Exception {
+        final String batchPlan = """
+                ---------------------------------------
+                | Id | Operation    | Table | Workers |
+                ---------------------------------------
+                |  0 | Sort         |       |       1 |
+                |  1 | └─Table Scan | test  |       1 |
+                ---------------------------------------
+
+                  0 - keys: [ip desc]
+                """;
+        final String legacyPlan = """
+                Encode sort light
+                  keys: [ip desc]
+                    PageFrame
+                        Row forward scan
+                        Frame forward scan on: test
+                """;
         assertQuery("explain select * from test order by ip desc")
                 .ddl("create table test as " +
                         "(" +
@@ -2694,14 +2712,8 @@ public class IPv4Test extends AbstractCairoTest {
                         ")")
                 .noRandomAccess()
                 .expectSize()
-                .returns("""
-                        QUERY PLAN
-                        Encode sort light
-                          keys: [ip desc]
-                            PageFrame
-                                Row forward scan
-                                Frame forward scan on: test
-                        """);
+                .withBatchPlan(batchPlan)
+                .returns(sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH ? "QUERY PLAN\n" + batchPlan : "QUERY PLAN\n" + legacyPlan);
     }
 
     @Test

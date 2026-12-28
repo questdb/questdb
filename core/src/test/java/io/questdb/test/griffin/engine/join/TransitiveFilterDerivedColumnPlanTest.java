@@ -55,6 +55,7 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Interval forward scan on: quotes")
+                    .withBatchPlanMatching("Interval Scan\\s+\\|\\s+quotes\\s+\\|")
                     .returns("sym\tpx\n");
             bindVariableService.clear();
 
@@ -67,6 +68,7 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Interval forward scan on: quotes")
+                    .withBatchPlanMatching("Interval Scan\\s+\\|\\s+quotes\\s+\\|")
                     .returns("sym\tpx\nTARGET\t200.0\n");
 
             // Sub-query containing a GROUP BY join nested inside a window function argument:
@@ -81,6 +83,7 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("Interval forward scan on: quotes")
+                    .withBatchPlanMatching("Interval Scan\\s+\\|\\s+quotes\\s+\\|")
                     .returns("m\n1\n1\n");
         });
     }
@@ -106,6 +109,8 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .withPlanNotContaining("Interval forward scan on: quotes_ns")
+                        .withBatchPlanMatching("Table Scan\\s+\\|\\s+quotes_ns\\s+\\|")
+                        .withBatchPlanNotContaining("Interval Scan")
                         .returns(expected);
 
                 // LEFT JOIN GROUP BY mixed precision with numeric epoch literal
@@ -116,6 +121,8 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .withPlanNotContaining("Interval forward scan on: quotes_ns")
+                        .withBatchPlanMatching("Table Scan\\s+\\|\\s+quotes_ns\\s+\\|")
+                        .withBatchPlanNotContaining("Interval Scan")
                         .returns(expected);
 
                 // SAMPLE BY 1d (TIMESTAMP) JOIN quotes_ns (TIMESTAMP_NS) with numeric epoch literal
@@ -126,6 +133,7 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .withPlanNotContaining("Interval forward scan on: quotes_ns")
+                        .withBatchPlanMatching("Table Scan\\s+\\|\\s+quotes_ns\\s+\\|")
                         .returns("c\tpx\n1\t200.0\n");
 
                 // Window max(ts) OVER (TIMESTAMP) JOIN quotes_ns (TIMESTAMP_NS) with numeric epoch literal
@@ -136,6 +144,8 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .withPlanNotContaining("Interval forward scan on: quotes_ns")
+                        .withBatchPlanMatching("Table Scan\\s+\\|\\s+quotes_ns\\s+\\|")
+                        .withBatchPlanNotContaining("Interval Scan")
                         .returns(expected);
 
                 // 2-level virtual dateadd (TIMESTAMP) JOIN quotes_ns (TIMESTAMP_NS) with numeric epoch literal
@@ -147,6 +157,7 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .withPlanNotContaining("Interval forward scan on: quotes_ns")
+                        .withBatchPlanMatching("Table Scan\\s+\\|\\s+quotes_ns\\s+\\|")
                         .returns(expected);
 
                 // UNION ALL of GROUP BY (TIMESTAMP) JOIN quotes_ns (TIMESTAMP_NS) with numeric epoch literal
@@ -160,6 +171,8 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .withPlanNotContaining("Interval forward scan on: quotes_ns")
+                        .withBatchPlanMatching("Table Scan\\s+\\|\\s+quotes_ns\\s+\\|")
+                        .withBatchPlanNotContaining("Interval Scan")
                         .returns(expected);
 
                 // LONG bind variable ($1) on mixed-precision GROUP BY join
@@ -173,6 +186,8 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                         .noRandomAccess()
                         .withPlanContaining("Frame forward scan on: quotes_ns")
                         .withPlanNotContaining("Interval forward scan on: quotes_ns")
+                        .withBatchPlanMatching("Table Scan\\s+\\|\\s+quotes_ns\\s+\\|")
+                        .withBatchPlanNotContaining("Interval Scan")
                         .returns(expected);
                 bindVariableService.clear();
             }
@@ -186,6 +201,7 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
             )
                     .noLeakCheck()
                     .withPlanContaining("Empty table")
+                    .withBatchPlanContaining("Empty Scan")
                     .returns("sym\tqsym\n");
 
             // UNION ALL starting with untyped NULL widened to TIMESTAMP joined to TIMESTAMP_NS
@@ -200,6 +216,8 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanNotContaining("Interval forward scan on: quotes_ns")
+                    .withBatchPlanMatching("Table Scan\\s+\\|\\s+quotes_ns\\s+\\|")
+                    .withBatchPlanNotContaining("Interval Scan")
                     .returns("sym\tpx\n");
 
             // Mixed-precision UNION ALL (TIMESTAMP + TIMESTAMP_NS widens to TIMESTAMP_NS) joined to
@@ -218,6 +236,7 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .withPlanContaining("Hash\n            PageFrame\n                Row forward scan\n                Frame forward scan on: quotes")
                     .withPlanNotContaining("Interval forward scan on: quotes\n")
+                    .withBatchPlanMatching("Table Scan\\s+\\|\\s+quotes\\s+\\|")
                     .returns("sym\tpx\nS2\t200.0\n");
         });
     }
@@ -236,6 +255,30 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                     "JOIN (SELECT k, max(v) AS mv FROM g2 GROUP BY k) b ON a.mv = b.mv WHERE a.mv = 42";
             assertQuery(groupByMaxSql)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation            | Table | Workers |
+                            -----------------------------------------------
+                            |  0 | Projection           |       |       1 |
+                            |* 1 | └─Hash Join          |       |       1 |
+                            |* 2 |   ├─Filter           |       |       1 |
+                            |  3 |   │ └─Group By       |       |       1 |
+                            |  4 |   │   └─Table Scan   | g1    |       1 |
+                            |  5 |   └─Hash Build       |       |       1 |
+                            |* 6 |     └─Filter         |       |       1 |
+                            |  7 |       └─Group By     |       |       1 |
+                            |  8 |         └─Table Scan | g2    |       1 |
+                            -----------------------------------------------
+
+                              0 - columns: [a.k, b.mv]
+                              1 - condition: a.mv = b.mv
+                              2 - filter: mv = 42
+                              3 - keys: [k]
+                                  values: [max(v) AS mv]
+                              6 - filter: mv = 42
+                              7 - keys: [k]
+                                  values: [max(v) AS mv]
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -269,6 +312,30 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                     "JOIN (SELECT k, count(*) AS c FROM g2 GROUP BY k) b ON a.c = b.c WHERE a.c = 2";
             assertQuery(groupByCountSql)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation            | Table | Workers |
+                            -----------------------------------------------
+                            |  0 | Projection           |       |       1 |
+                            |* 1 | └─Hash Join          |       |       1 |
+                            |* 2 |   ├─Filter           |       |       1 |
+                            |  3 |   │ └─Group By       |       |       1 |
+                            |  4 |   │   └─Table Scan   | g1    |       1 |
+                            |  5 |   └─Hash Build       |       |       1 |
+                            |* 6 |     └─Filter         |       |       1 |
+                            |  7 |       └─Group By     |       |       1 |
+                            |  8 |         └─Table Scan | g2    |       1 |
+                            -----------------------------------------------
+
+                              0 - columns: [a.k, b.c]
+                              1 - condition: a.c = b.c
+                              2 - filter: c = 2
+                              3 - keys: [k]
+                                  values: [count() AS c]
+                              6 - filter: c = 2
+                              7 - keys: [k]
+                                  values: [count() AS c]
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -302,6 +369,30 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                     "JOIN (SELECT k, first(s) AS s FROM g2 GROUP BY k) b ON a.s = b.s WHERE a.s ~ '^S2$'";
             assertQuery(regexSql)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation            | Table | Workers |
+                            -----------------------------------------------
+                            |  0 | Projection           |       |       1 |
+                            |* 1 | └─Hash Join          |       |       1 |
+                            |* 2 |   ├─Filter           |       |       1 |
+                            |  3 |   │ └─Group By       |       |       1 |
+                            |  4 |   │   └─Table Scan   | g1    |       1 |
+                            |  5 |   └─Hash Build       |       |       1 |
+                            |* 6 |     └─Filter         |       |       1 |
+                            |  7 |       └─Group By     |       |       1 |
+                            |  8 |         └─Table Scan | g2    |       1 |
+                            -----------------------------------------------
+
+                              0 - columns: [a.k, b.s]
+                              1 - condition: a.s = b.s
+                              2 - filter: s ~ '^S2$'
+                              3 - keys: [k]
+                                  values: [first(s) AS s]
+                              6 - filter: s ~ '^S2$'
+                              7 - keys: [k]
+                                  values: [first(s) AS s]
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -336,6 +427,34 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                     "JOIN (SELECT k, row_number() OVER (ORDER BY k) AS rn FROM g2) b ON a.rn = b.rn WHERE a.rn = 2";
             assertQuery(windowRnSql)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------------
+                            | Id | Operation               | Table | Workers |
+                            --------------------------------------------------
+                            |  0 | Projection              |       |       1 |
+                            |* 1 | └─Hash Join             |       |       1 |
+                            |* 2 |   ├─Filter              |       |       1 |
+                            |  3 |   │ └─Cached Window     |       |       1 |
+                            |  4 |   │   └─Table Scan      | g1    |       1 |
+                            |  5 |   └─Hash Build          |       |       1 |
+                            |  6 |     └─Projection        |       |       1 |
+                            |* 7 |       └─Filter          |       |       1 |
+                            |  8 |         └─Cached Window |       |       1 |
+                            |  9 |           └─Table Scan  | g2    |       1 |
+                            --------------------------------------------------
+
+                              0 - columns: [a.k, b.rn]
+                              1 - condition: a.rn = b.rn
+                              2 - filter: rn = 2
+                              3 - functions: [row_number() AS rn]
+                                  order by: [k]
+                                  frame: range between unbounded preceding and current row
+                              6 - columns: [rn]
+                              7 - filter: rn = 2
+                              8 - functions: [row_number() AS rn]
+                                  order by: [k]
+                                  frame: range between unbounded preceding and current row
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -373,6 +492,26 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                     "JOIN quotes b ON a.ts = b.ts WHERE a.ts = '2024-02-20T00:00:00.000000Z'";
             assertQuery(groupByMaxSql)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation           | Table  | Workers |
+                            -----------------------------------------------
+                            |  0 | Projection          |        |       1 |
+                            |* 1 | └─Hash Join         |        |       1 |
+                            |* 2 |   ├─Filter          |        |       1 |
+                            |  3 |   │ └─Group By      |        |       1 |
+                            |  4 |   │   └─Table Scan  | events |       1 |
+                            |  5 |   └─Hash Build      |        |       1 |
+                            |* 6 |     └─Interval Scan | quotes |       1 |
+                            -----------------------------------------------
+
+                              0 - columns: [a.sym, b.px]
+                              1 - condition: a.ts = b.ts
+                              2 - filter: ts = '2024-02-20T00:00:00.000000Z'::TIMESTAMP
+                              3 - keys: [sym]
+                                  values: [max(ts) AS ts]
+                              6 - intervals: ts in 2024-02-20T00:00:00Z
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -401,6 +540,26 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                     "LEFT JOIN quotes b ON a.ts = b.ts WHERE a.ts = '2024-02-20T00:00:00.000000Z'";
             assertQuery(leftJoinSql)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation           | Table  | Workers |
+                            -----------------------------------------------
+                            |  0 | Projection          |        |       1 |
+                            |* 1 | └─Hash Left Join    |        |       1 |
+                            |* 2 |   ├─Filter          |        |       1 |
+                            |  3 |   │ └─Group By      |        |       1 |
+                            |  4 |   │   └─Table Scan  | events |       1 |
+                            |  5 |   └─Hash Build      |        |       1 |
+                            |* 6 |     └─Interval Scan | quotes |       1 |
+                            -----------------------------------------------
+
+                              0 - columns: [a.sym, b.px]
+                              1 - condition: a.ts = b.ts
+                              2 - filter: ts = '2024-02-20T00:00:00.000000Z'::TIMESTAMP
+                              3 - keys: [sym]
+                                  values: [max(ts) AS ts]
+                              6 - intervals: ts in 2024-02-20T00:00:00Z
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Hash Left Outer Join Light
@@ -431,6 +590,7 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Interval forward scan on: quotes")
+                    .withBatchPlanMatching("Interval Scan\\s+\\|\\s+quotes\\s+\\|")
                     .returns("sym\tpx\nTARGET\t200.0\n");
 
             // Other timestamp-preserving aggregates: min, first, last, first_not_null, last_not_null, arg_max
@@ -450,6 +610,7 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .withPlanContaining("Interval forward scan on: quotes")
+                        .withBatchPlanMatching("Interval Scan\\s+\\|\\s+quotes\\s+\\|")
                         .returns("sym\tpx\nTARGET\t200.0\n");
             }
 
@@ -461,6 +622,7 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Interval forward scan on: quotes")
+                    .withBatchPlanMatching("Interval Scan\\s+\\|\\s+quotes\\s+\\|")
                     .returns("sym\tpx\nTARGET\t200.0\n");
 
             // Prepared bind variable ($1)
@@ -473,6 +635,7 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Interval forward scan on: quotes")
+                    .withBatchPlanMatching("Interval Scan\\s+\\|\\s+quotes\\s+\\|")
                     .returns("sym\tpx\nTARGET\t200.0\n");
             bindVariableService.clear();
 
@@ -488,6 +651,8 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                             "Interval forward scan on: quotes",
                             "Hash\n            Filter filter: 2024-02-20T00:00:00.000000Z=ts\n                GroupBy"
                     )
+                    .withBatchPlanMatching("Interval Scan\\s+\\|\\s+quotes\\s+\\|")
+                    .withBatchPlanContaining("└─Filter", "└─Group By", "filter: ts = '2024-02-20T00:00:00.000000Z'::TIMESTAMP")
                     .returns("sym\tpx\nTARGET\t200.0\n");
         });
     }
@@ -504,6 +669,28 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                     ")) a JOIN quotes b ON a.ts = b.ts WHERE a.ts = '2024-02-20T00:00:00.000000Z'";
             assertQuery(twoLevelVirtualSql)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------------
+                            | Id | Operation             | Table  | Workers |
+                            -------------------------------------------------
+                            |  0 | Projection            |        |       1 |
+                            |* 1 | └─Hash Join           |        |       1 |
+                            |  2 |   ├─Projection        |        |       1 |
+                            |  3 |   │ └─Projection      |        |       1 |
+                            |* 4 |   │   └─Interval Scan | events |       1 |
+                            |* 5 |   └─Interval Scan     | quotes |       1 |
+                            -------------------------------------------------
+
+                              0 - columns: [a.sym, b.px]
+                              1 - condition: a.ts = b.ts
+                              2 - columns: [sym, dateadd('h', 1, ts2) AS ts]
+                              3 - columns: [sym, dateadd('h', -1, ts) AS ts2]
+                              4 - intervals: ts in 2024-02-20T00:00:00Z
+                              5 - intervals: ts in 2024-02-20T00:00:00Z
+
+                            Note
+                              - operation 1 builds the input that reports fewer rows when it executes and probes the other
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -538,6 +725,7 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Interval forward scan on: quotes")
+                    .withBatchPlanMatching("Interval Scan\\s+\\|\\s+quotes\\s+\\|")
                     .returns("sym\tpx\nTARGET\t200.0\n");
 
             // Virtual expression wrapping a GROUP BY aggregate
@@ -549,6 +737,7 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Interval forward scan on: quotes")
+                    .withBatchPlanMatching("Interval Scan\\s+\\|\\s+quotes\\s+\\|")
                     .returns("sym\tpx\nTARGET\t200.0\n");
 
             // UNION ALL of two GROUP BY sub-queries
@@ -562,6 +751,7 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Interval forward scan on: quotes")
+                    .withBatchPlanMatching("Interval Scan\\s+\\|\\s+quotes\\s+\\|")
                     .returns("sym\tpx\nTARGET\t200.0\n");
 
             // UNION ALL of two 2-level virtual sub-queries
@@ -575,6 +765,7 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Interval forward scan on: quotes")
+                    .withBatchPlanMatching("Interval Scan\\s+\\|\\s+quotes\\s+\\|")
                     .returns("sym\tpx\nTARGET\t200.0\n");
         });
     }
@@ -589,6 +780,28 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
             final String viewSql = "SELECT * FROM v WHERE ts = '2024-02-20'";
             assertQuery(viewSql)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation           | Table  | Workers |
+                            -----------------------------------------------
+                            |  0 | Projection          |        |       1 |
+                            |* 1 | └─Hash Join         |        |       1 |
+                            |  2 |   ├─Stream Group By |        |       1 |
+                            |* 3 |   │ └─Interval Scan | events |       1 |
+                            |  4 |   └─Hash Build      |        |       1 |
+                            |* 5 |     └─Interval Scan | quotes |       1 |
+                            -----------------------------------------------
+
+                              0 - columns: [a.ts, a.c, b.px]
+                              1 - condition: a.ts = b.ts
+                              2 - keys: [timestamp_floor_utc('1d', ts, null, '00:00', null) AS ts]
+                                  values: [count() AS c]
+                              3 - intervals: ts in [2024-02-20, 2024-02-21)
+                              5 - intervals: ts in 2024-02-20T00:00:00Z
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -621,6 +834,7 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .timestamp("ts")
                     .withPlanContaining("Interval forward scan on: quotes")
+                    .withBatchPlanMatching("Interval Scan\\s+\\|\\s+quotes\\s+\\|")
                     .returns("ts\tc\tpx\n2024-02-20T00:00:00.000000Z\t1\t200.0\n");
             bindVariableService.clear();
 
@@ -633,6 +847,7 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .timestamp("ts")
                     .withPlanContaining("Interval forward scan on: quotes")
+                    .withBatchPlanMatching("Interval Scan\\s+\\|\\s+quotes\\s+\\|")
                     .returns("ts\tc\tpx\n2024-02-20T00:00:00.000000Z\t1\t200.0\n");
 
             // SAMPLE BY with FILL(NULL)
@@ -644,6 +859,8 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .timestamp("ts")
                     .withPlanContaining("Sample By Fill", "Interval forward scan on: quotes")
+                    .withBatchPlanContaining("└─Fill", "fill: [NULL]")
+                    .withBatchPlanMatching("Interval Scan\\s+\\|\\s+quotes\\s+\\|")
                     .returns("ts\tc\tpx\n2024-02-20T00:00:00.000000Z\t1\t200.0\n");
 
             // Outer WHERE over SAMPLE BY join sub-query
@@ -655,6 +872,7 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .timestamp("ts")
                     .withPlanContaining("Interval forward scan on: quotes")
+                    .withBatchPlanMatching("Interval Scan\\s+\\|\\s+quotes\\s+\\|")
                     .returns("ts\tc\tpx\n2024-02-20T00:00:00.000000Z\t1\t200.0\n");
         });
     }
@@ -671,6 +889,26 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                     "JOIN quotes_ns b ON a.ts = b.ts WHERE a.ts = '2024-02-20T00:00:00.000000000Z'";
             assertQuery(nsGroupBySql)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------------
+                            | Id | Operation           | Table     | Workers |
+                            --------------------------------------------------
+                            |  0 | Projection          |           |       1 |
+                            |* 1 | └─Hash Join         |           |       1 |
+                            |* 2 |   ├─Filter          |           |       1 |
+                            |  3 |   │ └─Group By      |           |       1 |
+                            |  4 |   │   └─Table Scan  | events_ns |       1 |
+                            |  5 |   └─Hash Build      |           |       1 |
+                            |* 6 |     └─Interval Scan | quotes_ns |       1 |
+                            --------------------------------------------------
+
+                              0 - columns: [a.sym, b.px]
+                              1 - condition: a.ts = b.ts
+                              2 - filter: ts = '2024-02-20T00:00:00.000000000Z'::TIMESTAMP_NS
+                              3 - keys: [sym]
+                                  values: [max(ts) AS ts]
+                              6 - intervals: ts in 2024-02-20T00:00:00Z
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -702,6 +940,7 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .timestamp("ts")
                     .withPlanContaining("Interval forward scan on: quotes_ns")
+                    .withBatchPlanMatching("Interval Scan\\s+\\|\\s+quotes_ns\\s+\\|")
                     .returns("ts\tc\tpx\n2024-02-20T00:00:00.000000000Z\t1\t200.0\n");
 
             assertQuery("SELECT * FROM v_ns WHERE ts = '2024-02-20'")
@@ -709,6 +948,7 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .timestamp("ts")
                     .withPlanContaining("Interval forward scan on: quotes_ns")
+                    .withBatchPlanMatching("Interval Scan\\s+\\|\\s+quotes_ns\\s+\\|")
                     .returns("ts\tc\tpx\n2024-02-20T00:00:00.000000000Z\t1\t200.0\n");
 
             assertQuery(
@@ -718,6 +958,7 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Interval forward scan on: quotes_ns")
+                    .withBatchPlanMatching("Interval Scan\\s+\\|\\s+quotes_ns\\s+\\|")
                     .returns("sym\tpx\nTARGET\t200.0\n");
 
             assertQuery(
@@ -728,6 +969,7 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Interval forward scan on: quotes_ns")
+                    .withBatchPlanMatching("Interval Scan\\s+\\|\\s+quotes_ns\\s+\\|")
                     .returns("sym\tpx\nTARGET\t200.0\n");
         });
     }
@@ -743,6 +985,29 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                     "JOIN quotes b ON a.ts = b.ts WHERE a.ts = '2024-02-20T00:00:00.000000Z'";
             assertQuery(windowMaxSql)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------------
+                            | Id | Operation             | Table  | Workers |
+                            -------------------------------------------------
+                            |  0 | Projection            |        |       1 |
+                            |* 1 | └─Hash Join           |        |       1 |
+                            |  2 |   ├─Projection        |        |       1 |
+                            |* 3 |   │ └─Filter          |        |       1 |
+                            |  4 |   │   └─Cached Window |        |       1 |
+                            |  5 |   │     └─Table Scan  | events |       1 |
+                            |  6 |   └─Hash Build        |        |       1 |
+                            |* 7 |     └─Interval Scan   | quotes |       1 |
+                            -------------------------------------------------
+
+                              0 - columns: [a.sym, b.px]
+                              1 - condition: a.ts = b.ts
+                              2 - columns: [sym, ts1 AS ts]
+                              3 - filter: ts1 = '2024-02-20T00:00:00.000000Z'::TIMESTAMP
+                              4 - functions: [max(ts) AS ts1]
+                                  partition by: [sym]
+                                  frame: range between unbounded preceding and current row
+                              7 - intervals: ts in 2024-02-20T00:00:00Z
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -780,6 +1045,7 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .withPlanContaining("Interval forward scan on: quotes")
+                        .withBatchPlanMatching("Interval Scan\\s+\\|\\s+quotes\\s+\\|")
                         .returns("sym\tpx\nTARGET\t200.0\n");
             }
 
@@ -791,6 +1057,7 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Interval forward scan on: quotes")
+                    .withBatchPlanMatching("Interval Scan\\s+\\|\\s+quotes\\s+\\|")
                     .returns("sym\tpx\nE2\t200.0\n");
 
             assertQuery(
@@ -800,6 +1067,7 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Interval forward scan on: quotes")
+                    .withBatchPlanMatching("Interval Scan\\s+\\|\\s+quotes\\s+\\|")
                     .returns("sym\tpx\nE1\t200.0\n");
 
             // Nested WINDOW over GROUP BY
@@ -812,6 +1080,7 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Interval forward scan on: quotes")
+                    .withBatchPlanMatching("Interval Scan\\s+\\|\\s+quotes\\s+\\|")
                     .returns("sym\tpx\nTARGET\t200.0\n");
 
             // Nested WINDOW over WINDOW
@@ -824,6 +1093,7 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Interval forward scan on: quotes")
+                    .withBatchPlanMatching("Interval Scan\\s+\\|\\s+quotes\\s+\\|")
                     .returns("sym\tpx\nTARGET\t200.0\n");
         });
     }
@@ -844,6 +1114,7 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Interval forward scan on: quotes")
+                    .withBatchPlanMatching("Interval Scan\\s+\\|\\s+quotes\\s+\\|")
                     .returns("sym\tpx\nTARGET\t200.0\n");
 
             // HORIZON JOIN aggregate column (TIMESTAMP) joined to quotes (TIMESTAMP)
@@ -856,6 +1127,7 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Interval forward scan on: quotes")
+                    .withBatchPlanMatching("Interval Scan\\s+\\|\\s+quotes\\s+\\|")
                     .returns("sym\tpx\nTARGET\t200.0\n");
 
             // Mixed precision: WINDOW JOIN (TIMESTAMP) joined to quotes_ns (TIMESTAMP_NS) stays blocked
@@ -869,6 +1141,8 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanNotContaining("Interval forward scan on: quotes_ns")
+                    .withBatchPlanMatching("Table Scan\\s+\\|\\s+quotes_ns\\s+\\|")
+                    .withBatchPlanNotContaining("Interval Scan")
                     .returns("sym\tpx\nTARGET\t200.0\n");
 
             // Mixed precision: HORIZON JOIN (TIMESTAMP) joined to quotes_ns (TIMESTAMP_NS) stays blocked
@@ -881,6 +1155,8 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanNotContaining("Interval forward scan on: quotes_ns")
+                    .withBatchPlanMatching("Table Scan\\s+\\|\\s+quotes_ns\\s+\\|")
+                    .withBatchPlanNotContaining("Interval Scan")
                     .returns("sym\tpx\nTARGET\t200.0\n");
         });
     }

@@ -143,12 +143,14 @@ public class EqSymLongFunctionFactoryTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .sizeMayVary()
                         .noRandomAccess()
+                        .withBatchPlanContaining("Index Scan", "covering index: s")
                         .withPlanContaining("CoveringIndex")
                         .returns("v\n" + c[1]);
             }
             assertQuery("SELECT v FROM c WHERE s IN (07, 1_0) ORDER BY v")
                     .noLeakCheck()
                     .sizeMayVary()
+                    .withBatchPlanContaining("Index Scan", "covering index: s")
                     .withPlanContaining("CoveringIndex")
                     .returns("v\n1\n3\n6\n");
         });
@@ -219,11 +221,13 @@ public class EqSymLongFunctionFactoryTest extends AbstractCairoTest {
             assertQuery("SELECT v FROM t WHERE s = 7 ORDER BY ts DESC LIMIT 1")
                     .noLeakCheck()
                     .sizeMayVary()
+                    .withBatchPlanContaining("Frame Scan", "filter: s = 7", "order: ts desc", "selectivity:")
                     .withPlanContaining("Index backward scan on: s")
                     .returns("v\n6\n");
             assertQuery("SELECT v, s FROM t WHERE s = 7 LATEST ON ts PARTITION BY s")
                     .noLeakCheck()
                     .sizeMayVary()
+                    .withBatchPlanContaining("Latest By", "Index Scan", "keys: s = 7", "order: ts desc")
                     .withPlanContaining("Index backward scan on: s")
                     .returns("v\ts\n6\t7\n");
             assertQuery("SELECT v, s FROM t WHERE s IN (7, '5'::SYMBOL) LATEST ON ts PARTITION BY s ORDER BY v")
@@ -276,9 +280,13 @@ public class EqSymLongFunctionFactoryTest extends AbstractCairoTest {
     }
 
     private void assertKeyQuery(String sql, String expected) throws Exception {
+        // The batch planner selects an index scan for every query here; on plain literals where the
+        // 2-of-7 sample exceeds the selectivity threshold, EXPLAIN switches to Frame Scan with a
+        // selectivity note, never an unindexed Table Scan.
         assertQuery(sql)
                 .noLeakCheck()
                 .sizeMayVary()
+                .withBatchPlanNotContaining("Table Scan")
                 .withPlanContaining("Index forward scan on: s")
                 .returns("v\n" + expected);
     }

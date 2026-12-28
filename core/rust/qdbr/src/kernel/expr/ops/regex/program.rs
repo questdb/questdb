@@ -25,82 +25,87 @@
 //! A pattern as the program of the backtracking matcher
 //! ([`machine`](super::machine)).
 
+use crate::kernel::expr::ops::regex::direct::Direct;
+use crate::kernel::expr::ops::regex::scan::{is_printable, ByteSet};
 use crate::kernel::expr::ops::regex::set::is_in;
 use crate::kernel::expr::ops::regex::syntax::{
     Assert, Fold, How, Mode, Node, NodeId, Repeat, Tree, UNBOUNDED,
 };
-use crate::kernel::expr::ops::regex::text::{Text, BLOCK};
+use crate::kernel::expr::ops::regex::text::{unit_of, Text};
 use crate::kernel::expr::ops::regex::unicode;
-use std::simd::prelude::*;
+use crate::kernel::simd::Simd as Isa;
 
 /// The value of a slot without a position.
 pub const UNSET: u32 = u32::MAX;
 
-/// ASCII characters in so few ranges that vectors compare with each.
-#[derive(Copy, Clone, Debug)]
-struct Ranges {
-    from: [u8; Self::COUNT],
-    /// The last of each, less the first.
-    last: [u8; Self::COUNT],
-}
-
-impl Ranges {
-    /// Enough for `\w`.
-    const COUNT: usize = 4;
-
-    /// The ranges of the bits of `ascii`, unless there are none or too many.
-    fn of([low, high]: [u64; 2]) -> Option<Self> {
-        let mut rest = (high as u128) << 64 | low as u128;
-        if rest == 0 {
-            return None;
-        }
-        let (mut from, mut last) = ([0; Self::COUNT], [0; Self::COUNT]);
-        for at in 0..Self::COUNT {
-            if rest == 0 {
-                // the first once more
-                (from[at], last[at]) = (from[0], last[0]);
-                continue;
-            }
-            let start = rest.trailing_zeros();
-            let count = (rest >> start).trailing_ones();
-            (from[at], last[at]) = (start as u8, count as u8 - 1);
-            rest &= u128::MAX.checked_shl(start + count).unwrap_or(0);
-        }
-        (rest == 0).then_some(Self { from, last })
-    }
-
-    #[inline(always)]
-    fn contain(&self, units: Simd<u16, BLOCK>) -> Mask<i16, BLOCK> {
-        let ranges = self.from.iter().zip(&self.last);
-        ranges.fold(Mask::splat(false), |is_in, (&from, &last)| {
-            is_in | (units - Simd::splat(from as u16)).simd_le(Simd::splat(last as u16))
-        })
-    }
-}
-
 /// The characters a step tests one of.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct CharSet {
     /// A bit for each ASCII character.
     ascii: [u64; 2],
-    ascii_ranges: Option<Ranges>,
     /// The ranges with others, in order.
     ranges: Vec<(u32, u32)>,
+    /// The units that are not ASCII characters of the set.
+    others: ByteSet,
+    /// The ASCII characters that are not in the set.
+    ends: ByteSet,
+    /// Whether the set has all units that are not ASCII, of a STRING and of a VARCHAR
+    /// read as bytes.
+    has_all: [bool; 2],
+    /// Whether the set has all units of such a VARCHAR but control characters.
+    has_printable: bool,
 }
 
 impl CharSet {
     fn new(ranges: &[(u32, u32)]) -> Self {
         let ascii = ascii_of(ranges);
-        let ranges = ranges.iter().copied().filter(|&(_, to)| to >= 0x80);
+        let ranges: Vec<_> = ranges
+            .iter()
+            .copied()
+            .filter(|&(_, to)| to >= 0x80)
+            .collect();
+        let has_all =
+            |from: u32, to: u32| ranges.iter().any(|range| range.0 <= from && to <= range.1);
+        let has_all = [
+            has_all(0x80, 0x10_FFFF),
+            has_all(unit_of(0x80), unit_of(0xFF)),
+        ];
+        let missing = ascii.map(|word| !word);
         Self {
             ascii,
-            ascii_ranges: Ranges::of(ascii),
-            ranges: ranges.collect(),
+            others: ByteSet::new(missing, true),
+            ends: ByteSet::new(missing, false),
+            has_printable: has_all[1] && missing[0] >> b' ' == 0 && missing[1] == 0,
+            has_all,
+            ranges,
         }
     }
 
-    fn first(&self) -> First {
+    pub fn first(&self) -> First {
         First::new(self.ascii, !self.ranges.is_empty())
+    }
+
+    /// The character of a set that has one, an ASCII character.
+    pub fn only(&self) -> Option<u32> {
+        let bits = (self.ascii[1] as u128) << 64 | self.ascii[0] as u128;
+        (bits.is_power_of_two() && self.ranges.is_empty()).then(|| bits.trailing_zeros())
+    }
+
+    /// Whether the set has all characters but `code`, an ASCII character.
+    pub fn is_all_but(&self, code: u32) -> bool {
+        let bits = (self.ascii[1] as u128) << 64 | self.ascii[0] as u128;
+        self.has_all == [true; 2] && code < 0x80 && bits == !(1 << code)
+    }
+
+    /// The bytes that the set has outside of itself.
+    pub fn memory(&self) -> usize {
+        size_of_val(&*self.ranges)
+    }
+
+    /// Whether the set has all units that are not ASCII.
+    #[inline(always)]
+    fn has_all<T: Text>(&self) -> bool {
+        self.has_all[T::IS_BYTES as usize]
     }
 
     #[inline(always)]
@@ -111,62 +116,50 @@ impl CharSet {
         }
     }
 
-    /// The characters of the set that `text` has from `at` on without another
-    /// between them, `limit` at most: how many, and where they end.
+    /// Where the characters of the set end that `text` has from `at` on without another
+    /// between them.
     #[inline(always)]
-    pub fn run(&self, text: impl Text, at: usize, limit: u32) -> (u32, usize) {
-        /// The characters before the first vector: most runs are short.
-        const FEW: u32 = 4;
-        const INDEXES: Simd<u16, BLOCK> = Simd::from_array([0, 1, 2, 3, 4, 5, 6, 7]);
-        let (mut taken, mut end) = (0, at);
-        let take = |taken: &mut u32, end: &mut usize, limit: u32| {
-            while *taken < limit {
-                if *end == text.len() {
-                    return false;
-                }
-                // most characters are ASCII, and one unit
-                let unit = text.unit(*end) as usize;
-                let (is_in, len) = match self.ascii.get(unit / 64) {
-                    Some(word) => (word >> (unit % 64) & 1 != 0, 1),
-                    None => {
-                        let (code, len) = text.code_at(*end);
-                        (is_in(&self.ranges, code), len)
-                    }
-                };
-                if !is_in {
-                    return false;
-                }
-                *end += len;
-                *taken += 1;
-            }
-            true
-        };
-        if !take(&mut taken, &mut end, limit.min(FEW)) {
-            return (taken, end);
+    pub fn end_of_run<S: Isa, T: Text>(&self, simd: S, text: T, at: usize) -> usize {
+        if T::IS_BYTES && self.has_printable && is_printable(simd, text, at) {
+            return text.len();
         }
-        if let Some(ranges) = &self.ascii_ranges {
+        if self.has_all::<T>() {
+            return self.ends.first(simd, text, at);
+        }
+        self.run(simd, text, at, u32::MAX).1
+    }
+
+    /// As [`Self::end_of_run`], for `limit` characters at most: how many, and where they
+    /// end. Without another limit than the end of the text, the number can be that of the
+    /// units.
+    #[inline(always)]
+    pub fn run<S: Isa, T: Text>(&self, simd: S, text: T, at: usize, limit: u32) -> (u32, usize) {
+        let mut left = limit as usize;
+        if self.has_all::<T>() && (T::IS_BYTES || left >= text.len() - at) {
+            let end = self.ends.first(simd, text.first(at + left), at);
+            return ((end - at) as u32, end);
+        }
+        let mut end = at;
+        loop {
+            let next = self.others.first(simd, text.first(end + left), end);
+            left -= next - end;
+            end = next;
             loop {
-                let rest = text.len() - end;
-                // the last block starts with units that the run has
-                let seen = BLOCK.saturating_sub(rest);
-                if rest == 0 || seen > end || ((limit - taken) as usize) < rest.min(BLOCK) {
+                if left == 0 || end == text.len() {
+                    return (limit - left as u32, end);
+                }
+                let (code, len) = text.code_at(end);
+                if !self.contains(code) {
+                    return (limit - left as u32, end);
+                }
+                if code < 0x80 {
+                    // an ASCII character behind others
                     break;
                 }
-                let Some(units) = text.block(end - seen) else {
-                    break;
-                };
-                let is_new = INDEXES.simd_ge(Simd::splat(seen as u16));
-                let stop = (!ranges.contain(units) & is_new).first_set();
-                let count = stop.unwrap_or(BLOCK) - seen;
-                taken += count as u32;
-                end += count;
-                if stop.is_some() {
-                    break;
-                }
+                end += len;
+                left -= 1;
             }
         }
-        take(&mut taken, &mut end, limit);
-        (taken, end)
     }
 }
 
@@ -309,25 +302,29 @@ pub struct Inst {
 pub struct First {
     /// A bit for each ASCII character.
     ascii: [u64; 2],
-    ascii_ranges: Option<Ranges>,
     /// Whether a unit that is not ASCII can be the first.
     has_other: bool,
+    units: ByteSet,
 }
 
 impl First {
     const NONE: Self = Self {
         ascii: [0; 2],
-        ascii_ranges: None,
         has_other: false,
+        units: ByteSet::EMPTY,
     };
     const ANY: Self = Self {
         ascii: [u64::MAX; 2],
-        ascii_ranges: None,
         has_other: true,
+        units: ByteSet::ALL,
     };
 
     fn new(ascii: [u64; 2], has_other: bool) -> Self {
-        Self { ascii, ascii_ranges: Ranges::of(ascii), has_other }
+        Self {
+            ascii,
+            has_other,
+            units: ByteSet::new(ascii, has_other),
+        }
     }
 
     fn of(ranges: &[(u32, u32)]) -> Self {
@@ -340,7 +337,7 @@ impl First {
         Self::new(ascii, self.has_other || other.has_other)
     }
 
-    fn intersects(self, other: Self) -> bool {
+    pub fn intersects(self, other: Self) -> bool {
         (0..2).any(|half| self.ascii[half] & other.ascii[half] != 0)
             || self.has_other && other.has_other
     }
@@ -353,46 +350,17 @@ impl First {
         }
     }
 
-    /// Where the units of `text` from `at` on can be one of these for the first
-    /// time. Skips only ASCII, and in vectors alone.
+    /// The first unit of `text` from `at` on that is one of these, or the end of the text.
     #[inline(always)]
-    pub fn skip(&self, text: impl Text, mut at: usize) -> usize {
-        let Some(ranges) = &self.ascii_ranges else {
-            return at;
-        };
-        while let Some(units) = text.block(at) {
-            if let Some(count) = Self::stops(ranges, units).first_set() {
-                return at + count;
-            }
-            at += BLOCK;
-        }
-        at
+    pub fn skip<S: Isa>(&self, simd: S, text: impl Text, at: usize) -> usize {
+        self.units.first(simd, text, at)
     }
 
     /// As [`Self::skip`], back from `end`: the units of `text` from the result
     /// to `end` are none of these. The result is `floor` at least.
     #[inline(always)]
-    pub fn skip_back(&self, text: impl Text, floor: usize, mut end: usize) -> usize {
-        let Some(ranges) = &self.ascii_ranges else {
-            return end;
-        };
-        while end > floor {
-            let units = end.checked_sub(BLOCK).and_then(|at| text.block(at));
-            let Some(units) = units else {
-                break;
-            };
-            let count = Self::stops(ranges, units.reverse()).first_set();
-            end = floor.max(end - count.unwrap_or(BLOCK));
-            if count.is_some() {
-                break;
-            }
-        }
-        end
-    }
-
-    #[inline(always)]
-    fn stops(ranges: &Ranges, units: Simd<u16, BLOCK>) -> Mask<i16, BLOCK> {
-        ranges.contain(units) | units.simd_ge(Simd::splat(0x80))
+    pub fn skip_back<S: Isa>(&self, simd: S, text: impl Text, floor: usize, end: usize) -> usize {
+        self.units.last(simd, text, floor, end)
     }
 }
 
@@ -421,14 +389,15 @@ pub struct Program {
     pub starts_at_chars: bool,
     /// The run that is all the pattern has, such as that of `([0-9]+)` or `a`.
     pub only_run: Option<OnlyRun>,
+    /// How to match the pattern without a stack, if it is one that needs none.
+    pub direct: Option<Direct>,
 }
 
 /// A run of one or more characters of a set that has all the characters which are
 /// not ASCII, or none.
 #[derive(Copy, Clone, Debug)]
 pub struct OnlyRun {
-    ascii_ranges: Ranges,
-    has_other: bool,
+    units: ByteSet,
     /// Whether the run is one character, not all there are.
     pub is_one: bool,
     pub group: Option<u32>,
@@ -436,36 +405,24 @@ pub struct OnlyRun {
 
 impl OnlyRun {
     fn new(set: &CharSet, is_one: bool, group: Option<u32>) -> Option<Self> {
-        let has_other = match set.ranges[..] {
+        let has_others = match set.ranges[..] {
             [] => false,
             [(..=0x80, 0x10_FFFF)] => true,
             _ => return None,
         };
-        let ascii_ranges = set.ascii_ranges?;
-        Some(Self { ascii_ranges, has_other, is_one, group })
+        Some(Self {
+            units: ByteSet::new(set.ascii, has_others),
+            is_one,
+            group,
+        })
     }
 
     /// A bit for each of the 64 units of `text` from `at` on, or of those it has,
     /// that says whether the set has it, and where those units end.
     #[inline(always)]
-    pub fn members(&self, text: impl Text, at: usize) -> (u64, usize) {
+    pub fn members<S: Isa>(&self, simd: S, text: impl Text, at: usize) -> (u64, usize) {
         let end = text.len().min(at + 64);
-        let (mut bits, mut position) = (0, at);
-        while position < end {
-            // the last block starts with units that another one has
-            let block_at = position.min(text.len().saturating_sub(BLOCK));
-            let units = text.block(block_at).unwrap_or_else(|| {
-                let unit = |at| if at < end { text.unit(at) as u16 } else { 0 };
-                Simd::from_array(std::array::from_fn(unit))
-            });
-            let others = units.simd_ge(Simd::splat(0x80)) & Mask::splat(self.has_other);
-            let members = (self.ascii_ranges.contain(units) | others).to_bitmask();
-            bits |= members >> (position - block_at) << (position - at);
-            position += BLOCK;
-        }
-        // a text shorter than a block ends inside of it
-        bits &= u64::MAX >> (at + 64 - end);
-        (bits, end)
+        (self.units.members(simd, text, at), end)
     }
 }
 
@@ -487,7 +444,7 @@ impl Program {
             remembers_failures: remembers_failures(tree),
         };
         builder.build();
-        let (start, text) = builder.link();
+        let (start, text, direct) = builder.link();
         let is_anchored = builder.is_anchored();
         let only_run = if is_anchored {
             // the run may start anywhere, the match only at the start
@@ -512,6 +469,7 @@ impl Program {
             is_anchored,
             starts_at_chars: tree.starts_at_chars,
             only_run,
+            direct,
         }
     }
 
@@ -541,13 +499,14 @@ impl Program {
 
     /// The bytes the program takes.
     pub fn memory(&self) -> usize {
-        let ranges = self.sets.iter().map(|set| size_of_val(&*set.ranges));
+        let sets = self.sets.iter().map(CharSet::memory);
         size_of_val(&*self.insts)
             + size_of_val(&*self.targets)
             + size_of_val(&*self.settled)
             + size_of_val(&*self.sets)
             + size_of_val(&*self.text)
-            + ranges.sum::<usize>()
+            + self.direct.as_ref().map_or(0, Direct::memory)
+            + sets.sum::<usize>()
     }
 }
 
@@ -660,8 +619,9 @@ impl Builder<'_> {
 
     /// Takes the jumps out of the ways through the program, joins the
     /// characters that follow each other, and finds what follows the runs.
-    /// Returns where the program starts, and the [`Op::Text`]s.
-    fn link(&mut self) -> (u32, Vec<u8>) {
+    /// Returns where the program starts, the [`Op::Text`]s, and the [`Direct`] form of the
+    /// program, if it has one.
+    fn link(&mut self) -> (u32, Vec<u8>, Option<Direct>) {
         let mut start = self.tree.root;
         for at in 0..self.insts.len() {
             let Inst { mut op, mut next } = self.insts[at];
@@ -699,16 +659,22 @@ impl Builder<'_> {
             let Inst { op: Op::Run { set, mode, .. }, next } = self.insts[at] else {
                 continue;
             };
-            let follower = self.first_at(next, 8);
+            let taken = &self.sets[set as usize];
+            let follower = self.first_at(next, taken, 8);
+            let gives_back = follower.intersects(taken.first());
             if let Op::Run { after, mode: linked, .. } = &mut self.insts[at].op {
                 *after = follower;
-                let taken = self.sets[set as usize].first();
-                if mode == Mode::Greedy && !follower.intersects(taken) {
+                if mode == Mode::Greedy && !gives_back {
                     // nothing that the run gives back can follow it
                     *linked = Mode::Possessive;
                 }
             }
         }
+
+        let is_anchored = self.is_anchored();
+        let direct = is_anchored
+            .then(|| Direct::new(&self.insts, &self.targets, &self.sets, start))
+            .flatten();
 
         // a character comes before the one that follows it in a sequence
         let mut text = Vec::new();
@@ -728,7 +694,7 @@ impl Builder<'_> {
                 self.insts[at] = Inst { op, next: self.insts[last].next };
             }
         }
-        (start, text)
+        (start, text, direct)
     }
 
     /// Whether a match can start only at the start of the text.
@@ -802,15 +768,15 @@ impl Builder<'_> {
         self.insts[at] = Inst { op, next };
     }
 
-    /// The units that a run which gives back characters has to stop at, for a
-    /// match from the instruction `at` on that there was not without it. Looks
-    /// at `depth` instructions at most.
-    fn first_at(&self, at: u32, depth: u32) -> First {
+    /// The units that a run which gives back characters, those of `taken`, has to
+    /// stop at, for a match from the instruction `at` on that there was not without
+    /// it. Looks at `depth` instructions at most.
+    fn first_at(&self, at: u32, taken: &CharSet, depth: u32) -> First {
         if depth == 0 {
             return First::ANY;
         }
         let Inst { op, next } = self.insts[at as usize];
-        let after = |at: u32| self.first_at(at, depth - 1);
+        let after = |at: u32| self.first_at(at, taken, depth - 1);
         match op {
             Op::Char(code) => First::of(&[(code, code)]),
             Op::Set(set) => self.sets[set as usize].first(),
@@ -826,7 +792,19 @@ impl Builder<'_> {
             Op::Assert(Assert::End) => First::NONE,
             // the first way to the end is the one that counts
             Op::Accept { is_behind: false, .. } => First::NONE,
-            Op::Assert(Assert::LineEnd { .. }) => First::of(unicode::VERTICAL_SPACE),
+            // most runs have none of these, as that of `.*$`
+            Op::Assert(Assert::LineEnd { is_unix, .. }) => {
+                let ends = if is_unix {
+                    &unicode::LINE_ENDS[..1]
+                } else {
+                    unicode::LINE_ENDS
+                };
+                ends.iter()
+                    .flat_map(|&(from, to)| from..=to)
+                    .filter(|&code| taken.contains(code))
+                    .map(|code| First::of(&[(code, code)]))
+                    .fold(First::NONE, First::or)
+            }
             _ => First::ANY,
         }
     }

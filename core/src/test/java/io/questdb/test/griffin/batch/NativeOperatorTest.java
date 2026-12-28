@@ -43,6 +43,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.regex.Pattern;
 
 /**
  * Compares the operators that read expressions with the LEGACY engine, which shares none of their code, where the Rust
@@ -54,6 +55,8 @@ public class NativeOperatorTest extends AbstractCairoTest {
     private static final String[] NUMBERS = {
             "b", "sh", "c", "i", "l", "f", "d", "dt", "ts", "tn", "str", "v", "sy", "d8", "d16", "d32", "d64", "d128", "d256", "bo"
     };
+    // the variances, covariances, correlations and regressions
+    private static final Pattern STATISTIC = Pattern.compile("(stddev|var|covar|corr|regr)(_|\\()");
     private final List<String> mismatches = new ArrayList<>();
     private final AtomicInteger programs = new AtomicInteger();
     private int compared;
@@ -64,14 +67,6 @@ public class NativeOperatorTest extends AbstractCairoTest {
         engine.getBatchTestHooks().setCompileObserver(new BatchTestHooks.CompileObserver() {
             @Override
             public void onGenerate() {
-            }
-
-            @Override
-            public void onJitCompile() {
-            }
-
-            @Override
-            public void onJitSerialize() {
             }
 
             @Override
@@ -105,8 +100,9 @@ public class NativeOperatorTest extends AbstractCairoTest {
                     // the column itself, whose getter converts it, and a call over it, whose rows can be NULL
                     for (String value : new String[]{column, "CASE WHEN x % 5 = 0 THEN NULL ELSE " + column + " END"}) {
                         final String call = aggregate.formatted(value);
-                        compare("SELECT " + call + " a FROM numbers");
-                        compare("SELECT k, " + call + " a FROM numbers ORDER BY k");
+                        final boolean isStatistic = STATISTIC.matcher(call).lookingAt();
+                        compare("SELECT " + call + " a FROM numbers", isStatistic);
+                        compare("SELECT k, " + call + " a FROM numbers ORDER BY k", isStatistic);
                     }
                 }
             }
@@ -144,7 +140,12 @@ public class NativeOperatorTest extends AbstractCairoTest {
             for (String value : new String[]{"m * m * m * m * m", "(m * m * m * m * m)::STRING", "(m * m * m * m * m)::DOUBLE", "coalesce(m, m * m * m * m * m)"}) {
                 for (String aggregate : new String[]{"first", "last", "first_not_null", "last_not_null", "min", "max", "sum", "count", "count_distinct"}) {
                     final String call = aggregate + "(" + value + ")";
-                    compare("SELECT " + call + " a FROM dec");
+                    if ("last".equals(aggregate)) {
+                        // BATCH computes the value of the last row alone, LEGACY that of each
+                        compare("SELECT " + value + " a FROM dec LIMIT -1", "SELECT " + call + " a FROM dec", false);
+                    } else {
+                        compare("SELECT " + call + " a FROM dec");
+                    }
                     compare("SELECT " + call + " a, max(x) b FROM dec WHERE x < 703");
                     compare("SELECT k, " + call + " a FROM dec ORDER BY k");
                     compare("SELECT k, " + call + " FILTER (WHERE x < 1_000) a FROM dec ORDER BY k");
@@ -284,7 +285,7 @@ public class NativeOperatorTest extends AbstractCairoTest {
                 for (String column : NUMBERS) {
                     for (String value : new String[]{column, "CASE WHEN x % 5 = 0 THEN NULL ELSE " + column + " END"}) {
                         for (String window : windows) {
-                            compare("SELECT x, " + call.formatted(value) + " OVER (" + window + ") a FROM numbers");
+                            compare("SELECT x, " + call.formatted(value) + " OVER (" + window + ") a FROM numbers", STATISTIC.matcher(call).lookingAt());
                         }
                     }
                 }
@@ -328,6 +329,26 @@ public class NativeOperatorTest extends AbstractCairoTest {
         });
     }
 
+    /**
+     * Whether the cells of both texts are equal but for numbers with a relative difference of at most 1e-9: the kernels add
+     * the rows of a statistic up in lanes, so the terms of its recurrence round in another order than legacy's.
+     */
+    private static boolean isNear(String expected, String actual) {
+        final String[] expectedCells = expected.split("[\t\n]", -1), actualCells = actual.split("[\t\n]", -1);
+        boolean isNear = expectedCells.length == actualCells.length;
+        for (int i = 0; isNear && i < expectedCells.length; i++) {
+            if (!expectedCells[i].equals(actualCells[i])) {
+                try {
+                    final double a = Double.parseDouble(expectedCells[i]), b = Double.parseDouble(actualCells[i]);
+                    isNear = Math.abs(a - b) <= 1e-9 * Math.max(Math.abs(a), Math.abs(b));
+                } catch (NumberFormatException e) {
+                    isNear = false;
+                }
+            }
+        }
+        return isNear;
+    }
+
     private static String messageOf(Throwable th) {
         return th instanceof SqlException e ? "[" + e.getPosition() + "] " + e.getFlyweightMessage() : String.valueOf(th.getMessage());
     }
@@ -351,12 +372,24 @@ public class NativeOperatorTest extends AbstractCairoTest {
      * Compares the rows of {@code sql} or its error, and keeps what differs for {@link #assertNoMismatches}.
      */
     private void compare(String sql) {
+        compare(sql, false);
+    }
+
+    private void compare(String sql, boolean isStatistic) {
+        compare(sql, sql, isStatistic);
+    }
+
+    /**
+     * Compares the rows of {@code sql} with those that LEGACY returns for {@code reference}, those of a query of
+     * {@link #STATISTIC} as {@link #isNear} does.
+     */
+    private void compare(String reference, String sql, boolean isStatistic) {
         final StringSink expected = new StringSink();
         sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
         String error = null;
         try {
             sqlExecutionContext.setRandom(new Rnd(4, 17));
-            printSql(sql, expected);
+            printSql(reference, expected);
             compared++;
         } catch (SqlException | RuntimeException th) {
             error = messageOf(th);
@@ -372,7 +405,7 @@ public class NativeOperatorTest extends AbstractCairoTest {
                     try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                         final StringSink actual = new StringSink();
                         CursorPrinter.println(cursor, factory.getMetadata(), actual);
-                        if (error == null && !expected.toString().contentEquals(actual)) {
+                        if (error == null && !(isStatistic ? isNear(expected.toString(), actual.toString()) : expected.toString().contentEquals(actual))) {
                             mismatches.add(sql + " [workers=" + workers + ", open=" + i + "] " + firstDifference(expected.toString(), actual.toString()));
                         }
                     }

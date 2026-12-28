@@ -29,6 +29,7 @@ import io.questdb.cairo.TableToken;
 import io.questdb.cairo.sql.StorageOrder;
 import io.questdb.cairo.sql.TableRowCountProbe;
 import io.questdb.cairo.view.ViewRead;
+import io.questdb.std.Chars;
 import io.questdb.std.IntIntHashMap;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
@@ -71,6 +72,7 @@ public final class ScanPlan extends LeafPlan {
     private final StorageOrder storageOrder = new StorageOrder();
     private final LongList staticIntervals = new LongList();
     private AccessPath accessPath;
+    private CharSequence bindingAlias;
     private UnnestSpec countedUnnest;
     private int depth;
     private BoundExpression frameResidual;
@@ -84,6 +86,7 @@ public final class ScanPlan extends LeafPlan {
     private IntervalScan intervalScan = IntervalScan.NONE;
     // the authorized columns are ordered once for a detached plan, whose executions read them concurrently
     private boolean isAuthorizationOrdered;
+    private boolean isCoveringReadReversible;
     private boolean isExpiringRead;
     private boolean isMasterSuffixRead;
     private boolean isRandomAccess = true;
@@ -106,6 +109,7 @@ public final class ScanPlan extends LeafPlan {
     private int nativeTimestampSourceIndex = -1;
     private int nativeTimestampType = ColumnType.UNDEFINED;
     private long nativeTimestampUpperBound = Long.MAX_VALUE;
+    private CharSequence qbName;
     private BoundExpression residual;
     private FilterPlan.Algorithm residualAlgorithm;
     private TableRowCountProbe rowCountProbe;
@@ -118,9 +122,21 @@ public final class ScanPlan extends LeafPlan {
     @Override
     void ownNames() {
         super.ownNames();
+        bindingAlias = Chars.toString(bindingAlias);
+        qbName = Chars.toString(qbName);
         OutputSchema.ownNames(referencedColumnNames);
         orderAuthorizedColumns();
         isAuthorizationOrdered = true;
+    }
+
+    /**
+     * Takes over the columns that the query references in {@code other}, a read of the same table that this one
+     * replaces.
+     */
+    public void addReferencedColumns(ScanPlan other) {
+        referencedColumnIndexes.addAll(other.referencedColumnIndexes);
+        referencedColumnNames.addAll(other.referencedColumnNames);
+        referencedColumnPositions.addAll(other.referencedColumnPositions);
     }
 
     @Override
@@ -139,6 +155,8 @@ public final class ScanPlan extends LeafPlan {
         storageOrder.clear();
         limitHi = null;
         limitLo = null;
+        bindingAlias = null;
+        qbName = null;
         metadataVersion = -1;
         nativeTimestampColumnId = -1;
         nativeTimestampSourceIndex = -1;
@@ -179,6 +197,7 @@ public final class ScanPlan extends LeafPlan {
         intervalScan = IntervalScan.NONE;
         staticIntervals.clear();
         countedUnnest = null;
+        isCoveringReadReversible = false;
         isMasterSuffixRead = false;
         isTimestampDropped = false;
         joinIntervalStep = null;
@@ -215,6 +234,20 @@ public final class ScanPlan extends LeafPlan {
     public AccessPath getAccessPath() {
         checkPhysicalRead("ScanPlan.accessPath");
         return accessPath;
+    }
+
+    /**
+     * The alias the query gives this table scan, or the table name when unaliased; null for synthetic scans.
+     */
+    public @Nullable CharSequence getBindingAlias() {
+        return bindingAlias;
+    }
+
+    /**
+     * The {@code qb_name} of the query block that bound this scan, or null when the block has none.
+     */
+    public @Nullable CharSequence getQbName() {
+        return qbName;
     }
 
     /**
@@ -634,6 +667,15 @@ public final class ScanPlan extends LeafPlan {
     }
 
     /**
+     * Whether a covering index scan emits its rows in the direction of the index scan that it stands for, as one of the
+     * batch engine does. Any other emits them forward.
+     */
+    public boolean isCoveringReadReversible() {
+        checkAccessPath("ScanPlan.isCoveringReadReversible");
+        return isCoveringReadReversible;
+    }
+
+    /**
      * True when this read of the table applies its EXPIRE ROWS policy.
      */
     public boolean isExpiringRead() {
@@ -890,6 +932,10 @@ public final class ScanPlan extends LeafPlan {
         this.hints = hints;
     }
 
+    public void setCoveringReadReversible(boolean isCoveringReadReversible) {
+        this.isCoveringReadReversible = isCoveringReadReversible;
+    }
+
     public void setIndex(int columnId, IndexRead read) {
         indexColumnId = columnId;
         indexRead = read;
@@ -990,6 +1036,14 @@ public final class ScanPlan extends LeafPlan {
         this.viewRead = viewRead;
     }
 
+    public void setBindingAlias(@Nullable CharSequence bindingAlias) {
+        this.bindingAlias = bindingAlias;
+    }
+
+    public void setQbName(@Nullable CharSequence qbName) {
+        this.qbName = qbName;
+    }
+
     public void setWithin(FunctionExpression within) {
         this.within = within;
     }
@@ -1005,6 +1059,7 @@ public final class ScanPlan extends LeafPlan {
         visitor.facts("requestedOrder", requestedOrder.getDirections());
         visitor.facts("sourceColumnIndexes", sourceColumnIndexes);
         visitor.fact("accessPath", accessPath);
+        visitor.fact("bindingAlias", bindingAlias);
         visitor.reference("countedUnnest", countedUnnest);
         visitor.fact("depth", depth);
         visitor.fact("hasDelta", hasDelta);
@@ -1013,6 +1068,7 @@ public final class ScanPlan extends LeafPlan {
         visitor.fact("indexOrder", indexOrder);
         visitor.fact("indexRead", indexRead);
         visitor.fact("intervalScan", intervalScan);
+        visitor.fact("isCoveringReadReversible", isCoveringReadReversible);
         visitor.fact("isMasterSuffixRead", isMasterSuffixRead);
         visitor.fact("isRandomAccess", isRandomAccess);
         visitor.fact("isResidualJitEligible", isResidualJitEligible);
@@ -1031,6 +1087,7 @@ public final class ScanPlan extends LeafPlan {
         visitor.columnId("nativeTimestampColumnId", nativeTimestampColumnId);
         visitor.fact("nativeTimestampType", nativeTimestampType);
         visitor.fact("nativeTimestampUpperBound", nativeTimestampUpperBound);
+        visitor.fact("qbName", qbName);
         pushdown.visitFacts(visitor);
         visitor.fact("residualAlgorithm", residualAlgorithm);
         visitor.fact("rowCountProbe", rowCountProbe);

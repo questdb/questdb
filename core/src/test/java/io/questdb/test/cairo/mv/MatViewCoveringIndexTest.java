@@ -28,6 +28,7 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.mv.MatViewRefreshSqlExecutionContext;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.Chars;
@@ -37,7 +38,9 @@ import org.junit.Test;
 
 public class MatViewCoveringIndexTest extends AbstractCairoTest {
 
-    // Plan signature emitted by CoveringIndexRecordCursorFactory.
+    // Plan signature emitted by CoveringIndexRecordCursorFactory (LEGACY) and covering Index Scan (BATCH).
+    private static final String BATCH_COVERING_INDEX_MARKER = "covering index: sym";
+    private static final String BATCH_POSTING_DISTINCT_MARKER = "Distinct Index Scan";
     private static final String COVERING_INDEX_MARKER = "CoveringIndex";
     // Plan signature emitted by PostingIndexDistinctRecordCursorFactory.
     private static final String POSTING_DISTINCT_MARKER = "PostingIndex op: distinct on:";
@@ -101,19 +104,31 @@ public class MatViewCoveringIndexTest extends AbstractCairoTest {
         }
     }
 
+    // Translate LEGACY covering-index and group-by plan markers to BATCH plan operator names.
+    private static String markerForEngine(SqlExecutionContext ctx, String legacyMarker) {
+        if (ctx.getQueryEngine() != QueryEngine.BATCH) {
+            return legacyMarker;
+        }
+        return COVERING_INDEX_MARKER.equals(legacyMarker)
+                ? BATCH_COVERING_INDEX_MARKER
+                : BATCH_POSTING_DISTINCT_MARKER;
+    }
+
     private void assertPlanContains(SqlExecutionContext ctx, String query, String marker) throws Exception {
+        String expectedMarker = markerForEngine(ctx, marker);
         String plan = compilePlan(ctx, query);
         Assert.assertTrue(
-                "expected plan for [" + query + "] to contain '" + marker + "', got:\n" + plan,
-                plan.contains(marker)
+                "expected plan for [" + query + "] to contain '" + expectedMarker + "', got:\n" + plan,
+                plan.contains(expectedMarker)
         );
     }
 
     private void assertPlanDoesNotContain(SqlExecutionContext ctx, String query, String marker) throws Exception {
+        String expectedMarker = markerForEngine(ctx, marker);
         String plan = compilePlan(ctx, query);
         Assert.assertFalse(
-                "expected plan for [" + query + "] to not contain '" + marker + "', got:\n" + plan,
-                plan.contains(marker)
+                "expected plan for [" + query + "] to not contain '" + expectedMarker + "', got:\n" + plan,
+                plan.contains(expectedMarker)
         );
     }
 

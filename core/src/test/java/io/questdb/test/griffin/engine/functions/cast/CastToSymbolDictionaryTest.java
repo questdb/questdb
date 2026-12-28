@@ -28,9 +28,11 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.griffin.engine.functions.cast.CastToSymbolDictionary;
+import io.questdb.mp.SOCountDownLatch;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.MemoryTrackerWorkload;
+import io.questdb.std.Os;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.DirectString;
 import io.questdb.std.str.DirectUtf8Sink;
@@ -40,6 +42,10 @@ import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
+
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 public class CastToSymbolDictionaryTest extends AbstractCairoTest {
 
@@ -61,6 +67,63 @@ public class CastToSymbolDictionaryTest extends AbstractCairoTest {
                 // a released dictionary answers null rather than reading the memory it freed
                 Assert.assertNull(dictionary.valueOf(0, view));
                 Assert.assertEquals(-1, dictionary.keyOf(0));
+            }
+        });
+    }
+
+    @Test
+    public void testOtherThreadsResolveKeysWhileOneMintsThem() throws Exception {
+        assertMemoryLeak(() -> {
+            final int count = 200_000;
+            final CastToSymbolDictionary dictionary = new CastToSymbolDictionary(false);
+            // the keys that the readers may resolve
+            final AtomicInteger published = new AtomicInteger();
+            final AtomicBoolean hasEnded = new AtomicBoolean();
+            final AtomicReference<Throwable> failure = new AtomicReference<>();
+            final SOCountDownLatch done = new SOCountDownLatch(2);
+            try {
+                for (int i = 0; i < 2; i++) {
+                    new Thread(() -> {
+                        final DirectString view = new DirectString();
+                        final StringSink expected = new StringSink();
+                        try {
+                            boolean isLast;
+                            int seen = 0;
+                            do {
+                                isLast = hasEnded.get();
+                                final int limit = published.get();
+                                for (int key = seen; key < limit; key++) {
+                                    // the new key, and an old one whose descriptor and text must not have moved
+                                    for (int k : new int[]{key, key / 2}) {
+                                        expected.clear();
+                                        expected.put("text ").put(k);
+                                        TestUtils.assertEquals(expected, dictionary.valueOf(k, view));
+                                    }
+                                }
+                                seen = limit;
+                                Os.pause();
+                            } while (!isLast);
+                        } catch (Throwable th) {
+                            failure.compareAndSet(null, th);
+                        } finally {
+                            done.countDown();
+                        }
+                    }).start();
+                }
+                final StringSink text = new StringSink();
+                for (int key = 0; key < count; key++) {
+                    text.clear();
+                    text.put("text ").put(key);
+                    Assert.assertEquals(key, dictionary.intern(text));
+                    published.set(key + 1);
+                }
+            } finally {
+                hasEnded.set(true);
+                done.await();
+                dictionary.clear();
+            }
+            if (failure.get() != null) {
+                throw new AssertionError(failure.get());
             }
         });
     }

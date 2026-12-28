@@ -27,7 +27,6 @@
 //! differential test compares them with its own kernels.
 
 use super::layouts::{read, utf16, Bytes, Column};
-use super::text::{state_on, tiers};
 use super::*;
 
 fn hex(bytes: &[u8]) -> String {
@@ -162,14 +161,14 @@ fn base64_encodes_up_to_its_limits() {
         Some(b"Many hands make light work.".to_vec()),
         Some(value),
     ]);
-    let mut s = state(&base64(|w| w.bind(0, SqlType::INT)), &tas);
+    let mut s = slotted(&base64(|w| w.bind(0, SqlType::INT)), &tas);
     for (limit, text, len) in [
         (1, "TQ==", 4),
         (2, "TWE=", 4),
         (5, "TWFueSA=", 8),
         (i32::MAX, "TWFueSBoYW5kcyBtYWtlIGxpZ2h0IHdvcmsu", 1_336),
     ] {
-        s.set_bind(0, Some(&limit.to_le_bytes())).unwrap();
+        s.bind_value(0, Some(&limit.to_le_bytes()));
         s.open().unwrap();
         // SAFETY: the column outlives the evaluation.
         unsafe { s.evaluate(&[column.desc()], 4) }.unwrap();
@@ -178,7 +177,7 @@ fn base64_encodes_up_to_its_limits() {
         assert_eq!(out[3].as_ref().unwrap().len(), 2 * len);
     }
     for limit in [0, -1, INT_NULL] {
-        s.set_bind(0, Some(&limit.to_le_bytes())).unwrap();
+        s.bind_value(0, Some(&limit.to_le_bytes()));
         s.open().unwrap();
         assert_eq!(s.errors().len(), 1);
         assert_eq!(s.errors()[0].kind, ErrorKind::Base64Limit as u16);

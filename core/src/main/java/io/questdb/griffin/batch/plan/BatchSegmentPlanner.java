@@ -1,0 +1,1326 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+
+package io.questdb.griffin.batch.plan;
+
+import io.questdb.griffin.batch.BatchDelivery;
+import io.questdb.griffin.batch.BatchOpen;
+import io.questdb.griffin.batch.BatchOperator;
+import io.questdb.griffin.batch.BatchSeriesProvider;
+import io.questdb.griffin.batch.BatchSourceProvider;
+import io.questdb.griffin.batch.ChainTraits;
+import io.questdb.griffin.batch.ColumnView;
+import io.questdb.griffin.batch.CursorBatchSource;
+import io.questdb.griffin.batch.PhysicalFanOutInput;
+import io.questdb.griffin.batch.PhysicalFunctionSource;
+import io.questdb.griffin.batch.PhysicalRecordSource;
+import io.questdb.griffin.batch.PhysicalSeriesInput;
+import io.questdb.griffin.batch.agg.GroupSpec;
+import io.questdb.griffin.batch.expr.NativeExpressionLowering;
+import io.questdb.griffin.batch.expr.PhysicalFilter;
+import io.questdb.griffin.batch.join.FrameTable;
+import io.questdb.griffin.batch.join.JoinScan;
+import io.questdb.griffin.batch.join.JoinStepRules;
+import io.questdb.griffin.batch.scan.BatchScanProvider;
+import io.questdb.griffin.batch.scan.IndexScan;
+import io.questdb.griffin.batch.scan.PhysicalEmptyScan;
+import io.questdb.griffin.batch.scan.PhysicalIndexFetch;
+import io.questdb.griffin.batch.scan.PhysicalIndexKeysInput;
+import io.questdb.griffin.batch.scan.PhysicalLatestPredicate;
+import io.questdb.griffin.batch.scan.PhysicalProviderScan;
+import io.questdb.griffin.batch.scan.PhysicalScan;
+import io.questdb.griffin.batch.scan.PhysicalScanInput;
+import io.questdb.griffin.batch.scan.PhysicalTableScan;
+import io.questdb.griffin.batch.scan.ReadPathPolicy;
+import io.questdb.griffin.batch.window.WindowSteps;
+import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.GenericRecordMetadata;
+import io.questdb.cairo.TableColumnMetadata;
+import io.questdb.cairo.lv.LiveViewInMemoryBuffer;
+import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.cairo.sql.TableDescriptor;
+import io.questdb.cairo.sql.TableRecordMetadata;
+import io.questdb.griffin.AggregateLowering;
+import io.questdb.griffin.FunctionInstantiator;
+import io.questdb.griffin.IntervalModelTemplate;
+import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionRequirements;
+import io.questdb.griffin.SqlUtil;
+import io.questdb.griffin.codegen.ScanFactoryGenerator;
+import io.questdb.griffin.engine.functions.regex.MatchSymbolFunctionFactory;
+import io.questdb.griffin.model.ExpressionNode;
+import io.questdb.griffin.model.RuntimeIntrinsicIntervalModel;
+import io.questdb.griffin.plan.logical.AggregatePlan;
+import io.questdb.griffin.plan.logical.BindVariableExpression;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.BuildSide;
+import io.questdb.griffin.plan.logical.ColumnExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
+import io.questdb.griffin.plan.logical.CursorExpression;
+import io.questdb.griffin.plan.logical.DistinctPlan;
+import io.questdb.griffin.plan.logical.FilterPlan;
+import io.questdb.griffin.plan.logical.FunctionExpression;
+import io.questdb.griffin.plan.logical.FunctionSourcePlan;
+import io.questdb.griffin.plan.logical.GroupingPlan;
+import io.questdb.griffin.plan.logical.IndexOrder;
+import io.questdb.griffin.plan.logical.JoinInput;
+import io.questdb.griffin.plan.logical.JoinKey;
+import io.questdb.griffin.plan.logical.JoinKind;
+import io.questdb.griffin.plan.logical.JoinPlan;
+import io.questdb.griffin.plan.logical.LatestByPlan;
+import io.questdb.griffin.plan.logical.LimitPlan;
+import io.questdb.griffin.plan.logical.LogicalPlan;
+import io.questdb.griffin.plan.logical.LogicalPlans;
+import io.questdb.griffin.plan.logical.OutputSchema;
+import io.questdb.griffin.plan.logical.PhysicalProperties;
+import io.questdb.griffin.plan.logical.PlanExpressionVisitor;
+import io.questdb.griffin.plan.logical.PlanTable;
+import io.questdb.griffin.plan.logical.ProjectPlan;
+import io.questdb.griffin.plan.logical.SampleByPlan;
+import io.questdb.griffin.plan.logical.ScanPlan;
+import io.questdb.griffin.plan.logical.SortDirection;
+import io.questdb.griffin.plan.logical.SortPlan;
+import io.questdb.griffin.plan.logical.TreeWalk;
+import io.questdb.griffin.plan.logical.UnaryPlan;
+import io.questdb.griffin.plan.logical.WindowPlan;
+import io.questdb.std.Chars;
+import io.questdb.std.IntHashSet;
+import io.questdb.std.IntIntHashMap;
+import io.questdb.std.IntList;
+import io.questdb.std.Misc;
+import io.questdb.std.Numbers;
+import io.questdb.std.ObjList;
+import io.questdb.std.str.StringSink;
+import org.jetbrains.annotations.Nullable;
+
+import static io.questdb.griffin.batch.plan.BatchOperatorLowering.isScanResidual;
+import static io.questdb.griffin.batch.plan.BatchOperatorLowering.isSortLimit;
+import static io.questdb.griffin.batch.BatchRuntime.BATCH_ROW_COUNT;
+import static io.questdb.griffin.batch.plan.PlanRules.hasUnstableStage;
+import static io.questdb.griffin.batch.plan.PlanRules.isDriverStage;
+import static io.questdb.griffin.batch.plan.PlanRules.isGate;
+import static io.questdb.griffin.batch.plan.PlanRules.isIndexRead;
+import static io.questdb.griffin.batch.plan.PlanRules.isIndexedLatestBy;
+import static io.questdb.griffin.batch.plan.PlanRules.isSerial;
+import static io.questdb.griffin.batch.plan.PlanRules.split;
+
+/**
+ * Plans the scans and the driver segments that read them, and the table function sources, for {@link BatchPlanGenerator}.
+ */
+final class BatchSegmentPlanner {
+    private final BatchPlanGenerator generator;
+    // Active enclosing JoinPlan single-key VARCHAR probe inputs and their key column IDs.
+    private final IntList joinProbeColumnIds = new IntList();
+    private final ObjList<LogicalPlan> joinProbePlans = new ObjList<>();
+    private final GenerationState state;
+
+    BatchSegmentPlanner(BatchPlanGenerator generator) {
+        this.generator = generator;
+        this.state = generator.state;
+    }
+
+    private static GenericRecordMetadata functionMetadata(FunctionSourcePlan plan, RecordMetadata source) {
+        final GenericRecordMetadata metadata = new GenericRecordMetadata();
+        if (plan.getRecordName() != null) {
+            metadata.add(new TableColumnMetadata(SqlUtil.toColumnName(plan.getRecordName()), ColumnType.RECORD, source));
+        } else {
+            final IntList indexes = plan.getSourceColumnIndexes();
+            for (int i = 0; i < indexes.size(); i++) {
+                metadata.add(source.getColumnMetadata(indexes.getQuick(i)));
+            }
+            metadata.setTimestampIndex(PhysicalProperties.timestampIndex(plan));
+        }
+        return metadata;
+    }
+
+    private static @Nullable IntHashSet lateFilterColumns(BoundExpression predicate, OutputSchema input) {
+        final IntHashSet columns = new IntHashSet();
+        predicate.walk(expression -> {
+            if (expression instanceof ColumnExpression column) {
+                columns.add(input.getColumnIndexById(column.getColumnId()));
+            }
+            return TreeWalk.CONTINUE;
+        });
+        return columns.size() > 0 && columns.size() < input.getColumnCount() && !columns.contains(-1) ? columns : null;
+    }
+
+    private static boolean canSampleIndex(ScanPlan scan) {
+        if (scan.getIndexRead() == ScanPlan.IndexRead.COVERING || scan.getIndexOrder() == IndexOrder.KEY
+                || scan.getIntervalScan() == ScanPlan.IntervalScan.RUNTIME) {
+            return false;
+        }
+        if (scan.getAccessPath() == ScanPlan.AccessPath.SYMBOL_PATTERN) {
+            final FunctionExpression pattern = scan.getKeyPattern();
+            final FunctionExpression positive = pattern.getArgumentCount() == 1 ? (FunctionExpression) pattern.argumentAt(0) : pattern;
+            return positive.argumentAt(0) instanceof ColumnExpression && isSampleKey(positive.argumentAt(1));
+        }
+        final ObjList<BoundExpression> values = switch (scan.getAccessPath()) {
+            case SYMBOL_INDEX -> scan.getIndexKeys();
+            case EXCLUDED_SYMBOL_INDEX -> scan.getExcludedKeys();
+            default -> null;
+        };
+        if (values == null) {
+            return false;
+        }
+        for (int i = 0, n = values.size(); i < n; i++) {
+            final BoundExpression value = values.getQuick(i);
+            if (!isSampleKey(value)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * {@code limit}, whose bounds the index read under it evaluates too as it opens, or null where they wait for WAL
+     * progress, which the open of the LIMIT does in a step that can suspend.
+     */
+    private static @Nullable LimitPlan indexLimit(@Nullable LimitPlan limit) {
+        return limit == null || BatchOpen.canSuspend(limit.getLo(), limit.getHi()) ? null : limit;
+    }
+
+    /**
+     * Whether the index read of {@code scan} delivers the rows of each key after all rows of the one before. Those of a
+     * single key have the order of the table then.
+     */
+    private static boolean isKeyByKey(ScanPlan scan) {
+        return scan.getIndexOrder() == IndexOrder.KEY
+                && (scan.getAccessPath() != ScanPlan.AccessPath.SYMBOL_INDEX || scan.getIndexKeys().size() > 1);
+    }
+
+    private static boolean isSampleKey(BoundExpression value) {
+        return value instanceof BindVariableExpression
+                || value instanceof ConstantExpression literal && literal.isLiteral() && literal.getSource() == null;
+    }
+
+    private static GenericRecordMetadata scanMetadata(ScanPlan scan, PlanTable table) {
+        final GenericRecordMetadata metadata = new GenericRecordMetadata();
+        for (int i = 0, n = scan.getOutput().getColumnCount(); i < n; i++) {
+            final int sourceIndex = scan.getSourceColumnIndexes().getQuick(i);
+            metadata.add(table.newColumnMetadata(sourceIndex, table.getColumnName(sourceIndex)));
+        }
+        metadata.setTimestampIndex(PhysicalProperties.timestampIndex(scan));
+        return metadata;
+    }
+
+    /**
+     * The explain node of the source of {@code factory}, which is freed on failure.
+     */
+    private static ExplainNode explain(RecordCursorFactory factory, ObjList<CharSequence> arguments, SqlExecutionContext executionContext) {
+        try {
+            return CursorBatchSource.explain(factory, arguments, executionContext);
+        } catch (Throwable th) {
+            Misc.free(factory, th);
+            throw th;
+        }
+    }
+
+    /**
+     * Generates the driver segment over the scan and the chain above it: the conjuncts of {@code residual} that can run in
+     * parallel, and the filters and projections next to the scan run in parallel drivers. The scan is {@code described}, which
+     * the segment takes on success or failure. {@code candidatePredicate} is the residual a latest read through the index
+     * evaluates in each driver's source, and {@code gate} one that has one value for the execution, see {@code Gate}, which
+     * comes alone. {@code leaf} is the plan the scan reads: a table, or a table function, which
+     * {@code sourceNode} describes. Where the drivers run every stage of the chain, or every one up to a sort or a window
+     * whose rows they keep, whatever reads the rows next adds its stages to them, see {@link DriverRows}.
+     */
+    private PlanRows segmentRows(PhysicalTableScan described, LogicalPlan leaf, @Nullable ExplainNode sourceNode,
+                                   OutputSchema output, @Nullable BoundExpression gate, @Nullable BoundExpression residual,
+                                   @Nullable BoundExpression candidatePredicate, int base) throws SqlException {
+        final ScanPlan scan = leaf instanceof ScanPlan table ? table : null;
+        final RecordMetadata scanMetadata = described.getMetadata();
+        final boolean isIndexed = described.isIndexed();
+        final boolean isUpdate = described.isUpdate();
+        final boolean isKeyOrder = scan != null && isIndexed && isKeyByKey(scan);
+        // each key returns to every Parquet frame, so one fetch reads a batch of rows of any keys at a time
+        final boolean fetchIndexRows = isKeyOrder && !isUpdate && described.isParquetRead();
+        final RecordMetadata metadata;
+        final BoundExpression consumerResidual;
+        final int consumerTop;
+        final OutputSchema segmentOutput;
+        final boolean isFrameFilter;
+        PhysicalLatestPredicate predicate = null;
+        RuntimeFilterRegistry.LeafAttachment rfLeaf = null;
+        PhysicalTableScan ownedScan = described;
+        // the rows own the scan, and the segment the rows
+        DriverRows rows = null;
+        PhysicalSegment segment = null;
+        boolean isTaken = false;
+        try {
+            if (ownedScan.isParquetRead() && !isUpdate) {
+                ownedScan.setDictColumns(computeDictColumns(leaf, output, base));
+            }
+            final boolean isDemanded = residual != null && isConsumerDemanded(residual, state.demandBase, state.chain.size());
+            final boolean isConsumed = fetchIndexRows || isDemanded && SqlExecutionRequirements.requiresLiveWalProgress(residual)
+                    || residual != null && drawsInTurns(scan) && isSerial(residual);
+            final PlanRules.SplitPredicate split = residual == null || isConsumed ? new PlanRules.SplitPredicate(null, residual)
+                    : split(residual, isDemanded, generator.expressionRewriter);
+            final BoundExpression driverResidual = split.parallel();
+            consumerResidual = split.serial();
+            final boolean isResidualParallel = consumerResidual == null && !fetchIndexRows;
+            boolean preservesScanSize = residual == null && (gate == null || !BatchOpen.canSuspend(gate, null)) && !isIndexed;
+            int top = state.chain.size() - 1;
+            for (; isResidualParallel && top >= base; top--) {
+                final LogicalPlan stage = state.chain.getQuick(top);
+                if (stage instanceof FilterPlan filter && isScanResidual(filter, scan)) {
+                    continue;
+                }
+                if (stage instanceof FilterPlan filter && isGate(filter.getAlgorithm())) {
+                    preservesScanSize &= !BatchOpen.canSuspend(filter.getPredicate(), null);
+                } else if (isDriverStage(stage)
+                        && !(stage instanceof FilterPlan filter && isConsumerDemanded(filter.getPredicate(), state.demandBase, top))
+                        && !(stage instanceof ProjectPlan project && isConsumerDemanded(project.getExpressions(), state.demandBase, top))) {
+                    preservesScanSize &= stage instanceof ProjectPlan || stage instanceof SortPlan;
+                } else {
+                    break;
+                }
+            }
+            consumerTop = top;
+            segmentOutput = consumerTop < state.chain.size() - 1 ? state.chain.getQuick(consumerTop + 1).getOutput() : output;
+            final boolean countFromScan = preservesScanSize && consumerTop >= base
+                    && state.chain.getQuick(consumerTop) instanceof AggregatePlan aggregate && LogicalPlans.isCount(aggregate);
+            final Parallelism parallelism = state.parallelism();
+            final String serialReason = countFromScan ? "counts the rows the scan reports"
+                    : parallelism.getWalReason() != null ? parallelism.getWalReason()
+                    : candidatePredicate != null && isSerial(candidatePredicate) ? "evaluates the latest by predicate in scan order" : null;
+            final int batchRows = scanBatchRows(scan);
+            isFrameFilter = consumerResidual != null && batchRows == Integer.MAX_VALUE && consumerResidual.isVolatile()
+                    && !SqlExecutionRequirements.requiresLiveWalProgress(consumerResidual);
+            final LogicalPlan boundary = consumerTop < state.chain.size() - 1 ? state.chain.getQuick(consumerTop + 1) : leaf;
+            predicate = candidatePredicate != null
+                    ? PhysicalLatestPredicate.of(candidatePredicate, output, scanMetadata, state.scope()) : null;
+            final BoundExpression firstPredicate = firstPredicate(scan, driverResidual, consumerTop);
+            final boolean isFilterRead = firstPredicate != null && batchRows == BATCH_ROW_COUNT && !isIndexed && !isUpdate;
+            final IntHashSet filterColumns = isFilterRead ? lateFilterColumns(firstPredicate, output) : null;
+            final PhysicalFilter.DriverReads filterReads = isFilterRead ? filterReads(ownedScan, scan, output, filterColumns, consumerResidual, base) : PhysicalFilter.DriverReads.NONE;
+            // Stage-0 DynamicFilterOperator runs BEFORE firstPredicate, so any column read by firstPredicate is also
+            // consumed downstream of the runtime filter and must never be skipped when RLE dictionary filtering decides it.
+            IntHashSet rfConsumedColumns = filterReads.consumedColumns();
+            if (rfConsumedColumns != null && firstPredicate != null) {
+                if (filterColumns == null) {
+                    rfConsumedColumns = null;
+                } else {
+                    final IntHashSet union = new IntHashSet(rfConsumedColumns.size() + filterColumns.size());
+                    union.addAll(rfConsumedColumns);
+                    union.addAll(filterColumns);
+                    rfConsumedColumns = union.size() < output.getColumnCount() ? union : null;
+                }
+            }
+            rfLeaf = state.runtimeFilters != null
+                    ? state.runtimeFilters.buildLeafAttachment(
+                            leaf,
+                            scanMetadata,
+                            scan != null ? scan.getSourceColumnIndexes() : null,
+                            ownedScan.isParquetRead(),
+                            batchRows == BATCH_ROW_COUNT && !isIndexed && !isUpdate,
+                            rfConsumedColumns
+                    )
+                    : null;
+            if (rfLeaf != null) {
+                ownedScan.setRuntimeFilters(rfLeaf.scanFilters());
+            }
+            final boolean isCountFromScan = countFromScan && rfLeaf == null;
+            final String effectiveSerialReason = countFromScan && !isCountFromScan
+                    ? (parallelism.getWalReason() != null ? parallelism.getWalReason()
+                            : candidatePredicate != null && isSerial(candidatePredicate) ? "evaluates the latest by predicate in scan order" : null)
+                    : serialReason;
+            final StageChoice effectiveChoice = effectiveSerialReason != null ? parallelism.serial(effectiveSerialReason) : parallelism.parallel(null);
+            final int effectiveDriverCount = effectiveChoice.workers();
+            final ExplainNode scanNode = ownedScan.show(scan == null ? sourceNode : generator.explainer.explainScan(scan,
+                    candidatePredicate != null ? candidatePredicate : driverResidual, state.context().isOverriddenIntrinsics(scan.getTableToken())));
+            if (rfLeaf != null) {
+                scanNode.predicate("dynamic filter", rfLeaf.explainText());
+            }
+            final PhysicalScanInput input = new PhysicalScanInput(generator.configuration, ownedScan, predicate, batchRows, effectiveChoice);
+            ownedScan = null;
+            predicate = null;
+            rows = new DriverRows(generator, input, leaf, scanMetadata, effectiveDriverCount, "restores scan order");
+            if (gate != null) {
+                rows.addGate(gate).show(generator.explainer.explainFilter(gate, output));
+            }
+            final boolean hasLateRf = rfLeaf != null && rfLeaf.lateOperator() != null;
+            if (hasLateRf) {
+                rows.getStages().add(rfLeaf.lateOperator());
+            }
+            rfLeaf = null;
+            final PhysicalFilter.DriverReads stageFilterReads = hasLateRf ? PhysicalFilter.DriverReads.NONE : filterReads;
+            metadata = addScanStages(rows, scan, output, driverResidual, consumerTop, stageFilterReads);
+            rows.setRows(metadata, segmentOutput);
+            rows.setPlan(boundary);
+            if (consumerResidual == null && !fetchIndexRows) {
+                generator.attachLevel4RuntimeFilters(rows, leaf);
+            }
+            explainDictionaries(scanNode, rows.getStages());
+            if (scan != null && !state.context().isOverriddenIntrinsics(scan.getTableToken()) && canSampleIndex(scan)) {
+                state.adaptiveIndexes.add(input.sampleIndex());
+            }
+            int latestTop = consumerTop;
+            while (latestTop >= base && state.chain.getQuick(latestTop) instanceof SortPlan sort && !sort.requiresSort()) {
+                // the scan has the order
+                latestTop--;
+            }
+            final LogicalPlan consuming = latestTop >= base && effectiveSerialReason == null ? state.chain.getQuick(latestTop) : null;
+            final boolean isLatestBy = consuming instanceof LatestByPlan;
+            if (isLatestBy && scan != null && isIndexedLatestBy(scan) && ChainTraits.ofPhysical(rows.getStages()).isStream()) {
+                // indexed LATEST ON relies on scan frame row ids for tie order
+                input.trackFrameRows(ReadPathPolicy.Reason.SCAN_FRAMES);
+            }
+            int windowTop = latestTop;
+            while (windowTop >= base && state.chain.getQuick(windowTop) instanceof ProjectPlan project && PlanRules.runsInDrivers(project)) {
+                windowTop--;
+            }
+            final boolean isWindowAfterOrder = latestTop < consumerTop && windowTop >= base && effectiveSerialReason == null
+                    && state.chain.getQuick(windowTop) instanceof WindowPlan window
+                    && effectiveDriverCount > 1 && WindowSteps.isParallel(window);
+            // a read of the index in key order has the order already, and no tail that a LIMIT could start from
+            final boolean isKeyOrderNoOpSort = latestTop < consumerTop && effectiveSerialReason == null && isKeyOrder;
+            // the drivers put the rows out for the stage above theirs to go on in drivers
+            final boolean isDriven = (effectiveDriverCount > 1 && isLatestBy) || isWindowAfterOrder || isKeyOrderNoOpSort || switch (consuming) {
+                case null -> latestTop < base;
+                case AggregatePlan aggregate -> (effectiveDriverCount > 1 || generator.sharedResults.isProducer(aggregate))
+                        && BatchAggregatePlanner.canGroup(aggregate);
+                case DistinctPlan distinct -> effectiveDriverCount > 1 && distinct.getAlgorithm() == DistinctPlan.Algorithm.TIME_SERIES;
+                case SampleByPlan sample -> effectiveDriverCount > 1 && BatchAggregatePlanner.canSample(sample);
+                case SortPlan sort -> effectiveDriverCount > 1 && batchRows == BATCH_ROW_COUNT && generator.lowering.sortsInDrivers(sort);
+                case WindowPlan window -> effectiveDriverCount > 1 && WindowSteps.isParallel(window);
+                default -> false;
+            };
+            if (isDriven && consumerResidual == null && !fetchIndexRows) {
+                isTaken = true;
+                return generator.driven(rows, base, isLatestBy ? latestTop : consumerTop);
+            }
+            if (latestTop >= base && state.chain.getQuick(latestTop) instanceof AggregatePlan aggregate
+                    && GroupSpec.isMorselRounded(aggregate) && BatchAggregatePlanner.canGroup(aggregate)) {
+                rows.fixMorsels();
+            }
+            final BatchDelivery delivery = generator.deliveries.of(boundary).toSerialConsumer();
+            segment = new PhysicalSegment(generator.configuration, rows.takeRows(), metadata, delivery, false);
+            if (effectiveDriverCount > 1) {
+                segment.show(gather(delivery, "restores scan order", segmentOutput));
+            }
+        } catch (Throwable th) {
+            if (segment != null) {
+                Misc.free(segment, th);
+            } else if (rows != null && !isTaken) {
+                if (rfLeaf != null) {
+                    Misc.free(rfLeaf.lateOperator(), th);
+                }
+                Misc.free(rows, th);
+            } else if (rows == null) {
+                if (rfLeaf != null) {
+                    Misc.free(rfLeaf.lateOperator(), th);
+                }
+                Misc.free(predicate, th);
+                Misc.free(ownedScan, th);
+            }
+            throw th;
+        }
+        final ObjList<PhysicalOperator<?>> operators = new ObjList<>();
+        try {
+            if (fetchIndexRows) {
+                operators.add(new PhysicalIndexFetch(segment.getTableScanHandle()));
+            }
+            if (consumerResidual != null) {
+                assert scan != null;
+                if (isFrameFilter) {
+                    segment.getReadPath().require(ReadPathPolicy.Reason.SCAN_FRAMES);
+                }
+                operators.add(generator.describeFilter(consumerResidual, null, segmentOutput, metadata));
+                operators.getLast().show(generator.explainer.explainFilter(consumerResidual, segmentOutput));
+            }
+            if (consumerResidual != null || fetchIndexRows) {
+                generator.attachLevel4RuntimeFilters(operators, metadata, leaf);
+            }
+        } catch (Throwable th) {
+            Misc.freeObjList(operators, th);
+            Misc.free(segment, th);
+            throw th;
+        }
+        return generator.pipeline(segment, metadata, base, consumerTop, scan, operators);
+    }
+
+    private static @Nullable IntHashSet collectGroupingDictColumns(GroupingPlan grouping, IntIntHashMap columnIdToScanCol) {
+        IntHashSet result = null;
+        final ObjList<BoundExpression> keys = grouping.getGroupingExpressions();
+        for (int i = 0, n = keys.size(); i < n; i++) {
+            if (keys.getQuick(i) instanceof ColumnExpression colExpr) {
+                final int scanCol = columnIdToScanCol.get(colExpr.getColumnId());
+                if (scanCol >= 0) {
+                    if (result == null) {
+                        result = new IntHashSet();
+                    }
+                    result.add(scanCol);
+                }
+            }
+        }
+        final ObjList<FunctionExpression> aggregates = grouping.getAggregates();
+        for (int i = 0, n = aggregates.size(); i < n; i++) {
+            final FunctionExpression agg = aggregates.getQuick(i).withoutAggregateFilters();
+            if (agg.getOverload().getAggregateLowering() == AggregateLowering.Family.COUNT_DISTINCT
+                    && agg.getArgumentCount() > 0
+                    && agg.argumentAt(0) instanceof ColumnExpression colExpr) {
+                final int scanCol = columnIdToScanCol.get(colExpr.getColumnId());
+                if (scanCol >= 0) {
+                    if (result == null) {
+                        result = new IntHashSet();
+                    }
+                    result.add(scanCol);
+                }
+            }
+        }
+        return result;
+    }
+
+    /**
+     * Registers single-key VARCHAR probe inputs of {@code join} so Parquet scans feeding them can emit
+     * {@link ColumnView#LAYOUT_DICT} directly into {@code DictJoinProbeCache}. Returns the stack mark
+     * for {@link #popJoinProbeDictKeys(int)}.
+     */
+    int pushJoinProbeDictKeys(JoinPlan join) {
+        final int mark = joinProbePlans.size();
+        final ObjList<JoinInput> steps = join.getOrderedInputs();
+        for (int i = 1, n = steps.size(); i < n; i++) {
+            final JoinInput step = steps.getQuick(i);
+            if (!isDictProbeEligibleKind(step.getJoinType()) || step.getNullKeyMatch() != null) {
+                continue;
+            }
+            final JoinKey singleKey = singleEffectiveKey(step.getKeys());
+            if (singleKey == null) {
+                continue;
+            }
+            final BuildSide plannedSide = JoinStepRules.buildSide(steps, i, state.observedDrivingPlans);
+            final boolean canSwap = plannedSide == BuildSide.SMALLER
+                    || JoinStepRules.canRederiveBuildSide(steps, i, state.observedDrivingPlans);
+            if (i == 1 && (plannedSide != BuildSide.MASTER || canSwap)) {
+                final LogicalPlan masterInput = steps.getQuick(0).getInput();
+                if (isVarcharColumn(masterInput.getOutput(), singleKey.getMasterColumnId())) {
+                    joinProbePlans.add(masterInput);
+                    joinProbeColumnIds.add(singleKey.getMasterColumnId());
+                }
+            }
+            if (plannedSide == BuildSide.MASTER || canSwap) {
+                final LogicalPlan slaveInput = step.getInput();
+                if (isVarcharColumn(slaveInput.getOutput(), singleKey.getSlaveColumnId())) {
+                    joinProbePlans.add(slaveInput);
+                    joinProbeColumnIds.add(singleKey.getSlaveColumnId());
+                }
+            }
+        }
+        return mark;
+    }
+
+    void popJoinProbeDictKeys(int mark) {
+        joinProbePlans.setPos(mark);
+        joinProbeColumnIds.setPos(mark);
+    }
+
+    private static boolean isDictProbeEligibleKind(JoinKind kind) {
+        return switch (kind) {
+            case INNER, LEFT_OUTER, OUTER_LEFT, RIGHT_OUTER, FULL_OUTER, SEMI, ANTI -> true;
+            default -> false;
+        };
+    }
+
+    private static @Nullable JoinKey singleEffectiveKey(ObjList<JoinKey> keys) {
+        JoinKey found = null;
+        for (int i = 0, n = keys.size(); i < n; i++) {
+            final JoinKey key = keys.getQuick(i);
+            if (key.getLookupKeyIndex() != -1) {
+                continue;
+            }
+            if (found != null) {
+                return null;
+            }
+            found = key;
+        }
+        return found;
+    }
+
+    private static boolean isVarcharColumn(OutputSchema schema, int columnId) {
+        final int idx = schema.getColumnIndexById(columnId);
+        return idx >= 0 && ColumnType.tagOf(schema.getColumnType(idx)) == ColumnType.VARCHAR;
+    }
+
+    /**
+     * Collects pass-through VARCHAR scan column indexes feeding a GROUP BY key, COUNT(DISTINCT col) argument,
+     * DISTINCT key, or single-key relational hash-join probe column so Parquet decoding can emit dictionary codes
+     * ({@link ColumnView#LAYOUT_DICT}) directly.
+     */
+    private @Nullable IntHashSet computeDictColumns(LogicalPlan leaf, OutputSchema scanOutput, int base) {
+        IntIntHashMap columnIdToScanCol = null;
+        for (int i = 0, n = scanOutput.getColumnCount(); i < n; i++) {
+            if (ColumnType.tagOf(scanOutput.getColumnType(i)) == ColumnType.VARCHAR) {
+                if (columnIdToScanCol == null) {
+                    columnIdToScanCol = new IntIntHashMap();
+                }
+                columnIdToScanCol.put(scanOutput.getColumnId(i), i);
+            }
+        }
+        if (columnIdToScanCol == null) {
+            return null;
+        }
+        IntIntHashMap nextMap = null;
+        boolean reachedBase = true;
+        for (int idx = state.chain.size() - 1; idx >= base; idx--) {
+            final LogicalPlan stage = state.chain.getQuick(idx);
+            if (stage instanceof FilterPlan || (stage instanceof SortPlan sort && !sort.requiresSort())) {
+                continue;
+            }
+            if (stage instanceof ProjectPlan project) {
+                if (nextMap == null) {
+                    nextMap = new IntIntHashMap();
+                } else {
+                    nextMap.clear();
+                }
+                final OutputSchema projOut = project.getOutput();
+                final ObjList<BoundExpression> exprs = project.getExpressions();
+                for (int j = 0, m = exprs.size(); j < m; j++) {
+                    if (ColumnType.tagOf(projOut.getColumnType(j)) == ColumnType.VARCHAR
+                            && exprs.getQuick(j) instanceof ColumnExpression colExpr) {
+                        final int scanCol = columnIdToScanCol.get(colExpr.getColumnId());
+                        if (scanCol >= 0) {
+                            nextMap.put(projOut.getColumnId(j), scanCol);
+                        }
+                    }
+                }
+                if (nextMap.size() == 0) {
+                    return null;
+                }
+                final IntIntHashMap tmp = columnIdToScanCol;
+                columnIdToScanCol = nextMap;
+                nextMap = tmp;
+                continue;
+            }
+            if (stage instanceof AggregatePlan aggregate) {
+                return collectGroupingDictColumns(aggregate, columnIdToScanCol);
+            }
+            if (stage instanceof SampleByPlan sample && BatchAggregatePlanner.canSample(sample)) {
+                return collectGroupingDictColumns(sample, columnIdToScanCol);
+            }
+            if (stage instanceof DistinctPlan distinct) {
+                final OutputSchema distOut = distinct.getOutput();
+                IntHashSet result = null;
+                for (int j = 0, m = distOut.getColumnCount(); j < m; j++) {
+                    final int scanCol = columnIdToScanCol.get(distOut.getColumnId(j));
+                    if (scanCol >= 0) {
+                        if (result == null) {
+                            result = new IntHashSet();
+                        }
+                        result.add(scanCol);
+                    }
+                }
+                return result;
+            }
+            reachedBase = false;
+            break;
+        }
+        if (reachedBase && joinProbePlans.size() > 0) {
+            final LogicalPlan subplanRoot = state.chain.size() > base ? state.chain.getQuick(base) : leaf;
+            IntHashSet result = null;
+            for (int k = joinProbePlans.size() - 1; k >= 0; k--) {
+                if (joinProbePlans.getQuick(k) == subplanRoot) {
+                    final int scanCol = columnIdToScanCol.get(joinProbeColumnIds.getQuick(k));
+                    if (scanCol >= 0) {
+                        if (result == null) {
+                            result = new IntHashSet();
+                        }
+                        result.add(scanCol);
+                    }
+                }
+            }
+            return result;
+        }
+        return null;
+    }
+
+    /**
+     * Shows at {@code scanNode} the conjuncts that the first of {@code stages}, those over the scan, can test on the
+     * dictionaries of Parquet files.
+     */
+    private void explainDictionaries(ExplainNode scanNode, ObjList<PhysicalOperator<?>> stages) {
+        if (stages.size() > 0 && stages.getQuick(0) instanceof PhysicalFilter filter && filter.getDictionaryConjuncts().size() > 0) {
+            scanNode.predicate("dictionary filter", generator.printer.conjunctionText(filter.getDictionaryConjuncts()));
+        }
+    }
+
+    /**
+     * What the filter right over a scan of {@code output} reads besides its rows, which reads {@code lateColumns} first. Of
+     * Parquet files it may read their dictionaries, and then the scan decodes no column that only the filter reads: the
+     * stages of the chain from {@code base} on, and {@code consumerResidual}, what the drivers leave of the predicate of
+     * the scan, tell what they read.
+     */
+    private PhysicalFilter.DriverReads filterReads(PhysicalTableScan described, @Nullable ScanPlan scan, OutputSchema output,
+                                                     @Nullable IntHashSet lateColumns, @Nullable BoundExpression consumerResidual, int base) {
+        if (!described.isParquetRead()) {
+            return new PhysicalFilter.DriverReads(lateColumns, false, null);
+        }
+        final IntHashSet consumed = new IntHashSet();
+        final PlanExpressionVisitor reads = new PlanExpressionVisitor() {
+            @Override
+            public int visitColumnId(int columnId, int position) {
+                final int index = output.getColumnIndexById(columnId);
+                if (index >= 0) {
+                    consumed.add(index);
+                }
+                return columnId;
+            }
+
+            @Override
+            public BoundExpression visitExpression(BoundExpression expression) {
+                expression.walk(node -> {
+                    if (node instanceof ColumnExpression column) {
+                        visitColumnId(column.getColumnId(), -1);
+                    }
+                    return TreeWalk.CONTINUE;
+                });
+                return expression;
+            }
+        };
+        if (consumerResidual != null) {
+            reads.visitExpression(consumerResidual);
+        }
+        // the filter right over a table function is a stage of the chain, that of a table the residual of its scan
+        int at = state.chain.size() - (scan == null ? 2 : 1);
+        while (at >= base && state.chain.getQuick(at) instanceof FilterPlan filter) {
+            if (!isScanResidual(filter, scan)) {
+                filter.visitReads(reads);
+            }
+            at--;
+        }
+        // an aggregate and a projection compute their output from their expressions alone
+        if (at < base || !(state.chain.getQuick(at) instanceof AggregatePlan || state.chain.getQuick(at) instanceof ProjectPlan)) {
+            return new PhysicalFilter.DriverReads(lateColumns, true, null);
+        }
+        state.chain.getQuick(at).visitReads(reads);
+        return new PhysicalFilter.DriverReads(lateColumns, true, consumed.size() < output.getColumnCount() ? consumed : null);
+    }
+
+    /**
+     * The predicate that the first stage over a scan evaluates over the columns of the scan, or null: the
+     * {@code residual} of a table, or the filter right over a table function. The stages over the scan are those of the
+     * chain above {@code top}.
+     */
+    private @Nullable BoundExpression firstPredicate(@Nullable ScanPlan scan, @Nullable BoundExpression residual, int top) {
+        return scan == null && top < state.chain.size() - 1 && state.chain.getLast() instanceof FilterPlan filter ? filter.getPredicate() : residual;
+    }
+
+    /**
+     * Adds to {@code rows}, those of a scan, the filters and projections that its drivers run: that of {@code residual},
+     * then the stages of the chain above {@code top}. {@code filterReads}: what a filter right over the scan asks of it.
+     * Returns the metadata of the rows.
+     */
+    private RecordMetadata addScanStages(DriverRows rows, @Nullable ScanPlan scan, OutputSchema output, @Nullable BoundExpression residual, int top,
+                                         PhysicalFilter.DriverReads filterReads) throws SqlException {
+        final ObjList<PhysicalOperator<?>> stages = rows.getStages();
+        RecordMetadata metadata = rows.metadata();
+        if (residual != null) {
+            addFilter(residual, null, output, metadata, stages, filterReads);
+        }
+        for (int i = state.chain.size() - 1; i > top; i--) {
+            final LogicalPlan stage = state.chain.getQuick(i);
+            if (stage instanceof FilterPlan filter && !isScanResidual(filter, scan)) {
+                if (isGate(filter.getAlgorithm())) {
+                    generator.lowering.explain(filter, null, rows.addGate(filter.getPredicate()));
+                } else {
+                    addFilter(filter.getPredicate(), filter.getAlgorithm(), filter.getChild().getOutput(), metadata, stages, filterReads);
+                    generator.lowering.explain(filter, null, stages.getLast());
+                }
+            } else {
+                metadata = generator.lowering.lowerDriverStage(stage, scan, metadata, stages);
+            }
+            rows.setRows(metadata, stage.getOutput());
+            generator.attachLevel4RuntimeFilters(rows, stage);
+        }
+        return metadata;
+    }
+
+    /**
+     * Whether a predicate whose rows others observe, see {@link SqlExecutionRequirements#isObserved}, under the chain's plans
+     * {@code [top, below)}, runs where its consumer's demand reaches it, so that it evaluates no row the consumer does not
+     * read, see {@link BatchOperator#demand}: the stage of every plan above it passes the demand on, see
+     * {@link BatchStageRule#passesDemand}. One that draws random numbers as well evaluates the rows of a frame at once.
+     */
+    boolean isConsumerDemanded(BoundExpression predicate, int top, int below) {
+        return SqlExecutionRequirements.isObserved(predicate) && passesDemand(top, below);
+    }
+
+    /**
+     * Whether any expression in {@code expressions} is observed under a chain whose stages in {@code [top, below)}
+     * all pass consumer demand down, so the projection must run on the consumer rather than in parallel drivers.
+     */
+    boolean isConsumerDemanded(ObjList<BoundExpression> expressions, int top, int below) {
+        boolean isObserved = false;
+        for (int i = 0, n = expressions.size(); i < n; i++) {
+            if (SqlExecutionRequirements.isObserved(expressions.getQuick(i))) {
+                isObserved = true;
+                break;
+            }
+        }
+        return isObserved && passesDemand(top, below);
+    }
+
+    private boolean passesDemand(int top, int below) {
+        for (int i = top; i < below; i++) {
+            if (!(state.chain.getQuick(i) instanceof UnaryPlan stage) || !BatchStageRule.of(stage).passesDemand(stage)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * The label of the gather through which a consumer on the segment's owner takes the output of the drivers: an ordered
+     * gather that {@code order} names, or one that hands over ready batches.
+     */
+    static ExplainNode gather(BatchDelivery delivery, String order, OutputSchema output) {
+        final String name = delivery.mode() == BatchDelivery.Mode.ORDERED ? "Ordered Gather" : "Gather";
+        return new ExplainNode(name).note(delivery.gatherNote(order)).output(output);
+    }
+
+    /**
+     * Whether several stages draw, the filter of {@code scan} or those of the chain, which legacy evaluates for one row
+     * after another: the batches that reach them are then those of the scan, which no stage below may merge.
+     */
+    boolean drawsInTurns(@Nullable ScanPlan scan) {
+        int stages = state.hasUnstableUpdateSet() ? 1 : 0;
+        if (scan != null && hasUnstableStage(scan)) {
+            stages++;
+        }
+        for (int i = state.chain.size() - 1; stages < 2 && i >= 0; i--) {
+            if (hasUnstableStage(state.chain.getQuick(i))) {
+                stages++;
+            }
+        }
+        return stages > 1;
+    }
+
+    private int scanBatchRows(@Nullable ScanPlan scan) {
+        if (!drawsInTurns(scan)) {
+            return BATCH_ROW_COUNT;
+        }
+        return scan != null && !scan.isUpdate() && hasUnstableStage(scan) && state.context().isParallelFilterEnabled()
+                && (scan.getAccessPath() == ScanPlan.AccessPath.PAGE_FRAMES || scan.getAccessPath() == ScanPlan.AccessPath.SYMBOL_PATTERN
+                || scan.getIndexRead() == ScanPlan.IndexRead.COVERING) ? Integer.MAX_VALUE : 1;
+    }
+
+    /**
+     * The runtime intervals of the scan, which values of the execution bound, such as bind variables, {@code now()} or
+     * the range of a materialized view refresh: the planner extracts them only to record their template, from which
+     * every execution builds its own, see {@code PhysicalScan.frames}, and frees the functions the extraction built,
+     * whose sub-queries stand in, see {@link FunctionInstantiator#beginSubqueryStandIns}: the scan claims the plans of
+     * those sub-queries, which its executions read, see {@link SubqueryCatalog#claim}. The extraction neither shares
+     * the value of a scalar sub-query bound with the consumers of that sub-query nor parks a declined bound for them,
+     * since no consumer builds as the plan is described: each execution shares its own.
+     */
+    private RuntimeIntervals runtimeIntervals(ScanPlan scan, PlanTable table, boolean isKeepInitialModel) throws SqlException {
+        assert scan.getIntervalScan() == ScanPlan.IntervalScan.RUNTIME;
+        if (scan.getIntervalPredicate() != null) {
+            NativeExpressionLowering.checkBatchRoutes(scan.getIntervalPredicate());
+        }
+        final FunctionInstantiator instantiator = generator.functionInstantiator;
+        final int sharedBoundMark = instantiator.getSharedBoundMark();
+        // the bounds an earlier extraction built belong to another scan
+        generator.intervalBounds.takeSuspendable();
+        generator.intervalBounds.beginTemplate();
+        RuntimeIntrinsicIntervalModel model = null;
+        RuntimeIntrinsicIntervalModel adopted = null;
+        Throwable failure = null;
+        instantiator.beginSubqueryStandIns(generator.subqueries.claims());
+        try {
+            model = generator.extractIntervals(scan, table.getPartitionedBy(), state.context());
+            final boolean isWaiting = generator.intervalBounds.takeSuspendable();
+            final IntervalModelTemplate template = generator.intervalBounds.takeTemplate(model, table.getPartitionedBy(), isWaiting);
+            final boolean isDeclined = state.context().getCairoEngine().getBatchTestHooks().isIntervalTemplateDeclined();
+            // Hand the extracted model directly to the first execution when it holds real functions
+            // (no subquery stand-ins, no WAL-waiting bounds, and template not declined) so runtime-constant
+            // bound functions are owned by the factory instead of being closed before compile() returns.
+            final boolean canAdopt = isKeepInitialModel && model != null && !isDeclined && !isWaiting
+                    && (scan.getIntervalPredicate() == null || !LogicalPlans.hasSubquery(scan.getIntervalPredicate()));
+            if (canAdopt) {
+                adopted = model;
+                model = null;
+            }
+            return new RuntimeIntervals(isDeclined ? null : template, isWaiting, adopted);
+        } catch (Throwable th) {
+            if (model == null && adopted == null) {
+                generator.intervalBounds.takeTemplate(null, table.getPartitionedBy(), false);
+            }
+            failure = th;
+            throw th;
+        } finally {
+            instantiator.endSubqueryStandIns();
+            final Throwable primary = failure;
+            failure = Misc.freeBestEffort(failure, model);
+            failure = instantiator.releaseParkedSubqueries(failure, scan.getOutput());
+            instantiator.releaseSharedBounds(sharedBoundMark);
+            if (failure != null) {
+                failure = Misc.freeBestEffort(failure, adopted);
+            }
+            if (primary == null) {
+                CairoException.rethrowCleanupFailure(failure);
+            }
+        }
+    }
+
+    /**
+     * The description of the index read of {@code scan}, over rows of {@code metadata}, or null for a scan of frames.
+     */
+    private @Nullable PhysicalScan.Index describeIndex(ScanPlan scan, PlanTable table) throws SqlException {
+        if (!isIndexRead(scan.getAccessPath()) && !isIndexedLatestBy(scan)) {
+            return null;
+        }
+        final OutputSchema output = scan.getOutput();
+        final int keyColumnIndex = output.getColumnIndexById(scan.getIndexColumnId());
+        assert keyColumnIndex >= 0 : "the scan reads its key column";
+        final boolean isKeyOrder = isKeyByKey(scan);
+        final boolean isRankDescending = isKeyOrder && scan.getRequestedOrder().getDirections().getQuick(0) == SortDirection.DESCENDING;
+        final int[] coveringMapping = scan.getIndexRead() == ScanPlan.IndexRead.COVERING
+                ? ScanFactoryGenerator.buildCoveringMapping(table, scan.getSourceColumnIndexes().getQuick(keyColumnIndex), scan.getSourceColumnIndexes())
+                : null;
+        final int kind;
+        ObjList<BoundExpression> values = new ObjList<>(0);
+        FunctionExpression pattern = null;
+        switch (scan.getAccessPath()) {
+            case SORTED_SYMBOL_INDEX, LATEST_BY_ALL_INDEXED -> kind = IndexScan.KEYS_ALL;
+            case SYMBOL_INDEX, LATEST_BY_VALUE, LATEST_BY_VALUES -> {
+                kind = IndexScan.KEYS_VALUES;
+                values = scan.getIndexKeys();
+            }
+            case EXCLUDED_SYMBOL_INDEX -> {
+                kind = IndexScan.KEYS_EXCLUDED;
+                values = scan.getExcludedKeys();
+            }
+            case SYMBOL_SUBQUERY, LATEST_BY_SUBQUERY -> kind = IndexScan.KEYS_SUBQUERY;
+            default -> {
+                kind = IndexScan.KEYS_PATTERN;
+                pattern = scan.getKeyPattern();
+            }
+        }
+        final boolean isLatest = isIndexedLatestBy(scan);
+        final boolean isBackward = isLatest || scan.getIndexDirection() == SortDirection.DESCENDING;
+        final boolean isCoveringForced = scan.getIndexRead() == ScanPlan.IndexRead.COVERING && scan.hasHint(ScanPlan.HINT_FORCE_USE_COVERING);
+        return PhysicalScan.Index.of(kind, keyColumnIndex, isCoveringForced, coveringMapping, values, pattern,
+                pattern != null && MatchSymbolFunctionFactory.isNegatedPattern(pattern), isKeyOrder, isRankDescending, isBackward, isLatest,
+                indexLimit(generator.deliveries.of(scan).limit()));
+    }
+
+    /**
+     * The description of the scan, with the facts of its table that planning read, and the template of its runtime
+     * intervals, which the planner extracts here.
+     */
+    private PhysicalScan describeScan(ScanPlan scan) throws SqlException {
+        return describeScan(scan, false);
+    }
+
+    private PhysicalScan describeScan(ScanPlan scan, boolean forceAscending) throws SqlException {
+        final ScanPlan.AccessPath accessPath = scan.getAccessPath();
+        assert accessPath != ScanPlan.AccessPath.EMPTY && accessPath != ScanPlan.AccessPath.POSTING_DISTINCT
+                && accessPath != ScanPlan.AccessPath.UPDATE_STUB : accessPath;
+        final PlanTable table = generator.planTables.of(scan);
+        final RuntimeIntervals intervals = scan.getIntervalScan() == ScanPlan.IntervalScan.RUNTIME ? runtimeIntervals(scan, table, true) : null;
+        RuntimeIntrinsicIntervalModel initialIntervals = intervals != null ? intervals.initialModel() : null;
+        final PhysicalScan described;
+        try {
+            final int columnCount = scan.getOutput().getColumnCount();
+            final IntList indexes = new IntList(columnCount);
+            final IntList shifts = new IntList(columnCount);
+            for (int i = 0; i < columnCount; i++) {
+                final int sourceIndex = scan.getSourceColumnIndexes().getQuick(i);
+                indexes.add(sourceIndex);
+                shifts.add(Numbers.msb(ColumnType.sizeOf(table.getColumnType(sourceIndex))));
+            }
+            described = new PhysicalScan(generator.readPaths, generator.configuration, scan, table.getTableDescriptor(),
+                    table.getPartitionedBy(), table.hasParquetPartitions(), table.hasCatalogPartitions(), table.isExplicitCatalogReadSupported(),
+                    table.getPartitionTableVersion(),
+                    scanMetadata(scan, table), indexes, shifts,
+                    describeIndex(scan, table), isTierRead(scan) ? scan.getTableToken() : null, scan.isUpdate() || scan == state.requiredRowIdScan,
+                    intervals != null ? intervals.template() : null, intervals != null && intervals.isWaiting(), forceAscending, initialIntervals);
+            initialIntervals = null;
+        } catch (Throwable th) {
+            Misc.free(initialIntervals, th);
+            throw th;
+        }
+        try {
+            final CursorExpression keys = described.getKeySubquery();
+            if (keys != null) {
+                // the keys of an index read: the build generates the sub-query under the execution's context, as rows
+                generator.subqueries.claim(keys.getSubquery(), false);
+            }
+            return described;
+        } catch (Throwable th) {
+            Misc.free(described, th);
+            throw th;
+        }
+    }
+
+    /**
+     * Whether the scan reads a live view through its in-memory tier as well as its table: a scan of the view's rows in
+     * scan order, as legacy routes, whose columns the tier stores. A LATEST ON over the view reads its table alone.
+     */
+    static boolean isTierRead(ScanPlan scan) {
+        if (!scan.getTableToken().isLiveView() || scan.getAccessPath() != ScanPlan.AccessPath.PAGE_FRAMES) {
+            return false;
+        }
+        final OutputSchema output = scan.getOutput();
+        for (int i = 0, n = output.getColumnCount(); i < n; i++) {
+            if (!LiveViewInMemoryBuffer.isColumnTypeSupported(output.getColumnType(i))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Generates a table function source and the chain above it on one thread, as a source has no morsels to divide,
+     * unless its rows come in page frames, which drivers read in parallel as they read a table's, or are a long series, of
+     * which each driver writes parts.
+     */
+    PlanRows functionSourceRows(FunctionSourcePlan plan, int base) throws SqlException {
+        state.hasExternalDataSource |= plan.hasExternalDataSource();
+        // each execution builds the sub-queries that the arguments of the call read from their plans
+        generator.subqueries.claim(plan);
+        // the sources keep the factory, which the source of the plan's first execution builds over
+        final RecordCursorFactory factory = generator.functionSources.peekSourceFactory(plan, state.context());
+        final RecordMetadata sourceMetadata = CursorBatchSource.metadataOf(factory, state.context());
+        // a filter that folds to false over the source empties it instead, see BatchPlanGenerator#emptied
+        if (state.chain.size() > base && state.chain.getLast() instanceof FilterPlan filter && filter.getAlgorithm() == FilterPlan.Algorithm.FOLDED_TRUE) {
+            state.chain.setPos(state.chain.size() - 1);
+        }
+        final ObjList<CharSequence> arguments = callArguments(plan);
+        final ExplainNode node = generator.subqueries.withSubqueries(factory instanceof BatchScanProvider provider
+                ? provider.explain(arguments) : explain(factory, arguments, state.context()), plan);
+        if (plan.getRecordName() != null) {
+            if (factory instanceof BatchScanProvider) {
+                final GenericRecordMetadata metadata = functionMetadata(plan, sourceMetadata);
+                final PlanRows fields = segmentRows(new PhysicalProviderScan(generator.readPaths, plan, sourceMetadata, false), plan, node,
+                        plan.getRecordSchema(), null, null, null, state.chain.size());
+                final Subplan serialFields = fields.serial();
+                PhysicalRecordSource records = null;
+                try {
+                    records = new PhysicalRecordSource(serialFields.pipeline(), sourceMetadata);
+                    records.show(new ExplainNode("Record Projection").output(metadata).keepRows());
+                } catch (Throwable th) {
+                    if (records != null) {
+                        Misc.free(records, th);
+                    } else {
+                        Misc.free(serialFields, th);
+                    }
+                    throw th;
+                }
+                return generator.pipeline(records, metadata, base, state.chain.size() - 1, null, new ObjList<>());
+            }
+            final IntList indexes = new IntList(sourceMetadata.getColumnCount());
+            for (int i = 0, n = sourceMetadata.getColumnCount(); i < n; i++) {
+                indexes.add(i);
+            }
+            final GenericRecordMetadata metadata = functionMetadata(plan, sourceMetadata);
+            final PhysicalFunctionSource records = new PhysicalFunctionSource(plan, indexes, true, null);
+            try {
+                // the source, under the projection of its records
+                records.show(node);
+                records.show(new ExplainNode("Record Projection").output(metadata).keepRows());
+            } catch (Throwable th) {
+                Misc.free(records, th);
+                throw th;
+            }
+            return generator.pipeline(records, metadata, base, state.chain.size() - 1, null, new ObjList<>());
+        }
+        final IntList columnIndexes = plan.getSourceColumnIndexes();
+        final GenericRecordMetadata metadata = functionMetadata(plan, sourceMetadata);
+        if (factory instanceof BatchScanProvider) {
+            final int top = state.chain.size() - 1;
+            // the drivers filter the rows, so the row groups that statistics prove hold no row can go unread
+            final boolean hasPruning = top >= base
+                    && state.chain.getQuick(top) instanceof FilterPlan filter
+                    && isDriverStage(filter)
+                    && state.context().isParquetRowGroupPruningEnabled();
+            final PhysicalProviderScan described = new PhysicalProviderScan(generator.readPaths, plan, metadata, hasPruning);
+            return segmentRows(described, plan, node.output(plan.getOutput()), plan.getOutput(), null, null, null, base);
+        }
+        node.output(plan.getOutput());
+        int top = state.chain.size() - 1;
+        final int drivers = state.parallelism().getDrivers();
+        if (drivers > 1 && factory instanceof BatchSeriesProvider series && series.isDivisible()) {
+            final PhysicalSeriesInput input = new PhysicalSeriesInput(plan, metadata);
+            DriverRows rows = null;
+            try {
+                input.show(node.workers(drivers));
+                rows = new DriverRows(generator, input, plan, metadata, drivers, "restores input order");
+                generator.attachLevel4RuntimeFilters(rows, plan);
+            } catch (Throwable th) {
+                if (rows != null) {
+                    Misc.free(rows, th);
+                } else {
+                    Misc.free(input, th);
+                }
+                throw th;
+            }
+            return generator.driven(rows, base, top);
+        }
+        BoundExpression predicate = null;
+        FilterPlan foldedFilter = null;
+        if (factory instanceof BatchSourceProvider provider && provider.isReadOnDemand() && top >= base
+                && state.chain.getQuick(top) instanceof FilterPlan filter && !isGate(filter.getAlgorithm())
+                && !PhysicalFilter.isByRow(filter.getPredicate())) {
+            predicate = filter.getPredicate();
+            foldedFilter = filter;
+            node.predicate("filter", generator.printer.expressionText(predicate));
+            generator.subqueries.withSubqueries(node, filter);
+            top--;
+        }
+        final PhysicalFunctionSource source = new PhysicalFunctionSource(plan, columnIndexes, false, predicate);
+        final ObjList<PhysicalOperator<?>> ops = new ObjList<>();
+        try {
+            source.show(node);
+            generator.attachLevel4RuntimeFilters(ops, metadata, plan);
+            if (foldedFilter != null) {
+                generator.attachLevel4RuntimeFilters(ops, metadata, foldedFilter);
+            }
+        } catch (Throwable th) {
+            Misc.freeObjList(ops, th);
+            Misc.free(source, th);
+            throw th;
+        }
+        return generator.pipeline(source, metadata, base, top, null, ops);
+    }
+
+    /**
+     * The chain from {@code top} down to {@code base} over {@code input}, the rows of {@code plan}, a serial stage, whose
+     * batches a fan-out hands to the drivers that run the projection at {@code top}, and the stages after it as far as
+     * drivers can. Takes the pipeline of {@code input}, on success or failure.
+     */
+    PlanRows parallelProjection(Subplan input, LogicalPlan plan, int base, int top, int drivers) throws SqlException {
+        PhysicalFanOutInput lanes = null;
+        final DriverRows rows;
+        try {
+            final ProjectPlan first = (ProjectPlan) state.chain.getQuick(top);
+            final OutputSchema inputSchema = first.getChild().getOutput();
+            final IntHashSet read = new IntHashSet();
+            for (int i = 0; i < first.getExpressions().size(); i++) {
+                first.getExpressions().getQuick(i).walk(expression -> {
+                    if (expression instanceof ColumnExpression column) {
+                        read.add(inputSchema.getColumnIndexById(column.getColumnId()));
+                    }
+                    return TreeWalk.CONTINUE;
+                });
+            }
+            final int[] columns = new int[read.size()];
+            for (int i = 0; i < columns.length; i++) {
+                columns[i] = read.get(i);
+            }
+            lanes = new PhysicalFanOutInput(input.pipeline(), input.metadata(), columns);
+            lanes.show(new ExplainNode("Round Robin").workers(drivers).output(inputSchema));
+            rows = new DriverRows(generator, lanes, plan, input.metadata(), drivers, "restores input order");
+        } catch (Throwable th) {
+            if (lanes != null) {
+                Misc.free(lanes, th);
+            } else {
+                Misc.free(input, th);
+            }
+            throw th;
+        }
+        return generator.driven(rows, base, top);
+    }
+
+    PlanRows scanRows(ScanPlan scan, int base) throws SqlException {
+        final BoundExpression gate = scan.getResidual() != null && isGate(scan.getResidualAlgorithm()) ? scan.getResidual() : null;
+        final boolean isIndexedLatestBy = isIndexedLatestBy(scan);
+        // a latest read through the index evaluates the residual itself, on the candidates of each key newest first
+        final BoundExpression candidatePredicate = gate == null && isIndexedLatestBy ? scan.getResidual() : null;
+        final BoundExpression residual = gate == null && !isIndexedLatestBy ? scan.getResidual() : null;
+        return segmentRows(describeScan(scan), scan, null, scan.getOutput(), gate, residual, candidatePredicate, base);
+    }
+
+    /**
+     * Generates the read of a table that the plan proves empty, and the chain above it.
+     */
+    PlanRows emptyScanRows(ScanPlan scan, int base) throws SqlException {
+        final PlanTable table = generator.planTables.of(scan);
+        final RecordMetadata metadata = scanMetadata(scan, table);
+        final PhysicalEmptyScan empty = new PhysicalEmptyScan(scan, table.getTableDescriptor());
+        final ObjList<PhysicalOperator<?>> ops = new ObjList<>();
+        try {
+            empty.show(new ExplainNode("Empty Scan").table(scan.getTableToken().getTableName()).output(scan.getOutput()));
+            generator.attachLevel4RuntimeFilters(ops, metadata, scan);
+        } catch (Throwable th) {
+            Misc.freeObjList(ops, th);
+            Misc.free(empty, th);
+            throw th;
+        }
+        return generator.pipeline(empty, metadata, base, state.chain.size() - 1, scan, ops);
+    }
+
+    /**
+     * Generates the scan of the target of a sequenced UPDATE, which reads no row, and the chain above it: each execution
+     * builds its frames over the write metadata the statement validates against, as planning read it.
+     */
+    PlanRows updateStubRows(ScanPlan scan, int base) throws SqlException {
+        final GenericRecordMetadata metadata = new GenericRecordMetadata();
+        final TableDescriptor table;
+        try (TableRecordMetadata tableMetadata = state.context().getMetadataForWrite(scan.getTableToken(), scan.getMetadataVersion())) {
+            table = ScanFactoryGenerator.updateStubTable(scan, tableMetadata, metadata);
+        }
+        final PhysicalEmptyScan empty = new PhysicalEmptyScan(scan, table);
+        final ObjList<PhysicalOperator<?>> ops = new ObjList<>();
+        try {
+            empty.show(new ExplainNode("Empty Scan").table(scan.getTableToken().getTableName()).output(scan.getOutput()));
+            generator.attachLevel4RuntimeFilters(ops, metadata, scan);
+        } catch (Throwable th) {
+            Misc.freeObjList(ops, th);
+            Misc.free(empty, th);
+            throw th;
+        }
+        return generator.pipeline(empty, metadata, base, state.chain.size() - 1, scan, ops);
+    }
+
+    /**
+     * The scan of the distinct values of the key of the aggregate over {@code scan}, which lists the keys its posting
+     * index holds in the scan's intervals, and the chain above the aggregate.
+     */
+    PlanRows distinctKeysRows(ScanPlan scan, int base) throws SqlException {
+        assert !scan.getTableToken().isLiveView() : "the columns of a live view have no index";
+        int aggregateIndex = state.chain.size() - 1;
+        // a filter between the aggregate and the scan holds only the intervals
+        while (!(state.chain.getQuick(aggregateIndex) instanceof AggregatePlan)) {
+            aggregateIndex--;
+        }
+        final AggregatePlan aggregate = (AggregatePlan) state.chain.getQuick(aggregateIndex);
+        assert LogicalPlans.postingDistinctScan(aggregate) == scan;
+        final PlanTable table = generator.planTables.of(scan);
+        final OutputSchema output = scan.getOutput();
+        final int keyIndex = scan.getSourceColumnIndexes().getQuick(output.getColumnIndexById(scan.getIndexColumnId()));
+        final GenericRecordMetadata metadata = new GenericRecordMetadata();
+        metadata.add(table.newColumnMetadata(keyIndex, Chars.toString(aggregate.getOutput().getColumnName(0))));
+        final int workers = state.parallelism().getDrivers();
+        final ExplainNode node = new ExplainNode("Distinct Index Scan").table(scan.getTableToken().getTableName()).workers(workers)
+                .detail("keys", generator.printer.groupingKeysText(aggregate));
+        generator.explainer.intervalDetails(node, scan, state.context().isOverriddenIntrinsics(scan.getTableToken()));
+        node.output(aggregate.getOutput());
+        final RuntimeIntervals intervals = scan.getIntervalScan() == ScanPlan.IntervalScan.RUNTIME ? runtimeIntervals(scan, table, false) : null;
+        final PhysicalIndexKeysInput input = new PhysicalIndexKeysInput(scan, table.getTableDescriptor(), table.getPartitionedBy(),
+                intervals != null ? intervals.template() : null, keyIndex, new IntList(scan.getSourceColumnIndexes()));
+        DriverRows rows = null;
+        try {
+            input.show(generator.subqueries.withSubqueries(node, scan));
+            rows = new DriverRows(generator, input, aggregate, metadata, workers, null);
+            generator.attachLevel4RuntimeFilters(rows, aggregate);
+        } catch (Throwable th) {
+            if (rows != null) {
+                Misc.free(rows, th);
+            } else {
+                Misc.free(input, th);
+            }
+            throw th;
+        }
+        return generator.driven(rows, base, aggregateIndex - 1);
+    }
+
+    /**
+     * The scan that a join reads directly, see {@link JoinScan}.
+     */
+    JoinScan scan(ScanPlan scan) throws SqlException {
+        return scan(scan, false);
+    }
+
+    /**
+     * The scan that a join or parallel ordered merge reads directly, optionally forcing ascending frame order for
+     * {@link FrameTable} + descending {@link io.questdb.griffin.batch.kernel.NativeSlices}.
+     */
+    JoinScan scan(ScanPlan scan, boolean forceAscending) throws SqlException {
+        return new JoinScan(describeScan(scan, forceAscending));
+    }
+
+    /**
+     * Metadata produced by {@code scan}, computed without claiming subqueries or constructing a {@link PhysicalScan}.
+     */
+    RecordMetadata scanMetadata(ScanPlan scan) {
+        return scanMetadata(scan, generator.planTables.of(scan));
+    }
+
+    /**
+     * Whether the drivers that produce rows can run {@code stage}, a plan over the rows, see {@link DriverRows#add}: a filter
+     * or a projection, or a plan that adds nothing for them to run, as a gate or the LIMIT that the sort under it applies.
+     */
+    boolean runsInDrivers(LogicalPlan stage) {
+        return switch (stage) {
+            case FilterPlan filter -> isGate(filter.getAlgorithm()) || isDriverStage(filter) && !PhysicalFilter.isByRow(filter.getPredicate());
+            case LimitPlan limit -> isSortLimit(limit);
+            case ProjectPlan project -> PlanRules.runsInDrivers(project);
+            case SortPlan sort -> !sort.requiresSort();
+            default -> false;
+        };
+    }
+
+    /**
+     * Describes {@code stage}, which {@link #runsInDrivers}, over rows of {@code metadata} after {@code stages}, and
+     * returns the metadata of its output.
+     */
+    RecordMetadata driverStage(LogicalPlan stage, RecordMetadata metadata, ObjList<PhysicalOperator<?>> stages) throws SqlException {
+        return generator.lowering.lowerDriverStage(stage, null, metadata, stages);
+    }
+
+    private void addFilter(BoundExpression predicate, @Nullable FilterPlan.Algorithm algorithm, OutputSchema input, RecordMetadata metadata,
+                           ObjList<PhysicalOperator<?>> operators, PhysicalFilter.DriverReads filterReads) throws SqlException {
+        operators.add(generator.describeFilter(predicate, algorithm, input, metadata, metadata,
+                operators.size() == 0 ? filterReads : PhysicalFilter.DriverReads.NONE));
+    }
+
+    /**
+     * The arguments of the table function call {@code source} as written, but one that reads sub-queries, which names them
+     * by their numbers. The parser stores more than two in reverse.
+     */
+    private ObjList<CharSequence> callArguments(FunctionSourcePlan source) {
+        final ObjList<CharSequence> arguments = new ObjList<>();
+        final ExpressionNode call = generator.functionSources.getExpression(source);
+        final FunctionExpression bound = generator.functionSources.getCall(source);
+        if (call != null) {
+            for (int i = 0, n = call.paramCount; i < n; i++) {
+                final ExpressionNode argument = n == 1 ? call.rhs : n == 2 ? (i == 0 ? call.lhs : call.rhs) : call.args.getQuick(n - 1 - i);
+                final StringSink text = new StringSink();
+                if (bound != null && PlanRules.readsSubquery(bound.argumentAt(i))) {
+                    text.put(generator.printer.expressionText(bound.argumentAt(i)));
+                } else if (argument.paramCount == 1 && Chars.equals(argument.token, "-") && argument.rhs.type == ExpressionNode.CONSTANT) {
+                    // a negative literal, which the parse tree holds as a minus over the constant
+                    text.put('-');
+                    argument.rhs.toSink(text);
+                } else {
+                    argument.toSink(text);
+                }
+                arguments.add(text);
+            }
+        }
+        return arguments;
+    }
+
+    /**
+     * The template of the runtime intervals of a scan, from which each execution builds them, or null where none can, see
+     * {@code PhysicalScan.frames}, and whether they can wait for WAL progress.
+     */
+    private record RuntimeIntervals(@Nullable IntervalModelTemplate template, boolean isWaiting,
+                                    @Nullable RuntimeIntrinsicIntervalModel initialModel) {
+    }
+}

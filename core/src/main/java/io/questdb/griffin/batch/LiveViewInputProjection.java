@@ -25,6 +25,7 @@
 
 package io.questdb.griffin.batch;
 
+import io.questdb.griffin.batch.plan.BatchPlanGenerator;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.RecordMetadata;
@@ -48,6 +49,8 @@ public final class LiveViewInputProjection implements QuietCloseable {
     private final ObjList<ObjList<BatchOperator>> drivers;
     // the read of the rows of the filter alone, which skips the projections
     private final LiveViewRead filtered;
+    // A turn can end at any output row. Never evaluate an observable expression beyond it.
+    private final boolean isByRow;
     private final boolean isIdentity;
     // the read of the drivers, or null for one driver
     private final @Nullable LiveViewRead parallel;
@@ -60,9 +63,10 @@ public final class LiveViewInputProjection implements QuietCloseable {
      * The input of {@code drivers}, the operators of each driver over rows of {@code base}, which start with a filter
      * with {@code filters} and deliver rows of {@code metadata}. Takes the operators, also on failure.
      */
-    LiveViewInputProjection(CairoConfiguration configuration, RecordMetadata base, RecordMetadata metadata, boolean filters,
-                            ObjList<ObjList<BatchOperator>> drivers) {
+    public LiveViewInputProjection(CairoConfiguration configuration, RecordMetadata base, RecordMetadata metadata, boolean filters,
+                                   boolean isByRow, ObjList<ObjList<BatchOperator>> drivers) {
         this.filters = filters;
+        this.isByRow = isByRow;
         this.metadata = metadata;
         this.drivers = drivers;
         final ObjList<BatchOperator> first = drivers.getQuick(0);
@@ -94,7 +98,10 @@ public final class LiveViewInputProjection implements QuietCloseable {
      * The rows of the batches of a read whose caller reads at most {@code rowBudget} rows of it before it stops, a whole
      * batch when the budget is not positive: a turn of a refresh exceeds its budget by less than a batch.
      */
-    static int batchRows(long rowBudget) {
+    int batchRows(long rowBudget) {
+        if (isByRow) {
+            return 1;
+        }
         return rowBudget > 0 ? (int) Math.min(rowBudget, BatchRuntime.BATCH_ROW_COUNT) : BatchRuntime.BATCH_ROW_COUNT;
     }
 
@@ -117,9 +124,9 @@ public final class LiveViewInputProjection implements QuietCloseable {
     /**
      * The filter of the first driver, which a read of the view's bounds borrows; call it where the input filters.
      */
-    BatchFilter filter() {
+    BatchOperator filter() {
         assert filters;
-        return (BatchFilter) drivers.getQuick(0).getQuick(0);
+        return drivers.getQuick(0).getQuick(0);
     }
 
     /**

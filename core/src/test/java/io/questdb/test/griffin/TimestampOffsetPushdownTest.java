@@ -99,6 +99,7 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                         """.formatted(floor))
                         .noLeakCheck().inferRandomAccess().expectSize()
                         .withPlanContaining("keys: [y]")
+                        .withBatchPlanContaining("Sort", "keys: [y]")
                         .returns("""
                                 v
                                 -9223372035854775809
@@ -121,6 +122,7 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("keys: [y]")
+                    .withBatchPlanContaining("Sort", "keys: [y]")
                     .returns("""
                             v
                             -9223372033255775808
@@ -134,6 +136,7 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanNotContaining("keys: [y]")
+                    .withBatchPlanNotContaining("Sort", "keys: [y]")
                     .returns("""
                             v
                             8969969736054775808
@@ -247,6 +250,7 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM (SELECT dateadd('h',-1,timestamp) tt, price FROM trades) WHERE tt > '2020-05-31T23:00:00.000000Z'")
                     .timestamp("tt")
                     .withPlanContaining("Interval forward scan on: trades")
+                    .withBatchPlanContaining("Interval Scan", "trades")
                     .returns("""
                             tt\tprice
                             2020-05-31T23:30:00.000000Z\t150.0
@@ -280,6 +284,7 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .timestamp("shifted")
                     .withPlanContaining("Filter filter: $0::string::timestamp=shifted")
+                    .withBatchPlanContaining("Interval Scan", "t", "intervals: dateadd('h', -1, ts) = $1::TIMESTAMP", "filter: dateadd('h', -1, ts) = $1::TIMESTAMP")
                     .returns("""
                             shifted
                             2024-01-02T00:00:00.000000Z
@@ -331,6 +336,7 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                         .timestamp("y")
                         .expectSize()
                         .withPlanContaining("Encode sort light", "keys: [y]")
+                        .withBatchPlanContaining("Sort", "keys: [y]")
                         .returns("""
                                 y
                                 2024-02-29T01:00:00.000000Z
@@ -558,6 +564,8 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                 )
                 .expectSize()
                 .withPlanContaining("order_by_timestamp: false")
+                .withBatchPlanContaining("Latest By", "keys: [k]", "timestamp: x")
+                .withBatchPlanNotContaining("order:")
                 .returns("""
                         x\ti\tk
                         2024-02-29T18:00:00.000000Z\t2\t0
@@ -756,6 +764,7 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                     .timestamp("x")
                     .expectSize()
                     .withPlanContaining("Encode sort light", "keys: [x]")
+                    .withBatchPlanContaining("Sort", "keys: [x]")
                     .returns("""
                             x\ti
                             \t1
@@ -838,6 +847,7 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
             assertQuery("SELECT i FROM (SELECT dateadd('M', 1, ts) x, i FROM jan) WHERE x < '2024-02-29T06:00:00'")
                     .noLeakCheck()
                     .withPlanContaining("filter: dateadd('M',1,ts)<2024-02-29T06:00:00.000000Z")
+                    .withBatchPlanContaining("Table Scan", "jan", "filter: dateadd('M', 1, ts) < '2024-02-29T06:00:00'::TIMESTAMP")
                     .returns("""
                             i
                             1
@@ -857,6 +867,18 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                                         Interval forward scan on: jan
                                           intervals: [("2024-01-29T06:00:00.000000Z","2024-02-01T06:00:00.000000Z")]
                             """)
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |* 1 | └─Interval Scan | jan   |       1 |
+                            ------------------------------------------
+
+                              0 - columns: [i]
+                              1 - intervals: ts in [2024-01-29T06:00:00Z, 2024-02-01T06:00:00.000001Z)
+                                  filter: dateadd('M', 1, ts) = '2024-02-29T06:00:00'::TIMESTAMP
+                            """)
                     .returns("""
                             i
                             2
@@ -873,6 +895,18 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                                         Row forward scan
                                         Interval forward scan on: feb
                                           intervals: [("2024-02-28T18:00:00.000000Z","MAX")]
+                            """)
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |* 1 | └─Interval Scan | feb   |       1 |
+                            ------------------------------------------
+
+                              0 - columns: [i]
+                              1 - intervals: ts in [2024-02-28T18:00:00Z, +inf)
+                                  filter: dateadd('y', 1, ts) >= '2025-02-28T18:00:00'::TIMESTAMP
                             """)
                     .returns("""
                             i
@@ -1038,7 +1072,7 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                         SELECT dateadd('M', 1, ts) x FROM jan
                     ) ORDER BY x LIMIT 7
                     """;
-            assertQuery(query).noLeakCheck().assertsPlanNotContaining("Union All Merge");
+            assertQuery(query).noLeakCheck().withBatchPlanNotContaining("Merge Union All").assertsPlanNotContaining("Union All Merge");
             assertQuery(query)
                     .noLeakCheck()
                     .timestamp("x")
@@ -1096,6 +1130,21 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: jan
                                 """.replace("#UNIT", unit))
+                        .withBatchPlan("""
+                                -----------------------------------------
+                                | Id | Operation      | Table | Workers |
+                                -----------------------------------------
+                                |  0 | Limit          |       |       1 |
+                                |  1 | └─Projection   |       |       1 |
+                                |  2 |   └─Table Scan | jan   |       1 |
+                                -----------------------------------------
+
+                                  0 - limit: 2
+                                  1 - columns: [dateadd('#UNIT', 0, ts) AS x]
+
+                                Note
+                                  - output ordered by x
+                                """.replace("#UNIT", unit))
                         .returns("""
                                 x
                                 2024-01-29T00:00:00.000000Z
@@ -1150,6 +1199,7 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("keys: [y]")
+                    .withBatchPlanContaining("Sort", "keys: [y]")
                     .returns("""
                             v
                             -9223371964909551616
@@ -1159,6 +1209,7 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanNotContaining("keys: [y]")
+                    .withBatchPlanNotContaining("Sort", "keys: [y]")
                     .returns("""
                             v
                             4611686054400000000
@@ -1202,6 +1253,7 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                     .timestamp("t2")
                     .expectSize()
                     .withPlanNotContaining("keys: [t2]")
+                    .withBatchPlanNotContaining("Sort", "keys: [t2]")
                     .returns("""
                             t2\tv
                             2024-01-01T02:00:00.000000000Z\t1
@@ -1262,6 +1314,19 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                                 "    PageFrame\n" +
                                 "        Row forward scan\n" +
                                 "        Frame forward scan on: fx\n")
+                        .withBatchPlan("""
+                                ---------------------------------------
+                                | Id | Operation    | Table | Workers |
+                                ---------------------------------------
+                                |  0 | Projection   |       |       1 |
+                                |  1 | └─Table Scan | fx    |       1 |
+                                ---------------------------------------
+
+                                  0 - columns: [dateadd('#UNIT', 1, ts) AS x]
+
+                                Note
+                                  - output ordered by x
+                                """.replace("#UNIT", unit[0]))
                         .returns(expected);
                 // the predicate becomes an interval and leaves no filter behind
                 assertQuery("SELECT * FROM (" + projection + ") WHERE x >= '" + unit[2] + "'")
@@ -1269,6 +1334,8 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                         .timestamp("x")
                         .withPlanContaining("Interval forward scan on: fx")
                         .withPlanNotContaining("filter")
+                        .withBatchPlanContaining("Interval Scan", "fx")
+                        .withBatchPlanNotContaining("filter:")
                         .returns("x\n" + unit[2] + '\n');
             }
 
@@ -1671,6 +1738,20 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                                     Interval forward scan on: trades
                                       intervals: [("2022-01-02T00:00:00.000000Z","2023-01-01T23:59:59.999999Z")]
                             """)
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation       | Table  | Workers |
+                            -------------------------------------------
+                            |  0 | Projection      |        |       1 |
+                            |* 1 | └─Interval Scan | trades |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [dateadd('d', -1, timestamp) AS ts, price]
+                              1 - intervals: timestamp in [2022-01-02, 2023-01-02)
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns("""
                             ts\tprice
                             2022-01-01T12:00:00.000000Z\t150.0
@@ -1717,6 +1798,7 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .timestamp("shifted")
                     .withPlanContaining("Filter filter: $0::timestamp=shifted")
+                    .withBatchPlanContaining("Interval Scan", "t", "intervals: dateadd('h', -1, ts) = $1", "filter: dateadd('h', -1, ts) = $1")
                     .returns("""
                             shifted
                             2024-01-02T00:00:00.000000Z
@@ -1906,6 +1988,7 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM (SELECT dateadd('M', 1, ts) y, v FROM tab LIMIT 10) WHERE dateadd('d', -1, y) > '2024-03-30T00:00:00'")
                     .noLeakCheck()
                     .withPlanContaining("Filter filter: 2024-03-30T00:00:00.000000Z<dateadd('d',-1,y)")
+                    .withBatchPlanContaining("Filter", "filter: dateadd('d', -1, y) > '2024-03-30T00:00:00'::TIMESTAMP")
                     .returns("""
                             y\tv
                             2024-04-01T00:00:00.000000Z\t3
@@ -1919,6 +2002,7 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .timestamp("y")
                     .withPlanContaining("Filter filter: 2024-03-30T00:00:00.000000Z<dateadd('d',-1,y)")
+                    .withBatchPlanContaining("Filter", "filter: dateadd('d', -1, y) > '2024-03-30T00:00:00'::TIMESTAMP")
                     .returns("""
                             y\tv
                             2024-03-31T01:00:00.000000Z\t5
@@ -2017,6 +2101,7 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .timestamp("ts")
                     .withPlanContaining("filter: s=5")
+                    .withBatchPlanContaining("Interval Scan", "t", "filter: s = 5")
                     .returns("ts\ts\n2024-01-01T05:00:00.000000Z\t5\n");
 
             // a symbol sibling used to fail with a cast error; now it is left untouched
@@ -2026,6 +2111,7 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .timestamp("ts")
                     .withPlanContaining("filter: sym='a'")
+                    .withBatchPlanContaining("Interval Scan", "t2", "filter: sym = 'a'")
                     .returns("ts\tsym\n2024-01-01T05:00:00.000000Z\ta\n");
         });
     }
@@ -2094,6 +2180,20 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                                     Interval forward scan on: trades
                                       intervals: [("2022-01-01T01:00:00.000000Z","2023-01-01T00:59:59.999999Z")]
                             """)
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation       | Table  | Workers |
+                            -------------------------------------------
+                            |  0 | Projection      |        |       1 |
+                            |* 1 | └─Interval Scan | trades |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [dateadd('h', -1, timestamp) AS ts, price]
+                              1 - intervals: timestamp in [2022-01-01T01:00:00Z, 2023-01-01T01:00:00Z)
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns("""
                             ts\tprice
                             2022-01-01T00:30:00.000000Z\t150.0
@@ -2122,6 +2222,7 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .timestamp("shifted")
                     .withPlanContaining("Interval forward scan on: t")
+                    .withBatchPlanContaining("Interval Scan", "t", "intervals: ts in 2024-01-01T01:00:00Z, 2024-01-03T01:00:00Z")
                     .returns("""
                             shifted
                             2024-01-01T00:00:00.000000Z
@@ -2154,6 +2255,7 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .timestamp("shifted")
                     .withPlanContaining("Interval forward scan on: t")
+                    .withBatchPlanContaining("Interval Scan", "t", "intervals: ts >= $1 AND dateadd('h', -1, ts) IN ('2024-01-01'::TIMESTAMP, '2024-01-03'::TIMESTAMP)")
                     .returns("""
                             shifted
                             2024-01-01T00:00:00.000000Z
@@ -2181,6 +2283,7 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .timestamp("shifted")
                     .withPlanContaining("filter: ts in")
+                    .withBatchPlanContaining("Interval Scan", "t", "filter: ts IN ($1, '2024-01-02T01:00:00.000000Z'::TIMESTAMP)")
                     .returns("shifted\n");
         });
     }
@@ -2242,6 +2345,7 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                     """)
                     .timestamp("tt")
                     .withPlanContaining("filter: 2022-01-01T09:00:00.000000Z<dateadd('h',-1,ts)::timestamp")
+                    .withBatchPlanContaining("Interval Scan", "t", "filter: dateadd('h', -1, ts)::TIMESTAMP > '2022-01-01T09:00:00.000000Z'::TIMESTAMP")
                     .returns("""
                             tt
                             2022-01-01T10:00:00.000000000Z
@@ -2254,6 +2358,7 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                     """)
                     .timestamp("tt")
                     .withPlanContaining("Interval forward scan on: t")
+                    .withBatchPlanContaining("Interval Scan", "t", "intervals: ts in [2022-01-01T10:00:00Z, +inf)")
                     .returns("""
                             tt
                             2022-01-01T10:00:00.000000000Z
@@ -2287,6 +2392,20 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                                     Row forward scan
                                     Interval forward scan on: trades
                                       intervals: [("2022-01-01T00:30:00.000000Z","2022-01-01T00:59:59.999999Z")]
+                            """)
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation       | Table  | Workers |
+                            -------------------------------------------
+                            |  0 | Projection      |        |       1 |
+                            |* 1 | └─Interval Scan | trades |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [dateadd('m', -30, timestamp) AS ts, price]
+                              1 - intervals: timestamp in [2022-01-01T00:30:00Z, 2022-01-01T01:00:00Z)
+
+                            Note
+                              - output ordered by ts
                             """)
                     .returns("""
                             ts\tprice
@@ -2340,6 +2459,21 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .timestamp("ts")
                     .withPlan(expectedPlan)
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation       | Table  | Workers |
+                            -------------------------------------------
+                            |  0 | Projection      |        |       1 |
+                            |* 1 | └─Interval Scan | trades |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [dateadd('h', -1, timestamp) AS ts, price]
+                              1 - intervals: timestamp in [2022-01-01T01:00:00Z, 2023-01-01T01:00:00Z)
+                                  filter: price > 120
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns("""
                             ts\tprice
                             2022-01-01T01:30:00.000000Z\t150.0
@@ -2388,6 +2522,18 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                                         Interval forward scan on: trades
                                           intervals: [("2022-03-01T00:00:00.000000Z","2022-03-31T23:59:59.999999Z")]
                             """)
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation       | Table  | Workers |
+                            -------------------------------------------
+                            |  0 | Projection      |        |       1 |
+                            |* 1 | └─Interval Scan | trades |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [dateadd('M', -1, timestamp) AS ts, price]
+                              1 - intervals: timestamp in [2022-03-01, 2022-04-01)
+                                  filter: dateadd('M', -1, timestamp) IN ('2022-02')
+                            """)
                     .returns("""
                             ts\tprice
                             2022-02-15T12:00:00.000000Z\t150.0
@@ -2427,6 +2573,18 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                                         Row forward scan
                                         Interval forward scan on: m
                                           intervals: [("2022-04-30T00:00:00.000000Z","MAX")]
+                            """)
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |* 1 | └─Interval Scan | m     |       1 |
+                            ------------------------------------------
+
+                              0 - columns: [dateadd('M', -1, ts) AS tt]
+                              1 - intervals: ts in [2022-04-30, +inf)
+                                  filter: dateadd('M', -1, ts) >= '2022-03-31T00:00:00.000000Z'::TIMESTAMP
                             """)
                     .returns("""
                             tt
@@ -2566,6 +2724,20 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                                     Interval forward scan on: trades
                                       intervals: [("MIN","2022-01-01T09:59:59.999999Z"),("2022-01-01T10:00:00.000001Z","MAX")]
                             """)
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation       | Table  | Workers |
+                            -------------------------------------------
+                            |  0 | Projection      |        |       1 |
+                            |* 1 | └─Interval Scan | trades |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [dateadd('h', -1, ts) AS tt, price]
+                              1 - intervals: ts in [-inf, 2022-01-01T10:00:00Z), [2022-01-01T10:00:00.000001Z, +inf)
+
+                            Note
+                              - output ordered by tt
+                            """)
                     .returns("""
                             tt\tprice
                             2022-06-01T09:00:00.000000Z\t2.0
@@ -2671,6 +2843,20 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                                     Interval forward scan on: trades
                                       intervals: [("2022-01-01T01:00:00.000000Z","2023-01-01T00:59:59.999999Z")]
                             """)
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation       | Table  | Workers |
+                            -------------------------------------------
+                            |  0 | Projection      |        |       1 |
+                            |* 1 | └─Interval Scan | trades |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [dateadd('h', -1, timestamp) AS ts, price]
+                              1 - intervals: timestamp in [2022-01-01T01:00:00Z, 2023-01-01T01:00:00Z)
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns("""
                             ts\tprice
                             2022-01-01T01:00:00.000000Z\t100.0
@@ -2709,6 +2895,7 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                     // Pin the nesting order itself, not just the row set: the 'M' shift must be applied
                     // to ts FIRST, matching tt = dateadd('h',5,dateadd('M',1,ts)).
                     .withPlanContaining("dateadd('h',5,dateadd('M',1,ts))")
+                    .withBatchPlanContaining("Interval Scan", "tab", "filter: dateadd('h', 5, dateadd('M', 1, ts)) = '2022-03-01T01:00:00.000000Z'::TIMESTAMP")
                     .returns("""
                             tt\tv
                             2022-03-01T01:00:00.000000Z\t1
@@ -2788,6 +2975,22 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                                         Interval forward scan on: trades
                                           intervals: [("2022-01-02T01:00:00.000000Z","2022-01-02T02:59:59.999999Z")]
                             """)
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation         | Table  | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection        |        |       1 |
+                            |  1 | └─Projection      |        |       1 |
+                            |* 2 |   └─Interval Scan | trades |       1 |
+                            ---------------------------------------------
+
+                              0 - columns: [dateadd('d', -1, ts1) AS ts2, price]
+                              1 - columns: [dateadd('h', -1, timestamp) AS ts1, price]
+                              2 - intervals: timestamp in [2022-01-02T01:00:00Z, 2022-01-02T03:00:00Z)
+
+                            Note
+                              - output ordered by ts2
+                            """)
                     .returns("""
                             ts2\tprice
                             2022-01-01T01:00:00.000000Z\t100.0
@@ -2814,6 +3017,22 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
             // 2022-12-31 23:59:59 + 1 day + 1 hour = 2023-01-02 00:59:59
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation         | Table  | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection        |        |       1 |
+                            |  1 | └─Projection      |        |       1 |
+                            |* 2 |   └─Interval Scan | trades |       1 |
+                            ---------------------------------------------
+
+                              0 - columns: [dateadd('d', -1, ts1) AS ts2, price]
+                              1 - columns: [dateadd('h', -1, timestamp) AS ts1, price]
+                              2 - intervals: timestamp in [2022-01-02T01:00:00Z, 2023-01-02T01:00:00Z)
+
+                            Note
+                              - output ordered by ts2
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [dateadd('d',-1,ts1),price]
@@ -2840,6 +3059,16 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
             // Plan should NOT have ts_offset since there's no dateadd transformation
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------
+                            | Id | Operation  | Table  | Workers |
+                            --------------------------------------
+                            |  0 | Table Scan | trades |       1 |
+                            --------------------------------------
+
+                            Note
+                              - output ordered by timestamp
+                            """)
                     .assertsPlan("""
                             PageFrame
                                 Row forward scan
@@ -2864,6 +3093,17 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
             // Plan should show filter at virtual level, NOT interval scan (no pushdown)
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------
+                            | Id | Operation    | Table  | Workers |
+                            ----------------------------------------
+                            |  0 | Projection   |        |       1 |
+                            |* 1 | └─Table Scan | trades |       1 |
+                            ----------------------------------------
+
+                              0 - columns: [dateadd('h', offset_val, timestamp) AS ts, price]
+                              1 - filter: dateadd('h', offset_val, timestamp) IN ('2022')
+                            """)
                     .assertsPlan("""
                             Filter filter: ts in [1640995200000000,1672531199999999]
                                 VirtualRecord
@@ -2909,6 +3149,21 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                                         Row forward scan
                                         Interval forward scan on: trades
                                           intervals: [("2022-01-01T01:00:00.000000Z","2023-01-01T00:59:59.999999Z")]
+                            """)
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation       | Table  | Workers |
+                            -------------------------------------------
+                            |  0 | Projection      |        |       1 |
+                            |* 1 | └─Interval Scan | trades |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [dateadd('h', -1, timestamp) AS ts, price * quantity AS total_value]
+                              1 - intervals: timestamp in [2022-01-01T01:00:00Z, 2023-01-01T01:00:00Z)
+                                  filter: price * quantity > 1500
+
+                            Note
+                              - output ordered by ts
                             """)
                     .returns("""
                             ts\ttotal_value
@@ -2956,6 +3211,20 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                                         Row forward scan
                                         Frame forward scan on: trades
                             """)
+                    .withBatchPlan("""
+                            ----------------------------------------
+                            | Id | Operation    | Table  | Workers |
+                            ----------------------------------------
+                            |  0 | Projection   |        |       1 |
+                            |* 1 | └─Table Scan | trades |       1 |
+                            ----------------------------------------
+
+                              0 - columns: [dateadd('h', -1, timestamp) AS ts, price * quantity AS total_value]
+                              1 - filter: dateadd('h', -1, timestamp) < '2022-01-01T01:00:00'::TIMESTAMP OR price * quantity > 1500
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns("""
                             ts\ttotal_value
                             2022-01-01T00:30:00.000000Z\t1000.0
@@ -2986,6 +3255,8 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .withPlanContaining("filter: 2022-01-01T04:00:00.000000Z<", "Frame forward scan on: trades")
                     .withPlanNotContaining("Interval forward scan")
+                    // BATCH folds constant stride / identity cast into a safe Interval Scan.
+                    .withBatchPlanContaining("Interval Scan", "trades", "intervals: timestamp in [2022-01-01T02:00:00.000001Z, 294247-01-10T02:00:54.775808Z)")
                     .returns(expected);
             assertSqlCursors(reference, computedStride);
             final String castTimestamp = "SELECT * FROM (SELECT dateadd('h', 2, timestamp::TIMESTAMP)" + filter;
@@ -2994,6 +3265,8 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .withPlanContaining("filter: 2022-01-01T04:00:00.000000Z<", "Frame forward scan on: trades")
                     .withPlanNotContaining("Interval forward scan")
+                    // BATCH folds constant stride / identity cast into a safe Interval Scan.
+                    .withBatchPlanContaining("Interval Scan", "trades", "intervals: timestamp in [2022-01-01T02:00:00.000001Z, 294247-01-10T02:00:54.775808Z)")
                     .returns(expected);
             assertSqlCursors(reference, castTimestamp);
         });
@@ -3027,6 +3300,7 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM (SELECT dateadd('h', 1, timestamp) as ts, price FROM trades) WHERE ts NOT IN NULL")
                     .timestamp("ts")
                     .withPlanContaining("filter: not (dateadd('h',1,timestamp) in [null])")
+                    .withBatchPlanContaining("Table Scan", "trades", "filter: dateadd('h', 1, timestamp) NOT IN (null)")
                     .returns("""
                             ts\tprice
                             2022-01-01T13:00:00.000000Z\t100.0
@@ -3072,6 +3346,7 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
             assertQuery(greater)
                     .timestamp("ts")
                     .withPlanContaining("Empty table")
+                    .withBatchPlanContaining("Empty Scan", "trades")
                     .returns("ts\tprice\n");
             assertQuery("SELECT * FROM (SELECT dateadd('d', -1, timestamp) as ts, price FROM trades) WHERE ts < null::timestamp")
                     .timestamp("ts")
@@ -3145,6 +3420,7 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .timestamp("t")
                     .withPlanContaining("filter: dateadd('d',-200000,ts)<")
+                    .withBatchPlanContaining("Table Scan", "tnw", "filter: dateadd('d', -200000, ts) <")
                     .returns(oneRow);
         });
     }
@@ -3201,12 +3477,14 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                     .timestamp("tt")
                     .withPlanContaining("Interval forward scan on: tmu")
                     .withPlanContaining("\"MAX\"")
+                    .withBatchPlanContaining("Interval Scan", "tmu", "+inf)")
                     .returns("tt\tv\n2021-01-01T03:00:00.000000Z\t2\n");
             assertQuery("SELECT tt, v FROM (SELECT dateadd('h', 3, ts) tt, v FROM tmu) WHERE tt < '2020-06-01T00:00:00Z'")
                     .noLeakCheck()
                     .timestamp("tt")
                     .withPlanContaining("Interval forward scan on: tmu")
                     .withPlanContaining("\"MIN\"")
+                    .withBatchPlanContaining("Interval Scan", "tmu", "[-inf,")
                     .returns("tt\tv\n2020-01-01T03:00:00.000000Z\t1\n");
 
             // A stride big enough that the forward dateadd carries a storable micros timestamp past
@@ -3369,6 +3647,7 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .timestamp("t2")
                     .withPlanContaining("294247-01-07T04:00:54.775807Z")
+                    .withBatchPlanContaining("Interval Scan", "tmn", "294247-01-07T04:00:54.775808Z)")
                     .returns("t2\tv\n2021-01-04T00:00:00.000000Z\t2\n");
         });
     }
@@ -3489,6 +3768,20 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                                         Row forward scan
                                         Frame forward scan on: trades
                             """)
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation       | Table  | Workers |
+                            -------------------------------------------
+                            |  0 | Projection      |        |       1 |
+                            |* 1 | └─Interval Scan | trades |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [dateadd('h', -1, timestamp) AS ts, timestamp AS original_ts, price]
+                              1 - intervals: timestamp in [2022-01-01T01:00:00Z, 2022-01-01T02:00:00Z)
+
+                            Note
+                              - output ordered by original_ts
+                            """)
                     .returns("""
                             ts\toriginal_ts\tprice
                             2022-01-01T00:30:00.000000Z\t2022-01-01T01:30:00.000000Z\t150.0
@@ -3523,6 +3816,19 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                                 PageFrame
                                     Row forward scan
                                     Frame forward scan on: trades
+                            """)
+                    .withBatchPlan("""
+                            ----------------------------------------
+                            | Id | Operation    | Table  | Workers |
+                            ----------------------------------------
+                            |  0 | Projection   |        |       1 |
+                            |  1 | └─Table Scan | trades |       1 |
+                            ----------------------------------------
+
+                              0 - columns: [dateadd('h', -1, timestamp) AS ts, timestamp, price]
+
+                            Note
+                              - output ordered by timestamp
                             """)
                     .returns("""
                             ts\ttimestamp\tprice
@@ -3566,6 +3872,17 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                                         Row forward scan
                                         Frame forward scan on: trades
                             """)
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation       | Table  | Workers |
+                            -------------------------------------------
+                            |  0 | Projection      |        |       1 |
+                            |* 1 | └─Interval Scan | trades |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [dateadd('h', -1, timestamp) AS ts, timestamp AS original_ts, price]
+                              1 - intervals: timestamp in [2022-01-01T01:00:00Z, 2022-01-01T02:00:00Z)
+                            """)
                     .returns("""
                             ts\toriginal_ts\tprice
                             2022-01-01T00:00:00.000000Z\t2022-01-01T01:00:00.000000Z\t100.0
@@ -3606,6 +3923,20 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                                     Interval forward scan on: trades
                                       intervals: [("2021-12-31T22:00:00.000000Z","2022-12-31T21:59:59.999999Z")]
                             """)
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation       | Table  | Workers |
+                            -------------------------------------------
+                            |  0 | Projection      |        |       1 |
+                            |* 1 | └─Interval Scan | trades |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [dateadd('h', 2, timestamp) AS ts, price]
+                              1 - intervals: timestamp in [2021-12-31T22:00:00Z, 2022-12-31T22:00:00Z)
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns("""
                             ts\tprice
                             2022-01-01T00:00:00.000000Z\t100.0
@@ -3642,6 +3973,20 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                                     Interval forward scan on: trades
                                       intervals: [("2022-01-01T01:00:00.000000Z","2023-01-01T00:59:59.999999Z")]
                             """)
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation       | Table  | Workers |
+                            -------------------------------------------
+                            |  0 | Projection      |        |       1 |
+                            |* 1 | └─Interval Scan | trades |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [dateadd('h', -1, timestamp) AS ts, price]
+                              1 - intervals: timestamp in [2022-01-01T01:00:00Z, 2023-01-01T01:00:00Z)
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns("""
                             ts\tprice
                             2022-01-01T00:30:00.000000Z\t100.0
@@ -3677,6 +4022,20 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                                     Row forward scan
                                     Interval forward scan on: trades
                                       intervals: [("2022-01-01T01:00:00.000000Z","2023-01-01T00:59:59.999999Z")]
+                            """)
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation       | Table  | Workers |
+                            -------------------------------------------
+                            |  0 | Projection      |        |       1 |
+                            |* 1 | └─Interval Scan | trades |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [dateadd('h', -1, timestamp) AS ts, price]
+                              1 - intervals: timestamp in [2022-01-01T01:00:00Z, 2023-01-01T01:00:00Z)
+
+                            Note
+                              - output ordered by ts
                             """)
                     .returns("""
                             ts\tprice
@@ -3717,6 +4076,20 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                                     Interval forward scan on: trades
                                       intervals: [("2022-01-01T01:00:00.000000Z","2023-01-01T00:59:59.999999Z")]
                             """)
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation       | Table  | Workers |
+                            -------------------------------------------
+                            |  0 | Projection      |        |       1 |
+                            |* 1 | └─Interval Scan | trades |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [dateadd('h', -1, timestamp) AS ts, price]
+                              1 - intervals: timestamp in [2022-01-01T01:00:00Z, 2023-01-01T01:00:00Z)
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns("""
                             ts\tprice
                             2022-01-01T00:30:00.000000Z\t100.0
@@ -3752,6 +4125,20 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                                     Interval forward scan on: trades
                                       intervals: [("2022-01-01T01:00:00.000000Z","2023-01-01T00:59:59.999999Z")]
                             """)
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation       | Table  | Workers |
+                            -------------------------------------------
+                            |  0 | Projection      |        |       1 |
+                            |* 1 | └─Interval Scan | trades |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [dateadd('h', -1, timestamp) AS ts, price]
+                              1 - intervals: timestamp in [2022-01-01T01:00:00Z, 2023-01-01T01:00:00Z)
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns("""
                             ts\tprice
                             2022-01-01T00:30:00.000000Z\t100.0
@@ -3777,6 +4164,21 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
             // The constant part is pushed down, now() part stays as filter
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation       | Table  | Workers |
+                            -------------------------------------------
+                            |  0 | Projection      |        |       1 |
+                            |* 1 | └─Interval Scan | trades |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [dateadd('d', -1, timestamp) AS ts, price]
+                              1 - intervals: dateadd('d', -1, timestamp) > '2022-01-01'::TIMESTAMP AND dateadd('d', -1, timestamp) < now()
+                                  filter: dateadd('d', -1, timestamp) < now()
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Filter filter: ts<now()
                                 VirtualRecord
@@ -3805,6 +4207,21 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
             // Plan should show Filter (not Interval forward scan)
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation       | Table  | Workers |
+                            -------------------------------------------
+                            |  0 | Projection      |        |       1 |
+                            |* 1 | └─Interval Scan | trades |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [dateadd('d', -1, timestamp) AS ts, price]
+                              1 - intervals: dateadd('d', -1, timestamp) BETWEEN dateadd('d', -7, now()) AND now()
+                                  filter: dateadd('d', -1, timestamp) BETWEEN dateadd('d', -7, now()) AND now()
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Filter filter: ts between dateadd('d',-7,now()) and now()
                                 VirtualRecord
@@ -3832,6 +4249,20 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
             // Plan should show Filter (not Interval forward scan)
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------
+                            | Id | Operation    | Table  | Workers |
+                            ----------------------------------------
+                            |  0 | Projection   |        |       1 |
+                            |* 1 | └─Table Scan | trades |       1 |
+                            ----------------------------------------
+
+                              0 - columns: [dateadd('d', -1, timestamp) AS ts, price]
+                              1 - filter: dateadd('d', -1, timestamp) > '2025-01-01'::TIMESTAMP OR dateadd('d', -1, timestamp) < now()
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Filter filter: (2025-01-01T00:00:00.000000Z<ts or ts<now())
                                 VirtualRecord
@@ -3860,6 +4291,21 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
             // Plan should show Filter (not Interval forward scan) because dateadd doesn't use timestamp
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation       | Table  | Workers |
+                            -------------------------------------------
+                            |  0 | Projection      |        |       1 |
+                            |* 1 | └─Interval Scan | trades |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [dateadd('d', -1, timestamp) AS ts, price]
+                              1 - intervals: dateadd('d', -1, timestamp) > dateadd('d', -7, now())
+                                  filter: dateadd('d', -1, timestamp) > dateadd('d', -7, now())
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Filter filter: dateadd('d',-7,now())<ts
                                 VirtualRecord
@@ -3887,6 +4333,24 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
             // Plan should show Filter (not Interval forward scan)
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation        | Table  | Workers |
+                            --------------------------------------------
+                            |  0 | Projection       |        |       1 |
+                            |* 1 | └─Filter         |        |       1 |
+                            |  2 |   └─Projection   |        |       1 |
+                            |  3 |     └─Table Scan | trades |       1 |
+                            --------------------------------------------
+
+                              0 - columns: [ts, price]
+                              1 - filter: ts > dateadd('h', -1, sysdate())
+                              2 - columns: [dateadd('d', -1, timestamp) AS ts, price]
+
+                            Note
+                              - operation 1 computes each value when an operation above it first reads it
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Filter filter: dateadd('h',-1,sysdate())<ts
                                 VirtualRecord
@@ -3914,6 +4378,21 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
             // Plan should show Filter (not Interval forward scan) because now() is rejected
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation       | Table  | Workers |
+                            -------------------------------------------
+                            |  0 | Projection      |        |       1 |
+                            |* 1 | └─Interval Scan | trades |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [dateadd('d', -1, timestamp) AS ts, price]
+                              1 - intervals: dateadd('d', -1, timestamp) > now()
+                                  filter: dateadd('d', -1, timestamp) > now()
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Filter filter: now()<ts
                                 VirtualRecord
@@ -3941,6 +4420,24 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
             // Plan should show Filter (not Interval forward scan) because sysdate() is rejected
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation        | Table  | Workers |
+                            --------------------------------------------
+                            |  0 | Projection       |        |       1 |
+                            |* 1 | └─Filter         |        |       1 |
+                            |  2 |   └─Projection   |        |       1 |
+                            |  3 |     └─Table Scan | trades |       1 |
+                            --------------------------------------------
+
+                              0 - columns: [ts, price]
+                              1 - filter: ts > sysdate()
+                              2 - columns: [dateadd('d', -1, timestamp) AS ts, price]
+
+                            Note
+                              - operation 1 computes each value when an operation above it first reads it
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Filter filter: sysdate()<ts
                                 VirtualRecord
@@ -3968,6 +4465,24 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
             // Plan should show Filter (not Interval forward scan) because systimestamp() is rejected
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation        | Table  | Workers |
+                            --------------------------------------------
+                            |  0 | Projection       |        |       1 |
+                            |* 1 | └─Filter         |        |       1 |
+                            |  2 |   └─Projection   |        |       1 |
+                            |  3 |     └─Table Scan | trades |       1 |
+                            --------------------------------------------
+
+                              0 - columns: [ts, price]
+                              1 - filter: ts > systimestamp()
+                              2 - columns: [dateadd('d', -1, timestamp) AS ts, price]
+
+                            Note
+                              - operation 1 computes each value when an operation above it first reads it
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Filter filter: systimestamp()<ts
                                 VirtualRecord
@@ -3996,6 +4511,8 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                     "WHERE tt > alloc_ts('2020-05-31T23:00:00.000000Z'::timestamp)")
                     .timestamp("tt")
                     .withPlanContaining("Frame forward scan on: trades")
+                    // BATCH evaluates runtime-constant / scalar-subquery bounds via a runtime Interval Scan.
+                    .withBatchPlanContaining("Interval Scan", "trades", "intervals: dateadd('h', -1, timestamp) > alloc_ts(", "filter: dateadd('h', -1, timestamp) > alloc_ts(")
                     .returns("""
                             tt\tprice
                             2020-05-31T23:30:00.000000Z\t150.0
@@ -4048,6 +4565,8 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                     .timestamp("shifted")
                     .withPlanContaining("Filter filter: shifted [thread-safe] >= cursor", "Frame forward scan on: trades")
                     .withPlanNotContaining("Interval forward scan on: trades")
+                    // BATCH evaluates runtime-constant / scalar-subquery bounds via a runtime Interval Scan.
+                    .withBatchPlanContaining("Interval Scan", "trades", "intervals: dateadd('h', -1, ts) >= (subquery #1)", "filter: dateadd('h', -1, ts) >= (subquery #1)")
                     .returns("""
                             shifted\tdoubled
                             2024-01-02T00:00:00.000000Z\t40.0
@@ -4093,6 +4612,20 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                                     Interval forward scan on: trades
                                       intervals: [("2022-01-01T00:00:30.000000Z","2022-01-01T00:00:59.999999Z")]
                             """)
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation       | Table  | Workers |
+                            -------------------------------------------
+                            |  0 | Projection      |        |       1 |
+                            |* 1 | └─Interval Scan | trades |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [dateadd('s', -30, timestamp) AS ts, price]
+                              1 - intervals: timestamp in [2022-01-01T00:00:30Z, 2022-01-01T00:01:00Z)
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns("""
                             ts\tprice
                             2022-01-01T00:00:00.000000Z\t100.0
@@ -4121,6 +4654,7 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM (SELECT dateadd('d', -1, timestamp) as ts, price FROM trades) WHERE ts != ts")
                     .timestamp("ts")
                     .withPlanContaining("Empty table")
+                    .withBatchPlanContaining("Empty Scan", "trades")
                     .returns("ts\tprice\n");
             // The <> spelling parses to the same node.
             assertQuery("SELECT * FROM (SELECT dateadd('d', -1, timestamp) as ts, price FROM trades) WHERE ts <> ts")
@@ -4258,6 +4792,26 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                                                     Row forward scan
                                                     Frame forward scan on: trades
                             """)
+                    .withBatchPlan("""
+                            -------------------------------------------------
+                            | Id | Operation             | Table  | Workers |
+                            -------------------------------------------------
+                            |  0 | Projection            |        |       1 |
+                            |* 1 | └─Filter              |        |       1 |
+                            |  2 |   └─Limit             |        |       1 |
+                            |  3 |     └─Stream Group By |        |       1 |
+                            |  4 |       └─Table Scan    | trades |       1 |
+                            -------------------------------------------------
+
+                              0 - columns: [dateadd('s', 1, ts) AS x, sym]
+                              1 - filter: dateadd('s', 1, ts) < '2024-01-01T00:00:25'::TIMESTAMP
+                              2 - limit: 100
+                              3 - keys: [ts, sym]
+                                  values: []
+
+                            Note
+                              - output ordered by x
+                            """)
                     .returns("""
                             x\tsym
                             2024-01-01T00:00:01.000000Z\tS1
@@ -4279,6 +4833,8 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .withPlanOf(innerJoinSpelling)
                     .withPlanContaining("Interval forward scan on: marks")
+                    .withBatchPlanOf(innerJoinSpelling)
+                    .withBatchPlanContaining("Interval Scan", "marks")
                     .returns("""
                             x\tsym
                             2024-01-01T00:01:01.000000Z\tS1
@@ -4332,6 +4888,21 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                                                 Interval forward scan on: marks
                                                   intervals: [("MIN","2024-01-01T00:01:28.999999Z")]
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation           | Table  | Workers |
+                            -----------------------------------------------
+                            |  0 | Projection          |        |       1 |
+                            |* 1 | └─Hash Join         |        |       1 |
+                            |  2 |   ├─Table Scan      | trades |       1 |
+                            |  3 |   └─Hash Build      |        |       1 |
+                            |* 4 |     └─Interval Scan | marks  |       1 |
+                            -----------------------------------------------
+
+                              0 - columns: [dateadd('s', 1, m.ts) AS x, t.sym]
+                              1 - condition: t.sym = m.sym
+                              4 - intervals: ts in [-inf, 2024-01-01T00:01:29Z)
+                            """)
                     .returns("""
                             x\tsym
                             2024-01-01T00:01:01.000000Z\tS1
@@ -4384,6 +4955,8 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                                                     Interval forward scan on: t2
                                                       intervals: [("2024-01-01T01:00:00.000001Z","MAX")]
                             """)
+                    .withBatchPlanOf(unionOfInnerJoin)
+                    .withBatchPlanContaining("Interval Scan", "t2")
                     .returns("""
                             x\tid
                             2024-01-01T03:00:00.000000Z\t3
@@ -4419,6 +4992,25 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                                                     Row forward scan
                                                     Frame forward scan on: t2
                             """)
+                    .withBatchPlan("""
+                            ---------------------------------------------------------
+                            | Id | Operation                      | Table | Workers |
+                            ---------------------------------------------------------
+                            |  0 | Projection                     |       |       1 |
+                            |  1 | └─Union All                    |       |       1 |
+                            |* 2 |   ├─Interval Scan              | t1    |       1 |
+                            |  3 |   └─Projection                 |       |       1 |
+                            |* 4 |     └─Filter                   |       |       1 |
+                            |  5 |       └─Asof Join Frame Lookup |       |       1 |
+                            |  6 |         ├─Table Scan           | t1    |       1 |
+                            |  7 |         └─Table Scan           | t2    |       1 |
+                            ---------------------------------------------------------
+
+                              0 - columns: [dateadd('h', 1, ts) AS x, id]
+                              2 - intervals: ts in [2024-01-01T00:00:00.000001Z, +inf)
+                              3 - columns: [t1.id, t2.ts2 AS ts]
+                              4 - filter: dateadd('h', 1, t2.ts2) > '2024-01-01T01:00:00'::TIMESTAMP
+                            """)
                     .returns("""
                             x\tid
                             2024-01-01T02:00:00.000000Z\t2
@@ -4444,6 +5036,8 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                     .expectSize()
                     .withPlanOf(nestedInnerJoin)
                     .withPlanContaining("Interval forward scan on: t2")
+                    .withBatchPlanOf(nestedInnerJoin)
+                    .withBatchPlanContaining("Interval Scan", "t2")
                     .returns("""
                             id\tx
                             3\t2024-01-01T03:30:00.000000Z
@@ -4481,6 +5075,23 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: trades
+                            """)
+                    .withBatchPlan("""
+                            ----------------------------------------------
+                            | Id | Operation          | Table  | Workers |
+                            ----------------------------------------------
+                            |  0 | Sort               |        |       1 |
+                            |  1 | └─Projection       |        |       1 |
+                            |* 2 |   └─Filter         |        |       1 |
+                            |  3 |     └─Group By     |        |       1 |
+                            |  4 |       └─Table Scan | trades |       1 |
+                            ----------------------------------------------
+
+                              0 - keys: [sym]
+                              1 - columns: [dateadd('s', 1, ts) AS x, sym]
+                              2 - filter: dateadd('s', 1, ts) < '2024-01-01T00:03:05'::TIMESTAMP
+                              3 - keys: [sym]
+                                  values: [max(ts) AS ts]
                             """)
                     .returns("""
                             x\tsym
@@ -4539,6 +5150,23 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                                                 Row forward scan
                                                 Frame forward scan on: trades
                             """)
+                    .withBatchPlan("""
+                            ----------------------------------------------
+                            | Id | Operation          | Table  | Workers |
+                            ----------------------------------------------
+                            |  0 | Sort               |        |       1 |
+                            |  1 | └─Projection       |        |       1 |
+                            |* 2 |   └─Filter         |        |       1 |
+                            |  3 |     └─Group By     |        |       1 |
+                            |  4 |       └─Table Scan | trades |       1 |
+                            ----------------------------------------------
+
+                              0 - keys: [sym]
+                              1 - columns: [dateadd('s', 1, ts) AS x, sym]
+                              2 - filter: dateadd('s', 1, ts) BETWEEN '2024-01-01T00:02:55'::TIMESTAMP AND '2024-01-01T00:03:15'::TIMESTAMP
+                              3 - keys: [sym]
+                                  values: [max(ts) AS ts]
+                            """)
                     .returns("""
                             x\tsym
                             2024-01-01T00:03:01.000000Z\tS1
@@ -4569,6 +5197,25 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                                                     Row forward scan
                                                     Frame forward scan on: trades
                             """)
+                    .withBatchPlan("""
+                            ------------------------------------------------
+                            | Id | Operation            | Table  | Workers |
+                            ------------------------------------------------
+                            |  0 | Sort                 |        |       1 |
+                            |  1 | └─Projection         |        |       1 |
+                            |  2 |   └─Projection       |        |       1 |
+                            |* 3 |     └─Filter         |        |       1 |
+                            |  4 |       └─Group By     |        |       1 |
+                            |  5 |         └─Table Scan | trades |       1 |
+                            ------------------------------------------------
+
+                              0 - keys: [sym]
+                              1 - columns: [dateadd('s', 1, ts) AS x, sym]
+                              2 - columns: [dateadd('m', 1, ts) AS ts, sym]
+                              3 - filter: dateadd('s', 1, dateadd('m', 1, ts)) < '2024-01-01T00:04:05'::TIMESTAMP
+                              4 - keys: [sym]
+                                  values: [max(ts) AS ts]
+                            """)
                     .returns("""
                             x\tsym
                             2024-01-01T00:03:51.000000Z\tS0
@@ -4594,6 +5241,23 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                                             Frame forward scan on: trades
                             """)
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation         | Table  | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection        |        |       1 |
+                            |  1 | └─Stream Group By |        |       1 |
+                            |* 2 |   └─Table Scan    | trades |       1 |
+                            ---------------------------------------------
+
+                              0 - columns: [dateadd('s', 1, ts) AS x, c]
+                              1 - keys: [timestamp_floor_utc('1m', ts, null, '00:00', null) AS ts]
+                                  values: [count() AS c]
+                              2 - filter: dateadd('s', 1, timestamp_floor_utc('1m', ts, null, '00:00', null)) < '2024-01-01T00:01:30'::TIMESTAMP
+
+                            Note
+                              - output ordered by x
+                            """)
                     .returns("""
                             x\tc
                             2024-01-01T00:00:01.000000Z\t6
@@ -4626,6 +5290,23 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                                         Row forward scan
                                         Interval forward scan on: trades
                                           intervals: [("MIN","2024-01-01T00:00:23.999999Z")]
+                            """)
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation         | Table  | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection        |        |       1 |
+                            |  1 | └─Stream Group By |        |       1 |
+                            |* 2 |   └─Interval Scan | trades |       1 |
+                            ---------------------------------------------
+
+                              0 - columns: [dateadd('s', 1, ts) AS x, sym]
+                              1 - keys: [ts, sym]
+                                  values: []
+                              2 - intervals: ts in [-inf, 2024-01-01T00:00:24Z)
+
+                            Note
+                              - output ordered by x
                             """)
                     .returns("""
                             x\tsym
@@ -4666,6 +5347,17 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: trades
                             """)
+                    .withBatchPlan("""
+                            ----------------------------------------
+                            | Id | Operation    | Table  | Workers |
+                            ----------------------------------------
+                            |  0 | Projection   |        |       1 |
+                            |* 1 | └─Table Scan | trades |       1 |
+                            ----------------------------------------
+
+                              0 - columns: [dateadd('s', 1, ts2) AS x, sym]
+                              1 - filter: dateadd('s', 1, ts2) < '2024-01-01T00:00:25'::TIMESTAMP
+                            """)
                     .returns("""
                             x\tsym
                             2024-01-01T00:00:21.000000Z\tS0
@@ -4696,6 +5388,20 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                                         Row forward scan
                                         Frame forward scan on: ticks
                             """)
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |* 1 | └─Table Scan | ticks |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [dateadd('s', 1, ts_recv) AS x]
+                              1 - filter: dateadd('s', 1, ts_recv) < '2024-01-01T00:00:25'::TIMESTAMP
+
+                            Note
+                              - output ordered by x
+                            """)
                     .returns("""
                             x
                             2024-01-01T00:00:06.000000Z
@@ -4715,6 +5421,19 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: trades
+                            """)
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation      | Table  | Workers |
+                            ------------------------------------------
+                            |  0 | Projection     |        |       1 |
+                            |  1 | └─Projection   |        |       1 |
+                            |* 2 |   └─Table Scan | trades |       1 |
+                            ------------------------------------------
+
+                              0 - columns: [dateadd('s', 1, ts) AS x, sym]
+                              1 - columns: [timestamp_floor('m', ts) AS ts, sym]
+                              2 - filter: dateadd('s', 1, timestamp_floor('m', ts)) < '2024-01-01T00:01:00'::TIMESTAMP
                             """)
                     .returns("""
                             x\tsym
@@ -4751,6 +5470,26 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: trades
+                            """)
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation           | Table  | Workers |
+                            -----------------------------------------------
+                            |  0 | Projection          |        |       1 |
+                            |  1 | └─Union All         |        |       1 |
+                            |  2 |   ├─Projection      |        |       1 |
+                            |* 3 |   │ └─Interval Scan | trades |       1 |
+                            |  4 |   └─Projection      |        |       1 |
+                            |  5 |     └─Projection    |        |       1 |
+                            |* 6 |       └─Table Scan  | trades |       1 |
+                            -----------------------------------------------
+
+                              0 - columns: [dateadd('s', 1, ts) AS x, sym]
+                              2 - columns: [ts, sym::SYMBOL]
+                              3 - intervals: ts in [-inf, 2024-01-01T00:00:24Z)
+                              4 - columns: [ts, sym::SYMBOL]
+                              5 - columns: [ts2 AS ts, sym]
+                              6 - filter: dateadd('s', 1, ts2) < '2024-01-01T00:00:25'::TIMESTAMP
                             """)
                     .returns("""
                             x\tsym
@@ -4790,6 +5529,19 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                                           filter: dateadd('s',1,ts2)<2024-01-01T00:01:30.000000Z
                                         Frame forward scan on: tr
                             """)
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |* 1 | └─Frame Scan | tr    |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [dateadd('s', 1, ts2) AS x, sym, v]
+                              1 - key filter: sym = 'S1'
+                                  filter: dateadd('s', 1, ts2) < '2024-01-01T00:01:30'::TIMESTAMP
+                                  selectivity: at least 2 of 6 sampled rows, threshold 1/4
+                            """)
                     .returns("""
                             x\tsym\tv
                             2024-01-01T00:01:01.000000Z\tS1\t1
@@ -4812,6 +5564,19 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                                               symbolFilter: sym='S1'
                                               filter: dateadd('s',1,ts2)<2024-01-01T00:01:30.000000Z
                                         Frame forward scan on: tr
+                            """)
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |* 1 | └─Frame Scan | tr    |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [dateadd('s', 1, ts2) AS x, sym, v]
+                              1 - key filter: sym IN ('S1', 'S2')
+                                  filter: dateadd('s', 1, ts2) < '2024-01-01T00:01:30'::TIMESTAMP
+                                  selectivity: at least 2 of 6 sampled rows, threshold 1/20
                             """)
                     .returns("""
                             x\tsym\tv
@@ -4837,6 +5602,19 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                                               filter: sym=3 and dateadd('s',1,ts2)<2024-01-01T00:01:30.000000Z
                                         Frame forward scan on: tr
                             """)
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |* 1 | └─Frame Scan | tr    |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [dateadd('s', 1, ts2) AS x, sym, v]
+                              1 - key filter: sym != 'S1'
+                                  filter: dateadd('s', 1, ts2) < '2024-01-01T00:01:30'::TIMESTAMP
+                                  selectivity: at least 2 of 6 sampled rows, threshold 1/20
+                            """)
                     .returns("""
                             x\tsym\tv
                             2024-01-01T00:01:11.000000Z\tS2\t2
@@ -4856,6 +5634,22 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                                       symbolFilter: sym='S1'
                                       filter: dateadd('s',1,ts2)<2024-01-01T00:01:30.000000Z
                                     Frame forward scan on: tr
+                            """)
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |* 1 | └─Frame Scan | tr    |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [dateadd('s', 1, ts2) AS x, sym, v]
+                              1 - key filter: sym = 'S1'
+                                  filter: dateadd('s', 1, ts2) < '2024-01-01T00:01:30'::TIMESTAMP
+                                  selectivity: at least 2 of 6 sampled rows, threshold 1/4
+
+                            Note
+                              - output ordered by x
                             """)
                     .returns("""
                             x\tsym\tv
@@ -4990,6 +5784,20 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                                     Interval forward scan on: trades
                                       intervals: [("2022-01-02T00:00:00.000000Z","2022-01-02T23:59:59.999999Z")]
                             """)
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation       | Table  | Workers |
+                            -------------------------------------------
+                            |  0 | Projection      |        |       1 |
+                            |* 1 | └─Interval Scan | trades |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [dateadd('d', -1, timestamp) AS ts, price]
+                              1 - intervals: timestamp in [2022-01-02, 2022-01-03)
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns("""
                             ts\tprice
                             2022-01-01T12:00:00.000000Z\t150.0
@@ -5015,6 +5823,8 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .withPlanContaining("Filter filter: ts [thread-safe] >= cursor", "Frame forward scan on: trades")
                     .withPlanNotContaining("Interval forward scan on: trades")
+                    .withBatchPlanContaining("Filter", "Table Scan", "trades", "filter: ts >= (subquery #1)")
+                    .withBatchPlanNotContaining("Interval Scan")
                     .returns("""
                             ts\tdoubled
                             2024-01-01T00:00:00.000000Z\t20.0
@@ -5049,6 +5859,20 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                                     Row forward scan
                                     Interval forward scan on: trades
                                       intervals: [("2022-01-08T00:00:00.000000Z","2022-01-14T23:59:59.999999Z")]
+                            """)
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation       | Table  | Workers |
+                            -------------------------------------------
+                            |  0 | Projection      |        |       1 |
+                            |* 1 | └─Interval Scan | trades |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [dateadd('w', -1, timestamp) AS ts, price]
+                              1 - intervals: timestamp in [2022-01-08, 2022-01-15)
+
+                            Note
+                              - output ordered by ts
                             """)
                     .returns("""
                             ts\tprice
@@ -5247,6 +6071,18 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                                         Interval forward scan on: trades
                                           intervals: [("2023-01-01T00:00:00.000000Z","2024-01-03T23:59:59.999999Z")]
                             """)
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation       | Table  | Workers |
+                            -------------------------------------------
+                            |  0 | Projection      |        |       1 |
+                            |* 1 | └─Interval Scan | trades |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [dateadd('y', -1, timestamp) AS ts, price]
+                              1 - intervals: timestamp in [2023-01-01, 2024-01-04)
+                                  filter: dateadd('y', -1, timestamp) IN ('2022')
+                            """)
                     .returns("""
                             ts\tprice
                             2022-06-15T12:00:00.000000Z\t100.0
@@ -5284,6 +6120,18 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                                         Row forward scan
                                         Interval forward scan on: y
                                           intervals: [("2025-02-28T00:00:00.000000Z","MAX")]
+                            """)
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |* 1 | └─Interval Scan | y     |       1 |
+                            ------------------------------------------
+
+                              0 - columns: [dateadd('y', -1, ts) AS tt]
+                              1 - intervals: ts in [2025-02-28, +inf)
+                                  filter: dateadd('y', -1, ts) >= '2024-02-29T00:00:00.000000Z'::TIMESTAMP
                             """)
                     .returns("""
                             tt
@@ -5325,6 +6173,27 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                                     Row forward scan
                                     Interval forward scan on: trades
                                       intervals: [("2024-01-02T00:00:00.000000Z","MAX")]
+                            """)
+                    .withBatchPlan("""
+                            ------------------------------------------------
+                            | Id | Operation            | Table  | Workers |
+                            ------------------------------------------------
+                            |  0 | Projection           |        |       1 |
+                            |* 1 | └─Interval Scan      | trades |       1 |
+                            |  2 |   └─Subquery #1      |        |       1 |
+                            |  3 |     └─Group By       |        |       1 |
+                            |  4 |       └─Limit        |        |       1 |
+                            |  5 |         └─Table Scan | bounds |       1 |
+                            ------------------------------------------------
+
+                              0 - columns: [ts, price * 2 AS doubled]
+                              1 - intervals: ts >= (subquery #1)
+                              3 - values: [max(ts)]
+                              4 - limit: 1
+                              5 - order: ts desc
+
+                            Note
+                              - output ordered by ts
                             """)
                     .returns(expected);
 
@@ -5405,6 +6274,7 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                 .timestamp("x")
                 .expectSize()
                 .withPlanContaining("Encode sort light", "keys: [x]")
+                .withBatchPlanContaining("Sort", "keys: [x]")
                 .returns(expectedOrdered);
     }
 
@@ -5431,7 +6301,7 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                 .timestamp("x")
                 .sizeMayVary()
                 .supportsRandomAccess(isRandomAccess);
-        (isSorted ? ordered.withPlanContaining("keys: [x]") : ordered.withPlanNotContaining("sort", "Sort")).returns(expectedHead);
+        (isSorted ? ordered.withPlanContaining("keys: [x]").withBatchPlanContaining("keys: [x]") : ordered.withPlanNotContaining("sort", "Sort").withBatchPlanNotContaining("Sort", "Top K")).returns(expectedHead);
         // SAMPLE BY rejects the unordered rows...
         assertExceptionNoLeakCheck(
                 "SELECT x, count() FROM (SELECT dateadd('s', 1, ts) x FROM (" + subQuery + ")) SAMPLE BY 10m",

@@ -52,6 +52,7 @@ import io.questdb.griffin.plan.logical.SampleByPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.SetOperationKind;
 import io.questdb.griffin.plan.logical.SetOperationPlan;
+import io.questdb.griffin.plan.logical.SharedReadPlan;
 import io.questdb.griffin.plan.logical.SortPlan;
 import io.questdb.griffin.plan.logical.SourceReadPlan;
 import io.questdb.griffin.plan.logical.TreeWalk;
@@ -62,6 +63,7 @@ import io.questdb.std.IntList;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjIntHashMap;
 import io.questdb.std.ObjList;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * The columns a plan reads, collected from the root's output down to the scans: a node keeps the output columns its
@@ -75,6 +77,7 @@ import io.questdb.std.ObjList;
 final class ColumnReads implements Mutable {
     private final ObjIntHashMap<SetOperationPlan> unionAllChain = new ObjIntHashMap<>();
     private final ObjList<SetOperationPlan> unionAllStack = new ObjList<>();
+    private boolean hasSharedRead;
     private IntHashSet readColumnIds;
     private final ExpressionVisitor expressionReads = expression -> {
         if (expression instanceof ColumnExpression column) {
@@ -170,7 +173,19 @@ final class ColumnReads implements Mutable {
             case ScanPlan _, FunctionSourcePlan _, DomainReadPlan _, LimitPlan _ -> {
             }
             // A source read reads every column it pairs: a decorrelation domain groups by all of them.
-            case SourceReadPlan read -> readColumnIds.addAll(read.getTargetColumnIds());
+            case SourceReadPlan read -> {
+                hasSharedRead = true;
+                readColumnIds.addAll(read.getTargetColumnIds());
+            }
+            case SharedReadPlan read -> {
+                hasSharedRead = true;
+                final OutputSchema output = read.getOutput();
+                for (int i = 0, n = output.getColumnCount(); i < n; i++) {
+                    if (readColumnIds.contains(output.getColumnId(i))) {
+                        readColumnIds.add(read.getTargetColumnIds().getQuick(i));
+                    }
+                }
+            }
             case SampleByPlan sample -> sample.visitReads(planReads);
             // The keys define the groups. A count reads no column: the rows it counts are those of its input, whatever
             // the input computes.
@@ -183,7 +198,7 @@ final class ColumnReads implements Mutable {
                         if (readColumnIds.contains(window.getFunctionColumnIds().getQuick(i))) {
                             final FunctionExpression function = window.getFunctions().getQuick(i);
                             if ((function.getFunctionFlags() & BoundExpression.DESIGNATED_TIMESTAMP) != 0
-                                    || WindowPlan.readsDesignatedTimestamp(function)) {
+                                    || WindowPlan.readsDesignatedTimestamp(function, window.getSpecs().getQuick(i))) {
                                 readColumnIds.add(timestampId);
                                 break;
                             }
@@ -194,11 +209,7 @@ final class ColumnReads implements Mutable {
             case JoinPlan join -> {
                 final ObjList<JoinInput> steps = LogicalPlans.orderedSteps(join);
                 for (int i = 0, n = steps.size(); i < n; i++) {
-                    final JoinInput step = steps.getQuick(i);
-                    if (step.getJoinType().isTemporal()) {
-                        readColumnIds.add(temporalMasterTimestampId(steps.getQuick(0).getInput()));
-                        readColumnIds.add(step.getInput().getOutput().getTimestampColumnId());
-                    }
+                    collectTimestampReads(steps, i);
                 }
                 if (join.hasDependentStep()) {
                     // Decorrelation rewrites the join and may re-read an input whole as a shared source.
@@ -263,6 +274,24 @@ final class ColumnReads implements Mutable {
     }
 
     /**
+     * Adds the columns the expression reads, none for null.
+     */
+    void collectReads(@Nullable BoundExpression expression) {
+        if (expression != null) {
+            expression.walk(expressionReads);
+        }
+    }
+
+    /**
+     * Adds the columns that the step at {@code position} of the ordered steps of a join reads of the rows of the steps
+     * before it and of its own input.
+     */
+    void collectStepReads(ObjList<JoinInput> steps, int position) {
+        collectTimestampReads(steps, position);
+        steps.getQuick(position).visitReads(planReads);
+    }
+
+    /**
      * True when the read set holds the column.
      */
     boolean isRead(int columnId) {
@@ -289,7 +318,13 @@ final class ColumnReads implements Mutable {
      */
     void ofPlan(LogicalPlan root, IntHashSet readColumnIds) {
         of(root, readColumnIds);
-        root.walkTopDown(inputReads);
+        int readCount;
+        do {
+            // a walk may leave a shared plan before it reaches a read of the plan, which adds to its reads
+            hasSharedRead = false;
+            readCount = readColumnIds.size();
+            root.walkTopDown(inputReads);
+        } while (hasSharedRead && readColumnIds.size() > readCount);
         clear();
     }
 
@@ -366,6 +401,18 @@ final class ColumnReads implements Mutable {
             }
         }
         return count;
+    }
+
+    /**
+     * Adds the designated timestamps that a time series step at {@code position} of the ordered steps of a join binds
+     * its rows by.
+     */
+    private void collectTimestampReads(ObjList<JoinInput> steps, int position) {
+        final JoinInput step = steps.getQuick(position);
+        if (step.getJoinType().isTemporal()) {
+            readColumnIds.add(temporalMasterTimestampId(steps.getQuick(0).getInput()));
+            readColumnIds.add(step.getInput().getOutput().getTimestampColumnId());
+        }
     }
 
     private void readAllColumns(OutputSchema output) {

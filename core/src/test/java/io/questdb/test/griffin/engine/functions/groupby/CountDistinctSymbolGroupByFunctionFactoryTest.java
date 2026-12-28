@@ -36,6 +36,7 @@ public class CountDistinctSymbolGroupByFunctionFactoryTest extends AbstractCairo
                 .ddl("CREATE TABLE x AS (SELECT x % 2 d, CASE x % 3 WHEN 0 THEN 'b' WHEN 1 THEN 'a' END str FROM long_sequence(9))")
                 .expectSize()
                 .withPlanContaining("count_distinct(str::symbol::string)")
+                .withBatchPlanContaining("count_distinct(str::SYMBOL::STRING)")
                 .returns("""
                         d\tc
                         0\t2
@@ -51,6 +52,7 @@ public class CountDistinctSymbolGroupByFunctionFactoryTest extends AbstractCairo
                 .ddl("CREATE TABLE x AS (SELECT x % 2 d, CASE x % 3 WHEN 0 THEN '0x02'::LONG256 WHEN 1 THEN '0x01'::LONG256 END l FROM long_sequence(9))")
                 .expectSize()
                 .withPlanContaining("count_distinct(l::symbol::string)")
+                .withBatchPlanContaining("count_distinct(l::SYMBOL::STRING)")
                 .returns("""
                         d\tc
                         0\t2
@@ -64,6 +66,7 @@ public class CountDistinctSymbolGroupByFunctionFactoryTest extends AbstractCairo
         assertQuery("SELECT x % 1 k, count_distinct(rnd_symbol('a', 'a', 'b')::STRING) c FROM long_sequence(100)")
                 .expectSize()
                 .withPlanContaining("count_distinct(rnd_symbol")
+                .withBatchPlanContaining("count_distinct(rnd_symbol('a', 'a', 'b')::STRING)")
                 .returns("""
                         k\tc
                         0\t2
@@ -76,6 +79,7 @@ public class CountDistinctSymbolGroupByFunctionFactoryTest extends AbstractCairo
                 .ddl("CREATE TABLE x AS (SELECT x % 2 d, (CASE x % 3 WHEN 0 THEN 'b' WHEN 1 THEN 'a' END)::SYMBOL s FROM long_sequence(9))")
                 .expectSize()
                 .withPlanContaining("count_distinct(s)")
+                .withBatchPlanContaining("count_distinct(s) AS c")
                 .returns("""
                         d\tc
                         0\t2

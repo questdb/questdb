@@ -576,7 +576,10 @@ public class O3ParquetStaleReaderTest extends AbstractCairoTest {
 
             final long nameTxn = getParquetPartitionNameTxn("pt");
             final String query = "SELECT s, v, ts FROM pt WHERE s = 'a' AND ts IN '2024-01-01'";
-            assertQuery(query).noLeakCheck().assertsPlanContaining("Index forward scan on: s");
+            assertQuery(query)
+                    .noLeakCheck()
+                    .withBatchPlanContaining("Frame Scan", "filter: s = 'a'", "intervals: ts in [2024-01-01, 2024-01-02)")
+                    .assertsPlanContaining("Index forward scan on: s");
             try (RecordCursorFactory factory = select(query)) {
                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                     execute("INSERT INTO pt VALUES ('a', 101, '2024-01-01T04:30:00.000000Z')");
@@ -1160,6 +1163,7 @@ public class O3ParquetStaleReaderTest extends AbstractCairoTest {
                         .expectSize()
                         .timestamp("ts")
                         .withPlanContaining("CoveringIndex on: s with: ts, d, vc")
+                        .withBatchPlanContaining("Index Scan", "covering index: s")
                         .returns("""
                                 ts\ts\td\tvc
                                 2024-01-01T00:30:00.000000Z\tx\t101.5\tvc101
@@ -3114,6 +3118,7 @@ public class O3ParquetStaleReaderTest extends AbstractCairoTest {
                                 .noRandomAccess()
                                 .expectSize()
                                 .withPlanContaining("CoveringIndex on: s")
+                                .withBatchPlanContaining("Index Scan", "covering index: s")
                                 .returns(expectedStaleIndexQueryResult(0, false, SYM_ATTACHED_ROWS, SYM_MERGE_ROWS));
                     }
                 }
@@ -4155,6 +4160,7 @@ public class O3ParquetStaleReaderTest extends AbstractCairoTest {
                                 .noRandomAccess()
                                 .expectSize()
                                 .withPlanContaining("CoveringIndex on: s2")
+                                .withBatchPlanContaining("Index Scan", "covering index: s2")
                                 .returns(expectedStaleIndexQueryResult(0, false, SYM_ATTACHED_ROWS).replace("s\tv\tts", "s2\tv\tts"));
                     }
                     engine.releaseInactive();
@@ -4249,6 +4255,7 @@ public class O3ParquetStaleReaderTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .timestamp("ts")
                     .withPlanContaining("Index forward scan on: t")
+                    .withBatchPlanContaining("Frame Scan", "filter: t = 'a'")
                     .returns(symRowsText(false, row -> "a".equals(row.s), SYM_ROW_BY_TS, SYM_ATTACHED_ROWS, SYM_ATTACH_TARGET_ROWS).replace("s\tv\tts", "t\tv\tts"));
             assertIndexMatchesFullScan("t");
         });
@@ -4866,6 +4873,9 @@ public class O3ParquetStaleReaderTest extends AbstractCairoTest {
                                 .inferRandomAccess()
                                 .sizeMayVary()
                                 .withPlanContaining(indexDefinition.contains("INCLUDE") ? "CoveringIndex on: s" : "Index forward scan on: s")
+                                .withBatchPlanContaining(indexDefinition.contains("INCLUDE")
+                                        ? new String[]{"Index Scan", "covering index: s"}
+                                        : new String[]{"Frame Scan", "filter: s = 'a'"})
                                 .returns(expectedStaleIndexQueryResult(0, isNanos, SYM_BASE_ROWS, SYM_APPEND_ROWS));
                         assertQuery(STALE_INDEX_QUERIES[5])
                                 .noLeakCheck()
@@ -4873,6 +4883,9 @@ public class O3ParquetStaleReaderTest extends AbstractCairoTest {
                                 .inferRandomAccess()
                                 .sizeMayVary()
                                 .withPlanContaining(indexDefinition.contains("INCLUDE") ? "CoveringIndex on: s" : "Index backward scan on: s")
+                                .withBatchPlanContaining(indexDefinition.contains("INCLUDE")
+                                        ? new String[]{"Index Scan", "covering index: s", "order: ts desc"}
+                                        : new String[]{"Frame Scan", "filter: s = 'a'", "order: ts desc"})
                                 .returns(expectedStaleIndexQueryResult(5, isNanos, SYM_BASE_ROWS, SYM_APPEND_ROWS));
                     }
                 }
@@ -5546,6 +5559,7 @@ public class O3ParquetStaleReaderTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("CoveringIndex on: t")
+                    .withBatchPlanContaining("Index Scan", "covering index: t")
                     .returns(expected.toString());
         } catch (AssertionError e) {
             throw new AssertionError(context, e);
@@ -6432,6 +6446,7 @@ public class O3ParquetStaleReaderTest extends AbstractCairoTest {
                                         """);
                         assertQuery("SELECT v, ts, s FROM pt WHERE s = 'x'")
                                 .noLeakCheck()
+                                .withBatchPlanContaining("Index Scan", "keys: s = 'x'")
                                 .assertsPlanContaining("Index forward scan on: s");
                         assertColumnTopShapeQueriesMatchTwin(context);
                         assertQueriesMatchTwin("pt", context, COLUMN_TOP_SHAPE_COVERED_QUERIES);
@@ -6706,6 +6721,7 @@ public class O3ParquetStaleReaderTest extends AbstractCairoTest {
                 .returns(COLUMN_TOP_SHAPE_P1_NULL_ROWS);
         assertQuery("SELECT v, ts, s FROM " + table + " WHERE s = 'x'")
                 .noLeakCheck()
+                .withBatchPlanContaining("Index Scan", "keys: s = 'x'")
                 .assertsPlanContaining("Index forward scan on: s");
         assertQueriesMatchTwin(table, context, LEGACY_ABSENT_NATIVE_QUERIES);
     }

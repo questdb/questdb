@@ -59,6 +59,7 @@ import io.questdb.std.str.DirectUtf8String;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.Utf8Sequence;
+import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
 import java.util.Arrays;
@@ -68,6 +69,8 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
      * Metadata explicitly requires conservative adaptive rejection without cursor traversal.
      */
     public static final long ESTIMATE_REJECT = -1;
+    // Stands for where a block is that cannot be there.
+    private static final long DAMAGED_BLOCK = -1;
     private static final long ORDINALS_UNRANKED = Long.MIN_VALUE;
     // Number of consecutive values decoded per FSST decompressBlock0 call.
     // The block as a whole is symbol-table-trained once (imported on first
@@ -78,7 +81,7 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
     // 4 * totalCompressed, which on a multi-GiB sealed block ran the
     // process out of RSS budget before a single value could be served.
     private static final int FSST_DECODE_CHUNK_SIZE = 256;
-    private static final String INDEX_CORRUPT = "posting index is corrupt";
+    protected static final String INDEX_CORRUPT = "posting index is corrupt";
     private static final Log LOG = LogFactory.getLog(AbstractPostingIndexReader.class);
     private static final ThreadLocal<FrozenBaseOrdinalObserver> TEST_FROZEN_BASE_ORDINAL_OBSERVER = new ThreadLocal<>();
     protected final PostingIndexChainEntry.Snapshot entryScratch = new PostingIndexChainEntry.Snapshot();
@@ -108,6 +111,7 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
     protected final MemoryMR valueMem = Vm.getCMRInstance();
     protected long columnTop;
     protected int coverCount;
+    protected boolean hasVarCoverColumns;
     protected boolean[] coveredAvailable;
     // Highest row id the picked chain entry's index data covers
     // (V2_ENTRY_OFFSET_MAX_VALUE). Cursor reads must not surface row ids
@@ -172,6 +176,8 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
         keyCount = 0;
         keyCountIncludingNulls = 0;
         genCount = 0;
+        coverCount = 0;
+        hasVarCoverColumns = false;
         valueMemSize = -1;
         chainSequence = 0;
         entryMaxValue = -1L;
@@ -207,8 +213,17 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
 
     @Override
     public int collectDistinctKeysInRange(DirectBitSet foundKeys, long rowLo, long rowHi) {
+        return collectDistinctKeysInRange(foundKeys, 0, Integer.MAX_VALUE, rowLo, rowHi);
+    }
+
+    /**
+     * As {@link #collectDistinctKeysInRange(DirectBitSet, long, long)}, for the keys from {@code keyLo} to below
+     * {@code keyHi} alone, the first of which is bit 0 of {@code foundKeys}. Several threads, each with a set of its own,
+     * may read the index at once while nobody reloads it.
+     */
+    public int collectDistinctKeysInRange(DirectBitSet foundKeys, int keyLo, int keyHi, long rowLo, long rowHi) {
         // The rows below the column top read as NULL whatever the chain entry covers, as in getCursor
-        int newlyFound = collectColumnTopNullKey(foundKeys, rowLo, rowHi);
+        int newlyFound = keyLo == 0 && keyHi > 0 ? collectColumnTopNullKey(foundKeys, rowLo, rowHi) : 0;
         if (genCount == 0 || keyCount == 0) {
             return newlyFound;
         }
@@ -226,9 +241,9 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
             int genKeyCount = genLookup.getGenKeyCount(g);
             long genFileOffset = genLookup.getGenFileOffset(g);
             if (genKeyCount >= 0) {
-                newlyFound += scanDenseGenForRange(genFileOffset, genKeyCount, foundKeys, rowLo, rowHi);
+                newlyFound += scanDenseGenForRange(genFileOffset, genKeyCount, foundKeys, keyLo, keyHi, rowLo, rowHi);
             } else {
-                newlyFound += scanSparseGenForRange(genFileOffset, -genKeyCount, foundKeys, rowLo, rowHi);
+                newlyFound += scanSparseGenForRange(genFileOffset, -genKeyCount, foundKeys, keyLo, keyHi, rowLo, rowHi);
             }
         }
         return newlyFound;
@@ -372,6 +387,20 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
             total += ordinalHi(ordinals) - ordinalLo(ordinals);
         }
         return total;
+    }
+
+    /**
+     * As {@link #getDetachedCursor(int, long, long, int[])}, through {@code reused}, unless null: a cursor that this
+     * reader returned here and that nobody reads any more. The caller closes it when it returns another one.
+     */
+    public abstract CoveringRowCursor getDetachedCursor(int key, long minValue, long maxValue, int[] requiredCoverColumns, @Nullable CoveringRowCursor reused);
+
+    /**
+     * Single-row specialization of {@link #getDetachedCursor(int, long, long, int[], CoveringRowCursor)} for callers
+     * that read only the first (newest on a backward reader) matching row of {@code key}.
+     */
+    public CoveringRowCursor getDetachedLastCursor(int key, long minValue, long maxValue, int[] requiredCoverColumns, @Nullable CoveringRowCursor reused) {
+        return getDetachedCursor(key, minValue, maxValue, requiredCoverColumns, reused);
     }
 
     /**
@@ -738,26 +767,14 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
             // valueMem here even though headEntryOffset is unchanged.
             ((MemoryCMR) this.valueMem).changeSize(valueMemSize);
         }
-        // Refresh sidecar mappings to track .pcN file changes.
-        // sealTxn advance: drop existing mappings; the new sealTxn names
-        // different .pcN files (sealTxn is part of coverDataFileName), so
-        // ensureSidecarOpen() must lazy-remap on the next covering read.
-        // Same sealTxn, gen flushed: writeSidecarGenData() may have extended
-        // .pcN past the writer's previous extent; resize each mapping to the
-        // chain-published end offset so covered reads in the new gen stay
-        // in bounds.
-        for (int c = 0, n = sidecarMems.size(); c < n; c++) {
-            MemoryMR mem = sidecarMems.getQuick(c);
-            if (mem == null || mem.size() == 0) {
-                continue;
-            }
-            if (sealTxnAdvanced) {
-                mem.close();
-                continue;
-            }
-            long publishedEnd = c < sidecarFileEndOffsets.size() ? sidecarFileEndOffsets.getQuick(c) : 0L;
-            if (publishedEnd > mem.size()) {
-                ((MemoryCMR) mem).changeSize(publishedEnd);
+        // sealTxn advance: the new sealTxn names different .pcN files
+        // (sealTxn is part of coverDataFileName), so drop the mappings.
+        // The next covering read maps the new files, and grows the mappings
+        // of files that a gen flush extended under the same sealTxn, see
+        // ensureSidecarOpen(): only a read of a column looks at its file.
+        if (sealTxnAdvanced) {
+            for (int c = 0, n = sidecarMems.size(); c < n; c++) {
+                Misc.free(sidecarMems.getQuick(c));
             }
         }
     }
@@ -1273,6 +1290,7 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
             sidecarColumnTypes.clear();
             sidecarCovTs.clear();
             closeSidecarMems();
+            boolean hasVar = false;
             for (int i = 0; i < count; i++) {
                 int writerIdx = infoMem.getInt(8 + (long) i * Integer.BYTES);
                 sidecarColumnIndices.add(writerIdx);
@@ -1290,12 +1308,17 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
                     sidecarCovTs.add(TableUtils.COLUMN_NAME_TXN_NONE);
                     continue;
                 }
-                sidecarColumnTypes.add(metadata.getColumnType(denseIdx));
+                int colType = metadata.getColumnType(denseIdx);
+                if (ColumnType.isVarSize(colType)) {
+                    hasVar = true;
+                }
+                sidecarColumnTypes.add(colType);
                 sidecarCovTs.add(columnVersionReader != null
                         ? columnVersionReader.getColumnNameTxn(partitionTimestamp, writerIdx)
                         : TableUtils.COLUMN_NAME_TXN_NONE);
             }
             coverCount = count;
+            hasVarCoverColumns = hasVar;
         } catch (Throwable e) {
             // The covered read path has no base-table fallback, so degrading here
             // would leave a covered read walking an absent sidecar. Propagate so
@@ -1517,14 +1540,22 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
         }
     }
 
-    private int scanDenseGenForRange(long genFileOffset, int genKeyCount, DirectBitSet foundKeys, long rowLo, long rowHi) {
+    private int scanDenseGenForRange(
+            long genFileOffset,
+            int genKeyCount,
+            DirectBitSet foundKeys,
+            int keyLo,
+            int keyHi,
+            long rowLo,
+            long rowHi
+    ) {
         long genAddr = valueMem.addressOf(genFileOffset);
         long baseAddr = valueMem.addressOf(0);
-        int sc = PostingIndexUtils.strideCount(genKeyCount);
         int siSize = PostingIndexUtils.strideIndexSize(genKeyCount);
         int newlyFound = 0;
+        final int keyEnd = Math.min(keyHi, genKeyCount);
 
-        for (int s = 0; s < sc; s++) {
+        for (int s = keyLo / PostingIndexUtils.DENSE_STRIDE; s * PostingIndexUtils.DENSE_STRIDE < keyEnd; s++) {
             long strideOff = Unsafe.getLong(genAddr + (long) s * Long.BYTES);
             long nextStrideOff = Unsafe.getLong(genAddr + (long) (s + 1) * Long.BYTES);
             if (nextStrideOff == strideOff) {
@@ -1534,6 +1565,8 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
             long strideFileOffset = genFileOffset + siSize + strideOff;
             int ks = PostingIndexUtils.keysInStride(genKeyCount, s);
             int keyBase = s * PostingIndexUtils.DENSE_STRIDE;
+            int jLo = Math.max(keyLo - keyBase, 0);
+            int jHi = Math.min(keyEnd - keyBase, ks);
             byte mode = Unsafe.getByte(strideAddr);
 
             if (mode == PostingIndexUtils.STRIDE_MODE_FLAT) {
@@ -1541,9 +1574,9 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
                 long baseValue = Unsafe.getLong(strideAddr + PostingIndexUtils.STRIDE_FLAT_BASE_OFFSET);
                 long prefixAddr = strideAddr + PostingIndexUtils.STRIDE_FLAT_PREFIX_COUNTS_OFFSET;
                 long dataAddr = strideAddr + PostingIndexUtils.strideFlatHeaderSize(ks);
-                for (int j = 0; j < ks; j++) {
-                    int globalKey = keyBase + j;
-                    if (foundKeys.get(globalKey)) {
+                for (int j = jLo; j < jHi; j++) {
+                    int bit = keyBase + j - keyLo;
+                    if (foundKeys.get(bit)) {
                         continue;
                     }
                     int startCount = Unsafe.getInt(prefixAddr + (long) j * Integer.BYTES);
@@ -1552,7 +1585,7 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
                         continue;
                     }
                     if (flatKeyHasValueInRange(dataAddr, bitWidth, baseValue, startCount, endCount, rowLo, rowHi)
-                            && !foundKeys.getAndSet(globalKey)) {
+                            && !foundKeys.getAndSet(bit)) {
                         newlyFound++;
                     }
                 }
@@ -1560,9 +1593,9 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
                 long countsAddr = strideAddr + PostingIndexUtils.STRIDE_MODE_PREFIX_SIZE;
                 long offsetsBase = countsAddr + (long) ks * Integer.BYTES;
                 int deltaHeaderSize = PostingIndexUtils.strideDeltaHeaderSize(ks);
-                for (int j = 0; j < ks; j++) {
-                    int globalKey = keyBase + j;
-                    if (foundKeys.get(globalKey)) {
+                for (int j = jLo; j < jHi; j++) {
+                    int bit = keyBase + j - keyLo;
+                    if (foundKeys.get(bit)) {
                         continue;
                     }
                     int totalCount = Unsafe.getInt(countsAddr + (long) j * Integer.BYTES);
@@ -1572,7 +1605,7 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
                     long dataOffset = Unsafe.getLong(offsetsBase + (long) j * Long.BYTES);
                     long encodedOffset = strideFileOffset + deltaHeaderSize + dataOffset;
                     if (deltaKeyHasValueInRange(baseAddr, encodedOffset, rowLo, rowHi)
-                            && !foundKeys.getAndSet(globalKey)) {
+                            && !foundKeys.getAndSet(bit)) {
                         newlyFound++;
                     }
                 }
@@ -1581,16 +1614,30 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
         return newlyFound;
     }
 
-    private int scanSparseGenForRange(long genFileOffset, int activeKeyCount, DirectBitSet foundKeys, long rowLo, long rowHi) {
+    private int scanSparseGenForRange(
+            long genFileOffset,
+            int activeKeyCount,
+            DirectBitSet foundKeys,
+            int keyLo,
+            int keyHi,
+            long rowLo,
+            long rowHi
+    ) {
         long genAddr = valueMem.addressOf(genFileOffset);
         long baseAddr = valueMem.addressOf(0);
         long countsBase = genAddr + (long) activeKeyCount * Integer.BYTES;
         long offsetsBase = countsBase + (long) activeKeyCount * Integer.BYTES;
         int headerSize = PostingIndexUtils.genHeaderSizeSparse(activeKeyCount);
         int newlyFound = 0;
-        for (int i = 0; i < activeKeyCount; i++) {
+        // The generation holds its keys in ascending order
+        final int first = PostingIndexUtils.binarySearchKeyId(genAddr, activeKeyCount, keyLo);
+        for (int i = first < 0 ? -first - 1 : first; i < activeKeyCount; i++) {
             int key = Unsafe.getInt(genAddr + (long) i * Integer.BYTES);
-            if (foundKeys.get(key)) {
+            if (key >= keyHi) {
+                break;
+            }
+            int bit = key - keyLo;
+            if (foundKeys.get(bit)) {
                 continue;
             }
             int totalCount = Unsafe.getInt(countsBase + (long) i * Integer.BYTES);
@@ -1600,7 +1647,7 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
             long dataOffset = Unsafe.getLong(offsetsBase + (long) i * Long.BYTES);
             long encodedOffset = genFileOffset + headerSize + dataOffset;
             if (deltaKeyHasValueInRange(baseAddr, encodedOffset, rowLo, rowHi)
-                    && !foundKeys.getAndSet(key)) {
+                    && !foundKeys.getAndSet(bit)) {
                 newlyFound++;
             }
         }
@@ -2117,6 +2164,13 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
         return selectFromKeyBlob(encodedOffset, j);
     }
 
+    /**
+     * Whether rows from {@code minValue} on have {@code key}, the one of NULL, as the column has no values for them.
+     */
+    protected final boolean hasImplicitNulls(int key, long minValue) {
+        return key == 0 && columnTop > 0 && minValue < columnTop;
+    }
+
     protected static long readVarBlockOffset(long offsetsAddr, int ordinal, boolean longOffsets) {
         if (longOffsets) {
             return Unsafe.getLong(offsetsAddr + (long) ordinal * Long.BYTES);
@@ -2130,11 +2184,20 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
     }
 
     /** Warms the mappings and sparse sidecar offsets for the selected keys without decoding their row IDs. */
-    public void prepareForDetachedReads(IntList keys, int[] requiredCoverColumns) {
+    public void prepareForDetachedReads(DirectIntList keys, int[] requiredCoverColumns) {
         warmMappings(requiredCoverColumns);
         if (coverCount > 0 && genLookup.anySparseGen()) {
-            for (int i = 0, n = keys.size(); i < n; i++) {
-                populateCacheForKey(keys.getQuick(i));
+            for (long i = 0, n = keys.size(); i < n; i++) {
+                populateCacheForKey(keys.get(i));
+            }
+        }
+    }
+
+    public void prepareForDetachedReads(int[] keys, int keyCount, int[] requiredCoverColumns) {
+        warmMappings(requiredCoverColumns);
+        if (coverCount > 0 && genLookup.anySparseGen()) {
+            for (int i = 0; i < keyCount; i++) {
+                populateCacheForKey(keys[i]);
             }
         }
     }
@@ -2178,13 +2241,19 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
 
     protected void ensureSidecarOpen(int c) {
         MemoryMR mem = sidecarMems.getQuick(c);
-        long publishedEnd = c < sidecarFileEndOffsets.size() ? sidecarFileEndOffsets.getQuick(c) : 0L;
+        long publishedEnd = publishedEnd(c);
         if (publishedEnd <= 0) {
             // Writer has not (yet) published any sidecar bytes for this slot.
             // Nothing safe to map.
             return;
         }
+        if (mem.size() >= publishedEnd) {
+            return;
+        }
         if (mem.size() > 0) {
+            // The writer appended a gen to the file since it was mapped.
+            ((MemoryCMR) mem).changeSize(publishedEnd);
+            checkSidecarLength(mem, publishedEnd);
             return;
         }
         int pLen = sidecarBasePath.size();
@@ -2209,6 +2278,7 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
             // chain's value is the only authoritative upper bound that's
             // ordered with the seqlock that brought us here.
             mem.of(ff, pcFile, ff.getMapPageSize(), publishedEnd, MemoryTag.MMAP_INDEX_READER, CairoConfiguration.O_NONE, -1);
+            checkSidecarLength(mem, publishedEnd);
         } finally {
             sidecarBasePath.trimTo(pLen);
         }
@@ -2297,6 +2367,25 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
         return true;
     }
 
+    private static void checkTextRange(long lo, long hi, long size) {
+        if (lo < 0 || hi < lo || hi > size) {
+            throw corruptSidecar("end of the texts", hi);
+        }
+    }
+
+    private static CairoException corruptBlock(int includeIdx) {
+        return corruptSidecar("block of covered column", includeIdx);
+    }
+
+    private static CairoException corruptSidecar(CharSequence what, long value) {
+        return CairoException.critical(0).put(INDEX_CORRUPT).put(", rebuild the index or use the no_covering hint [").put(what).put('=').put(value).put(']');
+    }
+
+    // Whether the count that a block starts with ends behind the limit, or the offset is negative.
+    private static boolean isBlockOutside(long offset, long limit) {
+        return offset < 0 || offset > limit - Integer.BYTES;
+    }
+
     private boolean allRequiredSidecarsOpen(int[] requiredCoverColumns) {
         if (coveredAvailable == null) {
             return false;
@@ -2304,12 +2393,29 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
         for (int c : requiredCoverColumns) {
             if (c >= 0 && c < coverCount) {
                 final MemoryMR mem = c < sidecarMems.size() ? sidecarMems.getQuick(c) : null;
-                if (!coveredAvailable[c] || mem == null || mem.getFd() == -1) {
+                if (!coveredAvailable[c] || mem == null || mem.getFd() == -1 || mem.size() < publishedEnd(c)) {
                     return false;
                 }
             }
         }
         return true;
+    }
+
+    /**
+     * Closes the mapping and fails when the file ends before the bytes that the chain publishes: a read of the mapping behind
+     * the end of its file would end the process.
+     */
+    private void checkSidecarLength(MemoryMR mem, long publishedEnd) {
+        final long length = ff.length(mem.getFd());
+        if (length < publishedEnd) {
+            mem.close();
+            throw corruptSidecar("covering file length", length).put(" [expected=").put(publishedEnd).put(']');
+        }
+    }
+
+    // The bytes that the chain publishes of the file of a covered column, 0 for none.
+    private long publishedEnd(int c) {
+        return c < sidecarFileEndOffsets.size() ? sidecarFileEndOffsets.getQuick(c) : 0;
     }
 
     protected abstract class AbstractCoveringCursor implements CoveringRowCursor {
@@ -2318,8 +2424,19 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
         protected final DirectString stringViewB = new DirectString();
         protected final DirectUtf8String varcharViewA = new DirectUtf8String();
         protected final DirectUtf8String varcharViewB = new DirectUtf8String();
+        protected @Nullable int[] activeCoverColumns;
+        protected boolean isSingleRow;
+        protected boolean isSkippingSidecarCache;
         protected int cachedKeyBlockStride = -1;
         protected int cachedSidecarIdx;
+        private int singleCachedGenKeyCount = -1;
+        protected int singleCachedStride = -1;
+        private @Nullable int[] singleCachedCoverColumns;
+        private int[] singleColTypes;
+        private long[] singleDataBaseAddrs;
+        private long[] singleDataLimits;
+        private long[] singleKeyOffsetsAddrs;
+        private int singleStrideKs;
         protected int cursorGenCount;
         protected long decodeWorkspaceAddr;
         protected int decodeWorkspaceCapacity;
@@ -2348,6 +2465,7 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
         private int runStep;
         private final ObjList<BorrowedArray> arrayViews = new ObjList<>();
         private final ObjList<DirectBinarySequence> binViews = new ObjList<>();
+        private final CoveredValues text = new CoveredValues();
         private long[] colCacheAddrs;
         private long[] colCacheBlockAddrs;
         private int[] colCacheCapacities;
@@ -2356,25 +2474,44 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
         private long varValueSize;
 
         @Override
-        public long getFixedRunAddress(int includeIdx, int type) {
-            assert runSize > 0 && !ColumnType.isVarSize(type);
-            final int shift = ColumnType.pow2SizeOf(type);
-            final long rowOffset = (long) (runStep < 0 ? runFirst - runSize + 1 : runFirst) << shift;
-            if (!isCurrentGenDense) {
-                final MemoryMR mem = sidecarMems.getQuick(includeIdx);
-                return mem.size() == 0 ? 0 : mem.addressOf(currentGenSidecarOffsets.getQuick(includeIdx) + Integer.BYTES + rowOffset);
+        public void locateTexts(int includeIdx, int first, int count, CoveredValues target) {
+            assert first >= 0 && count > 0 && first + count <= runSize;
+            if (runFirst < 0) {
+                target.ofNulls(count);
+                return;
             }
-            final long block = keyBlockAddrs != null ? keyBlockAddrs[includeIdx] : 0;
-            if (block == 0) {
-                return 0;
+            locateTexts(includeIdx, runFirst + first * runStep, count, runStep < 0, target);
+        }
+
+        @Override
+        public void locateValues(int includeIdx, int first, int count, CoveredValues target) {
+            assert first >= 0 && count > 0 && first + count <= runSize;
+            target.ofNulls(count);
+            if (runFirst < 0) {
+                return;
             }
-            if (shift >= 4) {
-                return block + Integer.BYTES + rowOffset;
+            final MemoryMR mem = sidecarMems.getQuick(includeIdx);
+            if (mem.size() == 0) {
+                return;
             }
-            if (runSize == 1) {
-                return colCacheBlockAddrs != null && colCacheBlockAddrs[includeIdx] == block ? colCacheAddrs[includeIdx] + rowOffset : 0;
+            if (isCurrentGenDense) {
+                target.address = keyBlock(includeIdx);
+                target.isPacked = true;
+            } else {
+                target.address = mem.addressOf(0) + genSidecarOffset(includeIdx) + Integer.BYTES;
             }
-            return ensureColumnDecoded(includeIdx, true) ? colCacheAddrs[includeIdx] + rowOffset : 0;
+            target.first = runStep < 0 ? runFirst - first - count + 1 : runFirst + first;
+            target.size = mem.addressOf(0) + mem.size() - target.address;
+        }
+
+        @Override
+        public int nextRows(long address, int count, int rowOffset) {
+            int written = 0;
+            while (written < count && hasNext()) {
+                Unsafe.putInt(address + ((long) written++ << 2), (int) next() + rowOffset);
+                written += takeDecoded(address + ((long) written << 2), count - written, rowOffset);
+            }
+            return written;
         }
 
         @Override
@@ -2384,23 +2521,42 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
         }
 
         @Override
-        public int readRun(DirectIntList rowIds, int maxRows) {
-            assert maxRows > 0;
-            rowIds.clear();
+        public int readSingle() {
+            if (hasNext()) {
+                runFirst = cachedSidecarIdx;
+                runSize = 1;
+                runStep = 1;
+                return (int) next();
+            }
             runSize = 0;
+            return -1;
+        }
+
+        @Override
+        public int readRun(long address, int count, int rowOffset) {
+            assert count > 0;
+            int size = 0;
             if (hasNext()) {
                 runFirst = cachedSidecarIdx;
                 do {
-                    rowIds.add((int) next());
-                } while (rowIds.size() < maxRows && hasNextInGeneration());
-                runSize = (int) rowIds.size();
+                    Unsafe.putInt(address + ((long) size++ << 2), (int) next() + rowOffset);
+                    size += takeDecoded(address + ((long) size << 2), count - size, rowOffset);
+                } while (size < count && hasNextInGeneration());
                 runStep = cachedSidecarIdx < runFirst ? -1 : 1;
-                assert cachedSidecarIdx == runFirst + (runSize - 1) * runStep;
+                assert cachedSidecarIdx == runFirst + (size - 1) * runStep;
             }
-            return runSize;
+            runSize = size;
+            return size;
         }
 
         protected abstract boolean hasNextInGeneration();
+
+        /**
+         * Writes the rows that follow the last one and need no decode, at most {@code count}, as INTs at {@code address},
+         * each plus {@code rowOffset}, and returns their number. The rows count from the first of the range, as those of
+         * {@link #next()} do.
+         */
+        protected abstract int takeDecoded(long address, int count, int rowOffset);
 
         @Override
         public ArrayView getCoveredArray(int includeIdx, int columnType) {
@@ -2423,13 +2579,14 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
                 return getRawSidecarByte(includeIdx);
             }
             int idx = cachedSidecarIdx;
-            if (idx < 0 || keyBlockAddrs == null || keyBlockAddrs[includeIdx] == 0) {
+            final long block = keyBlock(includeIdx);
+            if (idx < 0 || block == 0) {
                 return 0;
             }
             if (ensureColumnDecoded(includeIdx)) {
                 return Unsafe.getByte(colCacheAddrs[includeIdx] + idx);
             }
-            return CoveringCompressor.readByteAt(keyBlockAddrs[includeIdx], idx);
+            return CoveringCompressor.readByteAt(block, idx);
         }
 
         @Override
@@ -2438,13 +2595,14 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
                 return getRawSidecarDouble(includeIdx);
             }
             int idx = cachedSidecarIdx;
-            if (idx < 0 || keyBlockAddrs == null || keyBlockAddrs[includeIdx] == 0) {
+            final long block = keyBlock(includeIdx);
+            if (idx < 0 || block == 0) {
                 return Double.NaN;
             }
             if (ensureColumnDecoded(includeIdx)) {
                 return Unsafe.getDouble(colCacheAddrs[includeIdx] + (long) idx * Double.BYTES);
             }
-            return CoveringCompressor.readDoubleAt(keyBlockAddrs[includeIdx], idx);
+            return CoveringCompressor.readDoubleAt(block, idx);
         }
 
         @Override
@@ -2453,13 +2611,14 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
                 return getRawSidecarFloat(includeIdx);
             }
             int idx = cachedSidecarIdx;
-            if (idx < 0 || keyBlockAddrs == null || keyBlockAddrs[includeIdx] == 0) {
+            final long block = keyBlock(includeIdx);
+            if (idx < 0 || block == 0) {
                 return Float.NaN;
             }
             if (ensureColumnDecoded(includeIdx)) {
                 return Unsafe.getFloat(colCacheAddrs[includeIdx] + (long) idx * Float.BYTES);
             }
-            return CoveringCompressor.readFloatAt(keyBlockAddrs[includeIdx], idx);
+            return CoveringCompressor.readFloatAt(block, idx);
         }
 
         @Override
@@ -2468,13 +2627,14 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
                 return getRawSidecarInt(includeIdx);
             }
             int idx = cachedSidecarIdx;
-            if (idx < 0 || keyBlockAddrs == null || keyBlockAddrs[includeIdx] == 0) {
+            final long block = keyBlock(includeIdx);
+            if (idx < 0 || block == 0) {
                 return Numbers.INT_NULL;
             }
             if (ensureColumnDecoded(includeIdx)) {
                 return Unsafe.getInt(colCacheAddrs[includeIdx] + (long) idx * Integer.BYTES);
             }
-            return CoveringCompressor.readIntAt(keyBlockAddrs[includeIdx], idx);
+            return CoveringCompressor.readIntAt(block, idx);
         }
 
         @Override
@@ -2483,13 +2643,14 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
                 return getRawSidecarLong(includeIdx);
             }
             int idx = cachedSidecarIdx;
-            if (idx < 0 || keyBlockAddrs == null || keyBlockAddrs[includeIdx] == 0) {
+            final long block = keyBlock(includeIdx);
+            if (idx < 0 || block == 0) {
                 return Numbers.LONG_NULL;
             }
             if (ensureColumnDecoded(includeIdx)) {
                 return Unsafe.getLong(colCacheAddrs[includeIdx] + (long) idx * Long.BYTES);
             }
-            return CoveringCompressor.readLongAt(keyBlockAddrs[includeIdx], idx);
+            return CoveringCompressor.readLongAt(block, idx);
         }
 
         @Override
@@ -2498,11 +2659,12 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
                 return getRawSidecarMultiLong(includeIdx, 16, 1);
             }
             int idx = cachedSidecarIdx;
-            if (idx < 0 || keyBlockAddrs == null || keyBlockAddrs[includeIdx] == 0) {
+            final long block = keyBlock(includeIdx);
+            if (idx < 0 || block == 0) {
                 return Numbers.LONG_NULL;
             }
             // UUID/DECIMAL128: raw 16 bytes per value, skip 4-byte count header
-            return Unsafe.getLong(keyBlockAddrs[includeIdx] + 4 + (long) idx * 16 + 8);
+            return Unsafe.getLong(block + 4 + (long) idx * 16 + 8);
         }
 
         @Override
@@ -2511,10 +2673,11 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
                 return getRawSidecarMultiLong(includeIdx, 16, 0);
             }
             int idx = cachedSidecarIdx;
-            if (idx < 0 || keyBlockAddrs == null || keyBlockAddrs[includeIdx] == 0) {
+            final long block = keyBlock(includeIdx);
+            if (idx < 0 || block == 0) {
                 return Numbers.LONG_NULL;
             }
-            return Unsafe.getLong(keyBlockAddrs[includeIdx] + 4 + (long) idx * 16);
+            return Unsafe.getLong(block + 4 + (long) idx * 16);
         }
 
         @Override
@@ -2523,10 +2686,11 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
                 return getRawSidecarMultiLong(includeIdx, 32, 0);
             }
             int idx = cachedSidecarIdx;
-            if (idx < 0 || keyBlockAddrs == null || keyBlockAddrs[includeIdx] == 0) {
+            final long block = keyBlock(includeIdx);
+            if (idx < 0 || block == 0) {
                 return Numbers.LONG_NULL;
             }
-            return Unsafe.getLong(keyBlockAddrs[includeIdx] + 4 + (long) idx * 32);
+            return Unsafe.getLong(block + 4 + (long) idx * 32);
         }
 
         @Override
@@ -2535,10 +2699,11 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
                 return getRawSidecarMultiLong(includeIdx, 32, 1);
             }
             int idx = cachedSidecarIdx;
-            if (idx < 0 || keyBlockAddrs == null || keyBlockAddrs[includeIdx] == 0) {
+            final long block = keyBlock(includeIdx);
+            if (idx < 0 || block == 0) {
                 return Numbers.LONG_NULL;
             }
-            return Unsafe.getLong(keyBlockAddrs[includeIdx] + 4 + (long) idx * 32 + 8);
+            return Unsafe.getLong(block + 4 + (long) idx * 32 + 8);
         }
 
         @Override
@@ -2547,10 +2712,11 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
                 return getRawSidecarMultiLong(includeIdx, 32, 2);
             }
             int idx = cachedSidecarIdx;
-            if (idx < 0 || keyBlockAddrs == null || keyBlockAddrs[includeIdx] == 0) {
+            final long block = keyBlock(includeIdx);
+            if (idx < 0 || block == 0) {
                 return Numbers.LONG_NULL;
             }
-            return Unsafe.getLong(keyBlockAddrs[includeIdx] + 4 + (long) idx * 32 + 16);
+            return Unsafe.getLong(block + 4 + (long) idx * 32 + 16);
         }
 
         @Override
@@ -2559,10 +2725,11 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
                 return getRawSidecarMultiLong(includeIdx, 32, 3);
             }
             int idx = cachedSidecarIdx;
-            if (idx < 0 || keyBlockAddrs == null || keyBlockAddrs[includeIdx] == 0) {
+            final long block = keyBlock(includeIdx);
+            if (idx < 0 || block == 0) {
                 return Numbers.LONG_NULL;
             }
-            return Unsafe.getLong(keyBlockAddrs[includeIdx] + 4 + (long) idx * 32 + 24);
+            return Unsafe.getLong(block + 4 + (long) idx * 32 + 24);
         }
 
         @Override
@@ -2571,13 +2738,14 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
                 return getRawSidecarShort(includeIdx);
             }
             int idx = cachedSidecarIdx;
-            if (idx < 0 || keyBlockAddrs == null || keyBlockAddrs[includeIdx] == 0) {
+            final long block = keyBlock(includeIdx);
+            if (idx < 0 || block == 0) {
                 return 0;
             }
             if (ensureColumnDecoded(includeIdx)) {
                 return Unsafe.getShort(colCacheAddrs[includeIdx] + (long) idx * Short.BYTES);
             }
-            return CoveringCompressor.readShortAt(keyBlockAddrs[includeIdx], idx);
+            return CoveringCompressor.readShortAt(block, idx);
         }
 
         @Override
@@ -2683,41 +2851,99 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
             return binViews.getQuick(includeIdx);
         }
 
-        private CharSequence decompressFsstStr(MemoryMR mem, long blockBase, int count, int ordinal, int includeIdx, DirectString view, boolean longOffsets) {
-            if (isFsstChunkUnavailable(mem, blockBase, count, ordinal, includeIdx, longOffsets)) {
-                return null;
-            }
-            int chunkOrdinal = (int) (ordinal - fsstCachedChunkStarts[includeIdx]);
-            long offsBase = fsstOffsetsAddrs[includeIdx];
-            long lo = Unsafe.getLong(offsBase + (long) chunkOrdinal * Long.BYTES);
-            long hi = Unsafe.getLong(offsBase + (long) (chunkOrdinal + 1) * Long.BYTES);
-            if (lo == hi) {
-                return null;
-            }
-            long valAddr = fsstDstAddrs[includeIdx] + lo;
-            int len = Unsafe.getInt(valAddr);
-            if (len < 0) {
-                return null;
-            }
-            return view.of(valAddr + Integer.BYTES, len);
-        }
+        // Decodes the texts of the chunk that has the one at the ordinal, unless the last read did: the offsets of the chunk go
+        // to fsstOffsetsAddrs[includeIdx], where callers index with (ordinal - fsstCachedChunkStarts[includeIdx]), and its
+        // bytes to fsstDstAddrs[includeIdx]. A block imports its table of symbols once, and a chunk bounds the memory that a
+        // read takes: some tens of KiB in typical workloads, where a whole block may need gigabytes.
+        private void decodeFsstChunk(MemoryMR mem, long blockBase, int count, int ordinal, int includeIdx, boolean longOffsets) {
+            ensureFsstCacheCapacity();
+            // Compute the chunk that owns this ordinal. CHUNK_SIZE is a
+            // power of two so the divide and modulo both compile to shifts.
+            final int chunkStart = (ordinal / FSST_DECODE_CHUNK_SIZE) * FSST_DECODE_CHUNK_SIZE;
 
-        private Utf8Sequence decompressFsstUtf8(MemoryMR mem, long blockBase, int count, int ordinal, int includeIdx, DirectUtf8String view, boolean longOffsets) {
-            if (isFsstChunkUnavailable(mem, blockBase, count, ordinal, includeIdx, longOffsets)) {
-                return null;
+            // Fast path: same block and same chunk as last access.
+            if (fsstCachedBlockBases[includeIdx] == blockBase
+                    && fsstCachedChunkStarts[includeIdx] == chunkStart) {
+                return;
             }
-            int chunkOrdinal = (int) (ordinal - fsstCachedChunkStarts[includeIdx]);
-            long offsBase = fsstOffsetsAddrs[includeIdx];
-            long lo = Unsafe.getLong(offsBase + (long) chunkOrdinal * Long.BYTES);
-            long hi = Unsafe.getLong(offsBase + (long) (chunkOrdinal + 1) * Long.BYTES);
-            if (lo == hi) {
-                return null;
+
+            long pos = blockBase + Integer.BYTES;
+            int tableLen = Unsafe.getShort(mem.addressOf(pos)) & 0xFFFF;
+            long tableBase = pos + Short.BYTES;
+            long offsetsBase = tableBase + tableLen;
+            long dataBase = offsetsBase + varBlockOffsetsSize(count, longOffsets);
+            if (dataBase > mem.size()) {
+                throw corruptSidecar("end of the texts' offsets", dataBase);
             }
-            // Strip the 1-byte non-null sentinel emitted by writeVarcharValue.
-            // See the matching comment there for why VARCHAR (unlike STRING
-            // and BINARY) needs an explicit empty-vs-NULL marker.
-            long valAddr = fsstDstAddrs[includeIdx] + lo + 1;
-            return view.of(valAddr, valAddr + (hi - lo - 1));
+            int srcOffsetsWidth = longOffsets ? Long.BYTES : Integer.BYTES;
+
+            // Re-import the symbol table only when the block changed. The
+            // table is small (<= FSST_MAXHEADER, ~2 KiB) and reusable across
+            // every chunk inside this block.
+            if (fsstCachedBlockBases[includeIdx] != blockBase) {
+                fsstCachedBlockBases[includeIdx] = -1;
+                long decoderAddr = fsstDecoderAddrs[includeIdx];
+                if (decoderAddr == 0) {
+                    decoderAddr = Unsafe.malloc(FSSTNative.DECODER_STRUCT_SIZE, MemoryTag.NATIVE_INDEX_READER);
+                    fsstDecoderAddrs[includeIdx] = decoderAddr;
+                }
+                final long tableAddr = mem.addressOf(tableBase);
+                if (!FSSTNative.isTable(tableAddr, tableLen) || FSSTNative.importTable(decoderAddr, tableAddr) < 0) {
+                    throw corruptSidecar("table of symbols", tableLen);
+                }
+                fsstCachedBlockBases[includeIdx] = blockBase;
+            }
+            // The buffers lose the chunk they have.
+            fsstCachedChunkStarts[includeIdx] = -1;
+
+            // chunkCount is the number of values in this chunk. The last
+            // chunk is short when count is not a multiple of CHUNK_SIZE.
+            final int chunkCount = Math.min(FSST_DECODE_CHUNK_SIZE, count - chunkStart);
+
+            // Offsets buffer for this chunk: (chunkCount + 1) longs.
+            // Bounded to (CHUNK_SIZE + 1) * 8 = ~2 KiB.
+            long offsetsBytes = (long) (chunkCount + 1) * Long.BYTES;
+            if (fsstOffsetsCapacities[includeIdx] < offsetsBytes) {
+                fsstOffsetsAddrs[includeIdx] = Unsafe.realloc(
+                        fsstOffsetsAddrs[includeIdx], fsstOffsetsCapacities[includeIdx],
+                        offsetsBytes, MemoryTag.NATIVE_INDEX_READER);
+                fsstOffsetsCapacities[includeIdx] = offsetsBytes;
+            }
+
+            // Pointer-shift the source offsets so the JNI sees the chunk's
+            // slice as a self-contained block; dataAddr stays at the absolute
+            // compressed-bytes base so fsst_decompress reads from the right
+            // file position.
+            long offsetsAddr = mem.addressOf(offsetsBase);
+            long compressedChunkStart = readVarBlockOffset(offsetsAddr, chunkStart, longOffsets);
+            long compressedChunkEnd = readVarBlockOffset(offsetsAddr, chunkStart + chunkCount, longOffsets);
+            checkTextRange(compressedChunkStart, compressedChunkEnd, mem.size() - dataBase);
+            for (int i = 0; i < chunkCount; i++) {
+                checkTextRange(
+                        readVarBlockOffset(offsetsAddr, chunkStart + i, longOffsets),
+                        readVarBlockOffset(offsetsAddr, chunkStart + i + 1, longOffsets),
+                        compressedChunkEnd
+                );
+            }
+            // A code stands for 8 bytes at most. Floor at 256 bytes for very
+            // short chunks.
+            long dstCap = Math.max((compressedChunkEnd - compressedChunkStart) * 8L, 256L);
+            if (fsstDstCapacities[includeIdx] < dstCap) {
+                fsstDstAddrs[includeIdx] = Unsafe.realloc(
+                        fsstDstAddrs[includeIdx], fsstDstCapacities[includeIdx],
+                        dstCap, MemoryTag.NATIVE_INDEX_READER);
+                fsstDstCapacities[includeIdx] = dstCap;
+            }
+            long decoded = FSSTNative.decompressBlock(
+                    fsstDecoderAddrs[includeIdx],
+                    mem.addressOf(0) + dataBase, offsetsAddr + (long) chunkStart * srcOffsetsWidth, srcOffsetsWidth, chunkCount,
+                    fsstDstAddrs[includeIdx], fsstDstCapacities[includeIdx],
+                    fsstOffsetsAddrs[includeIdx]
+            );
+            if (decoded < 0) {
+                throw corruptSidecar("FSST compressed chunk", decoded);
+            }
+            fsstCachedChunkStarts[includeIdx] = chunkStart;
         }
 
         private void ensureFsstCacheCapacity() {
@@ -2760,7 +2986,46 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
             if (nextStrideOff == strideOff) {
                 return -1;
             }
+            if (isBlockOutside(strideOff, mem.size() - siSize)) {
+                throw corruptBlock(includeIdx);
+            }
             return siSize + strideOff;
+        }
+
+        // The address of the values that a covered column of a fixed width has of the key, 0 where the file has none, or
+        // DAMAGED_BLOCK: the cursor looks for the values of every column that is open, also of those that its caller does not
+        // read, so a damaged one fails when a value of it is read.
+        private long findKeyBlock(int includeIdx, int stride, int localKey, int siSize, int ks) {
+            final MemoryMR mem = sidecarMems.getQuick(includeIdx);
+            final int columnType = sidecarColumnTypes.getQuick(includeIdx);
+            final long strideIdxOffset = PostingIndexUtils.PC_HEADER_SIZE + (long) stride * Long.BYTES;
+            // Need both this stride's offset and the next one for the
+            // empty-stride guard. The stride index has strideCount + 1
+            // entries so reading [stride+1] is in-bounds.
+            if (ColumnType.isVarSize(columnType) || strideIdxOffset + 2 * Long.BYTES > mem.size()) {
+                return 0;
+            }
+            final long strideOff = mem.getLong(strideIdxOffset);
+            // Empty stride: writer records strideOff[s] == strideOff[s+1]
+            // when the stride contributed no bytes. Continuing would
+            // interpret the next stride's keyOffsets as ours and yield
+            // garbage keyBlockStart pointers. Mirrors the patched peer at
+            // PostingIndexFwdReader/BwdReader.
+            if (mem.getLong(strideIdxOffset + Long.BYTES) == strideOff) {
+                return 0;
+            }
+            final long keyOffsetsSize = (long) ks * Long.BYTES;
+            if (isBlockOutside(strideOff, mem.size() - siSize - keyOffsetsSize)) {
+                return DAMAGED_BLOCK;
+            }
+            final long keyOffsetsStart = siSize + strideOff;
+            final long keyBlockOff = mem.getLong(keyOffsetsStart + (long) localKey * Long.BYTES);
+            final long limit = mem.size() - keyOffsetsStart - keyOffsetsSize;
+            if (isBlockOutside(keyBlockOff, limit)) {
+                return DAMAGED_BLOCK;
+            }
+            final long address = mem.addressOf(keyOffsetsStart + keyOffsetsSize + keyBlockOff);
+            return CoveringCompressor.isBlock(address, limit - keyBlockOff, columnType) ? address : DAMAGED_BLOCK;
         }
 
         private void freeFsstCache() {
@@ -2816,58 +3081,84 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
             return Unsafe.getInt(countsAddr + (long) localKey * Integer.BYTES);
         }
 
+        private long genSidecarOffset(int includeIdx) {
+            final long offset = currentGenSidecarOffsets.getQuick(includeIdx);
+            if (offset == DAMAGED_BLOCK) {
+                throw corruptBlock(includeIdx);
+            }
+            return offset;
+        }
+
         private byte getRawSidecarByte(int includeIdx) {
+            if (cachedSidecarIdx < 0) {
+                return 0;
+            }
             MemoryMR mem = sidecarMems.getQuick(includeIdx);
             if (mem.size() == 0) {
                 return 0;
             }
-            long addr = mem.addressOf(currentGenSidecarOffsets.getQuick(includeIdx) + 4 + (long) cachedSidecarIdx * Byte.BYTES);
+            long addr = mem.addressOf(genSidecarOffset(includeIdx) + 4 + (long) cachedSidecarIdx * Byte.BYTES);
             return Unsafe.getByte(addr);
         }
 
         private double getRawSidecarDouble(int includeIdx) {
+            if (cachedSidecarIdx < 0) {
+                return Double.NaN;
+            }
             MemoryMR mem = sidecarMems.getQuick(includeIdx);
             if (mem.size() == 0) {
                 return Double.NaN;
             }
-            long addr = mem.addressOf(currentGenSidecarOffsets.getQuick(includeIdx) + 4 + (long) cachedSidecarIdx * Double.BYTES);
+            long addr = mem.addressOf(genSidecarOffset(includeIdx) + 4 + (long) cachedSidecarIdx * Double.BYTES);
             return Unsafe.getDouble(addr);
         }
 
         private float getRawSidecarFloat(int includeIdx) {
+            if (cachedSidecarIdx < 0) {
+                return Float.NaN;
+            }
             MemoryMR mem = sidecarMems.getQuick(includeIdx);
             if (mem.size() == 0) {
                 return Float.NaN;
             }
-            long addr = mem.addressOf(currentGenSidecarOffsets.getQuick(includeIdx) + 4 + (long) cachedSidecarIdx * Float.BYTES);
+            long addr = mem.addressOf(genSidecarOffset(includeIdx) + 4 + (long) cachedSidecarIdx * Float.BYTES);
             return Unsafe.getFloat(addr);
         }
 
         private int getRawSidecarInt(int includeIdx) {
+            if (cachedSidecarIdx < 0) {
+                return Numbers.INT_NULL;
+            }
             MemoryMR mem = sidecarMems.getQuick(includeIdx);
             if (mem.size() == 0) {
-                return Integer.MIN_VALUE;
+                return Numbers.INT_NULL;
             }
-            long addr = mem.addressOf(currentGenSidecarOffsets.getQuick(includeIdx) + 4 + (long) cachedSidecarIdx * Integer.BYTES);
+            long addr = mem.addressOf(genSidecarOffset(includeIdx) + 4 + (long) cachedSidecarIdx * Integer.BYTES);
             return Unsafe.getInt(addr);
         }
 
         private long getRawSidecarLong(int includeIdx) {
+            if (cachedSidecarIdx < 0) {
+                return Numbers.LONG_NULL;
+            }
             MemoryMR mem = sidecarMems.getQuick(includeIdx);
             if (mem.size() == 0) {
-                return Long.MIN_VALUE;
+                return Numbers.LONG_NULL;
             }
-            long addr = mem.addressOf(currentGenSidecarOffsets.getQuick(includeIdx) + 4 + (long) cachedSidecarIdx * Long.BYTES);
+            long addr = mem.addressOf(genSidecarOffset(includeIdx) + 4 + (long) cachedSidecarIdx * Long.BYTES);
             return Unsafe.getLong(addr);
         }
 
         private long getRawSidecarMultiLong(int includeIdx, int valueSize, int longIndex) {
+            if (cachedSidecarIdx < 0) {
+                return Numbers.LONG_NULL;
+            }
             MemoryMR mem = sidecarMems.getQuick(includeIdx);
             if (mem.size() == 0) {
-                return Long.MIN_VALUE;
+                return Numbers.LONG_NULL;
             }
             long addr = mem.addressOf(
-                    currentGenSidecarOffsets.getQuick(includeIdx) + 4
+                    genSidecarOffset(includeIdx) + 4
                             + (long) cachedSidecarIdx * valueSize
                             + (long) longIndex * Long.BYTES
             );
@@ -2875,11 +3166,14 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
         }
 
         private short getRawSidecarShort(int includeIdx) {
+            if (cachedSidecarIdx < 0) {
+                return 0;
+            }
             MemoryMR mem = sidecarMems.getQuick(includeIdx);
             if (mem.size() == 0) {
                 return 0;
             }
-            long addr = mem.addressOf(currentGenSidecarOffsets.getQuick(includeIdx) + 4 + (long) cachedSidecarIdx * Short.BYTES);
+            long addr = mem.addressOf(genSidecarOffset(includeIdx) + 4 + (long) cachedSidecarIdx * Short.BYTES);
             return Unsafe.getShort(addr);
         }
 
@@ -2903,273 +3197,131 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
         }
 
         private ArrayView getVarSidecarArray(int includeIdx, int columnType) {
-            MemoryMR mem = sidecarMems.getQuick(includeIdx);
-            if (mem.size() == 0) {
-                return null;
-            }
-            int ordinal = isCurrentGenDense
-                    ? denseVarKeyStartCount + cachedSidecarIdx
-                    : cachedSidecarIdx;
-            long blockBase = isCurrentGenDense
-                    ? findDenseVarBlockBase(includeIdx)
-                    : currentGenSidecarOffsets.getQuick(includeIdx);
-            if (blockBase < 0) {
-                return null;
-            }
-            int rawCount = Unsafe.getInt(mem.addressOf(blockBase));
-            boolean fsst = (rawCount & FSSTNative.FSST_BLOCK_FLAG) != 0;
-            boolean longOffsets = (rawCount & PostingIndexUtils.LONG_OFFSETS_FLAG) != 0;
-            int count = rawCount & ~(FSSTNative.FSST_BLOCK_FLAG | PostingIndexUtils.LONG_OFFSETS_FLAG);
-            if (ordinal >= count) {
-                return null;
-            }
-
-            long dataAddr;
-            int dataLen;
-            if (fsst) {
-                if (isFsstChunkUnavailable(mem, blockBase, count, ordinal, includeIdx, longOffsets)) {
+            if (!resolveVarSidecar(includeIdx)) {
+                if (text.address == 0) {
                     return null;
                 }
-                int chunkOrdinal = (int) (ordinal - fsstCachedChunkStarts[includeIdx]);
-                long offsBase = fsstOffsetsAddrs[includeIdx];
-                long lo = Unsafe.getLong(offsBase + (long) chunkOrdinal * Long.BYTES);
-                long hi = Unsafe.getLong(offsBase + (long) (chunkOrdinal + 1) * Long.BYTES);
-                if (lo == hi) {
-                    final BorrowedArray array = arrayView(includeIdx);
-                    array.ofNull();
-                    return array;
-                }
-                dataAddr = fsstDstAddrs[includeIdx] + lo;
-                dataLen = (int) (hi - lo);
-            } else {
-                long offsetsAddr = mem.addressOf(blockBase + 4);
-                long lo = readVarBlockOffset(offsetsAddr, ordinal, longOffsets);
-                long hi = readVarBlockOffset(offsetsAddr, ordinal + 1, longOffsets);
-                if (lo == hi) {
-                    final BorrowedArray array = arrayView(includeIdx);
-                    array.ofNull();
-                    return array;
-                }
-                long dataBase = blockBase + 4 + varBlockOffsetsSize(count, longOffsets);
-                dataAddr = mem.addressOf(dataBase + lo);
-                // A single var value is always well under 2 GB
-                dataLen = (int) (hi - lo);
+                final BorrowedArray array = arrayView(includeIdx);
+                array.ofNull();
+                return array;
             }
-            int dims = ColumnType.decodeArrayDimensionality(columnType);
-            short elemType = ColumnType.decodeArrayElementType(columnType);
-            int elemSize = ColumnType.sizeOf(elemType);
-            int cardinality = 1;
-            for (int d = 0; d < dims; d++) {
-                cardinality *= Unsafe.getInt(dataAddr + (long) d * Integer.BYTES);
+            final int dims = ColumnType.decodeArrayDimensionality(columnType);
+            final int elemSize = ColumnType.sizeOf(ColumnType.decodeArrayElementType(columnType));
+            final long room = varValueSize - (long) dims * Integer.BYTES;
+            long cardinality = 1;
+            for (int d = 0; d < dims && room >= 0; d++) {
+                final long length = Unsafe.getInt(varValueAddr + (long) d * Integer.BYTES) & 0xFFFFFFFFL;
+                cardinality = Math.min(cardinality * length, Integer.MAX_VALUE);
             }
-            int valueSize = cardinality * elemSize;
-            long valuePtr = dataAddr + dataLen - valueSize;
-            return arrayView(includeIdx).of(columnType, dataAddr, valuePtr, valueSize);
+            if (cardinality * elemSize > room) {
+                throw corruptSidecar("bytes of an array", varValueSize);
+            }
+            final int valueSize = (int) (cardinality * elemSize);
+            return arrayView(includeIdx).of(columnType, varValueAddr, varValueAddr + varValueSize - valueSize, valueSize);
         }
 
         private BinarySequence getVarSidecarBin(int includeIdx) {
-            if (!resolveVarSidecar(includeIdx)) {
-                return null;
-            }
-            long len = Unsafe.getLong(varValueAddr);
+            final long len = getVarSidecarBinLen(includeIdx);
             return len < 0 ? null : binView(includeIdx).of(varValueAddr + Long.BYTES, len);
         }
 
         private long getVarSidecarBinLen(int includeIdx) {
-            return resolveVarSidecar(includeIdx) ? Unsafe.getLong(varValueAddr) : -1;
+            if (!resolveVarSidecar(includeIdx)) {
+                return -1;
+            }
+            final long len = varValueSize < Long.BYTES ? 0 : Unsafe.getLong(varValueAddr);
+            if (Math.max(len, 0) != varValueSize - Long.BYTES) {
+                throw corruptSidecar("bytes of a BINARY", varValueSize);
+            }
+            return len;
         }
 
         private CharSequence getVarSidecarStr(int includeIdx, DirectString view) {
-            MemoryMR mem = sidecarMems.getQuick(includeIdx);
-            if (mem.size() == 0) {
+            if (!resolveVarSidecar(includeIdx)) {
                 return null;
             }
-            int ordinal = isCurrentGenDense
-                    ? denseVarKeyStartCount + cachedSidecarIdx
-                    : cachedSidecarIdx;
-            long blockBase = isCurrentGenDense
-                    ? findDenseVarBlockBase(includeIdx)
-                    : currentGenSidecarOffsets.getQuick(includeIdx);
-            if (blockBase < 0) {
-                return null;
+            final int len = varValueSize < Integer.BYTES ? 0 : Unsafe.getInt(varValueAddr);
+            if ((long) Math.max(len, 0) * Character.BYTES != varValueSize - Integer.BYTES) {
+                throw corruptSidecar("bytes of a STRING", varValueSize);
             }
-            int rawCount = Unsafe.getInt(mem.addressOf(blockBase));
-            boolean fsst = (rawCount & FSSTNative.FSST_BLOCK_FLAG) != 0;
-            boolean longOffsets = (rawCount & PostingIndexUtils.LONG_OFFSETS_FLAG) != 0;
-            int count = rawCount & ~(FSSTNative.FSST_BLOCK_FLAG | PostingIndexUtils.LONG_OFFSETS_FLAG);
-            if (ordinal >= count) {
-                return null;
-            }
-
-            if (fsst) {
-                return decompressFsstStr(mem, blockBase, count, ordinal, includeIdx, view, longOffsets);
-            }
-
-            long offsetsAddr = mem.addressOf(blockBase + 4);
-            long lo = readVarBlockOffset(offsetsAddr, ordinal, longOffsets);
-            long hi = readVarBlockOffset(offsetsAddr, ordinal + 1, longOffsets);
-            if (lo == hi) {
-                return null;
-            }
-            long dataBase = blockBase + 4 + varBlockOffsetsSize(count, longOffsets);
-            long dataAddr = mem.addressOf(dataBase + lo);
-            int len = Unsafe.getInt(dataAddr);
-            if (len < 0) {
-                return null;
-            }
-            return view.of(dataAddr + Integer.BYTES, len);
+            return len < 0 ? null : view.of(varValueAddr + Integer.BYTES, len);
         }
 
         private Utf8Sequence getVarSidecarUtf8(int includeIdx, DirectUtf8String view) {
-            MemoryMR mem = sidecarMems.getQuick(includeIdx);
-            if (mem.size() == 0) {
-                return null;
-            }
-            int ordinal = isCurrentGenDense
-                    ? denseVarKeyStartCount + cachedSidecarIdx
-                    : cachedSidecarIdx;
-            long blockBase = isCurrentGenDense
-                    ? findDenseVarBlockBase(includeIdx)
-                    : currentGenSidecarOffsets.getQuick(includeIdx);
-            if (blockBase < 0) {
-                return null;
-            }
-            int rawCount = Unsafe.getInt(mem.addressOf(blockBase));
-            boolean fsst = (rawCount & FSSTNative.FSST_BLOCK_FLAG) != 0;
-            boolean longOffsets = (rawCount & PostingIndexUtils.LONG_OFFSETS_FLAG) != 0;
-            int count = rawCount & ~(FSSTNative.FSST_BLOCK_FLAG | PostingIndexUtils.LONG_OFFSETS_FLAG);
-            if (ordinal >= count) {
-                return null;
-            }
-
-            if (fsst) {
-                return decompressFsstUtf8(mem, blockBase, count, ordinal, includeIdx, view, longOffsets);
-            }
-
-            long offsetsAddr = mem.addressOf(blockBase + 4);
-            long lo = readVarBlockOffset(offsetsAddr, ordinal, longOffsets);
-            long hi = readVarBlockOffset(offsetsAddr, ordinal + 1, longOffsets);
-            if (lo == hi) {
-                return null;
-            }
-            long dataBase = blockBase + 4 + varBlockOffsetsSize(count, longOffsets);
             // Strip the 1-byte non-null sentinel emitted by writeVarcharValue
             // (see comment there). VARCHAR has no length prefix, so we need
             // an explicit marker to tell empty apart from NULL on read.
-            long dataAddr = mem.addressOf(dataBase + lo + 1);
-            return view.of(dataAddr, dataAddr + (hi - lo - 1));
+            return resolveVarSidecar(includeIdx) ? view.of(varValueAddr + 1, varValueAddr + varValueSize) : null;
         }
 
-        /**
-         * Returns true if the FSST chunk covering {@code ordinal} cannot
-         * be decoded -- the block's table won't import, the chunk's
-         * decompression failed, or the decoder is in a corrupted state.
-         * Otherwise leaves the chunk's bytes in {@code fsstDstAddrs[includeIdx]}
-         * and chunk-relative offsets in {@code fsstOffsetsAddrs[includeIdx]}.
-         * Callers index using {@code (ordinal - fsstCachedChunkStarts[includeIdx])}.
-         * <p>
-         * Decoding is chunked at {@link #FSST_DECODE_CHUNK_SIZE} values. The
-         * symbol-table import happens once per block (cached via
-         * {@code fsstCachedBlockBases}); chunk decode happens per FSST chunk
-         * (cached via {@code fsstCachedChunkStarts}). Anonymous-heap scratch
-         * is bounded to a chunk's worth of decoded bytes plus
-         * {@code (chunkSize + 1) * 8} for the offset table -- a few tens of
-         * KiB in typical workloads, never the multi-GiB the whole-block
-         * decode required.
-         */
-        private boolean isFsstChunkUnavailable(MemoryMR mem, long blockBase, int count, int ordinal, int includeIdx, boolean longOffsets) {
-            ensureFsstCacheCapacity();
-            // Compute the chunk that owns this ordinal. CHUNK_SIZE is a
-            // power of two so the divide and modulo both compile to shifts.
-            final int chunkStart = (ordinal / FSST_DECODE_CHUNK_SIZE) * FSST_DECODE_CHUNK_SIZE;
-
-            // Fast path: same block and same chunk as last access.
-            if (fsstCachedBlockBases[includeIdx] == blockBase
-                    && fsstCachedChunkStarts[includeIdx] == chunkStart) {
-                return false;
+        private long keyBlock(int includeIdx) {
+            final long address = keyBlockAddrs == null ? 0 : keyBlockAddrs[includeIdx];
+            if (address == DAMAGED_BLOCK) {
+                throw corruptBlock(includeIdx);
             }
+            return address;
+        }
 
-            long pos = blockBase + 4;
-            int tableLen = Unsafe.getShort(mem.addressOf(pos)) & 0xFFFF;
-            long tableAddr = mem.addressOf(pos + 2);
-            long blockOffsetsAddr = mem.addressOf(pos + 2 + tableLen);
-            long offsetsTableSize = varBlockOffsetsSize(count, longOffsets);
-            long dataBase = pos + 2 + tableLen + offsetsTableSize;
-            int srcOffsetsWidth = longOffsets ? Long.BYTES : Integer.BYTES;
-
-            // Re-import the symbol table only when the block changed. The
-            // table is small (<= FSST_MAXHEADER, ~2 KiB) and reusable across
-            // every chunk inside this block.
-            if (fsstCachedBlockBases[includeIdx] != blockBase) {
-                long decoderAddr = fsstDecoderAddrs[includeIdx];
-                if (decoderAddr == 0) {
-                    decoderAddr = Unsafe.malloc(FSSTNative.DECODER_STRUCT_SIZE, MemoryTag.NATIVE_INDEX_READER);
-                    fsstDecoderAddrs[includeIdx] = decoderAddr;
+        // Finds texts of the current generation from the place on, or as many of them as lie side by side. The file says itself
+        // where its texts are, so a read fails unless they lie inside its mapping.
+        private void locateTexts(int includeIdx, int first, int count, boolean isBackward, CoveredValues target) {
+            target.ofNulls(count);
+            final MemoryMR mem = sidecarMems.getQuick(includeIdx);
+            final long blockBase = mem.size() == 0 ? -1
+                    : isCurrentGenDense ? findDenseVarBlockBase(includeIdx) : genSidecarOffset(includeIdx);
+            if (blockBase < 0) {
+                return;
+            }
+            // the block has one offset at least behind its count
+            if (blockBase + Long.BYTES > mem.size()) {
+                throw corruptBlock(includeIdx);
+            }
+            final int rawCount = Unsafe.getInt(mem.addressOf(blockBase));
+            final boolean isLong = (rawCount & PostingIndexUtils.LONG_OFFSETS_FLAG) != 0;
+            final int blockCount = rawCount & ~(FSSTNative.FSST_BLOCK_FLAG | PostingIndexUtils.LONG_OFFSETS_FLAG);
+            final int start = first + (isCurrentGenDense ? denseVarKeyStartCount : 0);
+            if (start < 0 || (isBackward ? start : start + count - 1) >= blockCount) {
+                throw corruptSidecar("texts of a block", blockCount);
+            }
+            if ((rawCount & FSSTNative.FSST_BLOCK_FLAG) != 0) {
+                decodeFsstChunk(mem, blockBase, blockCount, start, includeIdx, isLong);
+                // the texts that the chunk of the first one has
+                final int chunkStart = (int) fsstCachedChunkStarts[includeIdx];
+                final int chunkEnd = Math.min(chunkStart + FSST_DECODE_CHUNK_SIZE, blockCount);
+                target.count = Math.min(count, isBackward ? start - chunkStart + 1 : chunkEnd - start);
+                target.address = fsstDstAddrs[includeIdx];
+                target.size = fsstDstCapacities[includeIdx];
+                target.offsetSize = Long.BYTES;
+                target.offsets = fsstOffsetsAddrs[includeIdx] - (long) chunkStart * Long.BYTES;
+            } else {
+                final long offsetsBase = blockBase + Integer.BYTES;
+                final long dataBase = offsetsBase + varBlockOffsetsSize(blockCount, isLong);
+                if (dataBase > mem.size()) {
+                    throw corruptSidecar("end of the texts' offsets", dataBase);
                 }
-                if (FSSTNative.importTable(decoderAddr, tableAddr) < 0) {
-                    fsstCachedBlockBases[includeIdx] = -1;
-                    fsstCachedChunkStarts[includeIdx] = -1;
-                    return true;
+                target.address = mem.addressOf(0) + dataBase;
+                target.size = mem.size() - dataBase;
+                target.offsetSize = isLong ? Long.BYTES : Integer.BYTES;
+                target.offsets = mem.addressOf(offsetsBase);
+            }
+            final int lowest = isBackward ? start - target.count + 1 : start;
+            if (lowest < 0 || lowest + target.count > blockCount) {
+                throw corruptSidecar("texts of a block", blockCount);
+            }
+            final boolean isLongOffset = target.offsetSize == Long.BYTES;
+            final long lo = readVarBlockOffset(target.offsets, lowest, isLongOffset);
+            final long hi = readVarBlockOffset(target.offsets, lowest + target.count, isLongOffset);
+            checkTextRange(lo, hi, target.size);
+            if ((rawCount & FSSTNative.FSST_BLOCK_FLAG) == 0) {
+                long prev = lo;
+                for (int i = 1; i < target.count; i++) {
+                    final long next = readVarBlockOffset(target.offsets, lowest + i, isLongOffset);
+                    checkTextRange(prev, next, hi);
+                    prev = next;
                 }
-                fsstCachedBlockBases[includeIdx] = blockBase;
-                // Force chunk decode below; the new block invalidates any
-                // chunk position cached from the previous block.
-                fsstCachedChunkStarts[includeIdx] = -1;
             }
-
-            // chunkCount is the number of values in this chunk. The last
-            // chunk is short when count is not a multiple of CHUNK_SIZE.
-            final int chunkCount = Math.min(FSST_DECODE_CHUNK_SIZE, count - chunkStart);
-
-            // Offsets buffer for this chunk: (chunkCount + 1) longs.
-            // Bounded to (CHUNK_SIZE + 1) * 8 = ~2 KiB.
-            long offsetsBytes = (long) (chunkCount + 1) * Long.BYTES;
-            if (fsstOffsetsCapacities[includeIdx] < offsetsBytes) {
-                fsstOffsetsAddrs[includeIdx] = Unsafe.realloc(
-                        fsstOffsetsAddrs[includeIdx], fsstOffsetsCapacities[includeIdx],
-                        offsetsBytes, MemoryTag.NATIVE_INDEX_READER);
-                fsstOffsetsCapacities[includeIdx] = offsetsBytes;
-            }
-
-            // Estimate the chunk's decoded size from this chunk's compressed
-            // span (chunk-local, not block-wide). Pointer-shift the source
-            // offsets so the JNI sees the chunk's slice as a self-contained
-            // block; src*Addr stays at the absolute compressed-bytes base so
-            // fsst_decompress reads from the right file position.
-            long chunkOffsetsAddr = blockOffsetsAddr + (long) chunkStart * srcOffsetsWidth;
-            long compressedChunkStart = readVarBlockOffset(blockOffsetsAddr, chunkStart, longOffsets);
-            long compressedChunkEnd = readVarBlockOffset(blockOffsetsAddr, chunkStart + chunkCount, longOffsets);
-            long compressedChunkLen = compressedChunkEnd - compressedChunkStart;
-            // FSST worst-case expansion is 8x; pad up so the first attempt
-            // usually succeeds without a realloc-retry round-trip. Floor at
-            // 256 bytes for very short chunks.
-            long initialDstCap = Math.max(compressedChunkLen * 8L, 256L);
-            if (fsstDstCapacities[includeIdx] < initialDstCap) {
-                fsstDstAddrs[includeIdx] = Unsafe.realloc(
-                        fsstDstAddrs[includeIdx], fsstDstCapacities[includeIdx],
-                        initialDstCap, MemoryTag.NATIVE_INDEX_READER);
-                fsstDstCapacities[includeIdx] = initialDstCap;
-            }
-
-            while (true) {
-                long decoded = FSSTNative.decompressBlock(
-                        fsstDecoderAddrs[includeIdx],
-                        mem.addressOf(dataBase), chunkOffsetsAddr, srcOffsetsWidth, chunkCount,
-                        fsstDstAddrs[includeIdx], fsstDstCapacities[includeIdx],
-                        fsstOffsetsAddrs[includeIdx]
-                );
-                if (decoded >= 0) {
-                    break;
-                }
-                long newCap = fsstDstCapacities[includeIdx] * 2L;
-                fsstDstAddrs[includeIdx] = Unsafe.realloc(
-                        fsstDstAddrs[includeIdx], fsstDstCapacities[includeIdx],
-                        newCap, MemoryTag.NATIVE_INDEX_READER);
-                fsstDstCapacities[includeIdx] = newCap;
-            }
-
-            fsstCachedChunkStarts[includeIdx] = chunkStart;
-            return false;
+            target.textSize = hi - lo;
+            target.offsets += (long) lowest * target.offsetSize;
         }
 
         private long peekDenseKeyMaxValueUpperBound(int gen, int genKeyCount) {
@@ -3322,58 +3474,147 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
             return peekDeltaKeyMinValue(baseAddr, encodedOffset);
         }
 
+        // Finds the text at the current row. False where it is NULL.
         private boolean resolveVarSidecar(int includeIdx) {
-            MemoryMR mem = sidecarMems.getQuick(includeIdx);
-            if (mem.size() == 0) {
+            if (cachedSidecarIdx < 0) {
+                text.ofNulls(1);
+                varValueSize = 0;
+                varValueAddr = 0;
                 return false;
             }
-            int ordinal = isCurrentGenDense
-                    ? denseVarKeyStartCount + cachedSidecarIdx
-                    : cachedSidecarIdx;
-            long blockBase = isCurrentGenDense
-                    ? findDenseVarBlockBase(includeIdx)
-                    : currentGenSidecarOffsets.getQuick(includeIdx);
-            if (blockBase < 0) {
-                return false;
-            }
-            int rawCount = Unsafe.getInt(mem.addressOf(blockBase));
-            boolean fsst = (rawCount & FSSTNative.FSST_BLOCK_FLAG) != 0;
-            boolean longOffsets = (rawCount & PostingIndexUtils.LONG_OFFSETS_FLAG) != 0;
-            int count = rawCount & ~(FSSTNative.FSST_BLOCK_FLAG | PostingIndexUtils.LONG_OFFSETS_FLAG);
-            if (ordinal >= count) {
-                return false;
-            }
+            locateTexts(includeIdx, cachedSidecarIdx, 1, false, text);
+            varValueSize = text.textSize;
+            varValueAddr = varValueSize > 0 ? text.address + readVarBlockOffset(text.offsets, 0, text.offsetSize == Long.BYTES) : 0;
+            return varValueSize > 0;
+        }
 
-            if (fsst) {
-                if (isFsstChunkUnavailable(mem, blockBase, count, ordinal, includeIdx, longOffsets)) {
-                    return false;
-                }
-                int chunkOrdinal = (int) (ordinal - fsstCachedChunkStarts[includeIdx]);
-                long offsBase = fsstOffsetsAddrs[includeIdx];
-                long lo = Unsafe.getLong(offsBase + (long) chunkOrdinal * Long.BYTES);
-                long hi = Unsafe.getLong(offsBase + (long) (chunkOrdinal + 1) * Long.BYTES);
-                if (lo == hi) {
-                    return false;
-                }
-                varValueAddr = fsstDstAddrs[includeIdx] + lo;
-                varValueSize = hi - lo;
-                return true;
-            }
+        protected final void setNullRunState(int size) {
+            cachedSidecarIdx = -1;
+            runFirst = -1;
+            runSize = size;
+            runStep = 0;
+        }
 
-            long offsetsAddr = mem.addressOf(blockBase + 4);
-            long lo = readVarBlockOffset(offsetsAddr, ordinal, longOffsets);
-            long hi = readVarBlockOffset(offsetsAddr, ordinal + 1, longOffsets);
-            if (lo == hi) {
-                return false;
+        protected final void setSingleRunState(int sidecarIdx) {
+            cachedSidecarIdx = sidecarIdx;
+            runFirst = sidecarIdx;
+            runSize = 1;
+            runStep = 1;
+        }
+
+        protected final void cacheSidecarKeyAddrsForSingle(int stride, int localKey) {
+            if (isSkippingSidecarCache || coverCount == 0 || sealedGenKeyCount <= 0) {
+                return;
             }
-            long dataBase = blockBase + 4 + varBlockOffsetsSize(count, longOffsets);
-            varValueAddr = mem.addressOf(dataBase + lo);
-            varValueSize = hi - lo;
-            return true;
+            if (keyBlockAddrs == null || keyBlockAddrs.length < coverCount) {
+                keyBlockAddrs = new long[coverCount];
+            }
+            if (isFrozen() && stride == singleCachedStride && sealedGenKeyCount == singleCachedGenKeyCount
+                    && singleKeyOffsetsAddrs != null
+                    && (activeCoverColumns == singleCachedCoverColumns || Arrays.equals(activeCoverColumns, singleCachedCoverColumns))) {
+                if (localKey >= singleStrideKs) {
+                    Arrays.fill(keyBlockAddrs, 0, coverCount, 0L);
+                    return;
+                }
+                if (activeCoverColumns != null) {
+                    for (int i = 0, n = activeCoverColumns.length; i < n; i++) {
+                        final int c = activeCoverColumns[i];
+                        if (c >= 0 && c < coverCount) {
+                            keyBlockAddrs[c] = resolveSingleKeyBlock(c, localKey);
+                        }
+                    }
+                } else {
+                    for (int c = 0; c < coverCount; c++) {
+                        keyBlockAddrs[c] = resolveSingleKeyBlock(c, localKey);
+                    }
+                }
+                cachedKeyBlockStride = stride;
+                return;
+            }
+            final int sc = PostingIndexUtils.strideCount(sealedGenKeyCount);
+            if (stride >= sc) {
+                Arrays.fill(keyBlockAddrs, 0, coverCount, 0L);
+                return;
+            }
+            final int siSize = PostingIndexUtils.strideIndexSize(sealedGenKeyCount);
+            final int ks = PostingIndexUtils.keysInStride(sealedGenKeyCount, stride);
+            if (localKey >= ks) {
+                Arrays.fill(keyBlockAddrs, 0, coverCount, 0L);
+                return;
+            }
+            if (isFrozen()) {
+                if (singleKeyOffsetsAddrs == null || singleKeyOffsetsAddrs.length < coverCount) {
+                    singleKeyOffsetsAddrs = new long[coverCount];
+                    singleDataBaseAddrs = new long[coverCount];
+                    singleDataLimits = new long[coverCount];
+                    singleColTypes = new int[coverCount];
+                }
+                if (activeCoverColumns != null) {
+                    for (int i = 0, n = activeCoverColumns.length; i < n; i++) {
+                        final int c = activeCoverColumns[i];
+                        if (c >= 0 && c < coverCount) {
+                            populateSingleStrideCache(c, stride, siSize, ks);
+                            keyBlockAddrs[c] = resolveSingleKeyBlock(c, localKey);
+                        }
+                    }
+                } else {
+                    for (int c = 0; c < coverCount; c++) {
+                        populateSingleStrideCache(c, stride, siSize, ks);
+                        keyBlockAddrs[c] = resolveSingleKeyBlock(c, localKey);
+                    }
+                }
+                singleCachedStride = stride;
+                singleCachedGenKeyCount = sealedGenKeyCount;
+                singleCachedCoverColumns = activeCoverColumns;
+                singleStrideKs = ks;
+                cachedKeyBlockStride = stride;
+                return;
+            }
+            cachedKeyBlockStride = -1;
+            cacheSidecarKeyAddrs(stride, localKey);
+        }
+
+        private void populateSingleStrideCache(int includeIdx, int stride, int siSize, int ks) {
+            final MemoryMR mem = sidecarMems.getQuick(includeIdx);
+            final int columnType = sidecarColumnTypes.getQuick(includeIdx);
+            singleColTypes[includeIdx] = columnType;
+            final long strideIdxOffset = PostingIndexUtils.PC_HEADER_SIZE + (long) stride * Long.BYTES;
+            if (ColumnType.isVarSize(columnType) || strideIdxOffset + 2 * Long.BYTES > mem.size()) {
+                singleKeyOffsetsAddrs[includeIdx] = 0;
+                return;
+            }
+            final long strideOff = mem.getLong(strideIdxOffset);
+            if (mem.getLong(strideIdxOffset + Long.BYTES) == strideOff) {
+                singleKeyOffsetsAddrs[includeIdx] = 0;
+                return;
+            }
+            final long keyOffsetsSize = (long) ks * Long.BYTES;
+            if (isBlockOutside(strideOff, mem.size() - siSize - keyOffsetsSize)) {
+                singleKeyOffsetsAddrs[includeIdx] = DAMAGED_BLOCK;
+                return;
+            }
+            final long keyOffsetsStart = siSize + strideOff;
+            singleKeyOffsetsAddrs[includeIdx] = mem.addressOf(keyOffsetsStart);
+            singleDataBaseAddrs[includeIdx] = mem.addressOf(keyOffsetsStart + keyOffsetsSize);
+            singleDataLimits[includeIdx] = mem.size() - keyOffsetsStart - keyOffsetsSize;
+        }
+
+        private long resolveSingleKeyBlock(int includeIdx, int localKey) {
+            final long offsetsAddr = singleKeyOffsetsAddrs[includeIdx];
+            if (offsetsAddr == 0 || offsetsAddr == DAMAGED_BLOCK) {
+                return offsetsAddr;
+            }
+            final long keyBlockOff = Unsafe.getLong(offsetsAddr + (long) localKey * Long.BYTES);
+            final long limit = singleDataLimits[includeIdx];
+            if (isBlockOutside(keyBlockOff, limit)) {
+                return DAMAGED_BLOCK;
+            }
+            final long address = singleDataBaseAddrs[includeIdx] + keyBlockOff;
+            return CoveringCompressor.isBlock(address, limit - keyBlockOff, singleColTypes[includeIdx]) ? address : DAMAGED_BLOCK;
         }
 
         protected void cacheSidecarKeyAddrs(int stride, int localKey) {
-            if (coverCount == 0 || sealedGenKeyCount <= 0) {
+            if (isSkippingSidecarCache || coverCount == 0 || sealedGenKeyCount <= 0) {
                 return;
             }
             if (stride == cachedKeyBlockStride) {
@@ -3393,49 +3634,17 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
                 keyBlockAddrs = new long[coverCount];
             }
 
-            for (int c = 0; c < coverCount; c++) {
-                MemoryMR mem = sidecarMems.getQuick(c);
-                if (mem.size() == 0) {
-                    keyBlockAddrs[c] = 0;
-                    continue;
+            if (activeCoverColumns != null) {
+                for (int i = 0, n = activeCoverColumns.length; i < n; i++) {
+                    int c = activeCoverColumns[i];
+                    if (c >= 0 && c < coverCount) {
+                        keyBlockAddrs[c] = findKeyBlock(c, stride, localKey, siSize, ks);
+                    }
                 }
-                long strideIdxOffset = PostingIndexUtils.PC_HEADER_SIZE + (long) stride * Long.BYTES;
-                // Need both this stride's offset and the next one for the
-                // empty-stride guard. The stride index has strideCount + 1
-                // entries so reading [stride+1] is in-bounds.
-                if (strideIdxOffset + 2 * Long.BYTES > mem.size()) {
-                    keyBlockAddrs[c] = 0;
-                    continue;
+            } else {
+                for (int c = 0; c < coverCount; c++) {
+                    keyBlockAddrs[c] = findKeyBlock(c, stride, localKey, siSize, ks);
                 }
-                long strideOff = mem.getLong(strideIdxOffset);
-                long nextStrideOff = mem.getLong(strideIdxOffset + Long.BYTES);
-                // Empty stride: writer records strideOff[s] == strideOff[s+1]
-                // when the stride contributed no bytes. Continuing would
-                // interpret the next stride's keyOffsets as ours and yield
-                // garbage keyBlockStart pointers. Mirrors the patched peer at
-                // PostingIndexFwdReader/BwdReader.
-                if (nextStrideOff == strideOff) {
-                    keyBlockAddrs[c] = 0;
-                    continue;
-                }
-                long strideDataStart = siSize + strideOff;
-                if (strideDataStart >= mem.size()) {
-                    keyBlockAddrs[c] = 0;
-                    continue;
-                }
-                long keyOffsetsEnd = strideDataStart + (long) ks * Long.BYTES;
-                if (keyOffsetsEnd > mem.size()) {
-                    keyBlockAddrs[c] = 0;
-                    continue;
-                }
-                long keyOffsetsAddr = mem.addressOf(strideDataStart);
-                long keyBlockOff = Unsafe.getLong(keyOffsetsAddr + (long) localKey * Long.BYTES);
-                long keyBlockStart = keyOffsetsEnd + keyBlockOff;
-                if (keyBlockStart + 4 > mem.size()) {
-                    keyBlockAddrs[c] = 0;
-                    continue;
-                }
-                keyBlockAddrs[c] = mem.addressOf(keyBlockStart);
             }
             cachedKeyBlockStride = stride;
         }
@@ -3479,7 +3688,19 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
             // 0 here is harmless — sparse reads are the only consumer of this cache.
             for (int c = 0; c < coverCount; c++) {
                 MemoryMR mem = sidecarMems.getQuick(c);
-                currentGenSidecarOffsets.setQuick(c, mem.size() == 0 ? 0L : mem.getLong((long) gen * Long.BYTES));
+                long offset = 0;
+                if (mem.size() > 0) {
+                    final long slotOffset = (long) gen * Long.BYTES;
+                    if (slotOffset < 0 || slotOffset + Long.BYTES > mem.size()) {
+                        offset = DAMAGED_BLOCK;
+                    } else {
+                        offset = mem.getLong(slotOffset);
+                        if (isBlockOutside(offset, mem.size())) {
+                            offset = DAMAGED_BLOCK;
+                        }
+                    }
+                }
+                currentGenSidecarOffsets.setQuick(c, offset);
             }
         }
 
@@ -3492,10 +3713,9 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
          * point queries never pay the bulk-decode cost.
          */
         protected boolean ensureColumnDecoded(int includeIdx) {
-            return ensureColumnDecoded(includeIdx, false);
-        }
-
-        private boolean ensureColumnDecoded(int includeIdx, boolean bulk) {
+            if (isSingleRow) {
+                return false;
+            }
             if (colCacheBlockAddrs == null) {
                 colCacheAddrs = new long[coverCount];
                 colCacheBlockAddrs = new long[coverCount];
@@ -3511,9 +3731,7 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
             }
             if (colPointBlockAddrs[includeIdx] != blockAddr) {
                 colPointBlockAddrs[includeIdx] = blockAddr;
-                if (!bulk) {
-                    return false;
-                }
+                return false;
             }
             int rawCount = Unsafe.getInt(blockAddr);
             int count = rawCount & ~CoveringCompressor.RAW_BLOCK_FLAG;
@@ -3578,6 +3796,9 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
             this.sidecarOrdinal = 0;
             this.sidecarStrideKeyStart = 0;
             this.cachedKeyBlockStride = -1;
+            this.singleCachedStride = -1;
+            this.singleCachedGenKeyCount = -1;
+            this.singleCachedCoverColumns = null;
             this.cachedSidecarIdx = 0;
             this.isCurrentGenDense = false;
             if (colCacheBlockAddrs != null) {

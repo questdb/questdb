@@ -6,6 +6,7 @@ mod tests;
 use crate::allocator::{AcVec, AllocFailure};
 use crate::parquet::error::{fmt_err, ParquetResult};
 use crate::parquet_read::decoders::MiniblockIterator;
+use crate::parquet_read::page::ValuePosition;
 use parquet2::encoding::delta_bitpacked;
 
 use std::mem::size_of;
@@ -78,6 +79,16 @@ pub trait DataPageSlicer {
     fn skip(&mut self, count: usize) -> ParquetResult<()>;
     fn count(&self) -> usize;
     fn data_size(&self) -> usize;
+
+    /// See `Pushable::position`.
+    fn position(&self, _read: usize) -> ValuePosition {
+        ValuePosition::default()
+    }
+
+    /// See `Pushable::resume`.
+    fn resume(&mut self, at: ValuePosition) -> ParquetResult<()> {
+        self.skip(at.values)
+    }
 }
 
 pub struct DataPageFixedSlicer<'a, const N: usize> {
@@ -578,6 +589,15 @@ impl DataPageSlicer for PlainVarSlicer<'_> {
     #[inline]
     fn data_size(&self) -> usize {
         self.data.len()
+    }
+
+    fn position(&self, read: usize) -> ValuePosition {
+        ValuePosition { values: read, offset: self.pos }
+    }
+
+    fn resume(&mut self, at: ValuePosition) -> ParquetResult<()> {
+        self.pos = at.offset;
+        Ok(())
     }
 }
 

@@ -229,7 +229,8 @@ public class UpdateJoinTest extends AbstractCairoTest {
                               condition: d.k = s.k
                                 Table Scan table: dst workers: 1
                                   filter: d.v > 0
-                                Table Scan table: src workers: 1
+                                Hash Build workers: 1
+                                    Table Scan table: src workers: 1
                         """ : """
                         SelectedRecord
                             Hash Join Light
@@ -293,7 +294,12 @@ public class UpdateJoinTest extends AbstractCairoTest {
                                                 Row forward scan
                                                 Frame forward scan on: uj_source
                                 """);
-                assertRows(compiler, "id\tcopied\tlabel\n1\t111\tA\n2\t0\tB\n3\t33\tC\n");
+                // UpdateOperatorImpl keeps the first emitted match per target rowId.
+                // Legacy HashJoinLight walks duplicate build chains LIFO (111 first), while
+                // batch Hash Join walks them FIFO (11 first); both report 2 affected target rows.
+                assertRows(compiler, isBatchEngine()
+                        ? "id\tcopied\tlabel\n1\t11\tA\n2\t0\tB\n3\t33\tC\n"
+                        : "id\tcopied\tlabel\n1\t111\tA\n2\t0\tB\n3\t33\tC\n");
             }
             dropRows();
         });

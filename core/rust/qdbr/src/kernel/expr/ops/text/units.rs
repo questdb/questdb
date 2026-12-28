@@ -31,7 +31,7 @@ use crate::kernel::expr::view::{copy_bytes, map_units, Encoding, Utf16, Utf8, Vi
 use std::mem::size_of;
 use std::simd::cmp::{SimdOrd, SimdPartialEq};
 use std::simd::num::SimdUint;
-use std::simd::Simd;
+use std::simd::{Simd, ToBytes};
 
 /// What [`Units::ascii`] reads a unit outside of ASCII as.
 pub const NOT_ASCII: u8 = 0xFF;
@@ -202,6 +202,64 @@ pub fn copy_ascii<E: Units>(from: &[E::Unit], to: &mut [u8]) {
         copy_bytes(E::bytes(from), to);
     } else {
         map_units(from, to, E::ascii);
+    }
+}
+
+/// The units of the longest text that a [`Short`] holds.
+pub const SHORT: usize = 16;
+
+/// The characters of a text of up to 16 of them, all of ASCII, and zeros after its
+/// end. Most texts are that short, and one vector then changes and stores them
+/// without a loop over their length.
+#[derive(Copy, Clone)]
+pub struct Short {
+    text: Simd<u8, SHORT>,
+    len: usize,
+}
+
+impl Short {
+    /// The text `units`, which is ASCII when `is_ascii` and may be otherwise.
+    #[inline(always)]
+    pub fn of<E: Units>(units: &[E::Unit], is_ascii: bool) -> Option<Self> {
+        if units.len() > SHORT {
+            return None;
+        }
+        let words = first_sixteen::<E>(units);
+        const HIGH_BITS: u64 = u64::from_ne_bytes([0x80; 8]);
+        if !is_ascii && (words[0] | words[1]) & HIGH_BITS != 0 {
+            return None;
+        }
+        let text = Simd::<u64, 2>::from_array(words).to_le_bytes();
+        Some(Self { text, len: units.len() })
+    }
+
+    /// The text of what `f` makes of its characters: a zero of a zero.
+    #[inline(always)]
+    pub fn map(self, f: impl Fn(Simd<u8, SHORT>) -> Simd<u8, SHORT>) -> Self {
+        Self { text: f(self.text), ..self }
+    }
+
+    /// Writes the text to the start of `to`, and zeros after it, up to [`SHORT`]
+    /// units.
+    #[inline(always)]
+    pub fn write<E: Units>(self, to: &mut [E::Unit]) {
+        let halves = to.as_chunks_mut::<8>().0;
+        for (half, text) in halves.iter_mut().zip(self.text.as_array().as_chunks().0) {
+            *half = E::of_ascii_8(*text);
+        }
+    }
+
+    /// Stores the text. The bytes after it, zeros, are room for the next value.
+    #[inline(always)]
+    pub fn store<E: Units>(self, arena: &mut Arena) -> KernelResult<View> {
+        let size = size_of::<E::Unit>();
+        let room = arena.reserve(SHORT * size, 1)?;
+        self.write::<E>(E::of_bytes_mut(room));
+        let prefix = room
+            .first_chunk()
+            .map_or(0, |bytes| u32::from_le_bytes(*bytes));
+        let address = arena.commit(self.len * size)?.as_ptr() as u64;
+        Ok(View::from_parts(self.len, true, prefix, address))
     }
 }
 

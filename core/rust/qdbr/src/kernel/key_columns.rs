@@ -1,0 +1,2148 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+
+//! Keys of columns: how the values of a row become one word that a kernel compares, and
+//! the hash that places it. Every kernel that brings equal keys together reads them
+//! here, so that all hash a key alike.
+//!
+//! - Columns whose values take up to 8 bytes together are the word: the
+//!   sign-extended value of one column, or the values of several side by side. Two
+//!   words are equal exactly when the keys are. A row that keeps the word takes
+//!   4 bytes for it when the values fit.
+//! - The word of any other key, such as one of a VARCHAR or a UUID, is its 64-bit
+//!   hash. The row keeps the values too, and a search compares them once their hashes
+//!   agree.
+//!
+//! Every input of a kernel brings a key column in one type; the planner converts. Values
+//! are equal when their bytes are, as they are to the record sinks of LEGACY: -0.0
+//! differs from 0.0, and NULL equals NULL. A key column may ask instead that NULL
+//! equals nothing.
+//!
+//! A key of microseconds also reads a column of nanoseconds. A time between two
+//! microseconds has no value in that key: its row equals nothing, whatever NULL equals.
+//!
+//! # SYMBOL keys
+//!
+//! Two inputs may bring a SYMBOL column with a dictionary each. [`SymbolKeys`] tells
+//! which one their keys then refer to. The first row that has a key translates it, through its
+//! text, and the result is kept, so a kernel hashes no text per row. The drivers that look for
+//! the keys of one build side or table share the results, see [`Translator`].
+//!
+//! # What the word of a key costs
+//!
+//! Instructions per row, estimates from the compiled loops, not measured:
+//!
+//! | loop | SSE2 | AVX2 | AVX-512 |
+//! |---|---|---|---|
+//! | a column of 4 bytes as the word | 1.0 | 0.5 | 0.25 |
+//! | a column of 4 bytes beside others in the word | 2.5 | 1.0 | 0.5 |
+//! | the rows of a LONG column whose NULL equals nothing | 4.4 | 1.4 | 0.6 |
+//! | nanoseconds as microseconds | 22 | 7.1 | 1.8 |
+//! | a column of up to 8 bytes in a hash | 5.0 | 2.0 | 1.0 |
+//! | a column of 16 bytes in a hash | 10.5 | 4.8 | 2.1 |
+//! | the end of a hash of columns | 6.0 | 2.5 | 1.3 |
+
+mod codes;
+mod symbols;
+mod texts;
+
+use crate::allocator::{AcVec, QdbAllocator};
+use crate::kernel::error::{KernelError, KernelResult};
+use crate::kernel::expr::arena::Arena;
+use crate::kernel::expr::array::{walk, Array};
+use crate::kernel::expr::errors::CellError;
+use crate::kernel::expr::input::{ColumnDesc, DictInput};
+use crate::kernel::expr::types::{null_bytes, tag, SqlType};
+use crate::kernel::expr::vector::{Value, Vector};
+use crate::kernel::expr::view::{View, KEY_MASK};
+use crate::kernel::group::dict_cache::{DictHashCache, MAX_DICT_CACHE_ENTRIES};
+use crate::kernel::hash::{
+    finish_columns, finish_hashes, fold_word, fold_words, hash_var, COLUMNS_SEED,
+};
+use crate::kernel::lists::{copied, renew_room, room_for, Excess, Renew};
+use crate::kernel::prefetch::prefetch_read;
+use crate::kernel::row_store::{ColumnReader, Field, RowLayout};
+use crate::kernel::simd::{dispatch, KeyRange, Simd, SimdTask, Tier, Words, CHUNK};
+pub use codes::{Code, CodeFormat, KeyCodes, CODE_WORDS};
+use std::hint::select_unpredictable;
+use std::ops::{Deref, DerefMut};
+use std::simd::num::SimdUint;
+use std::simd::u8x16;
+use std::slice;
+use symbols::Translation;
+pub use symbols::{has_place_for_each, BuildSymbols, Name, SymbolIndex, SymbolKeys, Translator};
+
+/// A column of a key.
+#[derive(Copy, Clone, Debug)]
+pub struct KeyPart {
+    pub ty: SqlType,
+    /// Whether NULL equals NULL, else it equals nothing.
+    pub is_null_equal: bool,
+}
+
+/// What the word of a key is.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum KeyForm {
+    /// The key itself, of which a row keeps 4 bytes.
+    Word32,
+    /// The key itself, of which a row keeps 8 bytes.
+    Word64,
+    /// The hash of the key.
+    Hash,
+}
+
+impl KeyForm {
+    /// The bytes of the word in a row.
+    pub fn width(self) -> usize {
+        match self {
+            KeyForm::Word32 => 4,
+            KeyForm::Word64 | KeyForm::Hash => 8,
+        }
+    }
+}
+
+/// A word as the rows of a table keep it.
+pub trait StoredWord: Copy + Eq {
+    fn of(word: u64) -> Self;
+
+    /// The word a row keeps, as the key reader makes it.
+    fn word(self) -> u64;
+
+    /// # Safety
+    /// A row lies at `row`.
+    unsafe fn read(row: u64) -> Self;
+}
+
+impl StoredWord for u32 {
+    #[inline(always)]
+    fn of(word: u64) -> Self {
+        word as u32
+    }
+
+    #[inline(always)]
+    fn word(self) -> u64 {
+        self as i32 as i64 as u64
+    }
+
+    #[inline(always)]
+    unsafe fn read(row: u64) -> Self {
+        // SAFETY: the word is the start of the row (caller).
+        unsafe { (row as *const u32).read_unaligned() }
+    }
+}
+
+impl StoredWord for u64 {
+    #[inline(always)]
+    fn of(word: u64) -> Self {
+        word
+    }
+
+    #[inline(always)]
+    fn word(self) -> u64 {
+        self
+    }
+
+    #[inline(always)]
+    unsafe fn read(row: u64) -> Self {
+        // SAFETY: the word is the start of the row (caller).
+        unsafe { (row as *const u64).read_unaligned() }
+    }
+}
+
+/// Runs `$body` with `$W` as the word that rows of `$form` keep.
+macro_rules! with_word {
+    ($form:expr, $W:ident => $body:expr) => {
+        match $form {
+            $crate::kernel::key_columns::KeyForm::Word32 => {
+                type $W = u32;
+                $body
+            }
+            _ => {
+                type $W = u64;
+                $body
+            }
+        }
+    };
+}
+pub(crate) use with_word;
+
+/// What the columns of a key are.
+pub struct KeyShape {
+    columns: AcVec<KeyPart>,
+    form: KeyForm,
+}
+
+impl KeyShape {
+    pub fn new(keys: &[KeyPart], allocator: &QdbAllocator) -> KernelResult<Self> {
+        Self::of(copied(keys, allocator)?)
+    }
+
+    pub fn of(columns: AcVec<KeyPart>) -> KernelResult<Self> {
+        if columns.is_empty() {
+            return Err(KernelError::invalid("a key without a column"));
+        }
+        // a value whose size varies fits in no word
+        let widths = columns.iter().map(|key| match key.ty.is_variable() {
+            true => 16,
+            false => key.ty.fixed_width().unwrap_or(16),
+        });
+        let size: usize = widths.sum();
+        let form = match size {
+            0..=4 => KeyForm::Word32,
+            5..=8 => KeyForm::Word64,
+            _ => KeyForm::Hash,
+        };
+        Ok(Self { columns, form })
+    }
+
+    pub fn columns(&self) -> &[KeyPart] {
+        &self.columns
+    }
+
+    pub fn form(&self) -> KeyForm {
+        self.form
+    }
+
+    /// Whether some column has a NULL that equals NULL.
+    pub fn has_equal_nulls(&self) -> bool {
+        self.columns.iter().any(|column| column.is_null_equal)
+    }
+
+    /// The rows of a table of keys: the word, and behind a word that is a hash the values.
+    pub fn layout(&self, allocator: &QdbAllocator) -> KernelResult<RowLayout> {
+        let columns = self.columns.iter().enumerate();
+        let types = columns.map(|(at, column)| (column.ty, self.offset(at)));
+        RowLayout::new(self.form.width(), types, allocator)
+    }
+
+    /// Where the value of the key column `index` lies in the word, when the word is
+    /// the key.
+    pub fn offset(&self, index: usize) -> Option<usize> {
+        if self.form == KeyForm::Hash {
+            return None;
+        }
+        let before = self.columns.get(..index)?;
+        Some(
+            before
+                .iter()
+                .filter_map(|column| column.ty.fixed_width())
+                .sum(),
+        )
+    }
+
+    /// The word of an integer key that means NULL, which lies far from the others.
+    pub fn sentinel(&self) -> i64 {
+        match self.columns.first().map(|column| column.ty.tag()) {
+            Some(tag::INT | tag::SYMBOL) if self.columns.len() == 1 => i32::MIN as i64,
+            _ => i64::MIN,
+        }
+    }
+}
+
+/// The words of a batch of keys, and their hashes. Its lists are as long as the largest batch
+/// that needed them.
+pub struct KeyWords {
+    form: KeyForm,
+    rows: usize,
+    /// The words, a chunk at a time, each padded, see [`Words`].
+    words: AcVec<Words>,
+    /// The hashes of the words, once [`KeyWords::hash`] ran. Unused when the words are
+    /// hashes.
+    hashes: AcVec<Words>,
+    is_hashed: bool,
+    /// The values of the keys, once `has_pairs`. This list has whole chunks and is as long as the
+    /// largest batch yet: a batch that began it anew would write each pair twice.
+    pairs: AcVec<[u64; 2]>,
+    /// Whether [`Keys::read_pairs`] ran for this batch.
+    has_pairs: bool,
+}
+
+impl Renew for KeyWords {
+    fn renew(&mut self, excess: &mut Excess) {
+        (self.rows, self.is_hashed) = (0, false);
+        self.words.renew(excess);
+        self.hashes.renew(excess);
+        self.pairs.renew(excess);
+    }
+}
+
+impl KeyWords {
+    fn new(form: KeyForm, allocator: &QdbAllocator) -> Self {
+        Self {
+            form,
+            rows: 0,
+            words: AcVec::new_in(allocator.clone()),
+            hashes: AcVec::new_in(allocator.clone()),
+            is_hashed: false,
+            pairs: AcVec::new_in(allocator.clone()),
+            has_pairs: false,
+        }
+    }
+
+    /// Begins a batch of `rows` rows, at most [`BATCH_ROWS`], and returns the words to
+    /// fill.
+    fn begin(&mut self, rows: usize) -> KernelResult<&mut [u64]> {
+        self.rows = 0;
+        self.is_hashed = false;
+        self.has_pairs = false;
+        make_chunks(&mut self.words, rows)?;
+        self.rows = rows;
+        // SAFETY: as for `flat`, and the chunks have as many words.
+        Ok(unsafe { slice::from_raw_parts_mut(self.words.as_mut_ptr() as *mut u64, rows) })
+    }
+
+    /// Ends the batch, whose words are written.
+    fn end(&mut self) {
+        if let Some(last) = self.rows.checked_sub(1) {
+            let len = last % CHUNK + 1;
+            if let Some(chunk) = self.words.get_mut(last / CHUNK) {
+                chunk.pad(len);
+            }
+        }
+    }
+
+    pub fn form(&self) -> KeyForm {
+        self.form
+    }
+
+    /// The number of rows.
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// The word of each row.
+    pub fn words(&self) -> &[u64] {
+        flat(&self.words, self.rows)
+    }
+
+    /// The words, a chunk of rows at a time.
+    pub fn chunks(&self) -> &[Words] {
+        &self.words
+    }
+
+    /// Hashes the keys, for a kernel that places them by their hash.
+    pub fn hash(&mut self, tier: Tier) -> KernelResult<()> {
+        if self.is_hashed || self.form == KeyForm::Hash {
+            return Ok(());
+        }
+        make_chunks(&mut self.hashes, self.rows)?;
+        let task = HashWords {
+            words: &self.words,
+            hashes: &mut self.hashes,
+            rows: self.rows,
+        };
+        dispatch(tier, task);
+        self.is_hashed = true;
+        Ok(())
+    }
+
+    /// The hashes, a chunk of rows at a time, none before [`KeyWords::hash`].
+    pub fn hash_chunks(&self) -> &[Words] {
+        match self.form {
+            KeyForm::Hash => &self.words,
+            _ if self.is_hashed => &self.hashes,
+            _ => &[],
+        }
+    }
+
+    /// The values of the key of each row, and others behind the last one. None before
+    /// [`Keys::read_pairs`].
+    pub fn pairs(&self) -> &[[u64; 2]] {
+        if self.has_pairs {
+            &self.pairs
+        } else {
+            &[]
+        }
+    }
+
+    /// The hash of each row, none before [`KeyWords::hash`].
+    pub fn hashes(&self) -> &[u64] {
+        flat(self.hash_chunks(), self.rows)
+    }
+}
+
+/// Makes `chunks` hold `rows` words at least.
+fn make_chunks(chunks: &mut AcVec<Words>, rows: usize) -> KernelResult<()> {
+    let count = rows.div_ceil(CHUNK);
+    if chunks.len() < count {
+        chunks.resize_with(count, Words::new)?;
+    }
+    Ok(())
+}
+
+/// Where the values of a row of keys begin, behind a hash.
+const PAIR_AT: usize = 8;
+
+/// Whether the values of the rows of `layout` take at most 16 bytes behind a hash, and none
+/// lies elsewhere, so that two keys are equal when these bytes are: a *pair* of words.
+pub fn is_pair(layout: &RowLayout) -> bool {
+    let is_inside = |field: &Field| {
+        !field.ty.is_variable()
+            && field.offset >= PAIR_AT
+            && field.offset + field.width <= PAIR_AT + size_of::<[u64; 2]>()
+    };
+    layout.fields().iter().all(is_inside)
+}
+
+/// The values of a key whose row, of a layout that [`is_pair`], lies at `row`.
+///
+/// # Safety
+/// [`Keys::store`] wrote the row.
+#[inline(always)]
+pub unsafe fn read_pair(row: u64) -> [u64; 2] {
+    // SAFETY: the values lie in the row, or space of it that `store` zeroed.
+    unsafe { ((row as usize + PAIR_AT) as *const [u64; 2]).read_unaligned() }
+}
+
+/// A batch of keys, of the columns of an input or of the rows of a table.
+pub trait Keys: DerefMut<Target = KeyWords> {
+    /// Fills [`KeyWords::pairs`], when the keys have a layout that [`is_pair`]: the values of
+    /// each key as they lie in a row.
+    fn read_pairs(&mut self, layout: &RowLayout, tier: Tier) -> KernelResult<()>;
+
+    /// Whether the key of each row equals none, whatever its words say, or `None` when that
+    /// of no row does.
+    fn unequal(&self) -> Option<&[bool]>;
+
+    /// Clears `is_equal[i]` where the key of the row `at[i]` of the batch differs from
+    /// that of the table's row at `rows[i]`, whose words are equal hashes.
+    ///
+    /// # Safety
+    /// The batch has the rows `at`. Those of the table have the layout `layout`, whose first
+    /// values are the key columns, and their texts are readable, as are those of the batch.
+    unsafe fn compare(
+        &self,
+        layout: &RowLayout,
+        tier: Tier,
+        at: &[u32],
+        rows: &[u64],
+        is_equal: &mut [bool],
+    ) -> KernelResult<()>;
+
+    /// [`Keys::compare`] for rows whose texts lie apart outside the caches: it asks for their
+    /// memory ahead.
+    ///
+    /// # Safety
+    /// As for [`Keys::compare`].
+    unsafe fn compare_far(
+        &self,
+        layout: &RowLayout,
+        tier: Tier,
+        at: &[u32],
+        rows: &[u64],
+        is_equal: &mut [bool],
+    ) -> KernelResult<()> {
+        let chunks = at.chunks(CHUNK).zip(rows.chunks(CHUNK));
+        for ((at, rows), is_equal) in chunks.zip(is_equal.chunks_mut(CHUNK)) {
+            // SAFETY: forwarded to the caller, in both calls.
+            unsafe {
+                prefetch_texts(layout, rows);
+                self.compare(layout, tier, at, rows, is_equal)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes the values of the key of the row `at[i]` of the batch to the row at
+    /// `rows[i]`. Texts that do not last go to `arena`, or stay in the batch when there is none.
+    ///
+    /// # Safety
+    /// The batch has the rows `at`. Those written have the layout `layout`, whose first values
+    /// are the key columns, and no one else reads or writes them. The texts of the batch are
+    /// readable.
+    unsafe fn write(
+        &self,
+        layout: &RowLayout,
+        at: &[u32],
+        rows: &[u64],
+        arena: Option<&mut Arena>,
+    ) -> KernelResult<()>;
+
+    /// Writes the key of the row `at[i]` of the batch to the row of a table of keys at
+    /// `rows[i]`: the word, and behind a hash the values, as [`Keys::write`] does.
+    ///
+    /// # Safety
+    /// As for [`Keys::write`], and the layout is that of [`KeyShape::layout`].
+    unsafe fn store(
+        &self,
+        layout: &RowLayout,
+        at: &[u32],
+        rows: &[u64],
+        arena: Option<&mut Arena>,
+    ) -> KernelResult<()> {
+        // SAFETY: a row starts with its word, and the rest is forwarded to the caller, in this
+        // block.
+        unsafe {
+            let words = self.words();
+            with_word!(self.form(), W => {
+                for (&at, &row) in at.iter().zip(rows) {
+                    (row as *mut W).write_unaligned(W::of(value_of(words, at)));
+                }
+            });
+            if self.form() != KeyForm::Hash {
+                return Ok(());
+            }
+            if self.pairs().is_empty() {
+                if is_pair(layout) {
+                    // the bytes that no value takes
+                    for &row in rows {
+                        ((row as usize + PAIR_AT) as *mut [u64; 2]).write_unaligned([0; 2]);
+                    }
+                }
+                return self.write(layout, at, rows, arena);
+            }
+            write_each(self.pairs(), at, rows, PAIR_AT);
+        }
+        Ok(())
+    }
+}
+
+/// Deferred single-key [`layout::DICT`] column handed from [`KeyReader::read_columns`] to
+/// `Groups::find` (`DictGroupCache`), or materialized lazily by [`KeyReader::fill_words`].
+#[derive(Copy, Clone)]
+pub(crate) struct PendingDict {
+    pub desc: ColumnDesc,
+    pub column: u32,
+    pub rows: usize,
+}
+
+/// Lazily boxed dictionary scratch state for [`KeyReader`], allocated only when a `layout::DICT`
+/// batch arrives so non-dictionary queries pay zero inline struct overhead.
+struct KeyDictState {
+    /// Deferred single-key `layout::DICT` batch for `DictGroupCache`.
+    pending_dict: Option<PendingDict>,
+    /// Per-column RG hash caches for `VARCHAR` `layout::DICT` keys (lazily allocated).
+    dict_hashes: AcVec<DictHashCache>,
+    /// Per-column dense `i32` codes of the current batch when `dict_batch[col]` is `Some`.
+    dict_codes: AcVec<AcVec<i32>>,
+    /// `(dict_id, dict_len)` of the current batch per column when using `dict_hashes`.
+    dict_batch: AcVec<Option<(u64, u32)>>,
+}
+
+impl Renew for KeyDictState {
+    fn renew(&mut self, excess: &mut Excess) {
+        self.pending_dict = None;
+        for cache in self.dict_hashes.iter_mut() {
+            cache.renew(excess);
+        }
+        renew_room(&mut self.dict_hashes, excess);
+        for codes in self.dict_codes.iter_mut() {
+            codes.renew(excess);
+        }
+        renew_room(&mut self.dict_codes, excess);
+        self.dict_batch.renew(excess);
+    }
+}
+
+impl KeyDictState {
+    fn new(allocator: &QdbAllocator) -> Self {
+        Self {
+            pending_dict: None,
+            dict_hashes: AcVec::new_in(allocator.clone()),
+            dict_codes: AcVec::new_in(allocator.clone()),
+            dict_batch: AcVec::new_in(allocator.clone()),
+        }
+    }
+}
+
+/// The keys of a batch of columns.
+pub struct KeyReader {
+    words: KeyWords,
+    readers: AcVec<ColumnReader>,
+    /// Whether the key of a row equals none, because of a NULL, of a time between two
+    /// microseconds, which reads as NULL, or of a text that a symbol map lacks. Empty when no
+    /// column has such keys.
+    is_unequal: AcVec<bool>,
+    has_unequal: bool,
+    translations: AcVec<Translation>,
+    /// Whether the texts of each column outlast the batch where they are, see
+    /// [`KeyReader::leave_texts`].
+    is_lasting: AcVec<bool>,
+    /// Lazily allocated `layout::DICT` caches and deferred descriptor.
+    dict_state: Option<Box<KeyDictState, QdbAllocator>>,
+    codes: KeyCodes,
+}
+
+impl Renew for KeyReader {
+    fn renew(&mut self, excess: &mut Excess) {
+        self.words.renew(excess);
+        self.codes.renew(excess);
+        self.readers.iter_mut().for_each(|own| own.renew(excess));
+        self.is_unequal.renew(excess);
+        self.has_unequal = false;
+        let translations = self.translations.iter_mut();
+        translations.for_each(|own| own.renew(excess));
+        self.is_lasting.renew(excess);
+        if let Some(state) = &mut self.dict_state {
+            state.renew(excess);
+            if excess.takes(size_of::<KeyDictState>()) {
+                self.dict_state = None;
+            }
+        }
+    }
+}
+
+impl KeyReader {
+    pub fn new(shape: &KeyShape, allocator: &QdbAllocator) -> KernelResult<Self> {
+        let mut reader = Self {
+            words: KeyWords::new(shape.form, allocator),
+            readers: AcVec::with_capacity_in(shape.columns.len(), allocator.clone())?,
+            is_unequal: AcVec::new_in(allocator.clone()),
+            has_unequal: false,
+            translations: AcVec::new_in(allocator.clone()),
+            is_lasting: AcVec::new_in(allocator.clone()),
+            dict_state: None,
+            codes: KeyCodes::new(allocator),
+        };
+        for column in shape.columns.iter() {
+            reader
+                .readers
+                .push(ColumnReader::new(column.ty, allocator)?)?;
+            reader.translations.push(Translation::new(allocator))?;
+        }
+        Ok(reader)
+    }
+
+    /// Reads the keys of `rows` rows, at most [`BATCH_ROWS`], and returns the error of
+    /// the first row whose key failed. `own` has the index of each key column in
+    /// `columns`.
+    ///
+    /// # Safety
+    /// As for [`ColumnReader::read`].
+    pub unsafe fn read(
+        &mut self,
+        shape: &KeyShape,
+        columns: &[ColumnDesc],
+        own: &[u32],
+        rows: usize,
+        symbols: SymbolKeys,
+        tier: Tier,
+    ) -> KernelResult<Option<CellError>> {
+        // SAFETY: forwarded to the caller.
+        let failure = unsafe { self.read_columns_inner(shape, columns, own, rows, tier, false) }?;
+        self.fill_words(rows, symbols, tier)?;
+        Ok(failure)
+    }
+
+    /// As [`KeyReader::read`], but leaves the words to a call of [`KeyReader::fill_words`], which
+    /// [`KeyReader::integers`] or `Groups::find_dict` may spare.
+    ///
+    /// # Safety
+    /// As for [`ColumnReader::read`].
+    pub unsafe fn read_columns(
+        &mut self,
+        shape: &KeyShape,
+        columns: &[ColumnDesc],
+        own: &[u32],
+        rows: usize,
+        tier: Tier,
+    ) -> KernelResult<Option<CellError>> {
+        // SAFETY: forwarded to the caller.
+        unsafe { self.read_columns_inner(shape, columns, own, rows, tier, true) }
+    }
+
+    /// Has the keys of the next batches point at the texts of the columns that `lasting` flags,
+    /// one byte for each column of a batch or none, instead of copies: their memory stays readable
+    /// for as long as the keys. `own` has the index of each key column.
+    pub fn leave_texts(&mut self, own: &[u32], lasting: &[u8]) -> KernelResult<()> {
+        self.is_lasting.clear();
+        let is_lasting = |&column: &u32| lasting.get(column as usize).is_some_and(|&flag| flag > 0);
+        self.is_lasting.extend(own.iter().map(is_lasting))?;
+        Ok(())
+    }
+
+    /// The codes of the keys of a batch, which it need not have, and which no other call reads.
+    /// They let a map find the keys before [`KeyReader::read_columns`].
+    pub fn codes(&mut self) -> &mut KeyCodes {
+        &mut self.codes
+    }
+
+    /// Shared column-reading implementation for [`KeyReader::read`] and [`KeyReader::read_columns`].
+    ///
+    /// # Safety
+    /// As for [`ColumnReader::read`].
+    unsafe fn read_columns_inner(
+        &mut self,
+        shape: &KeyShape,
+        columns: &[ColumnDesc],
+        own: &[u32],
+        rows: usize,
+        tier: Tier,
+        defer_single_dict: bool,
+    ) -> KernelResult<Option<CellError>> {
+        let mut failure: Option<CellError> = None;
+        self.is_unequal.clear();
+        self.has_unequal = false;
+        if let Some(state) = &mut self.dict_state {
+            state.pending_dict = None;
+            for batch in state.dict_batch.iter_mut() {
+                *batch = None;
+            }
+        }
+        // Defer single-key `layout::DICT` materialization so `Groups::find` can run
+        // `DictGroupCache` directly over `i32` codes with a single `DictInput::parse` per batch.
+        if defer_single_dict && self.readers.len() == 1 && shape.columns[0].is_null_equal {
+            if let Some(&column) = own.first() {
+                let desc = *columns.get(column as usize).ok_or_else(|| {
+                    KernelError::invalid(format!("a batch without its key column {column}"))
+                })?;
+                let ty = self.readers[0].ty();
+                if DictInput::is_cache_eligible(&desc, ty, MAX_DICT_CACHE_ENTRIES) {
+                    let state = ensure_key_dict(&mut self.dict_state, self.is_unequal.allocator())?;
+                    state.pending_dict = Some(PendingDict { desc, column, rows });
+                    return Ok(None);
+                }
+            }
+        }
+        let col_count = self.readers.len();
+        let form = self.words.form;
+        for (at, (reader, &column)) in self.readers.iter_mut().zip(own).enumerate() {
+            let mut desc = *columns.get(column as usize).ok_or_else(|| {
+                KernelError::invalid(format!("a batch without its key column {column}"))
+            })?;
+            let is_finer = reader.ty() == SqlType::TIMESTAMP_MICRO
+                && desc.ty == SqlType::TIMESTAMP_NANO.code();
+            if is_finer {
+                // both are a LONG with the same NULL
+                desc.ty = reader.ty().code();
+            }
+            if !is_finer
+                && form == KeyForm::Hash
+                && reader.ty() == SqlType::VARCHAR
+                && DictInput::is_cache_eligible(&desc, SqlType::VARCHAR, MAX_DICT_CACHE_ENTRIES)
+            {
+                let allocator = self.is_unequal.allocator();
+                let state = ensure_key_dict(&mut self.dict_state, allocator)?;
+                ensure_dict_slots(
+                    col_count,
+                    allocator,
+                    &mut state.dict_hashes,
+                    &mut state.dict_codes,
+                    &mut state.dict_batch,
+                )?;
+                // Single `DictInput::parse` and single pass populating both views and `i32` codes.
+                // SAFETY: forwarded to the caller.
+                let info = unsafe {
+                    reader.read_dict_varchar_with_codes(
+                        &desc,
+                        column,
+                        rows,
+                        &mut state.dict_codes[at],
+                    )
+                }?;
+                state.dict_batch[at] = Some(info);
+            } else {
+                // SAFETY: forwarded to the caller.
+                unsafe { reader.read(&desc, column, rows, tier) }?;
+            }
+            if is_finer {
+                self.is_unequal.resize(rows, false)?;
+                let times = reader.values_mut()?;
+                let is_unequal = &mut self.is_unequal;
+                self.has_unequal |= dispatch(tier, ToMicros { times, is_unequal });
+            }
+            let first = reader.errors().iter().min_by_key(|error| error.row);
+            failure = match (failure, first) {
+                (Some(known), Some(first)) if first.row >= known.row => Some(known),
+                (known, first) => first.copied().or(known),
+            };
+        }
+        // a NULL that equals nothing
+        let columns = shape.columns.iter().zip(self.readers.iter());
+        for (column, reader) in columns.filter(|(column, _)| !column.is_null_equal) {
+            self.is_unequal.resize(rows, false)?;
+            let task = MarkNulls {
+                values: Column::of(reader.vector(), column.ty)?,
+                ty: column.ty,
+                is_null: &mut self.is_unequal,
+            };
+            self.has_unequal |= dispatch(tier, task)?;
+        }
+        Ok(failure)
+    }
+
+    /// Takes any deferred single-key [`layout::DICT`] descriptor stashed by
+    /// [`KeyReader::read_columns`].
+    pub(crate) fn take_pending_dict(&mut self) -> Option<PendingDict> {
+        self.dict_state
+            .as_mut()
+            .and_then(|state| state.pending_dict.take())
+    }
+
+    /// The SQL type of the single key column.
+    pub(crate) fn single_ty(&self) -> SqlType {
+        self.readers[0].ty()
+    }
+
+    /// Reads a synthetic single-column [`layout::DICT`] batch (the unique missed codes from
+    /// `DictGroupCache` Pass 2) and fills its key words.
+    ///
+    /// # Safety
+    /// As for [`KeyReader::read`].
+    pub(crate) unsafe fn read_single_dict(
+        &mut self,
+        desc: &ColumnDesc,
+        column: u32,
+        rows: usize,
+        tier: Tier,
+    ) -> KernelResult<()> {
+        debug_assert_eq!(self.readers.len(), 1);
+        if let Some(state) = &mut self.dict_state {
+            state.pending_dict = None;
+            for batch in state.dict_batch.iter_mut() {
+                *batch = None;
+            }
+        }
+        self.is_unequal.clear();
+        self.has_unequal = false;
+        // SAFETY: forwarded to the caller.
+        unsafe { self.readers[0].read(desc, column, rows, tier) }?;
+        self.fill_words(rows, SymbolKeys::Own, tier)
+    }
+
+    /// Forgets the symbols it translated, before the first batch that probes another
+    /// table.
+    pub fn forget_symbols(&mut self) {
+        self.translations.iter_mut().for_each(Translation::forget);
+    }
+
+    /// The columns of the key, as [`KeyReader::read`] left them.
+    pub fn columns_mut(&mut self) -> &mut [ColumnReader] {
+        &mut self.readers
+    }
+
+    /// The key of each row, if it is an integer of 4 bytes that equals itself: the word without its
+    /// upper half, which only repeats the sign. That of a SYMBOL is of the dictionary of its batch.
+    pub fn integers(&self) -> Option<&[i32]> {
+        if self
+            .dict_state
+            .as_ref()
+            .is_some_and(|state| state.pending_dict.is_some())
+        {
+            return None;
+        }
+        match &self.readers[..] {
+            [reader]
+                if self.words.form == KeyForm::Word32
+                    && !self.has_unequal
+                    // narrower ones are none of 4 bytes, and an error for them costs more than
+                    // to look up the batch
+                    && reader.vector().width() == size_of::<i32>()
+                    && !reader.vector().is_scalar() =>
+            {
+                reader.vector().values().ok()
+            }
+            _ => None,
+        }
+    }
+
+    /// Fills the words with the columns of the last [`KeyReader::read_columns`].
+    pub fn fill_words(
+        &mut self,
+        rows: usize,
+        mut symbols: SymbolKeys,
+        tier: Tier,
+    ) -> KernelResult<()> {
+        if let Some(pending) = self.take_pending_dict() {
+            let ty = self.readers[0].ty();
+            if self.words.form == KeyForm::Hash
+                && ty == SqlType::VARCHAR
+                && DictInput::is_cache_eligible(
+                    &pending.desc,
+                    SqlType::VARCHAR,
+                    MAX_DICT_CACHE_ENTRIES,
+                )
+            {
+                let allocator = self.is_unequal.allocator();
+                let state = ensure_key_dict(&mut self.dict_state, allocator)?;
+                ensure_dict_slots(
+                    self.readers.len(),
+                    allocator,
+                    &mut state.dict_hashes,
+                    &mut state.dict_codes,
+                    &mut state.dict_batch,
+                )?;
+                // SAFETY: `fill_words` runs on the live batch of the preceding `read_columns`.
+                let info = unsafe {
+                    self.readers[0].read_dict_varchar_with_codes(
+                        &pending.desc,
+                        pending.column,
+                        pending.rows,
+                        &mut state.dict_codes[0],
+                    )
+                }?;
+                state.dict_batch[0] = Some(info);
+            } else {
+                // SAFETY: as above.
+                unsafe { self.readers[0].read(&pending.desc, pending.column, pending.rows, tier) }?;
+            }
+        }
+        let Self {
+            readers,
+            words: batch,
+            translations,
+            is_unequal,
+            has_unequal,
+            is_lasting: _,
+            dict_state,
+            codes: _,
+        } = self;
+        let form = batch.form;
+        let words = batch.begin(rows)?;
+        if form == KeyForm::Hash || readers.len() > 1 {
+            // what the columns add to
+            words.fill(match form {
+                KeyForm::Hash => COLUMNS_SEED,
+                _ => 0,
+            });
+        }
+        let mut shift = 0;
+        let columns = readers.iter().zip(translations.iter_mut()).enumerate();
+        for (at, (reader, translation)) in columns {
+            let (vector, ty) = (reader.vector(), reader.ty());
+            if form == KeyForm::Hash {
+                if let Some(state) = dict_state.as_deref_mut() {
+                    if let Some((dict_id, dict_len)) = state.dict_batch.get(at).and_then(|b| *b) {
+                        let views: &[View] = vector.values()?;
+                        let codes = state.dict_codes[at].get(..rows).unwrap_or_default();
+                        let cache = &mut state.dict_hashes[at];
+                        cache.prepare(dict_id, dict_len)?;
+                        dispatch(tier, FoldDictHashes { cache, codes, views, words });
+                        shift += 8 * vector.width() as u32;
+                        continue;
+                    }
+                }
+            }
+            let mut values = Column::of(vector, ty)?;
+            translation.begin();
+            if let (Column::Four(keys), Some(own)) = (&values, vector.symbols()) {
+                // SAFETY: the dictionary is that of the current batch.
+                if unsafe { translation.read(at, keys, own, &mut symbols) }? {
+                    is_unequal.resize(rows, false)?;
+                    *has_unequal |= translation.mark_missing(is_unequal, tier);
+                }
+            }
+            if let Some(keys) = translation.keys() {
+                values = Column::Four(keys);
+            }
+            let part = match form {
+                KeyForm::Hash => Part::Hashed(ty),
+                _ if readers.len() == 1 => Part::Whole,
+                _ => Part::Packed(shift),
+            };
+            dispatch(tier, AddColumn { values, part, words })?;
+            shift += 8 * vector.width() as u32;
+        }
+        if form == KeyForm::Hash || readers.len() > 1 {
+            dispatch(tier, EndWords { form, words });
+        }
+        batch.end();
+        Ok(())
+    }
+}
+
+impl Deref for KeyReader {
+    type Target = KeyWords;
+
+    fn deref(&self) -> &KeyWords {
+        &self.words
+    }
+}
+
+impl DerefMut for KeyReader {
+    fn deref_mut(&mut self) -> &mut KeyWords {
+        &mut self.words
+    }
+}
+
+impl Keys for KeyReader {
+    fn read_pairs(&mut self, layout: &RowLayout, tier: Tier) -> KernelResult<()> {
+        if !is_pair(layout) {
+            return Err(KernelError::invalid("a key wider than two words"));
+        }
+        let words = &mut self.words;
+        if words.has_pairs {
+            // those of this batch already
+            return Ok(());
+        }
+        // the bytes between two fields stay 0, as every batch writes the same ones
+        let pairs = room_for(words.rows.next_multiple_of(CHUNK), &mut words.pairs)?;
+        let columns = self.readers.iter().zip(self.translations.iter());
+        for (index, (reader, translation)) in columns.enumerate() {
+            let field = layout.field(index)?;
+            let at = field.offset - PAIR_AT;
+            let values = match translation.keys() {
+                Some(keys) => Column::Four(keys),
+                None => Column::of(reader.vector(), field.ty)?,
+            };
+            dispatch(tier, PutPairs { values, pairs, at })?;
+        }
+        words.has_pairs = true;
+        Ok(())
+    }
+
+    fn unequal(&self) -> Option<&[bool]> {
+        self.has_unequal.then_some(&self.is_unequal)
+    }
+
+    unsafe fn compare(
+        &self,
+        layout: &RowLayout,
+        tier: Tier,
+        at: &[u32],
+        rows: &[u64],
+        is_equal: &mut [bool],
+    ) -> KernelResult<()> {
+        let first = first_of_run(at);
+        let columns = self.readers.iter().zip(self.translations.iter());
+        for (index, (reader, translation)) in columns.enumerate() {
+            let field = layout.field(index)?;
+            let (vector, offset) = (reader.vector(), field.offset);
+            macro_rules! compare {
+                ($values:expr) => {
+                    compare_column($values, first, at, rows, offset, is_equal)
+                };
+            }
+            // SAFETY: forwarded to the caller, in every arm.
+            unsafe {
+                if let Some(keys) = translation.keys() {
+                    compare!(keys);
+                    continue;
+                }
+                match field.width {
+                    1 => compare!(vector.values::<u8>()?),
+                    2 => compare!(vector.values::<u16>()?),
+                    4 => compare!(vector.values::<u32>()?),
+                    8 => compare!(vector.values::<u64>()?),
+                    16 if !field.ty.is_variable() => compare!(vector.values::<[u64; 2]>()?),
+                    32 => compare!(vector.values::<[u64; 4]>()?),
+                    _ if field.ty.is_text() => {
+                        let views: &[View] = vector.values()?;
+                        if let Some(views) = run_of(views, first, at.len()) {
+                            let views = views.iter().map(|view| &raw const *view);
+                            texts::compare(tier, field.ty, views, rows, offset, is_equal);
+                        } else {
+                            let views = views.as_ptr();
+                            let views = at.iter().map(|&at| views.wrapping_add(at as usize));
+                            texts::compare(tier, field.ty, views, rows, offset, is_equal);
+                        }
+                    }
+                    _ => {
+                        let values: &[View] = vector.values()?;
+                        for ((&at, &row), is_equal) in at.iter().zip(rows).zip(is_equal.iter_mut())
+                        {
+                            let value = value_of(values, at);
+                            let other = ((row as usize + offset) as *const View).read_unaligned();
+                            *is_equal = *is_equal && is_same_value(value, other, field.ty);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    unsafe fn write(
+        &self,
+        layout: &RowLayout,
+        at: &[u32],
+        rows: &[u64],
+        mut arena: Option<&mut Arena>,
+    ) -> KernelResult<()> {
+        let columns = self.readers.iter().zip(self.translations.iter());
+        for (index, (reader, translation)) in columns.enumerate() {
+            let field = layout.field(index)?;
+            let (vector, offset) = (reader.vector(), field.offset);
+            // SAFETY: forwarded to the caller, in every arm.
+            unsafe {
+                let values = match translation.keys() {
+                    Some(keys) => Column::Four(keys),
+                    None => Column::of(vector, field.ty)?,
+                };
+                match values {
+                    Column::One(values) => write_each(values, at, rows, offset),
+                    Column::Two(values) => write_each(values, at, rows, offset),
+                    Column::Four(values) => write_each(values, at, rows, offset),
+                    Column::Eight(values) => write_each(values, at, rows, offset),
+                    Column::Sixteen(values) => write_each(values, at, rows, offset),
+                    Column::ThirtyTwo(values) => write_each(values, at, rows, offset),
+                    Column::Views(values) => {
+                        let is_lasting = self.is_lasting.get(index) == Some(&true);
+                        let mut arena = arena.as_deref_mut().filter(|_| !is_lasting);
+                        for (&at, &row) in at.iter().zip(rows) {
+                            let mut value = value_of(values, at);
+                            if let Some(arena) = &mut arena {
+                                value = value.copy_to(field.ty, arena)?;
+                            }
+                            ((row as usize + offset) as *mut View).write_unaligned(value);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The keys of rows of a table, whose texts last.
+pub struct StoredKeys {
+    words: KeyWords,
+    /// The address of each row. This list is as long as the largest batch yet.
+    rows: AcVec<u64>,
+}
+
+impl Renew for StoredKeys {
+    fn renew(&mut self, excess: &mut Excess) {
+        self.words.renew(excess);
+        self.rows.renew(excess);
+    }
+}
+
+impl StoredKeys {
+    pub fn new(form: KeyForm, allocator: &QdbAllocator) -> Self {
+        Self {
+            words: KeyWords::new(form, allocator),
+            rows: AcVec::new_in(allocator.clone()),
+        }
+    }
+
+    /// Reads the keys of the `rows` rows from `start` on, at most [`BATCH_ROWS`].
+    ///
+    /// # Safety
+    /// The rows lie `stride` bytes apart and start with a key.
+    pub unsafe fn read(&mut self, start: u64, stride: usize, rows: usize) -> KernelResult<()> {
+        // SAFETY: forwarded to the caller.
+        unsafe { self.read_rows((0..rows).map(|at| start + (at * stride) as u64)) }
+    }
+
+    /// Reads the keys of `rows`, at most [`BATCH_ROWS`].
+    ///
+    /// # Safety
+    /// The rows start with a key.
+    pub unsafe fn read_rows(
+        &mut self,
+        rows: impl ExactSizeIterator<Item = u64> + Clone,
+    ) -> KernelResult<()> {
+        let addresses = room_for(rows.len(), &mut self.rows)?;
+        for (address, row) in addresses.iter_mut().zip(rows.clone()) {
+            *address = row;
+        }
+        let form = self.words.form;
+        let words = self.words.begin(rows.len())?;
+        // SAFETY: forwarded to the caller.
+        unsafe { read_words(form, rows, words) };
+        self.words.end();
+        Ok(())
+    }
+
+    /// Reads the keys of `rows`, the addresses of at most [`BATCH_ROWS`] rows.
+    ///
+    /// # Safety
+    /// Each row starts with a key.
+    pub unsafe fn read_at(&mut self, rows: impl Iterator<Item = u64>) -> KernelResult<()> {
+        self.rows.clear();
+        self.rows.extend(rows)?;
+        let form = self.words.form;
+        let words = self.words.begin(self.rows.len())?;
+        with_word!(form, W => {
+            for (word, &row) in words.iter_mut().zip(self.rows.iter()) {
+                // SAFETY: forwarded to the caller.
+                *word = unsafe { W::read(row) }.word();
+            }
+        });
+        self.words.end();
+        Ok(())
+    }
+
+    fn row(&self, at: u32) -> u64 {
+        self.rows.get(at as usize).copied().unwrap_or(0)
+    }
+}
+
+impl Deref for StoredKeys {
+    type Target = KeyWords;
+
+    fn deref(&self) -> &KeyWords {
+        &self.words
+    }
+}
+
+impl DerefMut for StoredKeys {
+    fn deref_mut(&mut self) -> &mut KeyWords {
+        &mut self.words
+    }
+}
+
+impl Keys for StoredKeys {
+    fn read_pairs(&mut self, _layout: &RowLayout, _tier: Tier) -> KernelResult<()> {
+        let words = &mut self.words;
+        let pairs = room_for(words.rows.next_multiple_of(CHUNK), &mut words.pairs)?;
+        for (pair, &row) in pairs.iter_mut().zip(self.rows.iter().take(words.rows)) {
+            // SAFETY: the rows start with a key, see `read`.
+            *pair = unsafe { read_pair(row) };
+        }
+        words.has_pairs = true;
+        Ok(())
+    }
+
+    fn unequal(&self) -> Option<&[bool]> {
+        None
+    }
+
+    /// [`StoredKeys::compare`] asks for all texts.
+    unsafe fn compare_far(
+        &self,
+        layout: &RowLayout,
+        tier: Tier,
+        at: &[u32],
+        rows: &[u64],
+        is_equal: &mut [bool],
+    ) -> KernelResult<()> {
+        // SAFETY: forwarded to the caller.
+        unsafe { self.compare(layout, tier, at, rows, is_equal) }
+    }
+
+    unsafe fn compare(
+        &self,
+        layout: &RowLayout,
+        tier: Tier,
+        at: &[u32],
+        rows: &[u64],
+        is_equal: &mut [bool],
+    ) -> KernelResult<()> {
+        if layout.has_texts() {
+            // those of rows that lie together may lie anywhere
+            let mut own = [0; CHUNK];
+            for (at, rows) in at.chunks(CHUNK).zip(rows.chunks(CHUNK)) {
+                own.iter_mut()
+                    .zip(at)
+                    .for_each(|(own, &at)| *own = self.row(at));
+                // SAFETY: forwarded to the caller, in both calls.
+                unsafe {
+                    prefetch_texts(layout, own.get(..at.len()).unwrap_or_default());
+                    prefetch_texts(layout, rows);
+                }
+            }
+        }
+        for field in layout.fields() {
+            let offset = field.offset;
+            // SAFETY: the batch has the rows `at` (caller), which are those of `self.rows`.
+            let own = |&at: &u32| unsafe { value_of(&self.rows, at) } as usize + offset;
+            macro_rules! compare {
+                ($type:ty) => {{
+                    let values = at
+                        .iter()
+                        .map(own)
+                        .map(|at| (at as *const $type).read_unaligned());
+                    compare_each(values, rows, offset, is_equal)
+                }};
+            }
+            // SAFETY: forwarded to the caller, in every arm.
+            unsafe {
+                match field.width {
+                    1 => compare!(u8),
+                    2 => compare!(u16),
+                    4 => compare!(u32),
+                    8 => compare!(u64),
+                    16 if !field.ty.is_variable() => compare!([u64; 2]),
+                    32 => compare!([u64; 4]),
+                    _ if field.ty.is_text() => {
+                        let views = at.iter().map(|at| own(at) as *const View);
+                        texts::compare(tier, field.ty, views, rows, offset, is_equal);
+                    }
+                    _ => {
+                        for ((at, &row), is_equal) in at.iter().zip(rows).zip(is_equal.iter_mut()) {
+                            let read = |at: usize| (at as *const View).read_unaligned();
+                            let (value, other) = (read(own(at)), read(row as usize + offset));
+                            *is_equal = *is_equal && is_same_value(value, other, field.ty);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    unsafe fn write(
+        &self,
+        layout: &RowLayout,
+        at: &[u32],
+        rows: &[u64],
+        _arena: Option<&mut Arena>,
+    ) -> KernelResult<()> {
+        for (&at, &row) in at.iter().zip(rows) {
+            let from = self.row(at) as *const u8;
+            // SAFETY: both rows start with a key of the layout, and lie in different tables
+            // (caller).
+            unsafe { from.copy_to_nonoverlapping(row as *mut u8, layout.stride()) };
+        }
+        Ok(())
+    }
+}
+
+/// Asks for the memory of the texts, or other values whose size varies, of the keys at `rows`.
+///
+/// # Safety
+/// As for [`Keys::compare`].
+unsafe fn prefetch_texts(layout: &RowLayout, rows: &[u64]) {
+    for field in layout.fields().iter().filter(|it| it.ty.is_variable()) {
+        for &row in rows {
+            // SAFETY: the row has a view at this offset.
+            let text = unsafe { ((row as usize + field.offset) as *const View).read_unaligned() };
+            prefetch_read(text.address() as *const u8);
+        }
+    }
+}
+
+/// The value of the row `at` of a batch.
+///
+/// # Safety
+/// The batch has that row, and `values` one for each of its rows.
+#[inline(always)]
+unsafe fn value_of<T: Copy>(values: &[T], at: u32) -> T {
+    debug_assert!((at as usize) < values.len());
+    // SAFETY: forwarded to the caller.
+    unsafe { *values.get_unchecked(at as usize) }
+}
+
+/// Writes the value of the row `at[i]` of the batch to the row at `rows[i]`.
+///
+/// # Safety
+/// As for [`Keys::write`], and a value lies at `offset` of each row.
+#[inline(always)]
+unsafe fn write_each<T: Value>(values: &[T], at: &[u32], rows: &[u64], offset: usize) {
+    for (&at, &row) in at.iter().zip(rows) {
+        // SAFETY: forwarded to the caller.
+        unsafe { ((row as usize + offset) as *mut T).write_unaligned(value_of(values, at)) };
+    }
+}
+
+/// [`compare_each`] for the values that `values` has of the rows `at` of a batch, whose
+/// [`first_of_run`] is `first`.
+///
+/// # Safety
+/// As for [`Keys::compare`], and a value lies at `offset` of each row.
+#[inline(always)]
+unsafe fn compare_column<T: Value + PartialEq>(
+    values: &[T],
+    first: Option<u32>,
+    at: &[u32],
+    rows: &[u64],
+    offset: usize,
+    is_equal: &mut [bool],
+) {
+    // SAFETY: forwarded to the caller, in all calls.
+    unsafe {
+        if let Some(values) = run_of(values, first, at.len()) {
+            compare_each(values.iter().copied(), rows, offset, is_equal);
+        } else {
+            let values = at.iter().map(|&at| value_of(values, at));
+            compare_each(values, rows, offset, is_equal);
+        }
+    }
+}
+
+/// Clears `is_equal` for each of `values` that differs from the one at `offset` of the row at the
+/// same place of `rows`.
+///
+/// # Safety
+/// A value lies at `offset` of each row.
+#[inline(always)]
+unsafe fn compare_each<T: Value + PartialEq>(
+    values: impl Iterator<Item = T>,
+    rows: &[u64],
+    offset: usize,
+    is_equal: &mut [bool],
+) {
+    for ((value, &row), is_equal) in values.zip(rows).zip(is_equal) {
+        // SAFETY: forwarded to the caller.
+        let other = unsafe { ((row as usize + offset) as *const T).read_unaligned() };
+        // a compiler makes a branch of `&=`
+        *is_equal = select_unpredictable(value == other, *is_equal, false);
+    }
+}
+
+/// The first row of `list` when the others follow it, each once and in order, as those of most
+/// lists do: a search finds nearly every row of a chunk.
+fn first_of_run(list: &[u32]) -> Option<u32> {
+    let (&first, &last) = (list.first()?, list.last()?);
+    if last.wrapping_sub(first) as usize != list.len() - 1 {
+        return None;
+    }
+    let differences = (first..).zip(list).map(|(at, &row)| at ^ row);
+    (differences.fold(0, |all, difference| all | difference) == 0).then_some(first)
+}
+
+/// The `len` values from the row `first` on, if there is one.
+fn run_of<T>(values: &[T], first: Option<u32>, len: usize) -> Option<&[T]> {
+    let first = first? as usize;
+    values.get(first..first + len)
+}
+
+/// Whether two rows of a table have equal keys.
+///
+/// # Safety
+/// As for [`KeyReader::compare`].
+pub unsafe fn has_same_key(
+    shape: &KeyShape,
+    layout: &RowLayout,
+    a: *const u8,
+    b: *const u8,
+) -> KernelResult<bool> {
+    for index in 0..shape.columns.len() {
+        // SAFETY: forwarded to the caller.
+        if !unsafe { is_same_field(layout.field(index)?, a as u64, b as u64) } {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether two rows have equal values of `field`.
+///
+/// # Safety
+/// As for [`KeyReader::compare`].
+#[inline(always)]
+unsafe fn is_same_field(field: &Field, a: u64, b: u64) -> bool {
+    /// # Safety
+    /// Both are addresses of a `T`.
+    #[inline(always)]
+    unsafe fn is_same<T: PartialEq>(a: u64, b: u64) -> bool {
+        // SAFETY: forwarded to the caller.
+        unsafe { (a as *const T).read_unaligned() == (b as *const T).read_unaligned() }
+    }
+    let (a, b) = (a + field.offset as u64, b + field.offset as u64);
+    // SAFETY: the values lie in the rows, and their texts are readable (caller).
+    unsafe {
+        match field.width {
+            1 => is_same::<u8>(a, b),
+            2 => is_same::<u16>(a, b),
+            4 => is_same::<u32>(a, b),
+            8 => is_same::<u64>(a, b),
+            16 if !field.ty.is_variable() => is_same::<[u64; 2]>(a, b),
+            32 => is_same::<[u64; 4]>(a, b),
+            _ => {
+                let read = |at: u64| (at as *const View).read_unaligned();
+                is_same_value(read(a), read(b), field.ty)
+            }
+        }
+    }
+}
+
+/// Whether two values whose size varies are equal; NULL equals NULL.
+///
+/// # Safety
+/// The views are readable.
+#[inline(always)]
+pub(crate) unsafe fn is_same_value(a: View, b: View, ty: SqlType) -> bool {
+    if ty.tag() == tag::ARRAY {
+        // SAFETY: forwarded to the caller.
+        return unsafe { is_same_array(a, b, ty) };
+    }
+    if (a.head() ^ b.head()) & KEY_MASK != 0 {
+        return false;
+    }
+    let size = a.size(ty);
+    // a prefix holds the first 4 bytes of a text, which already matched in the heads above
+    if ty.is_text() {
+        return match size {
+            0..=4 => true,
+            // SAFETY: both texts have `size` readable bytes (caller).
+            5 => unsafe { *((a.address() + 4) as *const u8) == *((b.address() + 4) as *const u8) },
+            6 => unsafe {
+                ((a.address() + 4) as *const u16).read_unaligned()
+                    == ((b.address() + 4) as *const u16).read_unaligned()
+            },
+            7..=8 => unsafe {
+                ((a.address() + (size - 4) as u64) as *const u32).read_unaligned()
+                    == ((b.address() + (size - 4) as u64) as *const u32).read_unaligned()
+            },
+            _ => unsafe { has_same_bytes(a.address(), b.address(), size) },
+        };
+    }
+    // SAFETY: forwarded to the caller; the sizes of non-text types are compared too.
+    unsafe { size == b.size(ty) && has_same_bytes(a.address(), b.address(), size) }
+}
+
+/// Canonicalizes any NaN double element to `f64::NAN.to_bits()`, preserving `-0.0` vs `+0.0`.
+#[inline(always)]
+fn canonical_f64_bits(bytes: [u8; 8]) -> u64 {
+    let val = f64::from_le_bytes(bytes);
+    if val.is_nan() {
+        f64::NAN.to_bits()
+    } else {
+        val.to_bits()
+    }
+}
+
+/// Compares two ARRAY views by logical type, shape, and row-major elements regardless of
+/// `array_type` header bits, alignment padding, or `DERIVED_FLAG` representation.
+///
+/// # Safety
+/// Both views are readable ARRAY views.
+unsafe fn is_same_array(a: View, b: View, ty: SqlType) -> bool {
+    if a.is_null() || b.is_null() {
+        return a.is_null() == b.is_null();
+    }
+    // SAFETY: forwarded to the caller.
+    let (Ok(Some(aa)), Ok(Some(bb))) =
+        (unsafe { Array::read(a, ty) }, unsafe { Array::read(b, ty) })
+    else {
+        return false;
+    };
+    if aa.ty() != bb.ty() || aa.shape() != bb.shape() {
+        return false;
+    }
+    if let (Some(xs), Some(ys)) = (aa.contiguous(), bb.contiguous()) {
+        return xs
+            .iter()
+            .zip(ys)
+            .all(|(&x, &y)| canonical_f64_bits(x) == canonical_f64_bits(y));
+    }
+    let dims = aa.dims();
+    let (a_strides, b_strides) = (aa.broadcast_strides(dims), bb.broadcast_strides(dims));
+    let inner = dims.saturating_sub(1);
+    let len = aa.length(inner);
+    let (sa, sb) = (a_strides[inner], b_strides[inner]);
+    let mut is_equal = true;
+    let ok = walk(
+        aa.shape(),
+        [&a_strides, &b_strides],
+        |[at_a, at_b]| -> KernelResult<()> {
+            if !is_equal {
+                return Ok(());
+            }
+            let xs = aa.run(at_a, sa, len)?.elements;
+            let ys = bb.run(at_b, sb, len)?.elements;
+            for i in 0..len {
+                let x = canonical_f64_bits(xs[i * sa]);
+                let y = canonical_f64_bits(ys[i * sb]);
+                if x != y {
+                    is_equal = false;
+                    break;
+                }
+            }
+            Ok(())
+        },
+    )
+    .is_ok();
+    ok && is_equal
+}
+
+/// Whether `size` bytes at two addresses are equal. For texts of 5 to 34 bytes it takes 1.6
+/// ns where a call of `memcmp` takes 2.6, on an M4 Pro.
+///
+/// # Safety
+/// Both have so many readable bytes.
+#[inline(always)]
+unsafe fn has_same_bytes(a: u64, b: u64, size: usize) -> bool {
+    /// # Safety
+    /// The bytes from `at` on are readable, as many as a `T` has.
+    #[inline(always)]
+    unsafe fn is_same<T: PartialEq>(a: u64, b: u64, at: usize) -> bool {
+        let read = |from: u64| (from as usize + at) as *const T;
+        // SAFETY: forwarded to the caller.
+        unsafe { read(a).read_unaligned() == read(b).read_unaligned() }
+    }
+    // SAFETY: every load ends at or before the byte `size`; the last one may overlap the one
+    // before it.
+    unsafe {
+        match size {
+            0..4 => (0..size).all(|at| is_same::<u8>(a, b, at)),
+            4..8 => is_same::<u32>(a, b, 0) & is_same::<u32>(a, b, size - 4),
+            8..=16 => is_same::<u64>(a, b, 0) & is_same::<u64>(a, b, size - 8),
+            _ => {
+                let mut at = 0;
+                while at < size - 16 {
+                    if !is_same::<u8x16>(a, b, at) {
+                        return false;
+                    }
+                    at += 16;
+                }
+                is_same::<u8x16>(a, b, size - 16)
+            }
+        }
+    }
+}
+
+/// Turns nanoseconds into the microseconds they equal, or into NULL, and marks each time
+/// that equals none.
+struct ToMicros<'a> {
+    times: &'a mut [i64],
+    is_unequal: &'a mut [bool],
+}
+
+impl SimdTask for ToMicros<'_> {
+    /// Whether any time equals none.
+    type Output = bool;
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) -> bool {
+        // A product instead of a quotient: modulo 2^64 a multiple of 125 times the inverse of
+        // 125 is its quotient, and any other number is taken out of the range of these. By the
+        // compiled code this takes 7 instructions per row with AVX2 and 1.8 with AVX-512, a
+        // division by the constant 16 and 3.3.
+        const INVERSE: i64 = 0x1CAC_0831_26E9_78D5;
+        const _: () = assert!(INVERSE.wrapping_mul(125) == 1);
+        const LAST: i64 = i64::MAX / 1_000;
+        const NULL: i64 = i64::MIN;
+        let mut has_unequal = false;
+        for (time, is_unequal) in self.times.iter_mut().zip(self.is_unequal) {
+            let nanos = *time;
+            let micros = (nanos >> 3).wrapping_mul(INVERSE);
+            let is_exact = (nanos & 7 == 0) & (-LAST..=LAST).contains(&micros);
+            *time = if is_exact { micros } else { NULL };
+            let equals_none = !is_exact & (nanos != NULL);
+            *is_unequal |= equals_none;
+            has_unequal |= equals_none;
+        }
+        has_unequal
+    }
+}
+
+/// The values of a key column by their width.
+#[derive(Copy, Clone)]
+enum Column<'a> {
+    One(&'a [u8]),
+    Two(&'a [u16]),
+    Four(&'a [u32]),
+    Eight(&'a [u64]),
+    Sixteen(&'a [[u64; 2]]),
+    ThirtyTwo(&'a [[u64; 4]]),
+    Views(&'a [View]),
+}
+
+impl<'a> Column<'a> {
+    fn of(vector: &'a Vector, ty: SqlType) -> KernelResult<Self> {
+        Ok(match vector.width() {
+            _ if ty.is_variable() => Column::Views(vector.values()?),
+            1 => Column::One(vector.values()?),
+            2 => Column::Two(vector.values()?),
+            4 => Column::Four(vector.values()?),
+            8 => Column::Eight(vector.values()?),
+            16 => Column::Sixteen(vector.values()?),
+            _ => Column::ThirtyTwo(vector.values()?),
+        })
+    }
+}
+
+/// Marks the rows whose value is NULL.
+struct MarkNulls<'a> {
+    values: Column<'a>,
+    ty: SqlType,
+    is_null: &'a mut [bool],
+}
+
+impl SimdTask for MarkNulls<'_> {
+    /// Whether any value is NULL.
+    type Output = KernelResult<bool>;
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) -> KernelResult<bool> {
+        let Self { values, ty, is_null } = self;
+        let null =
+            null_bytes(ty).ok_or_else(|| KernelError::invalid(format!("{ty} has no NULL")))?;
+        let mut words = [0; 4];
+        for (word, bytes) in words.iter_mut().zip(null.as_chunks::<8>().0) {
+            *word = u64::from_le_bytes(*bytes);
+        }
+        let [first, second, ..] = words;
+        let mut has_nulls = false;
+        // loops, not closures: only these compile for the tier, see `simd`
+        macro_rules! mark {
+            ($values:expr, $value:ident => $test:expr) => {
+                for (is_null, &$value) in is_null.iter_mut().zip($values) {
+                    let test = $test;
+                    *is_null |= test;
+                    has_nulls |= test;
+                }
+            };
+        }
+        match (ty.tag(), values) {
+            // types without a NULL
+            (tag::BOOLEAN | tag::BYTE | tag::SHORT, _) => {}
+            (tag::FLOAT, Column::Four(values)) => mark!(values, v => f32::from_bits(v).is_nan()),
+            (tag::DOUBLE, Column::Eight(values)) => mark!(values, v => f64::from_bits(v).is_nan()),
+            (_, Column::One(values)) => mark!(values, v => v == first as u8),
+            (_, Column::Two(values)) => mark!(values, v => v == first as u16),
+            (_, Column::Four(values)) => mark!(values, v => v == first as u32),
+            (_, Column::Eight(values)) => mark!(values, v => v == first),
+            (_, Column::Sixteen(values)) => mark!(values, v => v == [first, second]),
+            (_, Column::ThirtyTwo(values)) => mark!(values, v => v == words),
+            (_, Column::Views(values)) => mark!(values, v => v.is_null()),
+        }
+        Ok(has_nulls)
+    }
+}
+
+/// What a column brings to the words of its keys.
+#[derive(Copy, Clone)]
+enum Part {
+    /// The word is the sign-extended value.
+    Whole,
+    /// The value starts at this bit of the word.
+    Packed(u32),
+    /// The word is the hash of the columns so far, and those of this type come next.
+    Hashed(SqlType),
+}
+
+/// The hashes that a loop folds at once.
+const HASH_LANES: usize = 8;
+
+type Lanes<T> = std::simd::Simd<T, HASH_LANES>;
+
+/// Adds a column to the words of the keys.
+struct AddColumn<'a> {
+    values: Column<'a>,
+    part: Part,
+    words: &'a mut [u64],
+}
+
+impl SimdTask for AddColumn<'_> {
+    type Output = KernelResult<()>;
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) -> KernelResult<()> {
+        let words = self.words;
+        // loops, not closures: only these compile for the tier, see `simd`
+        macro_rules! each {
+            ($values:expr, |$word:ident, $value:ident| $new:expr) => {
+                for (word, &$value) in words.iter_mut().zip($values) {
+                    let $word = *word;
+                    *word = $new;
+                }
+            };
+        }
+        // the same for many values at once
+        macro_rules! fold {
+            ($values:expr) => {{
+                let (lanes, rest) = words.as_chunks_mut::<HASH_LANES>();
+                let (values, last) = $values.as_chunks::<HASH_LANES>();
+                for (words, &values) in lanes.iter_mut().zip(values) {
+                    let values = Lanes::from_array(values).cast();
+                    *words = fold_words(Lanes::from_array(*words), values).to_array();
+                }
+                for (word, &value) in rest.iter_mut().zip(last) {
+                    *word = fold_word(*word, value as u64);
+                }
+            }};
+        }
+        match (self.part, self.values) {
+            (Part::Whole, Column::One(values)) => each!(values, |_w, v| v as i8 as i64 as u64),
+            (Part::Whole, Column::Two(values)) => each!(values, |_w, v| v as i16 as i64 as u64),
+            (Part::Whole, Column::Four(values)) => each!(values, |_w, v| v as i32 as i64 as u64),
+            (Part::Whole, Column::Eight(values)) => each!(values, |_w, v| v),
+            (Part::Packed(at), Column::One(values)) => each!(values, |w, v| w | (v as u64) << at),
+            (Part::Packed(at), Column::Two(values)) => each!(values, |w, v| w | (v as u64) << at),
+            (Part::Packed(at), Column::Four(values)) => each!(values, |w, v| w | (v as u64) << at),
+            (Part::Hashed(_), Column::One(values)) => fold!(values),
+            (Part::Hashed(_), Column::Two(values)) => fold!(values),
+            (Part::Hashed(_), Column::Four(values)) => fold!(values),
+            (Part::Hashed(_), Column::Eight(values)) => fold!(values),
+            (Part::Hashed(_), Column::Sixteen(values)) => {
+                let (lanes, rest) = words.as_chunks_mut::<HASH_LANES>();
+                let (values, last) = values.as_chunks::<HASH_LANES>();
+                for (words, values) in lanes.iter_mut().zip(values) {
+                    if let ([low, high], _) = values.as_flattened().as_chunks::<HASH_LANES>() {
+                        let low = Lanes::from_array(*low);
+                        let (first, second) = low.deinterleave(Lanes::from_array(*high));
+                        let hashes = fold_words(Lanes::from_array(*words), first);
+                        *words = fold_words(hashes, second).to_array();
+                    }
+                }
+                for (word, value) in rest.iter_mut().zip(last) {
+                    *word = fold_word(fold_word(*word, value[0]), value[1]);
+                }
+            }
+            (Part::Hashed(_), Column::ThirtyTwo(values)) => {
+                each!(values, |w, v| {
+                    let half = fold_word(fold_word(w, v[0]), v[1]);
+                    fold_word(fold_word(half, v[2]), v[3])
+                })
+            }
+            // SAFETY: the views of the batch are readable, see `KeyReader::read`.
+            (Part::Hashed(ty), Column::Views(values)) if ty.is_text() => unsafe {
+                texts::fold(ty, words, values)
+            },
+            (Part::Hashed(ty), Column::Views(values)) => {
+                each!(values, |w, v| fold_word(w, word_of_view(v, ty)))
+            }
+            _ => return Err(KernelError::invalid("a key wider than its word")),
+        }
+        Ok(())
+    }
+}
+
+/// What stands for a BINARY or an ARRAY in the hash of its key.
+#[inline(always)]
+fn word_of_view(value: View, ty: SqlType) -> u64 {
+    if value.is_null() {
+        return value.head();
+    }
+    if ty.tag() == tag::ARRAY {
+        // SAFETY: the views of the batch are readable, see `KeyReader::read`.
+        return unsafe { hash_array(value, ty) };
+    }
+    // SAFETY: the views of the batch are readable, see `KeyReader::read`.
+    hash_var(unsafe { value.bytes(ty) })
+}
+
+/// Hashes an ARRAY by canonical type, shape, and row-major elements so flat, aligned, and derived
+/// representations of equal arrays produce identical hashes.
+///
+/// # Safety
+/// `value` is a readable non-null ARRAY view.
+pub(crate) unsafe fn hash_array(value: View, ty: SqlType) -> u64 {
+    // SAFETY: forwarded to the caller.
+    let Ok(Some(array)) = (unsafe { Array::read(value, ty) }) else {
+        return View::NULL.head();
+    };
+    let mut hash = fold_word(COLUMNS_SEED, array.ty().code() as u64);
+    hash = fold_word(hash, array.dims() as u64);
+    for &dim in array.shape() {
+        hash = fold_word(hash, u32::from_le_bytes(dim) as u64);
+    }
+    let _ = array.for_each_run(|run| {
+        for i in 0..run.len {
+            let elem = run.elements[i * run.stride];
+            hash = fold_word(hash, canonical_f64_bits(elem));
+        }
+        Ok(())
+    });
+    finish_columns(hash)
+}
+
+/// Ends the words of keys of several columns, and hashes.
+struct EndWords<'a> {
+    form: KeyForm,
+    words: &'a mut [u64],
+}
+
+impl SimdTask for EndWords<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) {
+        match self.form {
+            KeyForm::Hash => {
+                let (lanes, rest) = self.words.as_chunks_mut::<HASH_LANES>();
+                for words in lanes {
+                    *words = finish_hashes(Lanes::from_array(*words)).to_array();
+                }
+                for word in rest {
+                    *word = finish_columns(*word);
+                }
+            }
+            // a row keeps 4 bytes, which read as this word
+            KeyForm::Word32 => {
+                for word in self.words {
+                    *word = *word as i32 as i64 as u64;
+                }
+            }
+            KeyForm::Word64 => {}
+        }
+    }
+}
+
+/// Writes each value to its pair, from the byte `at` on.
+struct PutPairs<'a> {
+    values: Column<'a>,
+    pairs: &'a mut [[u64; 2]],
+    at: usize,
+}
+
+impl SimdTask for PutPairs<'_> {
+    type Output = KernelResult<()>;
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) -> KernelResult<()> {
+        #[inline(always)]
+        fn put<T: Value>(values: &[T], pairs: &mut [[u64; 2]], at: usize) -> KernelResult<()> {
+            if at + size_of::<T>() > size_of::<[u64; 2]>() {
+                return Err(KernelError::invalid("a key wider than two words"));
+            }
+            for (pair, &value) in pairs.iter_mut().zip(values) {
+                // SAFETY: the value lies in the pair, as checked.
+                unsafe { ((pair as *mut [u64; 2]).byte_add(at) as *mut T).write_unaligned(value) };
+            }
+            Ok(())
+        }
+        let (pairs, at) = (self.pairs, self.at);
+        match self.values {
+            Column::One(values) => put(values, pairs, at),
+            Column::Two(values) => put(values, pairs, at),
+            Column::Four(values) => put(values, pairs, at),
+            Column::Eight(values) => put(values, pairs, at),
+            Column::Sixteen(values) => put(values, pairs, at),
+            _ => Err(KernelError::invalid("a key wider than two words")),
+        }
+    }
+}
+
+/// Hashes the words of `rows` rows.
+struct HashWords<'a> {
+    words: &'a [Words],
+    hashes: &'a mut [Words],
+    rows: usize,
+}
+
+impl SimdTask for HashWords<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run<S: Simd>(self, simd: S) {
+        let mut rest = self.rows;
+        for (words, hashes) in self.words.iter().zip(self.hashes.iter_mut()) {
+            if rest == 0 {
+                break;
+            }
+            let len = rest.min(CHUNK);
+            simd.hash_words(words, &mut hashes.0, len);
+            rest -= len;
+        }
+    }
+}
+
+/// Hashes the keys of the `len` rows from `start` on, at most [`CHUNK`].
+///
+/// # Safety
+/// The rows lie `stride` bytes apart and start with their word.
+pub unsafe fn hash_rows(
+    form: KeyForm,
+    tier: Tier,
+    start: u64,
+    stride: usize,
+    len: usize,
+    hashes: &mut [u64; CHUNK],
+) {
+    let len = len.min(CHUNK);
+    let rows = (0..len).map(|at| start + (at * stride) as u64);
+    if form == KeyForm::Hash {
+        // SAFETY: forwarded to the caller.
+        unsafe { read_words(form, rows, &mut hashes[..len]) };
+        return;
+    }
+    let mut words = Words::new();
+    // SAFETY: forwarded to the caller.
+    unsafe { read_words(form, rows, &mut words.0[..len]) };
+    words.pad(len);
+    dispatch(tier, HashChunk { words: &words, hashes, len });
+}
+
+/// Reads the word of each of `rows`.
+///
+/// # Safety
+/// The rows start with their word.
+unsafe fn read_words(form: KeyForm, rows: impl Iterator<Item = u64>, words: &mut [u64]) {
+    with_word!(form, W => {
+        for (word, row) in words.iter_mut().zip(rows) {
+            // SAFETY: forwarded to the caller.
+            *word = unsafe { W::read(row) }.word();
+        }
+    });
+}
+
+struct HashChunk<'a> {
+    words: &'a Words,
+    hashes: &'a mut [u64; CHUNK],
+    len: usize,
+}
+
+impl SimdTask for HashChunk<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run<S: Simd>(self, simd: S) {
+        simd.hash_words(self.words, self.hashes, self.len);
+    }
+}
+
+/// Adds the words of `rows` rows to the range of the keys. Stops at a range whose ends lie
+/// more than `limit` apart, for a caller that has no use for it.
+pub struct FoldRange<'a> {
+    pub words: &'a [Words],
+    pub rows: usize,
+    pub sentinel: i64,
+    pub limit: u64,
+    pub range: &'a mut KeyRange,
+}
+
+impl SimdTask for FoldRange<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run<S: Simd>(self, simd: S) {
+        let mut rest = self.rows;
+        for words in self.words {
+            if rest == 0 {
+                break;
+            }
+            let len = rest.min(CHUNK);
+            simd.fold_range(words, len, self.sentinel, self.range);
+            if !self.range.is_empty() && self.range.distance() > self.limit {
+                break;
+            }
+            rest -= len;
+        }
+    }
+}
+
+/// The first `rows` words of `chunks`.
+fn flat(chunks: &[Words], rows: usize) -> &[u64] {
+    let len = rows.min(chunks.len() * CHUNK);
+    // SAFETY: `Words` is `[u64; CHUNK]` without padding, as its size is a multiple of
+    // its alignment, so the chunks are `len` words or more back to back.
+    unsafe { slice::from_raw_parts(chunks.as_ptr() as *const u64, len) }
+}
+
+/// Lazily boxes [`KeyDictState`] on first `layout::DICT` batch.
+fn ensure_key_dict<'a>(
+    slot: &'a mut Option<Box<KeyDictState, QdbAllocator>>,
+    allocator: &QdbAllocator,
+) -> KernelResult<&'a mut KeyDictState> {
+    match slot {
+        Some(state) => Ok(state),
+        none => Ok(none.insert(Box::try_new_in(
+            KeyDictState::new(allocator),
+            allocator.clone(),
+        )?)),
+    }
+}
+
+/// Ensures per-column dictionary cache vectors have `count` slots.
+fn ensure_dict_slots(
+    count: usize,
+    allocator: &QdbAllocator,
+    hashes: &mut AcVec<DictHashCache>,
+    codes: &mut AcVec<AcVec<i32>>,
+    batch: &mut AcVec<Option<(u64, u32)>>,
+) -> KernelResult<()> {
+    if hashes.len() < count {
+        hashes.resize_with(count, || DictHashCache::new(allocator))?;
+    }
+    if codes.len() < count {
+        codes.resize_with(count, || AcVec::new_in(allocator.clone()))?;
+    }
+    if batch.len() < count {
+        batch.resize_with(count, || None)?;
+    }
+    Ok(())
+}
+
+/// Materializes the `rows` `i32` dictionary codes selected by `dict.mapping` into `out`.
+/// Folds a dictionary-encoded `VARCHAR` key column into `words`, caching each code's hash once
+/// per row group in `DictHashCache` so repeated strings skip byte hashing while producing
+/// bit-for-bit identical hashes to [`texts::fold`].
+struct FoldDictHashes<'a> {
+    cache: &'a mut DictHashCache,
+    codes: &'a [i32],
+    views: &'a [View],
+    words: &'a mut [u64],
+}
+
+impl SimdTask for FoldDictHashes<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) {
+        let Self { cache, codes, views, words } = self;
+        let null_word = View::NULL.head() & KEY_MASK;
+        for (word, (&code, view)) in words.iter_mut().zip(codes.iter().zip(views.iter())) {
+            let text = if code < 0 {
+                null_word
+            } else {
+                cache.get_or_compute(code as u32, || {
+                    // SAFETY: `views` came from `reader.read` on the live batch.
+                    unsafe { texts::word_of(view) }
+                })
+            };
+            *word = fold_word(*word, text);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernel::simd::Isa;
+    use crate::kernel::test_seed;
+    use rand::rngs::StdRng;
+    use rand::{RngExt, SeedableRng};
+
+    #[test]
+    fn nanoseconds_become_the_microseconds_they_equal() {
+        const LAST: i64 = i64::MAX / 1_000 * 1_000;
+        let mut rng = StdRng::seed_from_u64(test_seed());
+        let mut nanos = vec![i64::MIN, i64::MIN + 1, i64::MIN + 808, i64::MAX, LAST + 8];
+        for near in [0, 1_000, 1_700_000_000_123_456_000, LAST - 1_000, LAST] {
+            for time in [near, -near] {
+                nanos.extend((-130..=130).map(|part| time.saturating_add(part)));
+            }
+        }
+        // any number, a multiple of 8, and one of 1,000
+        nanos.extend((0..30_000).map(|at| match at % 3 {
+            0 => rng.random(),
+            1 => rng.random::<i64>() << 3,
+            _ => rng.random_range(-LAST / 1_000..=LAST / 1_000) * 1_000,
+        }));
+        let expected = nanos.iter().map(|&nanos| match nanos {
+            i64::MIN => (i64::MIN, false),
+            _ if nanos % 1_000 == 0 => (nanos / 1_000, false),
+            _ => (i64::MIN, true),
+        });
+        let expected: Vec<_> = expected.collect();
+        let tiers = Isa::ALL.iter().filter(|isa| isa.is_supported());
+        for tier in tiers.map(|&isa| Tier::new(isa).unwrap()) {
+            let mut times = nanos.clone();
+            let mut is_unequal = vec![false; nanos.len()];
+            let task = ToMicros { times: &mut times, is_unequal: &mut is_unequal };
+            dispatch(tier, task);
+            let found: Vec<_> = times.into_iter().zip(is_unequal).collect();
+            assert!(found == expected, "{}", tier.isa().name());
+        }
+    }
+
+    /// Keys whose hashes differ never compare their texts, so no test of a table sees a wrong
+    /// answer for texts that differ.
+    #[test]
+    fn texts_differ_when_one_byte_does() {
+        let text: Vec<u8> = (0..100u8).collect();
+        for size in 0..70 {
+            for from in 0..9 {
+                let a = &text[from..from + size];
+                let mut b = a.to_vec();
+                let is_same = |b: &[u8]| {
+                    // SAFETY: both have `size` bytes.
+                    unsafe { has_same_bytes(a.as_ptr() as u64, b.as_ptr() as u64, size) }
+                };
+                assert!(is_same(&b), "{size}");
+                for at in 0..size {
+                    b[at] ^= 1;
+                    assert!(!is_same(&b), "{size} {at}");
+                    b[at] ^= 1;
+                }
+            }
+        }
+    }
+}

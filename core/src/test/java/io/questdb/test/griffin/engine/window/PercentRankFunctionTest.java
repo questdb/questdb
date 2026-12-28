@@ -135,6 +135,19 @@ public class PercentRankFunctionTest extends AbstractCairoTest {
             // Test plan for percent_rank() over () - no partition, no order
             assertQuery("select ts, percent_rank() over () from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | tab   |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [ts, 0.0 AS percent_rank]
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [percent_rank() over ()]
@@ -146,6 +159,19 @@ public class PercentRankFunctionTest extends AbstractCairoTest {
             // Test plan for percent_rank() over (partition by s) - with partition, no order
             assertQuery("select ts, percent_rank() over (partition by s) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | tab   |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [ts, 0.0 AS percent_rank]
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Window
                               functions: [percent_rank() over (partition by [s])]
@@ -157,6 +183,23 @@ public class PercentRankFunctionTest extends AbstractCairoTest {
             // Test plan for percent_rank() over (order by ts) - no partition, with order
             assertQuery("select ts, percent_rank() over (order by ts) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | tab   |       1 |
+                            ------------------------------------------
+
+                              0 - columns: [ts, percent_rank]
+                              1 - functions: [percent_rank()]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan((this.isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") +
                             """
                                       unorderedFunctions: [percent_rank() over (order by [ts])]
@@ -168,6 +211,24 @@ public class PercentRankFunctionTest extends AbstractCairoTest {
             // Test plan for percent_rank() over (partition by s order by ts) - with partition and order
             assertQuery("select ts, percent_rank() over (partition by s order by ts) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | tab   |       1 |
+                            ------------------------------------------
+
+                              0 - columns: [ts, percent_rank]
+                              1 - functions: [percent_rank()]
+                                  partition by: [s]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan((this.isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") +
                             """
                                       unorderedFunctions: [percent_rank() over (partition by [s] order by [ts])]
@@ -181,6 +242,23 @@ public class PercentRankFunctionTest extends AbstractCairoTest {
             // this branch left orderBy null and toPlan rendered "order by null".
             assertQuery("select ts, percent_rank() over (order by i) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | tab   |       1 |
+                            ------------------------------------------
+
+                              0 - columns: [ts, percent_rank]
+                              1 - functions: [percent_rank()]
+                                  order by: [i]
+                                  frame: range between unbounded preceding and current row
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan((this.isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") +
                             """
                                       orderedFunctions: [[i] => [percent_rank() over (order by [i])]]
@@ -191,6 +269,24 @@ public class PercentRankFunctionTest extends AbstractCairoTest {
 
             assertQuery("select ts, percent_rank() over (partition by s order by i) from tab")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | tab   |       1 |
+                            ------------------------------------------
+
+                              0 - columns: [ts, percent_rank]
+                              1 - functions: [percent_rank()]
+                                  partition by: [s]
+                                  order by: [i]
+                                  frame: range between unbounded preceding and current row
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan((this.isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") +
                             """
                                       orderedFunctions: [[i] => [percent_rank() over (partition by [s] order by [i])]]

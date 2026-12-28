@@ -29,8 +29,10 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.jit.JitUtil;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cairo.Overrides;
 import org.junit.Assert;
 import org.junit.Assume;
+import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
@@ -39,6 +41,13 @@ public class SqlJitFilterGenerationOwnershipTest extends AbstractCairoTest {
     public static void setUpStatic() throws Exception {
         configurationFactory = AsyncFilterConstructionFault.CONFIGURATION_FACTORY;
         AbstractCairoTest.setUpStatic();
+    }
+
+    @Before
+    @Override
+    public void setUp() {
+        super.setUp();
+        Overrides.assumeLegacyEngine("Tests legacy SqlCodeGenerator JIT filter bound-limit ownership");
     }
 
     @Test

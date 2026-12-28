@@ -36,6 +36,10 @@
 use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::error::KernelResult;
 use crate::kernel::expr::errors::{ErrorKind, Fault, RowError};
+use crate::kernel::expr::input::{
+    fail_column_errors, load_pattern_matches, load_pattern_matches_cached, load_substring_matches,
+    load_substring_matches_cached, ColumnDesc, DictBitCache, PatternHead,
+};
 use crate::kernel::expr::ops::kernels::{boolean, splat, ALL_LANES};
 use crate::kernel::expr::ops::pattern::case::{lower_text, lower_unit};
 use crate::kernel::expr::ops::pattern::search::SearchEncoding;
@@ -79,7 +83,7 @@ fn resolve(
     let is_varchar = declared_type(raw, 0)?.tag() == tag::VARCHAR;
     let (prepare, ty): (PrepareFn, _) = match constant_pattern(raw, cx)? {
         // Java does not read the value
-        ConstantPattern::Nothing => return Ok(Some(Op::Fixed { value: Default::default() })),
+        ConstantPattern::Nothing => return Ok(Some(cx.fixed(Default::default())?)),
         ConstantPattern::Literal { is_ascii } => {
             if is_varchar && (is_ascii || !is_insensitive) {
                 if is_insensitive {
@@ -105,12 +109,9 @@ fn resolve(
     {
         return Ok(None);
     }
-    Ok(Some(Op::Prepared(Preparer {
-        name: "LIKE",
-        prepare,
-        setup: SetupArgs::at(1),
-        can_fail: false,
-    })))
+    Ok(Some(Op::Prepared(
+        Preparer::new(prepare, SetupArgs::at(1)).on_column(0),
+    )))
 }
 
 fn resolve_glob(
@@ -128,12 +129,9 @@ fn resolve_glob(
             return Ok(None);
         }
     }
-    Ok(Some(Op::Prepared(Preparer {
-        name: "GLOB",
-        prepare: prepare_glob,
-        setup: SetupArgs::at(1),
-        can_fail: false,
-    })))
+    Ok(Some(Op::Prepared(
+        Preparer::new(prepare_glob, SetupArgs::at(1)).on_column(0),
+    )))
 }
 
 /// The pattern of a LIKE as the program knows it, which decides how Java
@@ -148,32 +146,31 @@ enum ConstantPattern {
 }
 
 fn constant_pattern(raw: &RawInstr, cx: &Context) -> KernelResult<ConstantPattern> {
-    if !is_constant(raw, cx, 1)? {
+    let Some(value) = cx.constant(raw, 1)? else {
         return Ok(ConstantPattern::Other);
-    }
+    };
     if is_null_constant(raw, cx, 1)? {
         return Ok(ConstantPattern::Nothing);
     }
-    let arg = cx.arg(raw, 1)?;
-    let value = match arg.op {
-        Op::Fixed { value } => value,
-        // the only CHAR of a shape of its own; there is no room for a literal
-        // beside the wildcard
-        Op::Constant { offset }
-            if arg.ty.tag() == tag::CHAR
-                && cx.pool().get(offset as usize..offset as usize + 2) == Some(b"%\0") =>
-        {
-            return Ok(ConstantPattern::Literal { is_ascii: true });
-        }
-        _ => return Ok(ConstantPattern::Other),
-    };
+    let ty = cx.arg_type(raw, 1)?;
+    if ty.tag() == tag::CHAR {
+        // the wildcard is the only CHAR of a shape of its own: there is no room for a
+        // literal beside it
+        return Ok(match value.starts_with(b"%\0") {
+            true => ConstantPattern::Literal { is_ascii: true },
+            false => ConstantPattern::Other,
+        });
+    }
+    if !ty.is_text() {
+        return Ok(ConstantPattern::Other);
+    }
     // SAFETY: the constant points into the pool of the program that resolves
     // the call.
-    let bytes = unsafe { View::of_value_bytes(&value).bytes(arg.ty) };
+    let bytes = unsafe { View::of_value_bytes(&value).bytes(ty) };
     // the characters with a meaning are ASCII, and no byte of another
     // character looks like one in either encoding, but for the high byte of a
     // unit, which a STRING skips
-    let step = if arg.ty.tag() == tag::STRING { 2 } else { 1 };
+    let step = if ty.tag() == tag::STRING { 2 } else { 1 };
     let (mut len, mut cuts) = (0, 0);
     let (mut starts, mut ends) = (false, false);
     let mut is_ascii = true;
@@ -519,17 +516,36 @@ impl<E: PatternEncoding> PreparedKernel for TextMatch<E>
 where
     Chars: Steps<E>,
 {
-    type Scratch = ();
+    type Scratch = DictBitCache;
 
     fn reads_operands(&self) -> bool {
         self.segments.is_some()
     }
 
-    fn scratch(&self, _allocator: &QdbAllocator) -> KernelResult<()> {
+    fn scratch(&self, allocator: &QdbAllocator) -> KernelResult<DictBitCache> {
+        Ok(DictBitCache::new(allocator.clone()))
+    }
+
+    fn open(
+        &self,
+        scratch: &mut DictBitCache,
+        _services: &crate::kernel::expr::services::Services,
+    ) -> KernelResult<()> {
+        scratch.clear();
         Ok(())
     }
 
-    fn run(&self, cx: &mut Cx, args: &Args, _: &mut (), out: &mut Vector) -> KernelResult<()> {
+    fn renew(&self, scratch: &mut DictBitCache, excess: &mut crate::kernel::lists::Excess) -> bool {
+        scratch.renew(excess)
+    }
+
+    fn run(
+        &self,
+        cx: &mut Cx,
+        args: &Args,
+        _: &mut DictBitCache,
+        out: &mut Vector,
+    ) -> KernelResult<()> {
         let Some(segments) = &self.segments else {
             return out.set_scalar(0u8);
         };
@@ -538,6 +554,28 @@ where
             match_texts::<E, Chars, true>(cx, values, segments, out)
         } else {
             match_texts::<E, Chars, false>(cx, values, segments, out)
+        }
+    }
+
+    unsafe fn run_on(
+        &self,
+        desc: &ColumnDesc,
+        column: u32,
+        cx: &mut Cx,
+        cache: &mut DictBitCache,
+        out: &mut Vector,
+    ) -> KernelResult<()> {
+        // When `segments` is `None`, `reads_operands()` is `false`: Java does not touch column 0.
+        let Some(segments) = &self.segments else {
+            return out.set_scalar(0u8);
+        };
+        // SAFETY: forwarded to the caller.
+        unsafe {
+            if self.is_checked {
+                match_column::<E, Chars, true>(desc, column, cx, segments, cache, out)
+            } else {
+                match_column::<E, Chars, false>(desc, column, cx, segments, cache, out)
+            }
         }
     }
 }
@@ -549,19 +587,55 @@ struct GlobMatch {
 }
 
 impl PreparedKernel for GlobMatch {
-    type Scratch = ();
+    type Scratch = DictBitCache;
 
     fn reads_operands(&self) -> bool {
         self.segments.is_some()
     }
 
-    fn scratch(&self, _allocator: &QdbAllocator) -> KernelResult<()> {
+    fn scratch(&self, allocator: &QdbAllocator) -> KernelResult<DictBitCache> {
+        Ok(DictBitCache::new(allocator.clone()))
+    }
+
+    fn open(
+        &self,
+        scratch: &mut DictBitCache,
+        _services: &crate::kernel::expr::services::Services,
+    ) -> KernelResult<()> {
+        scratch.clear();
         Ok(())
     }
 
-    fn run(&self, cx: &mut Cx, args: &Args, _: &mut (), out: &mut Vector) -> KernelResult<()> {
+    fn renew(&self, scratch: &mut DictBitCache, excess: &mut crate::kernel::lists::Excess) -> bool {
+        scratch.renew(excess)
+    }
+
+    fn run(
+        &self,
+        cx: &mut Cx,
+        args: &Args,
+        _: &mut DictBitCache,
+        out: &mut Vector,
+    ) -> KernelResult<()> {
         match &self.segments {
             Some(segments) => match_texts::<Utf8, Units, false>(cx, args.get(0)?, segments, out),
+            None => out.set_scalar(0u8),
+        }
+    }
+
+    unsafe fn run_on(
+        &self,
+        desc: &ColumnDesc,
+        column: u32,
+        cx: &mut Cx,
+        cache: &mut DictBitCache,
+        out: &mut Vector,
+    ) -> KernelResult<()> {
+        match &self.segments {
+            // SAFETY: forwarded to the caller.
+            Some(segments) => unsafe {
+                match_column::<Utf8, Units, false>(desc, column, cx, segments, cache, out)
+            },
             None => out.set_scalar(0u8),
         }
     }
@@ -613,6 +687,152 @@ impl HeadTest {
             & lengths.simd_ge(splat(self.min_len))
             & lengths.simd_le(splat(self.max_len))
             & ((heads | splat(self.fold)) & splat(self.mask)).simd_eq(splat(self.prefix))
+    }
+}
+
+/// Builds a [`PatternHead`] for direct-column matching over `segments`.
+/// `VARCHAR` columns store up to 6 inline prefix bytes; `STRING` columns check up to 4 bytes
+/// (2 UTF-16 units) in one 8-byte load.
+fn column_head<E: SearchEncoding>(segments: &Segments<E>, is_decided: bool) -> PatternHead {
+    let literal = segments.literal();
+    let max_prefix = if E::TYPE.tag() == tag::VARCHAR { 6 } else { 4 };
+    let is_start = !matches!(segments.shape(), Shape::Suffix | Shape::Contains);
+    let prefix_bytes = if is_start {
+        E::bytes(literal.units()).len().min(max_prefix)
+    } else {
+        0
+    };
+    let (prefix, fold) = if max_prefix == 6 {
+        literal.prefix6()
+    } else {
+        let (p, f) = literal.prefix();
+        (p as u64, f as u64)
+    };
+    let min_len = segments.min_len();
+    let max_len = if segments.shape() == Shape::Equal {
+        min_len
+    } else {
+        LEN_MASK as usize
+    };
+    PatternHead::new(min_len, max_len, prefix_bytes, is_decided, prefix, fold)
+}
+
+/// Matches `segments` directly against column `desc` without materializing a `View` vector.
+///
+/// # Safety
+/// As for [`load_pattern_matches`].
+unsafe fn match_column<E: PatternEncoding, S: Steps<E>, const CHECKED: bool>(
+    desc: &ColumnDesc,
+    column: u32,
+    cx: &mut Cx,
+    segments: &Segments<E>,
+    cache: &mut DictBitCache,
+    out: &mut Vector,
+) -> KernelResult<()> {
+    let literal = segments.literal();
+    let len = literal.len();
+    let max_prefix_bytes = if E::TYPE.tag() == tag::VARCHAR { 6 } else { 4 };
+    let is_short = E::bytes(literal.units()).len() <= max_prefix_bytes;
+    // SAFETY: forwarded to the caller, in every arm.
+    unsafe {
+        match segments.shape() {
+            Shape::Never => {
+                out.set_scalar(0u8)?;
+                fail_column_errors(desc, column, cx)
+            }
+            Shape::Always => load_pattern_matches_cached::<E, CHECKED>(
+                desc,
+                column,
+                cx,
+                column_head(segments, true),
+                #[inline(always)]
+                |_, _| true,
+                E::is_valid,
+                Some(cache),
+                out,
+            ),
+            // a valid literal makes the text valid
+            Shape::Equal => load_pattern_matches_cached::<E, false>(
+                desc,
+                column,
+                cx,
+                column_head(segments, is_short),
+                #[inline(always)]
+                |text, _| literal.equals(text),
+                E::is_valid,
+                Some(cache),
+                out,
+            ),
+            Shape::Prefix => load_pattern_matches_cached::<E, CHECKED>(
+                desc,
+                column,
+                cx,
+                column_head(segments, is_short),
+                #[inline(always)]
+                |text, _| literal.is_at(text, 0),
+                E::is_valid,
+                Some(cache),
+                out,
+            ),
+            Shape::Suffix => load_pattern_matches_cached::<E, CHECKED>(
+                desc,
+                column,
+                cx,
+                column_head(segments, false),
+                #[inline(always)]
+                |text, _| literal.is_at(text, text.len().wrapping_sub(len)),
+                E::is_valid,
+                Some(cache),
+                out,
+            ),
+            Shape::Contains => load_substring_matches_cached::<E, CHECKED, true>(
+                desc,
+                column,
+                cx,
+                column_head(segments, false),
+                literal,
+                #[inline(always)]
+                |text, _| literal.find(text, 0).is_some(),
+                E::is_valid,
+                Some(cache),
+                out,
+            ),
+            Shape::General => {
+                let head = column_head(segments, false);
+                let check = |text: &[E::Unit], is_ascii: bool| {
+                    if is_ascii {
+                        segments.is_match::<Units>(text)
+                    } else {
+                        segments.is_match::<S>(text)
+                    }
+                };
+                if head.prefix_bytes == 0 {
+                    if let Some(required) = segments.required_literal() {
+                        return load_substring_matches_cached::<E, CHECKED, false>(
+                            desc,
+                            column,
+                            cx,
+                            head,
+                            required,
+                            check,
+                            E::is_valid,
+                            Some(cache),
+                            out,
+                        );
+                    }
+                }
+                load_pattern_matches_cached::<E, CHECKED>(
+                    desc,
+                    column,
+                    cx,
+                    head,
+                    check,
+                    E::is_valid,
+                    Some(cache),
+                    out,
+                )
+            }
+        }
     }
 }
 
@@ -833,6 +1053,101 @@ impl PreparedKernel for FoldedMatch {
                     }
                 },
             ),
+        }
+    }
+
+    unsafe fn run_on(
+        &self,
+        desc: &ColumnDesc,
+        column: u32,
+        cx: &mut Cx,
+        _: &mut (),
+        out: &mut Vector,
+    ) -> KernelResult<()> {
+        let literal = self.segments.literal();
+        let len = literal.len();
+        let min_len = self.segments.min_len();
+        let max_len = if self.segments.shape() == Shape::Equal {
+            min_len
+        } else {
+            LEN_MASK as usize
+        };
+        let is_always = self.segments.shape() == Shape::Always;
+        let head = PatternHead::new(min_len, max_len, 0, is_always, 0, 0);
+        // SAFETY: forwarded to the caller, in every arm.
+        unsafe {
+            match self.segments.shape() {
+                Shape::Always => load_pattern_matches::<Utf16, false>(
+                    desc,
+                    column,
+                    cx,
+                    head,
+                    #[inline(always)]
+                    |_, _| true,
+                    Utf16::is_valid,
+                    out,
+                ),
+                Shape::Prefix => load_pattern_matches::<Utf16, false>(
+                    desc,
+                    column,
+                    cx,
+                    head,
+                    #[inline(always)]
+                    |text, is_ascii| self.is_at(text, is_ascii, 0),
+                    Utf16::is_valid,
+                    out,
+                ),
+                Shape::Suffix => load_pattern_matches::<Utf16, false>(
+                    desc,
+                    column,
+                    cx,
+                    head,
+                    #[inline(always)]
+                    |text, is_ascii| self.is_at(text, is_ascii, text.len() - len),
+                    Utf16::is_valid,
+                    out,
+                ),
+                _ => {
+                    // In Unicode simple lowercase (`lower_unit`), only U+0130 ('i') and U+212A ('k')
+                    // fold from non-ASCII BMP to ASCII. If the lowercased literal is purely ASCII
+                    // without 'i' or 'k', ASCII case-folding is 100% exact over UTF-16 buffers!
+                    let ascii_fold_exact = self.segments.shape() == Shape::Contains
+                        && literal
+                            .units()
+                            .iter()
+                            .all(|&[lo, hi]| hi == 0 && lo < 0x80 && lo != b'i' && lo != b'k');
+                    if ascii_fold_exact {
+                        load_substring_matches::<Utf16, false, true>(
+                            desc,
+                            column,
+                            cx,
+                            head,
+                            literal,
+                            #[inline(always)]
+                            |text, _| literal.find(text, 0).is_some(),
+                            Utf16::is_valid,
+                            out,
+                        )
+                    } else {
+                        load_pattern_matches::<Utf16, false>(
+                            desc,
+                            column,
+                            cx,
+                            head,
+                            #[inline(always)]
+                            |text, is_ascii| {
+                                if is_ascii || Utf16::is_ascii(text) {
+                                    literal.find(text, 0).is_some()
+                                } else {
+                                    literal.is_in_folded(text, Self::fold)
+                                }
+                            },
+                            Utf16::is_valid,
+                            out,
+                        )
+                    }
+                }
+            }
         }
     }
 }

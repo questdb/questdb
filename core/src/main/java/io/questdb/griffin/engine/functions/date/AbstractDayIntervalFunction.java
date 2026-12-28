@@ -119,6 +119,14 @@ public abstract class AbstractDayIntervalFunction extends IntervalFunction imple
         return true;
     }
 
+    /**
+     * The interval is that of the day of {@link SqlExecutionContext#getNow(int)}, which one execution reads once.
+     */
+    @Override
+    public boolean isStableWithinExecution() {
+        return true;
+    }
+
     @Override
     public boolean isThreadSafe() {
         return true;

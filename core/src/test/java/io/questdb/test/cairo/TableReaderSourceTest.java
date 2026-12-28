@@ -136,6 +136,9 @@ public class TableReaderSourceTest extends AbstractCairoTest {
                     Assert.assertEquals(isParquet ? PartitionFormat.PARQUET : PartitionFormat.NATIVE,
                             replacement.getPartitionFormatFromMetadata(0));
                     Assert.assertEquals(3, replacement.getPartitionRowCountFromMetadata(0));
+                    // the snapshot tells its rows and the files of its base without a mapping of them
+                    Assert.assertEquals(0, replacement.getParquetMetadataAddr(0));
+                    Assert.assertEquals(0, replacement.getParquetAddr(0));
                     if (!isParquet) {
                         java.nio.file.Path directory = java.nio.file.Path.of(configuration.getDbRoot(), token.getDirName(), "1970-01-01.100");
                         java.nio.file.Path payload = directory;
@@ -150,6 +153,8 @@ public class TableReaderSourceTest extends AbstractCairoTest {
                         }
                     }
                     assertValues(replacement, 11, 12, 13);
+                    Assert.assertEquals(isParquet, replacement.getParquetMetadataAddr(0) != 0);
+                    Assert.assertEquals(isParquet, replacement.getParquetAddr(0) != 0);
                     selected.set(c);
                     try (TableReader current = newOffPoolReader(bindingConfiguration, "source_a")) {
                         assertValues(current, 21, 22, 23);
@@ -251,21 +256,33 @@ public class TableReaderSourceTest extends AbstractCairoTest {
         }
 
         @Override
+        public void mapParquet(long state) {
+            if (PartitionFrameState.getParquetAddr(state) != 0) {
+                return;
+            }
+            final Source source = states.get(state).source;
+            try (Path path = pathOf(source)) {
+                final int len = path.size();
+                path.concat(source.metadataSlot == 0 ? "_pm" : "_pm.b");
+                Unsafe.putLong(state + 7L * Long.BYTES, mapFile(path, PartitionFrameState.getParquetMetadataSize(state)));
+                path.trimTo(len).concat("data.parquet");
+                Unsafe.putLong(state + 9L * Long.BYTES, mapFile(path, PartitionFrameState.getParquetFileSize(state)));
+            }
+        }
+
+        @Override
         public long open(TableReader reader, int partitionIndex, long readerSeqTxn) {
             Source source = selected.get();
             long state = Unsafe.calloc(PartitionFrameState.HEADER_BYTES, MemoryTag.NATIVE_DEFAULT);
-            try {
-                Unsafe.putLong(state + 2L * Long.BYTES, source.rows);
-                Unsafe.putLong(state + 5L * Long.BYTES, source.rows);
-                // Cell 6 is the base id; the Rust state also maps the selected _pm slot and data.parquet.
-                Unsafe.putLong(state + 6L * Long.BYTES, source.nameTxn);
-                if (source.kind == PartitionFrameSource.PARQUET) {
-                    mapParquet(state, source);
+            Unsafe.putLong(state + 2L * Long.BYTES, source.rows);
+            Unsafe.putLong(state + 5L * Long.BYTES, source.rows);
+            // Cell 6 is the base id
+            Unsafe.putLong(state + 6L * Long.BYTES, source.nameTxn);
+            if (source.kind == PartitionFrameSource.PARQUET) {
+                Unsafe.putLong(state + 8L * Long.BYTES, source.metadataBytes);
+                try (Path path = pathOf(source)) {
+                    Unsafe.putLong(state + 10L * Long.BYTES, configuration.getFilesFacade().length(path.concat("data.parquet").$()));
                 }
-            } catch (Throwable th) {
-                unmap(PartitionFrameState.getParquetMetadataAddr(state), PartitionFrameState.getParquetMetadataSize(state));
-                Unsafe.free(state, PartitionFrameState.HEADER_BYTES, MemoryTag.NATIVE_DEFAULT);
-                throw th;
             }
             states.put(state, new Captured(source, reader, partitionIndex));
             return state;
@@ -282,17 +299,8 @@ public class TableReaderSourceTest extends AbstractCairoTest {
             }
         }
 
-        private void mapParquet(long state, Source source) {
-            try (Path path = new Path().of(configuration.getDbRoot()).concat(token).concat(PARTITION_NAME + source.nameTxn)) {
-                final int len = path.size();
-                path.concat(source.metadataSlot == 0 ? "_pm" : "_pm.b");
-                Unsafe.putLong(state + 7L * Long.BYTES, mapFile(path, source.metadataBytes));
-                Unsafe.putLong(state + 8L * Long.BYTES, source.metadataBytes);
-                path.trimTo(len).concat("data.parquet");
-                final long size = configuration.getFilesFacade().length(path.$());
-                Unsafe.putLong(state + 9L * Long.BYTES, mapFile(path, size));
-                Unsafe.putLong(state + 10L * Long.BYTES, size);
-            }
+        private Path pathOf(Source source) {
+            return new Path().of(configuration.getDbRoot()).concat(token).concat(PARTITION_NAME + source.nameTxn);
         }
 
         private void unmap(long addr, long size) {

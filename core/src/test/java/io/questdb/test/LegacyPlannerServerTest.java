@@ -25,6 +25,8 @@
 package io.questdb.test;
 
 import io.questdb.Bootstrap;
+import io.questdb.PropBootstrapConfiguration;
+import io.questdb.PropertyKey;
 import io.questdb.ServerMain;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.wal.QdbrWalLocker;
@@ -57,6 +59,8 @@ import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -84,13 +88,13 @@ public class LegacyPlannerServerTest extends AbstractBootstrapTest {
     @Before
     public void setUp() {
         super.setUp();
-        TestUtils.unchecked(() -> createDummyConfiguration());
+        TestUtils.unchecked(() -> createLegacyEngineConfiguration());
         dbPath.parent().$();
     }
 
     @Test
     public void testHttpExportSelectCacheKeepsPlannersApart() throws Exception {
-        createDummyConfiguration(CACHING);
+        createLegacyEngineConfiguration(CACHING);
         assertMemoryLeak(() -> {
             try (ServerMain serverMain = startServer(); TestHttpClient client = new TestHttpClient()) {
                 client.setKeepConnection(true);
@@ -112,7 +116,7 @@ public class LegacyPlannerServerTest extends AbstractBootstrapTest {
     @Test
     public void testHttpExportRecompileReturnsToCompilingPlanner() throws Exception {
         final String sql = "SELECT x FROM d";
-        createDummyConfiguration(RACING);
+        createLegacyEngineConfiguration(RACING);
         assertMemoryLeak(() -> {
             final SwitchingCompilerFactory compilers = new SwitchingCompilerFactory(sql);
             try (ServerMain serverMain = startServer(compilers); TestHttpClient client = new TestHttpClient()) {
@@ -142,7 +146,7 @@ public class LegacyPlannerServerTest extends AbstractBootstrapTest {
 
     @Test
     public void testHttpSelectCacheKeepsPlannersApart() throws Exception {
-        createDummyConfiguration(CACHING);
+        createLegacyEngineConfiguration(CACHING);
         assertMemoryLeak(() -> {
             try (ServerMain serverMain = startServer(); TestHttpClient client = new TestHttpClient()) {
                 // one connection runs the requests in order, so each returns its factory to the cache before the next
@@ -198,7 +202,7 @@ public class LegacyPlannerServerTest extends AbstractBootstrapTest {
     public void testPgPipelineReturnsEachStatementToItsCompilingPlanner() throws Exception {
         final String firstSql = "INSERT INTO c VALUES (1)";
         final String secondSql = "INSERT INTO c VALUES (2)";
-        createDummyConfiguration(RACING);
+        createLegacyEngineConfiguration(RACING);
         assertMemoryLeak(() -> {
             final SwitchingCompilerFactory compilers = new SwitchingCompilerFactory("INSERT INTO c VALUES (");
             try (
@@ -229,7 +233,7 @@ public class LegacyPlannerServerTest extends AbstractBootstrapTest {
 
     @Test
     public void testPgPreparedStatementOpenAcrossReloadReturnsToItsPlanner() throws Exception {
-        createDummyConfiguration(CACHING);
+        createLegacyEngineConfiguration(CACHING);
         assertMemoryLeak(() -> {
             try (ServerMain serverMain = startServer()) {
                 final Counter hits = serverMain.getEngine().getMetrics().pgWireMetrics().selectCacheHitCounter();
@@ -252,7 +256,7 @@ public class LegacyPlannerServerTest extends AbstractBootstrapTest {
 
     @Test
     public void testPgPreparedStatementSelectCacheKeepsPlannersApart() throws Exception {
-        createDummyConfiguration(CACHING);
+        createLegacyEngineConfiguration(CACHING);
         assertMemoryLeak(() -> {
             try (ServerMain serverMain = startServer()) {
                 final Counter hits = serverMain.getEngine().getMetrics().pgWireMetrics().selectCacheHitCounter();
@@ -275,7 +279,7 @@ public class LegacyPlannerServerTest extends AbstractBootstrapTest {
 
     @Test
     public void testPgSelectCacheKeepsPlannersApart() throws Exception {
-        createDummyConfiguration(CACHING);
+        createLegacyEngineConfiguration(CACHING);
         assertMemoryLeak(() -> {
             try (ServerMain serverMain = startServer()) {
                 // pgwire returns an executed statement to the cache at Sync, before the client sees its result
@@ -301,7 +305,7 @@ public class LegacyPlannerServerTest extends AbstractBootstrapTest {
 
     @Test
     public void testPgSimpleQueryReturnsToCompilingPlanner() throws Exception {
-        createDummyConfiguration(RACING);
+        createLegacyEngineConfiguration(RACING);
         assertMemoryLeak(() -> {
             final SwitchingCompilerFactory compilers = new SwitchingCompilerFactory(SELECT_SQL);
             try (ServerMain serverMain = startServer(compilers)) {
@@ -357,7 +361,7 @@ public class LegacyPlannerServerTest extends AbstractBootstrapTest {
 
     @Test
     public void testServerPropertySelectsPlannerAtStartup() throws Exception {
-        createDummyConfiguration("cairo.sql.legacy.planner.enabled=true");
+        createLegacyEngineConfiguration("cairo.sql.legacy.planner.enabled=true");
         assertMemoryLeak(() -> {
             try (ServerMain ignored = startServer(); TestHttpClient client = new TestHttpClient()) {
                 assertPlanners(client, LEGACY_PLAN);
@@ -369,7 +373,7 @@ public class LegacyPlannerServerTest extends AbstractBootstrapTest {
     // compile, which the legacy planner then serves. The statement returns to the legacy planner's key, so the next
     // run under the legacy planner reuses it, and a run under the new planner compiles it again.
     private static void assertReturnsToCompilingPlanner(String sql, ServerAction action) throws Exception {
-        createDummyConfiguration(RACING);
+        createLegacyEngineConfiguration(RACING);
         assertMemoryLeak(() -> {
             final SwitchingCompilerFactory compilers = new SwitchingCompilerFactory(sql);
             try (
@@ -465,11 +469,19 @@ public class LegacyPlannerServerTest extends AbstractBootstrapTest {
         return DriverManager.getConnection(PG_CONNECTION_URI, properties);
     }
 
+    // Pin the legacy query engine so legacy-planner vs new-planner checks run even under -Dquestdb.test.query.engine=batch.
+    private static void createLegacyEngineConfiguration(String... extra) throws Exception {
+        final String[] properties = new String[extra.length + 1];
+        System.arraycopy(extra, 0, properties, 0, extra.length);
+        properties[extra.length] = PropertyKey.CAIRO_SQL_QUERY_ENGINE.getPropertyPath() + "=legacy";
+        createDummyConfiguration(properties);
+    }
+
     private static void reloadPlanner(ServerMain serverMain, boolean isLegacy, String... extra) throws Exception {
         final String[] properties = new String[extra.length + 1];
         System.arraycopy(extra, 0, properties, 0, extra.length);
         properties[extra.length] = "cairo.sql.legacy.planner.enabled=" + isLegacy;
-        createDummyConfiguration(properties);
+        createLegacyEngineConfiguration(properties);
         Assert.assertTrue(serverMain.getEngine().getConfigReloader().reload());
         Assert.assertEquals(isLegacy, serverMain.getEngine().getConfiguration().isSqlLegacyPlannerEnabled());
     }
@@ -507,12 +519,23 @@ public class LegacyPlannerServerTest extends AbstractBootstrapTest {
         }
     }
 
+    private static PropBootstrapConfiguration legacyEngineBootstrapConfiguration() {
+        return new PropBootstrapConfiguration() {
+            @Override
+            public Map<String, String> getEnv() {
+                final Map<String, String> env = new HashMap<>(super.getEnv());
+                env.put(PropertyKey.CAIRO_SQL_QUERY_ENGINE.getEnvVarName(), "legacy");
+                return env;
+            }
+        };
+    }
+
     private static ServerMain startServer() throws Exception {
-        return start(new ServerMain(getServerMainArgs()));
+        return start(new ServerMain(new Bootstrap(legacyEngineBootstrapConfiguration(), getServerMainArgs())));
     }
 
     private static ServerMain startServer(SqlCompilerFactory compilerFactory) throws Exception {
-        return start(new ServerMain(new Bootstrap(getServerMainArgs()) {
+        return start(new ServerMain(new Bootstrap(legacyEngineBootstrapConfiguration(), getServerMainArgs()) {
             @Override
             public CairoEngine newCairoEngine() {
                 return new CairoEngine(getConfiguration().getCairoConfiguration(), new QdbrWalLocker(), true, getDurabilityFailureHandler()) {

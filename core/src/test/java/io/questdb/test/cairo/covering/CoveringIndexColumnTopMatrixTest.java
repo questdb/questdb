@@ -24,12 +24,8 @@
 
 package io.questdb.test.cairo.covering;
 
-import io.questdb.cairo.sql.RecordCursor;
-import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.QueryAssertion;
-import io.questdb.test.tools.TestUtils;
-import org.junit.Assert;
 import org.junit.Test;
 
 /**
@@ -108,6 +104,7 @@ public class CoveringIndexColumnTopMatrixTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .withPlanContaining("Sample By")
                     .withPlanNotContaining("SampleByFirstLast")
+                    .withBatchPlanContaining("Sample By", "Index Scan", "keys: sym = 'A'")
                     .returns("ts\tsym\tfo\tlo\n");
         });
     }
@@ -149,6 +146,7 @@ public class CoveringIndexColumnTopMatrixTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .withPlanContaining("Sample By")
                     .withPlanNotContaining("SampleByFirstLast")
+                    .withBatchPlanContaining("Sample By", "Frame Scan", "filter: sym = null", "selectivity:")
                     .returns("""
                             ts\tsym\tfo\tlo
                             2024-01-01T00:00:00.000000Z\t\t100.0\t100.0
@@ -365,6 +363,7 @@ public class CoveringIndexColumnTopMatrixTest extends AbstractCairoTest {
             for (String table : new String[]{"m_sbfl_covering", "m_sbfl_posting"}) {
                 assertQuery(sampleByFirstLastSql(table, "'A'", "2024-01-03"))
                         .noLeakCheck()
+                        .withBatchPlanContaining("Sample By", "Frame Scan", "filter: sym = 'A'", "selectivity:")
                         .assertsPlanNotContaining("SampleByFirstLast");
             }
         });
@@ -396,6 +395,7 @@ public class CoveringIndexColumnTopMatrixTest extends AbstractCairoTest {
                     .sizeMayVary()
                     .timestamp("ts")
                     .withPlanContaining("SampleByFirstLast")
+                    .withBatchPlanContaining("Sample By", "Frame Scan", "filter: sym = null", "selectivity:")
                     .returns(expected);
             assertQuery(sampleByFirstLastSql("m_sbfl_none", "null", "2024-01-02"))
                     .noLeakCheck()
@@ -403,6 +403,7 @@ public class CoveringIndexColumnTopMatrixTest extends AbstractCairoTest {
                     .sizeMayVary()
                     .timestamp("ts")
                     .withPlanNotContaining("SampleByFirstLast")
+                    .withBatchPlanContaining("Sample By", "Interval Scan", "filter: sym IS NULL")
                     .returns(expected);
         });
     }
@@ -468,7 +469,8 @@ public class CoveringIndexColumnTopMatrixTest extends AbstractCairoTest {
                 .noRandomAccess()
                 .sizeMayVary()
                 .timestamp(designatedTimestamp)
-                .withPlanContaining(isCoveringPlan ? "CoveringIndex" : "CoveringIndex backup: true");
+                .withPlanContaining(isCoveringPlan ? "CoveringIndex" : "CoveringIndex backup: true")
+                .withBatchPlanContaining("Index Scan", "covering index: sym");
         if (!isCoveringPlan) {
             // The backup is a PageFrameRecordCursorFactory, which declares no random access for
             // this query shape but hands out a cursor that implements getRecordB() anyway. Pin

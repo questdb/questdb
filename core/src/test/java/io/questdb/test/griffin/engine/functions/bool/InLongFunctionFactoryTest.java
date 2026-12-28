@@ -138,7 +138,10 @@ public class InLongFunctionFactoryTest extends AbstractCairoTest {
             bindVariableService.clear();
             bindVariableService.setLong(0, 0);
             bindVariableService.setLong(1, 7);
-            assertQuery(query).noLeakCheck().assertsPlanContaining("a in [null,0,7]");
+            assertQuery(query)
+                    .noLeakCheck()
+                    .withBatchPlanContaining("filter: a IN (null, $1, $2)")
+                    .assertsPlanContaining("a in [null,0,7]");
         });
     }
 
@@ -203,9 +206,25 @@ public class InLongFunctionFactoryTest extends AbstractCairoTest {
                             683
                             """);
 
+            final String batchPlan = """
+                    -----------------------------------------
+                    | Id | Operation      | Table | Workers |
+                    -----------------------------------------
+                    |  0 | Top K          |       |       1 |
+                    |  1 | └─Group By     |       |       1 |
+                    |* 2 |   └─Table Scan | bench |       1 |
+                    -----------------------------------------
+
+                      0 - keys: [l]
+                          limit: 5
+                      1 - keys: [l]
+                          values: []
+                      2 - filter: l IN ($1, $2, $3, $4, $5)
+                    """;
             if (engine.getConfiguration().getSqlJitMode() == SqlJitMode.JIT_MODE_ENABLED) {
                 assertQuery(sink)
                         .noLeakCheck()
+                        .withBatchPlan(batchPlan)
                         .assertsPlan("""
                                 Long Top K lo: 5
                                   keys: [l asc]
@@ -219,6 +238,7 @@ public class InLongFunctionFactoryTest extends AbstractCairoTest {
             } else {
                 assertQuery(sink)
                         .noLeakCheck()
+                        .withBatchPlan(batchPlan)
                         .assertsPlan("""
                                 Long Top K lo: 5
                                   keys: [l asc]
@@ -267,8 +287,29 @@ public class InLongFunctionFactoryTest extends AbstractCairoTest {
                             """);
 
             // should be the same, JIT or no JIT
+            final StringBuilder batchBindList = new StringBuilder();
+            for (int i = 1; i <= 200; i++) {
+                if (i > 1) {
+                    batchBindList.append(", ");
+                }
+                batchBindList.append('$').append(i);
+            }
             assertQuery(sink)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Top K          |       |       1 |
+                            |  1 | └─Group By     |       |       1 |
+                            |* 2 |   └─Table Scan | bench |       1 |
+                            -----------------------------------------
+
+                              0 - keys: [l]
+                                  limit: 5
+                              1 - keys: [l]
+                                  values: []
+                              2 - filter: l IN (""" + batchBindList + ")\n")
                     .assertsPlan("""
                             Long Top K lo: 5
                               keys: [l asc]
@@ -321,6 +362,7 @@ public class InLongFunctionFactoryTest extends AbstractCairoTest {
         // rendered [6,6,8].
         assertQuery("select * from x where i * 2 in (6, 6::long, 8)")
                 .ddl("create table x as (select x::int i from long_sequence(10))")
+                .withBatchPlanContaining("filter: i * 2 IN (6, 6, 8)")
                 .withPlanContaining("in [6,8]")
                 .returns("""
                         i
@@ -389,6 +431,7 @@ public class InLongFunctionFactoryTest extends AbstractCairoTest {
             // The plan renders one merged, sorted list either way.
             assertQuery("SELECT i32 FROM x WHERE i32 IN (1, 2, 5_000_000_000)")
                     .noLeakCheck()
+                    .withBatchPlanContaining("filter: i32 IN (1, 2, 5000000000)")
                     .assertsPlanContaining("filter: i32 in [1,2,5000000000]");
         });
     }

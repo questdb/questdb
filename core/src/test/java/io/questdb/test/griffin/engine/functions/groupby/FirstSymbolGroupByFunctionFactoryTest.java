@@ -29,6 +29,7 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SymbolTable;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.functions.groupby.FirstSymbolGroupByFunction;
 import io.questdb.test.AbstractCairoTest;
@@ -111,11 +112,15 @@ public class FirstSymbolGroupByFunctionFactoryTest extends AbstractCairoTest {
             execute("INSERT INTO tab VALUES ('alpha'), (NULL), ('bravo')");
             try (RecordCursorFactory factory = select("SELECT first(v::SYMBOL) f, last(v::SYMBOL) l FROM tab")) {
                 for (int i = 0; i < 2; i++) {
-                    final FirstSymbolGroupByFunction first = (FirstSymbolGroupByFunction) assertRows(factory, """
+                    final SymbolTable table = assertRows(factory, """
                             f\tl
                             alpha\tbravo
                             """);
-                    Assert.assertNull(first.getOwnSymbolTable());
+                    if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                        // FirstSymbolGroupByFunction is a LEGACY-only Java aggregate implementation.
+                        final FirstSymbolGroupByFunction first = (FirstSymbolGroupByFunction) table;
+                        Assert.assertNull(first.getOwnSymbolTable());
+                    }
                 }
             }
         });
@@ -163,12 +168,17 @@ public class FirstSymbolGroupByFunctionFactoryTest extends AbstractCairoTest {
                             """);
                     drainWalQueue();
                     try (RecordCursorFactory factory = select("SELECT first(s) f, last(s) l FROM tab")) {
-                        final FirstSymbolGroupByFunction first = (FirstSymbolGroupByFunction) assertRows(factory, """
+                        final boolean isBatch = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH;
+                        final SymbolTable initialTable = assertRows(factory, """
                                 f\tl
                                 alpha\tbravo
                                 """);
-                        final SymbolTable view = first.getOwnSymbolTable();
-                        Assert.assertNotNull(view);
+                        // FirstSymbolGroupByFunction view lifecycle checks apply only to LEGACY Java aggregate functions.
+                        final FirstSymbolGroupByFunction first = isBatch ? null : (FirstSymbolGroupByFunction) initialTable;
+                        final SymbolTable view = isBatch ? null : first.getOwnSymbolTable();
+                        if (!isBatch) {
+                            Assert.assertNotNull(view);
+                        }
 
                         // the reader reloads in place and the view reads the values it gains
                         execute("INSERT INTO tab VALUES ('2024-01-01T00:00:04.000000Z', 'delta')");
@@ -177,7 +187,9 @@ public class FirstSymbolGroupByFunctionFactoryTest extends AbstractCairoTest {
                                 f\tl
                                 alpha\tdelta
                                 """);
-                        Assert.assertSame(view, first.getOwnSymbolTable());
+                        if (!isBatch) {
+                            Assert.assertSame(view, first.getOwnSymbolTable());
+                        }
 
                         // Non-WAL TRUNCATE closes the idle readers, so the next run reads a new reader through a new view.
                         // WAL TRUNCATE rebuilds the dictionary under the same reader, which the kept view reads.
@@ -193,16 +205,20 @@ public class FirstSymbolGroupByFunctionFactoryTest extends AbstractCairoTest {
                                 f\tl
                                 x1\tx2
                                 """);
-                        Assert.assertEquals("WAL".equals(walMode), view == first.getOwnSymbolTable());
+                        if (!isBatch) {
+                            Assert.assertEquals("WAL".equals(walMode), view == first.getOwnSymbolTable());
+                        }
 
                         // a new reader gets a new view
-                        final SymbolTable viewBeforeRelease = first.getOwnSymbolTable();
+                        final SymbolTable viewBeforeRelease = isBatch ? null : first.getOwnSymbolTable();
                         engine.releaseAllReaders();
                         assertRows(factory, """
                                 f\tl
                                 x1\tx2
                                 """);
-                        Assert.assertNotSame(viewBeforeRelease, first.getOwnSymbolTable());
+                        if (!isBatch) {
+                            Assert.assertNotSame(viewBeforeRelease, first.getOwnSymbolTable());
+                        }
                     }
                     execute("DROP TABLE tab");
                 }
@@ -263,6 +279,7 @@ public class FirstSymbolGroupByFunctionFactoryTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .withPlanContaining("SampleByFirstLast")
+                        .withBatchPlanContaining("Sample By", "Frame Scan", "align: first observation", "filter: k = 'K'")
                         .returns("""
                                 f\tl
                                 A\tB
@@ -301,23 +318,31 @@ public class FirstSymbolGroupByFunctionFactoryTest extends AbstractCairoTest {
                     final String sql = "SELECT first(s) f, last(s) l, ts FROM tab WHERE k = 'K' SAMPLE BY 1h ALIGN TO FIRST OBSERVATION";
                     assertQuery(sql)
                             .noLeakCheck()
+                            .withBatchPlanContaining("Sample By", "Frame Scan", "align: first observation", "filter: k = 'K'")
                             .assertsPlanContaining("SampleByFirstLast");
                     try (RecordCursorFactory factory = select(sql)) {
+                        final boolean isBatch = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH;
                         final SymbolTable view = assertRows(factory, """
                                 f\tl\tts
                                 A\tB\t2024-01-01T00:00:00.000000Z
                                 C\tC\t2024-01-01T01:00:00.000000Z
                                 """);
-                        Assert.assertNotNull(SymbolMapReaderImpl.getViewedReader(view));
+                        if (!isBatch) {
+                            // SymbolMapReaderImpl view identity checks apply only to LEGACY SampleByFirstLast; BATCH wraps dictionaries in SelectOutput.
+                            Assert.assertNotNull(SymbolMapReaderImpl.getViewedReader(view));
+                        }
 
                         // the reader reloads in place and the view reads the values it gains
                         execute("INSERT INTO tab VALUES ('2024-01-01T01:00:00.000001Z', 'K', 'D')");
                         drainWalQueue();
-                        Assert.assertSame(view, assertRows(factory, """
+                        final SymbolTable viewAfterInsert = assertRows(factory, """
                                 f\tl\tts
                                 A\tB\t2024-01-01T00:00:00.000000Z
                                 C\tD\t2024-01-01T01:00:00.000000Z
-                                """));
+                                """);
+                        if (!isBatch) {
+                            Assert.assertSame(view, viewAfterInsert);
+                        }
 
                         // Non-WAL TRUNCATE closes the idle readers, so the next run reads a new reader through a new view.
                         // WAL TRUNCATE rebuilds the dictionary under the same reader, which the kept view reads.
@@ -332,14 +357,19 @@ public class FirstSymbolGroupByFunctionFactoryTest extends AbstractCairoTest {
                                 f\tl\tts
                                 X\tY\t2024-01-02T00:00:00.000000Z
                                 """);
-                        Assert.assertEquals("WAL".equals(walMode), view == viewAfterTruncate);
+                        if (!isBatch) {
+                            Assert.assertEquals("WAL".equals(walMode), view == viewAfterTruncate);
+                        }
 
                         // a new reader gets a new view
                         engine.releaseAllReaders();
-                        Assert.assertNotSame(viewAfterTruncate, assertRows(factory, """
+                        final SymbolTable viewAfterRelease = assertRows(factory, """
                                 f\tl\tts
                                 X\tY\t2024-01-02T00:00:00.000000Z
-                                """));
+                                """);
+                        if (!isBatch) {
+                            Assert.assertNotSame(viewAfterTruncate, viewAfterRelease);
+                        }
                     }
                     execute("DROP TABLE tab");
                 }

@@ -40,8 +40,8 @@ import io.questdb.griffin.batch.BatchOperator;
 import io.questdb.griffin.batch.BatchRecord;
 import io.questdb.griffin.batch.BatchRuntime;
 import io.questdb.griffin.batch.BatchView;
-import io.questdb.griffin.batch.LiveViewWindowKernels;
-import io.questdb.griffin.batch.WindowAccumulatorGroup;
+import io.questdb.griffin.batch.window.LiveViewWindowKernels;
+import io.questdb.griffin.batch.window.WindowAccumulatorGroup;
 import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.functions.columns.ColumnFunction;
 import io.questdb.griffin.engine.window.WindowFunction;
@@ -52,6 +52,7 @@ import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import org.jetbrains.annotations.Nullable;
 
 public final class BatchLiveViewWindow implements NoRandomAccessRecordCursor {
     private final ObjList<Function> columns;
@@ -98,6 +99,7 @@ public final class BatchLiveViewWindow implements NoRandomAccessRecordCursor {
     private RecordMetadata outputMetadata;
     private boolean projecting;
     private boolean pendingProjection;
+    private @Nullable BatchLiveViewWindowFactory resetOnClose;
     private boolean retainFixedColumns;
     private MemoryTracker tracker;
     private int row;
@@ -122,6 +124,8 @@ public final class BatchLiveViewWindow implements NoRandomAccessRecordCursor {
 
     @Override
     public void close() {
+        final BatchLiveViewWindowFactory owner = resetOnClose;
+        resetOnClose = null;
         final RecordCursor previous = source;
         source = null;
         clearPending();
@@ -129,7 +133,7 @@ public final class BatchLiveViewWindow implements NoRandomAccessRecordCursor {
         if (kernels != null) {
             failure = kernels.release(failure);
             if (!retainFixedColumns) {
-                foldStates.close();
+                failure = Misc.freeBestEffort(failure, foldStates);
             }
         }
         if (projecting) {
@@ -142,13 +146,19 @@ public final class BatchLiveViewWindow implements NoRandomAccessRecordCursor {
         }
         failure = Misc.freeBestEffort(failure, record);
         try {
-            windowBatch.release(retainFixedColumns);
+            windowBatch.release(retainFixedColumns && owner == null);
             if (projectedBatch != null) {
-                projectedBatch.release(retainFixedColumns);
-                visibleInput.release(retainFixedColumns);
+                projectedBatch.release(retainFixedColumns && owner == null);
+                visibleInput.release(retainFixedColumns && owner == null);
             }
         } catch (Throwable th) {
             failure = Misc.foldCleanupFailure(failure, th);
+        }
+        if (owner != null) {
+            failure = Misc.freeBestEffort(failure, foldStates);
+            foldStates.setMemoryTracker(null);
+            tracker = null;
+            failure = owner.resetState(failure);
         }
         CairoException.rethrowCleanupFailure(failure);
     }
@@ -409,6 +419,11 @@ public final class BatchLiveViewWindow implements NoRandomAccessRecordCursor {
         return !(cursor instanceof BatchLiveViewWindow window) || !window.pendingProjection && window.row + 1 == window.batch.getRowCount();
     }
 
+    // The kernels advance the state of the entire fold before hasNext() returns its first row.
+    void limitFoldRows(long remaining) {
+        batchRows = (int) Math.min(batchRows, remaining);
+    }
+
     @Override
     public SymbolTable newSymbolTable(int columnIndex) {
         return projecting ? projection.newSymbolTable(columnIndex) : windowSymbols.newSymbolTable(columnIndex);
@@ -459,6 +474,10 @@ public final class BatchLiveViewWindow implements NoRandomAccessRecordCursor {
                 break;
             }
         }
+    }
+
+    void setResetOnClose(@Nullable BatchLiveViewWindowFactory owner) {
+        this.resetOnClose = owner;
     }
 
     void setOutputProjection(BatchOperator projection, RecordMetadata metadata, int timestampIndex) {

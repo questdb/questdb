@@ -330,6 +330,7 @@ public final class FunctionExpression extends BoundExpression {
         of(expression.overload, expression.arguments, expression.argumentPositions,
                 expression.getDataType(), functionFlags, expression.getPosition());
         copyFacts(expression);
+        copyFoldedSubqueriesFrom(expression);
         timestampArgumentIndex = expression.timestampArgumentIndex;
         orderArgumentIndex = expression.orderArgumentIndex;
         isOrderIdentity = expression.isOrderIdentity;
@@ -389,7 +390,7 @@ public final class FunctionExpression extends BoundExpression {
         if ((predFlags & STABLE_WITHIN_EXECUTION) == 0) {
             flags &= ~STABLE_WITHIN_EXECUTION;
         }
-        flags |= predFlags & (NON_DETERMINISTIC | RANDOM | NO_RANDOM_ACCESS | NO_PARALLELISM);
+        flags |= predFlags & (NON_DETERMINISTIC | RANDOM | NO_RANDOM_ACCESS | NO_PARALLELISM | SERIAL);
         if ((flags & NO_PARALLELISM) != 0) {
             flags &= ~ORDER_SENSITIVE_MERGE;
         }

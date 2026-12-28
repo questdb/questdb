@@ -27,14 +27,14 @@ package io.questdb.cairo.read;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * The reads of a {@link ColumnWindow}, which a {@link FileReadPool} runs, and the holds on the window's buffers. The
+ * The reads of a {@link FileWindow}, which a {@link FileReadPool} runs, and the holds on the window's buffers. The
  * window's thread starts the reads of a phase and holds the phase open while it does; the pool's threads only complete
  * them, and the thread that completes the last read of a phase tells the window's listener. A read that no thread of
  * the pool has started may be taken back, which counts it down as a completion would.
  * <p>
  * The window's owner holds its buffers, and so does each read in flight, which writes into them. The owner may let go
  * of the window while reads are in flight: the thread that completes the last of them then settles the window, see
- * {@link ColumnWindow#release}, so that no thread waits for a read. One atomic counts both the holds and the reads of
+ * {@link FileWindow#release}, so that no thread waits for a read. One atomic counts both the holds and the reads of
  * the phase, so a phase that has completed holds no read: a window whose reads the owner saw complete settles at once.
  */
 final class WindowReads implements FileReadListener {
@@ -45,13 +45,17 @@ final class WindowReads implements FileReadListener {
     // the holds on the window, the owner's and one for each read in flight, above the reads of the phase that have not
     // completed and the window's thread while it starts them
     private final AtomicLong state = new AtomicLong(OWNER);
-    private final ColumnWindow window;
-    private ColumnWindow.Listener listener;
+    private final FileWindow window;
+    private int batchCount;
+    private FileRead batchHead;
+    private long batchReadBytes;
+    private FileRead batchTail;
+    private volatile FileWindow.Listener listener;
     private FileReadQueue queue;
     // the bytes the reads the window started since its last read began ask the files for
     private long readBytes;
 
-    WindowReads(ColumnWindow window) {
+    WindowReads(FileWindow window) {
         this.window = window;
     }
 
@@ -61,10 +65,29 @@ final class WindowReads implements FileReadListener {
     }
 
     /**
+     * Aborts an open phase whose reads were never submitted, unlinking any buffered reads and restoring the owner hold.
+     */
+    void abortPhaseStart() {
+        FileRead current = batchHead;
+        while (current != null) {
+            final FileRead next = current.next;
+            current.prev = null;
+            current.next = null;
+            current = next;
+        }
+        batchHead = null;
+        batchTail = null;
+        batchCount = 0;
+        batchReadBytes = 0;
+        final long remaining = state.decrementAndGet();
+        assert remaining == OWNER : "aborted phase with reads in flight";
+    }
+
+    /**
      * Opens a phase, which the window's thread holds open while it starts the phase's reads, see {@link #endPhaseStart}.
      */
     void beginPhase() {
-        assert isSettled();
+        assert isSettled() && batchCount == 0 && batchHead == null && batchTail == null;
         state.incrementAndGet();
     }
 
@@ -79,10 +102,23 @@ final class WindowReads implements FileReadListener {
     }
 
     /**
-     * Lets go of the phase the window's thread held open while it started its reads, which completes it when they
-     * have.
+     * Submits the reads buffered in the open phase as one batch and lets go of the phase hold, completing the phase if
+     * every read has already finished.
      */
     void endPhaseStart() {
+        final FileRead head = batchHead;
+        final FileRead tail = batchTail;
+        final int count = batchCount;
+        final long bytes = batchReadBytes;
+        batchHead = null;
+        batchTail = null;
+        batchCount = 0;
+        batchReadBytes = 0;
+        if (count > 0) {
+            readBytes += bytes;
+            state.addAndGet(READ * count);
+            queue.submitBatch(head, tail, count);
+        }
         complete(1);
     }
 
@@ -118,7 +154,7 @@ final class WindowReads implements FileReadListener {
     /**
      * Binds the reads to {@code queue}, and the window to an owner again once its last owner let go of it.
      */
-    void of(FileReadQueue queue, ColumnWindow.Listener listener) {
+    void of(FileReadQueue queue, FileWindow.Listener listener) {
         assert isIdle() : "window still reads";
         state.set(OWNER);
         this.queue = queue;
@@ -139,18 +175,34 @@ final class WindowReads implements FileReadListener {
     }
 
     /**
-     * Starts {@code read}, of {@code length} bytes, whose completion this counts down.
+     * Changes the listener notified when the current or future phase completes. Safe while reads are in flight.
+     */
+    void setListener(FileWindow.Listener listener) {
+        this.listener = listener;
+    }
+
+    /**
+     * Buffers {@code read}, of {@code length} bytes, into the current phase's intrusive batch; {@link #endPhaseStart()}
+     * submits the whole batch under one queue operation.
      */
     void submit(FileRead read, long length) {
-        readBytes += length;
-        state.addAndGet(READ);
-        queue.submit(read);
+        assert !read.isPending && read.prev == null && read.next == null : "file read already linked or pending";
+        if (batchTail == null) {
+            batchHead = read;
+        } else {
+            batchTail.next = read;
+            read.prev = batchTail;
+        }
+        batchTail = read;
+        batchCount++;
+        batchReadBytes += length;
     }
 
     private void complete(long count) {
-        // a window the owner let go of may be bound again once it settles
-        final ColumnWindow.Listener listener = this.listener;
         final long remaining = state.addAndGet(-count);
+        // Read listener strictly AFTER state.addAndGet(-count) (Dekker ordering with setListener() -> isComplete())
+        // and BEFORE window.settle() (which may hand the window back and rebind listener).
+        final FileWindow.Listener listener = this.listener;
         if (remaining == 0) {
             window.settle();
         }

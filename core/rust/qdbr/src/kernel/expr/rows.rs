@@ -33,36 +33,77 @@
 //! own; a lane whose row lies outside a vector reads zero and writes nothing,
 //! so even a malformed selection reaches no memory outside its vectors.
 //!
-//! A test maps the values of [`LANES`] rows to the bits of the rows it
-//! keeps. [`split`] appends the kept rows and the others without a branch
-//! per row: each row goes to the next slot of both outputs, and only the
-//! output its bit names advances.
+//! A test maps the values of [`WORD`] rows to the bits of the rows it
+//! keeps, and a [`RowList`] appends the rows of the bits without a branch per
+//! row.
 
 use std::marker::PhantomData;
 use std::simd::cmp::SimdPartialEq;
-use std::simd::num::{SimdFloat, SimdUint};
-use std::simd::{Mask, Select};
+use std::simd::num::SimdFloat;
+use std::simd::{u8x64, Mask, Select};
 
 use crate::allocator::AcVec;
 use crate::kernel::error::{KernelError, KernelResult};
-use crate::kernel::expr::ops::blocks::{equal, padded, Cell};
+use crate::kernel::expr::ops::blocks::{equal, Cell};
 use crate::kernel::expr::ops::kernels::{
-    boolean, gather, is_true, lanes, scatter as scatter_lanes, splat, Lane, Operand, ALL_LANES,
-    LANES, V,
+    gather, lanes, map_bytes, scatter as scatter_lanes, splat, Lane, Operand, ALL_LANES, LANES, V,
 };
-use crate::kernel::expr::types::{null_bytes, nulls, tag, SqlType};
+use crate::kernel::expr::types::{null_of, nulls, tag, SqlType};
 use crate::kernel::expr::vector::{Sel, Value, Vector, MAX_WIDTH};
-use crate::kernel::simd::{dispatch, Simd as Isa, SimdTask, Tier};
+use crate::kernel::simd::{dispatch, first_rows, RowList, Simd as Isa, SimdTask, Tier, WORD};
 
 /// The test of a BOOLEAN condition: Java reads a BOOLEAN as `byte == 1`.
 #[inline(always)]
-pub fn holds(value: V<u8>) -> u64 {
-    is_true(value).to_bitmask()
+pub fn holds(values: &[u8; WORD]) -> u64 {
+    u8x64::from_array(*values)
+        .simd_eq(u8x64::splat(1))
+        .to_bitmask()
+}
+
+/// A test of the values of a word of rows from `test`, one of [`LANES`] rows.
+#[inline(always)]
+pub fn by_lanes<T: Cell>(
+    test: impl Fn(T::Lanes) -> u64 + Copy,
+) -> impl Fn(&[T; WORD]) -> u64 + Copy {
+    #[inline(always)]
+    move |values| {
+        let mut bits = 0;
+        for (at, values) in values.as_chunks::<LANES>().0.iter().enumerate() {
+            bits |= (test(T::load(values)) & ALL_LANES) << (at * LANES);
+        }
+        bits
+    }
+}
+
+/// A 64-row mask test that can use the active SIMD tier's primitives directly.
+trait WordTest<T: Cell>: Copy {
+    fn test<S: Isa>(self, simd: S, values: &[T; WORD]) -> u64;
+}
+
+#[derive(Copy, Clone)]
+struct FnTest<F>(F);
+
+impl<T: Cell, F: Fn(&[T; WORD]) -> u64 + Copy> WordTest<T> for FnTest<F> {
+    #[inline(always)]
+    fn test<S: Isa>(self, _simd: S, values: &[T; WORD]) -> u64 {
+        (self.0)(values)
+    }
 }
 
 /// Appends to `hit` the rows of `sel` whose value in `value` passes `test`,
 /// and to `miss`, when given, the others, both in ascending order.
-pub fn split<T: Cell, F: Fn(T::Lanes) -> u64 + Copy>(
+pub fn split<T: Cell, F: Fn(&[T; WORD]) -> u64 + Copy>(
+    tier: Tier,
+    value: &Vector,
+    sel: Sel,
+    test: F,
+    hit: &mut AcVec<u32>,
+    miss: Option<&mut AcVec<u32>>,
+) -> KernelResult<()> {
+    split_with::<T, _>(tier, value, sel, FnTest(test), hit, miss)
+}
+
+fn split_with<T: Cell, F: WordTest<T>>(
     tier: Tier,
     value: &Vector,
     sel: Sel,
@@ -92,182 +133,100 @@ struct Split<'a, T, F> {
     types: PhantomData<T>,
 }
 
-/// One output of [`split`]: the rows past `start` of `rows`, of which the
-/// first `count` hold kept rows.
-struct Output<'a> {
-    rows: &'a mut [u32],
-    count: usize,
-}
-
-impl Output<'_> {
-    /// Appends the rows from `base` whose bits are set in `lanes`, of a whole
-    /// block. An output holds no more rows than it was offered, so that it has
-    /// room for a block, unless it takes none at all.
-    #[inline(always)]
-    fn put_block(&mut self, base: usize, lanes: u64) {
-        let lanes = lanes & ALL_LANES;
-        if let Some(slots) = self.rows.get_mut(self.count..self.count + LANES) {
-            let offsets = V::<u8>::from_array(SET_LANES[lanes as usize]).cast::<u32>();
-            (splat(base as u32) + offsets).copy_to_slice(slots);
-        }
-        self.count += lanes.count_ones() as usize;
-    }
-
-    /// Writes `row` to the next slot, and moves past it when `keep` is 1.
-    #[inline(always)]
-    fn put(&mut self, row: usize, keep: usize) {
-        if let Some(slot) = self.rows.get_mut(self.count) {
-            *slot = row as u32;
-        }
-        self.count += keep;
-    }
-}
-
-/// The lanes set in each mask of a block, in order, then zeros.
-static SET_LANES: [[u8; LANES]; 1 << LANES] = {
-    let mut table = [[0; LANES]; 1 << LANES];
-    let mut mask = 0;
-    while mask < table.len() {
-        let (mut lane, mut count) = (0, 0);
-        while lane < LANES {
-            if mask >> lane & 1 != 0 {
-                table[mask][count] = lane as u8;
-                count += 1;
-            }
-            lane += 1;
-        }
-        mask += 1;
-    }
-    table
-};
-
-/// The rows a test keeps, and the others.
-struct Routes<'a> {
-    kept: Output<'a>,
-    dropped: Output<'a>,
-}
-
-impl Routes<'_> {
-    /// Sends the rows from `base`, a whole block, to the kept rows where their
-    /// bits are set in `keep`, to the others elsewhere.
-    #[inline(always)]
-    fn put_block(&mut self, base: usize, keep: u64) {
-        self.kept.put_block(base, keep);
-        self.dropped.put_block(base, !keep);
-    }
-
-    /// Sends `row` to the kept rows when `keep` is 1, to the others when 0.
-    #[inline(always)]
-    fn put(&mut self, row: usize, keep: usize) {
-        self.kept.put(row, keep);
-        self.dropped.put(row, keep ^ 1);
-    }
-}
-
-/// Appends to `hit` the rows that `route` keeps, and to `miss`, when given, the
-/// others; `route` routes at most `n` rows.
-#[inline(always)]
-fn append_routed(
-    n: usize,
-    hit: &mut AcVec<u32>,
-    mut miss: Option<&mut AcVec<u32>>,
-    route: impl FnOnce(&mut Routes) -> KernelResult<()>,
-) -> KernelResult<()> {
-    let hit_start = hit.len();
-    hit.resize(hit_start + n, 0)?;
-    let miss_start = miss.as_ref().map_or(0, |miss| miss.len());
-    if let Some(miss) = miss.as_deref_mut() {
-        miss.resize(miss_start + n, 0)?;
-    }
-    let mut routes = Routes {
-        kept: Output {
-            rows: hit.get_mut(hit_start..).unwrap_or_default(),
-            count: 0,
-        },
-        dropped: Output {
-            rows: match miss.as_deref_mut() {
-                Some(miss) => miss.get_mut(miss_start..).unwrap_or_default(),
-                None => &mut [],
-            },
-            count: 0,
-        },
-    };
-    route(&mut routes)?;
-    let (kept, dropped) = (routes.kept.count, routes.dropped.count);
-    hit.truncate(hit_start + kept);
-    if let Some(miss) = miss {
-        miss.truncate(miss_start + dropped);
-    }
-    Ok(())
-}
-
 /// Appends all rows of `sel` to `hit` when `is_kept`, else to `miss`, when
 /// given.
-#[inline(always)]
 fn append_all(
     is_kept: bool,
     sel: Sel,
     hit: &mut AcVec<u32>,
     miss: Option<&mut AcVec<u32>>,
 ) -> KernelResult<()> {
-    let target = if is_kept { Some(hit) } else { miss };
-    if let Some(target) = target {
-        target.reserve(sel.len())?;
-        sel.try_for_each(|row| Ok(target.push(row as u32)?))?;
+    if let Some(target) = if is_kept { Some(hit) } else { miss } {
+        match sel {
+            Sel::All(rows) => target.extend(0..rows as u32)?,
+            Sel::Rows(rows) => target.extend_from_slice(rows)?,
+        }
     }
     Ok(())
 }
 
-impl<T: Cell, F: Fn(T::Lanes) -> u64 + Copy> SimdTask for Split<'_, T, F> {
+impl<T: Cell, F: WordTest<T>> SimdTask for Split<'_, T, F> {
     type Output = KernelResult<()>;
 
     #[inline(always)]
-    fn run<S: Isa>(self, _: S) -> KernelResult<()> {
-        let Self { value, sel, test, hit, miss, .. } = self;
+    fn run<S: Isa>(self, simd: S) -> KernelResult<()> {
+        let Self { value, sel, test, hit, mut miss, .. } = self;
         if value.is_scalar() {
             // every row passes or none does
-            let is_kept = test(T::load(&[value.first::<T>()?; LANES])) & 1 != 0;
+            let is_kept = test.test(simd, &[value.first::<T>()?; WORD]) & 1 != 0;
             return append_all(is_kept, sel, hit, miss);
         }
-        let values = value.values::<T>()?;
-        append_routed(
-            sel.len(),
-            hit,
-            miss,
-            #[inline(always)]
-            |routes| route_rows(values, sel, test, routes),
-        )
+        let mut kept = RowList::behind(hit, sel.len())?;
+        let mut dropped = match miss.as_deref_mut() {
+            Some(miss) => Some(RowList::behind(miss, sel.len())?),
+            None => None,
+        };
+        route(
+            simd,
+            value.values::<T>()?,
+            sel,
+            test,
+            &mut kept,
+            dropped.as_mut(),
+        )?;
+        let (hits, misses) = (kept.count(), dropped.map_or(0, |rows| rows.count()));
+        // SAFETY: the lists hold the rows, behind those of the vectors.
+        unsafe {
+            hit.set_len(hit.len() + hits);
+            if let Some(miss) = miss {
+                miss.set_len(miss.len() + misses);
+            }
+        }
+        Ok(())
     }
 }
 
-/// Sends each row of `sel` to the route `test` chooses for its value.
+/// Appends the rows of `sel` whose values pass `test` to `kept`, and the others to
+/// `dropped`, when given.
 #[inline(always)]
-fn route_rows<T: Cell>(
+fn route<S: Isa, T: Cell, F: WordTest<T>>(
+    simd: S,
     values: &[T],
     sel: Sel,
-    test: impl Fn(T::Lanes) -> u64,
-    routes: &mut Routes,
+    test: F,
+    kept: &mut RowList,
+    mut dropped: Option<&mut RowList>,
 ) -> KernelResult<()> {
     match sel {
         Sel::All(rows) => {
             let values = values
                 .get(..rows)
                 .ok_or_else(|| KernelError::invalid("a condition of fewer rows than the batch"))?;
-            let (chunks, tail) = values.as_chunks::<LANES>();
-            for (chunk, x) in chunks.iter().enumerate() {
-                routes.put_block(chunk * LANES, test(T::load(x)));
+            let (words, tail) = values.as_chunks::<WORD>();
+            for (at, values) in words.iter().enumerate() {
+                let bits = test.test(simd, values);
+                kept.put(simd, bits, at * WORD);
+                if let Some(dropped) = dropped.as_deref_mut() {
+                    dropped.put(simd, !bits, at * WORD);
+                }
             }
-            let base = rows - tail.len();
-            let bits = test(T::load(&padded(tail)));
-            for lane in 0..tail.len() {
-                routes.put(base + lane, (bits >> lane & 1) as usize);
+            if !tail.is_empty() {
+                let mut last = [T::default(); WORD];
+                last[..tail.len()].copy_from_slice(tail);
+                let (bits, all) = (test.test(simd, &last), first_rows(tail.len()));
+                let first = words.len() * WORD;
+                kept.put(simd, bits & all, first);
+                if let Some(dropped) = dropped {
+                    dropped.put(simd, !bits & all, first);
+                }
             }
         }
         Sel::Rows(selected) => {
-            for chunk in selected.chunks(LANES) {
-                let bits = test(T::pick(values, chunk));
-                for (lane, &row) in chunk.iter().enumerate() {
-                    routes.put(row as usize, (bits >> lane & 1) as usize);
+            for rows in selected.chunks(WORD) {
+                let bits = test.test(simd, &picked(values, rows));
+                kept.put_kept(simd, bits, rows);
+                if let Some(dropped) = dropped.as_deref_mut() {
+                    dropped.put_kept(simd, !bits, rows);
                 }
             }
         }
@@ -275,15 +234,131 @@ fn route_rows<T: Cell>(
     Ok(())
 }
 
-/// Writes the rows of a batch where the BOOLEAN `value` is true to the start of
-/// `target`, which has room for each row of the batch, in ascending order, and
-/// returns how many there are.
-pub fn select(tier: Tier, value: &Vector, target: &mut [u32]) -> KernelResult<usize> {
-    dispatch(tier, TrueRows { value, target })
+/// The values of `values` at `rows`, no more than a word of them, and zeros; a row outside
+/// `values` reads zero.
+#[inline(always)]
+fn picked<T: Value>(values: &[T], rows: &[u32]) -> [T; WORD] {
+    let mut picked = [T::default(); WORD];
+    let last = rows.iter().fold(0, |last, &row| last.max(row));
+    if (last as usize) < values.len() {
+        for (slot, &row) in picked.iter_mut().zip(rows) {
+            // SAFETY: no row is past the last one.
+            *slot = unsafe { *values.get_unchecked(row as usize) };
+        }
+    } else {
+        for (slot, &row) in picked.iter_mut().zip(rows) {
+            *slot = values.get(row as usize).copied().unwrap_or_default();
+        }
+    }
+    picked
+}
+
+/// Counts the rows of `sel` where the BOOLEAN `value` is true, without allocating or writing
+/// any row index buffer.
+pub fn count(tier: Tier, value: &Vector, sel: Sel) -> KernelResult<usize> {
+    if value.is_scalar() {
+        return Ok(if value.first::<u8>()? == 1 {
+            sel.len()
+        } else {
+            0
+        });
+    }
+    dispatch(tier, CountTrue { value, sel })
+}
+
+struct CountTrue<'a> {
+    value: &'a Vector,
+    sel: Sel<'a>,
+}
+
+impl SimdTask for CountTrue<'_> {
+    type Output = KernelResult<usize>;
+
+    #[inline(always)]
+    fn run<S: Isa>(self, _simd: S) -> KernelResult<usize> {
+        let Self { value, sel } = self;
+        let values = value.values::<u8>()?;
+        let mut total = 0usize;
+        match sel {
+            Sel::All(rows) => {
+                let values = values.get(..rows).ok_or_else(|| {
+                    KernelError::invalid("a condition of fewer rows than the batch")
+                })?;
+                let (words, tail) = values.as_chunks::<WORD>();
+                for word in words {
+                    total += holds(word).count_ones() as usize;
+                }
+                if !tail.is_empty() {
+                    let mut last = [0u8; WORD];
+                    last[..tail.len()].copy_from_slice(tail);
+                    total += (holds(&last) & first_rows(tail.len())).count_ones() as usize;
+                }
+            }
+            Sel::Rows(selected) => {
+                for rows in selected.chunks(WORD) {
+                    let bits = holds(&picked(values, rows)) & first_rows(rows.len());
+                    total += bits.count_ones() as usize;
+                }
+            }
+        }
+        Ok(total)
+    }
+}
+
+/// Writes the rows of `sel` where the BOOLEAN `value` is true to the start of
+/// `target`, which has room for each of them, in ascending order, and returns how
+/// many there are.
+pub fn select(tier: Tier, value: &Vector, sel: Sel, target: &mut [u32]) -> KernelResult<usize> {
+    select_from(tier, value, sel, 0, target)
+}
+
+/// As [`select`], of rows whose numbers in `target` count from `first`.
+pub fn select_from(
+    tier: Tier,
+    value: &Vector,
+    sel: Sel,
+    first: u32,
+    target: &mut [u32],
+) -> KernelResult<usize> {
+    if target.len() < sel.len() {
+        return Err(KernelError::invalid("no room for the rows of a selection"));
+    }
+    if value.is_scalar() {
+        return if value.first::<u8>()? == 1 {
+            copy_from(sel, first, target)
+        } else {
+            Ok(0)
+        };
+    }
+    dispatch(tier, TrueRows { value, sel, first, target })
+}
+
+/// Writes the rows of `sel`, whose numbers count from `first`, to the start of `target`, which
+/// has room for them, and returns how many there are.
+pub fn copy_from(sel: Sel, first: u32, target: &mut [u32]) -> KernelResult<usize> {
+    let target = target
+        .get_mut(..sel.len())
+        .ok_or_else(|| KernelError::invalid("no room for the rows of a selection"))?;
+    match sel {
+        Sel::All(_) => {
+            for (row, slot) in target.iter_mut().enumerate() {
+                *slot = first.wrapping_add(row as u32);
+            }
+        }
+        Sel::Rows(rows) => {
+            for (slot, &row) in target.iter_mut().zip(rows) {
+                *slot = first.wrapping_add(row);
+            }
+        }
+    }
+    Ok(target.len())
 }
 
 struct TrueRows<'a> {
     value: &'a Vector,
+    sel: Sel<'a>,
+    /// The number of the first row.
+    first: u32,
     target: &'a mut [u32],
 }
 
@@ -291,98 +366,146 @@ impl SimdTask for TrueRows<'_> {
     type Output = KernelResult<usize>;
 
     #[inline(always)]
-    fn run<S: Isa>(self, _: S) -> KernelResult<usize> {
-        let Self { value, target } = self;
-        let rows = target.len();
-        if value.is_scalar() {
-            if holds(splat(value.first::<u8>()?)) & 1 == 0 {
-                return Ok(0);
+    fn run<S: Isa>(self, simd: S) -> KernelResult<usize> {
+        let Self { value, sel, first, target } = self;
+        let mut kept = RowList::from_row(first, target);
+        let values = value.values::<u8>()?;
+        route(simd, values, sel, FnTest(holds), &mut kept, None)?;
+        let count = kept.count();
+        if matches!(sel, Sel::Rows(_)) && first > 0 {
+            // the list of the selection has their numbers in the batch
+            for row in target.iter_mut().take(count) {
+                *row = row.wrapping_add(first);
             }
-            for (row, slot) in target.iter_mut().enumerate() {
-                *slot = row as u32;
-            }
-            return Ok(rows);
         }
-        let mut routes = Routes {
-            kept: Output { rows: target, count: 0 },
-            dropped: Output { rows: &mut [], count: 0 },
-        };
-        route_rows(value.values::<u8>()?, Sel::All(rows), holds, &mut routes)?;
-        Ok(routes.kept.count)
+        Ok(count)
+    }
+}
+
+#[derive(Copy, Clone)]
+struct PresentF32;
+impl WordTest<f32> for PresentF32 {
+    #[inline(always)]
+    fn test<S: Isa>(self, simd: S, values: &[f32; WORD]) -> u64 {
+        simd.non_null_mask_f32_64(values)
+    }
+}
+
+#[derive(Copy, Clone)]
+struct PresentF64;
+impl WordTest<f64> for PresentF64 {
+    #[inline(always)]
+    fn test<S: Isa>(self, simd: S, values: &[f64; WORD]) -> u64 {
+        simd.non_null_mask_f64_64(values)
+    }
+}
+
+#[derive(Copy, Clone)]
+struct NeU8(u8);
+impl WordTest<u8> for NeU8 {
+    #[inline(always)]
+    fn test<S: Isa>(self, simd: S, values: &[u8; WORD]) -> u64 {
+        simd.ne_mask_u8_64(values, self.0)
+    }
+}
+
+#[derive(Copy, Clone)]
+struct NeU16(u16);
+impl WordTest<u16> for NeU16 {
+    #[inline(always)]
+    fn test<S: Isa>(self, simd: S, values: &[u16; WORD]) -> u64 {
+        simd.ne_mask_u16_64(values, self.0)
+    }
+}
+
+#[derive(Copy, Clone)]
+struct NeU32(u32);
+impl WordTest<u32> for NeU32 {
+    #[inline(always)]
+    fn test<S: Isa>(self, simd: S, values: &[u32; WORD]) -> u64 {
+        simd.ne_mask_u32_64(values, self.0)
+    }
+}
+
+#[derive(Copy, Clone)]
+struct NeU64(u64);
+impl WordTest<u64> for NeU64 {
+    #[inline(always)]
+    fn test<S: Isa>(self, simd: S, values: &[u64; WORD]) -> u64 {
+        simd.ne_mask_u64_64(values, self.0)
+    }
+}
+
+#[derive(Copy, Clone)]
+struct IsNullI64;
+impl WordTest<i64> for IsNullI64 {
+    #[inline(always)]
+    fn test<S: Isa>(self, simd: S, values: &[i64; WORD]) -> u64 {
+        !simd.non_null_mask_i64_64(values)
     }
 }
 
 /// The test of the values COALESCE reads as present: a FLOAT or DOUBLE that
-/// is finite, any other value that is not the NULL of its type, `null`.
+/// is finite, any other value that is not the NULL of its type `ty`.
 /// Appends the rows of `sel` where `value` is present to `hit`, and the others
 /// to `miss`, when given.
 pub fn split_present(
     tier: Tier,
     value: &Vector,
     ty: SqlType,
-    null: &[u8; MAX_WIDTH],
     sel: Sel,
     hit: &mut AcVec<u32>,
     miss: Option<&mut AcVec<u32>>,
 ) -> KernelResult<()> {
+    let ty = if value.is_compact() {
+        SqlType::decimal_in(tag::DECIMAL64, 18, 0)
+    } else {
+        ty
+    };
     macro_rules! by_null {
-        ($t:ty) => {{
-            let null = splat(null_value::<$t>(null));
-            split::<$t, _>(
-                tier,
-                value,
-                sel,
-                #[inline(always)]
-                move |x: V<$t>| x.simd_ne(null).to_bitmask(),
-                hit,
-                miss,
-            )
-        }};
         (words $n:literal) => {{
-            let null = null_value::<[u64; $n]>(null).map(splat);
+            let null = null_value::<[u64; $n]>(ty)?.map(splat);
             split::<[u64; $n], _>(
                 tier,
                 value,
                 sel,
-                #[inline(always)]
-                move |words| !equal(words, null).to_bitmask(),
+                by_lanes(
+                    #[inline(always)]
+                    move |words| !equal(words, null).to_bitmask(),
+                ),
                 hit,
                 miss,
             )
         }};
     }
     match ty.tag() {
-        tag::FLOAT => split::<f32, _>(
-            tier,
-            value,
-            sel,
-            |x: V<f32>| x.is_finite().to_bitmask(),
-            hit,
-            miss,
-        ),
-        tag::DOUBLE => split::<f64, _>(
-            tier,
-            value,
-            sel,
-            |x: V<f64>| x.is_finite().to_bitmask(),
-            hit,
-            miss,
-        ),
+        tag::FLOAT => split_with::<f32, _>(tier, value, sel, PresentF32, hit, miss),
+        tag::DOUBLE => split_with::<f64, _>(tier, value, sel, PresentF64, hit, miss),
         // Java tests the start of an INTERVAL alone
         tag::INTERVAL => split::<[u64; 2], _>(
             tier,
             value,
             sel,
-            #[inline(always)]
-            |[start, _]| start.simd_ne(splat(nulls::LONG as u64)).to_bitmask(),
+            by_lanes::<[u64; 2]>(
+                #[inline(always)]
+                |[start, _]| start.simd_ne(splat(nulls::LONG as u64)).to_bitmask(),
+            ),
             hit,
             miss,
         ),
         _ => match ty.vector_width() {
-            Some(1) => by_null!(u8),
-            Some(2) => by_null!(u16),
-            Some(4) => by_null!(u32),
-            Some(8) => by_null!(u64),
+            Some(1) => {
+                split_with::<u8, _>(tier, value, sel, NeU8(null_value::<u8>(ty)?), hit, miss)
+            }
+            Some(2) => {
+                split_with::<u16, _>(tier, value, sel, NeU16(null_value::<u16>(ty)?), hit, miss)
+            }
+            Some(4) => {
+                split_with::<u32, _>(tier, value, sel, NeU32(null_value::<u32>(ty)?), hit, miss)
+            }
+            Some(8) => {
+                split_with::<u64, _>(tier, value, sel, NeU64(null_value::<u64>(ty)?), hit, miss)
+            }
             // the NULL views are all the same
             Some(16) => by_null!(words 2),
             Some(32) => by_null!(words 4),
@@ -405,8 +528,7 @@ pub fn keep_present<const TYPE: i32>(
         assert!(!matches!(ty.tag(), tag::BOOLEAN | tag::BYTE | tag::SHORT));
         ty
     };
-    let null = null_bytes(ty).ok_or_else(|| KernelError::invalid(format!("{ty} has no NULL")))?;
-    split_present(tier, value, ty, &null, sel, kept, None)
+    split_present(tier, value, ty, sel, kept, None)
 }
 
 /// The [`GuardFn`](crate::kernel::expr::registry::GuardFn) of an operation
@@ -417,21 +539,15 @@ pub fn keep_null_long(
     sel: Sel,
     kept: &mut AcVec<u32>,
 ) -> KernelResult<()> {
-    split::<i64, _>(
-        tier,
-        value,
-        sel,
-        |x: V<i64>| x.simd_eq(splat(nulls::LONG)).to_bitmask(),
-        kept,
-        None,
-    )
+    split_with::<i64, _>(tier, value, sel, IsNullI64, kept, None)
 }
 
-/// The value whose bytes are the first of `null`, the NULL of its type.
-pub fn null_value<T: Value>(null: &[u8; MAX_WIDTH]) -> T {
+/// The NULL of `ty`, whose values are as wide as a `T`.
+pub fn null_value<T: Value>(ty: SqlType) -> KernelResult<T> {
     const { assert!(size_of::<T>() <= MAX_WIDTH) };
+    let null = null_of(ty)?;
     // SAFETY: `null` holds the bytes of a `T`, which any bytes are.
-    unsafe { (null.as_ptr() as *const T).read_unaligned() }
+    Ok(unsafe { (null.as_ptr() as *const T).read_unaligned() })
 }
 
 /// Writes the BOOLEAN AND, or OR, of `left` and `right` for every row.
@@ -443,53 +559,15 @@ pub fn logic(
     right: &Vector,
     out: &mut Vector,
 ) -> KernelResult<()> {
-    dispatch(tier, Logic { is_and, rows, left, right, out })
-}
-
-struct Logic<'a> {
-    is_and: bool,
-    rows: usize,
-    left: &'a Vector,
-    right: &'a Vector,
-    out: &'a mut Vector,
-}
-
-impl SimdTask for Logic<'_> {
-    type Output = KernelResult<()>;
-
-    #[inline(always)]
-    fn run<S: Isa>(self, _: S) -> KernelResult<()> {
-        let Self { is_and, rows, left, right, out } = self;
-        let combine = |l: V<u8>, r: V<u8>| -> V<u8> {
-            let (l, r) = (is_true(l), is_true(r));
-            boolean(if is_and { l & r } else { l | r })
-        };
-        let (l, r) = (
-            Operand::<u8>::of_rows(left, rows)?,
-            Operand::<u8>::of_rows(right, rows)?,
-        );
-        if let (Operand::Scalar(l), Operand::Scalar(r)) = (l, r) {
-            return out.set_scalar(combine(l, r).as_array()[0]);
-        }
-        let ys = out.dense::<u8>(rows)?;
-        // the operands of the rows from `base`; the last rows of the batch
-        // fill part of a vector
-        let at = |operand: Operand<u8>, base: usize| -> V<u8> {
-            match operand {
-                Operand::Scalar(value) => value,
-                Operand::Dense(values) => {
-                    V::load_or_default(values.get(base..).unwrap_or_default())
-                }
-            }
-        };
-        let (chunks, tail) = ys.as_chunks_mut::<LANES>();
-        for (chunk, y) in chunks.iter_mut().enumerate() {
-            let base = chunk * LANES;
-            *y = combine(at(l, base), at(r, base)).to_array();
-        }
-        let base = rows - tail.len();
-        combine(at(l, base), at(r, base)).store_select(tail, Mask::splat(true));
-        Ok(())
+    // Java reads a BOOLEAN as `byte == 1`
+    if is_and {
+        map_bytes(tier, rows, [left, right], out, |a, b| {
+            ((a == 1) & (b == 1)) as u8
+        })
+    } else {
+        map_bytes(tier, rows, [left, right], out, |a, b| {
+            ((a == 1) | (b == 1)) as u8
+        })
     }
 }
 
@@ -725,16 +803,27 @@ mod tests {
     use super::*;
     use crate::allocator::TestAllocatorState;
     use crate::kernel::expr::registry::GuardFn;
+    use crate::kernel::expr::vector::OwnedVector;
     use crate::kernel::expr::view::View;
+    use crate::kernel::simd::Isa;
 
     /// The rows `guard` keeps of `values`, in vectors of every form: dense
     /// under the whole batch and under a selection, and one value for all.
     fn check<T: Value + PartialEq>(guard: GuardFn, values: &[T], is_present: impl Fn(&T) -> bool) {
+        for rows in [3 * LANES + 5, WORD, 3 * WORD + 29] {
+            check_rows(rows, guard, values, &is_present);
+        }
+    }
+
+    fn check_rows<T: Value + PartialEq>(
+        rows: usize,
+        guard: GuardFn,
+        values: &[T],
+        is_present: impl Fn(&T) -> bool,
+    ) {
         let tas = TestAllocatorState::new();
         let tier = Tier::detect();
-        // no multiple of the lanes
-        let rows = 3 * LANES + 5;
-        let mut vector = Vector::new(size_of::<T>(), tas.allocator());
+        let mut vector = OwnedVector::new(size_of::<T>(), tas.allocator());
         for (slot, value) in vector
             .dense::<T>(rows)
             .unwrap()
@@ -835,12 +924,275 @@ mod tests {
     }
 
     #[test]
+    fn split_appends_the_rows_of_both_routes() {
+        let tas = TestAllocatorState::new();
+        let rows = 5 * WORD + 11;
+        // Java reads any other byte than 1 as false
+        let holds_at = |row: usize| row % 3 == 1 || (WORD..2 * WORD).contains(&row);
+        let mut vector = OwnedVector::new(1, tas.allocator());
+        for (row, slot) in vector.dense::<u8>(rows).unwrap().iter_mut().enumerate() {
+            *slot = if holds_at(row) { 1 } else { row as u8 & 2 };
+        }
+        // a row past the values reads zero
+        let some: Vec<u32> = (0..rows as u32)
+            .filter(|row| row % 7 < 5)
+            .chain([rows as u32, u32::MAX])
+            .collect();
+        for tier in Isa::ALL.iter().filter_map(|&isa| Tier::new(isa).ok()) {
+            for sel in [Sel::All(rows), Sel::Rows(&some), Sel::Rows(&some[..9])] {
+                let (mut hit, mut miss) = (
+                    AcVec::new_in(tas.allocator()),
+                    AcVec::new_in(tas.allocator()),
+                );
+                hit.push(5).unwrap();
+                split::<u8, _>(tier, &vector, sel, holds, &mut hit, Some(&mut miss)).unwrap();
+                let selected = (0..sel.len()).map(|index| sel.row(index));
+                let (kept, dropped): (Vec<usize>, Vec<usize>) =
+                    selected.partition(|&row| row < rows && holds_at(row));
+                assert_eq!(hit[0], 5);
+                assert!(hit[1..].iter().map(|&row| row as usize).eq(kept));
+                assert!(miss.iter().map(|&row| row as usize).eq(dropped));
+            }
+        }
+    }
+
+    #[test]
     fn keep_present_needs_a_type_with_a_null() {
         let tas = TestAllocatorState::new();
-        let mut vector = Vector::new(1, tas.allocator());
+        let mut vector = OwnedVector::new(1, tas.allocator());
         vector.set_scalar(0u8).unwrap();
         let mut kept = AcVec::new_in(tas.allocator());
         let guard = keep_present::<{ tag::UNDEFINED as i32 }>;
         assert!(guard(Tier::detect(), &vector, Sel::All(1), &mut kept).is_err());
+    }
+
+    #[test]
+    fn split_present_and_keep_null_long_match_scalar_across_tiers_and_sizes() {
+        let tas = TestAllocatorState::new();
+        let sizes = [
+            0, 1, 7, 8, 15, 16, 31, 32, 63, 64, 65, 127, 128, 129, 255, 256, 257, 512, 513,
+        ];
+
+        fn verify_type<T: Cell>(
+            tas: &TestAllocatorState,
+            ty: SqlType,
+            pattern: &[T],
+            is_present: impl Fn(&T) -> bool,
+            sizes: &[usize],
+        ) {
+            for &rows in sizes {
+                let mut vec = OwnedVector::new(size_of::<T>(), tas.allocator());
+                for (i, slot) in vec.dense::<T>(rows).unwrap().iter_mut().enumerate() {
+                    *slot = pattern[(i + (i / 64)) % pattern.len()];
+                }
+                let sparse: Vec<u32> = (0..rows as u32).filter(|r| r % 3 != 1).collect();
+                for tier in Isa::ALL.iter().filter_map(|&isa| Tier::new(isa).ok()) {
+                    for sel in [Sel::All(rows), Sel::Rows(&sparse)] {
+                        let mut hit = AcVec::new_in(tas.allocator());
+                        let mut miss = AcVec::new_in(tas.allocator());
+                        split_present(tier, &vec, ty, sel, &mut hit, Some(&mut miss)).unwrap();
+                        let (exp_hit, exp_miss): (Vec<u32>, Vec<u32>) = (0..sel.len())
+                            .map(|idx| sel.row(idx) as u32)
+                            .partition(|&r| {
+                                let i = r as usize;
+                                is_present(&pattern[(i + (i / 64)) % pattern.len()])
+                            });
+                        assert_eq!(
+                            hit.as_slice(),
+                            exp_hit,
+                            "{}: ty={ty} rows={rows}",
+                            tier.isa().name()
+                        );
+                        assert_eq!(
+                            miss.as_slice(),
+                            exp_miss,
+                            "{}: ty={ty} rows={rows}",
+                            tier.isa().name()
+                        );
+                        let mut hit_only = AcVec::new_in(tas.allocator());
+                        split_present(tier, &vec, ty, sel, &mut hit_only, None).unwrap();
+                        assert_eq!(
+                            hit_only.as_slice(),
+                            exp_hit,
+                            "{}: miss=None ty={ty} rows={rows}",
+                            tier.isa().name()
+                        );
+                    }
+                }
+            }
+            // Scalar vectors: present and null scalars with both `Some(miss)` and `None`
+            let sample_sparse = [0u32, 2, 5, 19, 63, 64, 70];
+            for value in pattern {
+                let mut svec = OwnedVector::new(size_of::<T>(), tas.allocator());
+                svec.set_scalar(*value).unwrap();
+                for tier in Isa::ALL.iter().filter_map(|&isa| Tier::new(isa).ok()) {
+                    for sel in [Sel::All(73), Sel::Rows(&sample_sparse)] {
+                        let all_rows: Vec<u32> =
+                            (0..sel.len()).map(|idx| sel.row(idx) as u32).collect();
+                        let mut hit = AcVec::new_in(tas.allocator());
+                        let mut miss = AcVec::new_in(tas.allocator());
+                        split_present(tier, &svec, ty, sel, &mut hit, Some(&mut miss)).unwrap();
+                        if is_present(value) {
+                            assert_eq!(hit.as_slice(), all_rows);
+                            assert!(miss.is_empty());
+                        } else {
+                            assert!(hit.is_empty());
+                            assert_eq!(miss.as_slice(), all_rows);
+                        }
+                        let mut hit_only = AcVec::new_in(tas.allocator());
+                        split_present(tier, &svec, ty, sel, &mut hit_only, None).unwrap();
+                        if is_present(value) {
+                            assert_eq!(hit_only.as_slice(), all_rows);
+                        } else {
+                            assert!(hit_only.is_empty());
+                        }
+                    }
+                }
+            }
+        }
+
+        verify_type(
+            &tas,
+            SqlType::FLOAT,
+            &[
+                f32::NAN,
+                -f32::NAN,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                -0.0,
+                0.0,
+                1.5,
+                f32::MIN_POSITIVE,
+            ],
+            |v| v.is_finite(),
+            &sizes,
+        );
+        verify_type(
+            &tas,
+            SqlType::DOUBLE,
+            &[
+                f64::NAN,
+                -f64::NAN,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                -0.0,
+                0.0,
+                -42.5,
+                f64::MAX,
+            ],
+            |v| v.is_finite(),
+            &sizes,
+        );
+        verify_type(
+            &tas,
+            SqlType::of(tag::DECIMAL8 as i32),
+            &[i8::MIN, i8::MIN + 1, -1, 0, i8::MAX],
+            |&v| v != i8::MIN,
+            &sizes,
+        );
+        verify_type(
+            &tas,
+            SqlType::of(tag::GEOBYTE as i32),
+            &[-1i8, 0, 1, i8::MIN, i8::MAX],
+            |&v| v != -1,
+            &sizes,
+        );
+        verify_type(
+            &tas,
+            SqlType::CHAR,
+            &[0u16, 1, b'a' as u16, u16::MAX],
+            |&v| v != 0,
+            &sizes,
+        );
+        verify_type(
+            &tas,
+            SqlType::of(tag::DECIMAL16 as i32),
+            &[i16::MIN, i16::MIN + 1, 0, i16::MAX],
+            |&v| v != i16::MIN,
+            &sizes,
+        );
+        verify_type(
+            &tas,
+            SqlType::INT,
+            &[i32::MIN, i32::MIN + 1, 0, -1, i32::MAX],
+            |&v| v != i32::MIN,
+            &sizes,
+        );
+        verify_type(
+            &tas,
+            SqlType::SYMBOL,
+            &[i32::MIN, 0, 1, 2, i32::MAX],
+            |&v| v != i32::MIN,
+            &sizes,
+        );
+        verify_type(
+            &tas,
+            SqlType::IPV4,
+            &[0i32, 1, -1, i32::MIN, i32::MAX],
+            |&v| v != 0,
+            &sizes,
+        );
+        verify_type(
+            &tas,
+            SqlType::LONG,
+            &[i64::MIN, i64::MIN + 1, 0, -1, i64::MAX],
+            |&v| v != i64::MIN,
+            &sizes,
+        );
+        verify_type(
+            &tas,
+            SqlType::of(tag::GEOLONG as i32),
+            &[-1i64, 0, 1, i64::MIN, i64::MAX],
+            |&v| v != -1,
+            &sizes,
+        );
+
+        // Verify keep_null_long across sizes, dense + sparse selections, scalar vectors, and tiers
+        let long_pat = [nulls::LONG, 0, 1, nulls::LONG + 1, i64::MAX, nulls::LONG];
+        for &rows in &sizes {
+            let mut vec = OwnedVector::new(8, tas.allocator());
+            for (i, slot) in vec.dense::<i64>(rows).unwrap().iter_mut().enumerate() {
+                *slot = long_pat[i % long_pat.len()];
+            }
+            let sparse: Vec<u32> = (0..rows as u32).filter(|r| r % 4 != 2).collect();
+            for tier in Isa::ALL.iter().filter_map(|&isa| Tier::new(isa).ok()) {
+                for sel in [Sel::All(rows), Sel::Rows(&sparse)] {
+                    let mut kept = AcVec::new_in(tas.allocator());
+                    keep_null_long(tier, &vec, sel, &mut kept).unwrap();
+                    let exp: Vec<u32> = (0..sel.len())
+                        .map(|idx| sel.row(idx) as u32)
+                        .filter(|&r| long_pat[r as usize % long_pat.len()] == nulls::LONG)
+                        .collect();
+                    assert_eq!(
+                        kept.as_slice(),
+                        exp,
+                        "{}: keep_null_long rows={rows}",
+                        tier.isa().name()
+                    );
+                }
+            }
+        }
+        let sample_sparse = [1u32, 3, 63, 64, 65];
+        for &val in &[nulls::LONG, 0i64, 42i64] {
+            let mut svec = OwnedVector::new(8, tas.allocator());
+            svec.set_scalar(val).unwrap();
+            for tier in Isa::ALL.iter().filter_map(|&isa| Tier::new(isa).ok()) {
+                for sel in [Sel::All(70), Sel::Rows(&sample_sparse)] {
+                    let mut kept = AcVec::new_in(tas.allocator());
+                    keep_null_long(tier, &svec, sel, &mut kept).unwrap();
+                    let expected: Vec<u32> = if val == nulls::LONG {
+                        (0..sel.len()).map(|idx| sel.row(idx) as u32).collect()
+                    } else {
+                        vec![]
+                    };
+                    assert_eq!(
+                        kept.as_slice(),
+                        expected,
+                        "{}: keep_null_long scalar={val}",
+                        tier.isa().name()
+                    );
+                }
+            }
+        }
     }
 }

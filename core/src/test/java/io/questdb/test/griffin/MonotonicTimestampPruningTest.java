@@ -27,6 +27,7 @@ package io.questdb.test.griffin;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.TimestampDriver;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.std.Chars;
 import io.questdb.std.Numbers;
@@ -74,6 +75,8 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: trades")
                     .withPlanNotContaining("filter:")
+                    .withBatchPlanContaining("Interval Scan", "trades")
+                    .withBatchPlanNotContaining("filter:")
                     .returns("""
                             price\ttimestamp
                             150.0\t2022-01-02T12:00:00.000000Z
@@ -96,6 +99,8 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .withPlanContaining("filter:")
                     .withPlanNotContaining("Interval forward scan")
+                    .withBatchPlanContaining("filter:")
+                    .withBatchPlanNotContaining("Interval Scan")
                     .returns("""
                             price\tts
                             2.0\t9999-12-31T23:59:59.999999Z
@@ -117,6 +122,8 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .withPlanContaining("Interval forward scan on: tn")
                     .withPlanNotContaining("filter:")
+                    .withBatchPlanContaining("Interval Scan", "tn")
+                    .withBatchPlanNotContaining("filter:")
                     .returns("""
                             price\tts
                             1.0\t2024-06-15T12:00:00.000000000Z
@@ -133,6 +140,7 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                 assertQuery("SELECT * FROM trades WHERE timestamp + 86_400_000_000 >= now()")
                         .timestamp("timestamp")
                         .withPlanContaining("Interval forward scan on: trades")
+                        .withBatchPlanContaining("Interval Scan", "trades")
                         .returns("""
                                 price\ttimestamp
                                 150.0\t2022-01-02T12:00:00.000000Z
@@ -163,6 +171,19 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                                     Interval forward scan on: trades
                                       intervals: [("MIN","MAX")]
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation     | Table  | Workers |
+                            -----------------------------------------
+                            |* 0 | Interval Scan | trades |       1 |
+                            -----------------------------------------
+
+                              0 - intervals: timestamp + 9000000000000000000 >= $1
+                                  filter: timestamp + 9000000000000000000 >= $1
+
+                            Note
+                              - output ordered by timestamp
+                            """)
                     .returns("""
                             price\ttimestamp
                             100.0\t2022-01-01T12:00:00.000000Z
@@ -190,6 +211,19 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                                     Interval forward scan on: trades
                                       intervals: [("2022-01-02T00:00:00.000000Z","2022-01-04T23:59:59.999999Z")]
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation     | Table  | Workers |
+                            -----------------------------------------
+                            |* 0 | Interval Scan | trades |       1 |
+                            -----------------------------------------
+
+                              0 - intervals: date_trunc('day', timestamp) BETWEEN $1 AND $2
+                                  filter: date_trunc('day', timestamp) BETWEEN $1 AND $2
+
+                            Note
+                              - output ordered by timestamp
+                            """)
                     .returns("""
                             price\ttimestamp
                             150.0\t2022-01-02T12:00:00.000000Z
@@ -208,6 +242,7 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                 assertQuery("SELECT * FROM trades WHERE date_trunc('day', timestamp) BETWEEN '2022-01-02' AND now()")
                         .timestamp("timestamp")
                         .withPlanContaining("Interval forward scan on: trades")
+                        .withBatchPlanContaining("Interval Scan", "trades")
                         .returns("""
                                 price\ttimestamp
                                 150.0\t2022-01-02T12:00:00.000000Z
@@ -229,6 +264,8 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: trades")
                     .withPlanNotContaining("filter:")
+                    .withBatchPlanContaining("Interval Scan", "trades")
+                    .withBatchPlanNotContaining("filter:")
                     .returns("""
                             price\ttimestamp
                             150.0\t2022-01-02T12:00:00.000000Z
@@ -249,6 +286,7 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM trades WHERE date_trunc('day', timestamp) BETWEEN $1 AND '2022-01-02'")
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: trades")
+                    .withBatchPlanContaining("Interval Scan", "trades")
                     .returns("""
                             price\ttimestamp
                             150.0\t2022-01-02T12:00:00.000000Z
@@ -269,6 +307,7 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM trades WHERE date_trunc('day', timestamp) BETWEEN $1 AND $2")
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: trades")
+                    .withBatchPlanContaining("Interval Scan", "trades")
                     .returns("""
                             price\ttimestamp
                             150.0\t2022-01-02T12:00:00.000000Z
@@ -285,6 +324,7 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM trades WHERE timestamp::long BETWEEN 1_641_211_200_000_000 AND 1_641_297_599_999_999")
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: trades")
+                    .withBatchPlanContaining("Interval Scan", "trades")
                     .returns("""
                             price\ttimestamp
                             200.0\t2022-01-03T12:00:00.000000Z
@@ -300,6 +340,8 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: trades")
                     .withPlanNotContaining("filter:")
+                    .withBatchPlanContaining("Interval Scan", "trades")
+                    .withBatchPlanNotContaining("filter:")
                     .returns("""
                             price\ttimestamp
                             200.0\t2022-01-03T12:00:00.000000Z
@@ -317,6 +359,8 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM trades WHERE timestamp::long >= cast(1_641_211_200_000_000 AS double)")
                     .timestamp("timestamp")
                     .withPlanContaining("Frame forward scan on: trades")
+                    .withBatchPlanContaining("Table Scan", "trades")
+                    .withBatchPlanNotContaining("Interval Scan")
                     .returns("""
                             price\ttimestamp
                             200.0\t2022-01-03T12:00:00.000000Z
@@ -333,6 +377,8 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: trades")
                     .withPlanNotContaining("filter:")
+                    .withBatchPlanContaining("Interval Scan", "trades")
+                    .withBatchPlanNotContaining("filter:")
                     .returns("""
                             price\ttimestamp
                             200.0\t2022-01-03T12:00:00.000000Z
@@ -350,6 +396,8 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM trades WHERE timestamp::long >= $1")
                     .timestamp("timestamp")
                     .withPlanContaining("Frame forward scan on: trades")
+                    .withBatchPlanContaining("Table Scan", "trades")
+                    .withBatchPlanNotContaining("Interval Scan")
                     .returns("""
                             price\ttimestamp
                             200.0\t2022-01-03T12:00:00.000000Z
@@ -365,6 +413,7 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM trades WHERE '2022-01-03' <= date_trunc('day', timestamp)")
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: trades")
+                    .withBatchPlanContaining("Interval Scan", "trades")
                     .returns("""
                             price\ttimestamp
                             200.0\t2022-01-03T12:00:00.000000Z
@@ -388,6 +437,8 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .withPlanContaining("filter:")
                     .withPlanNotContaining("Interval forward scan")
+                    .withBatchPlanContaining("filter:")
+                    .withBatchPlanNotContaining("Interval Scan")
                     .returns("""
                             price\tts
                             2.0\t9999-12-31T23:59:59.999999Z
@@ -403,6 +454,8 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: trades")
                     .withPlanNotContaining("filter:")
+                    .withBatchPlanContaining("Interval Scan", "trades")
+                    .withBatchPlanNotContaining("filter:")
                     .returns("""
                             price\ttimestamp
                             200.0\t2022-01-03T12:00:00.000000Z
@@ -421,6 +474,8 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: trades")
                     .withPlanNotContaining("filter:")
+                    .withBatchPlanContaining("Interval Scan", "trades")
+                    .withBatchPlanNotContaining("filter:")
                     .returns("""
                             price\ttimestamp
                             100.0\t2022-01-01T12:00:00.000000Z
@@ -440,6 +495,7 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM trades WHERE dateadd('M', 1, timestamp) >= $1")
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: trades")
+                    .withBatchPlanContaining("Interval Scan", "trades")
                     .returns("""
                             price\ttimestamp
                             200.0\t2022-01-03T12:00:00.000000Z
@@ -460,6 +516,7 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM t WHERE dateadd('M', 1, timestamp) >= '2022-03-30'")
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: t")
+                    .withBatchPlanContaining("Interval Scan", "t")
                     .returns("""
                             price\ttimestamp
                             30.0\t2022-03-01T00:00:00.000000Z
@@ -480,6 +537,7 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM tz WHERE dateadd('h', 2, timestamp, 'Europe/London') >= '2022-03-27T02:00:00.000000Z'")
                     .timestamp("timestamp")
                     .withPlanContaining("filter:")
+                    .withBatchPlanContaining("filter:")
                     .returns("""
                             price\ttimestamp
                             2.0\t2022-03-27T03:00:00.000000Z
@@ -497,6 +555,8 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: tz")
                     .withPlanNotContaining("filter:")
+                    .withBatchPlanContaining("Interval Scan", "tz")
+                    .withBatchPlanNotContaining("filter:")
                     .returns("""
                             price\ttimestamp
                             3.0\t2022-07-15T20:00:00.000000Z
@@ -513,6 +573,8 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: trades")
                     .withPlanNotContaining("filter:")
+                    .withBatchPlanContaining("Interval Scan", "trades")
+                    .withBatchPlanNotContaining("filter:")
                     .returns("""
                             price\ttimestamp
                             200.0\t2022-01-03T12:00:00.000000Z
@@ -533,6 +595,8 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM yn WHERE dateadd('y', -5, ts) <= '2260-01-01'")
                     .timestamp("ts")
                     .withPlanContaining("Frame forward scan on: yn")
+                    .withBatchPlanContaining("Table Scan", "yn")
+                    .withBatchPlanNotContaining("Interval Scan")
                     .returns("""
                             price\tts
                             1.0\t2024-06-15T12:00:00.000000000Z
@@ -549,6 +613,7 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM y WHERE dateadd('y', 1, timestamp) >= '2023-01-03'")
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: y")
+                    .withBatchPlanContaining("Interval Scan", "y")
                     .returns("""
                             price\ttimestamp
                             2.0\t2022-06-01T00:00:00.000000Z
@@ -565,6 +630,7 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM trades WHERE date_trunc('day', timestamp) BETWEEN '2022-01-02' AND '2022-01-03'")
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: trades")
+                    .withBatchPlanContaining("Interval Scan", "trades")
                     .returns("""
                             price\ttimestamp
                             150.0\t2022-01-02T12:00:00.000000Z
@@ -595,6 +661,7 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM trades WHERE date_trunc('day', timestamp) = '2022-01-03'")
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: trades")
+                    .withBatchPlanContaining("Interval Scan", "trades")
                     .returns("""
                             price\ttimestamp
                             200.0\t2022-01-03T12:00:00.000000Z
@@ -609,6 +676,7 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM trades WHERE date_trunc('day', timestamp) IN '2022-01-03'")
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: trades")
+                    .withBatchPlanContaining("Interval Scan", "trades")
                     .returns("""
                             price\ttimestamp
                             200.0\t2022-01-03T12:00:00.000000Z
@@ -624,6 +692,7 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM trades WHERE date_trunc('day', timestamp) IN '2022-01'")
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: trades")
+                    .withBatchPlanContaining("Interval Scan", "trades")
                     .returns("""
                             price\ttimestamp
                             100.0\t2022-01-01T12:00:00.000000Z
@@ -641,6 +710,7 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM trades WHERE date_trunc('day', timestamp) >= '2022-01-03'")
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: trades")
+                    .withBatchPlanContaining("Interval Scan", "trades")
                     .returns("""
                             price\ttimestamp
                             200.0\t2022-01-03T12:00:00.000000Z
@@ -666,6 +736,18 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                                 Interval forward scan on: tn
                                   intervals: [("MIN","MAX")]
                             """)
+                    .withBatchPlan("""
+                            ----------------------------------------
+                            | Id | Operation     | Table | Workers |
+                            ----------------------------------------
+                            |* 0 | Interval Scan | tn    |       1 |
+                            ----------------------------------------
+
+                              0 - intervals: ts in [-inf, +inf)
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns("""
                             price\tts
                             1.0\t2024-06-15T12:00:00.000000000Z
@@ -684,6 +766,16 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                     .withPlan("""
                             Empty table
                             """)
+                    .withBatchPlan("""
+                            --------------------------------------
+                            | Id | Operation  | Table  | Workers |
+                            --------------------------------------
+                            |  0 | Empty Scan | trades |       1 |
+                            --------------------------------------
+
+                            Note
+                              - output ordered by timestamp
+                            """)
                     .returns("price\ttimestamp\n");
         });
     }
@@ -700,6 +792,18 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                                 Row forward scan
                                 Interval forward scan on: trades
                                   intervals: [("MIN","MAX")]
+                            """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation     | Table  | Workers |
+                            -----------------------------------------
+                            |* 0 | Interval Scan | trades |       1 |
+                            -----------------------------------------
+
+                              0 - intervals: timestamp in [-inf, +inf)
+
+                            Note
+                              - output ordered by timestamp
                             """)
                     .returns("""
                             price\ttimestamp
@@ -723,6 +827,18 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                                 Interval forward scan on: trades
                                   intervals: [("MIN","MAX")]
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation     | Table  | Workers |
+                            -----------------------------------------
+                            |* 0 | Interval Scan | trades |       1 |
+                            -----------------------------------------
+
+                              0 - intervals: timestamp in [-inf, +inf)
+
+                            Note
+                              - output ordered by timestamp
+                            """)
                     .returns("""
                             price\ttimestamp
                             100.0\t2022-01-01T12:00:00.000000Z
@@ -740,6 +856,7 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM trades WHERE date_trunc('day', timestamp) < '2022-01-03'")
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: trades")
+                    .withBatchPlanContaining("Interval Scan", "trades")
                     .returns("""
                             price\ttimestamp
                             100.0\t2022-01-01T12:00:00.000000Z
@@ -756,6 +873,7 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM trades WHERE date_trunc('hour', timestamp) IN '2022-01-03'")
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: trades")
+                    .withBatchPlanContaining("Interval Scan", "trades")
                     .returns("""
                             price\ttimestamp
                             200.0\t2022-01-03T12:00:00.000000Z
@@ -770,6 +888,7 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM trades WHERE date_trunc('hour', timestamp) >= '2022-01-03T12:30:00.000000Z'")
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: trades")
+                    .withBatchPlanContaining("Interval Scan", "trades")
                     .returns("""
                             price\ttimestamp
                             250.0\t2022-01-04T12:00:00.000000Z
@@ -796,6 +915,8 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: trades")
                     .withPlanNotContaining("filter:")
+                    .withBatchPlanContaining("Interval Scan", "trades")
+                    .withBatchPlanNotContaining("filter:")
                     .returns("""
                             price\ttimestamp
                             200.0\t2022-01-03T12:00:00.000000Z
@@ -811,6 +932,8 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: y")
                     .withPlanNotContaining("filter:")
+                    .withBatchPlanContaining("Interval Scan", "y")
+                    .withBatchPlanNotContaining("filter:")
                     .returns("""
                             price\ttimestamp
                             2.0\t2022-06-01T00:00:00.000000Z
@@ -827,6 +950,8 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: y")
                     .withPlanNotContaining("filter:")
+                    .withBatchPlanContaining("Interval Scan", "y")
+                    .withBatchPlanNotContaining("filter:")
                     .returns("""
                             price\ttimestamp
                             1.0\t2021-06-01T00:00:00.000000Z
@@ -838,6 +963,8 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: y")
                     .withPlanNotContaining("filter:")
+                    .withBatchPlanContaining("Interval Scan", "y")
+                    .withBatchPlanNotContaining("filter:")
                     .returns("""
                             price\ttimestamp
                             3.0\t2023-06-01T00:00:00.000000Z
@@ -847,6 +974,8 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: y")
                     .withPlanNotContaining("filter:")
+                    .withBatchPlanContaining("Interval Scan", "y")
+                    .withBatchPlanNotContaining("filter:")
                     .returns("""
                             price\ttimestamp
                             3.0\t2023-06-01T00:00:00.000000Z
@@ -855,6 +984,8 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM y WHERE extract(month FROM timestamp) > 5")
                     .timestamp("timestamp")
                     .withPlanContaining("Frame forward scan on: y")
+                    .withBatchPlanContaining("Table Scan", "y")
+                    .withBatchPlanNotContaining("Interval Scan")
                     .returns("""
                             price\ttimestamp
                             1.0\t2021-06-01T00:00:00.000000Z
@@ -873,6 +1004,8 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: y")
                     .withPlanNotContaining("filter:")
+                    .withBatchPlanContaining("Interval Scan", "y")
+                    .withBatchPlanNotContaining("filter:")
                     .returns("""
                             price\ttimestamp
                             3.0\t2023-06-01T00:00:00.000000Z
@@ -897,6 +1030,8 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: yn")
                     .withPlanNotContaining("filter:")
+                    .withBatchPlanContaining("Interval Scan", "yn")
+                    .withBatchPlanNotContaining("filter:")
                     .returns("""
                             price\ttimestamp
                             1.0\t2021-12-31T23:59:59.999999999Z
@@ -916,6 +1051,8 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: y")
                     .withPlanNotContaining("filter:")
+                    .withBatchPlanContaining("Interval Scan", "y")
+                    .withBatchPlanNotContaining("filter:")
                     .returns("""
                             price\ttimestamp
                             4.0\t2024-06-01T00:00:00.000000Z
@@ -923,6 +1060,7 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM y WHERE extract(year FROM dateadd('M', 7, timestamp)) = 2022")
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: y")
+                    .withBatchPlanContaining("Interval Scan", "y")
                     .returns("""
                             price\ttimestamp
                             1.0\t2021-06-01T00:00:00.000000Z
@@ -938,6 +1076,7 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM trades WHERE timestamp_floor('U', timestamp) = '2022-01-03T12:00:00.000000Z'")
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: trades")
+                    .withBatchPlanContaining("Interval Scan", "trades")
                     .returns("""
                             price\ttimestamp
                             200.0\t2022-01-03T12:00:00.000000Z
@@ -954,6 +1093,8 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM trades WHERE timestamp_floor('500n', timestamp) = '2022-01-03T12:00:00.000000Z'")
                     .timestamp("timestamp")
                     .withPlanContaining("Frame forward scan on: trades")
+                    .withBatchPlanContaining("Table Scan", "trades")
+                    .withBatchPlanNotContaining("Interval Scan")
                     .returns("""
                             price\ttimestamp
                             200.0\t2022-01-03T12:00:00.000000Z
@@ -983,7 +1124,7 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
             assertQuery("SELECT id FROM t WHERE timestamp_floor('h', ts, null, '00:00', '-05:00') = '1970-01-01'")
                     .noLeakCheck().returns("id\n2\n");
             assertQuery("SELECT id FROM t WHERE timestamp_floor('h', ts, '1970-01-01') = '1970-01-01'")
-                    .noLeakCheck().withPlanContaining("Interval forward scan on: t").returns("id\n1\n");
+                    .noLeakCheck().withPlanContaining("Interval forward scan on: t").withBatchPlanContaining("Interval Scan", "t").returns("id\n1\n");
         });
     }
 
@@ -996,6 +1137,8 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: tz")
                     .withPlanNotContaining("filter:")
+                    .withBatchPlanContaining("Interval Scan", "tz")
+                    .withBatchPlanNotContaining("filter:")
                     .returns("""
                             price\ttimestamp
                             2.0\t2022-07-15T12:30:00.000000Z
@@ -1017,6 +1160,7 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM tn WHERE timestamp_floor('10h', ts, null, '00:00', '+01:00') <= '2262-04-11T20:00:00.000000000Z'")
                     .timestamp("ts")
                     .withPlanContaining("filter:")
+                    .withBatchPlanContaining("filter:")
                     .returns("""
                             price\tts
                             1.0\t2024-06-15T12:00:00.000000000Z
@@ -1033,6 +1177,8 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
             assertQuery("SELECT price FROM tz WHERE timestamp_floor('U', timestamp, null, '00:00', 'Europe/London') = '2022-07-15T13:30:00Z'")
                     .withPlanContaining("Interval forward scan on: tz")
                     .withPlanNotContaining("filter:")
+                    .withBatchPlanContaining("Interval Scan", "tz")
+                    .withBatchPlanNotContaining("filter:")
                     .returns("price\n2.0\n");
         });
     }
@@ -1045,6 +1191,7 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
             // The next 10-hour boundary falls outside the nanosecond range.
             assertQuery("SELECT id FROM tn WHERE timestamp_floor('10h', ts, null, '00:00', 'Europe/London') <= '2262-04-11T20:00:00Z'")
                     .withPlanContaining("filter:")
+                    .withBatchPlanContaining("filter:")
                     .returns("id\n1\n");
         });
     }
@@ -1059,6 +1206,7 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
             assertQuery("SELECT timestamp_floor('7m', ts, '1970-01-01', '00:00', :zone) bucket FROM t")
                     .expectSize()
                     .withPlanContaining("timestamp_floor('7m',ts,'1970-01-01T00:00:00.000Z','00:00',:zone::string)")
+                    .withBatchPlanContaining("Projection", "timestamp_floor('7m', ts, '1970-01-01'::TIMESTAMP, '00:00', :zone) AS bucket")
                     .returns("bucket\n1970-01-01T00:00:00.000000Z\n");
         });
     }
@@ -1075,6 +1223,7 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM tz WHERE timestamp_floor('1h', timestamp, null, '00:00', 'Europe/London') >= '2022-03-27T03:00:00.000000Z'")
                     .timestamp("timestamp")
                     .withPlanContaining("filter:")
+                    .withBatchPlanContaining("filter:")
                     .returns("""
                             price\ttimestamp
                             2.0\t2022-03-27T03:30:00.000000Z
@@ -1091,6 +1240,8 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: tz")
                     .withPlanNotContaining("filter:")
+                    .withBatchPlanContaining("Interval Scan", "tz")
+                    .withBatchPlanNotContaining("filter:")
                     .returns("""
                             price\ttimestamp
                             2.0\t2022-07-15T12:30:00.000000Z
@@ -1108,6 +1259,7 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM tz WHERE timestamp_floor_utc('1h', timestamp, null, '00:00', 'Europe/London') >= '2022-07-15T12:00:00.000000Z'")
                     .timestamp("timestamp")
                     .withPlanContaining("filter:")
+                    .withBatchPlanContaining("filter:")
                     .returns("""
                             price\ttimestamp
                             2.0\t2022-07-15T12:30:00.000000Z
@@ -1125,6 +1277,8 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: trades")
                     .withPlanNotContaining("filter:")
+                    .withBatchPlanContaining("Interval Scan", "trades")
+                    .withBatchPlanNotContaining("filter:")
                     .returns("""
                             price\ttimestamp
                             250.0\t2022-01-04T12:00:00.000000Z
@@ -1139,6 +1293,7 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM trades WHERE timestamp_floor('6h', timestamp, '2022-01-01T03:00:00.000000Z') >= '2022-01-03T10:00:00.000000Z'")
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: trades")
+                    .withBatchPlanContaining("Interval Scan", "trades")
                     .returns("""
                             price\ttimestamp
                             250.0\t2022-01-04T12:00:00.000000Z
@@ -1171,6 +1326,8 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM trades WHERE timestamp_floor('6h', timestamp, '2020-01-01T03:00:00.000000Z') < 9223372036854775806")
                     .timestamp("timestamp")
                     .withPlanContaining("Frame forward scan on: trades")
+                    .withBatchPlanContaining("Table Scan", "trades")
+                    .withBatchPlanNotContaining("Interval Scan")
                     .returns("""
                             price\ttimestamp
                             100.0\t2022-01-01T12:00:00.000000Z
@@ -1188,6 +1345,7 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM trades WHERE timestamp_floor('6h', timestamp) >= '2022-01-03T13:00:00.000000Z'")
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: trades")
+                    .withBatchPlanContaining("Interval Scan", "trades")
                     .returns("""
                             price\ttimestamp
                             250.0\t2022-01-04T12:00:00.000000Z
@@ -1202,6 +1360,8 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM trades WHERE timestamp_floor('6h', timestamp) < 9223372036854775806")
                     .timestamp("timestamp")
                     .withPlanContaining("Frame forward scan on: trades")
+                    .withBatchPlanContaining("Table Scan", "trades")
+                    .withBatchPlanNotContaining("Interval Scan")
                     .returns("""
                             price\ttimestamp
                             100.0\t2022-01-01T12:00:00.000000Z
@@ -1221,6 +1381,8 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM trades WHERE date_trunc('day', timestamp) <= dateadd('d', 1, timestamp)")
                     .timestamp("timestamp")
                     .withPlanContaining("Frame forward scan on: trades")
+                    .withBatchPlanContaining("Table Scan", "trades")
+                    .withBatchPlanNotContaining("Interval Scan")
                     .returns("""
                             price\ttimestamp
                             100.0\t2022-01-01T12:00:00.000000Z
@@ -1256,9 +1418,13 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                     final String midBound = sink.toString();
                     final String canonPush = "SELECT i, ts FROM x WHERE date_trunc('day', ts) >= " + midBound;
                     assertSqlCursors("SELECT i, ts FROM x WHERE date_trunc('day', ts2) >= " + midBound, canonPush);
+                    // BATCH renders interval-pruned scans as "Interval Scan" rather than LEGACY "Interval forward scan".
+                    final String intervalScan = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH
+                            ? "Interval Scan"
+                            : "Interval forward scan";
                     Assert.assertTrue(
                             "canonical pushdown did not engage the interval scan [nano=" + nano + ']',
-                            Chars.contains(getPlanSink(canonPush).getSink(), "Interval forward scan"));
+                            Chars.contains(getPlanSink(canonPush).getSink(), intervalScan));
 
                     for (int q = 0; q < queriesPerTable; q++) {
                         final int wrap = rnd.nextInt(10);
@@ -1287,7 +1453,7 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                         }
                         if ((q & 3) == 0) {
                             sampledPlans++;
-                            if (Chars.contains(getPlanSink(pushSql).getSink(), "Interval forward scan")) {
+                            if (Chars.contains(getPlanSink(pushSql).getSink(), intervalScan)) {
                                 intervalScanHits++;
                             }
                         }
@@ -1314,6 +1480,8 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: trades")
                     .withPlanNotContaining("filter:")
+                    .withBatchPlanContaining("Interval Scan", "trades")
+                    .withBatchPlanNotContaining("filter:")
                     .returns("""
                             price\ttimestamp
                             150.0\t2022-01-02T12:00:00.000000Z
@@ -1323,6 +1491,8 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: trades")
                     .withPlanNotContaining("filter:")
+                    .withBatchPlanContaining("Interval Scan", "trades")
+                    .withBatchPlanNotContaining("filter:")
                     .returns("""
                             price\ttimestamp
                             200.0\t2022-01-03T12:00:00.000000Z
@@ -1331,6 +1501,8 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: trades")
                     .withPlanNotContaining("filter:")
+                    .withBatchPlanContaining("Interval Scan", "trades")
+                    .withBatchPlanNotContaining("filter:")
                     .returns("""
                             price\ttimestamp
                             100.0\t2022-01-01T12:00:00.000000Z
@@ -1347,6 +1519,8 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: tn")
                     .withPlanNotContaining("filter:")
+                    .withBatchPlanContaining("Interval Scan", "tn")
+                    .withBatchPlanNotContaining("filter:")
                     .returns("""
                             price\ttimestamp
                             100.0\t2022-01-01T12:00:00.000000000Z
@@ -1356,6 +1530,8 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: tn")
                     .withPlanNotContaining("filter:")
+                    .withBatchPlanContaining("Interval Scan", "tn")
+                    .withBatchPlanNotContaining("filter:")
                     .returns("""
                             price\ttimestamp
                             250.0\t2022-01-04T12:00:00.000000000Z
@@ -1378,6 +1554,7 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM tn WHERE date_trunc('day', timestamp) >= $1")
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: tn")
+                    .withBatchPlanContaining("Interval Scan", "tn")
                     .returns("""
                             price\ttimestamp
                             200.0\t2022-01-03T12:00:00.000000000Z
@@ -1398,6 +1575,7 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM trades_ns WHERE cast(timestamp AS timestamp) >= '2022-01-03'")
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: trades_ns")
+                    .withBatchPlanContaining("Interval Scan", "trades_ns")
                     .returns("""
                             price\ttimestamp
                             200.0\t2022-01-03T12:00:00.000000000Z
@@ -1413,6 +1591,7 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM trades WHERE cast(timestamp AS timestamp) BETWEEN '2022-01-02' AND '2022-01-03T23:59:59.999999Z'")
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: trades")
+                    .withBatchPlanContaining("Interval Scan", "trades")
                     .returns("""
                             price\ttimestamp
                             150.0\t2022-01-02T12:00:00.000000Z
@@ -1428,6 +1607,7 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM trades WHERE cast(timestamp AS timestamp) >= '2022-01-02' AND cast(timestamp AS timestamp) < '2022-01-04'")
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: trades")
+                    .withBatchPlanContaining("Interval Scan", "trades")
                     .returns("""
                             price\ttimestamp
                             150.0\t2022-01-02T12:00:00.000000Z
@@ -1443,6 +1623,7 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM trades WHERE cast(timestamp AS timestamp) IN '2022-01-03'")
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: trades")
+                    .withBatchPlanContaining("Interval Scan", "trades")
                     .returns("""
                             price\ttimestamp
                             200.0\t2022-01-03T12:00:00.000000Z
@@ -1482,6 +1663,7 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                 assertQuery("SELECT * FROM trades WHERE cast(timestamp AS timestamp) IN today()")
                         .timestamp("timestamp")
                         .withPlanContaining("Interval forward scan on: trades")
+                        .withBatchPlanContaining("Interval Scan", "trades")
                         .returns("""
                                 price\ttimestamp
                                 200.0\t2022-01-03T12:00:00.000000Z
@@ -1499,6 +1681,7 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM trades WHERE cast(cast(timestamp AS timestamp) AS timestamp) IN '2022-01-03'")
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: trades")
+                    .withBatchPlanContaining("Interval Scan", "trades")
                     .returns("""
                             price\ttimestamp
                             200.0\t2022-01-03T12:00:00.000000Z
@@ -1515,6 +1698,7 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM tn WHERE timestamp::timestamp_ns >= $1")
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: tn")
+                    .withBatchPlanContaining("Interval Scan", "tn")
                     .returns("""
                             price\ttimestamp
                             200.0\t2022-01-03T12:00:00.000000000Z
@@ -1532,6 +1716,8 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: trades")
                     .withPlanNotContaining("filter:")
+                    .withBatchPlanContaining("Interval Scan", "trades")
+                    .withBatchPlanNotContaining("filter:")
                     .returns("""
                             price\ttimestamp
                             100.0\t2022-01-01T12:00:00.000000Z
@@ -1540,6 +1726,7 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM trades WHERE cast(timestamp AS timestamp) = (SELECT max(timestamp) FROM trades)")
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: trades")
+                    .withBatchPlanContaining("Interval Scan", "trades")
                     .returns("""
                             price\ttimestamp
                             250.0\t2022-01-04T12:00:00.000000Z
@@ -1548,6 +1735,8 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: tn")
                     .withPlanNotContaining("filter:")
+                    .withBatchPlanContaining("Interval Scan", "tn")
+                    .withBatchPlanNotContaining("filter:")
                     .returns("""
                             price\ttimestamp
                             200.0\t2022-01-03T12:00:00.000000000Z
@@ -1570,6 +1759,7 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: trades_ns")
                     .withPlanContaining("filter:")
+                    .withBatchPlanContaining("Interval Scan", "trades_ns", "filter:")
                     .returns("""
                             price\ttimestamp
                             200.0\t2022-01-03T00:00:00.000000500Z
@@ -1585,6 +1775,8 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM trades WHERE date_trunc('day', timestamp) NOT BETWEEN '2022-01-02' AND '2022-01-03'")
                     .timestamp("timestamp")
                     .withPlanContaining("Frame forward scan on: trades")
+                    .withBatchPlanContaining("Table Scan", "trades")
+                    .withBatchPlanNotContaining("Interval Scan")
                     .returns("""
                             price\ttimestamp
                             100.0\t2022-01-01T12:00:00.000000Z
@@ -1601,6 +1793,8 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM trades WHERE date_trunc('day', timestamp) != '2022-01-03'")
                     .timestamp("timestamp")
                     .withPlanContaining("Frame forward scan on: trades")
+                    .withBatchPlanContaining("Table Scan", "trades")
+                    .withBatchPlanNotContaining("Interval Scan")
                     .returns("""
                             price\ttimestamp
                             100.0\t2022-01-01T12:00:00.000000Z
@@ -1618,6 +1812,8 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM trades WHERE date_trunc('day', timestamp) NOT IN '2022-01-03'")
                     .timestamp("timestamp")
                     .withPlanContaining("Frame forward scan on: trades")
+                    .withBatchPlanContaining("Table Scan", "trades")
+                    .withBatchPlanNotContaining("Interval Scan")
                     .returns("""
                             price\ttimestamp
                             100.0\t2022-01-01T12:00:00.000000Z
@@ -1655,6 +1851,7 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM trades WHERE timestamp::timestamp >= '2022-01-02' AND timestamp::timestamp < '2022-01-04'")
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: trades")
+                    .withBatchPlanContaining("Interval Scan", "trades")
                     .returns("""
                             price\ttimestamp
                             150.0\t2022-01-02T12:00:00.000000Z
@@ -1700,6 +1897,7 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM trades WHERE timestamp - 86_400_000_000 >= '2022-01-03'")
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: trades")
+                    .withBatchPlanContaining("Interval Scan", "trades")
                     .returns("""
                             price\ttimestamp
                             250.0\t2022-01-04T12:00:00.000000Z
@@ -1716,6 +1914,7 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                 assertQuery("SELECT * FROM trades WHERE timestamp - 86_400_000_000 >= now()")
                         .timestamp("timestamp")
                         .withPlanContaining("Interval forward scan on: trades")
+                        .withBatchPlanContaining("Interval Scan", "trades")
                         .returns("""
                                 price\ttimestamp
                                 200.0\t2022-01-03T12:00:00.000000Z
@@ -1735,6 +1934,8 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: trades")
                     .withPlanNotContaining("filter:")
+                    .withBatchPlanContaining("Interval Scan", "trades")
+                    .withBatchPlanNotContaining("filter:")
                     .returns("""
                             price\ttimestamp
                             200.0\t2022-01-03T12:00:00.000000Z
@@ -1751,6 +1952,8 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM trades WHERE timestamp_ceil('M', timestamp) >= '2022-02-01'")
                     .timestamp("timestamp")
                     .withPlanContaining("Frame forward scan on: trades")
+                    .withBatchPlanContaining("Table Scan", "trades")
+                    .withBatchPlanNotContaining("Interval Scan")
                     .returns("""
                             price\ttimestamp
                             100.0\t2022-01-01T12:00:00.000000Z
@@ -1769,6 +1972,8 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: trades")
                     .withPlanNotContaining("filter:")
+                    .withBatchPlanContaining("Interval Scan", "trades")
+                    .withBatchPlanNotContaining("filter:")
                     .returns("""
                             price\ttimestamp
                             200.0\t2022-01-03T12:00:00.000000Z
@@ -1790,6 +1995,18 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                                 Row forward scan
                                 Interval forward scan on: trades
                                   intervals: [("MIN","294247-01-09T23:59:59.999999Z")]
+                            """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation     | Table  | Workers |
+                            -----------------------------------------
+                            |* 0 | Interval Scan | trades |       1 |
+                            -----------------------------------------
+
+                              0 - intervals: timestamp in [-inf, 294247-01-10T00:00:00Z)
+
+                            Note
+                              - output ordered by timestamp
                             """)
                     .returns("""
                             price\ttimestamp
@@ -1814,6 +2031,7 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM tz WHERE to_timezone(timestamp, 'Europe/London') = '2022-10-30T01:30:00.000000Z'")
                     .timestamp("timestamp")
                     .withPlanContaining("filter:")
+                    .withBatchPlanContaining("filter:")
                     .returns("""
                             price\ttimestamp
                             1.0\t2022-10-30T00:30:00.000000Z
@@ -1834,6 +2052,7 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM tz WHERE to_timezone(timestamp, 'Antarctica/Troll') BETWEEN '2005-03-27T00:00:00.000000Z' AND '2005-03-27T02:00:00.000000Z'")
                     .timestamp("timestamp")
                     .withPlanContaining("filter:")
+                    .withBatchPlanContaining("filter:")
                     .returns("""
                             price\ttimestamp
                             1.0\t2005-03-27T00:30:00.000000Z
@@ -1848,6 +2067,7 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM trades WHERE to_timezone(timestamp, '+02:00') >= '2022-01-03T14:00:00.000000Z'")
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: trades")
+                    .withBatchPlanContaining("Interval Scan", "trades")
                     .returns("""
                             price\ttimestamp
                             200.0\t2022-01-03T12:00:00.000000Z
@@ -1868,6 +2088,7 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: trades")
                     .withPlanContaining("filter:")
+                    .withBatchPlanContaining("Interval Scan", "trades", "filter:")
                     .returns("""
                             price\ttimestamp
                             200.0\t2022-01-03T12:00:00.000000Z
@@ -1886,6 +2107,8 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: trades")
                     .withPlanNotContaining("filter:")
+                    .withBatchPlanContaining("Interval Scan", "trades")
+                    .withBatchPlanNotContaining("filter:")
                     .returns("""
                             price\ttimestamp
                             200.0\t2022-01-03T12:00:00.000000Z
@@ -1907,6 +2130,8 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: tzn")
                     .withPlanNotContaining("filter:")
+                    .withBatchPlanContaining("Interval Scan", "tzn")
+                    .withBatchPlanNotContaining("filter:")
                     .returns("""
                             price\ttimestamp
                             2.0\t2022-07-15T12:30:00.000000000Z
@@ -1927,6 +2152,7 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM tz WHERE to_timezone(timestamp, 'Europe/London') >= '2022-03-27T02:00:00.000000Z'")
                     .timestamp("timestamp")
                     .withPlanContaining("filter:")
+                    .withBatchPlanContaining("filter:")
                     .returns("""
                             price\ttimestamp
                             2.0\t2022-03-27T01:30:00.000000Z
@@ -1943,6 +2169,8 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: tz")
                     .withPlanNotContaining("filter:")
+                    .withBatchPlanContaining("Interval Scan", "tz")
+                    .withBatchPlanNotContaining("filter:")
                     .returns("""
                             price\ttimestamp
                             2.0\t2022-07-15T12:30:00.000000Z
@@ -1960,6 +2188,8 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: tz")
                     .withPlanNotContaining("filter:")
+                    .withBatchPlanContaining("Interval Scan", "tz")
+                    .withBatchPlanNotContaining("filter:")
                     .returns("""
                             price\ttimestamp
                             2.0\t2022-07-15T12:30:00.000000Z
@@ -1974,6 +2204,7 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM trades WHERE to_utc(timestamp, '+02:00') >= '2022-01-03T10:00:00.000000Z'")
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: trades")
+                    .withBatchPlanContaining("Interval Scan", "trades")
                     .returns("""
                             price\ttimestamp
                             200.0\t2022-01-03T12:00:00.000000Z
@@ -1992,6 +2223,8 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: trades")
                     .withPlanNotContaining("filter:")
+                    .withBatchPlanContaining("Interval Scan", "trades")
+                    .withBatchPlanNotContaining("filter:")
                     .returns("""
                             price\ttimestamp
                             200.0\t2022-01-03T12:00:00.000000Z
@@ -2013,6 +2246,8 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: tzu")
                     .withPlanNotContaining("filter:")
+                    .withBatchPlanContaining("Interval Scan", "tzu")
+                    .withBatchPlanNotContaining("filter:")
                     .returns("""
                             price\ttimestamp
                             2.0\t2022-07-15T13:30:00.000000Z
@@ -2027,6 +2262,8 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM trades WHERE date_trunc('week', timestamp) >= '2022-01-03'")
                     .timestamp("timestamp")
                     .withPlanContaining("Frame forward scan on: trades")
+                    .withBatchPlanContaining("Table Scan", "trades")
+                    .withBatchPlanNotContaining("Interval Scan")
                     .returns("""
                             price\ttimestamp
                             200.0\t2022-01-03T12:00:00.000000Z
@@ -2042,6 +2279,7 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM trades WHERE cast(timestamp AS timestamp_ns) >= '2022-01-03'")
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: trades")
+                    .withBatchPlanContaining("Interval Scan", "trades")
                     .returns("""
                             price\ttimestamp
                             200.0\t2022-01-03T12:00:00.000000Z
@@ -2063,6 +2301,8 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: tm")
                     .withPlanNotContaining("filter:")
+                    .withBatchPlanContaining("Interval Scan", "tm")
+                    .withBatchPlanNotContaining("filter:")
                     .returns("""
                             price\ttimestamp
                             1.0\t2022-06-01T00:00:00.000000Z
@@ -2111,6 +2351,8 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: y")
                     .withPlanNotContaining("filter:")
+                    .withBatchPlanContaining("Interval Scan", "y")
+                    .withBatchPlanNotContaining("filter:")
                     .returns("""
                             price\ttimestamp
                             3.0\t2023-06-01T00:00:00.000000Z
@@ -2128,6 +2370,8 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM y WHERE year(timestamp) >= cast(2023 AS double)")
                     .timestamp("timestamp")
                     .withPlanContaining("Frame forward scan on: y")
+                    .withBatchPlanContaining("Table Scan", "y")
+                    .withBatchPlanNotContaining("Interval Scan")
                     .returns("""
                             price\ttimestamp
                             3.0\t2023-06-01T00:00:00.000000Z
@@ -2143,6 +2387,7 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM y WHERE year(timestamp) = 2023")
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: y")
+                    .withBatchPlanContaining("Interval Scan", "y")
                     .returns("""
                             price\ttimestamp
                             3.0\t2023-06-01T00:00:00.000000Z
@@ -2158,6 +2403,8 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: y")
                     .withPlanNotContaining("filter:")
+                    .withBatchPlanContaining("Interval Scan", "y")
+                    .withBatchPlanNotContaining("filter:")
                     .returns("""
                             price\ttimestamp
                             3.0\t2023-06-01T00:00:00.000000Z
@@ -2166,6 +2413,8 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                     .timestamp("timestamp")
                     .withPlanContaining("Interval forward scan on: y")
                     .withPlanNotContaining("filter:")
+                    .withBatchPlanContaining("Interval Scan", "y")
+                    .withBatchPlanNotContaining("filter:")
                     .returns("""
                             price\ttimestamp
                             2.0\t2022-06-01T00:00:00.000000Z
@@ -2182,6 +2431,7 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                 assertQuery("SELECT * FROM y WHERE year(timestamp) <= year(now()) + 999999")
                         .timestamp("timestamp")
                         .withPlanContaining("Interval forward scan on: y")
+                        .withBatchPlanContaining("Interval Scan", "y")
                         .returns("""
                                 price\ttimestamp
                                 1.0\t2021-06-01T00:00:00.000000Z

@@ -87,10 +87,12 @@ final class OrderPlanning implements OptimiserPass {
     };
     private final IntHashSet columnIds;
     private final CairoConfiguration configuration;
+    private final OptimiserContext context;
     private final FunctionFactoryCache functionFactoryCache;
     private final ObjectPool<OrderRequirement> requirements;
 
-    OrderPlanning(CairoConfiguration configuration, FunctionFactoryCache functionFactoryCache, IntHashSet columnIds) {
+    OrderPlanning(OptimiserContext context, CairoConfiguration configuration, FunctionFactoryCache functionFactoryCache, IntHashSet columnIds) {
+        this.context = context;
         this.configuration = configuration;
         this.functionFactoryCache = functionFactoryCache;
         this.columnIds = columnIds;
@@ -177,15 +179,6 @@ final class OrderPlanning implements OptimiserPass {
             }
         }
         return true;
-    }
-
-    /**
-     * Whether the factory of the plan may read the rows of its input {@code index} by row id, as order planning asks
-     * before operator planning decides how the plan reads them, see {@link PlanToFactoryRules#inputAccess}.
-     */
-    private static boolean isReadByRowId(LogicalPlan plan, int index) {
-        final PlanToFactoryRules.InputAccess access = PlanToFactoryRules.inputAccess(plan, index);
-        return access == PlanToFactoryRules.InputAccess.BY_ROW_ID || access == PlanToFactoryRules.InputAccess.MAYBE_BY_ROW_ID;
     }
 
     private static boolean isSingleRow(LogicalPlan plan) {
@@ -369,6 +362,17 @@ final class OrderPlanning implements OptimiserPass {
     }
 
     /**
+     * Whether a sort under the LIMIT may keep the first rows of its order alone.
+     */
+    private boolean isOfFirstRows(LimitPlan limit) {
+        if (limit.getHi() == null) {
+            return !(limit.getLo() instanceof ConstantExpression lo && lo.getLongValue() < 0);
+        }
+        return context.isBatch() && limit.getLo() instanceof ConstantExpression lo && LogicalPlans.limitValue(lo) >= 0
+                && limit.getHi() instanceof ConstantExpression hi && LogicalPlans.limitValue(hi) >= 0;
+    }
+
+    /**
      * True when the input order, {@code orderColumnId} in {@code direction}, is the order of each window whose function
      * requires its input in the order of the window, and keeps the input's own order, none or its designated timestamp
      * ascending, for each function that reads it, see {@link LogicalPlans#isInputOrderRead}.
@@ -512,6 +516,19 @@ final class OrderPlanning implements OptimiserPass {
         } else if (plan instanceof WindowPlan) {
             plan.getOutput().setTimestampColumnId(timestampId);
         }
+    }
+
+    /**
+     * Whether the factory of the plan may read the rows of its input {@code index} by row id, as order planning asks
+     * before operator planning decides how the plan reads them, see {@link PlanToFactoryRules#inputAccess}. An operator
+     * of the batch engine keeps the rows that it reads again.
+     */
+    private boolean isReadByRowId(LogicalPlan plan, int index) {
+        if (context.isBatch()) {
+            return false;
+        }
+        final PlanToFactoryRules.InputAccess access = PlanToFactoryRules.inputAccess(plan, index);
+        return access == PlanToFactoryRules.InputAccess.BY_ROW_ID || access == PlanToFactoryRules.InputAccess.MAYBE_BY_ROW_ID;
     }
 
     /**
@@ -742,8 +759,7 @@ final class OrderPlanning implements OptimiserPass {
         final SortPlan sort = (SortPlan) plan;
         final int requestedKey = requestedKey(sort);
         // a sort that stops early by its first key asks for that key's order
-        final int key = requestedKey >= 0 || limit.getHi() == null
-                && !(limit.getLo() instanceof ConstantExpression lo && lo.getLongValue() < 0) ? Math.max(requestedKey, 0) : -1;
+        final int key = requestedKey >= 0 || isOfFirstRows(limit) ? Math.max(requestedKey, 0) : -1;
         requireSortInput(sort, key < 0 ? -1 : sort.getColumnIds().getQuick(key), sort.getDirections().getQuick(Math.max(key, 0)), limit, requirement);
     }
 
@@ -795,7 +811,22 @@ final class OrderPlanning implements OptimiserPass {
             case SortPlan sort -> {
                 isInputRowOrderRequired = false;
                 inputLimit = limit;
-                final int key = requestedKey(sort);
+                int key = requestedKey(sort);
+                if (key < 0 && context.isBatch() && sort.getNullPlacement(0) == null) {
+                    // On the batch engine, a scan under ORDER BY ts DESC, ... without a LIMIT reads backward
+                    // so rows arrive in the order of the first key when reading through mapped frames; legacy plans stay unchanged.
+                    final LogicalPlan sortInput = sort.getChild();
+                    final ScanPlan scan = StorageOrderProof.orderBase(sortInput);
+                    if (scan != null && !context.getPlanHints().resolveReadMode(scan.getBindingAlias(), scan.getQbName(), configuration).isExplicit()) {
+                        final int firstColumnId = sort.getColumnIds().getQuick(0);
+                        final int sourceIndex = firstColumnId >= 0 && firstColumnId == sortInput.getOutput().getTimestampColumnId()
+                                ? StorageOrderProof.sourceIndex(sortInput, scan, firstColumnId) : -1;
+                        if (sourceIndex >= 0 && !StorageOrderProof.isPinned(sortInput, scan, sourceIndex)
+                                && StorageOrderProof.readDirection(sortInput, scan, firstColumnId, sort.getDirections().getQuick(0)) == SortDirection.DESCENDING) {
+                            key = 0;
+                        }
+                    }
+                }
                 if (key >= 0) {
                     inputOrderColumnId = sort.getColumnIds().getQuick(key);
                     inputDirection = sort.getDirections().getQuick(key);

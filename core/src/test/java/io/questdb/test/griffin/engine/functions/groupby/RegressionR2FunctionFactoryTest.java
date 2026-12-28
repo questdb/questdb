@@ -119,6 +119,16 @@ public class RegressionR2FunctionFactoryTest extends AbstractCairoTest {
             execute("create table tbl1 (x double, y double)");
             assertQuery("select regr_r2(y, x) from tbl1")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |  1 | └─Table Scan | tbl1  |       1 |
+                            ---------------------------------------
+
+                              0 - values: [regr_r2(y, x)]
+                            """)
                     .assertsPlan("""
                             Async Group By workers: 1
                               vectorized: false

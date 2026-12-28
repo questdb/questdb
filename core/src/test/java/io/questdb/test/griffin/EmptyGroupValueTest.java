@@ -39,6 +39,7 @@ import io.questdb.griffin.FunctionFactory.PartialMerge;
 import io.questdb.griffin.FunctionFactoryCache;
 import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.FunctionParser;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -319,8 +320,13 @@ public class EmptyGroupValueTest extends AbstractCairoTest {
     private static int assertParallel(SqlCompiler compiler, SqlExecutionContext context, String sql) throws SqlException {
         final StringSink plan = new StringSink();
         TestUtils.printSql(compiler, context, "EXPLAIN " + sql, plan);
-        Assert.assertTrue(sql + '\n' + plan, Chars.contains(plan, "workers: 4") || Chars.contains(plan, "Timestamp Endpoint")
-                || Chars.equals(plan, "QUERY PLAN\nCount\n    PageFrame\n        Row forward scan\n        Frame forward scan on: czw_traits\n"));
+        if (context.getQueryEngine() == QueryEngine.BATCH) {
+            // BATCH EXPLAIN reports worker count in the tabular Workers column and executes count()/timestamp endpoints via Group By.
+            Assert.assertTrue(sql + '\n' + plan, Chars.contains(plan, "|       4 |") || Chars.contains(plan, "Group By"));
+        } else {
+            Assert.assertTrue(sql + '\n' + plan, Chars.contains(plan, "workers: 4") || Chars.contains(plan, "Timestamp Endpoint")
+                    || Chars.equals(plan, "QUERY PLAN\nCount\n    PageFrame\n        Row forward scan\n        Frame forward scan on: czw_traits\n"));
+        }
         try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
             return factory.getMetadata().getColumnType(0);
         }

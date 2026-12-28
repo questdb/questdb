@@ -26,6 +26,7 @@ package io.questdb.test.griffin.engine.functions.regex;
 
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
@@ -93,7 +94,17 @@ public class RegexpReplaceStrFunctionFactoryTest extends AbstractCairoTest {
         }
         sink1.put(")', ");
         sink1.put("'\\s*\\(([^()]|\\(([^()])*\\))*\\)\\s*', '()')");
-        assertFailure("regexp_replace failed [position=", sink1);
+        if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+            // The batch engine evaluates regexes with a linear-time NFA engine and avoids Java's backtracking StackOverflowError.
+            assertQuery(sink1.toString())
+                    .expectSize()
+                    .returns("""
+                            regexp_replace
+                            test()
+                            """);
+        } else {
+            assertFailure("regexp_replace failed [position=", sink1);
+        }
     }
 
     @Test

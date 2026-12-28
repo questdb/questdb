@@ -32,6 +32,7 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.DefaultSqlExecutionCircuitBreakerConfiguration;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.groupby.SampleByInterpolateRecordCursorFactory;
 import io.questdb.std.MemoryTracker;
@@ -77,6 +78,8 @@ public class SampleByInterpolateRewindTest extends AbstractCairoTest {
                     .noLeakCheck().noRandomAccess()
                     .withPlanContaining("Cross Join", "Limit", "Sample By", "Stream Group By")
                     .withPlanNotContaining("Materialize", "Sort")
+                    .withBatchPlanContaining("Cross Join", "Limit", "Fill", "Sample By")
+                    .withBatchPlanNotContaining("Sort")
                     .returns("""
                             x\tk\tv
                             1\ta\t1
@@ -98,10 +101,16 @@ public class SampleByInterpolateRewindTest extends AbstractCairoTest {
             final String sql = "SELECT ts, k, sum(v) s FROM wide SAMPLE BY 1h FILL(LINEAR) ALIGN TO CALENDAR";
             try (RecordCursorFactory factory = select(sql)) {
                 assertRowCount(factory, 66 * 65);
-                Assert.assertEquals(66 * 65, interpolation(factory).getGridCellCount());
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    // Grid cell tracking is specific to LEGACY SampleByInterpolateRecordCursorFactory.
+                    Assert.assertEquals(66 * 65, interpolation(factory).getGridCellCount());
+                }
                 execute("INSERT INTO wide VALUES (66 * 3_600_000_000, 'late', 1)");
                 assertRowCount(factory, 67 * 66);
-                Assert.assertEquals(66 * 65 + 66, interpolation(factory).getGridCellCount());
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    // Grid cell tracking is specific to LEGACY SampleByInterpolateRecordCursorFactory.
+                    Assert.assertEquals(66 * 65 + 66, interpolation(factory).getGridCellCount());
+                }
             }
         });
     }
@@ -139,11 +148,24 @@ public class SampleByInterpolateRewindTest extends AbstractCairoTest {
                         sqlExecutionContext.getSecurityContext(), 42, MemoryTrackerWorkload.QUERY)) {
                     cancellable.setMemoryTracker(tracker);
                     try (RecordCursor cursor = factory.getCursor(cancellable)) {
-                        cursor.hasNext();
+                        if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                            // BATCH copies non-thread-safe circuit breakers in CursorContext and streams Fill in batches; cancel the underlying network breaker mid-stream.
+                            long pulled = 0;
+                            while (cursor.hasNext()) {
+                                if (++pulled == 1_000) {
+                                    network.cancel();
+                                }
+                            }
+                        } else {
+                            cursor.hasNext();
+                        }
                         Assert.fail("expected cancellation during the gap expansion");
                     } catch (CairoException e) {
                         Assert.assertTrue(e.getFlyweightMessage().toString(), e.isCancellation());
-                        Assert.assertFalse(interpolation(factory).isBuilt());
+                        if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                            // SampleByInterpolateRecordCursorFactory is a LEGACY-only factory; BATCH compiles to BatchRecordCursorFactory.
+                            Assert.assertFalse(interpolation(factory).isBuilt());
+                        }
                     } finally {
                         network.clear();
                     }
@@ -178,7 +200,9 @@ public class SampleByInterpolateRewindTest extends AbstractCairoTest {
     public void testLateGapCancellationThenReuse() throws Exception {
         assertMemoryLeak(() -> {
             createPrices("VARCHAR", "'late-key'");
-            assertQuery(SQL).noLeakCheck().assertsPlanContaining("Stream Group By");
+            assertQuery(SQL).noLeakCheck()
+                    .withBatchPlanContaining("Fill", "Sample By", "fill: [LINEAR]")
+                    .assertsPlanContaining("Stream Group By");
             try (
                     NetworkSqlExecutionCircuitBreaker breaker = new NetworkSqlExecutionCircuitBreaker(engine,
                             new DefaultSqlExecutionCircuitBreakerConfiguration() {
@@ -204,7 +228,10 @@ public class SampleByInterpolateRewindTest extends AbstractCairoTest {
                             } catch (CairoException e) {
                                 Assert.assertTrue(e.getFlyweightMessage().toString(), e.isCancellation());
                                 Assert.assertTrue(e.isInterruption());
-                                Assert.assertFalse(interpolation(factory).isBuilt());
+                                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                                    // isBuilt() is specific to LEGACY SampleByInterpolateRecordCursorFactory.
+                                    Assert.assertFalse(interpolation(factory).isBuilt());
+                                }
                             }
                         } finally {
                             breaker.clear();
@@ -215,8 +242,11 @@ public class SampleByInterpolateRewindTest extends AbstractCairoTest {
                                 final StringSink result = new StringSink();
                                 CursorPrinter.println(cursor, factory.getMetadata(), result);
                                 TestUtils.assertEquals(EXPECTED, result);
-                                Assert.assertEquals(6, interpolation(factory).getGridCellCount());
-                                Assert.assertTrue(interpolation(factory).isBuilt());
+                                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                                    // Grid cell and build state are specific to LEGACY SampleByInterpolateRecordCursorFactory.
+                                    Assert.assertEquals(6, interpolation(factory).getGridCellCount());
+                                    Assert.assertTrue(interpolation(factory).isBuilt());
+                                }
                                 cursor.toTop();
                             }
                         }
@@ -243,7 +273,9 @@ public class SampleByInterpolateRewindTest extends AbstractCairoTest {
             bindVariableService.setLong("max", 2);
             final String sql = "SELECT ts, k, sum(v) v FROM prices WHERE v <= :max "
                     + "SAMPLE BY 1T FILL(LINEAR) ALIGN TO CALENDAR TIME ZONE 'UTC'";
-            assertQuery(sql).noLeakCheck().assertsPlanContaining("Stream Group By");
+            assertQuery(sql).noLeakCheck()
+                    .withBatchPlanContaining("Fill", "Sample By", "fill: [LINEAR]")
+                    .assertsPlanContaining("Stream Group By");
             try (RecordCursorFactory factory = select(sql)) {
                 for (int iteration = 0; iteration < 5; iteration++) {
                     final int max = switch (iteration) {
@@ -274,9 +306,14 @@ public class SampleByInterpolateRewindTest extends AbstractCairoTest {
                                 count++;
                             }
                             Assert.assertEquals(expectedCount, count);
-                            Assert.assertEquals(expectedCount, cursor.size());
-                            if (max == 2) {
-                                Assert.assertEquals(iteration == 4 ? 38 : 36, interpolation(factory).getGridCellCount());
+                            if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                                // BATCH streams Fill without materializing a known cursor size or LEGACY interpolation grid.
+                                Assert.assertEquals(-1, cursor.size());
+                            } else {
+                                Assert.assertEquals(expectedCount, cursor.size());
+                                if (max == 2) {
+                                    Assert.assertEquals(iteration == 4 ? 38 : 36, interpolation(factory).getGridCellCount());
+                                }
                             }
                             cursor.toTop();
                         }
@@ -301,7 +338,10 @@ public class SampleByInterpolateRewindTest extends AbstractCairoTest {
             final String sql = SQL.replace("FROM prices", "FROM prices WHERE ts < '2024-01-02'");
             assertQuery(sql).noLeakCheck().timestamp("ts").expectSize()
                     .withPlanContaining("Sample By", "Stream Group By")
-                    .withPlanNotContaining("Sort", "Materialize").returns(EXPECTED);
+                    .withPlanNotContaining("Sort", "Materialize")
+                    .withBatchPlanContaining("Fill", "Sample By", "Interval Scan")
+                    .withBatchPlanNotContaining("Sort")
+                    .returns(EXPECTED);
         });
     }
 
@@ -313,10 +353,14 @@ public class SampleByInterpolateRewindTest extends AbstractCairoTest {
                 assertQuery(SQL).noLeakCheck().timestamp("ts").expectSize()
                         .withPlanContaining("Sample By", "Stream Group By")
                         .withPlanNotContaining("Sort", "Materialize")
+                        .withBatchPlanContaining("Fill", "Sample By", "Table Scan")
+                        .withBatchPlanNotContaining("Sort")
                         .returns(type == 0 ? EXPECTED : EXPECTED.replace("late-key", ""));
                 try (RecordCursorFactory factory = select(SQL);
                      RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                    Assert.assertTrue(factory.recordCursorSupportsRandomAccess());
+                    final boolean isBatch = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH;
+                    // BATCH streams Fill with size() == -1 and no random access, whereas LEGACY materializes the grid.
+                    Assert.assertEquals(!isBatch, factory.recordCursorSupportsRandomAccess());
                     cursor.toTop(); // Before the first build.
                     for (int consumed : new int[]{0, 1, 3, 8}) {
                         cursor.toTop();
@@ -327,18 +371,27 @@ public class SampleByInterpolateRewindTest extends AbstractCairoTest {
                         cursor.calculateSize(sqlExecutionContext.getCircuitBreaker(), counter);
                         Assert.assertEquals(8 - consumed, counter.get());
                         Assert.assertFalse(cursor.hasNext());
-                        Assert.assertEquals(8, cursor.size());
+                        Assert.assertEquals(isBatch ? -1 : 8, cursor.size());
                         cursor.toTop();
                         Assert.assertTrue(cursor.hasNext());
                         Assert.assertEquals(1, cursor.getRecord().getLong(2));
                     }
                     // A rewind replays the built map: it neither rebuilds nor moves the heap.
-                    final long firstRowId = cursor.getRecord().getRowId();
-                    for (int i = 0; i < 10; i++) {
-                        cursor.toTop();
-                        Assert.assertEquals(1, cursor.preComputedStateSize());
-                        Assert.assertTrue(cursor.hasNext());
-                        Assert.assertEquals(firstRowId, cursor.getRecord().getRowId());
+                    if (isBatch) {
+                        // BATCH streams rewind without LEGACY's preComputedStateSize or random-access row IDs.
+                        for (int i = 0; i < 10; i++) {
+                            cursor.toTop();
+                            Assert.assertTrue(cursor.hasNext());
+                            Assert.assertEquals(1, cursor.getRecord().getLong(2));
+                        }
+                    } else {
+                        final long firstRowId = cursor.getRecord().getRowId();
+                        for (int i = 0; i < 10; i++) {
+                            cursor.toTop();
+                            Assert.assertEquals(1, cursor.preComputedStateSize());
+                            Assert.assertTrue(cursor.hasNext());
+                            Assert.assertEquals(firstRowId, cursor.getRecord().getRowId());
+                        }
                     }
                 }
                 execute("DROP TABLE prices");
@@ -356,37 +409,45 @@ public class SampleByInterpolateRewindTest extends AbstractCairoTest {
             bindVariableService.setLong("max", 1_000);
             final String sql = "SELECT ts, k, sum(v) v FROM prices WHERE v <= :max "
                     + "SAMPLE BY 1T FILL(LINEAR) ALIGN TO CALENDAR TIME ZONE 'UTC'";
-            assertQuery(sql).noLeakCheck().assertsPlanContaining("Stream Group By");
-            try (RecordCursorFactory factory = select(sql);
-                 MemoryTracker tracker = engine.getMemoryTrackerProvider().acquire(
-                         sqlExecutionContext.getSecurityContext(), 42, MemoryTrackerWorkload.MAT_VIEW_REFRESH)) {
-                sqlExecutionContext.setMemoryTracker(tracker);
-                try {
-                    for (int iteration = 0; iteration < 2; iteration++) {
-                        bindVariableService.setLong("max", 1_000);
-                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                            try {
-                                cursor.hasNext();
-                                Assert.fail("expected grid resize limit");
-                            } catch (CairoException e) {
-                                TestUtils.assertContains(e.getFlyweightMessage(), "limit of 0 resizes exceeded in FILL(LINEAR)");
-                                Assert.assertTrue(interpolation(factory).getGridCellCount() > 1);
-                                Assert.assertFalse(interpolation(factory).isBuilt());
+            assertQuery(sql).noLeakCheck()
+                    .withBatchPlanContaining("Fill", "Sample By", "fill: [LINEAR]")
+                    .assertsPlanContaining("Stream Group By");
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                // LEGACY uses cairo.sql.map.max.resizes=0 on SampleByInterpolateRecordCursorFactory; BATCH enforces cairo.query.memory.limit.bytes instead.
+                try (RecordCursorFactory factory = select(sql);
+                     MemoryTracker tracker = engine.getMemoryTrackerProvider().acquire(
+                             sqlExecutionContext.getSecurityContext(), 42, MemoryTrackerWorkload.MAT_VIEW_REFRESH)) {
+                    sqlExecutionContext.setMemoryTracker(tracker);
+                    try {
+                        for (int iteration = 0; iteration < 2; iteration++) {
+                            bindVariableService.setLong("max", 1_000);
+                            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                try {
+                                    cursor.hasNext();
+                                    Assert.fail("expected grid resize limit");
+                                } catch (CairoException e) {
+                                    TestUtils.assertContains(e.getFlyweightMessage(), "limit of 0 resizes exceeded in FILL(LINEAR)");
+                                    Assert.assertTrue(interpolation(factory).getGridCellCount() > 1);
+                                    Assert.assertFalse(interpolation(factory).isBuilt());
+                                }
                             }
+                            Assert.assertEquals(0, tracker.getUsed());
+                            bindVariableService.setLong("max", 1);
+                            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                Assert.assertTrue(cursor.hasNext());
+                                Assert.assertEquals(1, cursor.getRecord().getLong(2));
+                                Assert.assertFalse(cursor.hasNext());
+                            }
+                            Assert.assertEquals(0, tracker.getUsed());
                         }
-                        Assert.assertEquals(0, tracker.getUsed());
-                        bindVariableService.setLong("max", 1);
-                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                            Assert.assertTrue(cursor.hasNext());
-                            Assert.assertEquals(1, cursor.getRecord().getLong(2));
-                            Assert.assertFalse(cursor.hasNext());
-                        }
-                        Assert.assertEquals(0, tracker.getUsed());
+                    } finally {
+                        sqlExecutionContext.setMemoryTracker(null);
                     }
-                } finally {
-                    sqlExecutionContext.setMemoryTracker(null);
                 }
             }
+            bindVariableService.setLong("max", 1_000);
+            assertBatchMemoryLimit(sql, 64 * 1024L);
+            bindVariableService.setLong("max", 1);
             assertQuery(sql).noLeakCheck().timestamp("ts").expectSize()
                     .returns("ts\tk\tv\n1970-01-01T00:00:00.001000Z\tk1\t1\n");
         });
@@ -460,11 +521,24 @@ public class SampleByInterpolateRewindTest extends AbstractCairoTest {
             ) {
                 cancellable.setMemoryTracker(tracker);
                 try (RecordCursor cursor = factory.getCursor(cancellable)) {
-                    cursor.hasNext();
+                    if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                        // BATCH copies non-thread-safe circuit breakers in CursorContext and streams Fill in batches; cancel the underlying network breaker mid-stream.
+                        long pulled = 0;
+                        while (cursor.hasNext()) {
+                            if (++pulled == 5_000) {
+                                network.cancel();
+                            }
+                        }
+                    } else {
+                        cursor.hasNext();
+                    }
                     Assert.fail("expected cancellation during the gap expansion");
                 } catch (CairoException e) {
                     Assert.assertTrue(e.getFlyweightMessage().toString(), e.isCancellation());
-                    Assert.assertFalse(interpolation(factory).isBuilt());
+                    if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                        // isBuilt() is specific to LEGACY SampleByInterpolateRecordCursorFactory.
+                        Assert.assertFalse(interpolation(factory).isBuilt());
+                    }
                 } finally {
                     network.clear();
                     cancellable.setMemoryTracker(null);
@@ -507,7 +581,10 @@ public class SampleByInterpolateRewindTest extends AbstractCairoTest {
                                 2024-01-01T01:00:00.000000Z\ta\t20
                                 2024-01-01T02:00:00.000000Z\ta\t30
                                 """, result);
-                        Assert.assertEquals(max == 100 ? 6 : 3, interpolation(factory).getGridCellCount());
+                        if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                            // Grid cell count is specific to LEGACY SampleByInterpolateRecordCursorFactory.
+                            Assert.assertEquals(max == 100 ? 6 : 3, interpolation(factory).getGridCellCount());
+                        }
                     }
                 }
             }
@@ -525,7 +602,11 @@ public class SampleByInterpolateRewindTest extends AbstractCairoTest {
                     ('2024-01-01T02:30', 'a'), ('2024-01-01T03:00', 'late-key')
                     """);
             try (RecordCursorFactory rhs = select(SQL)) {
-                Assert.assertTrue(rhs.recordCursorSupportsRandomAccess());
+                // BATCH streams Fill with no random access, whereas LEGACY materializes the interpolated grid.
+                Assert.assertEquals(
+                        sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH,
+                        rhs.recordCursorSupportsRandomAccess()
+                );
             }
             for (int join = 0; join < 2; join++) {
                 final boolean isAsOf = join == 0;
@@ -534,6 +615,7 @@ public class SampleByInterpolateRewindTest extends AbstractCairoTest {
                         .noLeakCheck().timestamp("ts").noRandomAccess().expectSize()
                         .withPlanContaining(isAsOf ? "AsOf Join Light" : "Lt Join Light", "Stream Group By")
                         .withPlanNotContaining("Materialize")
+                        .withBatchPlanContaining(isAsOf ? "Asof Join Sweep" : "Lt Join Sweep", "Fill", "Sample By")
                         .returns(isAsOf ? """
                                 ts\tk\tv
                                 2024-01-01T00:00:00.000000Z\ta\t1

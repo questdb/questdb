@@ -34,16 +34,21 @@
 use crate::allocator::AcVec;
 use crate::kernel::error::KernelResult;
 use crate::kernel::expr::ops::kernels::{boolean, splat, LANES, V};
+use crate::kernel::expr::ops::membership::{
+    constant_varchar_equality, spelling_equality, text_equality,
+};
 use crate::kernel::expr::ops::text::kernels::{
     binary_lengths, heads, is_ascii, is_null, keys, lengths, longer_than, map1, map2, settle, Views,
 };
 use crate::kernel::expr::ops::text::utf::{
     compare_utf16, equal_ascii, equal_bytes, equal_encodings,
 };
-use crate::kernel::expr::ops::text::{constant_length, is_constant, text_arg};
-use crate::kernel::expr::ops::{convert_arg, Family};
+use crate::kernel::expr::ops::text::{
+    constant_length, is_constant, is_null_constant, reads_as_text, text_arg,
+};
+use crate::kernel::expr::ops::{convert_arg, set_conversion, Family};
 use crate::kernel::expr::program::{flags, Context, RawInstr};
-use crate::kernel::expr::registry::{Args, Conversion, Cx, Kernel, KernelFn, Mode, Op};
+use crate::kernel::expr::registry::{Args, Conversion, Cx, Kernel, KernelFn, Mode, Op, Scope};
 use crate::kernel::expr::types::{tag, SqlType};
 use crate::kernel::expr::vector::{Vector, MAX_WIDTH};
 use crate::kernel::expr::view::{Encoding, Utf16, Utf8, View};
@@ -71,10 +76,17 @@ fn resolve(
         return Ok(None);
     }
     let is_negated = raw.flags & flags::NEGATED != 0;
-    let kernel = |name, [run, negated]: [KernelFn; 2]| {
+    let kernel = |[run, negated]: [KernelFn; 2]| {
         let run = if is_negated { negated } else { run };
-        Op::Kernel(Kernel::new(name, run, false))
+        Op::Kernel(Kernel::new(run, false))
     };
+    if is_equality && raw.name != "EQ_BINARY" {
+        for key in 0..2 {
+            if let Some(op) = equal_to_shared(raw, cx, key, conversions)? {
+                return Ok(Some(op));
+            }
+        }
+    }
     if raw.name == "EQ_STR_CHAR" {
         if !text_arg(raw, cx, 0, SqlType::STRING, conversions)? {
             return Ok(None);
@@ -83,37 +95,24 @@ fn resolve(
             // no character equals the text: Java does not read it
             let mut value = [0; MAX_WIDTH];
             value[0] = is_negated as u8;
-            return Ok(Some(Op::Fixed { value }));
+            return Ok(Some(cx.fixed(value)?));
         }
         convert_arg(raw, cx, 1, SqlType::CHAR, Mode::Implicit, conversions)?;
-        return Ok(Some(kernel(
-            "EQ_STR_CHAR",
-            [equal_char::<false>, equal_char::<true>],
-        )));
+        return Ok(Some(kernel([equal_char::<false>, equal_char::<true>])));
     }
-    if is_equality {
-        // a column compared with NULL reads no text, so one that is no UTF-8
-        // is not NULL
+    if raw.name == "EQ_BINARY" {
         for (null, column) in [(0, 1), (1, 0)] {
             if cx.arg_type(raw, null)?.tag() == tag::NULL
                 && matches!(cx.arg(raw, column)?.op, Op::Column { .. })
-                && matches!(
-                    cx.arg_type(raw, column)?.tag(),
-                    tag::STRING | tag::VARCHAR | tag::BINARY
-                )
+                && cx.arg_type(raw, column)? == SqlType::BINARY
             {
-                return Ok(Some(kernel(
-                    "IS_NULL",
-                    if column == 0 {
-                        [is_null_at::<0, false>, is_null_at::<0, true>]
-                    } else {
-                        [is_null_at::<1, false>, is_null_at::<1, true>]
-                    },
-                )));
+                return Ok(Some(kernel(if column == 0 {
+                    [is_null_at::<0, false>, is_null_at::<0, true>]
+                } else {
+                    [is_null_at::<1, false>, is_null_at::<1, true>]
+                })));
             }
         }
-    }
-    if raw.name == "EQ_BINARY" {
         for index in 0..2 {
             match cx.arg_type(raw, index)?.tag() {
                 tag::BINARY => {}
@@ -123,21 +122,12 @@ fn resolve(
                 _ => return Ok(None),
             }
         }
-        return Ok(Some(kernel(
-            "EQ_BINARY",
-            [equal_binary::<false>, equal_binary::<true>],
-        )));
+        return Ok(Some(kernel([equal_binary::<false>, equal_binary::<true>])));
     }
     if raw.name == "EQ_VARCHAR_STR" {
-        // a constant in the other encoding is no reason to convert a column
         return Ok((text_arg(raw, cx, 0, SqlType::VARCHAR, conversions)?
             && text_arg(raw, cx, 1, SqlType::STRING, conversions)?)
-        .then(|| {
-            kernel(
-                "EQ_VARCHAR_STR",
-                [equal_mixed::<false>, equal_mixed::<true>],
-            )
-        }));
+        .then(|| kernel([equal_mixed::<false>, equal_mixed::<true>])));
     }
     let encoding = if is_equality {
         if raw.name == "EQ_VARCHAR" {
@@ -154,14 +144,80 @@ fn resolve(
         return Ok(None);
     }
     Ok(Some(match (is_equality, encoding) {
-        (true, SqlType::VARCHAR) => {
-            kernel("EQ_VARCHAR", [equal::<Utf8, false>, equal::<Utf8, true>])
-        }
-        (true, _) => kernel("EQ_STR", [equal::<Utf16, false>, equal::<Utf16, true>]),
-        (false, SqlType::VARCHAR) => {
-            kernel("LT_VARCHAR", [less::<Utf8, false>, less::<Utf8, true>])
-        }
-        (false, _) => kernel("LT_STR", [less::<Utf16, false>, less::<Utf16, true>]),
+        (true, SqlType::VARCHAR) => kernel([equal::<Utf8, false>, equal::<Utf8, true>]),
+        (true, _) => kernel([equal::<Utf16, false>, equal::<Utf16, true>]),
+        (false, SqlType::VARCHAR) => kernel([less::<Utf8, false>, less::<Utf8, true>]),
+        (false, _) => kernel([less::<Utf16, false>, less::<Utf16, true>]),
+    }))
+}
+
+/// The equality of argument `key` with the other one, if that is a text that no row changes.
+/// The key reads in its own encoding where that decides the same.
+fn equal_to_shared(
+    raw: &RawInstr,
+    cx: &Context,
+    key: usize,
+    conversions: &mut AcVec<Option<Conversion>>,
+) -> KernelResult<Option<Op>> {
+    let at = 1 - key;
+    let (text, shared) = (cx.arg(raw, key)?, cx.arg(raw, at)?);
+    let (ty, shared_ty) = (cx.arg_type(raw, key)?, cx.arg_type(raw, at)?);
+    if text.scope < Scope::Row
+        || shared.scope == Scope::Row
+        || shared.can_fail
+        || !reads_as_text(ty)
+        || !reads_as_text(shared_ty)
+    {
+        return Ok(None);
+    }
+    let is_null = is_null_constant(raw, cx, at)?;
+    let has_text = is_constant(raw, cx, at)? && !is_null;
+    if raw.name == "EQ_STR_CHAR" && !(key == 0 && has_text) {
+        // NULL equals the CHAR 0, as does its text
+        return Ok(None);
+    }
+    let is_varchar = match raw.name {
+        "EQ_VARCHAR" => true,
+        "EQ_VARCHAR_STR" => key == 0,
+        _ => false,
+    };
+    // A VARCHAR that is no UTF-8 is NULL as a STRING, and equals no constant in either encoding.
+    // Beside a NULL a column reads no text, so it is not NULL.
+    let is_column = matches!(text.op, Op::Column { .. });
+    let is_encoded = !is_varchar && has_text && cx.is_decoded(raw, key);
+    let is_varchar =
+        is_varchar || is_encoded || ty == SqlType::VARCHAR && (has_text || is_null && is_column);
+    let encoding = if is_varchar {
+        SqlType::VARCHAR
+    } else {
+        SqlType::STRING
+    };
+    if is_encoded {
+        let conversion = Conversion { target: encoding, mode: Mode::Encoded };
+        set_conversion(key, Some(conversion), conversions)?;
+    } else {
+        text_arg(raw, cx, key, encoding, conversions)?;
+    }
+    // the setup spells the other one in that encoding, or drops it, where a conversion
+    // would replace what the encoding does not have
+    let own = if shared_ty == SqlType::VARCHAR {
+        SqlType::VARCHAR
+    } else {
+        SqlType::STRING
+    };
+    text_arg(raw, cx, at, own, conversions)?;
+    // Java re-encodes a constant, and reads the characters of any other text
+    let is_read = raw.name == "EQ_VARCHAR_STR" && shared.scope == Scope::Execution;
+    Ok(Some(if is_read && own != encoding {
+        spelling_equality(encoding, key)
+    } else if raw.name == "EQ_VARCHAR_STR"
+        && shared.scope == Scope::Program
+        && encoding == SqlType::VARCHAR
+        && own == SqlType::STRING
+    {
+        constant_varchar_equality(key)
+    } else {
+        text_equality(encoding, key)
     }))
 }
 
@@ -341,7 +397,7 @@ fn less<E: Ordered, const NEGATED: bool>(
     )
 }
 
-/// Whether the text of argument `AT` is NULL.
+/// Whether the BINARY value of argument `AT` is NULL.
 fn is_null_at<const AT: usize, const NEGATED: bool>(
     cx: &mut Cx,
     args: &Args,

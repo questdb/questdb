@@ -48,6 +48,16 @@ import java.util.List;
 public class SortedSymbolIndexOrderingTest extends AbstractCairoTest {
 
     private static final String ORDERED_QUERY = "SELECT s, ts FROM x WHERE ts IN '2024-01-01' ORDER BY s, ts";
+    private static final String ORDERED_QUERY_BATCH_PLAN = """
+            -------------------------------------
+            | Id | Operation  | Table | Workers |
+            -------------------------------------
+            |* 0 | Index Scan | x     |       1 |
+            -------------------------------------
+
+              0 - intervals: ts in [2024-01-01, 2024-01-02)
+                  order: s, ts
+            """;
     private static final String ORDERED_QUERY_PLAN = """
             SortedSymbolIndex
                 Index forward scan on: s
@@ -62,7 +72,7 @@ public class SortedSymbolIndexOrderingTest extends AbstractCairoTest {
             createColumnTopSplitTable();
 
             final String query = "SELECT s, ts, v FROM x WHERE ts IN '2024-01-01' ORDER BY s, ts";
-            assertQuery(query).assertsPlan(ORDERED_QUERY_PLAN);
+            assertQuery(query).withBatchPlan(ORDERED_QUERY_BATCH_PLAN).assertsPlan(ORDERED_QUERY_PLAN);
             assertQuery(query).returns("""
                     s\tts\tv
                     k1\t2024-01-01T00:01:00.000000Z\tnull
@@ -87,7 +97,18 @@ public class SortedSymbolIndexOrderingTest extends AbstractCairoTest {
             createColumnTopSplitTable();
 
             final String query = "SELECT s, ts, v FROM x WHERE ts IN '2024-01-01' ORDER BY s, ts DESC";
-            assertQuery(query).assertsPlan("""
+            assertQuery(query)
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Index Scan | x     |       1 |
+                            -------------------------------------
+
+                              0 - intervals: ts in [2024-01-01, 2024-01-02)
+                                  order: s, ts desc
+                            """)
+                    .assertsPlan("""
                     SortedSymbolIndex
                         Index backward scan on: s
                           symbolOrder: asc
@@ -149,7 +170,7 @@ public class SortedSymbolIndexOrderingTest extends AbstractCairoTest {
                 );
             }
 
-            assertQuery(ORDERED_QUERY).assertsPlan(ORDERED_QUERY_PLAN);
+            assertQuery(ORDERED_QUERY).withBatchPlan(ORDERED_QUERY_BATCH_PLAN).assertsPlan(ORDERED_QUERY_PLAN);
             assertQuery(ORDERED_QUERY).returns("""
                     s\tts
                     k1\t2024-01-01T01:00:00.000000Z
@@ -216,7 +237,7 @@ public class SortedSymbolIndexOrderingTest extends AbstractCairoTest {
                         ('k2', '2024-01-01T00:06:00.000000Z'),
                         ('k1', '2024-01-01T00:07:00.000000Z')""");
 
-                assertQuery(ORDERED_QUERY).assertsPlan(ORDERED_QUERY_PLAN);
+                assertQuery(ORDERED_QUERY).withBatchPlan(ORDERED_QUERY_BATCH_PLAN).assertsPlan(ORDERED_QUERY_PLAN);
                 assertQuery(ORDERED_QUERY).returns("""
                         s\tts
                         k1\t2024-01-01T00:01:00.000000Z
@@ -249,7 +270,7 @@ public class SortedSymbolIndexOrderingTest extends AbstractCairoTest {
                     ('k2', '2024-01-01T00:02:00.000000Z'),
                     ('k1', '2024-01-01T00:03:00.000000Z')""");
 
-            assertQuery(ORDERED_QUERY).assertsPlan(ORDERED_QUERY_PLAN);
+            assertQuery(ORDERED_QUERY).withBatchPlan(ORDERED_QUERY_BATCH_PLAN).assertsPlan(ORDERED_QUERY_PLAN);
             assertQuery(ORDERED_QUERY).returns("""
                     s\tts
                     k1\t2024-01-01T00:01:00.000000Z
@@ -287,7 +308,10 @@ public class SortedSymbolIndexOrderingTest extends AbstractCairoTest {
                     SELECT ('k' || ((x % 4) + 1))::SYMBOL, timestamp_sequence('2024-01-01', 60L)
                     FROM long_sequence(1_200_000)""");
             final String query = "SELECT s, ts FROM np_excluded WHERE s NOT IN ('k3', 'k4') ORDER BY s";
-            assertQuery(query).assertsPlanContaining("FilterOnExcludedValues");
+            assertQuery(query)
+                    .withBatchPlanContaining("Index Scan", "keys: s NOT IN ('k3', 'k4')", "order: s, ts")
+                    .withBatchPlanNotContaining("Sort")
+                    .assertsPlanContaining("FilterOnExcludedValues");
             assertSymbolOrderAscending(query, 600_000);
         });
     }
@@ -301,7 +325,10 @@ public class SortedSymbolIndexOrderingTest extends AbstractCairoTest {
                     SELECT ('k' || ((x % 4) + 1))::SYMBOL, timestamp_sequence('2024-01-01', 60L)
                     FROM long_sequence(1_200_000)""");
             final String query = "SELECT s, ts FROM np_values WHERE s IN ('k1', 'k2') ORDER BY s";
-            assertQuery(query).assertsPlanContaining("FilterOnValues");
+            assertQuery(query)
+                    .withBatchPlanContaining("Index Scan", "keys: s IN ('k1', 'k2')", "order: s, ts")
+                    .withBatchPlanNotContaining("Sort")
+                    .assertsPlanContaining("FilterOnValues");
             assertSymbolOrderAscending(query, 600_000);
         });
     }
@@ -344,8 +371,8 @@ public class SortedSymbolIndexOrderingTest extends AbstractCairoTest {
             }
             descending.put('\n');
             final String query = "SELECT s FROM x WHERE ts IN '2024-01-01' ORDER BY s";
-            assertQuery(query).withPlanContaining("SortedSymbolIndex").returns(ascending);
-            assertQuery(query + " DESC").withPlanContaining("SortedSymbolIndex").returns(descending);
+            assertQuery(query).withPlanContaining("SortedSymbolIndex").withBatchPlanContaining("Index Scan", "order: s, ts").withBatchPlanNotContaining("Sort").returns(ascending);
+            assertQuery(query + " DESC").withPlanContaining("SortedSymbolIndex").withBatchPlanContaining("Index Scan", "order: s desc, ts").withBatchPlanNotContaining("Sort").returns(descending);
 
             // the queries that read the table through its reader take the order of the symbols that the reader sorted
             // for the first of them
@@ -384,7 +411,7 @@ public class SortedSymbolIndexOrderingTest extends AbstractCairoTest {
                 final String query = "SELECT s FROM x WHERE ts IN '2024-01-01' ORDER BY s";
                 execute("INSERT INTO x VALUES ('m', '2024-01-01T01:00:00.000000Z'), ('c', '2024-01-01T02:00:00.000000Z'), ('x', '2024-01-01T03:00:00.000000Z')");
                 drainWalQueue();
-                assertQuery(query).withPlanContaining("SortedSymbolIndex").returns("""
+                assertQuery(query).withPlanContaining("SortedSymbolIndex").withBatchPlanContaining("Index Scan", "order: s, ts").withBatchPlanNotContaining("Sort").returns("""
                         s
                         c
                         m
@@ -429,7 +456,7 @@ public class SortedSymbolIndexOrderingTest extends AbstractCairoTest {
                 drainWalQueue();
                 execute("INSERT INTO x (s, ts) VALUES ('y', '2024-01-01T04:00:00.000000Z'), ('d', '2024-01-01T05:00:00.000000Z')");
                 drainWalQueue();
-                assertQuery(query).withPlanContaining("SortedSymbolIndex").returns("""
+                assertQuery(query).withPlanContaining("SortedSymbolIndex").withBatchPlanContaining("Index Scan", "order: s, ts").withBatchPlanNotContaining("Sort").returns("""
                         s
                         
                         
@@ -465,8 +492,8 @@ public class SortedSymbolIndexOrderingTest extends AbstractCairoTest {
                 descending.put(sorted.get(n - 1 - i)).put('\n');
             }
             final String query = "SELECT s FROM x WHERE ts IN '2024-01-01' ORDER BY s";
-            assertQuery(query).withPlanContaining("SortedSymbolIndex").returns(ascending);
-            assertQuery(query + " DESC").withPlanContaining("SortedSymbolIndex").returns(descending);
+            assertQuery(query).withPlanContaining("SortedSymbolIndex").withBatchPlanContaining("Index Scan", "order: s, ts").withBatchPlanNotContaining("Sort").returns(ascending);
+            assertQuery(query + " DESC").withPlanContaining("SortedSymbolIndex").withBatchPlanContaining("Index Scan", "order: s desc, ts").withBatchPlanNotContaining("Sort").returns(descending);
         });
     }
 
@@ -515,7 +542,19 @@ public class SortedSymbolIndexOrderingTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createColumnTopSplitTable();
             final String query = "SELECT s, ts, v FROM x WHERE s = 'k1' AND ts IN '2024-01-01' ORDER BY s, ts";
-            assertQuery(query).assertsPlan("""
+            assertQuery(query)
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Index Scan | x     |       1 |
+                            -------------------------------------
+
+                              0 - keys: s = 'k1'
+                                  intervals: ts in [2024-01-01, 2024-01-02)
+                                  order: s, ts
+                            """)
+                    .assertsPlan("""
                     DeferredSingleSymbolFilterPageFrame
                         Index forward scan on: s deferred: true
                           filter: s='k1'
@@ -540,7 +579,19 @@ public class SortedSymbolIndexOrderingTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createColumnTopSplitTable();
             final String query = "SELECT s, ts, v FROM x WHERE s = 'k1' AND ts IN '2024-01-01' ORDER BY s, ts DESC";
-            assertQuery(query).assertsPlan("""
+            assertQuery(query)
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Index Scan | x     |       1 |
+                            -------------------------------------
+
+                              0 - keys: s = 'k1'
+                                  intervals: ts in [2024-01-01, 2024-01-02)
+                                  order: s, ts desc
+                            """)
+                    .assertsPlan("""
                     DeferredSingleSymbolFilterPageFrame
                         Index backward scan on: s deferred: true
                           filter: s='k1'

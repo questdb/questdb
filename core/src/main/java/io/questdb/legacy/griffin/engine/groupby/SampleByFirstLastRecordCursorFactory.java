@@ -167,6 +167,11 @@ public class SampleByFirstLastRecordCursorFactory extends AbstractRecordCursorFa
     }
 
     @Override
+    public boolean hasNonNullTimestamp() {
+        return getMetadata().getTimestampIndex() >= 0 && base.hasNonNullTimestamp();
+    }
+
+    @Override
     public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
         // Consult the breaker at open, so even the empty paths below (no matching symbol key, or a
         // base scan that yields no rows) still observe cancellation and stay cancellable.

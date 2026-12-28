@@ -34,12 +34,12 @@ import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
-import io.questdb.griffin.batch.BatchArtifactCache;
 import io.questdb.griffin.batch.BatchExecution;
-import io.questdb.griffin.batch.BatchPlan;
-import io.questdb.griffin.batch.BatchPlanGenerator;
+import io.questdb.griffin.batch.plan.PhysicalPlan;
+import io.questdb.griffin.batch.plan.BatchPlanGenerator;
 import io.questdb.griffin.batch.BatchRecordCursorFactory;
-import io.questdb.griffin.batch.SubqueryPlan;
+import io.questdb.griffin.batch.PlanAnalysis;
+import io.questdb.griffin.batch.plan.SubqueryPlan;
 import io.questdb.griffin.bind.BindScopeStack;
 import io.questdb.griffin.bind.ExpiryPolicyBinder;
 import io.questdb.griffin.bind.JoinGraphBuilder;
@@ -51,15 +51,16 @@ import io.questdb.griffin.model.ExecutionModel;
 import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.griffin.model.QueryModel;
 import io.questdb.griffin.optimiser.LiveViewPlanShape;
+import io.questdb.griffin.optimiser.RuntimeFilterCatalog;
 import io.questdb.griffin.optimiser.SqlOptimiser;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.BoundExpressionRewriter;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.FunctionExpression;
-import io.questdb.griffin.plan.logical.JoinOrderHints;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
+import io.questdb.griffin.plan.logical.PlanHints;
 import io.questdb.griffin.plan.logical.PlanNodePools;
 import io.questdb.griffin.plan.logical.PlanReadIds;
 import io.questdb.griffin.plan.logical.PlanTables;
@@ -85,6 +86,7 @@ import java.util.function.Consumer;
  * it. It shares the parse structures of the compiler: the expression pool, the character store and the temporaries.
  */
 final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler, Mutable, QuietCloseable {
+    private static final ObjList<String> EMPTY_NOTES = new ObjList<>(0);
     // Name and position of each bare name that binding read as a call to a zero-argument function, such as `version`,
     // in the last statement the planner bound while it recorded them, see setBareNoArgCallRecording().
     private final ObjList<String> bareNoArgCallNames = new ObjList<>();
@@ -97,6 +99,7 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
     private final ObjList<QueryModel> compiledSubqueryModels = new ObjList<>();
     private final CairoConfiguration configuration;
     private final OutputSchema emptySchema = new OutputSchema();
+    private final ObjList<String> explainNotes = new ObjList<>();
     private final BoundExpressionRewriter expressionRewriter;
     private final OutputSchema expressionScope = new OutputSchema();
     private final FunctionInstantiator functionInstantiator;
@@ -105,7 +108,7 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
     private final TableFunctionSources functionSources;
     private final PlannerHost host;
     private final JoinGraphBuilder joinGraphBuilder;
-    private final JoinOrderHints joinOrderHints = new JoinOrderHints();
+    private final PlanHints planHints = new PlanHints();
     private final LiveViewDefinitionCompiler liveViewDefinitions;
     private final LiveViewPlanShape liveViewPlanShape = new LiveViewPlanShape();
     private final NonDeterministicCalls nonDeterministicCalls = new NonDeterministicCalls();
@@ -114,6 +117,7 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
     private final PlanNodePools planNodePools;
     private final PlanReadIds planReadIds = new PlanReadIds();
     private final PlanTables planTables = new PlanTables();
+    private final IntList boundOutputColumnPositions = new IntList();
     private final BindScopeStack scopes = new BindScopeStack();
     private final ObjectPool<ExpressionNode> sqlNodePool;
     private final SqlParser sqlParser;
@@ -186,7 +190,7 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
             this.liveViewDefinitions = codeGenerator.newLiveViewDefinitionCompiler();
             this.binder = newBinder(functionParser, scopes, expressionRewriter, functionInstantiator);
             this.optimiser = new SqlOptimiser(configuration, characterStore, functionParser.getFunctionFactoryCache(), planNodePools,
-                    temporaries, planReadIds, expressionRewriter, binder.getCallBinder(), functionSources, planTables, joinOrderHints);
+                    temporaries, planReadIds, expressionRewriter, binder.getCallBinder(), functionSources, planTables, planHints);
             binder.setOuterJoinReduction(optimiser.getOuterJoinReduction());
         } catch (Throwable th) {
             close();
@@ -346,6 +350,10 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
      * Binds the model into {@link #root}, the bound plan the caller optimises.
      */
     void bindQuery(QueryModel model, SqlExecutionContext executionContext) throws SqlException {
+        bindQuery(model, executionContext, null);
+    }
+
+    void bindQuery(QueryModel model, SqlExecutionContext executionContext, @Nullable String queryEngineIgnoreReason) throws SqlException {
         assert model.getColumns().size() > 0 || model.getNestedModel() == null;
         CairoException.rethrowCleanupFailure(clearPlan(null, false));
         scopes.reset();
@@ -354,6 +362,18 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
         binder.keepRowIds(rowIdTable);
         optimiser.reset();
         planNodePools.reset();
+        final QueryModel outermost = outermostSelect(model);
+        planHints.setParallelHint(outermost.getHints().get(SqlHints.PARALLEL_HINT));
+        final CharSequence queryEngineHint = outermost.getHints().get(SqlHints.QUERY_ENGINE_HINT);
+        final String effectiveIgnoreReason = queryEngineIgnoreReason != null
+                ? queryEngineIgnoreReason
+                : queryEngineIgnoreReason(executionContext);
+        if (effectiveIgnoreReason != null) {
+            planHints.ignoreQueryEngine(queryEngineHint, effectiveIgnoreReason);
+        } else {
+            planHints.setQueryEngineHint(queryEngineHint);
+        }
+        planHints.setReadModeHint(outermost.getHints().get(SqlHints.READ_MODE_HINT));
         try {
             root = binder.bind(model, parserCallback, executionContext);
             binder.validateKeys(0);
@@ -397,7 +417,11 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
      * which stays readable until the compiler clears it.
      */
     void compileQuery(QueryModel model, SqlExecutionContext executionContext) throws SqlException {
-        bindQuery(model, executionContext);
+        compileQuery(model, executionContext, null);
+    }
+
+    void compileQuery(QueryModel model, SqlExecutionContext executionContext, @Nullable String queryEngineIgnoreReason) throws SqlException {
+        bindQuery(model, executionContext, queryEngineIgnoreReason);
         optimise(executionContext);
     }
 
@@ -406,15 +430,19 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
         assert cleanup == failure;
     }
 
-    RecordCursorFactory generateExplain(ExecutionModel model, @Nullable RecordCursorFactory factory, int format) {
-        final ObjList<String> notes = new ObjList<>();
+    RecordCursorFactory generateExplain(ExecutionModel model, @Nullable RecordCursorFactory factory, int format, boolean isAnalyze) {
+        final ObjList<String> notes;
         try {
-            joinOrderHints.addNotes(notes);
+            explainNotes.clear();
+            planHints.addNotes(explainNotes);
+            notes = explainNotes.size() == 0 ? EMPTY_NOTES : new ObjList<>(explainNotes);
+            explainNotes.clear();
         } catch (Throwable th) {
+            explainNotes.clear();
             Misc.free(factory, th);
             throw th;
         }
-        return codeGenerator.generateExplain(model, factory, format, notes);
+        return codeGenerator.generateExplain(model, factory, format, isAnalyze, notes);
     }
 
     /**
@@ -439,27 +467,22 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
                 } else {
                     // the refresh of a materialized view writes the rows of the view's query to the view's table
                     final boolean isWriterResult = isTableWriterResult || executionContext.isMatViewRefresh();
-                    // the plan owns the cache once it exists; the cache closes again as a no-op after the plan closed it
-                    final BatchArtifactCache artifacts = new BatchArtifactCache();
+                    final BytecodeAssembler.DefinedClasses classes = new BytecodeAssembler.DefinedClasses();
                     final boolean isPageFrameRead = executionContext.isPageFrameRead();
+                    final BatchRecordCursorFactory batch = (BatchRecordCursorFactory) generateBatchPlan(generator, root, isWriterResult, isPageFrameRead,
+                            classes, executionContext);
                     try {
-                        final BatchRecordCursorFactory batch = (BatchRecordCursorFactory) generateBatchPlan(generator, root, isWriterResult, isPageFrameRead,
-                                artifacts, executionContext);
-                        try {
-                            batch.setPreparedPlan(new PreparedBatchPlan(planTables.detach(), functionSources, compiledSubqueryModels, compiledSubqueries,
-                                    planNodePools.parameters, executionContext.getBindVariableService(), artifacts));
-                            planNodePools.detachPlan();
-                            factory = batch;
-                        } catch (Throwable th) {
-                            Misc.free(batch, th);
-                            throw th;
-                        }
+                        batch.setPreparedPlan(new PreparedBatchPlan(planTables.detach(), functionSources, compiledSubqueryModels, compiledSubqueries,
+                                root, executionContext.getBindVariableService(), classes));
+                        planNodePools.detachPlan();
+                        factory = batch;
                     } catch (Throwable th) {
-                        Misc.free(artifacts, th);
+                        Misc.free(batch, th);
                         throw th;
                     }
                 }
             } else {
+                planHints.ignoreReadModeForLegacy();
                 factory = codeGenerator.generate(root, executionContext);
             }
         } catch (Throwable th) {
@@ -586,10 +609,13 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
 
     /**
      * The position in the SQL text of each output column of the statement's plan, see
-     * {@link SqlBinder#getOutputColumnPositions}.
+     * {@link SqlBinder#getOutputColumnPositions}. Returns the positions captured before optimisation so
+     * passes such as batch projection merge do not replace outer select-list positions with inner CTE positions.
      */
     IntList getOutputColumnPositions() {
-        return binder.getOutputColumnPositions(root);
+        return boundOutputColumnPositions.size() == root.getOutput().getColumnCount()
+                ? boundOutputColumnPositions
+                : binder.getOutputColumnPositions(root);
     }
 
     @TestOnly
@@ -600,6 +626,11 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
     @TestOnly
     int getNullRowEvaluatorCapacity() {
         return optimiser.getNullRowEvaluatorCapacity();
+    }
+
+    @TestOnly
+    long getOptimiserPassClearCount() {
+        return optimiser.getPassClearCount();
     }
 
     @TestOnly
@@ -620,6 +651,15 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
     @TestOnly
     int getPlanTableCapacity() {
         return planTables.getTableCapacity();
+    }
+
+    @TestOnly
+    PlanHints getPlanHintsForTesting() {
+        return planHints;
+    }
+
+    RuntimeFilterCatalog getRuntimeFilterCatalog() {
+        return optimiser.getRuntimeFilterCatalog();
     }
 
     @TestOnly
@@ -697,7 +737,8 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
         this.rowIdTable = rowIdTable;
     }
 
-    BatchExecution newBatchExecution(PreparedBatchPlan plan, BatchPlan descriptors, SqlExecutionContext context) throws SqlException {
+    BatchExecution newBatchExecution(PreparedBatchPlan plan, PhysicalPlan physicalPlan, SqlExecutionContext context, @Nullable PlanAnalysis analysis)
+            throws SqlException {
         assert compiledSubqueries.size() == 0 && compiledSubqueryModels.size() == 0;
         final QueryEngine previous = context.getQueryEngine();
         BatchExecution execution = null;
@@ -708,7 +749,7 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
             functionSources.restore(plan.sources, parserCallback);
             compiledSubqueries.addAll(plan.subqueries);
             compiledSubqueryModels.addAll(plan.subqueryModels);
-            execution = batchGenerator(0).instantiateExecution(context, plan.artifacts, descriptors);
+            execution = batchGenerator(0).instantiateExecution(context, plan.classes, physicalPlan, analysis);
             return execution;
         } catch (Throwable th) {
             failure = th;
@@ -752,6 +793,8 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
      */
     void optimise(SqlExecutionContext executionContext) throws SqlException {
         optimiseSubqueries(0, executionContext);
+        boundOutputColumnPositions.clear();
+        boundOutputColumnPositions.addAll(binder.getOutputColumnPositions(root));
         root = optimiser.optimise(root, executionContext.isTimestampRequired(), executionContext);
         host.authorizeColumnAccess(executionContext, root);
         if (viewDefinitionDependencies != null) {
@@ -815,6 +858,21 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
         viewDefinitionDependencies = dependencies;
     }
 
+    /**
+     * The first SELECT the statement writes: the parser reads one in parentheses as a sub-query of a SELECT of its own.
+     */
+    static QueryModel outermostSelect(QueryModel model) {
+        while ((model.isArtificialStar() || model.isComputedSetOrderWrapper())
+                && model.getNestedModel() != null && model.getNestedModel().getJoinModels().size() == 1) {
+            final QueryModel select = model.getNestedModel().getNestedModel();
+            if (select == null || select.isCteModel() || select.getOriginatingViewNameExpr() != null) {
+                break;
+            }
+            model = select;
+        }
+        return model;
+    }
+
     private static void popSubqueryWindowContext(SqlExecutionContext executionContext, boolean isWindowContextPushed) {
         if (isWindowContextPushed) {
             executionContext.popWindowContext();
@@ -829,13 +887,34 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
         return true;
     }
 
+    private static @Nullable String queryEngineIgnoreReason(SqlExecutionContext executionContext) {
+        if (executionContext.isLiveViewCompile()) {
+            return PlanHints.QUERY_ENGINE_LIVE_VIEW;
+        }
+        if (executionContext.isMatViewCompile() || executionContext.isMatViewRefresh()) {
+            return PlanHints.QUERY_ENGINE_MAT_VIEW;
+        }
+        if (executionContext.isViewCompile()) {
+            return PlanHints.QUERY_ENGINE_VIEW;
+        }
+        return null;
+    }
+
     /**
      * The batch generator of sub-query depth {@code depth}: a sub-query generates while its parent generates, so each
      * depth has a generator of its own.
      */
     private BatchPlanGenerator batchGenerator(int depth) {
         while (batchGenerators.size() <= depth) {
-            batchGenerators.add(new BatchPlanGenerator(configuration, functionInstantiator, functionSources, expressionRewriter, planTables));
+            batchGenerators.add(new BatchPlanGenerator(
+                    configuration,
+                    functionInstantiator,
+                    functionSources,
+                    expressionRewriter,
+                    planTables,
+                    optimiser.getRuntimeFilterCatalog(),
+                    planHints
+            ));
         }
         return batchGenerators.getQuick(depth);
     }
@@ -846,10 +925,10 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
      * read as rows unless their own consumers ask for frames.
      */
     private RecordCursorFactory generateBatchPlan(BatchPlanGenerator generator, LogicalPlan root, boolean isWriterResult, boolean isPageFrameRead,
-                                                  BatchArtifactCache artifacts, SqlExecutionContext executionContext) throws SqlException {
+                                                  BytecodeAssembler.DefinedClasses classes, SqlExecutionContext executionContext) throws SqlException {
         executionContext.setPageFrameRead(false);
         try {
-            return generator.generate(root, executionContext, isWriterResult, isPageFrameRead, artifacts);
+            return generator.generate(root, executionContext, isWriterResult, isPageFrameRead, planHints.getWorkerLimit(), classes);
         } finally {
             executionContext.setPageFrameRead(isPageFrameRead);
         }
@@ -1068,7 +1147,8 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
     private Throwable clearPlan(Throwable failure, boolean isEndOfStatement) {
         bareNoArgCallNames.clear();
         bareNoArgCallPositions.clear();
-        joinOrderHints.clear();
+        boundOutputColumnPositions.clear();
+        planHints.clear();
         root = null;
         subqueries.clear();
         compiledSubqueryModels.clear();
@@ -1180,7 +1260,7 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
     private SqlBinder newBinder(FunctionParser functionParser, BindScopeStack scopes, BoundExpressionRewriter rewriter, FunctionInstantiator instantiator) {
         return new SqlBinder(configuration, functionParser, this, this, new ExpiryPolicyParser(sqlParser), scopes,
                 sqlNodePool, characterStore, planNodePools, planTables, functionSources, rewriter, instantiator, joinGraphBuilder,
-                updateTarget, emptySchema, traversalAlgo, planReadIds, joinOrderHints, temporaries);
+                updateTarget, emptySchema, traversalAlgo, planReadIds, planHints, temporaries);
     }
 
     private BoundExpressionRewriter newExpressionRewriter(FunctionParser parser) {
@@ -1221,7 +1301,7 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
      */
     private void validateSelectColumnNames(boolean isTableBacked) throws SqlException {
         final OutputSchema output = root.getOutput();
-        final IntList positions = binder.getOutputColumnPositions(root);
+        final IntList positions = getOutputColumnPositions();
         final int maxLength = isTableBacked
                 ? configuration.getMaxFileNameLength()
                 : TableUtils.MAX_SELECT_COLUMN_NAME_LENGTH;

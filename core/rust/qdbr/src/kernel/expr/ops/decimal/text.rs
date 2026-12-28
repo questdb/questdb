@@ -45,7 +45,7 @@ use std::marker::PhantomData;
 use std::mem::size_of;
 use std::slice;
 
-use super::operand::{reading, storing, Class, Operand, Read, Stored};
+use super::operand::{storing, Cells, Class, Operand, Stored};
 use super::wide::{pow10, I256, U256};
 
 pub(in crate::kernel::expr::ops) const FAMILY: Family = Family::of_conversions(conversion);
@@ -61,18 +61,29 @@ fn conversion(source: SqlType, conversion: Conversion) -> Option<Op> {
             tag::VARCHAR => print::<Utf8>,
             _ => return None,
         };
-        return Some(Op::Kernel(Kernel::new("TEXT_OF_DECIMAL", run, false)));
+        return Some(Op::Kernel(Kernel::new(run, false)));
     }
     if !target.is_decimal() {
         return None;
     }
     let run: KernelFn = match source.tag() {
-        tag::STRING => read::<Utf16>,
-        tag::VARCHAR => read::<Utf8>,
+        tag::STRING => read::<Utf16, false>,
+        tag::VARCHAR => read::<Utf8, false>,
         tag::CHAR => read_char,
         _ => return None,
     };
-    Some(Op::Kernel(Kernel::new("DECIMAL_OF_TEXT", run, true)))
+    Some(Op::Kernel(Kernel::new(run, true)))
+}
+
+/// The cast of a text of type `encoding` that an expiry policy states: a text that spells no
+/// decimal is NULL.
+pub(in crate::kernel::expr::ops) fn policy_kernel(encoding: SqlType) -> Kernel {
+    let run: KernelFn = if encoding == SqlType::VARCHAR {
+        read::<Utf8, true>
+    } else {
+        read::<Utf16, true>
+    };
+    Kernel::new(run, false)
 }
 
 /// The room for the text of a decimal of any width: a sign, a point and the
@@ -166,28 +177,56 @@ impl<'a> DecimalTexts<'a> {
     pub fn read<R: ReadTexts>(self, reader: R) -> KernelResult<()> {
         let Self { operand, width } = self;
         let scale = operand.scale as usize;
+        /// The value of `row`; a row outside the operand is NULL.
+        #[inline(always)]
+        fn at<S: Stored, T: Class>(values: &[S], row: usize) -> T {
+            values.get(row).map_or(T::NULL, |value| value.to())
+        }
         if width <= 8 {
-            return reading!(operand, i64, [W32, W64], |values| reader.read(
+            let text = {
                 #[inline(always)]
-                |row| {
-                    let value: i64 = values.read(row);
+                |value: i64| {
                     (!value.is_null()).then(|| {
                         let (digits, from) = digits_of(value.unsigned_abs());
                         text_of::<NUMBER_ROOM>(&digits[from..], scale, value < 0)
                     })
                 }
-            ));
+            };
+            // a loop of its own for each of the common storages
+            return match operand.cells {
+                Cells::W32(values) => reader.read(
+                    #[inline(always)]
+                    |row| text(at(values, row)),
+                ),
+                Cells::W64(values) => reader.read(
+                    #[inline(always)]
+                    |row| text(at(values, row)),
+                ),
+                cells => reader.read(
+                    #[inline(always)]
+                    |row| text(cells.at(row)),
+                ),
+            };
         }
-        reading!(operand, I256, [W128], |values| reader.read(
+        let text = {
             #[inline(always)]
-            |row| {
-                let value: I256 = values.read(row);
+            |value: I256| {
                 (!value.is_null()).then(|| {
                     let (digits, from) = wide_digits_of(value.magnitude());
                     text_of::<WIDE_ROOM>(&digits[from..], scale, value.is_negative())
                 })
             }
-        ))
+        };
+        match operand.cells {
+            Cells::W128(values) => reader.read(
+                #[inline(always)]
+                |row| text(at(values, row)),
+            ),
+            cells => reader.read(
+                #[inline(always)]
+                |row| text(cells.at(row)),
+            ),
+        }
     }
 }
 
@@ -226,8 +265,13 @@ fn print<E: Units>(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<(
     texts.read(Print::<E> { cx, is_shared, out, encoding: PhantomData })
 }
 
-/// The cast of a text.
-fn read<E: Units>(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
+/// The cast of a text. With `IS_LENIENT` one that spells no decimal is NULL and does not fail
+/// its row.
+fn read<E: Units, const IS_LENIENT: bool>(
+    cx: &mut Cx,
+    args: &Args,
+    out: &mut Vector,
+) -> KernelResult<()> {
     let a = args.get(0)?;
     let texts = a.per_row::<View>(cx.rows)?;
     let (source, target) = (cx.source_type()?, cx.ty);
@@ -243,7 +287,7 @@ fn read<E: Units>(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()
             (!text.is_null()).then(|| unsafe { text.units::<E>() })
         },
         #[inline(always)]
-        |row| inconvertible_text(texts.at(row), E::TYPE, source, target, 0),
+        |row| (!IS_LENIENT).then(|| inconvertible_text(texts.at(row), E::TYPE, source, target, 0)),
     )
 }
 
@@ -276,20 +320,27 @@ fn read_char(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
         |row| Some(text(row)).filter(|&text| text != [[0, 0]]),
         |row| {
             let text = View::text::<Utf16>(text(row), false).unwrap_or(View::NULL);
-            inconvertible_text(text, SqlType::STRING, SqlType::CHAR, target, 0)
+            Some(inconvertible_text(
+                text,
+                SqlType::STRING,
+                SqlType::CHAR,
+                target,
+                0,
+            ))
         },
     )
 }
 
 /// Reads the text of each selected row, `None` for NULL, as a decimal of the
-/// type of the result, or fails the row with `error`.
+/// type of the result. A row whose text spells none fails with `error`, or is NULL without
+/// one.
 #[inline(always)]
 fn read_rows<'a, E: Units>(
     cx: &mut Cx,
     is_scalar: bool,
     out: &mut Vector,
     text: impl Fn(usize) -> Option<&'a [E::Unit]> + Copy,
-    error: impl Fn(usize) -> RowError + Copy,
+    error: impl Fn(usize) -> Option<RowError> + Copy,
 ) -> KernelResult<()> {
     #[inline(always)]
     fn run<'a, E: Units, T: Class, S: Stored>(
@@ -297,7 +348,7 @@ fn read_rows<'a, E: Units>(
         is_scalar: bool,
         out: &mut Vector,
         text: impl Fn(usize) -> Option<&'a [E::Unit]>,
-        error: impl Fn(usize) -> RowError,
+        error: impl Fn(usize) -> Option<RowError>,
     ) -> KernelResult<()> {
         let (precision, scale) = (cx.ty.decimal_precision(), cx.ty.decimal_scale());
         rows::<S>(
@@ -311,7 +362,7 @@ fn read_rows<'a, E: Units>(
                 };
                 match parse_decimal::<E, T>(text, precision, scale) {
                     Some(value) => Ok(S::of(value)),
-                    None => Err(error(row)),
+                    None => error(row).map_or(Ok(S::of(T::NULL)), Err),
                 }
             },
         )

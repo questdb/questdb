@@ -35,6 +35,7 @@ import io.questdb.griffin.engine.union.ExceptRecordCursorFactory;
 import io.questdb.griffin.engine.union.IntersectAllRecordCursorFactory;
 import io.questdb.griffin.engine.union.IntersectRecordCursorFactory;
 import io.questdb.griffin.engine.union.UnionRecordCursorFactory;
+import io.questdb.std.MemoryTracker;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -68,6 +69,7 @@ public class SetOperationMemoryTrackerTest extends AbstractCairoTest {
         // up front, so the limit must clear ~64 KiB for the small-input cases
         // while still tripping once a map grows past it on a large input.
         setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 128 * 1024L);
+        sqlExecutionContext.setQueryEngine(configuration.getSqlQueryEngine());
     }
 
     @Test
@@ -90,7 +92,7 @@ public class SetOperationMemoryTrackerTest extends AbstractCairoTest {
             execute("CREATE TABLE a AS (SELECT cast(x AS varchar) k FROM long_sequence(20))");
             execute("CREATE TABLE b AS (SELECT cast(x AS varchar) k FROM long_sequence(10))");
             drainWalQueue();
-            assertOpenFailureReleasesAllocations("SELECT k FROM a EXCEPT ALL SELECT k FROM b", ExceptAllRecordCursorFactory.class);
+            assertOpenFailureReleasesAllocations("SELECT k FROM a EXCEPT ALL SELECT k FROM b", ExceptAllRecordCursorFactory.class, 10);
         });
     }
 
@@ -113,7 +115,7 @@ public class SetOperationMemoryTrackerTest extends AbstractCairoTest {
             execute("CREATE TABLE a AS (SELECT cast(x AS varchar) k FROM long_sequence(20))");
             execute("CREATE TABLE b AS (SELECT cast(x AS varchar) k FROM long_sequence(10))");
             drainWalQueue();
-            assertOpenFailureReleasesAllocations("SELECT k FROM a EXCEPT SELECT k FROM b", ExceptRecordCursorFactory.class);
+            assertOpenFailureReleasesAllocations("SELECT k FROM a EXCEPT SELECT k FROM b", ExceptRecordCursorFactory.class, 10);
         });
     }
 
@@ -137,7 +139,7 @@ public class SetOperationMemoryTrackerTest extends AbstractCairoTest {
             execute("CREATE TABLE a AS (SELECT cast(x AS varchar) k FROM long_sequence(20))");
             execute("CREATE TABLE b AS (SELECT cast(x AS varchar) k FROM long_sequence(10))");
             drainWalQueue();
-            assertOpenFailureReleasesAllocations("SELECT k FROM a INTERSECT ALL SELECT k FROM b", IntersectAllRecordCursorFactory.class);
+            assertOpenFailureReleasesAllocations("SELECT k FROM a INTERSECT ALL SELECT k FROM b", IntersectAllRecordCursorFactory.class, 10);
         });
     }
 
@@ -161,7 +163,7 @@ public class SetOperationMemoryTrackerTest extends AbstractCairoTest {
             execute("CREATE TABLE a AS (SELECT cast(x AS varchar) k FROM long_sequence(20))");
             execute("CREATE TABLE b AS (SELECT cast(x AS varchar) k FROM long_sequence(10))");
             drainWalQueue();
-            assertOpenFailureReleasesAllocations("SELECT k FROM a INTERSECT SELECT k FROM b", IntersectRecordCursorFactory.class);
+            assertOpenFailureReleasesAllocations("SELECT k FROM a INTERSECT SELECT k FROM b", IntersectRecordCursorFactory.class, 10);
         });
     }
 
@@ -171,11 +173,20 @@ public class SetOperationMemoryTrackerTest extends AbstractCairoTest {
             execute("CREATE TABLE a AS (SELECT cast(x AS varchar) k FROM long_sequence(20))");
             execute("CREATE TABLE b AS (SELECT cast(x AS varchar) k FROM long_sequence(10))");
             drainWalQueue();
-            assertQuery("SELECT count(*) FROM (SELECT k FROM a INTERSECT SELECT k FROM b)")
-                    .noLeakCheck()
-                    .noRandomAccess()
-                    .expectSize()
-                    .returns("count\n10\n");
+            final String sql = "SELECT count(*) FROM (SELECT k FROM a INTERSECT SELECT k FROM b)";
+            if (isBatchEngine()) {
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .inferRandomAccess()
+                        .sizeMayVary()
+                        .returns("count\n10\n");
+            } else {
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("count\n10\n");
+            }
         });
     }
 
@@ -206,13 +217,18 @@ public class SetOperationMemoryTrackerTest extends AbstractCairoTest {
             try (SqlCompiler compiler = engine.getSqlCompiler();
                  RecordCursorFactory factory = compiler.compile("SELECT k FROM a UNION SELECT k FROM b", sqlExecutionContext).getRecordCursorFactory()) {
                 for (int i = 0; i < 20; i++) {
+                    final MemoryTracker tracker;
                     try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        tracker = sqlExecutionContext.getMemoryTracker();
+                        Assert.assertNotNull(tracker);
                         long rows = 0;
                         while (cursor.hasNext()) {
                             rows++;
                         }
                         Assert.assertEquals(75, rows);
                     }
+                    Assert.assertNull(sqlExecutionContext.getMemoryTracker());
+                    Assert.assertEquals("tracker leak at iteration " + i, 0, tracker.getUsed());
                 }
             }
         });
@@ -224,11 +240,20 @@ public class SetOperationMemoryTrackerTest extends AbstractCairoTest {
         // per-query limit: a large input runs to completion.
         assertMemoryLeak(() -> {
             createLargeTables();
-            assertQuery("SELECT count(*) FROM (SELECT k FROM a UNION ALL SELECT k FROM b)")
-                    .noLeakCheck()
-                    .noRandomAccess()
-                    .expectSize()
-                    .returns("count\n200000\n");
+            final String sql = "SELECT count(*) FROM (SELECT k FROM a UNION ALL SELECT k FROM b)";
+            if (isBatchEngine()) {
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .inferRandomAccess()
+                        .sizeMayVary()
+                        .returns("count\n200000\n");
+            } else {
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("count\n200000\n");
+            }
         });
     }
 
@@ -251,7 +276,7 @@ public class SetOperationMemoryTrackerTest extends AbstractCairoTest {
             execute("CREATE TABLE a AS (SELECT cast(x AS varchar) k FROM long_sequence(20))");
             execute("CREATE TABLE b AS (SELECT cast(x + 10 AS varchar) k FROM long_sequence(10))");
             drainWalQueue();
-            assertOpenFailureReleasesAllocations("SELECT k FROM a UNION SELECT k FROM b", UnionRecordCursorFactory.class);
+            assertOpenFailureReleasesAllocations("SELECT k FROM a UNION SELECT k FROM b", UnionRecordCursorFactory.class, 20);
         });
     }
 
@@ -261,29 +286,68 @@ public class SetOperationMemoryTrackerTest extends AbstractCairoTest {
             execute("CREATE TABLE a AS (SELECT cast(x AS varchar) k FROM long_sequence(10))");
             execute("CREATE TABLE b AS (SELECT cast(x + 5 AS varchar) k FROM long_sequence(10))");
             drainWalQueue();
-            assertQuery("SELECT count(*) FROM (SELECT k FROM a UNION SELECT k FROM b)")
-                    .noLeakCheck()
-                    .noRandomAccess()
-                    .expectSize()
-                    .returns("count\n15\n");
+            final String sql = "SELECT count(*) FROM (SELECT k FROM a UNION SELECT k FROM b)";
+            if (isBatchEngine()) {
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .inferRandomAccess()
+                        .sizeMayVary()
+                        .returns("count\n15\n");
+            } else {
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("count\n15\n");
+            }
         });
     }
 
-    private void assertOpenFailureReleasesAllocations(String sql, Class<?> factoryClass) throws Exception {
+    private void assertOpenFailureReleasesAllocations(String sql, Class<?> factoryClass, long expectedRows) throws Exception {
         // Reuse one factory across opens, each expected to breach during the set-op
-        // cursor's of(). Without freeing the cursor on the failed open, isOpen stays
-        // set, a later open skips reopen() and stops breaching, tripping Assert.fail.
+        // cursor's of() on LEGACY (inflated map capacity) or under a tight per-query
+        // limit on BATCH (where CAIRO_SQL_SMALL_MAP_KEY_CAPACITY does not apply).
+        final boolean isBatch = isBatchEngine();
         assertUsesFactory(sql, factoryClass);
+        if (isBatch) {
+            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 64L);
+        }
         try (SqlCompiler compiler = engine.getSqlCompiler();
              RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
-            for (int i = 0; i < 5; i++) {
-                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                    Assert.fail("expected a per-query memory breach during cursor open at iteration " + i);
-                } catch (CairoException e) {
-                    Assert.assertTrue("expected isOutOfMemory(), got: " + e.getFlyweightMessage(), e.isOutOfMemory());
-                    TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
-                    TestUtils.assertContains(e.getFlyweightMessage(), "workload=QUERY");
+            try {
+                for (int i = 0; i < 5; i++) {
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        if (isBatch) {
+                            while (cursor.hasNext()) {
+                                // BATCH may breach during hash-set execution rather than inside getCursor()
+                            }
+                        }
+                        Assert.fail("expected a per-query memory breach at iteration " + i);
+                    } catch (CairoException e) {
+                        Assert.assertTrue("expected isOutOfMemory(), got: " + e.getFlyweightMessage(), e.isOutOfMemory());
+                        TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
+                        TestUtils.assertContains(e.getFlyweightMessage(), "workload=QUERY");
+                    }
+                    Assert.assertNull(sqlExecutionContext.getMemoryTracker());
                 }
+            } finally {
+                if (isBatch) {
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 128 * 1024L);
+                }
+            }
+            if (isBatch) {
+                final MemoryTracker tracker;
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    tracker = sqlExecutionContext.getMemoryTracker();
+                    Assert.assertNotNull(tracker);
+                    long rows = 0;
+                    while (cursor.hasNext()) {
+                        rows++;
+                    }
+                    Assert.assertEquals(expectedRows, rows);
+                }
+                Assert.assertNull(sqlExecutionContext.getMemoryTracker());
+                Assert.assertEquals(0, tracker.getUsed());
             }
         }
     }
@@ -302,10 +366,15 @@ public class SetOperationMemoryTrackerTest extends AbstractCairoTest {
                 TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
                 TestUtils.assertContains(e.getFlyweightMessage(), "workload=QUERY");
             }
+            Assert.assertNull(sqlExecutionContext.getMemoryTracker());
         }
     }
 
     private void assertUsesFactory(String sql, Class<?> factoryClass) throws Exception {
+        if (isBatchEngine()) {
+            // BATCH compiles to BatchRecordCursorFactory rather than LEGACY's per-operator factories.
+            return;
+        }
         // Pin which set-operation factory the query routes to, so a later routing change
         // cannot silently redirect the breach to a different structure and pass for the
         // wrong reason.

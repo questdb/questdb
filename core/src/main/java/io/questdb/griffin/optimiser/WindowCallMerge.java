@@ -25,10 +25,8 @@
 package io.questdb.griffin.optimiser;
 
 import io.questdb.griffin.plan.logical.AggregatePlan;
-import io.questdb.griffin.plan.logical.BindVariableExpression;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
-import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.ExpressionVisitor;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.ForwardingPlan;
@@ -43,7 +41,6 @@ import io.questdb.griffin.plan.logical.SortPlan;
 import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.griffin.plan.logical.WindowPlan;
 import io.questdb.griffin.plan.logical.WindowSpec;
-import io.questdb.std.Chars;
 import io.questdb.std.IntIntHashMap;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
@@ -137,27 +134,6 @@ final class WindowCallMerge implements OptimiserPass, PlanExpressionVisitor, Exp
         }
     }
 
-    private static int hashCall(FunctionExpression call) {
-        int hash = System.identityHashCode(call.getOverload());
-        hash = 31 * hash + call.getFunctionFlags();
-        hash = 31 * hash + (call.isProjectedOffset() ? 1 : 0);
-        hash = 31 * hash + (call.isSetOperation() ? 1 : 0);
-        for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
-            hash = 31 * hash + hashExpression(call.argumentAt(i));
-        }
-        return hash;
-    }
-
-    private static int hashExpression(BoundExpression expression) {
-        return 31 * expression.getDataType() + switch (expression) {
-            case ColumnExpression column -> 2 * column.getColumnId() + (column.isCast() ? 1 : 0);
-            case ConstantExpression constant -> constant.valueHash();
-            case BindVariableExpression variable -> variable.getName() == null ? 0 : Chars.hashCode(variable.getName());
-            case FunctionExpression call -> hashCall(call);
-            default -> 0;
-        };
-    }
-
     /**
      * Two ordering columns are the same when equal deterministic expressions compute them, as select aliases
      * of one expression do.
@@ -179,13 +155,7 @@ final class WindowCallMerge implements OptimiserPass, PlanExpressionVisitor, Exp
     }
 
     private static boolean isSameSpec(WindowSpec spec, WindowSpec other, LogicalPlan scope) {
-        if (spec.getFramingMode() != other.getFramingMode() || spec.getRowsLo() != other.getRowsLo()
-                || spec.getRowsHi() != other.getRowsHi() || spec.getRowsLoExprTimeUnit() != other.getRowsLoExprTimeUnit()
-                || spec.getRowsHiExprTimeUnit() != other.getRowsHiExprTimeUnit() || spec.getExclusionKind() != other.getExclusionKind()
-                || spec.isIgnoreNulls() != other.isIgnoreNulls() || spec.isSubsampleKeepFlag() != other.isSubsampleKeepFlag()
-                || spec.getPartitionBy().size() != other.getPartitionBy().size()
-                || !spec.getOrderByDirections().equals(other.getOrderByDirections())
-                || !isSameAnchor(spec, other)) {
+        if (!spec.isSameFrame(other) || spec.getPartitionBy().size() != other.getPartitionBy().size() || !isSameAnchor(spec, other)) {
             return false;
         }
         for (int i = 0, n = spec.getPartitionBy().size(); i < n; i++) {
@@ -253,7 +223,7 @@ final class WindowCallMerge implements OptimiserPass, PlanExpressionVisitor, Exp
      * A hash that agrees with {@link LogicalPlans#isSameCall} and {@link #isSameSpec}: calls that merge hash equally.
      */
     private int hashCall(FunctionExpression call, WindowSpec spec, LogicalPlan scope) {
-        int hash = hashCall(call);
+        int hash = LogicalPlans.hashOf(call);
         hash = 31 * hash + spec.getFramingMode();
         hash = 31 * hash + Long.hashCode(spec.getRowsLo());
         hash = 31 * hash + Long.hashCode(spec.getRowsHi());
@@ -263,14 +233,14 @@ final class WindowCallMerge implements OptimiserPass, PlanExpressionVisitor, Exp
         hash = 31 * hash + (spec.isIgnoreNulls() ? 1 : 0);
         hash = 31 * hash + (spec.isSubsampleKeepFlag() ? 1 : 0);
         if (spec.getAnchor() != null) {
-            hash = 31 * hash + hashExpression(spec.getAnchor());
+            hash = 31 * hash + LogicalPlans.hashOf(spec.getAnchor());
         }
         for (int i = 0, n = spec.getOrderByDirections().size(); i < n; i++) {
             hash = 31 * hash + hashColumn(spec.getOrderByColumnIds().getQuick(i), scope);
             hash = 31 * hash + spec.getOrderByDirections().getQuick(i).ordinal();
         }
         for (int i = 0, n = spec.getPartitionBy().size(); i < n; i++) {
-            hash = 31 * hash + hashExpression(spec.getPartitionBy().getQuick(i));
+            hash = 31 * hash + LogicalPlans.hashOf(spec.getPartitionBy().getQuick(i));
         }
         return hash;
     }
@@ -281,7 +251,7 @@ final class WindowCallMerge implements OptimiserPass, PlanExpressionVisitor, Exp
             return tmpColumnMap.valueAt(keyIndex);
         }
         final BoundExpression definition = definitionOf(columnId, scope);
-        final int hash = definition != null && !LogicalPlans.isVolatile(definition) ? hashExpression(definition) : columnId;
+        final int hash = definition != null && !LogicalPlans.isVolatile(definition) ? LogicalPlans.hashOf(definition) : columnId;
         tmpColumnMap.putAt(keyIndex, columnId, hash);
         return hash;
     }

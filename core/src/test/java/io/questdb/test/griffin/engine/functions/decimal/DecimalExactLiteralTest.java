@@ -142,7 +142,6 @@ public class DecimalExactLiteralTest extends AbstractCairoTest {
         assertQuery("SELECT x, x BETWEEN z AND b inside, x BETWEEN w AND b outside FROM d")
                 .ddl(DDL)
                 .expectSize()
-                .onBothEngines()
                 .returns("""
                         x\tinside\toutside
                         0.05\ttrue\tfalse
@@ -163,7 +162,6 @@ public class DecimalExactLiteralTest extends AbstractCairoTest {
                             UNION ALL SELECT NULL::DECIMAL(5,2), 0m::DECIMAL(5,2), 2m::DECIMAL(5,2)
                         )""")
                 .expectSize()
-                .onBothEngines()
                 .returns("r\nfalse\nfalse\ntrue\nfalse\n");
     }
 
@@ -173,9 +171,11 @@ public class DecimalExactLiteralTest extends AbstractCairoTest {
             execute(DDL);
             assertQuery("SELECT x FROM d WHERE x BETWEEN 0.07 AND 0.05")
                     .noLeakCheck()
+                    .withBatchPlanContaining("filter: x BETWEEN DECIMAL(2,2) constant AND DECIMAL(2,2) constant")
                     .assertsPlanContaining("filter: x between 0.05 and 0.07");
             assertQuery("SELECT x FROM d WHERE x BETWEEN z AND b")
                     .noLeakCheck()
+                    .withBatchPlanContaining("filter: x BETWEEN z AND b")
                     .assertsPlanContaining("filter: x between z and b");
             assertBetween("x BETWEEN 0.05 AND w", "x\n0.05\n0.08\n");
         });
@@ -203,7 +203,6 @@ public class DecimalExactLiteralTest extends AbstractCairoTest {
     public void testDeclaredLiteralStaysExact() throws Exception {
         assertQuery("DECLARE @lo := 0.06 - 0.01, @hi := 0.07 SELECT x FROM d WHERE x BETWEEN @lo AND @hi AND x <> @hi")
                 .ddl(DDL)
-                .onBothEngines()
                 .returns("x\n0.05\n0.06\n");
     }
 
@@ -212,7 +211,6 @@ public class DecimalExactLiteralTest extends AbstractCairoTest {
         assertQuery("SELECT i * 0.05 a, f * 0.5 b, 0.05 * 0.07 c, typeof(i * 0.05) t FROM d")
                 .ddl(DDL)
                 .expectSize()
-                .onBothEngines()
                 .returns("""
                         a\tb\tc\tt
                         0.25\t0.025\t0.0035000000000000005\tDOUBLE
@@ -226,7 +224,6 @@ public class DecimalExactLiteralTest extends AbstractCairoTest {
     public void testIntegerBetweenIsUnchanged() throws Exception {
         assertQuery("SELECT i FROM d WHERE i BETWEEN 6 AND 5")
                 .ddl(DDL)
-                .onBothEngines()
                 .returns("i\n5\n6\n");
     }
 
@@ -235,7 +232,6 @@ public class DecimalExactLiteralTest extends AbstractCairoTest {
         assertQuery("SELECT x * 2.5 a, 100.00 * x b, x + 0.5 c, x - 0.005 d, x * -2.5 e FROM d")
                 .ddl(DDL)
                 .expectSize()
-                .onBothEngines()
                 .returns("""
                         a\tb\tc\td\te
                         0.125\t5.00\t0.55\t0.045\t-0.125
@@ -266,10 +262,8 @@ public class DecimalExactLiteralTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE e AS (SELECT 0.10000000000000001m::DECIMAL(20,17) v UNION ALL SELECT 0.1m::DECIMAL(20,17))");
             assertQuery("SELECT v FROM e WHERE v = 0.10000000000000001")
-                    .onBothEngines()
                     .returns("v\n0.10000000000000001\n");
             assertQuery("SELECT v FROM e WHERE v = 0.1")
-                    .onBothEngines()
                     .returns("v\n0.10000000000000000\n");
         });
     }
@@ -277,7 +271,6 @@ public class DecimalExactLiteralTest extends AbstractCairoTest {
     private void assertBetween(String predicate, String expected) throws Exception {
         assertQuery("SELECT x FROM d WHERE " + predicate)
                 .noLeakCheck()
-                .onBothEngines()
                 .returns(expected);
     }
 }

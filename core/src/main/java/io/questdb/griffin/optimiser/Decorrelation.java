@@ -1047,7 +1047,7 @@ final class Decorrelation implements OptimiserPass {
                 project.getExpressions().add(column);
                 projected.addColumnAs(output, i, columnId, output.getColumnName(i), output.isVisible(i), output.getColumnQualifier(i));
             } else {
-                project.getExpressions().add(context.bindCall("cast", position, column, planNodes.types.next().of(outerType, position), output));
+                project.getExpressions().add(context.bindCast(column, outerType, position, output));
                 projected.add(columnId, output.getColumnName(i), outerType, false);
             }
         }

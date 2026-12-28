@@ -32,6 +32,7 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -85,7 +86,7 @@ public class TouchTableFunctionTest extends AbstractCairoTest {
                     setupLazyTestTables(eng, ctx);
 
                     final String[][] parallelOrProjectionCases = {
-                            {"EXPLAIN SELECT touch(SELECT * FROM target)", "6"},
+                            {"EXPLAIN SELECT touch(SELECT * FROM target)", ctx.getQueryEngine() == QueryEngine.BATCH ? "-1" : "6"},
                             {"EXPLAIN SELECT id FROM t WHERE s ~ 'a' AND touch(SELECT * FROM target) IS NOT NULL", "-1"},
                             {"SELECT touch(SELECT * FROM target) FROM empty_t", "0"},
                             {"SELECT touch(SELECT * FROM target) FROM t LIMIT 0", "0"},
@@ -291,7 +292,12 @@ public class TouchTableFunctionTest extends AbstractCairoTest {
                     for (String[] c : cases) {
                         final String explainSql = "EXPLAIN SELECT id FROM inner_t WHERE " + c[0];
                         final String plan = readExplainWithZeroTargetIo(compiler, ctx, eng, tff, explainSql);
-                        TestUtils.assertContains(plan, jitAware(c[1]));
+                        if (ctx.getQueryEngine() == QueryEngine.BATCH) {
+                            TestUtils.assertContains(plan, "touch(");
+                            TestUtils.assertContains(plan, "Subquery #");
+                        } else {
+                            TestUtils.assertContains(plan, jitAware(c[1]));
+                        }
                     }
 
                     // Self-referencing single-table parallel EXPLAIN shape.
@@ -302,8 +308,14 @@ public class TouchTableFunctionTest extends AbstractCairoTest {
                         while (c.hasNext()) {
                             plan.append(c.getRecord().getStrA(0)).append('\n');
                         }
-                        TestUtils.assertContains(plan, "Async Group By workers: 4");
-                        TestUtils.assertContains(plan, "[state-shared]");
+                        if (ctx.getQueryEngine() == QueryEngine.BATCH) {
+                            TestUtils.assertContains(plan, "Group By");
+                            TestUtils.assertContains(plan, "Subquery #");
+                            TestUtils.assertContains(plan, "touch(");
+                        } else {
+                            TestUtils.assertContains(plan, "Async Group By workers: 4");
+                            TestUtils.assertContains(plan, "[state-shared]");
+                        }
                     }
 
                     // 2. Serial EXPLAIN on the same eagerly evaluated subqueries must also skip touching target.
@@ -489,14 +501,24 @@ public class TouchTableFunctionTest extends AbstractCairoTest {
                             {"EXPLAIN SELECT id FROM t WHERE id > 0 AND touch(SELECT * FROM target) IS NOT NULL", "Async JIT Filter workers: 4"},
                     }) {
                         final String plan = readExplainWithZeroTargetIo(compiler, ctx, eng, tff, parallelExplain[0]);
-                        TestUtils.assertContains(plan, jitAware(parallelExplain[1]));
-                        TestUtils.assertContains(plan, "[state-shared]");
+                        if (ctx.getQueryEngine() == QueryEngine.BATCH) {
+                            TestUtils.assertContains(plan, "Table Scan");
+                            TestUtils.assertContains(plan, "touch((subquery #1))");
+                        } else {
+                            TestUtils.assertContains(plan, jitAware(parallelExplain[1]));
+                            TestUtils.assertContains(plan, "[state-shared]");
+                        }
                     }
 
                     // Serial EXPLAIN, empty table, LIMIT 0 / empty slice, unreached CASE, and 0-match WHERE
                     // perform zero opens, zero mmaps, and zero page faults on target.
-                    assertZeroTargetIo(compiler, ctx, eng, tff, "EXPLAIN SELECT touch(SELECT * FROM target)", 6);
-                    assertZeroTargetIo(compiler, ctx, eng, tff, "EXPLAIN SELECT touch(SELECT * FROM target) FROM empty_t", 8);
+                    if (ctx.getQueryEngine() == QueryEngine.BATCH) {
+                        Assert.assertFalse(readExplainWithZeroTargetIo(compiler, ctx, eng, tff, "EXPLAIN SELECT touch(SELECT * FROM target)").isEmpty());
+                        Assert.assertFalse(readExplainWithZeroTargetIo(compiler, ctx, eng, tff, "EXPLAIN SELECT touch(SELECT * FROM target) FROM empty_t").isEmpty());
+                    } else {
+                        assertZeroTargetIo(compiler, ctx, eng, tff, "EXPLAIN SELECT touch(SELECT * FROM target)", 6);
+                        assertZeroTargetIo(compiler, ctx, eng, tff, "EXPLAIN SELECT touch(SELECT * FROM target) FROM empty_t", 8);
+                    }
                     assertZeroTargetIo(compiler, ctx, eng, tff, "SELECT touch(SELECT * FROM target) FROM empty_t", 0);
                     assertZeroTargetIo(compiler, ctx, eng, tff, "SELECT touch(SELECT * FROM target) FROM t LIMIT 0", 0);
                     assertZeroTargetIo(compiler, ctx, eng, tff, "SELECT touch(SELECT * FROM target) FROM t LIMIT 5, 5", 0);
@@ -649,6 +671,61 @@ public class TouchTableFunctionTest extends AbstractCairoTest {
                 cfg,
                 LOG
         );
+    }
+
+    @Test
+    public void testTouchInSubqueryRewindDoesNotRetouch() throws Exception {
+        assertMemoryLeak(() -> {
+            final TargetTrackingFilesFacade tff = new TargetTrackingFilesFacade();
+            final DefaultTestCairoConfiguration cfg = new DefaultTestCairoConfiguration(root) {
+                @Override
+                public FilesFacade getFilesFacade() {
+                    return tff;
+                }
+            };
+            final WorkerPool pool = new WorkerPool(() -> 4);
+            TestUtils.execute(
+                    pool,
+                    (eng, compiler, ctx) -> {
+                        setupLazyTestTables(eng, ctx);
+                        final String sql = "SELECT l.x FROM long_sequence(5) l WHERE l.x <= (SELECT length(touch(SELECT * FROM target)) FROM long_sequence(1))";
+                        try (RecordCursorFactory factory = compiler.compile(sql, ctx).getRecordCursorFactory()) {
+                            eng.releaseAllReaders();
+                            tff.reset();
+                            final long bh0 = AsyncFilterAtom.PRE_TOUCH_BLACK_HOLE.sum();
+                            try (RecordCursor c = factory.getCursor(ctx)) {
+                                final Record rec = c.getRecord();
+                                long rows = 0;
+                                while (c.hasNext()) {
+                                    rows++;
+                                    Assert.assertEquals(rows, rec.getLong(0));
+                                }
+                                Assert.assertEquals(5L, rows);
+                                Assert.assertTrue(tff.targetOpenRO.get() > 0);
+                                Assert.assertTrue(tff.targetMmap.get() > 0);
+                                Assert.assertTrue(AsyncFilterAtom.PRE_TOUCH_BLACK_HOLE.sum() - bh0 > 0L);
+
+                                // Rewinding the outer cursor must propagate rewind into the nested subquery context
+                                // so touch() reuses its cached summary without re-opening or re-reading target.
+                                tff.reset();
+                                final long bhPass2 = AsyncFilterAtom.PRE_TOUCH_BLACK_HOLE.sum();
+                                c.toTop();
+                                long pass2Rows = 0;
+                                while (c.hasNext()) {
+                                    pass2Rows++;
+                                    Assert.assertEquals(pass2Rows, rec.getLong(0));
+                                }
+                                Assert.assertEquals(5L, pass2Rows);
+                                Assert.assertEquals(0, tff.targetOpenRO.get());
+                                Assert.assertEquals(0, tff.targetMmap.get());
+                                Assert.assertEquals(0L, AsyncFilterAtom.PRE_TOUCH_BLACK_HOLE.sum() - bhPass2);
+                            }
+                        }
+                    },
+                    cfg,
+                    LOG
+            );
+        });
     }
 
     @Test
@@ -809,6 +886,7 @@ public class TouchTableFunctionTest extends AbstractCairoTest {
                                 .withContext(ctx)
                                 .noLeakCheck()
                                 .expectSize()
+                                .withBatchPlanContaining("Group By", "keys: [length_bytes(touch((subquery #1))) AS len]")
                                 .withPlanContaining("Async Group By workers: 4")
                                 .returns("len\tcount\n" + initialLenU + "\t" + rows + "\n");
 
@@ -817,6 +895,7 @@ public class TouchTableFunctionTest extends AbstractCairoTest {
                                 .withContext(ctx)
                                 .noLeakCheck()
                                 .expectSize()
+                                .withBatchPlanContaining("Group By", "keys: [coalesce(touch((subquery #1)), '') AS k]")
                                 .withPlanContaining("Async Group By workers: 4")
                                 .returns("k\tcount\n" + initialTouchT + "\t" + rows + "\n");
 
@@ -825,6 +904,7 @@ public class TouchTableFunctionTest extends AbstractCairoTest {
                                 .withContext(ctx)
                                 .noLeakCheck()
                                 .expectSize()
+                                .withBatchPlanContaining("Group By", "keys: [id % 8 AS grp, coalesce(touch((subquery #1)), '') AS k]")
                                 .withPlanContaining("Async Group By workers: 4")
                                 .returns(expectedOrdered.toString());
                     }
@@ -961,7 +1041,12 @@ public class TouchTableFunctionTest extends AbstractCairoTest {
                     final String parallelSql = "SELECT count() FROM t WHERE s ~ 'a' AND touch(SELECT * FROM target) = '" + initialTouch + "'";
                     final String explainParallelSql = "EXPLAIN " + parallelSql;
                     final String plan = readExplainWithZeroTargetIo(compiler, ctx, eng, tff, explainParallelSql);
-                    TestUtils.assertContains(plan, "[state-shared]");
+                    if (ctx.getQueryEngine() == QueryEngine.BATCH) {
+                        TestUtils.assertContains(plan, "Table Scan");
+                        TestUtils.assertContains(plan, "touch((subquery #1))");
+                    } else {
+                        TestUtils.assertContains(plan, "[state-shared]");
+                    }
 
                     try (RecordCursorFactory factory = compiler.compile(parallelSql, ctx).getRecordCursorFactory()) {
                         try (RecordCursor c = factory.getCursor(ctx)) {
@@ -984,9 +1069,13 @@ public class TouchTableFunctionTest extends AbstractCairoTest {
                             Assert.assertFalse(c.hasNext());
                         }
 
-                        // Altering target invalidates the cached parallel plan cleanly during offerStateTo().
+                        // Altering target invalidates the cached parallel plan cleanly (during offerStateTo() on LEGACY,
+                        // or on first batch evaluation on BATCH where touch() stays lazy until rows are read).
                         eng.execute("ALTER TABLE target ADD COLUMN extra INT", ctx);
-                        try (RecordCursor ignored = factory.getCursor(ctx)) {
+                        try (RecordCursor c = factory.getCursor(ctx)) {
+                            while (c.hasNext()) {
+                                c.getRecord().getLong(0);
+                            }
                             Assert.fail("expected TableReferenceOutOfDateException after ALTER TABLE target");
                         } catch (TableReferenceOutOfDateException expected) {
                             TestUtils.assertContains(expected.getFlyweightMessage(), "target");
@@ -1138,23 +1227,26 @@ public class TouchTableFunctionTest extends AbstractCairoTest {
                     "x > length(touch(SELECT * FROM touch_src))",
                     "x > length(touch(SELECT * FROM touch_src WHERE ts >= (SELECT min(ts) FROM touch_src)))"
             };
-            for (String filter : filters) {
-                TestWorkerCloneFunctionFactory.arm(threshold);
-                try {
-                    assertQuery("SELECT count(*) FROM touch_rows WHERE test_worker_clone(" + filter + ", x::DOUBLE)")
-                            .withEngine(engine)
-                            .withContext(ctx)
-                            .noLeakCheck()
-                            .noRandomAccess()
-                            .expectSize()
-                            .withPlanContaining("Async Filter workers: 4")
-                            .returns("count\n" + (10_000 - threshold) + "\n");
-                    Assert.assertTrue(TestWorkerCloneFunctionFactory.workerEvaluations() > 0);
-                    Assert.assertEquals(0, TestWorkerCloneFunctionFactory.mismatches());
-                } finally {
-                    TestWorkerCloneFunctionFactory.disarm();
+            // Tests legacy AsyncFilterAtom per-worker cloning of test_worker_clone().
+            withQueryEngine(QueryEngine.LEGACY, ctx, () -> {
+                for (String filter : filters) {
+                    TestWorkerCloneFunctionFactory.arm(threshold);
+                    try {
+                        assertQuery("SELECT count(*) FROM touch_rows WHERE test_worker_clone(" + filter + ", x::DOUBLE)")
+                                .withEngine(engine)
+                                .withContext(ctx)
+                                .noLeakCheck()
+                                .noRandomAccess()
+                                .expectSize()
+                                .withPlanContaining("Async Filter workers: 4")
+                                .returns("count\n" + (10_000 - threshold) + "\n");
+                        Assert.assertTrue(TestWorkerCloneFunctionFactory.workerEvaluations() > 0);
+                        Assert.assertEquals(0, TestWorkerCloneFunctionFactory.mismatches());
+                    } finally {
+                        TestWorkerCloneFunctionFactory.disarm();
+                    }
                 }
-            }
+            });
         });
     }
 
@@ -1181,7 +1273,7 @@ public class TouchTableFunctionTest extends AbstractCairoTest {
                 }
                 TestFaultFunctionFactory.disarm();
                 try (RecordCursorFactory factory = compiled) {
-                    Assert.assertEquals("owner plus four worker clones", 5, failures);
+                    Assert.assertEquals("owner plus four worker clones", ctx.getQueryEngine() == QueryEngine.BATCH ? 1 : 5, failures);
                     TestFaultFunctionFactory.armToFailAfter(5_000);
                     try (RecordCursor cursor = factory.getCursor(ctx)) {
                         cursor.hasNext();

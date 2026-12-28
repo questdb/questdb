@@ -33,9 +33,11 @@
 //! raises it.
 
 use crate::allocator::{AcVec, QdbAllocator};
+use crate::kernel::boundary::assert_layout;
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::arena::Arena;
 use crate::kernel::expr::types::SqlType;
+use crate::kernel::lists::{Excess, Renew};
 use std::alloc::AllocError;
 use std::collections::TryReserveError;
 use std::mem::size_of;
@@ -115,6 +117,9 @@ pub enum ErrorKind {
     BarLimit = 35,
     /// The field of a SPLIT_PART is 0, at the position `a` of the query.
     ZeroField = 36,
+    /// UNNEST of a JSON array whose element `b` has a value of more than `a` bytes in the
+    /// column that the data names, UTF-8.
+    JsonValueSize = 37,
     /// The data, a text of the type `a`, is no IPv4 address.
     InvalidIpv4 = 48,
     /// The data, a text of the type `a` at the position `c`, is no IPv4 network.
@@ -233,6 +238,23 @@ pub struct CellError {
     pub e: i64,
 }
 
+// NativeExpressions.java writes or reads it at these places.
+assert_layout!(
+    CellError,
+    64,
+    row = 0,
+    root = 4,
+    kind = 6,
+    position = 8,
+    data_size = 12,
+    data = 16,
+    a = 24,
+    b = 32,
+    c = 40,
+    d = 48,
+    e = 56
+);
+
 /// The size Java reads for each [`CellError`].
 pub const CELL_ERROR_SIZE: usize = size_of::<CellError>();
 /// The alignment of the data of a record: that of the INTs of a shape.
@@ -242,7 +264,13 @@ impl CellError {
     /// Whether the error is not that of a value, which only a reader of the cell
     /// raises: the batch then ends before its row.
     pub fn ends_batch(&self) -> bool {
-        self.kind == ErrorKind::DivisionByZero as u16 || self.kind == ErrorKind::Server as u16
+        [
+            ErrorKind::DivisionByZero,
+            ErrorKind::RegexSteps,
+            ErrorKind::Server,
+        ]
+        .iter()
+        .any(|&kind| self.kind == kind as u16)
     }
 
     /// The bytes that the error tells besides its arguments.
@@ -267,6 +295,9 @@ pub struct CellErrorsDesc {
     pub count: u64,
 }
 
+// NativeExpressions.java writes or reads it at these places.
+assert_layout!(CellErrorsDesc, 16, records = 0, count = 8);
+
 /// The errors of the cells of a column, or of the outputs of an evaluation, with
 /// the data they point at.
 #[repr(C)]
@@ -275,6 +306,14 @@ pub struct CellErrors {
     desc: CellErrorsDesc,
     records: AcVec<CellError>,
     data: Arena,
+}
+
+impl Renew for CellErrors {
+    fn renew(&mut self, excess: &mut Excess) {
+        self.records.renew(excess);
+        self.data.renew(excess);
+        self.describe();
+    }
 }
 
 impl CellErrors {
@@ -471,14 +510,23 @@ pub struct Failures {
     is_dirty: bool,
     root: u16,
     root_start: usize,
-    /// The end of the records of the root, once they are sorted.
-    root_end: usize,
     /// Failures of rows before their root evaluates, by root.
     held: AcVec<CellError>,
     /// The data of records that no other memory holds.
     data: Arena,
     /// See [`Failures::locate`].
     position: i32,
+}
+
+impl Renew for Failures {
+    fn renew(&mut self, excess: &mut Excess) {
+        self.records.renew(excess);
+        self.failed.renew(excess);
+        self.held.renew(excess);
+        self.data.renew(excess);
+        (self.is_dirty, self.position) = (false, 0);
+        (self.root, self.root_start) = (0, 0);
+    }
 }
 
 impl Failures {
@@ -490,7 +538,6 @@ impl Failures {
             is_dirty: false,
             root: 0,
             root_start: 0,
-            root_end: usize::MAX,
             data: Arena::new(allocator),
             position: 0,
         }
@@ -502,7 +549,6 @@ impl Failures {
         self.records.clear();
         self.held.clear();
         self.root_start = 0;
-        self.root_end = usize::MAX;
     }
 
     /// Where the data of a record lies that no other memory holds, as long as the
@@ -519,7 +565,6 @@ impl Failures {
         }
         self.root = root;
         self.root_start = self.records.len();
-        self.root_end = usize::MAX;
         let from = self.held.partition_point(|record| record.root < root);
         for at in from..self.held.len() {
             let record = self.held[at];
@@ -535,29 +580,16 @@ impl Failures {
     /// start.
     pub fn hold(&mut self) {
         if !self.records.is_empty() {
-            self.sort();
+            self.records
+                .sort_unstable_by_key(|record| (record.root, record.row));
             std::mem::swap(&mut self.records, &mut self.held);
             self.records.clear();
         }
     }
 
-    /// Orders the records by root, and within a root by row, after roots that
-    /// evaluated in turns.
-    pub fn sort(&mut self) {
-        self.records
-            .sort_unstable_by_key(|record| (record.root, record.row));
-    }
-
-    /// Goes back to the root `root`, which evaluated, for its sorted records.
-    pub fn reenter_root(&mut self, root: u16) {
-        self.root = root;
-        self.root_start = self.records.partition_point(|record| record.root < root);
-        self.root_end = self.records.partition_point(|record| record.root <= root);
-    }
-
     /// Whether a row of the current root failed.
     pub fn has_root_failures(&self) -> bool {
-        self.records.len().min(self.root_end) > self.root_start
+        self.records.len() > self.root_start
     }
 
     /// Whether `row` of the current root failed.
@@ -583,6 +615,11 @@ impl Failures {
         self.position = position;
     }
 
+    /// Where the query has the expression that is being computed.
+    pub fn position(&self) -> i32 {
+        self.position
+    }
+
     /// Records the failure `record` holds as that of `row`, as
     /// [`Failures::fail`] does: that of a cell which the row reads, say.
     pub fn repeat(&mut self, row: usize, record: CellError) -> KernelResult<()> {
@@ -603,11 +640,7 @@ impl Failures {
 
     /// The rows of the current root that failed, ascending.
     pub fn root_rows(&mut self) -> impl Iterator<Item = usize> + '_ {
-        let end = self.root_end.min(self.records.len());
-        let records = self
-            .records
-            .get_mut(self.root_start..end)
-            .unwrap_or_default();
+        let records = self.records.get_mut(self.root_start..).unwrap_or_default();
         // A row fails at most once, see `fail`. Kernels record in row order, but one instruction after
         // another, so the rows of a root need sorting; they are distinct, so
         // an unstable sort, which allocates nothing, keeps their order.

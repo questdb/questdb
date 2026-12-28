@@ -188,12 +188,14 @@ public abstract class AbstractPartitionFrameCursorFactory implements PartitionFr
     public void setSnapshotColumns(IntList columnIndexes, boolean canSharePartitions) {
         this.snapshotColumns = columnIndexes;
         this.canSharePartitions = canSharePartitions;
-        snapshotRequired = true;
+        if (canSharePartitions) {
+            snapshotRequired = true;
+        }
     }
 
     public void setSnapshot(Snapshot snapshot) {
         this.snapshot = snapshot;
-        if (snapshotColumns != null) {
+        if (canSharePartitions && snapshotColumns != null) {
             snapshot.addColumns(snapshotColumns, isIntervalScan() ? table.getTimestampIndex() : -1);
         }
     }

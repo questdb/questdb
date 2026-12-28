@@ -31,6 +31,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TickCalendarServiceFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.model.ComparedInstant;
 import io.questdb.griffin.model.IntervalSearch;
@@ -243,6 +244,51 @@ public class NativeTimeExpressionTest extends AbstractCairoTest {
         }
         projections.add("datediff('d', NULL, t), datediff('d', t, NULL::TIMESTAMP), datediff('M', t, '2024-02-29T23:59:59.999999Z'::TIMESTAMP)");
         compareAll(projections);
+    }
+
+    /**
+     * LEGACY reads a DATE as microseconds before it reads those as nanoseconds: one so far from 1970 that its
+     * microseconds need more than 64 bits becomes another instant, which wins or fails under a number that is not the
+     * date's. The batch engine reads a DATE as nanoseconds at once, and fails with the date that has none.
+     */
+    @Test
+    public void testExtremesOfDatesOutOfRange() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE dates (d DATE, n TIMESTAMP_NS)");
+            // 2^63 - 1 ms are -1000 us in 64 bits, and the second date has microseconds but no nanoseconds
+            execute("INSERT INTO dates VALUES (9_223_372_036_854_775_807::DATE, 0::TIMESTAMP_NS)");
+            final QueryEngine previous = sqlExecutionContext.getQueryEngine();
+            try {
+                for (String projection : new String[]{"least(d, n)", "least(n, d)"}) {
+                    sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                    assertQuery("SELECT " + projection + " x FROM dates").noLeakCheck().expectSize().returns("x\n1969-12-31T23:59:59.999000000Z\n");
+                    sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+                    assertQuery("SELECT " + projection + " x FROM dates").noLeakCheck().fails(-1, "inconvertible value: 9223372036854775807 [DATE -> TIMESTAMP_NS]");
+                }
+                execute("TRUNCATE TABLE dates");
+                execute("INSERT INTO dates VALUES (10_000_000_000_000::DATE, 0::TIMESTAMP_NS)");
+                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                assertQuery("SELECT greatest(d, n) FROM dates").noLeakCheck().fails(-1, "inconvertible value: 10000000000000000 [TIMESTAMP -> TIMESTAMP_NS]");
+                sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+                assertQuery("SELECT greatest(d, n) FROM dates").noLeakCheck().fails(-1, "inconvertible value: 10000000000000 [DATE -> TIMESTAMP_NS]");
+                // the greatest and the least dates that nanoseconds reach
+                execute("TRUNCATE TABLE dates");
+                execute("INSERT INTO dates VALUES (9_223_372_036_854::DATE, 0::TIMESTAMP_NS), ((-9_223_372_036_854)::DATE, 0::TIMESTAMP_NS), (NULL, 0::TIMESTAMP_NS), (NULL, NULL)");
+                final String expectedExtremes = """
+                        g\tl
+                        2262-04-11T23:47:16.854000000Z\t1970-01-01T00:00:00.000000000Z
+                        1970-01-01T00:00:00.000000000Z\t1677-09-21T00:12:43.146000000Z
+                        1970-01-01T00:00:00.000000000Z\t1970-01-01T00:00:00.000000000Z
+                        \t
+                        """;
+                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                assertQuery("SELECT greatest(d, n) g, least(n, d) l FROM dates").noLeakCheck().expectSize().returns(expectedExtremes);
+                sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+                assertQuery("SELECT greatest(d, n) g, least(n, d) l FROM dates").noLeakCheck().noRandomAccess().sizeMayVary().returns(expectedExtremes);
+            } finally {
+                sqlExecutionContext.setQueryEngine(previous);
+            }
+        });
     }
 
     @Test

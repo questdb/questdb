@@ -25,7 +25,7 @@
 //! SIMD tiers of the compute kernels.
 //!
 //! The per-row stages of the kernels (hashing a chunk of keys, comparing a
-//! key with a slot's tuples, turning a row mask into row indexes) run on
+//! key with those of a cache line, turning a row mask into row indexes) run on
 //! vector registers. QuestDB ships for AArch64 and x86-64 only and builds
 //! without `target-cpu`, so the tiers are:
 //!
@@ -34,7 +34,7 @@
 //!   baseline of x86-64; the higher tiers run where the CPU has them.
 //!
 //! [`Isa::detect`] picks the best tier once, when a kernel object is created,
-//! and the object keeps it: every lane and every probe of one key set runs
+//! and the object keeps it: every lane and every probe of one join runs
 //! the same code. There is no portable scalar tier. A scalar implementation
 //! exists in tests only, as the oracle that every tier must match bit for
 //! bit.
@@ -53,17 +53,18 @@
 //!
 //! # Row masks
 //!
-//! The stages exchange a chunk's rows as a [`RowMask`], bit `i` for chunk row
-//! `i`, rather than as index lists: filters then cost a bit operation per
-//! row, and only the last stage turns the mask into row indexes, with
-//! [`Simd::compress`].
+//! The stages exchange 64 rows as the bits of a word rather than as index lists: filters
+//! then cost a bit operation per row, and only the last stage turns the words into row
+//! indexes, see [`RowList`].
 
 #[cfg(target_arch = "x86_64")]
 mod avx2;
 #[cfg(target_arch = "x86_64")]
 mod avx512;
+mod bytes;
 #[cfg(target_arch = "aarch64")]
 mod neon;
+mod row_list;
 #[cfg(test)]
 mod scalar;
 #[cfg(target_arch = "x86_64")]
@@ -79,19 +80,27 @@ compile_error!("the compute kernels support x86-64 and AArch64 only");
 #[cfg(target_endian = "big")]
 compile_error!("the compute kernels support little-endian targets only");
 
+pub use bytes::{has_any, Bytes};
+#[cfg(target_arch = "aarch64")]
+pub use neon::hash_lanes;
+pub use row_list::{first_rows, RowList, WORD};
+
 use crate::kernel::error::{KernelError, KernelResult};
-use std::simd::u8x16;
+use std::hint::select_unpredictable;
+use std::ops::Sub;
+use std::simd::cmp::SimdPartialEq;
+use std::simd::num::SimdFloat;
+use std::simd::{
+    f32x16, f64x8, i16x32, i32x16, i64x8, mask32x16, mask64x8, u16x32, u32x16, u64x8, u8x16, u8x32,
+    u8x64, Mask, MaskElement, Select, Simd as StdSimd,
+};
+#[cfg(target_arch = "x86_64")]
+use std::sync::OnceLock;
 
 /// Rows per stage of the staged kernels. Big enough to keep many cache
 /// misses in flight, small enough that the stage arrays stay in L1 and on
 /// the stack.
 pub const CHUNK: usize = 256;
-
-/// Words in a [`RowMask`].
-pub const MASK_WORDS: usize = CHUNK / 64;
-
-/// One bit per row of a chunk: bit `i % 64` of word `i / 64` is row `i`.
-pub type RowMask = [u64; MASK_WORDS];
 
 /// A chunk of word keys: keys of 1, 2, 4 or 8 bytes, read as little-endian
 /// signed integers and sign-extended to 64 bits.
@@ -155,6 +164,12 @@ impl KeyRange {
         self.min > self.max
     }
 
+    /// How far the ends of a range that is not empty lie apart.
+    #[inline(always)]
+    pub fn distance(&self) -> u64 {
+        self.max.wrapping_sub(self.min) as u64
+    }
+
     pub fn merge(self, other: Self) -> Self {
         Self {
             min: self.min.min(other.min),
@@ -164,50 +179,33 @@ impl KeyRange {
     }
 }
 
-/// Bytes of zeros after the last tuple of a fixed-width sub-table, so that a
-/// tuple compare may load a whole window ([`Simd::U64_WINDOW`]) at any
-/// tuple.
-pub const TUPLE_PADDING: usize = 32;
-
-/// The scan of [`Simd::find_u64`] over tuples of `$width` bytes, `$window`
-/// bytes of them per step, in which method `$first` finds the first match.
-/// The padding after the last tuple keeps every window inside `$tuples`. A
-/// macro, as a function would take `$first` as a closure: see the module
-/// documentation.
-macro_rules! find_tuple {
-    ($simd:ident.$first:ident($key:ident), $width:literal, $window:expr, $tuples:ident[$begin:ident..$end:ident]) => {{
-        let step = $window / $width;
-        let mut at = $begin;
-        while at < $end {
-            let Some(window) = $tuples
-                .get(at * $width..)
-                .and_then(|rest| rest.first_chunk::<TUPLE_PADDING>())
-            else {
-                break;
-            };
-            let position = $simd.$first(window, $key);
-            if position < step {
-                // A first match past `end` is another slot's: no tuple of the
-                // range matched.
-                return (at + position).min($end);
-            }
-            at += step;
-        }
-        $end
-    }};
-}
-
 /// The vector primitives of one tier. Every method is `#[inline(always)]`
 /// in every implementation, so that it compiles with the target features of
 /// the [`dispatch`] function it inlines into.
-pub trait Simd: Copy {
-    /// Bytes [`Self::first_u64`] compares, and [`Self::contains_u64`] and
-    /// [`Self::find_u64`] per step, from the slot's first tuple on: the probe
-    /// prefetches the last of them too. At most [`TUPLE_PADDING`].
-    const U64_WINDOW: usize;
+pub trait Simd: Bytes {
+    /// The bytes that all vector registers hold together.
+    const REGISTER_BYTES: usize;
 
-    /// Bytes [`Self::first_u32`] compares. At most [`TUPLE_PADDING`].
-    const U32_WINDOW: usize;
+    /// Whether the tier multiplies and adds in one instruction.
+    const HAS_FMA: bool;
+
+    /// Whether the tier compares lanes of 64 bits in one instruction. What takes its place on
+    /// SSE2 needs more instructions than the general registers do.
+    const COMPARES_WORDS: bool;
+
+    /// Whether the tier has an instruction that orders vectors of 64-bit integers,
+    /// which SSE2 lacks.
+    const HAS_I64_ORDER: bool;
+
+    /// Whether the tier has an instruction for [`Simd::shuffle`], which SSE2 lacks.
+    const HAS_SHUFFLE: bool;
+
+    /// Whether counting finite float lanes directly is cheaper than counting non-finite ones.
+    const COUNTS_FINITE: bool = false;
+
+    /// Whether the tier converts 64-bit integer vectors to and from `f64` in one instruction
+    /// (AArch64 NEON `scvtf`/`fcvtzs`, x86-64 AVX-512DQ `vcvtqq2pd`/`vcvttpd2qq`).
+    const HAS_LONG_CONVERSIONS: bool = cfg!(target_arch = "aarch64");
 
     /// Sets `hashes[i]` to the word hash ([`crate::kernel::hash`]) of
     /// `words[i]` for every `i < len`. The lanes after `len`, up to the next
@@ -219,55 +217,252 @@ pub trait Simd: Copy {
     /// max.
     fn fold_range(self, words: &Words, len: usize, sentinel: i64, range: &mut KeyRange);
 
-    /// The position of the first tuple that equals `key` among the 8-byte
-    /// tuples in the first [`Self::U64_WINDOW`] bytes of `window`, or at least
-    /// their number when none does.
-    fn first_u64(self, window: &[u8; TUPLE_PADDING], key: u64) -> usize;
+    /// The number beside `word` in `line`, one cache line of a
+    /// [`crate::kernel::key_map`]: 5 words and 6 numbers, the last of them 0. Returns 0
+    /// when no word equals, and the number of any that does when several do.
+    fn number_of_u64(self, line: &[u32; 16], word: u64) -> u32;
 
-    /// [`Self::first_u64`] for 4-byte tuples in [`Self::U32_WINDOW`] bytes.
-    fn first_u32(self, window: &[u8; TUPLE_PADDING], key: u32) -> usize;
+    /// [`Self::number_of_u64`] for a line of 4-byte words: 7 of them, 4 unused bytes and
+    /// 8 numbers.
+    fn number_of_u32(self, line: &[u32; 16], word: u32) -> u32;
 
-    /// Whether one of tuples `begin..end` of `tuples` equals `key`: whether
-    /// [`Self::find_u64`] finds one. A tier that tells it for less overrides
-    /// it.
-    #[inline(always)]
-    fn contains_u64(self, tuples: &[u8], begin: usize, end: usize, key: u64) -> bool {
-        self.find_u64(tuples, begin, end, key) < end
-    }
-
-    /// [`Self::contains_u64`] for 4-byte keys.
-    #[inline(always)]
-    fn contains_u32(self, tuples: &[u8], begin: usize, end: usize, key: u32) -> bool {
-        self.find_u32(tuples, begin, end, key) < end
-    }
-
-    /// The index of the first of tuples `begin..end` of `tuples`, 8-byte
-    /// keys back to back followed by [`TUPLE_PADDING`] bytes, that equals
-    /// `key`, or `end` when none does. Compares [`Self::U64_WINDOW`] bytes
-    /// of tuples per step, from tuple `begin` on, and stops at the first
-    /// match. Returns `end` for an empty range (`begin >= end`) and for a
-    /// range outside `tuples`.
-    #[inline(always)]
-    fn find_u64(self, tuples: &[u8], begin: usize, end: usize, key: u64) -> usize {
-        find_tuple!(self.first_u64(key), 8, Self::U64_WINDOW, tuples[begin..end])
-    }
-
-    /// [`Self::find_u64`] for 4-byte keys.
-    #[inline(always)]
-    fn find_u32(self, tuples: &[u8], begin: usize, end: usize, key: u32) -> usize {
-        find_tuple!(self.first_u32(key), 4, Self::U32_WINDOW, tuples[begin..end])
-    }
+    /// [`Self::number_of_u64`] for a line of 16-byte keys: 3 of them and 4 numbers.
+    fn number_of_pair(self, line: &[u32; 16], pair: [u64; 2]) -> u32;
 
     /// The bytes of `table` that the lanes of `indexes` name: each lane below 16
     /// names one, and a lane of 128 or more becomes 0.
     fn shuffle(self, table: u8x16, indexes: u8x16) -> u8x16;
 
-    /// Writes `base + i` for every set bit `i` of `mask`, in ascending order,
-    /// to `out` from index `written` on, and returns `written` plus the
-    /// number of indexes it wrote. Entries of `out` after the returned index
-    /// may change. `out` must have room for every index: at most `written`
-    /// set bits precede row `base` in the caller's output.
-    fn compress(self, mask: &RowMask, base: usize, out: &mut [i32], written: usize) -> usize;
+    /// [`Simd::shuffle`] in each of the 4 lanes of 16 bytes.
+    #[inline(always)]
+    fn shuffle_lanes(self, tables: u8x64, indexes: u8x64) -> u8x64 {
+        let mut shuffled = [0; 64];
+        let (tables, indexes) = (tables.to_array(), indexes.to_array());
+        let lanes = shuffled.as_chunks_mut::<16>().0.iter_mut();
+        let sources = tables.as_chunks().0.iter().zip(indexes.as_chunks().0);
+        for (lane, (table, indexes)) in lanes.zip(sources) {
+            let bytes = self.shuffle(u8x16::from_array(*table), u8x16::from_array(*indexes));
+            *lane = bytes.to_array();
+        }
+        u8x64::from_array(shuffled)
+    }
+
+    /// Writes 8 words to `out`: that of each set bit of `mask` is the next of `values`, and the
+    /// others are those of `null`, which repeats. Returns the values behind those taken.
+    ///
+    /// `values` may be the last of the rows that `out` goes over: no value then lies before its row,
+    /// and none is overwritten before it is read.
+    ///
+    /// # Safety
+    /// 8 words at `values` are readable and 8 at `out` writable.
+    #[inline(always)]
+    unsafe fn expand_u64(
+        self,
+        values: *const u64,
+        mask: u8,
+        null: [u64; 2],
+        out: *mut u64,
+    ) -> *const u64 {
+        // SAFETY: forwarded to the caller.
+        unsafe { expand_each(values, mask, null, out) }
+    }
+
+    /// [`Simd::expand_u64`] for words of 4 bytes.
+    ///
+    /// # Safety
+    /// As for [`Simd::expand_u64`].
+    #[inline(always)]
+    unsafe fn expand_u32(
+        self,
+        values: *const u32,
+        mask: u8,
+        null: u32,
+        out: *mut u32,
+    ) -> *const u32 {
+        // SAFETY: forwarded to the caller.
+        unsafe { expand_each(values, mask, [null], out) }
+    }
+
+    /// Adds the sum of each two neighbours of `values` to a lane of `sums`.
+    fn add_pairs(self, sums: i32x16, values: i16x32) -> i32x16;
+
+    /// The lanes that are infinite or NaN: 0 times such a value is NaN. A tier that tells it
+    /// for less overrides it.
+    #[inline(always)]
+    fn is_nonfinite_f32(self, values: f32x16) -> mask32x16 {
+        let zeros = values * f32x16::splat(0.0);
+        zeros.simd_ne(zeros)
+    }
+
+    /// [`Self::is_nonfinite_f32`] for DOUBLE values.
+    #[inline(always)]
+    fn is_nonfinite_f64(self, values: f64x8) -> mask64x8 {
+        let zeros = values * f64x8::splat(0.0);
+        zeros.simd_ne(zeros)
+    }
+
+    /// The lanes that are finite (neither infinite nor NaN).
+    #[inline(always)]
+    fn is_finite_f32(self, values: f32x16) -> mask32x16 {
+        !self.is_nonfinite_f32(values)
+    }
+
+    /// [`Self::is_finite_f32`] for DOUBLE values.
+    #[inline(always)]
+    fn is_finite_f64(self, values: f64x8) -> mask64x8 {
+        !self.is_nonfinite_f64(values)
+    }
+
+    /// Java's `(double) long` of each lane, using native vector instructions where available.
+    #[inline(always)]
+    fn i64_to_f64(self, values: i64x8) -> f64x8 {
+        crate::kernel::expr::ops::cast::l2d(values)
+    }
+
+    /// Java's `(long) double` of each non-NaN lane, saturating outside `[i64::MIN, i64::MAX]`.
+    ///
+    /// NaN lanes produce an unspecified (always valid, UB-free) integer: `i64::MIN` on AVX-512,
+    /// `0` on AArch64 NEON and Scalar, and `cast::d2l` bits on SSE2/AVX2. Callers must mask NaN
+    /// lanes separately.
+    #[inline(always)]
+    fn f64_to_i64_sat(self, values: f64x8) -> i64x8 {
+        if cfg!(target_arch = "aarch64") {
+            return values.cast();
+        }
+        let (min, max) = (f64x8::splat(i64::MIN as f64), f64x8::splat(i64::MAX as f64));
+        let clamped = values.simd_clamp(min, max);
+        // 2^63 wraps to the smallest long; adding -1 restores i64::MAX
+        crate::kernel::expr::ops::cast::d2l(clamped) + clamped.simd_eq(max).to_simd()
+    }
+
+    /// Adds 1 to each lane of `counts` where `mask` holds.
+    #[inline(always)]
+    fn add_mask<M: MaskElement, const N: usize>(
+        self,
+        counts: StdSimd<M, N>,
+        mask: Mask<M, N>,
+    ) -> StdSimd<M, N>
+    where
+        StdSimd<M, N>: Sub<Output = StdSimd<M, N>>,
+    {
+        counts - mask.to_simd()
+    }
+
+    /// Adds `values` to `acc` only in lanes where `mask` holds, preserving `acc` (including
+    /// `-0.0`) in all other lanes.
+    #[inline(always)]
+    fn mask_add_f64(self, acc: f64x8, mask: mask64x8, values: f64x8) -> f64x8 {
+        acc + mask.select(values, f64x8::splat(-0.0))
+    }
+
+    /// [`Self::mask_add_f64`] for FLOAT values.
+    #[inline(always)]
+    fn mask_add_f32(self, acc: f32x16, mask: mask32x16, values: f32x16) -> f32x16 {
+        acc + mask.select(values, f32x16::splat(-0.0))
+    }
+
+    /// Bitmask of finite (non-NULL) FLOAT values among `values[0..64]`.
+    #[inline(always)]
+    fn non_null_mask_f32_64(self, values: &[f32; 64]) -> u64 {
+        let mut mask = 0u64;
+        for (i, chunk) in values.as_chunks::<16>().0.iter().enumerate() {
+            let finite = self.is_finite_f32(f32x16::from_array(*chunk)).to_bitmask();
+            mask |= finite << (i * 16);
+        }
+        mask
+    }
+
+    /// Bitmask of finite (non-NULL) DOUBLE values among `values[0..64]`.
+    #[inline(always)]
+    fn non_null_mask_f64_64(self, values: &[f64; 64]) -> u64 {
+        let mut mask = 0u64;
+        for (i, chunk) in values.as_chunks::<8>().0.iter().enumerate() {
+            let finite = self.is_finite_f64(f64x8::from_array(*chunk)).to_bitmask();
+            mask |= finite << (i * 8);
+        }
+        mask
+    }
+
+    /// Bitmask of lanes in `values[0..64]` that do not equal `null`.
+    #[inline(always)]
+    fn ne_mask_u64_64(self, values: &[u64; 64], null: u64) -> u64 {
+        let null = u64x8::splat(null);
+        let mut mask = 0u64;
+        for (i, chunk) in values.as_chunks::<8>().0.iter().enumerate() {
+            let present = u64x8::from_array(*chunk).simd_ne(null).to_bitmask();
+            mask |= present << (i * 8);
+        }
+        mask
+    }
+
+    /// [`Self::ne_mask_u64_64`] for 32-bit lanes.
+    #[inline(always)]
+    fn ne_mask_u32_64(self, values: &[u32; 64], null: u32) -> u64 {
+        let null = u32x16::splat(null);
+        let mut mask = 0u64;
+        for (i, chunk) in values.as_chunks::<16>().0.iter().enumerate() {
+            let present = u32x16::from_array(*chunk).simd_ne(null).to_bitmask();
+            mask |= present << (i * 16);
+        }
+        mask
+    }
+
+    /// [`Self::ne_mask_u64_64`] for 16-bit lanes.
+    #[inline(always)]
+    fn ne_mask_u16_64(self, values: &[u16; 64], null: u16) -> u64 {
+        let null = u16x32::splat(null);
+        let mut mask = 0u64;
+        for (i, chunk) in values.as_chunks::<32>().0.iter().enumerate() {
+            let present = u16x32::from_array(*chunk).simd_ne(null).to_bitmask();
+            mask |= present << (i * 32);
+        }
+        mask
+    }
+
+    /// [`Self::ne_mask_u64_64`] for 8-bit lanes.
+    #[inline(always)]
+    fn ne_mask_u8_64(self, values: &[u8; 64], null: u8) -> u64 {
+        u8x64::from_array(*values)
+            .simd_ne(u8x64::splat(null))
+            .to_bitmask()
+    }
+
+    /// Bitmask of non-NULL (`!= i64::MIN`) LONG / TIMESTAMP / DATE / DECIMAL64 values among
+    /// `values[0..64]`.
+    #[inline(always)]
+    fn non_null_mask_i64_64(self, values: &[i64; 64]) -> u64 {
+        // SAFETY: `[i64; 64]` and `[u64; 64]` share size, alignment, and valid bit patterns.
+        let raw = unsafe { &*(values.as_ptr() as *const [u64; 64]) };
+        self.ne_mask_u64_64(raw, i64::MIN as u64)
+    }
+
+    /// Bitmask of non-NULL (`!= i32::MIN`) INT / SYMBOL / DECIMAL32 values among `values[0..64]`.
+    #[inline(always)]
+    fn non_null_mask_i32_64(self, values: &[i32; 64]) -> u64 {
+        // SAFETY: `[i32; 64]` and `[u32; 64]` share size, alignment, and valid bit patterns.
+        let raw = unsafe { &*(values.as_ptr() as *const [u32; 64]) };
+        self.ne_mask_u32_64(raw, i32::MIN as u32)
+    }
+
+    /// A BOOLEAN per lane: 1 where `mask` is set, else 0.
+    #[inline(always)]
+    fn booleans<M: MaskElement>(self, mask: Mask<M, 32>) -> u8x32 {
+        booleans(mask)
+    }
+
+    /// Writes `first` plus the number of each set bit of `rows` to `out`, in ascending order,
+    /// and returns how many there are.
+    ///
+    /// # Safety
+    /// `out` has room for 64 rows. Those behind the ones that count may change.
+    unsafe fn write_rows(self, rows: u64, first: u32, out: *mut u32) -> usize;
+
+    /// Writes those of `rows` whose bits are set in `kept` to `out`, in their order, and
+    /// returns how many there are.
+    ///
+    /// # Safety
+    /// `out` has room for 8 rows. Those behind the ones that count may change.
+    unsafe fn write_kept(self, rows: &[u32; 8], kept: u8, out: *mut u32) -> usize;
 }
 
 /// A computation generic over the SIMD tier: [`dispatch`] runs it with the
@@ -285,10 +480,10 @@ pub enum Isa {
     Neon,
     #[cfg(target_arch = "x86_64")]
     Sse2,
-    /// AVX2 with FMA and POPCNT: Intel Haswell and AMD Excavator on.
+    /// AVX2 with FMA, POPCNT, BMI1 and BMI2: Intel Haswell and AMD Excavator on.
     #[cfg(target_arch = "x86_64")]
     Avx2,
-    /// AVX-512 F, BW, VL and DQ with POPCNT: Intel Skylake-SP and AMD Zen 4 on.
+    /// AVX-512 F, BW, VL and DQ with FMA, POPCNT, BMI1 and BMI2: Intel Skylake-SP and AMD Zen 4 on.
     #[cfg(target_arch = "x86_64")]
     Avx512,
     /// The scalar oracle the other tiers must match.
@@ -319,13 +514,17 @@ impl Isa {
         }
         #[cfg(target_arch = "x86_64")]
         {
-            if Isa::Avx512.is_supported() {
-                Isa::Avx512
-            } else if Isa::Avx2.is_supported() {
-                Isa::Avx2
-            } else {
-                Isa::Sse2
-            }
+            // kernels ask for each batch, and a check of a tier tests a word for each of its features
+            static BEST: OnceLock<Isa> = OnceLock::new();
+            *BEST.get_or_init(|| {
+                if Isa::Avx512.is_supported() {
+                    Isa::Avx512
+                } else if Isa::Avx2.is_supported() {
+                    Isa::Avx2
+                } else {
+                    Isa::Sse2
+                }
+            })
         }
     }
 
@@ -345,6 +544,8 @@ impl Isa {
                 is_x86_feature_detected!("avx2")
                     && is_x86_feature_detected!("fma")
                     && is_x86_feature_detected!("popcnt")
+                    && is_x86_feature_detected!("bmi1")
+                    && is_x86_feature_detected!("bmi2")
             }
             #[cfg(target_arch = "x86_64")]
             Isa::Avx512 => {
@@ -352,7 +553,10 @@ impl Isa {
                     && is_x86_feature_detected!("avx512bw")
                     && is_x86_feature_detected!("avx512vl")
                     && is_x86_feature_detected!("avx512dq")
+                    && is_x86_feature_detected!("fma")
                     && is_x86_feature_detected!("popcnt")
+                    && is_x86_feature_detected!("bmi1")
+                    && is_x86_feature_detected!("bmi2")
             }
             #[cfg(test)]
             Isa::Scalar => true,
@@ -418,6 +622,43 @@ impl Tier {
     pub fn isa(self) -> Isa {
         self.0
     }
+
+    /// The tier, if its registers hold 512 bits.
+    #[inline]
+    pub fn wide(self) -> Option<Wide> {
+        match self.0 {
+            #[cfg(target_arch = "x86_64")]
+            Isa::Avx512 => Some(Wide::Avx512),
+            #[cfg(test)]
+            Isa::Scalar => Some(Wide::Scalar),
+            _ => None,
+        }
+    }
+}
+
+/// A tier whose registers hold 512 bits, see [`Tier::wide`]. AArch64 has none.
+#[derive(Clone, Copy)]
+pub enum Wide {
+    #[cfg(target_arch = "x86_64")]
+    Avx512,
+    /// Tests only: runs on any CPU what this tier runs, with the same vectors.
+    #[cfg(test)]
+    Scalar,
+}
+
+impl Wide {
+    /// As [`dispatch`], for a task that only such a tier runs.
+    #[inline]
+    #[cfg_attr(not(any(target_arch = "x86_64", test)), allow(unused_variables))]
+    pub fn run<T: SimdTask>(self, task: T) -> T::Output {
+        match self {
+            // SAFETY: the CPU supports the tier, which only `Tier::wide` returns.
+            #[cfg(target_arch = "x86_64")]
+            Wide::Avx512 => unsafe { avx512::run(task) },
+            #[cfg(test)]
+            Wide::Scalar => task.run(scalar::Scalar),
+        }
+    }
 }
 
 /// Runs `task` with the token of `tier`.
@@ -439,6 +680,25 @@ pub fn dispatch<T: SimdTask>(tier: Tier, task: T) -> T::Output {
     }
 }
 
+/// [`Simd::booleans`] as the compiler narrows masks.
+#[inline(always)]
+fn booleans<M: MaskElement>(mask: Mask<M, 32>) -> u8x32 {
+    mask.cast::<i8>().select(u8x32::splat(1), u8x32::splat(0))
+}
+
+/// The number beside the first of the 3 pairs of a line whose words are both `equal`, a bit
+/// for each word, or the last number, see [`Simd::number_of_pair`].
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn number_beside(line: &[u32; 16], equal: u32) -> u32 {
+    // the words from 6 on are numbers
+    let found = equal & equal >> 1 & 0b01_0101 | 1 << 6;
+    // two words of a pair for every 4 bytes of a number
+    let offset = found.trailing_zeros() as usize * 2;
+    // SAFETY: the offset is 0, 4, 8 or 12, and 4 numbers follow the pairs.
+    unsafe { *line.as_ptr().add(12).byte_add(offset) }
+}
+
 /// [`Simd::shuffle`] a lane at a time.
 #[cfg(any(test, target_arch = "x86_64"))]
 #[inline(always)]
@@ -454,13 +714,53 @@ fn shuffle_each(table: u8x16, indexes: u8x16) -> u8x16 {
     u8x16::from_array(indexes.to_array().map(byte))
 }
 
+/// [`Simd::expand_u64`] a lane at a time.
+///
+/// # Safety
+/// As for [`Simd::expand_u64`].
+#[inline(always)]
+unsafe fn expand_each<T: Copy, const N: usize>(
+    values: *const T,
+    mask: u8,
+    null: [T; N],
+    out: *mut T,
+) -> *const T {
+    let mut values = values;
+    for lane in 0..8 {
+        let bit = mask as usize >> lane & 1;
+        // SAFETY: at most 7 values precede the one of a lane, and there are 8 lanes.
+        unsafe {
+            *out.add(lane) = select_unpredictable(bit != 0, *values, null[lane % N]);
+            values = values.add(bit);
+        }
+    }
+    values
+}
+
+/// For each mask of `LANES` bits, the place among the values of the set bits that each lane takes, and
+/// 128 for the lane of a clear bit.
+const fn build_expand<const LANES: usize, const MASKS: usize>() -> [[u8; LANES]; MASKS] {
+    let mut table = [[128u8; LANES]; MASKS];
+    let mut mask = 0;
+    while mask < MASKS {
+        let mut taken = 0;
+        let mut lane = 0;
+        while lane < LANES {
+            if mask >> lane & 1 != 0 {
+                table[mask][lane] = taken;
+                taken += 1;
+            }
+            lane += 1;
+        }
+        mask += 1;
+    }
+    table
+}
+
 /// Positions of the set bits of each byte value, ascending, then zeros:
 /// `COMPRESS8[0b1010_0100] = [2, 5, 7, 0, 0, 0, 0, 0]`. The tiers without a
 /// compress instruction turn 8 mask bits into 8 row offsets with one load.
 static COMPRESS8: [[u8; 8]; 256] = build_compress8();
-
-/// Set bits of each byte value.
-static COUNT8: [u8; 256] = build_count8();
 
 const fn build_compress8() -> [[u8; 8]; 256] {
     let mut table = [[0u8; 8]; 256];
@@ -478,77 +778,4 @@ const fn build_compress8() -> [[u8; 8]; 256] {
         byte += 1;
     }
     table
-}
-
-const fn build_count8() -> [u8; 256] {
-    let mut table = [0u8; 256];
-    let mut byte = 0;
-    while byte < 256 {
-        table[byte] = (byte as u32).count_ones() as u8;
-        byte += 1;
-    }
-    table
-}
-
-/// The 8 entries of `out` at `written`, when they fit. A tier stores 8 row
-/// indexes there with full-width stores; near the end of `out` it stores
-/// them to a stack buffer and [`copy_tail`] moves the ones that count.
-#[inline(always)]
-fn dst8(out: &mut [i32], written: usize) -> Option<&mut [i32; 8]> {
-    out.get_mut(written..)
-        .and_then(|rest| rest.first_chunk_mut::<8>())
-}
-
-/// Copies the first `count` indexes of `buffer` to `out` at `written`.
-#[inline(always)]
-fn copy_tail(out: &mut [i32], written: usize, buffer: &[i32; 8], count: usize) {
-    if let (Some(dst), Some(src)) = (out.get_mut(written..written + count), buffer.get(..count)) {
-        dst.copy_from_slice(src);
-    }
-}
-
-/// Iterates the set bits of a [`RowMask`] in ascending order.
-pub struct SetBits<'a> {
-    mask: &'a RowMask,
-    word: usize,
-    bits: u64,
-}
-
-impl<'a> SetBits<'a> {
-    #[inline(always)]
-    pub fn new(mask: &'a RowMask) -> Self {
-        Self { mask, word: 0, bits: mask[0] }
-    }
-}
-
-impl Iterator for SetBits<'_> {
-    type Item = usize;
-
-    #[inline(always)]
-    fn next(&mut self) -> Option<usize> {
-        while self.bits == 0 {
-            self.word += 1;
-            self.bits = *self.mask.get(self.word)?;
-        }
-        let row = self.word * 64 + self.bits.trailing_zeros() as usize;
-        self.bits &= self.bits - 1;
-        Some(row)
-    }
-}
-
-/// The mask of rows `0..len`.
-#[inline(always)]
-pub fn rows_below(len: usize) -> RowMask {
-    let mut mask = [0u64; MASK_WORDS];
-    for (w, word) in mask.iter_mut().enumerate() {
-        let start = w * 64;
-        *word = if len >= start + 64 {
-            u64::MAX
-        } else if len > start {
-            (1u64 << (len - start)) - 1
-        } else {
-            0
-        };
-    }
-    mask
 }

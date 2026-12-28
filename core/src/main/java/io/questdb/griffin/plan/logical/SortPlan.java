@@ -91,12 +91,6 @@ public final class SortPlan extends ForwardingPlan {
         return directions;
     }
 
-    public boolean isLeadingKeyOrdered() {
-        final LogicalPlan input = getChild();
-        return input.getOutput().getColumnIndexById(columnIds.getQuick(0)) == PhysicalProperties.timestampIndex(input)
-                && PhysicalProperties.scanDirection(input) == PhysicalProperties.ScanDirection.of(directions.getQuick(0));
-    }
-
     /**
      * The position of the ORDER BY term that wrote key {@code index}, or the position of the sort for a key that no
      * term wrote, see {@link #getKeyPositions}.

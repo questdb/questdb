@@ -462,6 +462,15 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
     void initNow();
 
     /**
+     * Returns true while a batch cursor is re-opening its execution on {@code toTop()} rewind so
+     * cursor-scoped functions (such as {@code touch()}) can preserve their cached result across
+     * rewinds of the same cursor while refreshing on a new {@code getCursor()} call.
+     */
+    default boolean isCursorRewind() {
+        return false;
+    }
+
+    /**
      * Returns true for the contexts the engine's own jobs run SQL under: a materialized view
      * refresh, a live view refresh, WAL apply and view compilation, where the view compiler job and
      * {@code COMPILE VIEW} each run under their own {@code ViewCompilerExecutionContext}. No
@@ -589,7 +598,7 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
      * rows, as the Parquet export does and as a function whose cursor argument is read so, see
      * {@link FunctionFactory#isCursorArgumentReadAsPageFrames()}: the batch engine then scans the plan through mapped
      * pages rather than with explicit reads of the column files, which have no frames, see
-     * {@link io.questdb.griffin.batch.ReadPathPolicy.Reason#PAGE_FRAME_CONSUMER}. The compiler takes the request for the
+     * {@link io.questdb.griffin.batch.scan.ReadPathPolicy.Reason#PAGE_FRAME_CONSUMER}. The compiler takes the request for the
      * plan it generates next, statement or sub-query, and not for the sub-queries of that plan.
      */
     default boolean isPageFrameRead() {
@@ -617,9 +626,9 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
      * partition-format changes. A tolerant context accepts that Parquet row-group pruning may no
      * longer match the current table format; the ordinary row filter still preserves SQL semantics.
      * A plan compiled in a tolerant context runs without being compiled again, so the batch engine
-     * maps its scans, which read partitions of either format, rather than read the column files
-     * of native partitions explicitly, see
-     * {@link io.questdb.griffin.batch.ReadPathPolicy.Reason#FORMAT_CHANGE_TOLERATED}.
+     * maps its scans, which read a partition wherever its files are by then, rather than read the
+     * files explicitly, see
+     * {@link io.questdb.griffin.batch.scan.ReadPathPolicy.Reason#FORMAT_CHANGE_TOLERATED}.
      */
     default boolean isPartitionFormatChangeTolerated() {
         return false;

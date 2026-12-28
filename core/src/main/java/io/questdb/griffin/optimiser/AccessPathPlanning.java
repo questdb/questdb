@@ -415,6 +415,14 @@ final class AccessPathPlanning implements Mutable {
         };
     }
 
+    /**
+     * The direction in which the scan can read the rows of several keys from the index: the heap that merges them walks
+     * each key forward, while the batch engine reads them in the direction of the scan.
+     */
+    private SortDirection mergedReadDirection(ScanPlan scan) {
+        return context.isBatch() ? scan.getScanDirection() : SortDirection.ASCENDING;
+    }
+
     private void planIndexed(ScanPlan scan, BoundExpression residual, boolean hasModel, boolean isTimestampRequired) {
         final OutputSchema output = scan.getOutput();
         final int keyId = keys.getColumnId();
@@ -425,7 +433,8 @@ final class AccessPathPlanning implements Mutable {
         final SortKeys order = scan.getRequestedOrder();
         final int orderCount = order.size();
         IndexOrder indexOrder = IndexOrder.NONE;
-        SortDirection indexDirection = keyCount == 1 ? scan.getScanDirection() : SortDirection.ASCENDING;
+        final SortDirection readDirection = keyCount == 1 ? scan.getScanDirection() : mergedReadDirection(scan);
+        SortDirection indexDirection = readDirection;
         boolean isTimestampDropped = false;
         // A sort keeps the row ids of a read that a nested loop repeats, where the key order of the index reads the index and
         // the rows again each time.
@@ -446,7 +455,7 @@ final class AccessPathPlanning implements Mutable {
         }
         final SortDirection storedRead = indexOrder == IndexOrder.NONE && orderCount == 1
                 ? StorageOrderProof.declaredReadDirection(scan, scan, order.getColumnIds().getQuick(0), order.getDirections().getQuick(0)) : null;
-        if (storedRead != null && (keyCount == 1 || storedRead == SortDirection.ASCENDING)) {
+        if (storedRead != null && (keyCount == 1 || storedRead == SortDirection.ASCENDING || storedRead == readDirection)) {
             indexOrder = IndexOrder.STORED;
             indexDirection = storedRead;
         }
@@ -475,6 +484,7 @@ final class AccessPathPlanning implements Mutable {
                 && table.isCovering(tableKeyIndex, tableColumnIndexes)
                 && isCoveringRandomAccessSatisfied(scan, false);
         scan.setIndex(keyId, isCovering ? ScanPlan.IndexRead.COVERING : ScanPlan.IndexRead.INDEX);
+        scan.setCoveringReadReversible(context.isBatch());
     }
 
     /**
@@ -573,11 +583,12 @@ final class AccessPathPlanning implements Mutable {
     /**
      * Plans the indexed SYMBOL pattern access path and returns true, or returns false, recording nothing, when no
      * pattern conjunct can drive the scan, or when only a backward read of the table's stored order serves the order the
-     * consumers request: the order has
+     * consumers request, which the merge of the keys does not deliver, see {@link #mergedReadDirection}: the order has
      * no LIMIT, or a parallel top-K would implement its LIMIT over every page frame of the table.
      */
     private boolean planPattern(ScanPlan scan, BoundExpression residual) throws SqlException {
-        if (scan.getStoredReadDirection() == SortDirection.DESCENDING
+        final SortDirection readDirection = mergedReadDirection(scan);
+        if (scan.getStoredReadDirection() == SortDirection.DESCENDING && readDirection != SortDirection.DESCENDING
                 && (scan.getLimitLo() == null || context.isParallelTopKEnabled()
                 && OperatorPlanning.isTopKCount(scan.getLimitLo(), scan.getLimitHi()))) {
             return false;
@@ -607,7 +618,7 @@ final class AccessPathPlanning implements Mutable {
         final int symbolCount = table.getSymbolCount(tableColumnIndex(output, keyId));
         scan.setKeyPattern(pattern);
         scan.setIndexOrder(scan.isStoredOrderRequested() ? IndexOrder.TABLE
-                : unrequestedIndexOrder(scan, symbolCount), SortDirection.ASCENDING);
+                : unrequestedIndexOrder(scan, symbolCount), readDirection);
         scan.setAccessPath(ScanPlan.AccessPath.SYMBOL_PATTERN, residual);
         final boolean isCovering = context.getExecutionContext().isCoveringIndexEnabled() && !scan.hasHint(ScanPlan.HINT_NO_COVERING)
                 && !isNegated && table.isCovering(tableColumnIndex(output, keyId), tableColumnIndexes)
@@ -824,8 +835,9 @@ final class AccessPathPlanning implements Mutable {
             }
             final CursorExpression keySubquery = keys.getSubquery();
             if (keySubquery != null) {
-                // The heap merges the rows of the keys, which each walk forward, in row order over forward frames.
-                scan.setScanDirection(SortDirection.ASCENDING);
+                // the merge walks the rows of the keys in the direction of the frames
+                scan.setScanDirection(mergedReadDirection(scan));
+                scan.setIndexOrder(IndexOrder.NONE, scan.getScanDirection());
                 scan.setKeySubquery(keySubquery);
                 scan.setIndex(keys.getColumnId(), ScanPlan.IndexRead.INDEX);
                 scan.setAccessPath(ScanPlan.AccessPath.SYMBOL_SUBQUERY, residual);

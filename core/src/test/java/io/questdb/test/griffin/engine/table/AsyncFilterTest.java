@@ -33,6 +33,7 @@ import io.questdb.cairo.sql.PartitionFormat;
 import io.questdb.cairo.sql.PartitionFrameCursorFactory;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.griffin.engine.table.AsyncFilterContext;
 import io.questdb.griffin.engine.table.AsyncFilterResources;
@@ -49,7 +50,8 @@ public class AsyncFilterTest extends AbstractCairoTest {
 
     @Test
     public void testFilterFrameKeepsPassingRowsAndSamplesParquetFramesOnly() throws Exception {
-        assertMemoryLeak(() -> {
+        // Exercises legacy AsyncFilterContext.filterFrame over a table scan PageFrameCursor.
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             // three days of 1_000 rows, a = 1..3_000, the first two days in Parquet
             execute("CREATE TABLE t (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("INSERT INTO t SELECT x::INT, timestamp_sequence('2024-01-01', 86_400_000_000L / " + ROWS_PER_DAY + ") FROM long_sequence(3_000)");
@@ -112,7 +114,7 @@ public class AsyncFilterTest extends AbstractCairoTest {
                 assertFilteredRows(filterCtx, record, addressCache, PARQUET_FRAME, 0);
                 Assert.assertTrue(filterCtx.shouldUseLateMaterialization(-1, true, false));
             }
-        });
+        }));
     }
 
     private static void assertFilteredRows(

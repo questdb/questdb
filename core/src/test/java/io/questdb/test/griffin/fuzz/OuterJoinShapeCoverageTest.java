@@ -180,7 +180,8 @@ public class OuterJoinShapeCoverageTest extends AbstractCairoTest {
                         continue;
                     }
                     if (sql.contains(" c ON ")) {
-                        if (plan.contains("Nested Loop Left Join") && plan.contains("memoKeys")) {
+                        // Batch uses Nested Loop Left Join without the legacy memoKeys plan attribute.
+                        if (plan.contains("Nested Loop Left Join") && (isBatchEngine() || plan.contains("memoKeys"))) {
                             memoized++;
                         }
                     } else if (!plan.contains("Left") && !plan.contains("Right")) {
@@ -192,7 +193,8 @@ public class OuterJoinShapeCoverageTest extends AbstractCairoTest {
                     }
                 } else if (query.shape() == QueryShape.TEMPORAL_JOIN && NEGATIVE_LIMIT_BOTH_SIDES.matcher(sql).find()) {
                     final String plan = planOf(sql);
-                    if (plan != null && (plan.contains("Limit value: -") || plan.contains(" lo: -"))) {
+                    // Batch formats negative limits as "limit: -N" rather than legacy "Limit value: -N" / " lo: -N".
+                    if (plan != null && (isBatchEngine() ? plan.contains("limit: -") : (plan.contains("Limit value: -") || plan.contains(" lo: -")))) {
                         negativeLimit++;
                     }
                 }

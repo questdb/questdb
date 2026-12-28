@@ -57,6 +57,9 @@ use std::slice;
 /// The most dimensions of an array: `ColumnType.ARRAY_NDIMS_LIMIT`.
 pub const MAX_DIMS: usize = 32;
 
+/// The type of a one-dimensional DOUBLE array.
+pub const DOUBLE_1D: SqlType = SqlType::double_array(1);
+
 /// The length of a dimension, or a stride: an int as Java stores it, at any
 /// address.
 pub type Int = [u8; 4];
@@ -122,6 +125,48 @@ pub struct Extent<'a> {
 }
 
 impl<'a> Array<'a> {
+    /// Fast path for a 1D DOUBLE stored data entry (non-derived).
+    ///
+    /// Returns:
+    /// - `Some(None)` if `view` is NULL
+    /// - `Some(Some(elements))` if `view` is a valid non-derived 1D DOUBLE data entry
+    /// - `None` if `view` is derived, has another embedded type, or is malformed
+    ///   (caller falls back to [`Array::read`]).
+    ///
+    /// # Safety
+    /// As for [`Array::read`]. Additionally, when `view.array_type() == 0`
+    /// (no embedded per-row type), the caller must guarantee that the column's
+    /// declared type is `DOUBLE_1D` (1-dimensional `DOUBLE[]`).
+    #[inline(always)]
+    pub unsafe fn read_1d_entry(view: View) -> Option<Option<&'a [Element]>> {
+        if view.is_null() {
+            return Some(None);
+        }
+        let code = view.array_type();
+        if view.is_derived_array() || (code != 0 && code != DOUBLE_1D.code()) {
+            return None;
+        }
+        let size = view.size(SqlType::ARRAY);
+        if size < size_of::<Int>() {
+            return None;
+        }
+        let ptr = view.address() as *const u8;
+        // SAFETY: forwarded to the caller; non-null entry of `size >= 4` readable bytes.
+        let len = unsafe { u32::from_le_bytes(*(ptr as *const [u8; 4])) } as usize;
+        let elem_bytes = len.checked_mul(size_of::<Element>())?;
+        let start = size.checked_sub(elem_bytes)?;
+        if start < size_of::<Int>() {
+            return None;
+        }
+        let elements = if len == 0 {
+            &[]
+        } else {
+            // SAFETY: `start + elem_bytes == size` and `Element` has alignment 1.
+            unsafe { slice::from_raw_parts(ptr.add(start) as *const Element, len) }
+        };
+        Some(Some(elements))
+    }
+
     /// The array behind `view`, a value of an instruction of type `declared`,
     /// or `None` for NULL.
     ///
@@ -478,7 +523,7 @@ pub fn walk<const N: usize, E>(
 
 /// The size of a data entry of `len` elements in `dims` dimensions.
 #[inline(always)]
-fn entry_size(dims: usize, len: usize) -> usize {
+pub fn entry_size(dims: usize, len: usize) -> usize {
     (dims * size_of::<Int>())
         .next_multiple_of(size_of::<Element>())
         .saturating_add(len.saturating_mul(size_of::<Element>()))
@@ -499,6 +544,71 @@ fn split_entry<'a>(entry: &'a mut [u8], shape: &[Int]) -> KernelResult<&'a mut [
         ([], elements, []) => Ok(elements),
         _ => Err(KernelError::invalid("a misaligned array")),
     }
+}
+
+/// Writes a 1D DOUBLE array of `len` elements directly into `arena`, with
+/// `scratch` trailing `f64`s for temporary per-element accumulators.
+#[inline(always)]
+pub fn write_1d_with(
+    arena: &mut Arena,
+    len: usize,
+    scratch: usize,
+    fill: impl FnOnce(&mut [f64], &mut [f64]) -> KernelResult<()>,
+) -> KernelResult<View> {
+    let total = len
+        .checked_add(scratch)
+        .ok_or_else(|| KernelError::invalid("an array past its size"))?;
+    let size = 8usize
+        .checked_add(
+            len.checked_mul(size_of::<Element>())
+                .ok_or_else(|| KernelError::invalid("an array past its size"))?,
+        )
+        .ok_or_else(|| KernelError::invalid("an array past its size"))?;
+    let room = 8usize
+        .checked_add(
+            total
+                .checked_mul(size_of::<Element>())
+                .ok_or_else(|| KernelError::invalid("an array past its size"))?,
+        )
+        .ok_or_else(|| KernelError::invalid("an array past its size"))?;
+    let buf = arena.reserve(room, align_of::<f64>())?;
+    let ptr = buf.as_mut_ptr();
+    // SAFETY: `arena.reserve(room, 8)` returns at least `room >= 8` bytes aligned to 8.
+    // The 1D entry header is the 4-byte LE length followed by 4 zero padding bytes.
+    unsafe {
+        let len_bytes = to_int(len);
+        (ptr as *mut [u8; 8]).write([
+            len_bytes[0],
+            len_bytes[1],
+            len_bytes[2],
+            len_bytes[3],
+            0,
+            0,
+            0,
+            0,
+        ]);
+        let elements = slice::from_raw_parts_mut(ptr.add(8) as *mut f64, len);
+        let extra =
+            slice::from_raw_parts_mut(ptr.add(8 + len * size_of::<Element>()) as *mut f64, scratch);
+        fill(elements, extra)?;
+    }
+    View::array(arena.commit(size)?, DOUBLE_1D.code())
+}
+
+/// Writes a 1D DOUBLE array of `len` elements directly into `arena`.
+#[inline(always)]
+pub fn write_1d(
+    arena: &mut Arena,
+    len: usize,
+    fill: impl FnOnce(&mut [f64]) -> KernelResult<()>,
+) -> KernelResult<View> {
+    write_1d_with(
+        arena,
+        len,
+        0,
+        #[inline(always)]
+        |elements, _| fill(elements),
+    )
 }
 
 /// Writes an array of type `ty` and the lengths `shape` into `arena`, whose
@@ -563,54 +673,6 @@ pub fn write_found(
     // the elements stay where `fill` wrote them
     split_entry(arena.reserve(size, align_of::<f64>())?, shape)?;
     View::array(arena.commit(size)?, ty.code())
-}
-
-/// The data entries of arrays of one shape, one per row, to fill column by
-/// column.
-pub struct Grid<'a> {
-    entries: &'a mut [u8],
-    /// The size of an entry, and where its elements start.
-    size: usize,
-    head: usize,
-}
-
-impl Grid<'_> {
-    /// Sets the element `index` of every array; `f` maps the position of a row
-    /// among the rows to its value.
-    #[inline(always)]
-    pub fn set(&mut self, index: usize, mut f: impl FnMut(usize) -> f64) {
-        let at = self.head + index * size_of::<Element>();
-        for (row, entry) in self.entries.chunks_exact_mut(self.size).enumerate() {
-            if let Some(element) = entry.get_mut(at..at + size_of::<Element>()) {
-                element.copy_from_slice(&f(row).to_le_bytes());
-            }
-        }
-    }
-}
-
-/// Writes `rows` arrays of type `ty` and the lengths `shape` into `arena`,
-/// whose elements `fill` sets, and calls `each` with the position of each row
-/// and its view.
-pub fn write_rows(
-    arena: &mut Arena,
-    ty: SqlType,
-    shape: &[Int],
-    rows: usize,
-    fill: impl FnOnce(&mut Grid) -> KernelResult<()>,
-    mut each: impl FnMut(usize, View),
-) -> KernelResult<()> {
-    let size = entry_size(shape.len(), count(shape));
-    let total = size.saturating_mul(rows);
-    let entries = arena.reserve(total, align_of::<f64>())?;
-    for entry in entries.chunks_exact_mut(size) {
-        split_entry(entry, shape)?;
-    }
-    fill(&mut Grid { entries, size, head: entry_size(shape.len(), 0) })?;
-    let code = ty.with_array_dims(shape.len()).code();
-    for (row, entry) in arena.commit(total)?.chunks_exact(size).enumerate() {
-        each(row, View::array(entry, code)?);
-    }
-    Ok(())
 }
 
 /// Writes into `arena` an array of type `ty` that reads the elements of

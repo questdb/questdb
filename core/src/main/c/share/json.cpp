@@ -1173,9 +1173,10 @@ struct json_native_api_t {
     decltype(&Java_io_questdb_std_json_SimdJsonParser_queryPointerDouble0__JJJJJJJ) query_double;
     decltype(&Java_io_questdb_std_json_SimdJsonParser_queryPointerUtf80__JJJJZJJJJJ) query_utf8;
     decltype(&Java_io_questdb_std_json_SimdJsonParser_queryPointerValue0__JJJJJJJJJ) query_value;
+    decltype(&Java_io_questdb_std_json_SimdJsonParser_queryAndExtractArray0__JJJJZJJJJJJJ) extract_array;
 };
 
-static_assert(sizeof(json_native_api_t) == 12 * 8, "the table must hold 12 words");
+static_assert(sizeof(json_native_api_t) == 13 * 8, "the table must hold 13 words");
 
 JNIEXPORT jlong JNICALL
 Java_io_questdb_std_json_SimdJsonParser_getNativeApi(
@@ -1183,7 +1184,7 @@ Java_io_questdb_std_json_SimdJsonParser_getNativeApi(
         jclass /*cl*/
 ) {
     static const json_native_api_t api = {
-            1,
+            2,
             simdjson::SIMDJSON_PADDING,
             &Java_io_questdb_std_json_SimdJsonParser_create,
             &Java_io_questdb_std_json_SimdJsonParser_destroy,
@@ -1195,6 +1196,7 @@ Java_io_questdb_std_json_SimdJsonParser_getNativeApi(
             &Java_io_questdb_std_json_SimdJsonParser_queryPointerDouble0__JJJJJJJ,
             &Java_io_questdb_std_json_SimdJsonParser_queryPointerUtf80__JJJJZJJJJJ,
             &Java_io_questdb_std_json_SimdJsonParser_queryPointerValue0__JJJJJJJJJ,
+            &Java_io_questdb_std_json_SimdJsonParser_queryAndExtractArray0__JJJJZJJJJJJJ,
     };
     return reinterpret_cast<jlong>(&api);
 }

@@ -45,9 +45,8 @@ import io.questdb.std.str.DirectString;
  * returns points into append-only chunks, so it stays valid across later minting, up to that
  * release.
  * <p>
- * Reads are serial, or concurrent with no key being minted: minting may move the descriptor block
- * that a concurrent read follows. No worker thread reads a cast's view, because casts report
- * supportsParallelism() == false, and parallel operators take their symbol tables from page frames.
+ * A thread may read while another one mints keys, once a key has reached it through a hand-over between the two, such as
+ * that of a batch of rows: neither the text nor the descriptor of a key moves. Each thread needs a view of its own.
  */
 public final class CastToSymbolTable implements SymbolTable {
     private final CastToSymbolDictionary dictionary;

@@ -39,18 +39,19 @@ import org.jetbrains.annotations.Nullable;
 
 /**
  * The output of an UPDATE: the values its assignments compute over each row of the pipeline, in the order of the SET,
- * which the table writer reads with the row ids of the rows, see {@link UpdateAssignments}. The symbol table of a
- * SYMBOL value is its assignment's.
+ * which the table writer reads with the row ids of the rows. The symbol table of a SYMBOL value is its assignment's.
  */
-final class UpdateOutput extends ResultBatch.Output {
+public final class UpdateOutput extends ResultBatch.Output {
     private final ObjList<Function> assignments;
-    // the assignments an open started, which an open that runs again after a wait starts no more
+    // the assignments whose init() completed, so a resume after QueryPendingException restarts here
+    private int readyAssignments;
+    // the assignments whose init() started, each of which release() notifies with cursorClosed()
     private int startedAssignments;
 
     /**
      * Takes {@code assignments}, the functions of the values over the rows of {@code pipeline}.
      */
-    UpdateOutput(BatchPipeline pipeline, ObjList<Function> assignments) {
+    public UpdateOutput(BatchPipeline pipeline, ObjList<Function> assignments) {
         super(pipeline, false, false);
         this.assignments = assignments;
     }
@@ -62,36 +63,42 @@ final class UpdateOutput extends ResultBatch.Output {
     }
 
     @Override
-    SymbolTable getSymbolTable(int columnIndex) {
+    public SymbolTable getSymbolTable(int columnIndex) {
         return (SymbolTable) assignments.getQuick(columnIndex);
     }
 
     @Override
-    Record newFacade(BatchRecord record) {
+    public Record newFacade(BatchRecord record) {
         final VirtualRecord values = new VirtualRecord(assignments);
         values.of(record);
         return values;
     }
 
     @Override
-    SymbolTable newSymbolTable(int columnIndex) {
+    public SymbolTable newSymbolTable(int columnIndex) {
         return ((SymbolFunction) assignments.getQuick(columnIndex)).newSymbolTable();
     }
 
     @Override
-    void open(SqlExecutionContext executionContext) throws SqlException {
-        while (startedAssignments < assignments.size()) {
-            assignments.getQuick(startedAssignments++).init(pipeline, executionContext);
+    public void open(SqlExecutionContext executionContext) throws SqlException {
+        while (readyAssignments < assignments.size()) {
+            final int index = readyAssignments;
+            if (startedAssignments <= index) {
+                startedAssignments = index + 1;
+            }
+            assignments.getQuick(index).init(pipeline, executionContext);
+            readyAssignments = index + 1;
         }
     }
 
     @Override
-    @Nullable Throwable release(@Nullable Throwable failure) {
+    public @Nullable Throwable release(@Nullable Throwable failure) {
         failure = super.release(failure);
         if (startedAssignments > 0) {
             failure = Function.cursorClosed(failure, assignments, startedAssignments);
             startedAssignments = 0;
         }
+        readyAssignments = 0;
         return failure;
     }
 }

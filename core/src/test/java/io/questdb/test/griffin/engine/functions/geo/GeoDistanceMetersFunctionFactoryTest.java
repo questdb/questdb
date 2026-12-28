@@ -147,6 +147,16 @@ public class GeoDistanceMetersFunctionFactoryTest extends AbstractCairoTest {
             // Plan should show constant lat1/lon1 values
             assertQuery("select lat, lon, geo_distance_meters(40.0, -73.0, lat, lon) from points")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------
+                            | Id | Operation    | Table  | Workers |
+                            ----------------------------------------
+                            |  0 | Projection   |        |       1 |
+                            |  1 | └─Table Scan | points |       1 |
+                            ----------------------------------------
+
+                              0 - columns: [lat, lon, geo_distance_meters(40.0, -73.0, lat, lon)]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [lat,lon,geo_distance_meters(40.0,-73.0,lat,lon)]
@@ -316,6 +326,32 @@ public class GeoDistanceMetersFunctionFactoryTest extends AbstractCairoTest {
                                 .withEngine(engine)
                                 .withContext(sqlExecutionContext)
                                 .noLeakCheck()
+                                .withBatchPlan(pool.isFiberHost() ? """
+                                        ----------------------------------------------------
+                                        | Id | Seg | Operation          | Table  | Workers |
+                                        ----------------------------------------------------
+                                        |  0 | S0  | Group By           |        |       1 |
+                                        ----------------------------------------------------
+                                        |  1 | S1  | └─Partial Group By |        |       4 |
+                                        |* 2 | S1  |   └─Table Scan     | points |       4 |
+                                        ----------------------------------------------------
+
+                                          0 - values: [count()]
+                                          2 - filter: geo_distance_meters(40.0, -73.0, lat, lon) < 5000.0
+
+                                        Note
+                                          - operation 0 merges partial groups
+                                        """ : """
+                                        ----------------------------------------
+                                        | Id | Operation    | Table  | Workers |
+                                        ----------------------------------------
+                                        |  0 | Group By     |        |       1 |
+                                        |* 1 | └─Table Scan | points |       1 |
+                                        ----------------------------------------
+
+                                          0 - values: [count()]
+                                          1 - filter: geo_distance_meters(40.0, -73.0, lat, lon) < 5000.0
+                                        """)
                                 .assertsPlan("""
                                         Count
                                             Async Filter workers: 4

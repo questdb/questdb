@@ -25,9 +25,14 @@
 
 package io.questdb.griffin.batch;
 
+import io.questdb.griffin.batch.expr.ExpressionPlanData;
+import io.questdb.griffin.batch.expr.ExpressionShares;
+import io.questdb.griffin.batch.expr.NativeExpression;
+import io.questdb.griffin.batch.join.FrameTable;
+import io.questdb.griffin.batch.plan.PhysicalNode;
+import io.questdb.griffin.batch.scan.PhysicalEmptied;
 import io.questdb.cairo.AbstractPartitionFrameCursorFactory;
 import io.questdb.cairo.sql.PartitionFrameCursorFactory;
-import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.FunctionInstantiator;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -35,6 +40,7 @@ import io.questdb.griffin.model.RuntimeIntrinsicIntervalModel;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.ScanPlan;
+import io.questdb.std.BitSet;
 import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
@@ -46,58 +52,71 @@ import java.util.Objects;
 
 /**
  * What one instantiation of a plan builds an execution with: the drivers of its parallel segments, the objects of the
- * execution that several descriptors share, by {@link Handle}, the code the plan compiled, and the function
+ * execution that several physical nodes share, by {@link Handle}, the code the plan compiled, and the function
  * construction of the compiler the instantiation runs in. The first instantiation of a plan runs in the session that
  * compiles it, so the functions it builds adopt the roots the binder prepared; a later one builds them again. A scope
- * lives for one instantiation; the execution keeps nothing of it. A planner describes the plan in the scope of the
- * plan's first execution, through which it compiles the plan's code and lowers the expressions of the nodes it
+ * lives for one instantiation; the execution keeps nothing of it. A planner builds the physical plan in the scope of
+ * the plan's first execution, through which it compiles the plan's code and lowers the expressions of the nodes it
  * constructs, see {@link #planProgram}, and builds no object of the execution, see physical-plan.md.
  * <p>
- * The objects that several descriptors share are found by handle: one that a descriptor builds before those that read
+ * The objects that several physical nodes share are found by handle: one that a node builds before those that read
  * it, such as the builds and copies a join's segment builds before the stages of its drivers, see {@link #put} and
  * {@link #get}, and one that whichever of its peers the execution instantiates first builds, see {@link #shared}. No
  * object depends on the order in which an execution instantiates the stages of a segment's drivers.
  */
 public final class ExecutionScope {
-    private final @Nullable BatchArtifactCache artifacts;
+    private final @Nullable PlanAnalysis analysis;
     private final @Nullable BytecodeAssembler assembler;
     private final int driverCount;
     private final SqlExecutionContext executionContext;
     private final FunctionInstantiator functionInstantiator;
     private final IntervalSource intervalSource;
-    private final @Nullable FilterDescriptor.JitSource jitSource;
+    // that of the execution, or null for the stages of a live view
+    private final @Nullable ExecutionMemory memory;
     private final ObjObjHashMap<Handle<?>, Object> objects = new ObjObjHashMap<>();
+    private final ExpressionShares shares;
     // the reads of tables the builds add
     private final ObjList<PartitionFrameCursorFactory> emptyReads;
     private final ObjList<AbstractPartitionFrameCursorFactory> tableScans;
+    // whose object the scope builds, see enterDriver()
+    private int driver;
 
     /**
-     * {@code artifacts}: the code of the plan, null for the stages of a live view, which belong to no plan.
-     * {@code assembler}: the assembler of the compiler the instantiation runs in, which defines the classes of the
-     * plan's bytecode through {@code artifacts}, or null for a scope whose descriptors define none. {@code jitSource}:
-     * compiles the predicates of the plan's filters, or null for a scope whose filters run no compiled filter, see
-     * {@link #compileFilter}. {@code tableScans} and {@code emptyReads}: the lists the frames of the execution's table
-     * scans and of its reads of tables the plan proves empty join, see {@link #addTableScan} and {@link #addEmptyRead}.
-     * {@code intervalSource}: extracts the runtime intervals of a scan whose bounds keep no template, see
-     * {@link #extractIntervals}.
+     * The scope of the stages of a live view, which are no execution of a plan, see
+     * {@link ExpressionShares#ExpressionShares}.
      */
-    public ExecutionScope(int driverCount, @Nullable BatchArtifactCache artifacts, @Nullable BytecodeAssembler assembler,
-                          @Nullable FilterDescriptor.JitSource jitSource, FunctionInstantiator functionInstantiator,
+    public ExecutionScope(int driverCount, @Nullable BytecodeAssembler assembler, FunctionInstantiator functionInstantiator,
                           IntervalSource intervalSource, SqlExecutionContext executionContext,
                           ObjList<AbstractPartitionFrameCursorFactory> tableScans, ObjList<PartitionFrameCursorFactory> emptyReads) {
+        this(driverCount, assembler, functionInstantiator, intervalSource, executionContext, tableScans, emptyReads, null, new ExpressionShares(false), null);
+    }
+
+    /**
+     * {@code assembler}: the assembler of the compiler the instantiation runs in, or null for a scope whose physical
+     * nodes define no class. {@code tableScans} and {@code emptyReads}: the lists the frames of the execution's table scans and of
+     * its reads of tables the plan proves empty join, see {@link #addTableScan} and {@link #addEmptyRead}.
+     * {@code intervalSource}: extracts the runtime intervals of a scan whose bounds keep no template, see
+     * {@link #extractIntervals}. {@code analysis}: what the execution measures, or null. {@code shares}: what the programs
+     * of the execution share, which ends with it. {@code memory}: what the execution leaves to the next one, or null.
+     */
+    public ExecutionScope(int driverCount, @Nullable BytecodeAssembler assembler, FunctionInstantiator functionInstantiator,
+                   IntervalSource intervalSource, SqlExecutionContext executionContext,
+                   ObjList<AbstractPartitionFrameCursorFactory> tableScans, ObjList<PartitionFrameCursorFactory> emptyReads,
+                   @Nullable PlanAnalysis analysis, ExpressionShares shares, @Nullable ExecutionMemory memory) {
+        this.analysis = analysis;
+        this.shares = shares;
         this.driverCount = driverCount;
-        this.artifacts = artifacts;
         this.assembler = assembler;
-        this.jitSource = jitSource;
         this.functionInstantiator = functionInstantiator;
         this.intervalSource = intervalSource;
         this.executionContext = executionContext;
         this.tableScans = tableScans;
         this.emptyReads = emptyReads;
+        this.memory = memory;
     }
 
     /**
-     * The object of the execution that {@code handle} names, which a descriptor instantiated before.
+     * The object of the execution that {@code handle} names, which a physical node instantiated before.
      */
     @SuppressWarnings("unchecked")
     public <T> T get(Handle<T> handle) {
@@ -109,44 +128,35 @@ public final class ExecutionScope {
     }
 
     /**
-     * The compiled filter of {@code predicate} over rows of {@code metadata}, whose leading columns {@code input}
-     * describes, which the caller owns, or null when the predicate does not compile or the scope compiles no filter: a
-     * filter's descriptor asks once, and every build of the filter shares the result, see {@link FilterDescriptor}.
-     */
-    @Nullable BatchCompiledFilter.Template compileFilter(BoundExpression predicate, OutputSchema input, RecordMetadata metadata) throws SqlException {
-        return jitSource != null ? jitSource.compile(predicate, input, metadata) : null;
-    }
-
-    /**
      * The runtime intervals of {@code scan}, over partitions of {@code partitionBy}, for the execution of the scope,
      * which the caller owns: the extraction of the plan's planning runs again, with the functions and the values of
      * this execution. A scan builds its intervals so only when the extraction that planned it could not record a
      * template of its bounds, see {@link io.questdb.griffin.InstantiatedIntervalBounds#takeTemplate}.
      */
-    RuntimeIntrinsicIntervalModel extractIntervals(ScanPlan scan, int partitionBy) throws SqlException {
+    public RuntimeIntrinsicIntervalModel extractIntervals(ScanPlan scan, int partitionBy) throws SqlException {
         return intervalSource.extract(scan, partitionBy, executionContext);
     }
 
     /**
-     * The object of the execution that {@code handle} names, or null before a descriptor instantiated it.
+     * The object of the execution that {@code handle} names, or null before a physical node instantiated it.
      */
     @SuppressWarnings("unchecked")
-    <T> @Nullable T find(Handle<T> handle) {
+    public <T> @Nullable T find(Handle<T> handle) {
         return (T) objects.get(handle);
     }
 
     /**
-     * The code the plan compiled, through which an instantiation finds the JIT filters and the classes of earlier ones.
+     * What the execution measures as EXPLAIN ANALYZE runs it, or null for any other execution.
      */
-    public @Nullable BatchArtifactCache getArtifacts() {
-        return artifacts;
+    public @Nullable PlanAnalysis getAnalysis() {
+        return analysis;
     }
 
     /**
      * The assembler through which an instantiation builds the bytecode of the plan, whose classes the first
-     * instantiation defined, see {@link BatchArtifactCache}.
+     * instantiation defined, see {@link BytecodeAssembler.DefinedClasses}.
      */
-    BytecodeAssembler getAssembler() {
+    public BytecodeAssembler getAssembler() {
         assert assembler != null : "scope defines no class";
         return assembler;
     }
@@ -159,6 +169,14 @@ public final class ExecutionScope {
         return driverCount;
     }
 
+    /**
+     * The {@link #getMemory memory} of the execution for an object of the consumer or of the first driver of a segment, and
+     * null for one of another driver, which leaves nothing to the next execution.
+     */
+    public @Nullable ExecutionMemory getDriverMemory() {
+        return driver == 0 ? memory : null;
+    }
+
     public SqlExecutionContext getExecutionContext() {
         return executionContext;
     }
@@ -167,21 +185,29 @@ public final class ExecutionScope {
      * The frames of the execution's read of a table the plan proves empty at {@code index}, in the order the execution
      * built them.
      */
-    PartitionFrameCursorFactory getEmptyRead(int index) {
+    public PartitionFrameCursorFactory getEmptyRead(int index) {
         return emptyReads.getQuick(index);
     }
 
     /**
      * The reads of tables the plan proves empty that the execution built so far, see {@link #getEmptyRead}.
      */
-    int getEmptyReadCount() {
+    public int getEmptyReadCount() {
         return emptyReads.size();
+    }
+
+    /**
+     * What the execution leaves to the next one, for an object that all its drivers share, or null for the stages of a live
+     * view.
+     */
+    public @Nullable ExecutionMemory getMemory() {
+        return memory;
     }
 
     /**
      * The frames of the execution's table scan at {@code index}, in the order the execution built them.
      */
-    AbstractPartitionFrameCursorFactory getTableScan(int index) {
+    public AbstractPartitionFrameCursorFactory getTableScan(int index) {
         return tableScans.getQuick(index);
     }
 
@@ -189,7 +215,7 @@ public final class ExecutionScope {
      * The table scans the execution built so far, see {@link #getTableScan}: the scans of an input are those it adds
      * while it instantiates.
      */
-    int getTableScanCount() {
+    public int getTableScanCount() {
         return tableScans.size();
     }
 
@@ -198,7 +224,7 @@ public final class ExecutionScope {
     }
 
     /**
-     * Records {@code object} as the object of the execution that {@code handle} names: one descriptor builds it, once.
+     * Records {@code object} as the object of the execution that {@code handle} names: one physical node builds it, once.
      */
     public <T> void put(Handle<T> handle, T object) {
         if (!objects.putIfAbsent(handle, Objects.requireNonNull(object))) {
@@ -210,7 +236,7 @@ public final class ExecutionScope {
      * The object of the execution that {@code handle} names, which {@code factory} builds for the first of its peers the
      * execution instantiates, such as the copies of one stage in the drivers of a segment or the readers of a shared
      * result: the scope records it, and the peers instantiated after find it. No peer owns the object alone: one that
-     * holds resources its readers own together, see {@link BatchMaterialize} and {@link FrameTable}.
+     * holds resources its readers own together, see {@link SharedRows} and {@link FrameTable}.
      */
     @SuppressWarnings("unchecked")
     public <T> T shared(Handle<T> handle, Factory<T> factory) throws SqlException {
@@ -225,27 +251,19 @@ public final class ExecutionScope {
     }
 
     /**
-     * Lists {@code object} as the object of driver {@code driver} in the list of the execution that {@code handle}
-     * names, by driver, whichever driver the execution instantiates first, see {@link #shared}.
-     */
-    <T> void shareByDriver(Handle<ObjList<T>> handle, int driver, T object) throws SqlException {
-        shared(handle, ObjList::new).extendAndSet(driver, object);
-    }
-
-    /**
      * Adds the frames of a table scan of the execution, which the execution checks and reads under one snapshot per
      * table, see {@link BatchExecution#shareTableSnapshots}.
      */
-    void addTableScan(AbstractPartitionFrameCursorFactory frames) {
+    public void addTableScan(AbstractPartitionFrameCursorFactory frames) {
         tableScans.add(frames);
     }
 
     /**
      * Adds the frames of a read of a table that the plan proves empty, which checks that the context may read what it
      * references at each opening, and so does an empty input that replaces an input holding it, see
-     * {@link EmptiedDescriptor}. The execution neither checks the read's table version nor reads it under a snapshot.
+     * {@link PhysicalEmptied}. The execution neither checks the read's table version nor reads it under a snapshot.
      */
-    void addEmptyRead(PartitionFrameCursorFactory frames) {
+    public void addEmptyRead(PartitionFrameCursorFactory frames) {
         emptyReads.add(frames);
     }
 
@@ -253,21 +271,41 @@ public final class ExecutionScope {
      * The lists the reads of tables of the builds of the scope join, which a sub-query the build generates or
      * instantiates shares, see {@link #addTableScan} and {@link #addEmptyRead}.
      */
-    ObjList<PartitionFrameCursorFactory> getEmptyReads() {
+    public ObjList<PartitionFrameCursorFactory> getEmptyReads() {
         return emptyReads;
     }
 
-    ObjList<AbstractPartitionFrameCursorFactory> getTableScans() {
+    /** What the programs of the execution share, see {@link #enter}. */
+    public ExpressionShares getShares() {
+        return shares;
+    }
+
+    public ObjList<AbstractPartitionFrameCursorFactory> getTableScans() {
         return tableScans;
     }
 
     /**
-     * Enters {@code planData}, the plan data of a node's expressions, and {@code results}, the scalar results the build shares,
-     * for the expressions a build lowers until the returned scope closes, see
-     * {@link FunctionInstantiator#enterBatchPlanData}.
+     * Enters {@code planData}, the plan data of a node's expressions, for the expressions the build of an object of the
+     * node lowers until the returned scope closes. Their programs share the dictionaries and the values that no row changes
+     * with all programs of the execution, see {@link ExpressionShares}, and the functions of several drivers share what the
+     * first of them reads of sub-queries, see {@link FunctionInstantiator#enterBatchPlanData}.
      */
-    QuietCloseable enter(ExpressionPlanData planData, ExpressionPlanData.@Nullable ScalarResults results) {
-        return functionInstantiator.enterBatchPlanData(planData, results);
+    public QuietCloseable enter(ExpressionPlanData planData) {
+        return functionInstantiator.enterBatchPlanData(planData, driverCount > 1 ? this : null, shares);
+    }
+
+    /**
+     * What the drivers of the stage of {@code planData} share of the sub-queries that they read. The first function that
+     * reads one makes it, as most nodes read none.
+     */
+    public ExpressionPlanData.ScalarResults shareScalarResults(ExpressionPlanData planData) {
+        final Handle<ExpressionPlanData.ScalarResults> handle = planData.getScalarResults();
+        ExpressionPlanData.ScalarResults results = find(handle);
+        if (results == null) {
+            results = new ExpressionPlanData.ScalarResults();
+            put(handle, results);
+        }
+        return results;
     }
 
     /**
@@ -275,18 +313,43 @@ public final class ExecutionScope {
      * {@code types}, see {@link NativeExpression#of}: a planner creates it under {@code planData}, the plan data of the
      * node it constructs, for what the program decides for the plan, and each build of the node evaluates it.
      */
-    NativeExpression planProgram(ExpressionPlanData planData, ObjList<BoundExpression> expressions, @Nullable IntList types, OutputSchema input)
+    public NativeExpression planProgram(ExpressionPlanData planData, ObjList<BoundExpression> expressions, @Nullable IntList types, OutputSchema input)
             throws SqlException {
-        try (QuietCloseable ignored = enter(planData, null)) {
-            return planData.program(expressions, types, input, functionInstantiator, executionContext);
+        return planProgram(planData, expressions, types, null, input);
+    }
+
+    public NativeExpression planProgram(ExpressionPlanData planData, ObjList<BoundExpression> expressions, @Nullable IntList types, @Nullable BitSet compactRoots,
+                                 OutputSchema input) throws SqlException {
+        try (QuietCloseable ignored = functionInstantiator.enterBatchPlanData(planData, null, shares)) {
+            return planData.program(expressions, types, compactRoots, input, functionInstantiator, executionContext);
         }
     }
 
     /**
-     * Counts an instantiation of a descriptor for the compile observer of the tests, see
+     * Tells the scope that it builds an object of driver {@code driver}, and returns the driver it built for before, which
+     * the caller enters again.
+     */
+    public int enterDriver(int driver) {
+        final int outer = this.driver;
+        this.driver = driver;
+        return outer;
+    }
+
+    /**
+     * Tells the analysis of the execution, if any, which operation of the plan {@code object} does the work of, which
+     * {@code node} built.
+     */
+    public void onBuild(PhysicalNode<?> node, Object object) {
+        if (analysis != null) {
+            analysis.add(object, node);
+        }
+    }
+
+    /**
+     * Counts an instantiation of a physical node for the compile observer of the tests, see
      * {@link BatchTestHooks#getCompileObserver}.
      */
-    void onInstantiate() {
+    public void onInstantiate() {
         final BatchTestHooks.CompileObserver observer = executionContext.getCairoEngine().getBatchTestHooks().getCompileObserver();
         if (observer != null) {
             observer.onInstantiate();
@@ -294,7 +357,7 @@ public final class ExecutionScope {
     }
 
     /**
-     * Builds an object of the execution that several descriptors share, see {@link #shared}.
+     * Builds an object of the execution that several physical nodes share, see {@link #shared}.
      */
     @FunctionalInterface
     public interface Factory<T> {

@@ -1,10 +1,12 @@
 use crate::allocator::QdbAllocator;
+use crate::parquet_read::decode_progress::SharedPage;
 use crate::parquet_read::{ColumnChunkBuffers, ExternalColumnView, RowGroupBuffers};
 use jni::objects::JClass;
 use jni::JNIEnv;
 use qdb_core::cairo::CairoException;
 use std::mem::{offset_of, size_of};
-use std::slice;
+use std::sync::Arc;
+use std::{ptr, slice};
 
 #[no_mangle]
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -39,6 +41,16 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_RowGroupBuff
 
 #[no_mangle]
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_RowGroupBuffers_isMmapReferenced(
+    _env: JNIEnv,
+    _class: JClass,
+    buffers: *const RowGroupBuffers,
+) -> jni::sys::jboolean {
+    unsafe { buffers.as_ref() }.map_or(0, |b| u8::from(b.is_mmap_referenced()))
+}
+
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_RowGroupBuffers_retainedCapacity(
     _env: JNIEnv,
     _class: JClass,
@@ -46,6 +58,43 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_RowGroupBuff
     include_descriptors: jni::sys::jboolean,
 ) -> usize {
     unsafe { buffers.as_ref() }.map_or(0, |b| b.retained_capacity(include_descriptors != 0))
+}
+
+/// The address of the page `index` among the shared ones of the column in `slot`, or null past the
+/// last.
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_RowGroupBuffers_sharedPage(
+    _env: JNIEnv,
+    _class: JClass,
+    buffers: *const RowGroupBuffers,
+    slot: i32,
+    index: i32,
+) -> *const SharedPage {
+    let pages = unsafe { buffers.as_ref() }.and_then(|b| b.window_pages.get(slot as usize));
+    let page = pages.and_then(|pages| pages.pages().get(index as usize));
+    page.map_or(ptr::null(), Arc::as_ptr)
+}
+
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_RowGroupBuffers_sharedPageCapacity(
+    _env: JNIEnv,
+    _class: JClass,
+    page: *const SharedPage,
+) -> usize {
+    unsafe { page.as_ref() }.map_or(0, SharedPage::capacity)
+}
+
+/// The slots of the columns that may have shared pages.
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_RowGroupBuffers_sharedPageSlots(
+    _env: JNIEnv,
+    _class: JClass,
+    buffers: *const RowGroupBuffers,
+) -> i32 {
+    unsafe { buffers.as_ref() }.map_or(0, |b| b.window_pages.len() as i32)
 }
 
 #[no_mangle]
@@ -172,4 +221,12 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_RowGroupBuff
     _class: JClass,
 ) -> usize {
     offset_of!(ColumnChunkBuffers, top_rows_count)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_RowGroupBuffers_chunkDictIdOffset(
+    _env: JNIEnv,
+    _class: JClass,
+) -> usize {
+    offset_of!(ColumnChunkBuffers, dict_id)
 }

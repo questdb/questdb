@@ -39,12 +39,15 @@
 
 use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::error::KernelResult;
+use crate::kernel::expr::ops::regex::direct::Direct;
 use crate::kernel::expr::ops::regex::grapheme::next_boundary;
 use crate::kernel::expr::ops::regex::program::{Loop, OnlyRun, Op, Program, Settled, UNSET};
 use crate::kernel::expr::ops::regex::set::is_in;
-use crate::kernel::expr::ops::regex::syntax::{Assert, Fold, Mode};
+use crate::kernel::expr::ops::regex::syntax::{Assert, Fold, Mode, UNBOUNDED};
 use crate::kernel::expr::ops::regex::text::Text;
 use crate::kernel::expr::ops::regex::unicode;
+use crate::kernel::lists::{Excess, Renew};
+use crate::kernel::simd::{dispatch, Simd as Isa, SimdTask, Tier};
 use std::sync::LazyLock;
 
 /// The most ways the matcher keeps: a pattern that reaches it would run out of
@@ -124,11 +127,13 @@ pub struct Machine {
     last: u32,
     /// The end of the match before, where `\G` matches.
     resume: u32,
-    steps: u64,
-    /// The steps left for the texts that take more than those they come with.
+    /// The steps that a text may take besides those it comes with.
     budget: u64,
-    /// Whether the text has only the steps it comes with.
-    is_trial: bool,
+    /// The steps that the text may take, and those that it has left.
+    allowed: u64,
+    steps: u64,
+    /// The steps of the texts before it.
+    taken: u64,
     members: Members,
 }
 
@@ -159,6 +164,24 @@ enum Way {
 
 use Way::{Done, Fail, On};
 
+/// [`Machine::find`] on a tier.
+struct Find<'a, T> {
+    machine: &'a mut Machine,
+    program: &'a Program,
+    text: T,
+    from: usize,
+}
+
+impl<T: Text> SimdTask for Find<'_, T> {
+    type Output = Found<bool>;
+
+    #[inline(always)]
+    fn run<S: Isa>(self, simd: S) -> Found<bool> {
+        let Self { machine, program, text, from } = self;
+        machine.find_on(simd, program, text, from)
+    }
+}
+
 impl Machine {
     pub fn new(allocator: &QdbAllocator) -> Self {
         Self {
@@ -170,32 +193,54 @@ impl Machine {
             noted: AcVec::new_in(allocator.clone()),
             last: 0,
             resume: 0,
-            steps: 0,
             budget: 0,
-            is_trial: false,
+            allowed: 0,
+            steps: 0,
+            taken: 0,
             members: Members::default(),
         }
     }
 
-    /// Allows the texts that follow `steps` steps together, besides those that
-    /// each comes with.
+    /// Releases per-execution state and frees reusable vectors while `excess` asks.
+    pub fn renew(&mut self, excess: &mut Excess) {
+        self.slots.renew(excess);
+        self.changes.renew(excess);
+        self.frames.renew(excess);
+        self.memo.renew(excess);
+        self.noted.renew(excess);
+        self.body = UNSET;
+        self.last = 0;
+        self.resume = 0;
+        self.budget = 0;
+        self.allowed = 0;
+        self.steps = 0;
+        self.taken = 0;
+        self.members = Members::default();
+    }
+
+    /// Allows each of the texts that follow `steps` steps besides those it comes with, and
+    /// counts what they take from 0 on.
     pub fn allow(&mut self, steps: u64) {
-        self.steps = steps;
         self.budget = steps;
+        (self.allowed, self.steps, self.taken) = (0, 0, 0);
+    }
+
+    /// The steps of the texts so far.
+    #[inline(always)]
+    pub fn taken(&self) -> u64 {
+        self.taken + (self.allowed - self.steps)
     }
 
     /// Starts a text of `len` units: `Matcher.reset`. In a trial it has few
     /// steps, because something else can match it when it runs out of them.
     pub fn reset(&mut self, len: usize, is_trial: bool) {
-        if !self.is_trial {
-            self.budget = self.budget.min(self.steps);
-        }
-        self.is_trial = is_trial;
-        self.steps = if is_trial {
+        self.taken = self.taken();
+        self.allowed = if is_trial {
             TRIAL_STEPS + TRIAL_STEPS_PER_UNIT * len as u64
         } else {
             self.budget + STEPS_PER_UNIT * (len as u64 + 1)
         };
+        self.steps = self.allowed;
         self.last = 0;
         self.resume = 0;
         self.members = Members::default();
@@ -203,15 +248,48 @@ impl Machine {
 
     /// `Matcher.find`: finds the first match that starts at `from` or later.
     /// Its groups are [`Self::group`].
-    pub fn find<T: Text>(&mut self, program: &Program, text: T, from: usize) -> Found<bool> {
-        if program.is_anchored && from > 0 {
-            return Ok(Ok(false));
-        }
+    pub fn find<T: Text>(
+        &mut self,
+        tier: Tier,
+        program: &Program,
+        text: T,
+        from: usize,
+    ) -> Found<bool> {
+        dispatch(tier, Find { machine: self, program, text, from })
+    }
+
+    /// The slots for the matches of `program`, and the steps of the texts so far, for a
+    /// [`Direct`].
+    #[inline(always)]
+    pub fn slots(&mut self, program: &Program) -> KernelResult<(&mut [u32], &mut u64)> {
         if self.slots.len() != program.slots {
             self.slots.resize(program.slots, UNSET)?;
         }
+        Ok((&mut self.slots, &mut self.taken))
+    }
+
+    #[inline(always)]
+    fn find_on<S: Isa, T: Text>(
+        &mut self,
+        simd: S,
+        program: &Program,
+        text: T,
+        from: usize,
+    ) -> Found<bool> {
+        if program.is_anchored && from > 0 {
+            return Ok(Ok(false));
+        }
+        let (slots, steps) = self.slots(program)?;
+        if let Some(direct) = &program.direct {
+            *steps += Direct::steps(text.len());
+            let end = direct.find(simd, text, slots);
+            if let Some(end) = end {
+                (slots[0], slots[1]) = (0, end as u32);
+            }
+            return Ok(Ok(end.is_some()));
+        }
         if let Some(run) = &program.only_run {
-            return Ok(Ok(self.find_run(run, text, from)));
+            return Ok(Ok(self.find_run(simd, run, text, from)));
         }
         self.slots.fill(UNSET);
         self.clear_memo();
@@ -228,7 +306,7 @@ impl Machine {
             }
             let is_start = start < text.len() && program.first.contains(text.unit(start));
             if is_start || !program.skips {
-                match self.run(program, text, start)? {
+                match self.run(simd, program, text, start)? {
                     Ok(false) => {}
                     Ok(true) => {
                         self.slots[0] = start as u32;
@@ -245,7 +323,9 @@ impl Machine {
                 1
             };
             if program.skips && !is_start {
-                start = program.first.skip(text, start);
+                let before = start;
+                start = program.first.skip(simd, text, start);
+                self.spend(start - before);
             }
         }
         Ok(Ok(false))
@@ -253,10 +333,10 @@ impl Machine {
 
     /// [`Self::find`] of a pattern that is one run, in time linear in the text.
     #[inline(always)]
-    fn find_run<T: Text>(&mut self, run: &OnlyRun, text: T, from: usize) -> bool {
+    fn find_run<S: Isa, T: Text>(&mut self, simd: S, run: &OnlyRun, text: T, from: usize) -> bool {
         let mut start = from;
         loop {
-            let (bits, count) = self.members(run, text, start);
+            let (bits, count) = self.members(simd, run, text, start);
             if bits != 0 {
                 start += bits.trailing_zeros() as usize;
                 break;
@@ -271,7 +351,7 @@ impl Machine {
             end += text.code_at(start).1;
         } else {
             loop {
-                let (bits, count) = self.members(run, text, end);
+                let (bits, count) = self.members(simd, run, text, end);
                 let more = bits.trailing_ones() as usize;
                 end += more;
                 if more < count || count == 0 {
@@ -290,13 +370,19 @@ impl Machine {
     /// A bit for each unit of `text` from `at` on that says whether `run` has it,
     /// and the number of the bits, 0 at the end of the text alone.
     #[inline(always)]
-    fn members<T: Text>(&mut self, run: &OnlyRun, text: T, at: usize) -> (u64, usize) {
+    fn members<S: Isa, T: Text>(
+        &mut self,
+        simd: S,
+        run: &OnlyRun,
+        text: T,
+        at: usize,
+    ) -> (u64, usize) {
         let Members { from, to, .. } = self.members;
         if at < from || at >= to {
             if at >= text.len() {
                 return (0, 0);
             }
-            let (bits, to) = run.members(text, at);
+            let (bits, to) = run.members(simd, text, at);
             self.members = Members { bits, from: at, to };
         }
         let Members { bits, from, to } = self.members;
@@ -322,7 +408,14 @@ impl Machine {
 
     /// Matches the pattern at `start`. Without a match, the slots are as they
     /// were, but for the groups that a body captured.
-    fn run<T: Text>(&mut self, program: &Program, text: T, start: usize) -> Found<bool> {
+    #[inline(always)]
+    fn run<S: Isa, T: Text>(
+        &mut self,
+        simd: S,
+        program: &Program,
+        text: T,
+        start: usize,
+    ) -> Found<bool> {
         self.frames.clear();
         self.changes.clear();
         self.body = UNSET;
@@ -333,7 +426,7 @@ impl Machine {
             }
             self.steps -= 1;
             way = match way {
-                On(at, position) => self.step(program, text, at, position)?,
+                On(at, position) => self.step(simd, program, text, at, position)?,
                 Done(end) => {
                     self.last = end as u32;
                     return Ok(Ok(true));
@@ -345,7 +438,7 @@ impl Machine {
                     };
                     self.frames.truncate(self.frames.len() - 1);
                     self.undo(frame.changes as usize, 0);
-                    self.retry(program, text, frame)?
+                    self.retry(simd, program, text, frame)?
                 }
             };
         }
@@ -353,8 +446,9 @@ impl Machine {
 
     /// Runs the instruction `at`.
     #[inline(always)]
-    fn step<T: Text>(
+    fn step<S: Isa, T: Text>(
         &mut self,
+        simd: S,
         program: &Program,
         text: T,
         at: u32,
@@ -454,7 +548,10 @@ impl Machine {
             }
             Op::Run { set, min, max, mode, has_bodies, group, .. } => {
                 let set = program.set(set);
-                let (taken, floor) = set.run(text, position, min);
+                let (taken, floor) = match min {
+                    0 => (0, position),
+                    _ => set.run(simd, text, position, min),
+                };
                 if has_bodies && taken > 0 {
                     self.last = floor as u32;
                 }
@@ -469,8 +566,12 @@ impl Machine {
                     }
                     return Ok(On(next, floor));
                 }
-                let (more, end) = set.run(text, floor, max - min);
-                if has_bodies && more > 0 {
+                let end = if max == UNBOUNDED {
+                    set.end_of_run(simd, text, floor)
+                } else {
+                    set.run(simd, text, floor, max - min).1
+                };
+                if has_bodies && end > floor {
                     self.last = end as u32;
                 }
                 self.spend(end - position);
@@ -559,7 +660,14 @@ impl Machine {
     }
 
     /// Goes on with the way of `frame`, whose slots are back.
-    fn retry<T: Text>(&mut self, program: &Program, text: T, frame: Frame) -> KernelResult<Way> {
+    #[inline(always)]
+    fn retry<S: Isa, T: Text>(
+        &mut self,
+        simd: S,
+        program: &Program,
+        text: T,
+        frame: Frame,
+    ) -> KernelResult<Way> {
         let Frame { at, state, .. } = frame;
         let position = frame.position as usize;
         let inst = program.inst(at);
@@ -572,7 +680,9 @@ impl Machine {
                 let floor = state as usize;
                 let mut position = position;
                 loop {
-                    position = after.skip_back(text, floor, position);
+                    let before = position;
+                    position = after.skip_back(simd, text, floor, position);
+                    self.spend(before - position);
                     if position == floor {
                         return Ok(Fail);
                     }
@@ -941,23 +1051,7 @@ impl Machine {
                     }
             }
             Assert::LineEnd { is_unix, is_multiline } => {
-                let rest = text.len() - at;
-                if rest == 0 {
-                    return true;
-                }
-                let is_pair = |at: usize| {
-                    text.unit(at) == '\r' as u32
-                        && at + 1 < text.len()
-                        && text.unit(at + 1) == '\n' as u32
-                };
-                if !is_multiline && rest > 1 && (is_unix || rest > 2 || !is_pair(at)) {
-                    return false;
-                }
-                match char::from_u32(text.unit(at)) {
-                    Some('\n') => is_unix || at == 0 || !is_pair(at - 1),
-                    Some('\r' | '\u{85}' | '\u{2028}' | '\u{2029}') => !is_unix,
-                    _ => false,
-                }
+                is_line_end(text, at, is_unix, is_multiline)
             }
             Assert::Resume => at == self.resume as usize,
             Assert::Boundary { is_negated, is_unicode } => {
@@ -989,6 +1083,25 @@ impl Machine {
                 end <= at
             }
         }
+    }
+}
+
+/// Whether `$` holds at `at`.
+pub fn is_line_end(text: impl Text, at: usize, is_unix: bool, is_multiline: bool) -> bool {
+    let rest = text.len() - at;
+    if rest == 0 {
+        return true;
+    }
+    let is_pair = |at: usize| {
+        text.unit(at) == '\r' as u32 && at + 1 < text.len() && text.unit(at + 1) == '\n' as u32
+    };
+    if !is_multiline && rest > 1 && (is_unix || rest > 2 || !is_pair(at)) {
+        return false;
+    }
+    match char::from_u32(text.unit(at)) {
+        Some('\n') => is_unix || at == 0 || !is_pair(at - 1),
+        Some('\r' | '\u{85}' | '\u{2028}' | '\u{2029}') => !is_unix,
+        _ => false,
     }
 }
 

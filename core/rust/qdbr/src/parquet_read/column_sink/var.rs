@@ -1,6 +1,8 @@
 use crate::allocator::AcVec;
 use crate::parquet::error::{fmt_err, ParquetErrorReason, ParquetResult};
 use crate::parquet_read::column_sink::Pushable;
+use crate::parquet_read::decode::make_room;
+use crate::parquet_read::page::ValuePosition;
 use crate::parquet_read::slicer::DataPageSlicer;
 use crate::parquet_read::ColumnChunkBuffers;
 use crate::parquet_write::array::{append_array_null, append_array_nulls, append_raw_array};
@@ -21,9 +23,6 @@ pub const ARRAY_AUX_SIZE: usize = 2 * size_of::<u64>();
 /// Uses bit 31 to avoid collision with ASCII_FLAG (bit 0), which is stamped
 /// into the same field after fixup completes.
 const SPILL_MARKER: u32 = 0x8000_0000;
-
-/// Bit 2 of a VarcharSlice header, set for a NULL value.
-const SLICE_NULL_FLAG: u32 = 4;
 
 #[inline]
 fn write_offset_sequence(
@@ -58,9 +57,8 @@ pub struct VarcharColumnSink<'a, T: DataPageSlicer> {
 
 impl<T: DataPageSlicer> Pushable for VarcharColumnSink<'_, T> {
     fn reserve(&mut self, count: usize) -> ParquetResult<()> {
-        self.buffers.aux_vec.reserve(count * VARCHAR_AUX_SIZE)?;
-        self.buffers.data_vec.reserve(self.slicer.data_size())?;
-        Ok(())
+        make_room(&mut self.buffers.aux_vec, count, VARCHAR_AUX_SIZE)?;
+        make_room(&mut self.buffers.data_vec, self.slicer.data_size(), 1)
     }
 
     #[inline]
@@ -98,6 +96,14 @@ impl<T: DataPageSlicer> Pushable for VarcharColumnSink<'_, T> {
     fn skip(&mut self, count: usize) -> ParquetResult<()> {
         self.slicer.skip(count)
     }
+
+    fn position(&self, read: usize) -> ValuePosition {
+        self.slicer.position(read)
+    }
+
+    fn resume(&mut self, at: ValuePosition) -> ParquetResult<()> {
+        self.slicer.resume(at)
+    }
 }
 
 impl<'a, T: DataPageSlicer> VarcharColumnSink<'a, T> {
@@ -114,19 +120,16 @@ pub struct StringColumnSink<'a, T: DataPageSlicer> {
 impl<T: DataPageSlicer> Pushable for StringColumnSink<'_, T> {
     fn reserve(&mut self, count: usize) -> ParquetResult<()> {
         if count > 0 {
-            self.buffers
-                .aux_vec
-                .reserve((count + 1) * STRING_AUX_SIZE)?;
-            if self.buffers.aux_vec.is_empty() {
+            let leading = usize::from(self.buffers.aux_vec.is_empty());
+            make_room(&mut self.buffers.aux_vec, count + leading, STRING_AUX_SIZE)?;
+            if leading != 0 {
                 self.buffers
                     .aux_vec
                     .extend_from_slice(0u64.to_le_bytes().as_ref())?;
             }
         }
-        self.buffers
-            .data_vec
-            .reserve(2 * self.slicer.data_size() + size_of::<u32>() * count)?;
-        Ok(())
+        let bytes = 2 * self.slicer.data_size() + size_of::<u32>() * count;
+        make_room(&mut self.buffers.data_vec, bytes, 1)
     }
 
     #[inline]
@@ -229,6 +232,14 @@ impl<T: DataPageSlicer> Pushable for StringColumnSink<'_, T> {
     fn skip(&mut self, count: usize) -> ParquetResult<()> {
         self.slicer.skip(count)
     }
+
+    fn position(&self, read: usize) -> ValuePosition {
+        self.slicer.position(read)
+    }
+
+    fn resume(&mut self, at: ValuePosition) -> ParquetResult<()> {
+        self.slicer.resume(at)
+    }
 }
 
 impl<'a, T: DataPageSlicer> StringColumnSink<'a, T> {
@@ -245,19 +256,16 @@ pub struct BinaryColumnSink<'a, T: DataPageSlicer> {
 impl<T: DataPageSlicer> Pushable for BinaryColumnSink<'_, T> {
     fn reserve(&mut self, count: usize) -> ParquetResult<()> {
         if count > 0 {
-            self.buffers
-                .aux_vec
-                .reserve((count + 1) * STRING_AUX_SIZE)?;
-            if self.buffers.aux_vec.is_empty() {
+            let leading = usize::from(self.buffers.aux_vec.is_empty());
+            make_room(&mut self.buffers.aux_vec, count + leading, STRING_AUX_SIZE)?;
+            if leading != 0 {
                 self.buffers
                     .aux_vec
                     .extend_from_slice(0u64.to_le_bytes().as_ref())?;
             }
         }
-        self.buffers
-            .data_vec
-            .reserve(self.slicer.data_size() + size_of::<u64>() * count)?;
-        Ok(())
+        let bytes = self.slicer.data_size() + size_of::<u64>() * count;
+        make_room(&mut self.buffers.data_vec, bytes, 1)
     }
 
     #[inline]
@@ -343,6 +351,14 @@ impl<T: DataPageSlicer> Pushable for BinaryColumnSink<'_, T> {
     fn skip(&mut self, count: usize) -> ParquetResult<()> {
         self.slicer.skip(count)
     }
+
+    fn position(&self, read: usize) -> ValuePosition {
+        self.slicer.position(read)
+    }
+
+    fn resume(&mut self, at: ValuePosition) -> ParquetResult<()> {
+        self.slicer.resume(at)
+    }
 }
 
 impl<'a, T: DataPageSlicer> BinaryColumnSink<'a, T> {
@@ -358,9 +374,8 @@ pub struct RawArrayColumnSink<'a, T: DataPageSlicer> {
 
 impl<T: DataPageSlicer> Pushable for RawArrayColumnSink<'_, T> {
     fn reserve(&mut self, count: usize) -> ParquetResult<()> {
-        self.buffers.aux_vec.reserve(count * ARRAY_AUX_SIZE)?;
-        self.buffers.data_vec.reserve(self.slicer.data_size())?;
-        Ok(())
+        make_room(&mut self.buffers.aux_vec, count, ARRAY_AUX_SIZE)?;
+        make_room(&mut self.buffers.data_vec, self.slicer.data_size(), 1)
     }
 
     #[inline]
@@ -397,6 +412,14 @@ impl<T: DataPageSlicer> Pushable for RawArrayColumnSink<'_, T> {
     fn skip(&mut self, count: usize) -> ParquetResult<()> {
         self.slicer.skip(count)
     }
+
+    fn position(&self, read: usize) -> ValuePosition {
+        self.slicer.position(read)
+    }
+
+    fn resume(&mut self, at: ValuePosition) -> ParquetResult<()> {
+        self.slicer.resume(at)
+    }
 }
 
 impl<'a, T: DataPageSlicer> RawArrayColumnSink<'a, T> {
@@ -413,8 +436,7 @@ pub struct VarcharSliceColumnSink<'a, T: DataPageSlicer> {
 
 impl<T: DataPageSlicer> Pushable for VarcharSliceColumnSink<'_, T> {
     fn reserve(&mut self, count: usize) -> ParquetResult<()> {
-        self.buffers.aux_vec.reserve(count * VARCHAR_AUX_SIZE)?;
-        Ok(())
+        make_room(&mut self.buffers.aux_vec, count, VARCHAR_AUX_SIZE)
     }
 
     #[inline]
@@ -445,6 +467,14 @@ impl<T: DataPageSlicer> Pushable for VarcharSliceColumnSink<'_, T> {
     fn skip(&mut self, count: usize) -> ParquetResult<()> {
         self.slicer.skip(count)
     }
+
+    fn position(&self, read: usize) -> ValuePosition {
+        self.slicer.position(read)
+    }
+
+    fn resume(&mut self, at: ValuePosition) -> ParquetResult<()> {
+        self.slicer.resume(at)
+    }
 }
 
 impl<'a, T: DataPageSlicer> VarcharSliceColumnSink<'a, T> {
@@ -465,9 +495,8 @@ pub struct VarcharSliceSpillSink<'a, T: DataPageSlicer> {
 
 impl<T: DataPageSlicer> Pushable for VarcharSliceSpillSink<'_, T> {
     fn reserve(&mut self, count: usize) -> ParquetResult<()> {
-        self.buffers.aux_vec.reserve(count * VARCHAR_AUX_SIZE)?;
-        self.buffers.data_vec.reserve(self.slicer.data_size())?;
-        Ok(())
+        make_room(&mut self.buffers.aux_vec, count, VARCHAR_AUX_SIZE)?;
+        make_room(&mut self.buffers.data_vec, self.slicer.data_size(), 1)
     }
 
     #[inline]
@@ -545,72 +574,62 @@ impl<'a, T: DataPageSlicer> VarcharSliceSpillSink<'a, T> {
 /// pages and dictionaries of the chunk or in the file, into `data_vec`, and lets go of the page
 /// buffers, so the chunk holds the values of its rows alone; returns the bytes copied. The pages a
 /// window shares with its progress are not the chunk's: the caller lets go of them, see
-/// `WindowPages::release`. NULL and empty entries point at nothing and stay as they are. The
-/// entries already in `data_vec` turn back into spill offsets first, since `data_vec` may move as
-/// it grows.
+/// `WindowPages::release`. NULL and empty entries point at nothing and stay as they are.
 pub fn copy_varchar_slices(bufs: &mut ColumnChunkBuffers) -> ParquetResult<usize> {
-    let entry_count = bufs.aux_vec.len() / VARCHAR_AUX_SIZE;
-    let data_base = bufs.data_vec.as_ptr() as usize;
-    let data_end = data_base + bufs.data_vec.len();
-    let mut copied = 0usize;
-    for i in 0..entry_count {
-        let (len, addr) = slice_entry(&bufs.aux_vec, i);
+    let held_len = bufs.data_vec.len();
+    let held = bufs.data_vec.as_ptr_range();
+    let held = held.start as usize..held.end as usize;
+    let copied = bufs
+        .aux_vec
+        .as_chunks()
+        .0
+        .iter()
+        .map(slice_value)
+        .filter(|(_, address)| !held.contains(address))
+        .map(|(len, _)| len)
+        .sum::<usize>();
+    bufs.data_vec.reserve(copied)?;
+    // the values in `data_vec` move with it, and it stays where it is from here on
+    let base = bufs.data_vec.as_ptr() as usize;
+    // SAFETY: `reserve(copied)` ensured `data_vec` has room for `held_len + copied` bytes.
+    let spare_ptr = unsafe { bufs.data_vec.as_mut_ptr().add(held_len) };
+    let mut written = 0usize;
+    for entry in bufs.aux_vec.as_chunks_mut().0 {
+        let (len, address) = slice_value(entry);
         if len == 0 {
             continue;
         }
-        if addr >= data_base && addr + len <= data_end {
-            write_spill_entry(&mut bufs.aux_vec, i, addr - data_base);
+        let address = if held.contains(&address) {
+            address - held.start + base
         } else {
-            copied += len;
-        }
+            // SAFETY: `written + len <= copied` and the source points at `len` initialized bytes
+            // outside `data_vec` (in a page buffer or file that stays alive until this copy ends).
+            let dst = unsafe { spare_ptr.add(written) };
+            unsafe { ptr::copy_nonoverlapping(address as *const u8, dst, len) };
+            written += len;
+            dst as usize
+        };
+        entry[8..].copy_from_slice(&(address as u64).to_le_bytes());
     }
-    bufs.data_vec.reserve(copied)?;
-    for i in 0..entry_count {
-        let (len, addr) = slice_entry(&bufs.aux_vec, i);
-        if len == 0 || is_spill_entry(&bufs.aux_vec, i) {
-            continue;
-        }
-        let offset = bufs.data_vec.len();
-        // SAFETY: the decode wrote the entry to point at `len` bytes of a page buffer of the
-        // chunk, which the chunk keeps until this copy ends, or of the file it decoded from.
-        let value = unsafe { std::slice::from_raw_parts(addr as *const u8, len) };
-        bufs.data_vec.extend_from_slice(value)?;
-        write_spill_entry(&mut bufs.aux_vec, i, offset);
-    }
-    fixup_varchar_slice_spill_pointers(bufs);
+    debug_assert_eq!(written, copied);
+    // SAFETY: `reserve(copied)` made room and the loop above initialized all `written` bytes.
+    unsafe { bufs.data_vec.set_len(held_len + written) };
     bufs.page_buffers.clear();
+    bufs.borrowed_varchar_bytes = false;
     bufs.refresh_ptrs()?;
     Ok(copied)
 }
 
-/// The length and the address of the value of VarcharSlice entry `index` of `aux`, a length of 0
-/// for a NULL or an empty value.
-fn slice_entry(aux: &[u8], index: usize) -> (usize, usize) {
-    let entry = index * VARCHAR_AUX_SIZE;
-    let header = u32::from_le_bytes([aux[entry], aux[entry + 1], aux[entry + 2], aux[entry + 3]]);
-    if header & SLICE_NULL_FLAG != 0 {
-        return (0, 0);
-    }
-    let mut addr = [0u8; 8];
-    addr.copy_from_slice(&aux[entry + 8..entry + 16]);
-    ((header >> 4) as usize, u64::from_le_bytes(addr) as usize)
-}
-
-fn is_spill_entry(aux: &[u8], index: usize) -> bool {
-    let entry = index * VARCHAR_AUX_SIZE;
-    u32::from_le_bytes([
-        aux[entry + 4],
-        aux[entry + 5],
-        aux[entry + 6],
-        aux[entry + 7],
-    ]) & SPILL_MARKER
-        != 0
-}
-
-fn write_spill_entry(aux: &mut [u8], index: usize, offset: usize) {
-    let entry = index * VARCHAR_AUX_SIZE;
-    aux[entry + 4..entry + 8].copy_from_slice(&SPILL_MARKER.to_le_bytes());
-    aux[entry + 8..entry + 16].copy_from_slice(&(offset as u64).to_le_bytes());
+/// The length and the address of the value of a VarcharSlice entry, a length of 0 for a NULL or
+/// an empty value.
+#[inline(always)]
+fn slice_value(entry: &[u8; VARCHAR_AUX_SIZE]) -> (usize, usize) {
+    let [header, address] = [&entry[..8], &entry[8..]].map(|word| {
+        let mut bytes = [0; 8];
+        bytes.copy_from_slice(word);
+        u64::from_le_bytes(bytes)
+    });
+    ((header as u32 >> 4) as usize, address as usize)
 }
 
 /// Fixup pass: convert offsets stored in spill aux entries to absolute pointers.
@@ -659,5 +678,56 @@ pub fn fixup_varchar_slice_spill_pointers(bufs: &mut ColumnChunkBuffers) {
         // Replace with pointer = data_base + offset
         let ptr = data_base + offset;
         aux[entry_offset + 8..entry_offset + 16].copy_from_slice(&ptr.to_le_bytes());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::allocator::TestAllocatorState;
+
+    #[test]
+    fn a_chunk_copies_the_values_outside_it() {
+        // values of a page, of the data of the chunk, which moves as it grows, empty ones and NULLs
+        let page: Vec<u8> = (0..100_000).map(|i| (i % 251) as u8).collect();
+        let held: Vec<u8> = (0..5_000).map(|i| (i % 13) as u8).collect();
+        let tas = TestAllocatorState::new();
+        let mut bufs = ColumnChunkBuffers::new(tas.allocator());
+        bufs.data_vec.extend_from_slice(&held).unwrap();
+        let mut expected: Vec<Option<&[u8]>> = Vec::new();
+        for i in 0..900 {
+            let len = i % 90;
+            let value = match i % 4 {
+                0 => {
+                    append_varchar_slice_null(&mut bufs.aux_vec).unwrap();
+                    expected.push(None);
+                    continue;
+                }
+                1 => &held[5 * i..][..len],
+                _ => &page[100 * i..][..len],
+            };
+            let address = match i % 4 {
+                1 => bufs.data_vec.as_ptr() as usize + 5 * i,
+                _ => value.as_ptr() as usize,
+            };
+            for word in [((len as u64) << 4) | 1, address as u64] {
+                bufs.aux_vec.extend_from_slice(&word.to_le_bytes()).unwrap();
+            }
+            expected.push(Some(value));
+        }
+        let copied = copy_varchar_slices(&mut bufs).unwrap();
+        assert_eq!(held.len() + copied, bufs.data_vec.len());
+        let data = bufs.data_vec.as_ptr_range();
+        for (entry, expected) in bufs.aux_vec.as_chunks().0.iter().zip(&expected) {
+            let (len, address) = slice_value(entry);
+            assert_eq!(expected.map_or(0, |value| value.len()), len);
+            assert_eq!(expected.is_none(), entry[0] & 4 != 0);
+            if let Some(expected) = expected.filter(|value| !value.is_empty()) {
+                assert!(data.contains(&(address as *const u8)));
+                // SAFETY: the value lies in the data of the chunk
+                let value = unsafe { std::slice::from_raw_parts(address as *const u8, len) };
+                assert_eq!(expected, value);
+            }
+        }
     }
 }

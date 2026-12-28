@@ -114,18 +114,23 @@ public final class PartitionFrameState {
     }
 
     /**
-     * The shared mapping of a local Parquet base's data file, or 0 for a remote or native base.
+     * The shared mapping of a local Parquet base's data file, once {@link PartitionFrameStateFactory#mapParquet} has
+     * mapped it, or 0 for a remote or native base.
      */
     public static long getParquetAddr(long state) {
         return headerValue(state, HEADER_PARQUET_ADDR);
     }
 
+    /**
+     * The size of a Parquet base's data file, whether the file is mapped or not.
+     */
     public static long getParquetFileSize(long state) {
         return headerValue(state, HEADER_PARQUET_FILE_SIZE);
     }
 
     /**
-     * The shared mapping of a Parquet base's committed _pm prefix, or 0 for a native base.
+     * The shared mapping of a Parquet base's committed _pm prefix, once {@link PartitionFrameStateFactory#mapParquet} has
+     * mapped it, or 0 for a native base.
      */
     public static long getParquetMetadataAddr(long state) {
         return headerValue(state, HEADER_PARQUET_METADATA_ADDR);

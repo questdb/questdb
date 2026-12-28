@@ -29,13 +29,12 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
-import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.TableReader;
-import io.questdb.cairo.TableReader;
-import io.questdb.cairo.read.ColumnWindow;
+import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.read.FileRead;
 import io.questdb.cairo.read.FileReadPool;
+import io.questdb.cairo.read.FileWindow;
 import io.questdb.cairo.read.FileTask;
 import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
 import io.questdb.cairo.sql.Record;
@@ -98,12 +97,15 @@ import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.Nullable;
+import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
 
+import java.io.IOException;
+import java.io.RandomAccessFile;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.IdentityHashMap;
@@ -111,14 +113,11 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
-import java.util.concurrent.BrokenBarrierException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -126,18 +125,17 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.zip.CRC32;
 
 /**
- * The batch engine's scan of native partitions with explicit reads of the column files, see
- * {@code cairo.sql.batch.read.mode}: it returns what legacy returns, through the page cache and past it, and maps no
- * column file of the table it reads.
+ * The batch engine's scan with explicit reads of the column files of native partitions and of the files of Parquet ones,
+ * see {@code cairo.sql.batch.read.mode}: it returns what legacy returns, through the page cache and past it, and maps none
+ * of the files.
  */
 @RunWith(Parameterized.class)
 public class BatchExplicitReadTest extends AbstractCairoTest {
-    // what a query held when its memory limit refused an allocation, the allocation and its memory tag, in the messages
-    // of Java and of native code
-    private static final Pattern LIMIT_EXCEEDED = Pattern.compile("query memory limit exceeded (?:\\[.*used=(\\d+), size=(\\d+), memoryTag=(\\d+)"
-            + "|when allocating (\\d+) with tag (\\d+) \\(used: (\\d+))");
+    // what a query held when its memory limit refused an allocation, the allocation and its memory tag
+    private static final Pattern LIMIT_EXCEEDED = Pattern.compile("query memory limit exceeded \\[.*used=(\\d+), size=(\\d+), memoryTag=(\\d+)");
     // the bytes a row of the table of testLateReadCountersMatchTheirModel takes of l, u, the aux entries of v and its
     // values, and their sum; and of ts as well, which a scan from the last row to the first reads to order its output
     private static final long[] BACKWARD_PAYLOAD_WIDTHS = {Long.BYTES, Long.BYTES, 32, 16, 1_024};
@@ -163,9 +161,306 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
     @Before
     public void setUp() {
         super.setUp();
+        // Differential batch-vs-legacy suite: inline baselines assume LEGACY while batch paths switch explicitly.
+        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
         setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "io");
         setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED, String.valueOf(isDirect));
         setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_WORKER_COUNT, 2);
+        // the drivers of a few rows show what those of many do
+        engine.getBatchTestHooks().setSmallDataShared(true);
+    }
+
+    @After
+    @Override
+    public void tearDown() throws Exception {
+        TestLatchedCounterFunctionFactory.reset(null);
+        sqlExecutionContext.setQueryEngine(configuration.getSqlQueryEngine());
+        super.tearDown();
+    }
+
+    @Test
+    public void testSkewedRowGroupPrefetchBriefLimitAddColumnAndBackoff() throws Exception {
+        // Exercises IoRowGroups.prefetchNext(), ChunkStorage per-column full-range tracking, and
+        // ChunkWindow.accountRequestedPrefetch() on an async read pool:
+        // 1) Brief LIMIT 5 skips speculative next-RG prefetch and still reports neededReadBytes > 0,
+        // 2) ADD COLUMN across Parquet partitions resets isPrefetchAllColumns per partition,
+        // 3) Tight memory limit skips speculative prefetch without false OOM,
+        // 4) Skewed dictionary-rejected RGs after a full RG back off prefetch and do not inflate neededReadBytes,
+        // 5) Partial-window payload column is not falsely marked full-RG when only the filter column spans the RG.
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 5_000);
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_DATA_PAGE_SIZE, 16_384);
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_COMPRESSION_CODEC, "uncompressed");
+        runParallel((engine, compiler, context) -> {
+            engine.execute("""
+                    CREATE TABLE skew_pq (
+                        ts TIMESTAMP,
+                        k LONG,
+                        a VARCHAR PARQUET(RLE_DICTIONARY),
+                        f LONG,
+                        b VARCHAR
+                    ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL""", context);
+            // Day 1: 8 row groups of 5,000 rows each (40,000 rows).
+            // - Column `a`: RG 0 is all 'hit'; RGs 1..7 alternate 'aaa'/'zzz' so row-group min/max ('aaa'..'zzz')
+            //   cannot prune `a = 'hit'` and Parquet dictionary filtering must reject RGs 1..7.
+            // - Column `f`: RG 0 matches only the first 50 rows (x <= 50), RGs 1..7 match 0 rows (f = 1).
+            engine.execute("""
+                    INSERT INTO skew_pq
+                    SELECT ('2024-01-01'::TIMESTAMP + x * 1_000_000L)::TIMESTAMP,
+                        x,
+                        CASE WHEN x <= 5_000 THEN 'hit' WHEN x % 2 = 0 THEN 'aaa' ELSE 'zzz' END,
+                        CASE WHEN x <= 50 THEN 1 ELSE 0 END,
+                        rpad(x::VARCHAR, 180, '.')
+                    FROM long_sequence(40_000)""", context);
+            // Open day 2 before converting day 1 so day 1 is inactive and converts to Parquet before ADD COLUMN c.
+            engine.execute("INSERT INTO skew_pq VALUES ('2024-01-02T00:00:00.000000Z', 0, 'hit', 1, 'seed')", context);
+            engine.execute("ALTER TABLE skew_pq CONVERT PARTITION TO PARQUET LIST '2024-01-01'", context);
+            engine.execute("ALTER TABLE skew_pq ADD COLUMN c VARCHAR", context);
+            engine.execute("""
+                    INSERT INTO skew_pq
+                    SELECT ('2024-01-02'::TIMESTAMP + x * 1_000_000L)::TIMESTAMP,
+                        x,
+                        'hit',
+                        1,
+                        rpad(x::VARCHAR, 180, '.'),
+                        'added_' || x
+                    FROM long_sequence(10_000)""", context);
+            engine.execute("INSERT INTO skew_pq VALUES ('2024-01-03T00:00:00.000000Z', -1, 'aaa', 0, 't', 't')", context);
+            engine.execute("ALTER TABLE skew_pq CONVERT PARTITION TO PARQUET LIST '2024-01-02'", context);
+
+            // Baseline full scan of day 1 (8 row groups, all columns read whole).
+            final ExchangeEvidence fullDay1 = readEvidence(compiler, context,
+                    "SELECT k, a, f, b FROM skew_pq WHERE ts IN '2024-01-01'");
+            Assert.assertTrue(fullDay1.getReadBytes() > 0);
+            Assert.assertTrue(fullDay1.getNeededReadBytes() > 0);
+
+            // 1. Brief LIMIT 5 skips next-RG speculative prefetch and still accounts active needed bytes.
+            final ExchangeEvidence limitEv = readEvidence(compiler, context,
+                    "SELECT k, a, b, c FROM skew_pq LIMIT 5");
+            Assert.assertTrue("brief LIMIT 5 read too many bytes [limit=" + limitEv.getReadBytes() + ", full=" + fullDay1.getReadBytes() + ']',
+                    limitEv.getReadBytes() < fullDay1.getReadBytes() / 4);
+            Assert.assertTrue("brief LIMIT 5 must report neededReadBytes > 0", limitEv.getNeededReadBytes() > 0);
+
+            // 2. Cross-partition query spanning pre-ADD COLUMN and post-ADD COLUMN Parquet partitions.
+            assertMatchesLegacy(compiler, context, "SELECT k, a, b, c FROM skew_pq");
+
+            // 3. Skewed dictionary selectivity on day 1: RG 0 matches 100%, RGs 1..7 dictionary-rejected (0%).
+            //    Prefetch backs off after RG 1, and neededReadBytes is not inflated by unread data pages in RGs 1..7.
+            final ExchangeEvidence skewEv = readEvidence(compiler, context,
+                    "SELECT k, b FROM skew_pq WHERE ts IN '2024-01-01' AND a = 'hit'");
+            Assert.assertTrue("expected dictionary dropped rows > 0", skewEv.getDictionaryDroppedRows() > 0);
+            Assert.assertTrue("expected dictionary decided morsels > 0", skewEv.getDictionaryDecidedMorsels() > 0);
+            Assert.assertTrue("dictionary-rejected RGs kept prefetching [skewRead=" + skewEv.getReadBytes() + ", fullRead=" + fullDay1.getReadBytes() + ']',
+                    skewEv.getReadBytes() < fullDay1.getReadBytes() / 2);
+            Assert.assertTrue("neededReadBytes inflated by unread prefetched columns [skewNeeded=" + skewEv.getNeededReadBytes() + ", fullNeeded=" + fullDay1.getNeededReadBytes() + ']',
+                    skewEv.getNeededReadBytes() < fullDay1.getNeededReadBytes() / 2);
+
+            // 4. Non-dictionary partial-window filter: `f` is read whole on RG 0 [0, 5000), while wide `b` is only
+            //    decoded for the 50 matching rows in the first window. Per-column range tracking must not mark `b`
+            //    as fully read, so RGs 1..7 never speculatively prefetch `b`'s wide data chunks.
+            final ExchangeEvidence partialEv = readEvidence(compiler, context,
+                    "SELECT k, b FROM skew_pq WHERE ts IN '2024-01-01' AND f = 1");
+            Assert.assertTrue("partial-window payload column `b` was falsely prefetched [partialRead=" + partialEv.getReadBytes() + ", fullRead=" + fullDay1.getReadBytes() + ']',
+                    partialEv.getReadBytes() < fullDay1.getReadBytes() / 3);
+
+            // 5. Tight memory limit skips speculative prefetch cleanly without false OOM.
+            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 4L << 20);
+            try {
+                assertMatchesLegacy(compiler, context, "SELECT k, b, c FROM skew_pq WHERE a = 'hit'");
+            } finally {
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
+            }
+            engine.execute("DROP TABLE skew_pq", context);
+        });
+    }
+
+    @Test
+    public void testWideNativeTableCapsPreopenFds() throws Exception {
+        // Wide native table (40 columns x 10 partitions = 410 column files): preopenAhead scales down native
+        // pre-opens by NATIVE_PREOPEN_FD_BUDGET (64), so peak concurrent open FDs stay strictly bounded (<= 2
+        // partitions at once, ~82 FDs) rather than opening 1 + 4 = 5 partitions (~205 FDs).
+        final AtomicBoolean isTracking = new AtomicBoolean();
+        final AtomicInteger currentOpenFds = new AtomicInteger();
+        final AtomicInteger peakOpenFds = new AtomicInteger();
+        final Set<Long> trackedFds = ConcurrentHashMap.newKeySet();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public boolean close(long fd) {
+                if (trackedFds.remove(fd)) {
+                    currentOpenFds.decrementAndGet();
+                }
+                return super.close(fd);
+            }
+
+            @Override
+            public long openRO(LPSZ name) {
+                return track(name, super.openRO(name));
+            }
+
+            @Override
+            public long openRODirect(LPSZ name) {
+                return track(name, super.openRODirect(name));
+            }
+
+            @Override
+            public long openRONoCache(LPSZ name) {
+                return track(name, super.openRONoCache(name));
+            }
+
+            private long track(LPSZ name, long fd) {
+                if (fd >= 0 && isTracking.get() && Chars.contains(name.asAsciiCharSequence(), "wide_io") && Chars.endsWith(name.asAsciiCharSequence(), ".d")) {
+                    if (trackedFds.add(fd)) {
+                        final int cur = currentOpenFds.incrementAndGet();
+                        peakOpenFds.accumulateAndGet(cur, Math::max);
+                    }
+                }
+                return fd;
+            }
+        };
+        assertMemoryLeak(ff, () -> TestUtils.execute(newPool(), (engine, compiler, context) -> {
+            final StringBuilder ddl = new StringBuilder("CREATE TABLE wide_io (ts TIMESTAMP");
+            final StringBuilder insert = new StringBuilder("INSERT INTO wide_io SELECT ('2024-01-01'::TIMESTAMP + ((x - 1) / 200) * 86_400_000_000L + ((x - 1) % 200) * 1_000_000L)::TIMESTAMP");
+            final StringBuilder select = new StringBuilder("SELECT sum(c0 + c39) s, count() n");
+            for (int i = 0; i < 40; i++) {
+                ddl.append(", c").append(i).append(" LONG");
+                insert.append(", x + ").append(i);
+            }
+            ddl.append(") TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            insert.append(" FROM long_sequence(2_000)");
+            select.append(" FROM wide_io");
+            engine.execute(ddl.toString(), context);
+            engine.execute(insert.toString(), context);
+
+            final StringBuilder allCols = new StringBuilder("SELECT ts");
+            for (int i = 0; i < 40; i++) {
+                allCols.append(", c").append(i);
+            }
+            allCols.append(" FROM wide_io");
+            final String allColsSql = allCols.toString();
+            final StringSink expected = new StringSink();
+            final QueryEngine previousEngine = context.getQueryEngine();
+            context.setQueryEngine(QueryEngine.LEGACY);
+            TestUtils.printSql(compiler, context, allColsSql, expected);
+            engine.releaseInactive();
+
+            // Track open FDs exclusively during the batch explicit-IO scan across all 41 columns x 10 partitions.
+            // Uncapped PREOPEN_AHEAD (4) + 1 active partition would open 5 * 41 = 205 FDs concurrently;
+            // capped targetAhead = max(1, 64 / 41) = 1 keeps peak concurrent FDs <= 2 * 41 (plus at most 1 worker overlap).
+            trackedFds.clear();
+            currentOpenFds.set(0);
+            peakOpenFds.set(0);
+            isTracking.set(true);
+            try {
+                context.setQueryEngine(QueryEngine.BATCH);
+                try (SqlExecutionContextImpl singleWorker = TestUtils.createSqlExecutionCtx(engine, 1)) {
+                    singleWorker.setQueryEngine(QueryEngine.BATCH);
+                    try (
+                            RecordCursorFactory factory = compiler.compile(allColsSql, singleWorker).getRecordCursorFactory();
+                            RecordCursor cursor = factory.getCursor(singleWorker)
+                    ) {
+                        TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
+                    }
+                }
+            } finally {
+                isTracking.set(false);
+                context.setQueryEngine(previousEngine);
+            }
+            // Active partition (41) + at most 1 pre-opened partition (41) = 82 FDs; uncapped would open 5 * 41 = 205 FDs.
+            Assert.assertTrue("expected wide_io column files to be opened, got peak=" + peakOpenFds.get(), peakOpenFds.get() >= 41);
+            Assert.assertTrue("native preopen FD cap exceeded [peakOpenFds=" + peakOpenFds.get() + ']', peakOpenFds.get() <= 90);
+            Assert.assertEquals("leaked wide_io column FDs after cursor close", 0, currentOpenFds.get());
+
+            assertMatchesLegacy(compiler, context, select.toString());
+            engine.execute("DROP TABLE wide_io", context);
+        }, configuration, LOG));
+    }
+
+    @Test
+    public void testIoTableScanPreopenCancelAndMultiDriverMemoryWait() throws Exception {
+        // Verifies (1) mid-stream cancellation while pre-open tasks are running leaks 0 FDs/memory, and
+        // (2) 4 concurrent workers under a tight query memory limit exercise IoTableScan.awaitRowGroupMemory
+        //     (AtomicInteger waitingClaims) across 5 runs with zero lost-wakeup deadlocks.
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 10_000);
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_COMPRESSION_CODEC, "uncompressed");
+        final TestWorkerPool pool = new TestWorkerPool("io-wait", 4, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
+        assertMemoryLeak(() -> TestUtils.execute(pool, (engine, compiler, context) -> {
+            engine.getBatchTestHooks().setSmallDataShared(true);
+            try {
+                engine.execute("CREATE TABLE io_mw (ts TIMESTAMP, k LONG, v VARCHAR) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL", context);
+                engine.execute("""
+                        INSERT INTO io_mw
+                        SELECT ('2024-01-01'::TIMESTAMP + ((x - 1) / 20_000) * 86_400_000_000L + ((x - 1) % 20_000) * 1_000_000L)::TIMESTAMP,
+                            x,
+                            rpad(x::VARCHAR, 180, '.')
+                        FROM long_sequence(120_000)""", context);
+                engine.execute("ALTER TABLE io_mw CONVERT PARTITION TO PARQUET WHERE ts >= 0", context);
+                final String sql = "SELECT k, v FROM io_mw";
+
+                // 1. Mid-stream cancellation during pre-open / multi-partition scan.
+                final AtomicBooleanCircuitBreaker breaker = new AtomicBooleanCircuitBreaker(engine);
+                ((SqlExecutionContextImpl) context).with(breaker);
+                final QueryEngine previousEngine = context.getQueryEngine();
+                context.setQueryEngine(QueryEngine.BATCH);
+                try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
+                    try (RecordCursor cursor = factory.getCursor(context)) {
+                        Assert.assertTrue(cursor.hasNext());
+                        breaker.cancel();
+                        final CairoException err = Assert.assertThrows(CairoException.class, () -> {
+                            while (cursor.hasNext()) {
+                                cursor.getRecord().getLong(0);
+                            }
+                        });
+                        Assert.assertTrue(err.isInterruption());
+                    } finally {
+                        breaker.reset();
+                    }
+                } finally {
+                    context.setQueryEngine(previousEngine);
+                }
+
+                // 2. 4 workers under tight query memory limit -> concurrent awaitRowGroupMemory / leaveRowGroup.
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 12L << 20);
+                try {
+                    for (int run = 0; run < 5; run++) {
+                        assertMatchesLegacy(compiler, context, sql);
+                    }
+                } finally {
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
+                }
+                engine.execute("DROP TABLE io_mw", context);
+
+                // 3. Mixed Parquet -> Native -> Parquet table under tight memory limit: when woken drivers transition
+                //    from Parquet awaitRowGroupMemory onto native partitions or rowsLeft == 0, waitingClaims must
+                //    clear back to 0 rather than staying stuck > 0 for the rest of the scan.
+                engine.execute("CREATE TABLE io_mix (ts TIMESTAMP, k LONG, v VARCHAR) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL", context);
+                engine.execute("""
+                        INSERT INTO io_mix
+                        SELECT ('2024-01-01'::TIMESTAMP + ((x - 1) / 15_000) * 86_400_000_000L + ((x - 1) % 15_000) * 1_000_000L)::TIMESTAMP,
+                            x,
+                            rpad(x::VARCHAR, 200, '.')
+                        FROM long_sequence(180_000)""", context);
+                // Convert days 1..4 and 9..12 to Parquet, leaving days 5..8 native in the middle.
+                engine.execute("""
+                        ALTER TABLE io_mix CONVERT PARTITION TO PARQUET LIST
+                        '2024-01-01', '2024-01-02', '2024-01-03', '2024-01-04',
+                        '2024-01-09', '2024-01-10', '2024-01-11', '2024-01-12'""", context);
+                final AtomicInteger memoryWaits = new AtomicInteger();
+                engine.getBatchTestHooks().setPageWaitObserver(memoryWaits::incrementAndGet);
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 10L << 20);
+                try {
+                    for (int run = 0; run < 3; run++) {
+                        final ExchangeEvidence ev = readEvidence(compiler, context, "SELECT k, v FROM io_mix");
+                        Assert.assertTrue("expected non-empty read bytes", ev.getReadBytes() > 0);
+                    }
+                    Assert.assertTrue("expected drivers to enter awaitRowGroupMemory under 10 MiB limit", memoryWaits.get() > 0);
+                } finally {
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
+                    engine.getBatchTestHooks().setPageWaitObserver(null);
+                }
+                engine.execute("DROP TABLE io_mix", context);
+            } finally {
+                engine.getBatchTestHooks().setSmallDataShared(false);
+            }
+        }, configuration, LOG));
     }
 
     @Test
@@ -203,13 +498,16 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             execute("INSERT INTO sized SELECT (x * 3_600_000_000)::TIMESTAMP, x, 'value ' || x FROM long_sequence(96)");
             // the negative limit sizes the scan of the interval, which reaches the first three days, as the query opens
             final String sql = "SELECT a, v FROM sized WHERE ts BETWEEN '1970-01-01T12:00' AND '1970-01-03T12:00' LIMIT -3";
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             try (RecordCursorFactory factory = select(sql)) {
                 isCounting.set(true);
                 final RecordCursor cursor = factory.getCursor(sqlExecutionContext);
                 isCounting.set(false);
                 try (cursor) {
-                    Assert.assertEquals("{ts.d=3}", new TreeMap<>(opens).toString());
+                    // only the two boundary days (1970-01-01 and 1970-01-03) need timestamp search;
+                    // the interior day (1970-01-02) is wholly inside the interval and counted from metadata alone
+                    Assert.assertEquals("{ts.d=2}", new TreeMap<>(opens).toString());
                     TestUtils.assertCursor("""
                             a\tv
                             58\tvalue 58
@@ -218,7 +516,97 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                             """, cursor, factory.getMetadata(), true, new StringSink());
                 }
             } finally {
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                sqlExecutionContext.setQueryEngine(previousEngine);
+            }
+        });
+    }
+
+    @Test
+    public void testInteriorPartitionsSkipIntervalTimestampSearch() throws Exception {
+        final AtomicInteger tsOpens = new AtomicInteger();
+        final AtomicInteger xOpens = new AtomicInteger();
+        final AtomicBoolean isCounting = new AtomicBoolean();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRO(LPSZ name) {
+                count(name);
+                return super.openRO(name);
+            }
+
+            @Override
+            public long openRODirect(LPSZ name) {
+                count(name);
+                return super.openRODirect(name);
+            }
+
+            @Override
+            public long openRONoCache(LPSZ name) {
+                count(name);
+                return super.openRONoCache(name);
+            }
+
+            private void count(LPSZ name) {
+                if (isCounting.get() && Utf8s.containsAscii(name, "interior~")) {
+                    if (Utf8s.endsWithAscii(name, "ts.d")) {
+                        tsOpens.incrementAndGet();
+                    } else if (Utf8s.endsWithAscii(name, "x.d")) {
+                        xOpens.incrementAndGet();
+                    }
+                }
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            // 10 daily partitions of 10 rows each
+            execute("""
+                    CREATE TABLE interior AS (
+                        SELECT x,
+                            ('2024-01-01'::TIMESTAMP + ((x - 1) / 10) * 86_400_000_000L + ((x - 1) % 10) * 3_600_000_000L)::TIMESTAMP ts
+                        FROM long_sequence(100)
+                    ) TIMESTAMP(ts) PARTITION BY DAY""");
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                // Entirely open-ended upper bound on a partition boundary: all 8 covered partitions are interior ->
+                // zero interval-search opens of ts.d beyond the partition column opens (tsOpens == xOpens)
+                final String allInteriorSql = "SELECT count(), sum(x) FROM interior WHERE ts < '2024-01-09'";
+                tsOpens.set(0);
+                xOpens.set(0);
+                final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+                sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+                isCounting.set(true);
+                try {
+                    TestUtils.printSql(compiler, sqlExecutionContext, allInteriorSql, new StringSink());
+                } finally {
+                    isCounting.set(false);
+                    sqlExecutionContext.setQueryEngine(previousEngine);
+                }
+                Assert.assertEquals(8, xOpens.get());
+                Assert.assertEquals("all partitions strictly inside interval must skip ts.d search", xOpens.get(), tsOpens.get());
+                assertMatchesLegacy(compiler, sqlExecutionContext, allInteriorSql);
+
+                // Two boundary partitions (day 2 and day 9) and 6 interior partitions (days 3..8) ->
+                // exactly 2 interval-search opens of ts.d beyond the 8 partition opens
+                final String boundedSql = "SELECT count(), sum(x) FROM interior WHERE ts BETWEEN '2024-01-02T03:00' AND '2024-01-09T05:00'";
+                tsOpens.set(0);
+                xOpens.set(0);
+                final QueryEngine previousEngine2 = sqlExecutionContext.getQueryEngine();
+                sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+                isCounting.set(true);
+                try {
+                    TestUtils.printSql(compiler, sqlExecutionContext, boundedSql, new StringSink());
+                } finally {
+                    isCounting.set(false);
+                    sqlExecutionContext.setQueryEngine(previousEngine2);
+                }
+                Assert.assertEquals(8, xOpens.get());
+                Assert.assertEquals("only the two boundary partitions should search ts.d", xOpens.get() + 2, tsOpens.get());
+                assertMatchesLegacy(compiler, sqlExecutionContext, boundedSql);
+
+                // Verify forward, backward, and mixed Parquet + native partitions match legacy identically
+                execute("ALTER TABLE interior CONVERT PARTITION TO PARQUET WHERE ts < '2024-01-06'");
+                assertMatchesLegacy(compiler, sqlExecutionContext, allInteriorSql);
+                assertMatchesLegacy(compiler, sqlExecutionContext, boundedSql);
+                assertMatchesLegacy(compiler, sqlExecutionContext, "SELECT x FROM interior WHERE ts BETWEEN '2024-01-02T03:00' AND '2024-01-09T05:00' ORDER BY ts DESC");
+                assertMatchesLegacy(compiler, sqlExecutionContext, "SELECT x FROM interior WHERE ts < '2024-01-09' LIMIT 25, 35");
+                assertMatchesLegacy(compiler, sqlExecutionContext, "SELECT x FROM interior WHERE ts < '2024-01-09' LIMIT -5");
             }
         });
     }
@@ -263,9 +651,10 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                 for (int q = 0; q < queries.length; q++) {
                     final String sql = queries[q];
                     final int rowCount = rowCounts[q];
-                    assertExplainContains(sql, "read: io");
+                    assertExplainContains(sql, expectedReadDetail());
                     final StringSink expected = new StringSink();
-                    printSql(sql, expected);
+                    withQueryEngine(QueryEngine.LEGACY, () -> printSql(sql, expected));
+                    final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
                     sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
                     try (RecordCursorFactory factory = select(sql)) {
                         // each check before the first row in turn: the execution fails before its first row, until the
@@ -313,7 +702,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                         }
                         TestUtils.assertEquals(sql, expected, actual);
                     } finally {
-                        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                        sqlExecutionContext.setQueryEngine(previousEngine);
                     }
                 }
             } finally {
@@ -337,6 +726,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             final FiberCancellationSignal cancellation = new FiberCancellationSignal();
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
                 ff.hold();
+                final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
                 sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
                 final TaskWait.Sink previous = TaskWait.enter(wait -> {
                 });
@@ -356,7 +746,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     ff.release();
                     SuspensionScope.enterCancellationSignal(null);
                     TaskWait.enter(previous);
-                    sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                    sqlExecutionContext.setQueryEngine(previousEngine);
                 }
                 Assert.assertEquals(0, engine.getBusyReaderCount());
                 assertMatchesLegacy(compiler, sqlExecutionContext, sql);
@@ -394,6 +784,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                         }
                     });
                     canceller.start();
+                    final QueryEngine previousEngine = cancellable.getQueryEngine();
                     cancellable.setQueryEngine(QueryEngine.BATCH);
                     final ReleasedWindows released = new ReleasedWindows(engine);
                     try (RecordCursorFactory factory = compiler.compile(sql, cancellable).getRecordCursorFactory()) {
@@ -417,16 +808,17 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                         released.close();
                         ff.release();
                         canceller.join();
-                        cancellable.setQueryEngine(QueryEngine.LEGACY);
+                        cancellable.setQueryEngine(previousEngine);
                         breaker.reset();
                     }
                     Assert.assertEquals(sql, 0, engine.getBusyReaderCount());
                     final StringSink actual = new StringSink();
+                    final QueryEngine previousEngine2 = cancellable.getQueryEngine();
                     cancellable.setQueryEngine(QueryEngine.BATCH);
                     try {
                         TestUtils.printSql(compiler, cancellable, sql, actual);
                     } finally {
-                        cancellable.setQueryEngine(QueryEngine.LEGACY);
+                        cancellable.setQueryEngine(previousEngine2);
                     }
                     TestUtils.assertEquals(sql, expected, actual);
                 }
@@ -452,13 +844,14 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     "SELECT w.v, sum(u.v) FROM waited w WINDOW JOIN u ON (k) RANGE BETWEEN 1 microsecond PRECEDING AND 1 microsecond FOLLOWING"
             };
             final AtomicBooleanCircuitBreaker breaker = new AtomicBooleanCircuitBreaker(engine);
-            try (SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1).with(sqlExecutionContext.getSecurityContext(), null, null, -1, breaker)) {
+            try (SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 0).with(sqlExecutionContext.getSecurityContext(), null, null, -1, breaker)) {
                 for (String sql : queries) {
-                    assertExplainContains(sql, "read: io");
+                    assertExplainContains(sql, expectedReadDetail());
                     final StringSink expected = new StringSink();
-                    printSql(sql, expected);
+                    withQueryEngine(QueryEngine.LEGACY, () -> printSql(sql, expected));
                     for (boolean isCancelled : new boolean[]{false, true}) {
                         ff.hold();
+                        final QueryEngine previousEngine = context.getQueryEngine();
                         context.setQueryEngine(QueryEngine.BATCH);
                         final AtomicReference<TaskWait> wait = new AtomicReference<>();
                         final TaskWait.Sink previous = TaskWait.enter(wait::set);
@@ -486,23 +879,64 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                             released.close();
                             ff.release();
                             TaskWait.enter(previous);
-                            context.setQueryEngine(QueryEngine.LEGACY);
+                            context.setQueryEngine(previousEngine);
                             breaker.reset();
                         }
                         // closing the suspended query, cancelled or not, released its readers and its memory
                         Assert.assertEquals(sql, 0, engine.getBusyReaderCount());
                         final StringSink actual = new StringSink();
+                        final QueryEngine previousEngine2 = sqlExecutionContext.getQueryEngine();
                         sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
                         try {
                             printSql(sql, actual);
                         } finally {
-                            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                            sqlExecutionContext.setQueryEngine(previousEngine2);
                         }
                         TestUtils.assertEquals(sql, expected, actual);
                     }
                 }
             }
             Assert.assertFalse(ff.isGuardFired());
+        });
+    }
+
+    @Test
+    public void testLatestOnExplicitIoForwardAndBackward() throws Exception {
+        runParallel((engine, compiler, context) -> {
+            engine.execute("""
+                    CREATE TABLE latest_io AS (
+                        SELECT
+                            x,
+                            (x % 5)::INT k,
+                            's' || (x % 7) sym,
+                            timestamp_sequence('2024-01-01', 3_600_000_000L) ts
+                        FROM long_sequence(200)
+                    ), CAST(sym AS SYMBOL) TIMESTAMP(ts) PARTITION BY DAY
+                    """, context);
+            for (String sql : new String[]{
+                    "SELECT * FROM latest_io LATEST ON ts PARTITION BY sym",
+                    "SELECT * FROM latest_io LATEST ON ts PARTITION BY sym ORDER BY ts DESC",
+                    "SELECT * FROM latest_io LATEST ON ts PARTITION BY sym LIMIT 3",
+                    "SELECT * FROM latest_io LATEST ON ts PARTITION BY sym LIMIT -3",
+                    "SELECT * FROM latest_io WHERE x % 2 = 0 LATEST ON ts PARTITION BY sym",
+                    "SELECT * FROM latest_io LATEST ON ts PARTITION BY k",
+                    "SELECT * FROM latest_io WHERE x <= 50 LATEST ON ts PARTITION BY k ORDER BY ts DESC",
+                    "SELECT * FROM latest_io ORDER BY ts DESC LIMIT 10",
+                    "SELECT * FROM latest_io ORDER BY ts DESC LIMIT -10"
+            }) {
+                final StringSink expected = new StringSink();
+                final StringSink actual = new StringSink();
+                final QueryEngine previousEngine = context.getQueryEngine();
+                context.setQueryEngine(QueryEngine.LEGACY);
+                TestUtils.printSql(compiler, context, sql, expected);
+                context.setQueryEngine(QueryEngine.BATCH);
+                try {
+                    TestUtils.printSql(compiler, context, sql, actual);
+                } finally {
+                    context.setQueryEngine(previousEngine);
+                }
+                TestUtils.assertEquals(sql, expected, actual);
+            }
         });
     }
 
@@ -517,9 +951,10 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
     @Test
     public void testClaimWaitsForItsSearchOffTheDriverWhileOthersRead() throws Exception {
         final FileHolds ff = new FileHolds();
-        // the first read of the first day, and the search of the rows of the interval on the second day
+        // the first read of the first day, and the search of the rows of the interval on the third (boundary) day;
+        // the interior second day needs no timestamp search
         final FileHold read = ff.holdRead("searched~", "1970-01-01", "x.d");
-        final FileHold search = ff.holdRead("searched~", "1970-01-02", "ts.d");
+        final FileHold search = ff.holdRead("searched~", "1970-01-03", "ts.d");
         final TestWorkerPool pool = newPool();
         assertMemoryLeak(ff, () -> TestUtils.execute(pool, (engine, compiler, context) -> {
             // three days of 1_000 rows, a page frame and a morsel each
@@ -532,6 +967,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             for (int x = 501; x <= 2_501; x++) {
                 expected.put(x).put('\n');
             }
+            final QueryEngine previousEngine = context.getQueryEngine();
             context.setQueryEngine(QueryEngine.BATCH);
             final TaskWait.Sink previous = TaskWait.enter(wait -> {
             });
@@ -544,7 +980,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                 Assert.assertEquals(ResultBatch.Status.PENDING, result.poll());
                 read.awaitEntered();
                 search.awaitEntered();
-                // a thread of the read pool searches the second day, while the claim waits for it with saved state and
+                // a thread of the read pool searches the third day, while the claim waits for it with saved state and
                 // the driver of the first day waits for its read: no driver holds its worker
                 TestUtils.assertContains(search.threadName, FileReadPool.WORKER_NAME_PREFIX);
                 awaitDriversParked(pool);
@@ -564,10 +1000,68 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             } finally {
                 ff.releaseAll();
                 TaskWait.enter(previous);
-                context.setQueryEngine(QueryEngine.LEGACY);
+                context.setQueryEngine(previousEngine);
                 context.restoreToDefaultPageFrameSizes();
             }
             Assert.assertFalse(ff.isGuardFired());
+        }, configuration, LOG));
+    }
+
+    @Test
+    public void testClaimWaitsForTheMemoryOfARowGroupBeforeItSearchesIt() throws Exception {
+        // two days of one row group of 1 MiB each, of which the memory limit has room for one at a time. The interval cuts
+        // the second day, whose claim has to search its timestamps: it waits for the memory of the first day before it
+        // reads any, as the search takes the memory of the whole row group
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 1 << 20);
+        final Set<Long> firstDayFds = ConcurrentHashMap.newKeySet();
+        final Set<Long> secondDayFds = ConcurrentHashMap.newKeySet();
+        final AtomicBoolean isFirstDayReading = new AtomicBoolean();
+        final AtomicBoolean isSecondDayReadToo = new AtomicBoolean();
+        final CountDownLatch secondDayRead = new CountDownLatch(1);
+        final FilesFacade ff = new ColumnOpens() {
+            @Override
+            public boolean close(long fd) {
+                firstDayFds.remove(fd);
+                secondDayFds.remove(fd);
+                return super.close(fd);
+            }
+
+            @Override
+            public long read(long fd, long buf, long size, long offset) {
+                if (secondDayFds.contains(fd)) {
+                    secondDayRead.countDown();
+                } else if (firstDayFds.contains(fd) && isFirstDayReading.compareAndSet(false, true)) {
+                    try {
+                        // the first day is not read as long as this read lasts
+                        isSecondDayReadToo.set(secondDayRead.await(500, TimeUnit.MILLISECONDS));
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                return super.read(fd, buf, size, offset);
+            }
+
+            @Override
+            long track(long fd, LPSZ name) {
+                if (Utf8s.containsAscii(name, "cut~") && Utf8s.endsWithAscii(name, "data.parquet")) {
+                    (Utf8s.containsAscii(name, "1970-01-01") ? firstDayFds : secondDayFds).add(fd);
+                }
+                return fd;
+            }
+        };
+        assertMemoryLeak(ff, () -> TestUtils.execute(newPool(), (engine, compiler, context) -> {
+            // a row a second over two days and an hour
+            engine.execute("""
+                    CREATE TABLE cut AS (SELECT rnd_long() x, ((x - 1) * 1_000_000)::TIMESTAMP ts FROM long_sequence(176_400))
+                    TIMESTAMP(ts) PARTITION BY DAY""", context);
+            engine.execute("ALTER TABLE cut CONVERT PARTITION TO PARQUET LIST '1970-01-01', '1970-01-02'", context);
+            firstDayFds.clear();
+            secondDayFds.clear();
+            isFirstDayReading.set(false);
+            final String sql = "SELECT count(), sum(x) FROM cut WHERE ts < '1970-01-02T12:00:00'";
+            limitedEvidence(compiler, context, sql, 5L << 20, null, false);
+            Assert.assertTrue(isFirstDayReading.get());
+            Assert.assertFalse(isSecondDayReadToo.get());
         }, configuration, LOG));
     }
 
@@ -586,6 +1080,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     {"SELECT sum(x) FROM waited WHERE ts > '1970-01-01T00:10'", "ts.d", "sum\n320200\n"}
             };
             final ReleasedTasks released = new ReleasedTasks(engine);
+            final QueryEngine previousEngine = context.getQueryEngine();
             try {
                 for (String[] shape : shapes) {
                     final FileHold busyRead = ff.holdRead("busy~", "", "x.d");
@@ -629,7 +1124,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                 }
             } finally {
                 released.close();
-                context.setQueryEngine(QueryEngine.LEGACY);
+                context.setQueryEngine(previousEngine);
             }
             Assert.assertFalse(ff.isGuardFired());
         }, configuration, LOG));
@@ -659,7 +1154,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             final AtomicBooleanCircuitBreaker breaker = new AtomicBooleanCircuitBreaker(engine);
             try (
                     SqlCompiler compiler = engine.getSqlCompiler();
-                    SqlExecutionContextImpl cancellable = new SqlExecutionContextImpl(engine, 1).with(sqlExecutionContext.getSecurityContext(), null, null, -1, breaker)
+                    SqlExecutionContextImpl cancellable = new SqlExecutionContextImpl(engine, 0).with(sqlExecutionContext.getSecurityContext(), null, null, -1, breaker)
             ) {
                 // one morsel
                 cancellable.changePageFrameSizes(1_000_000, 1_000_000);
@@ -668,6 +1163,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     final boolean isReadOn = ending.equals("read on");
                     ff.countColumnReads(2);
                     isReadAheadCompleted.set(true);
+                    final QueryEngine previousEngine = cancellable.getQueryEngine();
                     cancellable.setQueryEngine(QueryEngine.BATCH);
                     final TaskWait.Sink previous = TaskWait.enter(wait -> {
                     });
@@ -718,7 +1214,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     } finally {
                         ff.release();
                         TaskWait.enter(previous);
-                        cancellable.setQueryEngine(QueryEngine.LEGACY);
+                        cancellable.setQueryEngine(previousEngine);
                         breaker.reset();
                     }
                     ff.awaitReleased();
@@ -744,6 +1240,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             try (SqlExecutionContextImpl cancellable = new SqlExecutionContextImpl(engine, 4).with(context.getSecurityContext(), null, null, -1, breaker)) {
                 for (boolean isCancelled : new boolean[]{false, true}) {
                     ff.hold();
+                    final QueryEngine previousEngine = cancellable.getQueryEngine();
                     cancellable.setQueryEngine(QueryEngine.BATCH);
                     final TaskWait.Sink previous = TaskWait.enter(wait -> {
                     });
@@ -777,17 +1274,18 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                         released.close();
                         ff.release();
                         TaskWait.enter(previous);
-                        cancellable.setQueryEngine(QueryEngine.LEGACY);
+                        cancellable.setQueryEngine(previousEngine);
                         breaker.reset();
                     }
                     Assert.assertEquals(0, engine.getBusyReaderCount());
                     Assert.assertEquals(0, engine.getTimerShards().size());
                     final StringSink sink = new StringSink();
+                    final QueryEngine previousEngine2 = cancellable.getQueryEngine();
                     cancellable.setQueryEngine(QueryEngine.BATCH);
                     try {
                         TestUtils.printSql(compiler, cancellable, "SELECT sum(x) FROM waited WHERE k = 3", sink);
                     } finally {
-                        cancellable.setQueryEngine(QueryEngine.LEGACY);
+                        cancellable.setQueryEngine(previousEngine2);
                     }
                     // x = 10 * i + 3 for i in [0, 1_000)
                     TestUtils.assertEquals("sum\n4998000\n", sink);
@@ -805,6 +1303,10 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             // the open of the aux file of v follows those of the files of x and of the data of v
             assertCloseOrCancelWhileTaskIsHeld(engine, compiler, context, ff, "SELECT sum(x), max(v) FROM waited",
                     "sum\tmax\n50005000\t9999\n", () -> ff.holdOpen("waited~", "", "v.i"));
+            // the open of a Parquet file follows the read of its metadata
+            createParquetTable(engine, context);
+            assertCloseOrCancelWhileTaskIsHeld(engine, compiler, context, ff, "SELECT sum(x), count(v) FROM p",
+                    "sum\tcount\n72006000\t10910\n", () -> ff.holdOpen("p~", "1970-01-01", "data.parquet"));
             Assert.assertFalse(ff.isGuardFired());
         }, configuration, LOG));
     }
@@ -822,6 +1324,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                 cancellable.changePageFrameSizes(1_000_000, 1_000_000);
                 for (boolean isCancelled : new boolean[]{false, true}) {
                     ff.hold();
+                    final QueryEngine previousEngine = cancellable.getQueryEngine();
                     cancellable.setQueryEngine(QueryEngine.BATCH);
                     final TaskWait.Sink previous = TaskWait.enter(wait -> {
                     });
@@ -859,16 +1362,17 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                         released.close();
                         ff.release();
                         TaskWait.enter(previous);
-                        cancellable.setQueryEngine(QueryEngine.LEGACY);
+                        cancellable.setQueryEngine(previousEngine);
                         breaker.reset();
                     }
                     Assert.assertEquals(0, engine.getBusyReaderCount());
                     final StringSink sink = new StringSink();
+                    final QueryEngine previousEngine2 = cancellable.getQueryEngine();
                     cancellable.setQueryEngine(QueryEngine.BATCH);
                     try {
                         TestUtils.printSql(compiler, cancellable, "SELECT sum(x) FROM waited", sink);
                     } finally {
-                        cancellable.setQueryEngine(QueryEngine.LEGACY);
+                        cancellable.setQueryEngine(previousEngine2);
                     }
                     TestUtils.assertEquals("sum\n200010000\n", sink);
                 }
@@ -878,64 +1382,19 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCloseOrCancelWhileReadBackOfParquetIsInFlightReleasesEverything() throws Exception {
+        // the scan reads r and x, which lie at the start of the file, and the values of v that the sort keeps lie past them
+        assertCloseOrCancelWhileReadIsInFlight(new HeldRead("waited~", "data.parquet", 8_192), "SELECT x, v FROM waited ORDER BY r LIMIT 50");
+    }
+
+    @Test
     public void testCloseOrCancelWhileReadIsInFlightReleasesEverything() throws Exception {
-        final HeldRead ff = new HeldRead("waited~", "x.d");
-        assertMemoryLeak(ff, () -> TestUtils.execute(newPool(), (engine, compiler, context) -> {
-            engine.execute("CREATE TABLE waited AS (SELECT x FROM long_sequence(10_000))", context);
-            final AtomicBooleanCircuitBreaker breaker = new AtomicBooleanCircuitBreaker(engine);
-            try (SqlExecutionContextImpl cancellable = new SqlExecutionContextImpl(engine, 4).with(context.getSecurityContext(), null, null, -1, breaker)) {
-                for (boolean isCancelled : new boolean[]{false, true}) {
-                    ff.hold();
-                    cancellable.setQueryEngine(QueryEngine.BATCH);
-                    final TaskWait.Sink previous = TaskWait.enter(wait -> {
-                    });
-                    final ReleasedWindows released = new ReleasedWindows(engine);
-                    try (RecordCursorFactory factory = compiler.compile("SELECT sum(x) FROM waited", cancellable).getRecordCursorFactory()) {
-                        final RecordCursor cursor = factory.getCursor(cancellable);
-                        final MemoryTracker tracker = cancellable.getMemoryTracker();
-                        try {
-                            final ResultBatch result = Objects.requireNonNull(ResultBatch.of(cursor));
-                            Assert.assertEquals(ResultBatch.Status.PENDING, result.poll());
-                            ff.awaitEntered();
-                            Assert.assertEquals(ResultBatch.Status.PENDING, result.poll());
-                            if (isCancelled) {
-                                // the cancellation wakes the driver that waits for the read, and the query fails with it
-                                breaker.cancel();
-                                ResultBatch.Status status;
-                                do {
-                                    status = result.poll();
-                                } while (status == ResultBatch.Status.PENDING);
-                                Assert.assertEquals(ResultBatch.Status.FAILED, status);
-                                Assert.assertTrue(result.getFailure() instanceof CairoException e && e.isCancellation());
-                            }
-                        } catch (Throwable th) {
-                            ff.release();
-                            Misc.free(cursor);
-                            throw th;
-                        }
-                        // the read still fills the window of a driver, which it frees as it completes, after the close
-                        closeWhileReadIsHeld(cursor, ff, released, tracker);
-                    } finally {
-                        released.close();
-                        ff.release();
-                        TaskWait.enter(previous);
-                        cancellable.setQueryEngine(QueryEngine.LEGACY);
-                        breaker.reset();
-                    }
-                    Assert.assertEquals(0, engine.getBusyReaderCount());
-                    Assert.assertEquals(0, engine.getTimerShards().size());
-                    final StringSink sink = new StringSink();
-                    cancellable.setQueryEngine(QueryEngine.BATCH);
-                    try {
-                        TestUtils.printSql(compiler, cancellable, "SELECT sum(x) FROM waited", sink);
-                    } finally {
-                        cancellable.setQueryEngine(QueryEngine.LEGACY);
-                    }
-                    TestUtils.assertEquals("sum\n50005000\n", sink);
-                }
-            }
-            Assert.assertFalse(ff.isGuardFired());
-        }, configuration, LOG));
+        assertCloseOrCancelWhileReadIsInFlight(new HeldRead("waited~", "x.d"), "SELECT sum(x) FROM waited");
+    }
+
+    @Test
+    public void testCloseOrCancelWhileReadOfParquetIsInFlightReleasesEverything() throws Exception {
+        assertCloseOrCancelWhileReadIsInFlight(new HeldRead("waited~", "data.parquet"), "SELECT sum(x) FROM waited");
     }
 
     @Test
@@ -975,6 +1434,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             context.changePageFrameSizes(1_000_000, 1_000_000);
             final PerQueryMemoryTrackerProvider provider = (PerQueryMemoryTrackerProvider) engine.getMemoryTrackerProvider();
             ff.hold();
+            final QueryEngine previousEngine = context.getQueryEngine();
             context.setQueryEngine(QueryEngine.BATCH);
             final ReleasedWindows released = new ReleasedWindows(engine);
             try (RecordCursorFactory factory = compiler.compile("SELECT x FROM waited", context).getRecordCursorFactory()) {
@@ -1004,7 +1464,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             } finally {
                 released.close();
                 ff.release();
-                context.setQueryEngine(QueryEngine.LEGACY);
+                context.setQueryEngine(previousEngine);
                 context.restoreToDefaultPageFrameSizes();
             }
             Assert.assertEquals(0, engine.getBusyReaderCount());
@@ -1021,10 +1481,12 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             engine.execute("ALTER TABLE t ADD COLUMN v VARCHAR", context);
             engine.execute("ALTER TABLE t ADD COLUMN l LONG", context);
             engine.execute("INSERT INTO t SELECT (216_000_000_000 + x * 3_600_000_000)::TIMESTAMP, x::INT, 'value ' || x, x FROM long_sequence(40)", context);
-            assertMatchesLegacy(compiler, context, "SELECT * FROM t");
-            assertMatchesLegacy(compiler, context, "SELECT * FROM t ORDER BY ts DESC");
-            assertMatchesLegacy(compiler, context, "SELECT v, l, a FROM t WHERE l IS NULL OR l % 3 = 0");
-            assertMatchesLegacy(compiler, context, "SELECT * FROM t LIMIT 55, 70");
+            overPartitionFormats(engine, compiler, context, "t", () -> {
+                assertMatchesLegacy(compiler, context, "SELECT * FROM t");
+                assertMatchesLegacy(compiler, context, "SELECT * FROM t ORDER BY ts DESC");
+                assertMatchesLegacy(compiler, context, "SELECT v, l, a FROM t WHERE l IS NULL OR l % 3 = 0");
+                assertMatchesLegacy(compiler, context, "SELECT * FROM t LIMIT 55, 70");
+            });
         });
     }
 
@@ -1166,18 +1628,19 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             };
             for (String[] shape : shapes) {
                 final StringSink expected = new StringSink();
-                printSql(shape[0], expected);
+                withQueryEngine(QueryEngine.LEGACY, () -> printSql(shape[0], expected));
                 final FileHold open = ff.holdOpen("waited~", "", shape[1]);
                 final StringSink actual = new StringSink();
                 final AtomicReference<Throwable> failure = new AtomicReference<>();
                 final Thread consumer = new Thread(() -> {
+                    final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
                     sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
                     try {
                         printSql(shape[0], actual);
                     } catch (Throwable th) {
                         failure.set(th);
                     } finally {
-                        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                        sqlExecutionContext.setQueryEngine(previousEngine);
                         Path.clearThreadLocals();
                     }
                 }, "consumer");
@@ -1201,12 +1664,14 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
     public void testConsumersMatchLegacy() throws Exception {
         runParallel((engine, compiler, context) -> {
             createWideTable(engine, context, 20_000);
-            assertMatchesLegacy(compiler, context, "SELECT a, v FROM t ORDER BY v, a");
-            assertMatchesLegacy(compiler, context, "SELECT k, count(), sum(a), max(v) FROM t GROUP BY k ORDER BY k");
-            assertMatchesLegacy(compiler, context, "SELECT ts, a, sum(a) OVER (PARTITION BY k ORDER BY ts) s FROM t ORDER BY ts LIMIT 50");
-            assertMatchesLegacy(compiler, context, "SELECT t.a, u.v FROM t JOIN (SELECT a, v FROM t WHERE a % 100 = 0) u ON t.a = u.a ORDER BY t.a",
-                    ScanRead.EXPLICIT_BUILD);
-            assertMatchesLegacy(compiler, context, "SELECT a FROM t WHERE a < 10 UNION ALL SELECT a FROM t WHERE a > 19_990");
+            overPartitionFormats(engine, compiler, context, "t", () -> {
+                assertMatchesLegacy(compiler, context, "SELECT a, v FROM t ORDER BY v, a");
+                assertMatchesLegacy(compiler, context, "SELECT k, count(), sum(a), max(v) FROM t GROUP BY k ORDER BY k");
+                assertMatchesLegacy(compiler, context, "SELECT ts, a, sum(a) OVER (PARTITION BY k ORDER BY ts) s FROM t ORDER BY ts LIMIT 50");
+                assertMatchesLegacy(compiler, context, "SELECT t.a, u.v FROM t JOIN (SELECT a, v FROM t WHERE a % 100 = 0) u ON t.a = u.a ORDER BY t.a",
+                        ScanRead.EXPLICIT_BUILD);
+                assertMatchesLegacy(compiler, context, "SELECT a FROM t WHERE a < 10 UNION ALL SELECT a FROM t WHERE a > 19_990");
+            });
         });
     }
 
@@ -1250,8 +1715,8 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t AS (SELECT (x * 1_000_000)::TIMESTAMP ts, x::INT k, x l, rnd_long256() u FROM long_sequence(4_096)) TIMESTAMP(ts) "
                     + "PARTITION BY DAY");
-            // a negative LIMIT under a memory limit, over a filter that may fail, which no tail reads ahead of, counts
-            // the rows the filter keeps, then reads them again: one driver reads the morsel in a window past the page
+            // a LIMIT from the end of more rows than the memory limit is sure to hold counts the rows the filter keeps,
+            // then reads them again: one driver reads the morsel in a window past the page
             // cache, of 16 blocks of k, and in a window of a batch and one of the rest through it, as the count does,
             // then in one window the measured rows fit
             setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 64 << 20);
@@ -1260,9 +1725,14 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                 // plans its second as the first begins, before the filter sampled the first, so it reads that late too;
                 // the read forgets the payload fraction the count learned and begins again as an execution does, its
                 // window late, where a read that kept the fraction would read it at once
-                final ExchangeEvidence evidence = readEvidence(compiler, sqlExecutionContext, "SELECT k, l, u FROM t WHERE (k % 2)::DECIMAL(3, 0) = 0 LIMIT -10");
+                final String sql = "SELECT k, l, u FROM t WHERE (k % 2)::DECIMAL(3, 0) = 0 LIMIT -1_500";
+                final ExchangeEvidence evidence = readEvidence(compiler, sqlExecutionContext, sql);
                 Assert.assertEquals(isDirect ? 2 : 3, evidence.getDecodeWindows());
                 Assert.assertEquals(isDirect ? 2 : 3, evidence.getLateWindows());
+                // and the rows of a row group are read again after their count
+                execute("INSERT INTO t (ts, k) VALUES ('1970-01-02', 1)");
+                execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '1970-01-01'");
+                assertMatchesLegacy(compiler, sqlExecutionContext, sql);
             }
         });
     }
@@ -1294,6 +1764,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
         };
         assertMemoryLeak(ff, () -> TestUtils.execute(newPool(), (engine, compiler, context) -> {
             engine.execute("CREATE TABLE waited AS (SELECT x FROM long_sequence(10_000))", context);
+            final QueryEngine previousEngine = context.getQueryEngine();
             context.setQueryEngine(QueryEngine.BATCH);
             final TaskWait.Sink previous = TaskWait.enter(wait -> {
             });
@@ -1321,7 +1792,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             } finally {
                 release.countDown();
                 TaskWait.enter(previous);
-                context.setQueryEngine(QueryEngine.LEGACY);
+                context.setQueryEngine(previousEngine);
             }
         }, configuration, LOG));
     }
@@ -1344,12 +1815,16 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                             CASE WHEN x % 3 = 0 THEN NULL ELSE 's' || x END s, timestamp_sequence(0, 10_000_000) ts
                         FROM long_sequence(12_000)
                     ) TIMESTAMP(ts) PARTITION BY DAY""");
+            // and rows of a Parquet partition, whose timestamps the interval searches, and which the sort reads back
+            createParquetTable(engine, sqlExecutionContext);
             final String[] queries = {
                     "SELECT x, v, s FROM t",
-                    "SELECT x, length(v) n, s FROM t WHERE x % 7 = 4"
+                    "SELECT x, length(v) n, s FROM t WHERE x % 7 = 4",
+                    "SELECT x, v, s FROM p WHERE ts > '1970-01-01T18:10' AND ts < '1970-01-02' AND i % 7 = 4",
+                    "SELECT x, v, s FROM p WHERE ts < '1970-01-01T01' ORDER BY i, x"
             };
             for (String sql : queries) {
-                assertExplainContains(sql, "read: io");
+                assertExplainContains(sql, expectedReadDetail());
                 final StringSink expected = new StringSink();
                 printSql(sql, expected);
                 final StringSink actual = new StringSink();
@@ -1371,12 +1846,11 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     Assert.assertTrue(sql + ": " + failure.getFlyweightMessage(), failure.isOutOfMemory() && refused.find());
                     Assert.assertEquals(sql, readerBytes, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_TABLE_READER));
                     Assert.assertEquals(sql, 0, engine.getBusyReaderCount());
-                    final boolean isNative = refused.group(1) == null;
-                    if (Integer.parseInt(refused.group(isNative ? 5 : 3)) == MemoryTag.NATIVE_TABLE_READER) {
+                    if (Integer.parseInt(refused.group(3)) == MemoryTag.NATIVE_TABLE_READER) {
                         windowFailures++;
                     }
-                    final long next = Long.parseLong(refused.group(isNative ? 6 : 1)) + Long.parseLong(refused.group(isNative ? 4 : 2));
-                    Assert.assertTrue(sql + " limit " + limit, next > limit);
+                    final long next = Long.parseLong(refused.group(1)) + Long.parseLong(refused.group(2));
+                    Assert.assertTrue(sql + " limit " + limit + ": " + failure.getFlyweightMessage(), next > limit);
                     limit = next;
                 }
                 // the buffers of the windows failed in their turn, of the first window and of those read ahead, for the
@@ -1402,9 +1876,9 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     -------------------------------------
 
                       0 - filter: k > 1
-                          read: io
+                          %s
                           read after filter: l, v
-                    """);
+                    """.formatted(expectedReadDetail()));
             // the filter reads every column the scan reads
             assertExplainLacks("SELECT k FROM t WHERE k > 1", "read after filter");
             // the only driver loads the value of the sub-query itself, so its predicate waits for no other driver's load
@@ -1420,11 +1894,11 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             // the sort reads the table rows of the descending scan, which then reads the frames
             final String sorted = "SELECT * FROM (SELECT k, l, v, ts FROM t WHERE k > 1 ORDER BY ts DESC LIMIT 2) ORDER BY l";
             assertExplainContains(sorted, "filter: k > 1");
-            assertExplainLacks(sorted, "read: io");
+            assertExplainLacks(sorted, expectedReadDetail());
             assertExplainLacks(sorted, "read after filter");
             // late reads disabled
             setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_LATE_MATERIALIZATION_ENABLED, "false");
-            assertExplainContains(sql, "read: io");
+            assertExplainContains(sql, expectedReadDetail());
             assertExplainLacks(sql, "read after filter");
         });
     }
@@ -1441,8 +1915,8 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     |  0 | Table Scan | t     |       1 |
                     -------------------------------------
 
-                      0 - read: io
-                    """);
+                      0 - %s
+                    """.formatted(expectedReadDetail()));
             assertExplain("SELECT * FROM t WHERE ts IN '1970-01-02'", """
                     ----------------------------------------
                     | Id | Operation     | Table | Workers |
@@ -1451,27 +1925,27 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     ----------------------------------------
 
                       0 - intervals: ts in [1970-01-02, 1970-01-03)
-                          read: io
+                          %s
 
                     Note
                       - output ordered by ts
-                    """);
+                    """.formatted(expectedReadDetail()));
             bindVariableService.clear();
             bindVariableService.setTimestamp("lo", 86_400_000_000L);
             // runtime values bound the intervals the plan's first execution extracts as the plan is described
-            assertExplainContains("SELECT a FROM t WHERE ts >= :lo", "read: io");
-            assertExplainContains("SELECT a FROM t WHERE ts < now()", "read: io");
+            assertExplainContains("SELECT a FROM t WHERE ts >= :lo", expectedReadDetail());
+            assertExplainContains("SELECT a FROM t WHERE ts < now()", expectedReadDetail());
             // an index read maps the index and the frames of the rows it selects
-            assertExplainLacks("SELECT a FROM t WHERE s = 'k1'", "read: io");
+            assertExplainLacks("SELECT a FROM t WHERE s = 'k1'", expectedReadDetail());
             // the Parquet export reads the frames of the plan's scan; its request stays for the export's next compile
             sqlExecutionContext.setPageFrameRead(true);
             try {
-                assertExplainLacks("SELECT a FROM t", "read: io");
+                assertExplainLacks("SELECT a FROM t", expectedReadDetail());
                 Assert.assertTrue(sqlExecutionContext.isPageFrameRead());
             } finally {
                 sqlExecutionContext.setPageFrameRead(false);
             }
-            assertExplainContains("SELECT a FROM t", "read: io");
+            assertExplainContains("SELECT a FROM t", expectedReadDetail());
         });
     }
 
@@ -1480,6 +1954,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
         runParallel((engine, compiler, context) -> {
             engine.execute("CREATE TABLE t (ts TIMESTAMP, v VARCHAR) TIMESTAMP(ts) PARTITION BY HOUR", context);
             engine.execute("INSERT INTO t SELECT (x * 600_000_000)::TIMESTAMP, 'first ' || x FROM long_sequence(20)", context);
+            final QueryEngine previousEngine = context.getQueryEngine();
             context.setQueryEngine(QueryEngine.BATCH);
             try (RecordCursorFactory factory = compiler.compile("SELECT count(), max(v) FROM t", context).getRecordCursorFactory()) {
                 assertFactory(factory, context, "count\tmax\n20\tfirst 9\n");
@@ -1488,7 +1963,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                 engine.execute("TRUNCATE TABLE t", context);
                 assertFactory(factory, context, "count\tmax\n0\t\n");
             } finally {
-                context.setQueryEngine(QueryEngine.LEGACY);
+                context.setQueryEngine(previousEngine);
             }
         });
     }
@@ -1554,6 +2029,8 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_WORKER_COUNT, workerCount);
             assertMemoryLeak(ff, () -> TestUtils.execute(newPool(), (engine, compiler, context) -> {
                 Assert.assertEquals(workerCount, engine.getFileReadPool().getWorkerCount());
+                // Match setUp(): bypass the small-scan 1T inline fast path so workerCount > 0 exercises pool workers.
+                engine.getBatchTestHooks().setSmallDataShared(true);
                 engine.execute("CREATE TABLE failing (ts TIMESTAMP, a LONG, v VARCHAR) TIMESTAMP(ts) PARTITION BY DAY", context);
                 engine.execute("INSERT INTO failing SELECT (x * 60_000_000)::TIMESTAMP, x, 'value ' || x FROM long_sequence(1_000)", context);
                 // the open of the aux file of v, which follows the opens of a and of the data of v, the open of the
@@ -1565,6 +2042,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                         {null, "ts.d", "SELECT sum(a), max(v) FROM failing WHERE ts > '1970-01-01T00:10'", "sum\tmax\n500445\tvalue 999\n", "-1"},
                         {null, "ts.d", "SELECT sum(a), max(v) FROM failing WHERE ts > '1970-01-01T00:10'", "sum\tmax\n500445\tvalue 999\n", "2048"}
                 };
+                final QueryEngine previousEngine = context.getQueryEngine();
                 context.setQueryEngine(QueryEngine.BATCH);
                 try {
                     for (String[] shape : shapes) {
@@ -1594,7 +2072,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                         TestUtils.assertEquals(shape[2], shape[3], sink);
                     }
                 } finally {
-                    context.setQueryEngine(QueryEngine.LEGACY);
+                    context.setQueryEngine(previousEngine);
                 }
                 engine.execute("DROP TABLE failing", context);
             }, configuration, LOG));
@@ -1611,8 +2089,9 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             // one driver, which the consumer's thread runs in its polls
             try (
                     SqlCompiler compiler = engine.getSqlCompiler();
-                    SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1).with(sqlExecutionContext.getSecurityContext())
+                    SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 0).with(sqlExecutionContext.getSecurityContext())
             ) {
+                final QueryEngine previousEngine = context.getQueryEngine();
                 context.setQueryEngine(QueryEngine.BATCH);
                 final TaskWait.Sink previous = TaskWait.enter(wait -> {
                 });
@@ -1651,10 +2130,29 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     released.close();
                     ff.release();
                     TaskWait.enter(previous);
-                    context.setQueryEngine(QueryEngine.LEGACY);
+                    context.setQueryEngine(previousEngine);
                 }
             }
             Assert.assertFalse(ff.isGuardFired());
+        });
+    }
+
+    @Test
+    public void testFilterOfAWindowReadsItsBatchesWholeUnderAMemoryLimit() throws Exception {
+        // the filter collects the rows of a window for the scan, which reads their other columns then; the projection after
+        // it reads a batch in parts, as it cannot tell how wide the VARCHAR is that it writes
+        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 4 << 20);
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE t AS (
+                        SELECT x, rpad(x::VARCHAR, 40, 'v')::VARCHAR v, timestamp_sequence(0, 1_000_000) ts FROM long_sequence(30_000)
+                    ) TIMESTAMP(ts) PARTITION BY DAY""");
+            final String sql = "SELECT x, v || 'w' w FROM t WHERE x % 7 = 4";
+            assertExplainContains(sql, "read after filter: v");
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                final ExchangeEvidence evidence = readEvidence(compiler, sqlExecutionContext, sql);
+                Assert.assertTrue("sized read " + evidence.getSizedReadRows(), evidence.getSizedReadRows() > 0);
+            }
         });
     }
 
@@ -1714,75 +2212,27 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             execute("CREATE TABLE t (ts TIMESTAMP, b BYTE, l LONG) TIMESTAMP(ts) PARTITION BY DAY");
             execute("INSERT INTO t SELECT (x * 1_000_000)::TIMESTAMP, x::BYTE, x FROM long_sequence(10_000)");
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                // under a memory limit, a VARCHAR of a width the projection cannot tell lowers the first batches below
-                // 2_048 rows, and the first window takes one of them: its read of l asks for less than a batch of longs
+                final ExchangeEvidence plain = readEvidence(compiler, sqlExecutionContext, "SELECT ts, b, l FROM t");
+                final long plainReadBytes = firstReadBytes.getAndSet(-1);
+                Assert.assertTrue("first read " + plainReadBytes, plainReadBytes >= 2_048L * Long.BYTES);
+                // under a memory limit, the projection reads the batches of the scan in parts, as it cannot tell how wide a
+                // VARCHAR it writes: the scan reads its windows as it does without the projection
                 final ExchangeEvidence evidence = readEvidence(compiler, sqlExecutionContext, "SELECT ts, b, l, l::VARCHAR s FROM t");
                 Assert.assertEquals(1, evidence.getDrivers());
+                Assert.assertTrue("sized read " + evidence.getSizedReadRows(), evidence.getSizedReadRows() > 0);
                 Assert.assertEquals(10_000L * (Long.BYTES + Byte.BYTES + Long.BYTES), evidence.getNeededReadBytes());
-                Assert.assertTrue("windows " + evidence.getDecodeWindows(), evidence.getDecodeWindows() >= 2);
-                Assert.assertTrue("first read " + firstReadBytes.get(), firstReadBytes.get() > 0 && firstReadBytes.get() < 2_048L * Long.BYTES);
+                Assert.assertEquals(plain.getDecodeWindows(), evidence.getDecodeWindows());
+                Assert.assertEquals(plainReadBytes, firstReadBytes.get());
             }
         });
     }
 
     @Test
-    public void testHashBuildByLocatorAllocatesNothingPerBatch() throws Exception {
-        // the probe reads the build rows of its batches back into the same fetcher, lists and buffers, which grow to the
-        // most a batch needs and stay: an execution that emits four times the batches allocates no more than one of a
-        // quarter of them. Each takes the least it allocated in the passes after the first two, as the compilations that
-        // replace the code of a path allocate now and then until they settle
-        assertMemoryLeak(() -> {
-            execute("CREATE TABLE ab AS (SELECT x::INT id, rpad(x::VARCHAR, 1_000, 'a')::VARCHAR v FROM long_sequence(4_000))");
-            execute("CREATE TABLE ap AS (SELECT x, (x * 7_919 % 4_000 + 1)::INT id FROM long_sequence(40_000))");
-            final String sql = "SELECT ap.x, ab.id, ab.v FROM ap JOIN ab ON ap.id = ab.id LIMIT $1";
-            // a share of 2 MiB keeps most of the 4 MB of the build by locator
-            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 16L << 20);
-            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
-            try (
-                    TestUtils.ThreadMetricsScope<com.sun.management.ThreadMXBean> scope = TestUtils.threadAllocationScope();
-                    RecordCursorFactory factory = select(sql)
-            ) {
-                final long threadId = Thread.currentThread().threadId();
-                final long[] allocated = {Long.MAX_VALUE, Long.MAX_VALUE};
-                final long[] limits = {8_192, 32_768};
-                for (int pass = 0; pass < 8; pass++) {
-                    for (int i = 0; i < 2; i++) {
-                        bindVariableService.setLong(0, limits[i]);
-                        final long before = scope.getBean().getThreadAllocatedBytes(threadId);
-                        long rows = 0;
-                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                            while (cursor.hasNext()) {
-                                rows++;
-                            }
-                        }
-                        if (pass > 1) {
-                            allocated[i] = Math.min(allocated[i], scope.getBean().getThreadAllocatedBytes(threadId) - before);
-                        }
-                        Assert.assertEquals(limits[i], rows);
-                    }
-                }
-                final ExchangeEvidence evidence = new ExchangeEvidence();
-                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                    Assert.assertEquals(limits[1], countRows(cursor));
-                    ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(evidence);
-                }
-                Assert.assertTrue(evidence.getRowStoreDemotedRows() > 0);
-                Assert.assertTrue(evidence.getRefetchedRows() > 0);
-                // 12 batches more, of 2_048 rows each, so an allocation per batch or row would take kilobytes
-                Assert.assertTrue(allocated[0] + " then " + allocated[1], allocated[1] <= allocated[0] + 1_024);
-            } finally {
-                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
-            }
-        });
-    }
-
-    @Test
-    public void testHashBuildByLocatorCancelledWhileReadBackIsHeldReleasesEverything() throws Exception {
-        // the read of a probe's read-back is in flight as the query ends: closed by its consumer, which polls under a task
-        // wait, or cancelled while the read-back waits for it in place, the query lets go of the window, which the read
-        // frees as it completes, and of the files, and the table reads again
-        final ReadBackFiles ff = new ReadBackFiles("hbheld~", "v.d");
+    public void testHashBuildCancelledWhileItsReadIsHeldReleasesEverything() throws Exception {
+        // a read of the scan whose rows the join builds is in flight as the query ends: closed by its consumer, which polls
+        // under a task wait, or cancelled while the build waits for it in place, the query lets go of the window, which the
+        // read frees as it completes, and of the files, and the table reads again
+        final HeldRead ff = new HeldRead("hbheld~", "v.d");
         assertMemoryLeak(ff, () -> {
             // the read pool starts again with the files facade of the test
             engine.clear();
@@ -1795,9 +2245,8 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                 ((SqlExecutionContextImpl) sqlExecutionContext).with(breaker);
                 for (boolean isPolled : new boolean[]{true, false}) {
                     breaker.reset();
-                    ff.holdReadBack(false);
-                    // a share of 1 MiB keeps most of the 6 MB of the build by locator
-                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 8L << 20);
+                    ff.hold();
+                    final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
                     sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
                     try (RecordCursorFactory factory = select(sql)) {
                         final RecordCursor cursor = factory.getCursor(sqlExecutionContext);
@@ -1806,8 +2255,8 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                             if (isPolled) {
                                 final ResultBatch result = Objects.requireNonNull(ResultBatch.of(cursor, wait -> {
                                 }));
-                                while (!ff.isEntered()) {
-                                    Assert.assertNotEquals(ResultBatch.Status.FAILED, result.poll());
+                                while (ff.entered.getCount() > 0) {
+                                    Assert.assertEquals(ResultBatch.Status.PENDING, result.poll());
                                 }
                             } else {
                                 final CountDownLatch cancelled = new CountDownLatch(1);
@@ -1833,22 +2282,14 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                                 }
                             }
                         } catch (Throwable th) {
-                            ff.releaseHold();
+                            ff.release();
                             Misc.free(cursor);
                             throw th;
                         }
-                        // the query lets go of the window whose read the pool holds, which the query's memory still
-                        // charges, and which the read frees as it completes
-                        cursor.close();
-                        Assert.assertTrue(released.isInFlight());
-                        Assert.assertTrue("used " + tracker.getUsed(), tracker.getUsed() > 0);
-                        ff.releaseHold();
-                        released.awaitSettled();
-                        Assert.assertEquals(0, tracker.getUsed());
+                        closeWhileReadIsHeld(cursor, ff, released, tracker);
                     } finally {
-                        ff.reset();
-                        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
-                        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                        ff.release();
+                        sqlExecutionContext.setQueryEngine(previousEngine);
                     }
                     Assert.assertEquals(0, engine.getBusyReaderCount());
                 }
@@ -1862,46 +2303,11 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testHashBuildByLocatorFetchesConcurrently() throws Exception {
-        // the probes of the 4 drivers publish from one build, each reading the build rows of its batches back through a
-        // fetch of its own: the first read-back of each waits in its read until all four read at once, which only fetches
-        // that run at the same time end, and the rows are legacy's. Each probe sizes its batches to its share of the
-        // limit with the windows of its read-back, which past the page cache take a block or two a row, so the probe
-        // batches of frames of 512 rows stay within the limit: unsized, they once took 66.6 MB of it in a loaded run, see
-        // BatchEngineTest#testMemoryFloorConcurrentProbesStayWithinTheirLocators
-        final ConcurrentReadBacks ff = new ConcurrentReadBacks("cbuild~", "v.d", 4);
-        // reads run on the driver that asks for them
-        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_WORKER_COUNT, 0);
-        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 512);
-        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 64);
-        assertMemoryLeak(ff, () -> {
-            // the read pool starts again with the files facade and the worker count of the test
-            engine.clear();
-            TestUtils.execute(newPool(), (engine, compiler, context) -> {
-                engine.execute("CREATE TABLE cbuild AS (SELECT x::INT id, rpad(x::VARCHAR, 1_500, 'c')::VARCHAR v,"
-                        + " timestamp_sequence('2024-01-01', 60_000_000) ts FROM long_sequence(8_000)) TIMESTAMP(ts) PARTITION BY DAY", context);
-                engine.execute("CREATE TABLE cprobe AS (SELECT x, (x * 7_919 % 8_000 + 1)::INT id, timestamp_sequence('2024-01-01', 6_000_000) ts"
-                        + " FROM long_sequence(40_000)) TIMESTAMP(ts) PARTITION BY DAY", context);
-                final String sql = "SELECT cprobe.x, cbuild.id, cbuild.v FROM cprobe JOIN cbuild ON cprobe.id = cbuild.id";
-                // a share of 8 MiB over the 4 lanes keeps a third of the 12 MB of the build by locator
-                ff.arm();
-                final ExchangeEvidence evidence = limitedEvidence(compiler, context, sql, 64L << 20, null, false);
-                Assert.assertTrue(ff.isMet());
-                Assert.assertFalse(ff.isGuardFired());
-                Assert.assertTrue(evidence.getRowStoreDemotedRows() > 0);
-            }, configuration, LOG);
-        });
-    }
-
-    @Test
-    public void testHashBuildByLocatorMatchesLegacy() throws Exception {
-        // the build keeps the rows of hb past its share of the limit by locator, and the probes of 4 drivers read their
-        // columns of variable size back as they publish them: values of every type of variable size, NULL and empty ones,
-        // 4-byte UTF-8 and a column added after the first rows, in the rows inner, outer and residual joins match, and
-        // the build rows they leave unmatched, beside the rows the build still pins and the probe rows it NULL-extends.
-        // The values of vn, NULL, empty and 4-byte UTF-8 too, are too narrow to read back, see
-        // IoRetainedRows.LOCATED_MIN_WIDTH: the build copies them as it appends its rows, beside the located columns,
-        // whose rows still move to their locators, or alone, when it locates nothing and its rows keep no locator
+    public void testHashBuildOfWideValuesMatchesLegacy() throws Exception {
+        // the drivers of the build copy the values of variable size of hb, whose windows the scan reads others into: values
+        // of every type of variable size, NULL and empty ones, 4-byte UTF-8 and a column added after the first rows, in the
+        // rows inner, outer and residual joins match, and the build rows they leave unmatched, beside the probe rows they
+        // NULL-extend, with and without a memory limit, of native partitions and of Parquet ones
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 512);
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 64);
         runParallel((engine, compiler, context) -> {
@@ -1910,7 +2316,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                         x::INT id,
                         CASE WHEN x % 11 = 0 THEN NULL WHEN x % 11 = 1 THEN '' WHEN x % 11 = 2 THEN '😀' || x
                             ELSE rpad('v' || x, 200 + (x % 600)::INT, 'é') END v,
-                        CASE WHEN x % 13 = 0 THEN NULL WHEN x % 13 = 1 THEN '' ELSE rpad('s' || x, 40 + (x % 40)::INT, '𝄞') END::STRING s,
+                        CASE WHEN x % 13 = 0 THEN NULL WHEN x % 13 = 1 THEN '' ELSE 's' || x || rpad('', 40 + 2 * (x % 20)::INT, '𝄞') END::STRING s,
                         rnd_bin(64, 160, 4) b,
                         CASE WHEN x % 6 = 0 THEN NULL ELSE ARRAY[x::DOUBLE, x * 0.5, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0] END arr,
                         CASE WHEN x % 9 = 0 THEN NULL WHEN x % 9 = 1 THEN '' ELSE '😀' || (x % 100) END vn,
@@ -1935,109 +2341,114 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     "SELECT hp.x, hb.id, hb.v, hb.arr FROM hp RIGHT JOIN hb ON hp.id = hb.id",
                     // a build of the input that reports fewer rows, which the scan of each input binds
                     "SELECT hp.x, hb.id, hb.v, hb.s, hb.b FROM hp FULL JOIN hb ON hp.id = hb.id",
-                    // ON residuals over the build's values, which the probe reads back as it tests the pairs
+                    // ON residuals over the build's values
                     "SELECT hp.x, hb.id, hb.v FROM hp JOIN hb ON hp.id = hb.id AND length(hb.v) > 400",
                     "SELECT hp.x, hb.id, hb.v, hb.s FROM hp LEFT JOIN hb ON hp.id = hb.id AND hb.s <> ''",
                     // a filtered build, whose late payload windows map the rows it keeps
                     "SELECT hp.x, hb.id, hb.v FROM hp JOIN (hb WHERE id % 5 <> 0) hb ON hp.id = hb.id",
-                    // two scans that keep their rows by locator, of which the execution builds the one that reports
-                    // fewer rows, and probes the other
-                    "SELECT a.id, a.s, b.v FROM hb a FULL JOIN hb b ON a.id = b.id"
-            };
-            // a share of 4 MiB over the 4 lanes of the build of hb's 13 MB of located values, and windows of 512 rows at
-            // most, of which a lane pins a few; a probe sizes its batches by the blocks its read-back holds
-            final long limit = 32L << 20;
-            for (String sql : shapes) {
-                // the scan for the build rows nothing matched emits them in no order
-                final ExchangeEvidence evidence = limitedEvidence(compiler, context, sql, limit, null, sql.contains("RIGHT") || sql.contains("FULL"));
-                Assert.assertTrue(sql, evidence.getRowStoreDemotedRows() > 0);
-                Assert.assertTrue(sql, evidence.getRefetchedRows() > 0);
-                Assert.assertTrue(sql, evidence.getRowStoreSharePinnedBytes() <= limit / 8);
-            }
-            for (String sql : new String[]{
+                    // two scans of one table, of which the execution builds the one that reports fewer rows
+                    "SELECT a.id, a.s, b.v FROM hb a FULL JOIN hb b ON a.id = b.id",
+                    // the narrow values alone
                     "SELECT hp.x, hb.id, hb.vn FROM hp JOIN hb ON hp.id = hb.id",
                     "SELECT hp.x, hb.id, hb.vn FROM hp FULL JOIN hb ON hp.id = hb.id"
-            }) {
-                final ExchangeEvidence evidence = limitedEvidence(compiler, context, sql, limit, null, sql.contains("FULL"));
-                Assert.assertEquals(sql, 0, evidence.getRowStoreDemotedRows());
-                Assert.assertEquals(sql, 0, evidence.getRefetchedRows());
-            }
-        });
-    }
-
-    @Test
-    public void testHashBuildByLocatorPinsWithinItsShare() throws Exception {
-        // a limit of 16 MiB gives the build's lane a share of 2 MiB: the windows of hr's 12 MiB that the lane pins between
-        // appends stay within it, and the rows of the others move to their locators, every row past the 1_024 rows of 2
-        // KiB that the share can hold; without a limit the lane pins every window and moves no row
-        assertMemoryLeak(() -> {
-            execute("CREATE TABLE hl AS (SELECT (x * 2_000)::INT id FROM long_sequence(4))");
-            execute("CREATE TABLE hr AS (SELECT x::INT id, rpad(x::VARCHAR, 2_048, 'z')::VARCHAR payload FROM long_sequence(6_000))");
-            final String sql = "SELECT hl.id, length(hr.payload) n, left(hr.payload, 8) p FROM hl LEFT JOIN hr ON hl.id = hr.id";
-            try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                final long limit = 16L << 20;
-                final ExchangeEvidence limited = limitedEvidence(compiler, sqlExecutionContext, sql, limit, null, false);
-                Assert.assertTrue("pinned " + limited.getRowStoreSharePinnedBytes(), limited.getRowStoreSharePinnedBytes() <= limit / 8);
-                Assert.assertTrue("demoted " + limited.getRowStoreDemotedRows(), limited.getRowStoreDemotedRows() >= 6_000 - limit / 8 / 2_048);
-                // the probe reads back the three rows it matches, each once
-                Assert.assertEquals(3, limited.getRefetchedRows());
-                final ExchangeEvidence unlimited = limitedEvidence(compiler, sqlExecutionContext, sql, 0, null, false);
-                Assert.assertEquals(0, unlimited.getRowStoreDemotedRows());
-                Assert.assertTrue("pinned " + unlimited.getRowStoreSharePinnedBytes(), unlimited.getRowStoreSharePinnedBytes() >= 6_000L * 2_048);
-                Assert.assertEquals(0, unlimited.getRefetchedRows());
-                // a share of no bytes, which the test hooks give in place of the limit's, moves every row of the build to
-                // its locator as it arrives, and the probe reads all three matches back
-                engine.getBatchTestHooks().setPinShare(0);
-                try {
-                    final ExchangeEvidence unpinned = limitedEvidence(compiler, sqlExecutionContext, sql, 0, null, false);
-                    Assert.assertEquals(6_000, unpinned.getRowStoreDemotedRows());
-                    Assert.assertEquals(0, unpinned.getRowStoreSharePinnedBytes());
-                    Assert.assertEquals(3, unpinned.getRefetchedRows());
-                    // and so of a build of the VARCHAR alone, whose rows keep no column in their copy: the four probe
-                    // rows match a row each
-                    final ExchangeEvidence varcharOnly = limitedEvidence(compiler, sqlExecutionContext,
-                            "SELECT k.v, length(w.v) n FROM (SELECT rpad(x::VARCHAR, 2_048, 'z')::VARCHAR v FROM long_sequence(4)) k"
-                                    + " LEFT JOIN (SELECT payload v FROM hr) w ON k.v = w.v", 0, null, false);
-                    Assert.assertEquals(6_000, varcharOnly.getRowStoreDemotedRows());
-                    Assert.assertEquals(4, varcharOnly.getRefetchedRows());
-                } finally {
-                    engine.getBatchTestHooks().setPinShare(-1);
+            };
+            for (boolean isParquet : new boolean[]{false, true}) {
+                if (isParquet) {
+                    engine.execute("ALTER TABLE hb CONVERT PARTITION TO PARQUET LIST '2024-01-02', '2024-01-04'", context);
+                }
+                for (String sql : shapes) {
+                    for (long limit : new long[]{0, 128L << 20}) {
+                        limitedEvidence(compiler, context, sql, limit, null, true);
+                    }
                 }
             }
         });
     }
 
     @Test
-    public void testHashBuildByLocatorReadBackFailureSurfacesAndTableStillReads() throws Exception {
-        // the open, or a read, of a file the read-back of a probe opens after the build read the table fails: the query
-        // fails with the error, the read-back lets go of what it held, and the table reads again
-        final ReadBackFiles ff = new ReadBackFiles("hbfail~", "v.d");
+    public void testHashBuildPastTheMemoryLimitFails() throws Exception {
+        // the build keeps the 12 MiB of the values of hr, so the query fails under a limit of 8 MiB, on one driver and on
+        // four, lets go of all its memory and files, and returns its rows under a limit that holds them
+        runParallel((engine, compiler, context) -> {
+            engine.execute("CREATE TABLE hl AS (SELECT (x * 2_000)::INT id FROM long_sequence(4))", context);
+            engine.execute("CREATE TABLE hr AS (SELECT x::INT id, rpad(x::VARCHAR, 2_048, 'z')::VARCHAR payload FROM long_sequence(6_000))", context);
+            final String sql = "SELECT hl.id, length(hr.payload) n, left(hr.payload, 8) p FROM hl LEFT JOIN hr ON hl.id = hr.id";
+            try (SqlExecutionContextImpl serial = new SqlExecutionContextImpl(engine, 0).with(context.getSecurityContext())) {
+                for (SqlExecutionContext executionContext : new SqlExecutionContext[]{serial, context}) {
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 8L << 20);
+                    final QueryEngine previousEngine = executionContext.getQueryEngine();
+                    executionContext.setQueryEngine(QueryEngine.BATCH);
+                    try (RecordCursorFactory factory = compiler.compile(sql, executionContext).getRecordCursorFactory();
+                         RecordCursor cursor = factory.getCursor(executionContext)) {
+                        countRows(cursor);
+                        Assert.fail("expected the limit to fail the build");
+                    } catch (CairoException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
+                    } finally {
+                        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
+                        executionContext.setQueryEngine(previousEngine);
+                    }
+                    Assert.assertEquals(0, engine.getBusyReaderCount());
+                    limitedEvidence(compiler, executionContext, sql, 64L << 20, null, true);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testHashBuildReadFailureSurfacesAndTableStillReads() throws Exception {
+        // the open, or a read, of a file of the scan whose rows the join builds fails: the query fails with the error, and
+        // the table reads again
+        final AtomicBoolean isOpenFailing = new AtomicBoolean();
+        final AtomicBoolean isReadFailing = new AtomicBoolean();
+        final Set<Long> fds = ConcurrentHashMap.newKeySet();
+        final FilesFacade ff = new ColumnOpens() {
+            @Override
+            public boolean close(long fd) {
+                fds.remove(fd);
+                return super.close(fd);
+            }
+
+            @Override
+            public long read(long fd, long buf, long size, long offset) {
+                return fds.contains(fd) && isReadFailing.compareAndSet(true, false) ? -1 : super.read(fd, buf, size, offset);
+            }
+
+            @Override
+            long track(long fd, LPSZ name) {
+                if (fd > -1 && Utf8s.containsAscii(name, "hbfail~") && Utf8s.endsWithAscii(name, "v.d")) {
+                    if (isOpenFailing.compareAndSet(true, false)) {
+                        super.close(fd);
+                        return -1;
+                    }
+                    fds.add(fd);
+                }
+                return fd;
+            }
+        };
         assertMemoryLeak(ff, () -> {
             // the read pool starts again with the files facade of the test
             engine.clear();
             execute("CREATE TABLE hbfail AS (SELECT x::INT id, rpad(x::VARCHAR, 2_000, 'v')::VARCHAR v FROM long_sequence(3_000))");
             execute("CREATE TABLE hpfail AS (SELECT x, (x % 3_000 + 1)::INT id FROM long_sequence(6_000))");
-            final String sql = "SELECT hpfail.x, hbfail.v FROM hpfail LEFT JOIN hbfail ON hpfail.id = hbfail.id";
+            final String sql = "SELECT hpfail.x, hbfail.v FROM hpfail LEFT JOIN hbfail ON hpfail.id = hbfail.id ORDER BY hpfail.x";
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                for (boolean isOpenFailing : new boolean[]{true, false}) {
-                    // a share of 1 MiB keeps most of the 6 MB of the build by locator
-                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 8L << 20);
+                for (AtomicBoolean failure : new AtomicBoolean[]{isOpenFailing, isReadFailing}) {
+                    final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
                     sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
                     try (RecordCursorFactory factory = select(sql)) {
-                        ff.failReadBack(isOpenFailing);
+                        failure.set(true);
                         try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                             countRows(cursor);
-                            Assert.fail("expected the read-back to fail");
+                            Assert.fail("expected the build to fail");
                         } catch (CairoException e) {
-                            TestUtils.assertContains(e.getFlyweightMessage(), isOpenFailing ? "could not open column file" : "could not read column file");
-                            TestUtils.assertContains(e.getFlyweightMessage(), isOpenFailing ? "v.d" : "column=v");
-                        } finally {
-                            ff.reset();
+                            TestUtils.assertContains(e.getFlyweightMessage(), failure == isOpenFailing ? "could not open column file" : "could not read column file");
+                            TestUtils.assertContains(e.getFlyweightMessage(), failure == isOpenFailing ? "v.d" : "column=v");
                         }
-                        Assert.assertTrue(ff.isFailed());
+                        Assert.assertFalse(failure.get());
                     } finally {
-                        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
-                        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                        failure.set(false);
+                        sqlExecutionContext.setQueryEngine(previousEngine);
                     }
                     Assert.assertEquals(0, engine.getBusyReaderCount());
                     assertMatchesLegacy(compiler, sqlExecutionContext, sql);
@@ -2047,87 +2458,13 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testHashBuildByLocatorReadsEachRowOncePerProbeBatch() throws Exception {
-        // the 256 rows of mb, of 4 KiB each, whose window a share of 512 KiB does not hold, each match the 64 consecutive
-        // probe rows of their id, or 32 of the last: a batch reads each of its build rows back once, and its output holds
-        // the value of each once, however many of its rows join it. A batch of n consecutive probe rows joins at most
-        // n / 64 + 2 build rows, so the read-back reads at most the bytes of those rows for each batch, far fewer rows
-        // than the rows it joins
-        assertMemoryLeak(() -> {
-            execute("CREATE TABLE mb AS (SELECT x::INT id, rpad(x::VARCHAR, 4_096, 'm')::VARCHAR v FROM long_sequence(256))");
-            execute("CREATE TABLE mp AS (SELECT x, ((x - 1) / 64 % 256 + 1)::INT id FROM long_sequence(20_000))");
-            final String[] shapes = {
-                    "SELECT mp.x, mb.id, mb.v FROM mp JOIN mb ON mp.id = mb.id",
-                    // and next to the NULL rows of the probe rows that match none
-                    "SELECT mp.x, mb.id, mb.v FROM mp LEFT JOIN (mb WHERE id < 241) mb ON mp.id = mb.id"
-            };
-            try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                for (String sql : shapes) {
-                    final IntList batches = new IntList();
-                    final long limit = 4L << 20;
-                    final ExchangeEvidence evidence = limitedEvidence(compiler, sqlExecutionContext, sql, limit, batches, false);
-                    // the share pins 128 rows of 4 KiB at most, and the rows past them move to their locators
-                    final int kept = sql.contains("LEFT") ? 240 : 256;
-                    Assert.assertTrue(sql + ": demoted " + evidence.getRowStoreDemotedRows(), evidence.getRowStoreDemotedRows() >= kept - limit / 8 / 4_096);
-                    long matches = 0;
-                    for (int i = 0, n = batches.size(); i < n; i++) {
-                        matches += batches.getQuick(i) / 64 + 2;
-                    }
-                    Assert.assertTrue(sql + ": read back " + evidence.getRefetchedRows() + " of " + matches, evidence.getRefetchedRows() <= matches);
-                    Assert.assertTrue(sql + ": read back " + evidence.getRefetchedRows(), evidence.getRefetchedRows() > 0 && evidence.getRefetchedRows() < 20_000 / 4);
-                    Assert.assertTrue(sql + ": needed " + evidence.getRefetchNeededBytes(), evidence.getRefetchNeededBytes() <= matches * (4_096 + 16));
-                }
-            }
-        });
-    }
-
-    @Test
-    public void testHashBuildByLocatorSizesItsProbeBatchesWithTheirReadBack() throws Exception {
-        // under a memory limit a batch the probe emits takes no more than its share of the limit, an eighth of it at most,
-        // with the windows that read the values of its build rows back: one-to-one probe batches of 2_048 build rows of
-        // 3 KB values took 6 MB, three times the share of a 16 MiB limit, and their windows on top. So do the batches of
-        // the build rows no probe row matched, which the probe emits once it read its input, or, on 4 drivers, a scan of
-        // the rows of the build
-        runParallel((engine, compiler, context) -> {
-            engine.execute("CREATE TABLE sb AS (SELECT x::INT id, rpad(x::VARCHAR, 3_000, 'v')::VARCHAR v FROM long_sequence(8_000))", context);
-            engine.execute("CREATE TABLE sp AS (SELECT x, (x * 7_919 % 8_000 + 1)::INT id FROM long_sequence(8_000))", context);
-            final long limit = 16L << 20;
-            final long share = limit / 8;
-            try (SqlExecutionContextImpl serial = new SqlExecutionContextImpl(engine, 1).with(context.getSecurityContext())) {
-                for (SqlExecutionContext executionContext : new SqlExecutionContext[]{serial, context}) {
-                    for (String sql : new String[]{
-                            "SELECT sp.x, sb.id, sb.v FROM sp JOIN sb ON sp.id = sb.id",
-                            "SELECT sp.x, sb.id, sb.v FROM (sp WHERE x % 2 = 0) sp RIGHT JOIN sb ON sp.id = sb.id"
-                    }) {
-                        final IntList batches = new IntList();
-                        final ExchangeEvidence evidence = limitedEvidence(compiler, executionContext, sql, limit, batches, true);
-                        Assert.assertTrue(sql + ": demoted " + evidence.getRowStoreDemotedRows(), evidence.getRowStoreDemotedRows() > 0);
-                        // a joined row's build values take the 3_000 bytes of v and its 16-byte aux entry at the least
-                        for (int i = 0, n = batches.size(); i < n; i++) {
-                            Assert.assertTrue(sql + ": " + batches, batches.getQuick(i) <= share / (3_000 + 16));
-                        }
-                        // a batch rounds to whole rows of the bytes the batch before it measured
-                        Assert.assertTrue(sql + ": batch " + evidence.getEmittedBatchBytes() + ", share " + share,
-                                evidence.getEmittedBatchBytes() > 0 && evidence.getEmittedBatchBytes() <= share + share / 8);
-                    }
-                }
-            }
-        });
-    }
-
-    @Test
-    public void testHashBuildByLocatorTestsNullKeyRowsReadingTheirValuesBack() throws Exception {
+    public void testHashBuildTestsNullKeyRowsOverItsWideValues() throws Exception {
         // the INNER join after the outer step implies its key a.w = b.k, so a NULL key of a or b joins only through the
-        // step's ON condition, length(b.v) > 150, which reads v of the build b, kept by locator: a share of no bytes moves
-        // every row of b to its locator as it arrives, and each test of the ON condition for a NULL key reads v back in
-        // place, as the scans of the NULL-key chain and of the build restart from their start rather than resume. The rows
-        // are those of the same join over a LIMIT, which implies no key: every row of a pairs with a row of b whose v takes
-        // 200 bytes, and the rows 11 and 15 of b, of 100 bytes, with none. The rows of a with w = 99 join no row of c, and
-        // make b the smaller input, which the join builds
-        final ReadBackFiles ff = new ReadBackFiles("nk_b~", "v.d");
-        assertMemoryLeak(ff, () -> {
-            // the read pool starts again with the files facade of the test
-            engine.clear();
+        // step's ON condition, length(b.v) > 150, which reads v of the build b. The rows are those of the same join over a
+        // LIMIT, which implies no key: every row of a pairs with a row of b whose v takes 200 bytes, and the rows 11 and 15
+        // of b, of 100 bytes, with none. The rows of a with w = 99 join no row of c, and make b the smaller input, which the
+        // join builds
+        assertMemoryLeak(() -> {
             execute("CREATE TABLE nk_a (id INT, x INT, w INT)");
             execute("CREATE TABLE nk_b (id INT, k INT, v VARCHAR)");
             execute("CREATE TABLE nk_c (id INT, k INT)");
@@ -2157,7 +2494,6 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     3\t14\t21
                     4\t13\t20
                     """;
-            engine.getBatchTestHooks().setPinShare(0);
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
                 // the ON condition reads a too, or it would filter the scan of b and the build would not keep v; {join, rows}
                 for (String[] step : new String[][]{{"LEFT", preserved}, {"RIGHT", extended}, {"FULL", extended}}) {
@@ -2168,70 +2504,22 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     final StringSink rows = new StringSink();
                     printSql(reference, rows);
                     TestUtils.assertEquals(sql, step[1], rows);
-                    ff.reset();
-                    assertMatchesLegacy(compiler, sqlExecutionContext, sql);
-                    // the build of b read every column of it, and the tests of the ON condition read v back
-                    Assert.assertTrue(sql, ff.readBytes("v.d", false) > 0);
-                    Assert.assertTrue(sql, ff.readBytes("v.d", true) > 0);
-                }
-                // the open, or a read, of the read-back of the first probe row, whose key is NULL, fails as the step tests
-                // the ON condition for it: the query fails with the error, and the table reads again
-                final String sql = "SELECT a.id aid, b.id bid, c.id cid FROM nk_a a LEFT JOIN nk_b b ON length(b.v) > 150 + a.id * 0"
-                        + " JOIN nk_c c ON a.w = c.k AND b.k = c.k ORDER BY 1, 2, 3";
-                for (boolean isOpenFailing : new boolean[]{true, false}) {
-                    sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
-                    try (RecordCursorFactory factory = select(sql)) {
-                        ff.failReadBack(isOpenFailing);
-                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                            countRows(cursor);
-                            Assert.fail("expected the read-back to fail");
-                        } catch (CairoException e) {
-                            TestUtils.assertContains(e.getFlyweightMessage(), isOpenFailing ? "could not open column file" : "could not read column file");
-                            TestUtils.assertContains(e.getFlyweightMessage(), isOpenFailing ? "v.d" : "column=v");
-                        } finally {
-                            ff.reset();
-                        }
-                        Assert.assertTrue(ff.isFailed());
-                    } finally {
-                        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
-                    }
-                    Assert.assertEquals(0, engine.getBusyReaderCount());
                     assertMatchesLegacy(compiler, sqlExecutionContext, sql);
                 }
-            } finally {
-                engine.getBatchTestHooks().setPinShare(-1);
             }
         });
     }
 
     @Test
-    public void testHashBuildsByLocatorOverlapWithinTheQueryMemoryLimit() throws Exception {
-        // the build of first_build keeps the rows of its scan, whose v takes 200 bytes a row, by locator past its share of
-        // the limit: it takes, of each of its 20_000 rows, about 77 bytes of key entries, locators, link and flag, and a
-        // copy of c, id and the 16-byte entry of v with its 8-byte locator, 40 bytes, 2.3 MB; its key tables 1_028
-        // pages of 32 KiB, 33.7 MB; the storage it pins within an eighth of the limit; and the windows of the 4 drivers
-        // of its scan, each two windows of half a budget of min(16 MiB, L / 16), but no less than a batch of 2_048 rows
-        // of 232 bytes, 475 KB, and the batch more each takes. next_build takes windows alike, of rows of 12 bytes.
-        // Under 1 GiB that is about 238 MB and 67 MB, under 512 MiB about 171 MB and 67 MB, so the builds overlap;
-        // under 64 MiB about 64 MB and 17 MB, so they run one after the other
-        assertHashBuildsOverlap(
-                "CREATE TABLE first_build AS (SELECT x % 401 c, x id, rpad(x::VARCHAR, 200, 'v')::VARCHAR v, timestamp_sequence(0, 8_640_000) ts"
-                        + " FROM long_sequence(20_000)) TIMESTAMP(ts) PARTITION BY DAY",
-                new long[][]{{1L << 30, 1}, {512L << 20, 1}, {64L << 20, 0}},
-                "SELECT p.id, n.c, f.id, f.v FROM probe p JOIN next_build n ON p.j = n.j JOIN first_build f ON n.c = f.c"
-        );
-    }
-
-    @Test
-    public void testHashBuildsByLocatorRunOneAfterTheOtherOverUnboundedWidths() throws Exception {
-        // the scan of first_build reads w for its filter alone, whose width no measure took, as no consumer keeps it, and
-        // no consumer keeps the rows of the narrow build: the windows of the scan take what the values of w hold, which
-        // nothing bounds, so next_build waits for first_build; and so where the build computes its wide column, which its
-        // lanes copy whatever its values take
+    public void testHashBuildsOfWideValuesRunOneAfterTheOtherUnderAMemoryLimit() throws Exception {
+        // the build of first_build copies the values of v, whose bytes nothing bounds, so next_build waits for it under a
+        // memory limit; and so where the build computes its wide column, and where the scan of first_build reads w for its
+        // filter alone, as its windows take what the values of w hold
         assertHashBuildsOverlap(
                 "CREATE TABLE first_build AS (SELECT ('w' || (x % 7))::VARCHAR w, x % 401 c, x id, rpad(x::VARCHAR, 200, 'v')::VARCHAR v,"
                         + " timestamp_sequence(0, 8_640_000) ts FROM long_sequence(20_000)) TIMESTAMP(ts) PARTITION BY DAY",
                 new long[][]{{1L << 30, 0}},
+                "SELECT p.id, n.c, f.id, f.v FROM probe p JOIN next_build n ON p.j = n.j JOIN first_build f ON n.c = f.c",
                 "SELECT p.id, n.c, f.id, f.v FROM probe p JOIN next_build n ON p.j = n.j"
                         + " JOIN (SELECT c, id, v FROM first_build WHERE w <> 'w3') f ON n.c = f.c",
                 "SELECT p.id, n.c, f.id FROM probe p JOIN next_build n ON p.j = n.j"
@@ -2244,14 +2532,56 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
     @Test
     public void testHashBuildsOverlapWithinTheQueryMemoryLimit() throws Exception {
         // under a limit L, each of the 4 drivers of a build's scan holds two windows of half its budget L / 16, its spare
-        // windows being those two, so the reads of both builds take about L / 2, and their key tables about 36 MB, of
-        // which 1_028 pages of 32 KiB for first_build: the builds overlap under 96 MiB and not under 64 MiB
+        // windows being those two, so the reads of both builds take about L / 2, and each driver takes up to 1 MiB for the
+        // rows it has not cut into blocks yet, which makes 8 MiB: the builds overlap under 64 MiB and not under 16 MiB
         assertHashBuildsOverlap(
                 "CREATE TABLE first_build AS (SELECT x % 401 c, x id, timestamp_sequence(0, 8_640_000) ts FROM long_sequence(20_000))"
                         + " TIMESTAMP(ts) PARTITION BY DAY",
-                new long[][]{{1L << 30, 1}, {96L << 20, 1}, {64L << 20, 0}},
+                new long[][]{{1L << 30, 1}, {64L << 20, 1}, {16L << 20, 0}},
                 "SELECT p.id, n.c, f.id FROM probe p JOIN next_build n ON p.j = n.j JOIN first_build f ON n.c = f.c"
         );
+    }
+
+    @Test
+    public void testHashJoinOfWideValuesAllocatesNothingPerBatch() throws Exception {
+        // an execution that emits four times the batches allocates no more than one of a quarter of them. Each takes the
+        // least it allocated in the passes after the first two, as the compilations that replace the code of a path
+        // allocate now and then until they settle
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE ab AS (SELECT x::INT id, rpad(x::VARCHAR, 1_000, 'a')::VARCHAR v FROM long_sequence(4_000))");
+            execute("CREATE TABLE ap AS (SELECT x, (x * 7_919 % 4_000 + 1)::INT id FROM long_sequence(40_000))");
+            final String sql = "SELECT ap.x, ab.id, ab.v FROM ap JOIN ab ON ap.id = ab.id LIMIT $1";
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            try (
+                    TestUtils.ThreadMetricsScope<com.sun.management.ThreadMXBean> scope = TestUtils.threadAllocationScope();
+                    RecordCursorFactory factory = select(sql)
+            ) {
+                final long threadId = Thread.currentThread().threadId();
+                final long[] allocated = {Long.MAX_VALUE, Long.MAX_VALUE};
+                final long[] limits = {8_192, 32_768};
+                for (int pass = 0; pass < 8; pass++) {
+                    for (int i = 0; i < 2; i++) {
+                        bindVariableService.setLong(0, limits[i]);
+                        final long before = scope.getBean().getThreadAllocatedBytes(threadId);
+                        long rows = 0;
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            while (cursor.hasNext()) {
+                                rows++;
+                            }
+                        }
+                        if (pass > 1) {
+                            allocated[i] = Math.min(allocated[i], scope.getBean().getThreadAllocatedBytes(threadId) - before);
+                        }
+                        Assert.assertEquals(limits[i], rows);
+                    }
+                }
+                // 12 batches more, of 2_048 rows each, so an allocation per batch or row would take kilobytes
+                Assert.assertTrue(allocated[0] + " then " + allocated[1], allocated[1] <= allocated[0] + 1_024);
+            } finally {
+                sqlExecutionContext.setQueryEngine(previousEngine);
+            }
+        });
     }
 
     @Test
@@ -2265,12 +2595,18 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             final CountDownLatch laterRows = new CountDownLatch(14_000);
             TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
                 @Override
+                public boolean canReadAhead() {
+                    return true;
+                }
+
+                @Override
                 public boolean onGet(Record rec, int count) {
                     laterRows.countDown();
                     return true;
                 }
             });
             ff.hold();
+            final QueryEngine previousEngine = context.getQueryEngine();
             context.setQueryEngine(QueryEngine.BATCH);
             final TaskWait.Sink previous = TaskWait.enter(wait -> {
             });
@@ -2306,7 +2642,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                 ff.release();
                 TaskWait.enter(previous);
                 TestLatchedCounterFunctionFactory.reset(null);
-                context.setQueryEngine(QueryEngine.LEGACY);
+                context.setQueryEngine(previousEngine);
                 context.restoreToDefaultPageFrameSizes();
             }
             Assert.assertFalse(ff.isGuardFired());
@@ -2333,11 +2669,13 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     "ts IN '2024'",
                     "ts BETWEEN '1969-12-31' AND '1970-01-01T00:10'"
             };
-            for (String filter : filters) {
-                assertMatchesLegacy(compiler, context, "SELECT * FROM t WHERE " + filter);
-                assertMatchesLegacy(compiler, context, "SELECT * FROM t WHERE " + filter + " ORDER BY ts DESC");
-                assertMatchesLegacy(compiler, context, "SELECT a FROM t WHERE " + filter + " LIMIT 3, 12");
-            }
+            overPartitionFormats(engine, compiler, context, "t", () -> {
+                for (String filter : filters) {
+                    assertMatchesLegacy(compiler, context, "SELECT * FROM t WHERE " + filter);
+                    assertMatchesLegacy(compiler, context, "SELECT * FROM t WHERE " + filter + " ORDER BY ts DESC");
+                    assertMatchesLegacy(compiler, context, "SELECT a FROM t WHERE " + filter + " LIMIT 3, 12");
+                }
+            });
             // intervals that runtime values bound read explicitly from the plan's first execution on
             assertMatchesLegacy(compiler, context, "SELECT * FROM t WHERE ts < now()");
             assertMatchesLegacy(compiler, context, "SELECT a FROM t WHERE ts > dateadd('y', -100, now()) ORDER BY ts DESC LIMIT 3, 12");
@@ -2372,13 +2710,56 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                         "ts IN '1970-01-01T01:30;1m' OR ts > '1970-01-01T09:58'",
                         "ts < '1970-01-01T00:00:30' OR ts IN '1970-01-01T05:00:00;1s;1h;3'"
                 };
-                for (String filter : filters) {
-                    assertMatchesLegacy(compiler, context, "SELECT * FROM t WHERE " + filter);
-                    assertMatchesLegacy(compiler, context, "SELECT * FROM t WHERE " + filter + " ORDER BY ts DESC");
-                    assertMatchesLegacy(compiler, context, "SELECT a, v FROM t WHERE " + filter + " LIMIT 3, 12");
-                    assertMatchesLegacy(compiler, context, "SELECT a, v FROM t WHERE " + filter + " LIMIT -5");
-                    assertMatchesLegacy(compiler, context, "SELECT a % 7 k, count(), sum(a), max(v), sum(n) FROM t WHERE " + filter + " GROUP BY k ORDER BY k");
+                overPartitionFormats(engine, compiler, context, "t", () -> {
+                    for (String filter : filters) {
+                        assertMatchesLegacy(compiler, context, "SELECT * FROM t WHERE " + filter);
+                        assertMatchesLegacy(compiler, context, "SELECT * FROM t WHERE " + filter + " ORDER BY ts DESC");
+                        assertMatchesLegacy(compiler, context, "SELECT a, v FROM t WHERE " + filter + " LIMIT 3, 12");
+                        for (String limit : new String[]{"-5", "-9, -4", "3, -2", "0, -7", "-10_000"}) {
+                            assertMatchesLegacy(compiler, context, "SELECT a, v FROM t WHERE " + filter + " LIMIT " + limit);
+                        }
+                        assertMatchesLegacy(compiler, context, "SELECT a % 7 k, count(), sum(a), max(v), sum(n) FROM t WHERE " + filter + " GROUP BY k ORDER BY k");
+                    }
+                });
+                engine.execute("DROP TABLE t", context);
+            });
+        }
+    }
+
+    @Test
+    public void testIntervalsOfLargeRowGroupsMatchLegacy() throws Exception {
+        // the row groups hold more rows than the search of the end of an interval decodes at once, in many pages or in one
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 20_000);
+        for (int pageSize : new int[]{1_024, 1 << 20}) {
+            setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_DATA_PAGE_SIZE, pageSize);
+            runParallel((engine, compiler, context) -> {
+                // a day has 21_600 rows
+                engine.execute("CREATE TABLE t AS (SELECT x a, ((x - 1) * 4_000_000)::TIMESTAMP ts FROM long_sequence(50_000)) TIMESTAMP(ts) PARTITION BY DAY", context);
+                engine.execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '1970-01-01', '1970-01-02'", context);
+                for (int row : new int[]{1, 4_095, 4_096, 4_097, 10_000, 12_288, 19_999, 20_000, 20_001, 21_599}) {
+                    final long lo = row * 4_000_000L;
+                    final long hi = 86_400_000_000L + lo;
+                    final String filter = " FROM t WHERE ts >= " + lo + " AND ts <= " + hi;
+                    // rows [row, row + 21_600] of the table, whose a is one more
+                    final QueryEngine previousEngine = context.getQueryEngine();
+                    context.setQueryEngine(QueryEngine.BATCH);
+                    try (RecordCursorFactory factory = compiler.compile("SELECT count(), min(a), max(a)" + filter, context).getRecordCursorFactory()) {
+                        assertFactory(factory, context, "count\tmin\tmax\n21601\t" + (row + 1) + '\t' + (row + 21_601) + '\n');
+                    } finally {
+                        context.setQueryEngine(previousEngine);
+                    }
+                    assertMatchesLegacy(compiler, context, "SELECT *" + filter + " ORDER BY ts DESC LIMIT 3, 12");
+                    assertMatchesLegacy(compiler, context, "SELECT * FROM t WHERE ts > " + lo + " AND ts < " + (lo + 40_000_000));
+                    // between two rows
+                    assertMatchesLegacy(compiler, context, "SELECT * FROM t WHERE ts > " + lo + " AND ts < " + (lo + 4_000_000));
                 }
+                // both ends in one row group, far from each other
+                assertMatchesLegacy(compiler, context, "SELECT * FROM t WHERE ts > " + 100 * 4_000_000L + " AND ts < " + 19_900 * 4_000_000L);
+                // a LIMIT from the end of an interval, whose rows nothing has counted, decodes the rows it takes alone, in
+                // one window, not the 19_999 rows that the interval has in the row group
+                final String tail = "SELECT a, ts FROM t WHERE ts < " + 19_999 * 4_000_000L + " LIMIT -9, -4";
+                assertMatchesLegacy(compiler, context, tail);
+                Assert.assertEquals(1, readEvidence(compiler, context, tail).getDecodeWindows());
                 engine.execute("DROP TABLE t", context);
             });
         }
@@ -2405,6 +2786,116 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testJoinsByTimeReadTextInPlace() throws Exception {
+        // a join by time reads the rows of a table in place, on the mapped frames of the scan in io mode, too: it copies no
+        // text of the latest rows of its keys, and reads none back. Values of every type of variable size, NULL and empty
+        // ones and 4-byte UTF-8, of rows that later rows of their keys supersede, of keys a tolerance evicts, and
+        // NULL-extended rows
+        runParallel((engine, compiler, context) -> {
+            engine.execute("CREATE TABLE ll AS (SELECT x id, (x % 1_500)::INT k, timestamp_sequence('2024-01-01', 1_000_000) ts"
+                    + " FROM long_sequence(12_000)) TIMESTAMP(ts) PARTITION BY HOUR", context);
+            engine.execute("""
+                    CREATE TABLE lr AS (SELECT
+                        x id,
+                        (x * 7 % 2_000)::INT k,
+                        CASE WHEN x % 11 = 0 THEN NULL WHEN x % 11 = 1 THEN '' WHEN x % 11 = 2 THEN '😀' || x
+                            ELSE rpad('v' || x, 100 + (x % 400)::INT, 'é') END s,
+                        CASE WHEN x % 13 = 0 THEN NULL ELSE rpad('t' || x, 40 + (x % 40)::INT, '𝄞') END::STRING st,
+                        rnd_bin(64, 160, 4) b,
+                        CASE WHEN x % 6 = 0 THEN NULL ELSE ARRAY[x::DOUBLE, x * 0.5, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0] END arr,
+                        CASE WHEN x % 9 = 0 THEN NULL WHEN x % 9 = 1 THEN '' ELSE '😀' || (x % 100) END vn,
+                        timestamp_sequence('2023-12-31T23:00', 900_000) ts
+                    FROM long_sequence(16_000)) TIMESTAMP(ts) PARTITION BY HOUR
+                    """, context);
+            final String[] shapes = {
+                    "SELECT ll.id, lr.id, lr.s, lr.st, lr.vn FROM ll SPLICE JOIN lr ON (k)",
+                    "SELECT ll.id, lr.id, lr.s, lr.b FROM ll SPLICE JOIN lr",
+                    "SELECT ll.id, lr.id, lr.s, lr.b, lr.arr, lr.vn FROM ll ASOF JOIN lr ON (k) WHERE lr.id > 0",
+                    // a STRING, a BINARY and an array, without the widest column
+                    "SELECT ll.id, lr.id, lr.st, lr.b, lr.arr, lr.vn FROM ll ASOF JOIN lr ON (k) WHERE lr.id > 0",
+                    "SELECT ll.id, lr.id, lr.s FROM ll LT JOIN lr ON (k) TOLERANCE 30s WHERE lr.id > 0",
+                    "SELECT ll.id, h.offset, lr.id, lr.s, lr.arr FROM (ll WHERE id > 0) ll HORIZON JOIN lr ON (k) LIST (-1s, 1s) AS h",
+                    "SELECT ll.id, lr.id, lr.vn FROM ll SPLICE JOIN lr ON (k)",
+                    "SELECT ll.id, lr.id, lr.vn FROM ll ASOF JOIN lr ON (k) WHERE lr.id > 0"
+            };
+            // the texts of lr take 10 MB
+            for (String sql : shapes) {
+                Assert.assertEquals(sql, 0, limitedEvidence(compiler, context, sql, 8L << 20, null, false).getRefetchedRows());
+            }
+        });
+        // each of 20_000 keys has a latest row
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE l AS (SELECT x id, x::INT k, timestamp_sequence('2024-01-01', 1_000_000) ts"
+                    + " FROM long_sequence(20_000)) TIMESTAMP(ts) PARTITION BY HOUR");
+            execute("CREATE TABLE rr AS (SELECT x id, x::INT k, rnd_varchar(100, 200, 0) s, timestamp_sequence('2023-12-31', 1_000_000) ts"
+                    + " FROM long_sequence(20_000)) TIMESTAMP(ts) PARTITION BY HOUR");
+            final String[] shapes = {
+                    "SELECT l.id, rr.s FROM l SPLICE JOIN rr ON (k)",
+                    "SELECT l.id, rr.s FROM l ASOF JOIN rr ON (k) WHERE rr.id > 0",
+                    "SELECT l.id, rr.s FROM l HORIZON JOIN rr ON (k) LIST (-1s, 1s) AS h"
+            };
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                for (String sql : shapes) {
+                    Assert.assertEquals(sql, 0, limitedEvidence(compiler, sqlExecutionContext, sql, 8L << 20, null, false).getRefetchedRows());
+                    Assert.assertEquals(sql, 0, limitedEvidence(compiler, sqlExecutionContext, sql, 0, null, false).getRefetchedRows());
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testJoinsByTimeSurfaceAFailedOpenAndTableStillReads() throws Exception {
+        // the open of a file of the right table fails while the join runs: the query fails with the error and lets go of what
+        // it held, and the table reads again. Under a limit of 4 MiB a join runs only as it copies no text of its 6_000 keys,
+        // which take 6 MB
+        final AtomicBoolean isFailing = new AtomicBoolean();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRO(LPSZ name) {
+                return isFailing.get() && Utf8s.containsAscii(name, "lrfail~") && Utf8s.endsWithAscii(name, "s.d") ? -1 : super.openRO(name);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            // the read pool starts again with the files facade of the test
+            engine.clear();
+            execute("CREATE TABLE llfail AS (SELECT x id, x::INT k, timestamp_sequence('2024-01-01', 1_000_000) ts"
+                    + " FROM long_sequence(6_000)) TIMESTAMP(ts) PARTITION BY HOUR");
+            execute("CREATE TABLE lrfail AS (SELECT x id, x::INT k, rpad(x::VARCHAR, 1_000, 's')::VARCHAR s, timestamp_sequence('2023-12-31', 1_000_000) ts"
+                    + " FROM long_sequence(6_000)) TIMESTAMP(ts) PARTITION BY HOUR");
+            final String[] shapes = {
+                    "SELECT llfail.id, lrfail.s FROM llfail SPLICE JOIN lrfail ON (k)",
+                    "SELECT llfail.id, lrfail.s FROM llfail ASOF JOIN lrfail ON (k) WHERE lrfail.id > 0",
+                    "SELECT llfail.id, lrfail.s FROM llfail HORIZON JOIN lrfail ON (k) LIST (-1s, 1s) AS h"
+            };
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                for (String sql : shapes) {
+                    engine.releaseAllReaders();
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 4L << 20);
+                    final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+                    sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+                    try (RecordCursorFactory factory = select(sql)) {
+                        isFailing.set(true);
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            countRows(cursor);
+                            Assert.fail(sql);
+                        } catch (CairoException e) {
+                            TestUtils.assertContains(e.getFlyweightMessage(), "could not open");
+                            TestUtils.assertContains(e.getFlyweightMessage(), "s.d");
+                        } finally {
+                            isFailing.set(false);
+                        }
+                    } finally {
+                        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
+                        sqlExecutionContext.setQueryEngine(previousEngine);
+                    }
+                    Assert.assertEquals(0, engine.getBusyReaderCount());
+                    Assert.assertEquals(sql, 0, limitedEvidence(compiler, sqlExecutionContext, sql, 4L << 20, null, false).getRefetchedRows());
+                }
+            }
+        });
+    }
+
+    @Test
     public void testLateFilterFailureEmitsTheRowsItKeptBeforeIt() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t AS (SELECT x, 'value ' || x v, x::TIMESTAMP ts FROM long_sequence(5_000)) TIMESTAMP(ts) PARTITION BY DAY");
@@ -2414,6 +2905,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             assertExplainContains(sql, "read after filter: v");
             // the rows before the error, as the batch engine returns them on every path, see
             // BatchEngineTest#testParquetFilterPrefixAndRewind, and on two executions of one factory
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             try (RecordCursorFactory factory = select(sql)) {
                 for (int i = 0; i < 2; i++) {
@@ -2421,7 +2913,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                             rowsBeforeError(factory));
                 }
             } finally {
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
                 assertLateMatchesLegacy(compiler, sqlExecutionContext, "SELECT x, v FROM t WHERE x IN (1, 2, 2_500, 2_999)");
@@ -2688,6 +3180,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                 }
                 // the payload window of the fifth takes more than the limit, and fails the query, which leaves nothing
                 // behind
+                final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
                 sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
                 try {
                     TestUtils.printSql(compiler, sqlExecutionContext, "SELECT k, length(v) FROM t WHERE k = 5", new StringSink());
@@ -2695,7 +3188,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                 } catch (CairoException e) {
                     TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
                 } finally {
-                    sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                    sqlExecutionContext.setQueryEngine(previousEngine);
                 }
                 assertLateMatchesLegacy(compiler, sqlExecutionContext, "SELECT k, length(v) FROM t WHERE k = 4");
             }
@@ -2787,6 +3280,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     "SELECT a, k4, v, ts FROM t LATEST ON ts PARTITION BY k4"
             };
             final long[] winners = {8_000, 32_000};
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             try (TestUtils.ThreadMetricsScope<com.sun.management.ThreadMXBean> scope = TestUtils.threadAllocationScope()) {
                 final long threadId = Thread.currentThread().threadId();
@@ -2815,7 +3309,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                 // 12 batches more, of 2_048 rows each, so an allocation per batch or row would take kilobytes
                 Assert.assertTrue(allocated[0] + " then " + allocated[1], allocated[1] <= allocated[0] + 1_024);
             } finally {
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
         });
     }
@@ -2851,9 +3345,10 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                 }
             });
             try {
-                assertExplainContains(sql, "read: io");
+                assertExplainContains(sql, expectedReadDetail());
                 final StringSink expected = new StringSink();
-                printSql(sql, expected);
+                withQueryEngine(QueryEngine.LEGACY, () -> printSql(sql, expected));
+                final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
                 sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
                 try (RecordCursorFactory factory = select(sql)) {
                     int scanCancellations = 0;
@@ -2895,7 +3390,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     TestUtils.assertEquals(expected, actual);
                     Assert.assertEquals(rowCount, evidence.getRefetchedRows());
                 } finally {
-                    sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                    sqlExecutionContext.setQueryEngine(previousEngine);
                 }
             } finally {
                 ((SqlExecutionContextImpl) sqlExecutionContext).with(previous);
@@ -2925,6 +3420,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                 for (boolean isPolled : new boolean[]{true, false}) {
                     breaker.reset();
                     ff.holdReadBack(false);
+                    final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
                     sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
                     try (RecordCursorFactory factory = select(sql)) {
                         final RecordCursor cursor = factory.getCursor(sqlExecutionContext);
@@ -2974,7 +3470,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                         Assert.assertEquals(0, tracker.getUsed());
                     } finally {
                         ff.reset();
-                        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                        sqlExecutionContext.setQueryEngine(previousEngine);
                     }
                     Assert.assertEquals(0, engine.getBusyReaderCount());
                 }
@@ -3012,7 +3508,6 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     } finally {
                         hooks.setRetainedCopyObserver(null);
                     }
-                    Assert.assertEquals(sql, 0, evidence.getLatestOwnerCompactions());
                     Assert.assertEquals(sql, 0, copied.get());
                     Assert.assertEquals(sql, 10_000, evidence.getRefetchedRows());
                 }
@@ -3030,6 +3525,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
         // SYMBOL reads the rows of its keys through the index over mapped frames, whose rows the latest rows keep. The
         // values of vn, NULL, empty and 4-byte UTF-8 too, are too narrow to read back, see IoRetainedRows.LOCATED_MIN_WIDTH:
         // the latest rows copy them, beside the located columns or alone
+        keepFileValuesWide();
         runParallel((engine, compiler, context) -> {
             engine.execute("""
                     CREATE TABLE t AS (SELECT
@@ -3039,7 +3535,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                         ('i' || (x % 23))::SYMBOL i,
                         CASE WHEN x % 11 = 0 THEN NULL WHEN x % 11 = 1 THEN '' WHEN x % 11 = 2 THEN '\uD83D\uDE00' || x
                             ELSE rpad('v' || x, 20 + (x % 300)::INT, '\u00e9') END v,
-                        CASE WHEN x % 13 = 0 THEN NULL WHEN x % 13 = 1 THEN '' ELSE rpad('s' || x, 40 + (x % 40)::INT, '\uD834\uDD1E') END::STRING str,
+                        CASE WHEN x % 13 = 0 THEN NULL WHEN x % 13 = 1 THEN '' ELSE 's' || x || rpad('', 40 + 2 * (x % 20)::INT, '\uD834\uDD1E') END::STRING str,
                         rnd_bin(64, 160, 4) b,
                         CASE WHEN x % 6 = 0 THEN NULL ELSE ARRAY[x::DOUBLE, x * 0.5, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0] END arr,
                         CASE WHEN x % 9 = 0 THEN NULL WHEN x % 9 = 1 THEN '' ELSE '\uD83D\uDE00' || (x % 100) END vn,
@@ -3075,11 +3571,13 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     "SELECT a, v, ts FROM e LATEST ON ts PARTITION BY a",
                     "SELECT a, v, ts FROM o LATEST ON ts PARTITION BY a"
             };
-            for (String sql : shapes) {
-                assertMatchesLegacy(compiler, context, sql);
-                // LATEST ON reads each winner it emits back once
-                Assert.assertEquals(sql, legacyRowCount(compiler, context, sql), readEvidence(compiler, context, sql).getRefetchedRows());
-            }
+            overPartitionFormats(engine, compiler, context, "t", () -> {
+                for (String sql : shapes) {
+                    assertMatchesLegacy(compiler, context, sql);
+                    // LATEST ON reads each winner it emits back once
+                    Assert.assertEquals(sql, legacyRowCount(compiler, context, sql), readEvidence(compiler, context, sql).getRefetchedRows());
+                }
+            });
             // the index read lists keys without a row in the interval, or in the table, too
             for (String sql : new String[]{
                     "SELECT a, i, v, b, ts FROM t LATEST ON ts PARTITION BY i",
@@ -3100,9 +3598,9 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                 Assert.assertEquals(sql, 0, readEvidence(compiler, context, sql).getRefetchedRows());
             }
             assertMatchesLegacy(compiler, context, "SELECT * FROM (SELECT ts, k, count() c FROM t SAMPLE BY 1d ALIGN TO FIRST OBSERVATION)"
-                    + " LATEST ON ts PARTITION BY k", ScanRead.MAPPED);
-            // the latest rows of a join, which publish a row for each of its matches, keep the policy of a join
-            assertMatchesLegacy(compiler, context, "SELECT o.a, o.v, t.a, t.v FROM o SPLICE JOIN t");
+                    + " LATEST ON ts PARTITION BY k");
+            // a SPLICE JOIN reads the mapped files, as the other joins by time do
+            assertMatchesLegacy(compiler, context, "SELECT o.a, o.v, t.a, t.v FROM o SPLICE JOIN t", ScanRead.MAPPED);
         });
     }
 
@@ -3122,6 +3620,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             final String sql = "SELECT a, k, v, ts FROM lrb LATEST ON ts PARTITION BY k";
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
                 for (boolean isOpenFailing : new boolean[]{true, false}) {
+                    final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
                     sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
                     try (RecordCursorFactory factory = select(sql)) {
                         ff.failReadBack(isOpenFailing);
@@ -3136,7 +3635,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                         }
                         Assert.assertTrue(ff.isFailed());
                     } finally {
-                        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                        sqlExecutionContext.setQueryEngine(previousEngine);
                     }
                     Assert.assertEquals(0, engine.getBusyReaderCount());
                     assertMatchesLegacy(compiler, sqlExecutionContext, sql);
@@ -3198,9 +3697,10 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     """);
             final String sql = "SELECT a, k, v, ts FROM retry LATEST ON ts PARTITION BY k";
             final StringSink expected = new StringSink();
-            printSql(sql, expected);
+            withQueryEngine(QueryEngine.LEGACY, () -> printSql(sql, expected));
             ff.holdReadBack(false);
             final StringSink actual = new StringSink();
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             try (RecordCursorFactory factory = select(sql); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                 final ResultBatch result = Objects.requireNonNull(ResultBatch.of(cursor, wait -> {
@@ -3226,7 +3726,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                 Assert.assertEquals(5_000, evidence.getRefetchedRows());
             } finally {
                 ff.reset();
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
             TestUtils.assertEquals(expected, actual);
             Assert.assertEquals(0, engine.getBusyReaderCount());
@@ -3338,137 +3838,6 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testLatestRowsByLocatorMatchesLegacy() throws Exception {
-        // the latest rows of the sweeps of SPLICE, ASOF, LT and HORIZON joins keep the rows of lr past their share of the
-        // limit by locator, and read their columns of variable size back as they publish them: values of every type of
-        // variable size, NULL and empty ones and 4-byte UTF-8, of rows that later rows of their keys supersede, which
-        // compactions drop, of keys a tolerance evicts, and NULL-extended rows. The values of vn, NULL, empty and 4-byte
-        // UTF-8 too, are too narrow to read back, see IoRetainedRows.LOCATED_MIN_WIDTH: the latest rows copy them as they
-        // append their rows, beside the located columns, whose rows still move to their locators, or alone, when they
-        // locate nothing and keep no locator
-        runParallel((engine, compiler, context) -> {
-            engine.execute("CREATE TABLE ll AS (SELECT x id, (x % 1_500)::INT k, timestamp_sequence('2024-01-01', 1_000_000) ts"
-                    + " FROM long_sequence(12_000)) TIMESTAMP(ts) PARTITION BY HOUR", context);
-            engine.execute("""
-                    CREATE TABLE lr AS (SELECT
-                        x id,
-                        (x * 7 % 2_000)::INT k,
-                        CASE WHEN x % 11 = 0 THEN NULL WHEN x % 11 = 1 THEN '' WHEN x % 11 = 2 THEN '😀' || x
-                            ELSE rpad('v' || x, 100 + (x % 400)::INT, 'é') END s,
-                        CASE WHEN x % 13 = 0 THEN NULL ELSE rpad('t' || x, 40 + (x % 40)::INT, '𝄞') END::STRING st,
-                        rnd_bin(64, 160, 4) b,
-                        CASE WHEN x % 6 = 0 THEN NULL ELSE ARRAY[x::DOUBLE, x * 0.5, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0] END arr,
-                        CASE WHEN x % 9 = 0 THEN NULL WHEN x % 9 = 1 THEN '' ELSE '😀' || (x % 100) END vn,
-                        timestamp_sequence('2023-12-31T23:00', 900_000) ts
-                    FROM long_sequence(16_000)) TIMESTAMP(ts) PARTITION BY HOUR
-                    """, context);
-            final String[] shapes = {
-                    "SELECT ll.id, lr.id, lr.s, lr.st, lr.vn FROM ll SPLICE JOIN lr ON (k)",
-                    // without keys each side keeps the latest row alone, and the rows a compaction has not dropped yet
-                    "SELECT ll.id, lr.id, lr.s, lr.b FROM ll SPLICE JOIN lr",
-                    "SELECT ll.id, lr.id, lr.s, lr.b, lr.arr, lr.vn FROM ll ASOF JOIN lr ON (k) WHERE lr.id > 0",
-                    // a STRING, a BINARY and an array, without the widest column
-                    "SELECT ll.id, lr.id, lr.st, lr.b, lr.arr, lr.vn FROM ll ASOF JOIN lr ON (k) WHERE lr.id > 0",
-                    "SELECT ll.id, lr.id, lr.s FROM ll LT JOIN lr ON (k) TOLERANCE 30s WHERE lr.id > 0",
-                    "SELECT ll.id, h.offset, lr.id, lr.s, lr.arr FROM (ll WHERE id > 0) ll HORIZON JOIN lr ON (k) LIST (-1s, 1s) AS h"
-            };
-            // a share of 1 MiB of the 10 MB of lr
-            final long limit = 8L << 20;
-            for (String sql : shapes) {
-                final ExchangeEvidence evidence = limitedEvidence(compiler, context, sql, limit, null, false);
-                Assert.assertTrue(sql, evidence.getRowStoreDemotedRows() > 0);
-                Assert.assertTrue(sql, evidence.getRefetchedRows() > 0);
-                Assert.assertTrue(sql, evidence.getRowStoreSharePinnedBytes() <= limit / 8);
-            }
-            for (String sql : new String[]{
-                    "SELECT ll.id, lr.id, lr.vn FROM ll SPLICE JOIN lr ON (k)",
-                    "SELECT ll.id, lr.id, lr.vn FROM ll ASOF JOIN lr ON (k) WHERE lr.id > 0"
-            }) {
-                final ExchangeEvidence evidence = limitedEvidence(compiler, context, sql, limit, null, false);
-                Assert.assertEquals(sql, 0, evidence.getRowStoreDemotedRows());
-                Assert.assertEquals(sql, 0, evidence.getRefetchedRows());
-            }
-        });
-    }
-
-    @Test
-    public void testLatestRowsByLocatorPinWithinTheirShares() throws Exception {
-        // a limit of 8 MiB gives the latest rows of rr's 20_000 keys a share of 1 MiB: the windows they pin between
-        // appends stay within it, and the rows of the others move to their locators, every row past those of at least 100
-        // bytes of values the share can hold; without a limit they pin every window and move no row
-        assertMemoryLeak(() -> {
-            execute("CREATE TABLE l AS (SELECT x id, x::INT k, timestamp_sequence('2024-01-01', 1_000_000) ts"
-                    + " FROM long_sequence(20_000)) TIMESTAMP(ts) PARTITION BY HOUR");
-            execute("CREATE TABLE rr AS (SELECT x id, x::INT k, rnd_varchar(100, 200, 0) s, timestamp_sequence('2023-12-31', 1_000_000) ts"
-                    + " FROM long_sequence(20_000)) TIMESTAMP(ts) PARTITION BY HOUR");
-            final String[] shapes = {
-                    "SELECT l.id, rr.s FROM l SPLICE JOIN rr ON (k)",
-                    "SELECT l.id, rr.s FROM l ASOF JOIN rr ON (k) WHERE rr.id > 0",
-                    "SELECT l.id, rr.s FROM l HORIZON JOIN rr ON (k) LIST (-1s, 1s) AS h"
-            };
-            try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                final long limit = 8L << 20;
-                for (String sql : shapes) {
-                    final ExchangeEvidence limited = limitedEvidence(compiler, sqlExecutionContext, sql, limit, null, false);
-                    Assert.assertTrue(sql + ": pinned " + limited.getRowStoreSharePinnedBytes(), limited.getRowStoreSharePinnedBytes() <= limit / 8);
-                    Assert.assertTrue(sql + ": demoted " + limited.getRowStoreDemotedRows(), limited.getRowStoreDemotedRows() >= 20_000 - limit / 8 / 100);
-                    Assert.assertTrue(sql, limited.getRefetchedRows() > 0);
-                    final ExchangeEvidence unlimited = limitedEvidence(compiler, sqlExecutionContext, sql, 0, null, false);
-                    Assert.assertEquals(sql, 0, unlimited.getRowStoreDemotedRows());
-                    Assert.assertTrue(sql + ": pinned " + unlimited.getRowStoreSharePinnedBytes(), unlimited.getRowStoreSharePinnedBytes() >= 20_000L * 100);
-                    Assert.assertEquals(sql, 0, unlimited.getRefetchedRows());
-                }
-            }
-        });
-    }
-
-    @Test
-    public void testLatestRowsByLocatorReadBackFailureSurfacesAndTableStillReads() throws Exception {
-        // the open, or a read, of a file the read-back of the latest rows of a join opens fails: the query fails with the
-        // error, the read-back lets go of what it held, and the table reads again
-        final ReadBackFiles ff = new ReadBackFiles("lrfail~", "s.d");
-        assertMemoryLeak(ff, () -> {
-            // the read pool starts again with the files facade of the test
-            engine.clear();
-            execute("CREATE TABLE llfail AS (SELECT x id, x::INT k, timestamp_sequence('2024-01-01', 1_000_000) ts"
-                    + " FROM long_sequence(6_000)) TIMESTAMP(ts) PARTITION BY HOUR");
-            execute("CREATE TABLE lrfail AS (SELECT x id, x::INT k, rpad(x::VARCHAR, 1_000, 's')::VARCHAR s, timestamp_sequence('2023-12-31', 1_000_000) ts"
-                    + " FROM long_sequence(6_000)) TIMESTAMP(ts) PARTITION BY HOUR");
-            final String[] shapes = {
-                    "SELECT llfail.id, lrfail.s FROM llfail SPLICE JOIN lrfail ON (k)",
-                    "SELECT llfail.id, lrfail.s FROM llfail ASOF JOIN lrfail ON (k) WHERE lrfail.id > 0"
-            };
-            try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                for (String sql : shapes) {
-                    for (boolean isOpenFailing : new boolean[]{true, false}) {
-                        // a share of 512 KiB keeps most of the 6 MB of lrfail by locator
-                        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 4L << 20);
-                        sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
-                        try (RecordCursorFactory factory = select(sql)) {
-                            ff.failReadBack(isOpenFailing);
-                            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                                countRows(cursor);
-                                Assert.fail("expected the read-back to fail");
-                            } catch (CairoException e) {
-                                TestUtils.assertContains(e.getFlyweightMessage(), isOpenFailing ? "could not open column file" : "could not read column file");
-                                TestUtils.assertContains(e.getFlyweightMessage(), isOpenFailing ? "s.d" : "column=s");
-                            } finally {
-                                ff.reset();
-                            }
-                            Assert.assertTrue(ff.isFailed());
-                        } finally {
-                            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
-                            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
-                        }
-                        Assert.assertEquals(0, engine.getBusyReaderCount());
-                        assertMatchesLegacy(compiler, sqlExecutionContext, sql);
-                    }
-                }
-            }
-        });
-    }
-
-    @Test
     public void testLimitEndsWhileReadAheadIsHeld() throws Exception {
         // the read of the window the driver reads ahead, past the first window, which holds the rows of the LIMIT. The
         // driver starts it as it serves the first window once it waited for that window's read, which the facade holds
@@ -3484,7 +3853,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             // one driver, which the consumer's thread runs in its polls, as no worker runs drivers
             try (
                     SqlCompiler compiler = engine.getSqlCompiler();
-                    SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1).with(sqlExecutionContext.getSecurityContext())
+                    SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 0).with(sqlExecutionContext.getSecurityContext())
             ) {
                 // one morsel
                 context.changePageFrameSizes(1_000_000, 1_000_000);
@@ -3493,6 +3862,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     ff.holdFirstReadBelow();
                     MemoryTracker tracker = null;
                     final ReleasedWindows released = new ReleasedWindows(engine);
+                    final QueryEngine previousEngine = context.getQueryEngine();
                     context.setQueryEngine(QueryEngine.BATCH);
                     final TaskWait.Sink previous = TaskWait.enter(wait -> {
                     });
@@ -3536,7 +3906,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                         released.close();
                         ff.release();
                         TaskWait.enter(previous);
-                        context.setQueryEngine(QueryEngine.LEGACY);
+                        context.setQueryEngine(previousEngine);
                     }
                     Assert.assertEquals(0, tracker.getUsed());
                     Assert.assertEquals(0, engine.getBusyReaderCount());
@@ -3555,11 +3925,17 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
     @Test
     public void testLimitsMatchLegacy() throws Exception {
         runParallel((engine, compiler, context) -> {
+            final TestUtils.LeakProneCode shapes = () -> {
+                for (String limit : new String[]{"1", "0", "-1", "-25", "10, 20", "1_499, 1_502", "2_990, 4_000", "-30, -10", "5_000"}) {
+                    assertMatchesLegacy(compiler, context, "SELECT * FROM t LIMIT " + limit);
+                    assertMatchesLegacy(compiler, context, "SELECT * FROM t ORDER BY ts DESC LIMIT " + limit);
+                }
+            };
             createWideTable(engine, context, 3_000);
-            for (String limit : new String[]{"1", "0", "-1", "-25", "10, 20", "1_499, 1_502", "2_990, 4_000", "-30, -10", "5_000"}) {
-                assertMatchesLegacy(compiler, context, "SELECT * FROM t LIMIT " + limit);
-                assertMatchesLegacy(compiler, context, "SELECT * FROM t ORDER BY ts DESC LIMIT " + limit);
-            }
+            shapes.run();
+            // two partitions more, of as many rows: some limits then end in the second one
+            engine.execute("INSERT INTO t SELECT a + 3_000 * y, k, v, s, b, arr, dateadd('h', y, ts) FROM t CROSS JOIN (SELECT x::INT y FROM long_sequence(2))", context);
+            overPartitionFormats(engine, compiler, context, "t", shapes);
         });
     }
 
@@ -3748,7 +4124,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             // other wait of an open; the explicit reads of the sub-query and of the scan go on once the wait fires
             final String sql = "SELECT v FROM w WHERE ts BETWEEN 5::TIMESTAMP AND (SELECT max(ts) FROM w WHERE v IN "
                     + "(CASE WHEN wait_wal_table('waiting') THEN 1 ELSE 2 END, 3))";
-            assertExplainContains(sql, "read: io");
+            assertExplainContains(sql, expectedReadDetail());
             execute("INSERT INTO waiting VALUES (1)");
             drainWalQueue();
             final StringSink expected = new StringSink();
@@ -3918,6 +4294,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             // 50 stored values of 16 KiB each: a copy that keeps their keys fits the limit, translating them does not
             execute("CREATE TABLE wide AS (SELECT lpad((x % 50)::string, 8_000, 'z')::symbol s FROM long_sequence(3_000))");
             setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 256L << 10);
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             try (RecordCursorFactory factory = select("SELECT s FROM wide");
                  MemoryTracker tracker = engine.getMemoryTrackerProvider().acquire(sqlExecutionContext.getSecurityContext(), 1, MemoryTrackerWorkload.QUERY);
@@ -3941,23 +4318,524 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                 }
             } finally {
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
         });
     }
 
     @Test
+    public void testParquetFileFailuresFailQueryAndTableStillReads() throws Exception {
+        // an open or a read that fails, a read that returns half of its bytes, or a wrong size, of the file of a Parquet
+        // partition or of its metadata, and metadata that does not match the file or the table, on a thread of the read pool
+        // or on the driver: the search of an interval reads first, or the decode
+        enum Kind {
+            ABSENT, EMPTY, FAR_CHUNKS, LOST_ROWS, OPEN, OTHER_FILE, READ, SHORT_READ, TRUNCATED
+        }
+        record Fault(String file, Kind kind, String message) {
+            // the metadata stays wrong for every read of it
+            private boolean isDamage() {
+                return kind == Kind.FAR_CHUNKS || kind == Kind.LOST_ROWS || kind == Kind.OTHER_FILE;
+            }
+        }
+        final int injectedErrno = 5;
+        final AtomicReference<Fault> armed = new AtomicReference<>();
+        final AtomicBoolean isFired = new AtomicBoolean();
+        final Set<Long> failingFds = ConcurrentHashMap.newKeySet();
+        final FilesFacade ff = new ColumnOpens() {
+            @Override
+            public int errno() {
+                return isFired.get() ? injectedErrno : super.errno();
+            }
+
+            @Override
+            public long length(LPSZ name) {
+                return isFailing(name, Kind.ABSENT) ? -1 : isFailing(name, Kind.TRUNCATED) ? 1 : super.length(name);
+            }
+
+            @Override
+            public long length(long fd) {
+                return take(fd, Kind.EMPTY) ? 0 : super.length(fd);
+            }
+
+            @Override
+            public long openRODirect(LPSZ name) {
+                return isFailing(name, Kind.OPEN) ? -1 : super.openRODirect(name);
+            }
+
+            @Override
+            public long openRONoCache(LPSZ name) {
+                return isFailing(name, Kind.OPEN) ? -1 : super.openRONoCache(name);
+            }
+
+            @Override
+            public long read(long fd, long buf, long size, long offset) {
+                if (take(fd, Kind.READ)) {
+                    return -1;
+                }
+                final boolean isShort = take(fd, Kind.SHORT_READ);
+                final long bytes = super.read(fd, buf, size, offset);
+                final Fault fault = armed.get();
+                if (fault != null && fault.isDamage() && failingFds.contains(fd)) {
+                    damage(buf, size, fault.kind());
+                }
+                return isShort ? bytes / 2 : bytes;
+            }
+
+            // Changes the metadata file of size bytes at addr, whose first row group has a row in the table for each of the
+            // file, and its checksum.
+            private void damage(long addr, long size, Kind kind) {
+                // the length of the footer ends the file, and the checksum lies before it
+                final long footer = addr + size - Integer.BYTES - Unsafe.getInt(addr + size - Integer.BYTES);
+                final long rowGroup = addr + (Integer.toUnsignedLong(Unsafe.getInt(footer + 40)) << 3);
+                switch (kind) {
+                    // the offset of the footer in the Parquet file, which tells its size
+                    case OTHER_FILE -> Unsafe.putLong(footer, Unsafe.getLong(footer) + 1);
+                    case LOST_ROWS -> Unsafe.putLong(rowGroup, 1);
+                    default -> {
+                        final int columnCount = Unsafe.getInt(addr + 24);
+                        for (int i = 0; i < columnCount; i++) {
+                            // where the chunk of the column starts
+                            Unsafe.putLong(rowGroup + Long.BYTES + 64L * i + 16, 1L << 40);
+                        }
+                    }
+                }
+                final CRC32 crc = new CRC32();
+                for (long p = addr + Long.BYTES, hi = addr + size - 2 * Integer.BYTES; p < hi; p++) {
+                    crc.update(Unsafe.getByte(p));
+                }
+                Unsafe.putInt(addr + size - 2 * Integer.BYTES, (int) crc.getValue());
+            }
+
+            private boolean isFailing(LPSZ name, Kind kind) {
+                final Fault fault = armed.get();
+                if (fault != null && fault.kind() == kind && isFile(name, fault) && armed.compareAndSet(fault, null)) {
+                    isFired.set(true);
+                    return true;
+                }
+                return false;
+            }
+
+            private boolean isFile(LPSZ name, Fault fault) {
+                return Utf8s.containsAscii(name, "p~") && Utf8s.endsWithAscii(name, Files.SEPARATOR + fault.file());
+            }
+
+            private boolean take(long fd, Kind kind) {
+                final Fault fault = armed.get();
+                if (fault != null && fault.kind() == kind && failingFds.contains(fd) && armed.compareAndSet(fault, null)) {
+                    isFired.set(true);
+                    return true;
+                }
+                return false;
+            }
+
+            @Override
+            long track(long fd, LPSZ name) {
+                final Fault fault = armed.get();
+                if (fault != null && isFile(name, fault)) {
+                    failingFds.add(fd);
+                }
+                return fd;
+            }
+        };
+        final Fault[] faults = {
+                new Fault("_pm", Kind.OPEN, "could not open column file [path="),
+                new Fault("data.parquet", Kind.OPEN, "could not open column file [path="),
+                new Fault("_pm", Kind.READ, "could not read _pm file [path="),
+                new Fault("_pm", Kind.SHORT_READ, "could not read _pm file [path="),
+                new Fault("data.parquet", Kind.READ, "could not read parquet file [table=p, partitionIndex="),
+                new Fault("data.parquet", Kind.SHORT_READ, "could not read parquet file [table=p, partitionIndex="),
+                new Fault("data.parquet", Kind.ABSENT, "parquet partition data file missing [path="),
+                new Fault("data.parquet", Kind.TRUNCATED, "parquet partition file too short [expected="),
+                new Fault("_pm", Kind.EMPTY, "invalid _pm file: size [path="),
+                new Fault("_pm", Kind.OTHER_FILE, "invalid _pm file: failed to resolve footer [path="),
+                new Fault("_pm", Kind.LOST_ROWS, "parquet partition row count mismatch [table=p, partitionIndex="),
+                new Fault("_pm", Kind.FAR_CHUNKS, "invalid column chunk in _pm file [table=p, partitionIndex=")
+        };
+        final String[] queries = {"SELECT sum(x), count(v) FROM p", "SELECT sum(x), count(v) FROM p WHERE ts > '1970-01-01T00:10'",
+                "SELECT x, v FROM p WHERE x > 5 ORDER BY i, x LIMIT 5"};
+        for (int workerCount : new int[]{0, 2}) {
+            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_WORKER_COUNT, workerCount);
+            assertMemoryLeak(ff, () -> TestUtils.execute(newPool(), (engine, compiler, context) -> {
+                createParquetTable(engine, context);
+                for (String sql : queries) {
+                    for (Fault fault : faults) {
+                        failingFds.clear();
+                        armed.set(fault);
+                        final QueryEngine previousEngine = context.getQueryEngine();
+                        context.setQueryEngine(QueryEngine.BATCH);
+                        try {
+                            TestUtils.printSql(compiler, context, sql, new StringSink());
+                            Assert.fail(sql + ": " + fault);
+                        } catch (CairoException e) {
+                            TestUtils.assertContains(e.getFlyweightMessage(), fault.message());
+                            // no call failed when it returned too little
+                            final boolean isCallFailed = fault.kind() == Kind.OPEN || fault.kind() == Kind.READ || fault.kind() == Kind.ABSENT;
+                            Assert.assertEquals(sql + ": " + fault, isCallFailed ? injectedErrno : 0, e.getErrno());
+                        } finally {
+                            armed.set(null);
+                            context.setQueryEngine(previousEngine);
+                            isFired.set(false);
+                        }
+                        Assert.assertEquals(sql + ": " + fault, 0, engine.getBusyReaderCount());
+                        assertMatchesLegacy(compiler, context, sql);
+                    }
+                }
+                engine.execute("DROP TABLE p", context);
+            }, configuration, LOG));
+        }
+    }
+
+    @Test
+    public void testParquetFiltersMatchLegacy() throws Exception {
+        // a filter reads its columns before the others, the metadata rules out row groups, values convert to the type that the
+        // column took since, and a window function reads the columns it passes on back: whole row groups or windows of a few
+        // rows, and mapped files, over files that an insert into their day wrote again too
+        for (int round = 0; round < 3; round++) {
+            final ScanRead read = round < 2 ? ScanRead.EXPLICIT : ScanRead.MAPPED;
+            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, read == ScanRead.MAPPED ? "mmap" : "io");
+            node1.getConfigurationOverrides().setBatchReadWindowByteLimit(round == 1 ? 64 * 1024 : 0);
+            runParallel((engine, compiler, context) -> {
+                createParquetTable(engine, context);
+                engine.execute("ALTER TABLE p ADD COLUMN late VARCHAR", context);
+                engine.execute("INSERT INTO p SELECT 20_000 + x, x::INT, 'late', x / 4.0, 'o3 ' || x, NULL, ((x - 1) * 43_200_000)::TIMESTAMP, 'l' || x"
+                        + " FROM long_sequence(700)", context);
+                engine.execute("ALTER TABLE p ALTER COLUMN i TYPE LONG", context);
+                engine.execute("ALTER TABLE p ALTER COLUMN x TYPE VARCHAR", context);
+                final String[] filters = {
+                        "k = 'rare'", "k = 'none'", "k IN ('rare', 'late')", "k <> 'k1'", "k = 'rare' AND d > 530", "k = 'late' OR v IS NULL",
+                        "i = 77", "i % 301 = 5", "i > 9_990", "v LIKE 'v21%'", "v IS NULL AND k = 'k2'", "s = 's2150'", "d < 3", "x = '2150'",
+                        "late IS NOT NULL", "ts IN '1970-01-01T14;40m' AND k = 'rare'", "ts > '1970-01-02T23:50' AND i % 3 = 0"
+                };
+                for (String filter : filters) {
+                    assertMatchesLegacy(compiler, context, "SELECT * FROM p WHERE " + filter, read);
+                    assertMatchesLegacy(compiler, context, "SELECT x, v, ts FROM p WHERE " + filter + " ORDER BY ts DESC", read);
+                    assertMatchesLegacy(compiler, context, "SELECT x, s, late FROM p WHERE " + filter + " LIMIT 2, 9", read);
+                    assertMatchesLegacy(compiler, context, "SELECT k, v, i FROM p WHERE " + filter + " LIMIT -7", read);
+                    assertMatchesLegacy(compiler, context, "SELECT k, count(), sum(d), max(v), min(i) FROM p WHERE " + filter + " GROUP BY k ORDER BY k", read);
+                    assertMatchesLegacy(compiler, context, "SELECT x, v, s, late FROM p WHERE " + filter + " ORDER BY d DESC, x LIMIT 11", read);
+                    assertMatchesLegacy(compiler, context, "SELECT x, i, late, row_number() OVER (PARTITION BY k ORDER BY d) rn FROM p WHERE " + filter, read);
+                }
+                engine.execute("DROP TABLE p", context);
+            });
+        }
+    }
+
+    @Test
+    public void testParquetCrossRowGroupReadAheadReadsEachByteOnce() throws Exception {
+        // With async read workers and multi-row-group Parquet partitions, cross-row-group read-ahead overlaps I/O
+        // with decode without reading any byte twice and without hurting early LIMIT or selective-filter shapes.
+        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_LATE_GAP_BYTES, 0);
+        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_WORKER_COUNT, 4);
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 1_000);
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_COMPRESSION_CODEC, "lz4_raw");
+        final ParquetReads ff = new ParquetReads("p~");
+        assertMemoryLeak(ff, () -> TestUtils.execute(newPool(), (engine, compiler, context) -> {
+            createParquetTable(engine, context);
+            final String[] queries = {
+                    "SELECT count(), sum(x), sum(d) FROM p",
+                    "SELECT count(), sum(x) FROM p WHERE i % 2 = 0",
+                    "SELECT v, s FROM p WHERE k = 'rare'",
+                    "SELECT x, d FROM p ORDER BY ts DESC",
+                    "SELECT x, d FROM p WHERE ts < '1970-01-03' ORDER BY ts DESC LIMIT 10"
+            };
+            for (String sql : queries) {
+                ff.reset();
+                final ExchangeEvidence evidence = readEvidence(compiler, context, sql);
+                final long read = ff.assertReadOnce(sql, isDirect, false);
+                Assert.assertTrue(sql + " should read bytes", read > 0);
+                Assert.assertTrue(sql + " evidence should include all parquet bytes read",
+                        evidence.getReadBytes() + evidence.getRefetchBytes() >= read);
+                assertMatchesLegacy(compiler, context, sql);
+            }
+            engine.execute("DROP TABLE p", context);
+        }, configuration, LOG));
+    }
+
+    @Test
+    public void testParquetReadsEachByteOnce() throws Exception {
+        // the reads span no gap, so that they ask for what the query needs alone but for the blocks of direct IO
+        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_LATE_GAP_BYTES, 0);
+        // a query, the columns that it reads whole, those that it reads a share of, and whether a consumer reads some of them
+        // back by locator
+        record Shape(String sql, String whole, String partial, double share, boolean isReadBack) {
+            private Shape(String sql, String whole, String partial, double share) {
+                this(sql, whole, partial, share, false);
+            }
+        }
+        final String[] columns = {"x", "i", "k", "d", "v", "s", "ts"};
+        final Shape[] shapes = {
+                new Shape("SELECT * FROM p", "x i k d v s ts", "", 0),
+                new Shape("SELECT * FROM p ORDER BY ts DESC", "x i k d v s ts", "", 0),
+                // a column that the filter and the output read, and pages that several windows read
+                new Shape("SELECT i, v FROM p WHERE i % 2 = 0", "i v", "", 0),
+                new Shape("SELECT count(), sum(i), max(v) FROM p WHERE i % 2 = 0 AND v IS NOT NULL", "i v", "", 0),
+                // every row by locator, in an order that returns to each row group
+                new Shape("SELECT x, v, s, row_number() OVER (PARTITION BY k ORDER BY d DESC) rn FROM p", "x v s k d", "", 0, true),
+                // the filter keeps 100 rows, of one row group in eight
+                new Shape("SELECT v, s FROM p WHERE k = 'rare'", "k", "v s", 0.03),
+                // the metadata leaves one row group in eight
+                new Shape("SELECT s FROM p WHERE x > 2_120 AND x < 2_130", "", "x s", 0.13),
+                // an interval of two hours, of rows of one row group in eight, whose timestamps the claim searches
+                new Shape("SELECT ts, v FROM p WHERE ts IN '1970-01-01T12:05;40m'", "", "ts v", 0.13),
+                new Shape("SELECT v, s FROM p LIMIT 3", "", "v s", 0.05),
+                // the values of v and s take few bytes of the file each, so the sort copies them
+                new Shape("SELECT x, v, s FROM p ORDER BY i, x LIMIT 5", "x i v s", "", 0)
+        };
+        final Shape[] uncompressedShapes = shapes.clone();
+        // the values of v are wide, so the sort reads those of its five rows back. The Parquet rows among them are rows 5_847,
+        // 6_887 and 7_927 of the table, and the pages before a row in its row group tell where its page is: 0.33 of v
+        uncompressedShapes[shapes.length - 1] = new Shape("SELECT x, v, s FROM p ORDER BY i, x LIMIT 5", "x i s", "v", 0.35, true);
+        for (int round = 0; round < 4; round++) {
+            final boolean isCompressed = round < 2;
+            final ParquetReads ff = new ParquetReads("p~");
+            setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_COMPRESSION_CODEC, isCompressed ? "lz4_raw" : "uncompressed");
+            node1.getConfigurationOverrides().setBatchReadWindowByteLimit(round % 2 == 0 ? 0 : 64 * 1024);
+            assertMemoryLeak(ff, () -> TestUtils.execute(newPool(), (engine, compiler, context) -> {
+                createParquetTable(engine, context);
+                final Map<String, Long> bytes = new TreeMap<>();
+                long everyColumn = 0;
+                for (String column : columns) {
+                    ff.reset();
+                    readEvidence(compiler, context, "SELECT " + column + " FROM p");
+                    bytes.put(column, ff.assertReadOnce(column, isDirect, false));
+                    everyColumn += bytes.get(column);
+                }
+                // the chunks of the columns, 8 of each, fill the two files from the magic number on. The metadata of a chunk
+                // follows it, at most 168 bytes, which only a read of the chunks on both sides of it takes, and with direct IO
+                // a chunk begins and ends within a block
+                final long metadataBytes = columns.length * 8 * 168;
+                final long slack = isDirect ? 2L * 8 * Files.DIRECT_IO_ALIGNMENT : 0;
+                final long chunkBytes = ff.getChunkBytes(isDirect ? Files.DIRECT_IO_ALIGNMENT : 0);
+                Assert.assertTrue(everyColumn + " bytes read of " + chunkBytes,
+                        chunkBytes - metadataBytes <= everyColumn && everyColumn <= chunkBytes + columns.length * slack);
+                for (Shape shape : isCompressed ? shapes : uncompressedShapes) {
+                    ff.reset();
+                    final ExchangeEvidence evidence = readEvidence(compiler, context, shape.sql());
+                    final long read = ff.assertReadOnce(shape.sql(), isDirect, shape.isReadBack());
+                    long whole = 0;
+                    long partial = 0;
+                    for (String column : columns) {
+                        whole += Arrays.asList(shape.whole().split(" ")).contains(column) ? bytes.get(column) : 0;
+                        partial += Arrays.asList(shape.partial().split(" ")).contains(column) ? bytes.get(column) : 0;
+                    }
+                    final String message = shape.sql() + ": " + read + " bytes read, whole " + whole + ", partial " + partial;
+                    Assert.assertTrue(message, read >= whole - columns.length * slack && read <= whole + partial * shape.share() + metadataBytes + columns.length * slack);
+                    // the evidence counts the reads of the native partition too
+                    Assert.assertTrue(message, evidence.getReadBytes() + evidence.getRefetchBytes() >= read);
+                }
+                engine.execute("DROP TABLE p", context);
+            }, configuration, LOG));
+        }
+    }
+
+    @Test
+    public void testParquetPagesThatADictionaryExcludesAreNotRead() throws Exception {
+        // two row groups of 20_000 rows, whose pages have 1_024 rows. v has a value for 1_000 rows in a row, and u one for 20
+        // rows among 900 others, and the pages of w take 100 KB each. The dictionaries tell which rows the filter may keep, and
+        // those which pages of w to read: one or two around each run, and 4 KiB of each page before them for its header
+        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_LATE_GAP_BYTES, 0);
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 20_000);
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_DATA_PAGE_SIZE, 1_024 * Long.BYTES);
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_COMPRESSION_CODEC, "uncompressed");
+        // a query, the columns it may read whole, and the one it reads a share of
+        record Shape(String sql, String whole, String partial, double minShare, double maxShare) {
+        }
+        final Shape[] shapes = {
+                new Shape("SELECT count() n, max(w) w FROM pages WHERE v = 3", "v", "w", 0.1, 0.3),
+                new Shape("SELECT x, w FROM pages WHERE v = 3 ORDER BY ts DESC", "x v", "w", 0.1, 0.3),
+                new Shape("SELECT count() n, max(w) w FROM pages WHERE v = 3 AND x % 7 = 2", "x v", "w", 0.1, 0.3),
+                new Shape("SELECT x, w FROM pages WHERE u = 'the key 77'", "x u", "w", 0.04, 0.1),
+                // no value of a dictionary passes: the scan reads the dictionaries, which take less than half of u, and no page of rows
+                new Shape("SELECT count() n, max(w) w FROM pages WHERE u = 'the key 5x'", "", "u", 0, 0.6)
+        };
+        final ParquetReads ff = new ParquetReads("pages~");
+        assertMemoryLeak(ff, () -> TestUtils.execute(newPool(), (engine, compiler, context) -> {
+            engine.execute("CREATE TABLE pages (x LONG, v INT PARQUET(RLE_DICTIONARY), u VARCHAR PARQUET(RLE_DICTIONARY), w VARCHAR PARQUET(DELTA_LENGTH_BYTE_ARRAY), ts TIMESTAMP)"
+                    + " TIMESTAMP(ts) PARTITION BY DAY", context);
+            engine.execute("INSERT INTO pages SELECT x, (x / 1_000 % 10)::INT, 'the key ' || CASE WHEN x % 20_000 BETWEEN 1_540 AND 1_559 THEN 77 ELSE 100 + x % 900 END, rpad('w' || x, 100, 'w'), x::TIMESTAMP"
+                    + " FROM long_sequence(40_000)", context);
+            // the last day stays native
+            engine.execute("INSERT INTO pages (x, ts) VALUES (0, '1970-01-02')", context);
+            engine.execute("ALTER TABLE pages CONVERT PARTITION TO PARQUET LIST '1970-01-01'", context);
+            final Map<String, Long> bytes = new TreeMap<>();
+            for (String column : new String[]{"x", "v", "u", "w"}) {
+                ff.reset();
+                readEvidence(compiler, context, "SELECT " + column + " FROM pages");
+                bytes.put(column, ff.assertReadOnce(column, isDirect, false));
+            }
+            for (Shape shape : shapes) {
+                ff.reset();
+                final ExchangeEvidence evidence = readEvidence(compiler, context, shape.sql());
+                final long read = ff.assertReadOnce(shape.sql(), isDirect, false);
+                double max = bytes.get(shape.partial()) * shape.maxShare();
+                for (String column : shape.whole().split(" ")) {
+                    max += bytes.getOrDefault(column, 0L);
+                }
+                final String message = shape + ": " + read + " bytes read, of " + bytes;
+                Assert.assertTrue(message, read >= bytes.get(shape.partial()) * shape.minShare() && read <= max);
+                // it decodes the rows that the dictionaries leave alone
+                Assert.assertTrue(message, evidence.getDictionaryListedMorsels() > 0);
+                Assert.assertTrue(message, evidence.getDictionaryDroppedRows() > 0);
+            }
+        }, configuration, LOG));
+    }
+
+    @Test
+    public void testParquetPartitionsThatGrowMatchLegacy() throws Exception {
+        // a WAL table may have its last partition in Parquet too, and rows arrive in every one of them
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, a LONG, v VARCHAR) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO t SELECT (x * 3_600_000_000)::TIMESTAMP, x, 'v' || x FROM long_sequence(100)");
+            execute("ALTER TABLE t CONVERT PARTITION TO PARQUET WHERE ts >= 0");
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                for (int i = 1; i <= 3; i++) {
+                    drainWalQueue();
+                    assertQuery("SELECT DISTINCT isParquet FROM table_partitions('t')").sizeMayVary().returns("isParquet\ntrue\n");
+                    assertMatchesLegacy(compiler, sqlExecutionContext, "SELECT * FROM t");
+                    assertMatchesLegacy(compiler, sqlExecutionContext, "SELECT * FROM t LIMIT -7");
+                    assertMatchesLegacy(compiler, sqlExecutionContext, "SELECT count(), sum(a), max(v) FROM t WHERE ts > '1970-01-03T12' AND a % 3 = 0");
+                    execute("INSERT INTO t SELECT (x * 3_600_000_000 + " + i + " * 600_000_000)::TIMESTAMP, " + i + " * 1_000 + x, 'o' || x FROM long_sequence(100)");
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testParquetRowGroupsAllocateNoObjects() throws Exception {
+        // reads on the driver, which runs on the test thread
+        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_WORKER_COUNT, 0);
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 500);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE p AS (SELECT x, 'v' || x v, (x * 1_000_000)::TIMESTAMP ts FROM long_sequence(1_000)) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            drainWalQueue();
+            final String[] queries = {
+                    "SELECT count(), sum(length(v)), sum(x) FROM p",
+                    "SELECT count(), sum(length(v)), sum(x) FROM p WHERE x % 100 = 3 AND ts > '1970-01-01T00:00:10'"
+            };
+            final long[] few = new long[queries.length];
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            try (
+                    TestUtils.ThreadMetricsScope<com.sun.management.ThreadMXBean> scope = TestUtils.threadAllocationScope();
+                    SqlCompiler compiler = engine.getSqlCompiler()
+            ) {
+                for (int rowGroups : new int[]{2, 100}) {
+                    if (rowGroups > 2) {
+                        execute("INSERT INTO p SELECT 1_000 + x, 'v' || x, (1_000_000_000 + x * 1_000_000)::TIMESTAMP FROM long_sequence(49_000)");
+                    }
+                    execute("ALTER TABLE p CONVERT PARTITION TO " + (rowGroups > 2 ? "NATIVE" : "PARQUET") + " LIST '1970-01-01'");
+                    execute("ALTER TABLE p CONVERT PARTITION TO PARQUET LIST '1970-01-01'");
+                    drainWalQueue();
+                    for (int i = 0; i < queries.length; i++) {
+                        try (RecordCursorFactory factory = compiler.compile(queries[i], sqlExecutionContext).getRecordCursorFactory()) {
+                            long least = Long.MAX_VALUE;
+                            for (int j = 0; j < 5; j++) {
+                                final long before = scope.getBean().getCurrentThreadAllocatedBytes();
+                                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                    Assert.assertTrue(cursor.hasNext());
+                                    Assert.assertTrue(cursor.getRecord().getLong(0) >= rowGroups * (i == 0 ? 500 : 5) - 1);
+                                    least = Math.min(least, scope.getBean().getCurrentThreadAllocatedBytes() - before);
+                                }
+                            }
+                            if (rowGroups == 2) {
+                                few[i] = least;
+                            } else {
+                                // an object for each of the other row groups takes 16 bytes or more
+                                Assert.assertTrue(queries[i] + ": 2 row groups " + few[i] + ", 100 row groups " + least, least < few[i] + 98 * 16);
+                            }
+                        }
+                    }
+                }
+            } finally {
+                sqlExecutionContext.setQueryEngine(previousEngine);
+            }
+        });
+    }
+
+    @Test
+    public void testParquetRowGroupsDecodeOnceIntoReusedWindowsUnderAMemoryLimit() throws Exception {
+        // a day of eight row groups in pages of 16 KiB. The limit splits each into windows of a batch, between which the
+        // driver waits for its reads: it keeps the page of s, which reaches over all of them, and decompresses it once. And
+        // the limit has moments without room for a row group for every driver, which free the windows the drivers keep: they
+        // go on to keep windows after such a moment
+        final int frameRows = 16_384;
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, frameRows);
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_DATA_PAGE_SIZE, 16 * 1024);
+        runParallel((engine, compiler, context) -> {
+            engine.execute("""
+                    CREATE TABLE t AS (
+                        SELECT x, x * 0.5 d, rpad(x::VARCHAR, (x % 60)::INT, '.')::VARCHAR v, ('s' || (x % 17))::SYMBOL s,
+                            timestamp_sequence('1970-01-01', 500_000) ts
+                        FROM long_sequence(131_072)
+                    ) TIMESTAMP(ts) PARTITION BY DAY""", context);
+            engine.execute("INSERT INTO t (x, ts) VALUES (0, '1970-01-02')", context);
+            engine.execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '1970-01-01'", context);
+            final String sql = "SELECT x, d, v, s FROM t";
+            final long pages = limitedEvidence(compiler, context, sql, 0, null, false).getDecompressedPages();
+            Assert.assertTrue("pages " + pages, pages >= 8 * 4);
+            final ExchangeEvidence evidence = limitedEvidence(compiler, context, sql, 4L << 20, null, false);
+            Assert.assertEquals(pages, evidence.getDecompressedPages());
+            final long windows = evidence.getDecodeWindows();
+            Assert.assertTrue("windows " + windows, windows >= 8 * frameRows / BatchRuntime.BATCH_ROW_COUNT);
+            Assert.assertTrue("windows " + windows + ", fresh " + evidence.getFreshStorages(), evidence.getFreshStorages() * 2 < windows);
+        });
+    }
+
+    @Test
+    public void testParquetRowGroupsReadBackKeepNoDecompressedPages() throws Exception {
+        // the 20 rows of the sort lie in 3 row groups, whose values of s are a page of 3.7 MB each that takes 75 KB in the
+        // file: the read-back decodes the rows of one after the other, and holds one of the pages at a time
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_COMPRESSION_CODEC, "lz4_raw");
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t AS (SELECT x id, x * 7_919 % 10_007 r, rpad(x::VARCHAR, 1_024, 'p')::VARCHAR s,"
+                    + " timestamp_sequence('2024-01-01', 1_000_000) ts FROM long_sequence(12_000)) TIMESTAMP(ts) PARTITION BY HOUR");
+            execute("ALTER TABLE t CONVERT PARTITION TO PARQUET WHERE ts >= 0");
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                final ExchangeEvidence evidence = limitedEvidence(compiler, sqlExecutionContext, "SELECT id, s || 'q' p FROM t ORDER BY r, id LIMIT 20", 7L << 20, null, false);
+                Assert.assertEquals(20, evidence.getRefetchedRows());
+                Assert.assertTrue("decodes " + evidence.getFetchDecodes(), evidence.getFetchDecodes() >= 3);
+            }
+        });
+    }
+
+    @Test
+    public void testParquetRowGroupsReadBackWithinTheMemoryLimit() throws Exception {
+        // a sort in no order whose every batch has rows in each of the 8 row groups of 4 MiB of v that it reads back. Without
+        // a limit it decodes the rows of the first batch, and then each row group once, for the batches after it. A limit
+        // of 20 MiB does not hold them: a batch decodes its rows of those that it has no room for alone, one after the
+        // other, and keeps none of their bytes
+        final int rowGroups = 8;
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 2_000);
+        for (String codec : new String[]{"uncompressed", "lz4_raw"}) {
+            setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_COMPRESSION_CODEC, codec);
+            assertMemoryLeak(() -> {
+                execute("CREATE TABLE t AS (SELECT x, x * 7_919 % 10_007 h, rnd_str(2_000, 2_000, 0)::VARCHAR v, ((x - 1) * 21_600_000)::TIMESTAMP ts"
+                        + " FROM long_sequence(16_000)) TIMESTAMP(ts) PARTITION BY DAY");
+                execute("INSERT INTO t VALUES (0, 0, 'last', '1970-01-10')");
+                execute("ALTER TABLE t CONVERT PARTITION TO PARQUET WHERE ts < '1970-01-10'");
+                try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                    final String sql = "SELECT x, v FROM t ORDER BY h, x";
+                    Assert.assertEquals(2 * rowGroups, limitedEvidence(compiler, sqlExecutionContext, sql, 0, null, false).getFetchDecodes());
+                    final long decodes = limitedEvidence(compiler, sqlExecutionContext, sql, 20L << 20, null, false).getFetchDecodes();
+                    Assert.assertTrue("decodes " + decodes, decodes > 4 * rowGroups);
+                }
+                execute("DROP TABLE t");
+            });
+        }
+    }
+
+    @Test
     public void testPartitionConvertedToParquetAfterCompile() throws Exception {
-        // a plan whose scan reads the column files explicitly asks to be compiled again once a partition of its table
-        // turns to Parquet, which explicit reads cannot read, on toTop and on its next open: every caller that may
-        // compile it again does so; a plan compiled in a context that tolerates partition-format changes, which runs
-        // without being compiled again, maps its scans, which read the converted partition
+        // a plan compiled while every partition of its table was native reads the partition that turned to Parquet since, on
+        // toTop and on its next open, and reads its file explicitly; a plan compiled in a context that tolerates changes of
+        // the partitions maps its scans, which read the converted partition too
         assertMemoryLeak(() -> {
             for (String table : new String[]{"explicit", "tolerant"}) {
                 execute("CREATE TABLE " + table + " AS (SELECT x a, (x * 3_600_000_000)::TIMESTAMP ts FROM long_sequence(100)) TIMESTAMP(ts) PARTITION BY DAY");
                 final boolean isTolerant = table.equals("tolerant");
                 final String sql = "SELECT * FROM " + table;
                 sqlExecutionContext.setPartitionFormatChangeTolerated(isTolerant);
+                final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
                 sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
                 try (
                         SqlCompiler compiler = engine.getSqlCompiler();
@@ -3965,27 +4843,18 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                 ) {
                     final StringSink plan = new StringSink();
                     TestUtils.printSql(compiler, sqlExecutionContext, "EXPLAIN " + sql, plan);
-                    Assert.assertEquals(plan.toString(), !isTolerant, Chars.contains(plan, "read: io"));
+                    Assert.assertEquals(plan.toString(), !isTolerant, Chars.contains(plan, expectedReadDetail()));
                     try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                         Assert.assertEquals(100, countRows(cursor));
                         execute("ALTER TABLE " + table + " CONVERT PARTITION TO PARQUET LIST '1970-01-01'");
-                        if (isTolerant) {
-                            cursor.toTop();
-                            Assert.assertEquals(100, countRows(cursor));
-                        } else {
-                            final TableReferenceOutOfDateException e = Assert.assertThrows(TableReferenceOutOfDateException.class, cursor::toTop);
-                            TestUtils.assertContains(e.getFlyweightMessage(), "table=" + table);
-                        }
+                        cursor.toTop();
+                        Assert.assertEquals(100, countRows(cursor));
                     }
-                    if (isTolerant) {
-                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                            Assert.assertEquals(100, countRows(cursor));
-                        }
-                    } else {
-                        Assert.assertThrows(TableReferenceOutOfDateException.class, () -> factory.getCursor(sqlExecutionContext));
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        Assert.assertEquals(100, countRows(cursor));
                     }
                 } finally {
-                    sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                    sqlExecutionContext.setQueryEngine(previousEngine);
                     sqlExecutionContext.setPartitionFormatChangeTolerated(false);
                 }
             }
@@ -3993,15 +4862,52 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testPartitionConvertedToParquetFailsEachExecutionCleanly() throws Exception {
-        // a plan that reads the column files of a table explicitly, its own, that of its sub-query or that of a join,
-        // fails each execution after a partition of that table turned to Parquet, with the out-of-date signal that makes
-        // the caller compile it again: toTop of a cursor that read rows, every read of that cursor after it, the next
-        // opens, and the poll that resumes an open whose wait deferred the scan's open past the change; a scan that
-        // opened before the change reads its snapshot. The scan of a filter that the plan would push down to Parquet
-        // row groups names the change of format. Nothing leaks, and the plan compiled again reads the converted
-        // partition through frames
-        record Case(String sql, String table, String change, int scans, boolean isScanOpenDeferred, String expected) {
+    public void testPartitionServedRemotelyAfterCompile() throws Exception {
+        // a plan that reads a table explicitly fails its next execution once cold storage serves a partition of the table,
+        // with the signal that makes the caller compile it again, and the plan compiled again maps the table
+        assertMemoryLeak(() -> {
+            createParquetTable(engine, sqlExecutionContext);
+            final String sql = "SELECT count(), sum(x) FROM p";
+            final String expected = "count\tsum\n12000\t72006000\n";
+            Assert.assertEquals(1, countOccurrences(explain(sql), expectedReadDetail()));
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            try (RecordCursorFactory factory = select(sql)) {
+                assertFactory(factory, sqlExecutionContext, expected);
+                try (TableWriter writer = getWriter("p")) {
+                    // the partition has no file of its own any more
+                    writer.getTxWriter().setPartitionRemote(0, true);
+                    writer.getTxWriter().setPartitionParquetGenerated(0, false);
+                    writer.bumpPartitionTableVersion();
+                }
+                for (int i = 0; i < 2; i++) {
+                    TestUtils.assertContains(Assert.assertThrows(TableReferenceOutOfDateException.class,
+                            () -> factory.getCursor(sqlExecutionContext).close()).getFlyweightMessage(), "[table=p");
+                    Assert.assertEquals(0, engine.getBusyReaderCount());
+                }
+            } finally {
+                sqlExecutionContext.setQueryEngine(previousEngine);
+            }
+            Assert.assertEquals(0, countOccurrences(explain(sql), expectedReadDetail()));
+            final QueryEngine previousEngine2 = sqlExecutionContext.getQueryEngine();
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            try {
+                assertQuery(sql).noLeakCheck().inferRandomAccess().expectSize().returns(expected);
+            } finally {
+                sqlExecutionContext.setQueryEngine(previousEngine2);
+            }
+        });
+    }
+
+    @Test
+    public void testPartitionConvertedToParquetBetweenExecutions() throws Exception {
+        // a plan that reads a table explicitly, its own, that of its sub-query or that of a join, goes on after a partition
+        // of that table turned to Parquet: toTop of a cursor that read rows, the next opens, and the poll that resumes an
+        // open whose wait deferred the scan's open past the change. The scan of a filter that the plan would push down to
+        // Parquet row groups fails each of these cleanly instead, with the signal that makes the caller compile it again;
+        // one that opened before the change reads its snapshot. Nothing leaks, and the plan compiled again reads the
+        // converted partition explicitly
+        record Case(String sql, String table, boolean isPushedDown, int scans, String expected) {
         }
         final String joinRows = """
                 x\tts
@@ -4011,49 +4917,61 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                 5\t1970-01-01T01:00:00.000000Z
                 """;
         final Case[] cases = {
-                new Case("SELECT count(), sum(x) FROM a", "a", "schema", 1, false, "count\tsum\n100\t5050\n"),
-                new Case("SELECT count(), sum(x) FROM a WHERE k IN (SELECT k FROM b)", "b", "schema", 2, true, "count\tsum\n75\t3750\n"),
-                new Case("SELECT x, b.ts FROM a JOIN b ON k WHERE x < 6", "a", "partition format", 2, false, joinRows),
-                new Case("SELECT x, b.ts FROM a JOIN b ON k WHERE x < 6", "b", "schema", 2, true, joinRows)
+                new Case("SELECT count(), sum(x) FROM a", "a", false, 1, "count\tsum\n100\t5050\n"),
+                new Case("SELECT count(), sum(x) FROM a WHERE k IN (SELECT k FROM b)", "b", false, 2, "count\tsum\n75\t3750\n"),
+                new Case("SELECT x, b.ts FROM a JOIN b ON k WHERE x < 6", "a", true, 2, joinRows),
+                new Case("SELECT x, b.ts FROM a JOIN b ON k WHERE x < 6", "b", false, 2, joinRows)
         };
         assertMemoryLeak(() -> {
             for (String walMode : new String[]{"BYPASS WAL", "WAL"}) {
                 for (Case c : cases) {
                     final String convert = "ALTER TABLE " + c.table() + " CONVERT PARTITION TO PARQUET LIST '1970-01-01'";
-                    final String stale = "cached query plan cannot be used because table " + c.change() + " has changed [table=" + c.table() + ']';
+                    final String stale = "cached query plan cannot be used because table partition format has changed [table=" + c.table() + ']';
                     createConvertedTables(walMode);
                     final String plan = explain(c.sql());
-                    Assert.assertEquals(plan, c.scans(), countOccurrences(plan, "read: io"));
+                    Assert.assertEquals(plan, c.scans(), countOccurrences(plan, expectedReadDetail()));
+                    final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
                     sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
                     try (RecordCursorFactory factory = select(c.sql())) {
                         try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                             Assert.assertTrue(cursor.hasNext());
                             execute(convert);
                             drainWalQueue();
-                            TestUtils.assertEquals(stale, Assert.assertThrows(TableReferenceOutOfDateException.class, cursor::toTop).getFlyweightMessage());
-                            TestUtils.assertEquals(stale, Assert.assertThrows(TableReferenceOutOfDateException.class, cursor::hasNext).getFlyweightMessage());
-                            TestUtils.assertEquals(stale, Assert.assertThrows(TableReferenceOutOfDateException.class, cursor::toTop).getFlyweightMessage());
+                            if (c.isPushedDown()) {
+                                TestUtils.assertEquals(stale, Assert.assertThrows(TableReferenceOutOfDateException.class, cursor::toTop).getFlyweightMessage());
+                                TestUtils.assertEquals(stale, Assert.assertThrows(TableReferenceOutOfDateException.class, cursor::hasNext).getFlyweightMessage());
+                                TestUtils.assertEquals(stale, Assert.assertThrows(TableReferenceOutOfDateException.class, cursor::toTop).getFlyweightMessage());
+                            } else {
+                                cursor.toTop();
+                                TestUtils.assertCursor(c.expected(), cursor, factory.getMetadata(), true, new StringSink());
+                            }
                         }
                         for (int i = 0; i < 2; i++) {
-                            TestUtils.assertEquals(stale, Assert.assertThrows(TableReferenceOutOfDateException.class,
-                                    () -> factory.getCursor(sqlExecutionContext)).getFlyweightMessage());
+                            if (c.isPushedDown()) {
+                                TestUtils.assertEquals(stale, Assert.assertThrows(TableReferenceOutOfDateException.class,
+                                        () -> factory.getCursor(sqlExecutionContext)).getFlyweightMessage());
+                            } else {
+                                assertFactory(factory, sqlExecutionContext, c.expected());
+                            }
                         }
                     } finally {
-                        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                        sqlExecutionContext.setQueryEngine(previousEngine);
                     }
                     final String recompiled = explain(c.sql());
-                    Assert.assertEquals(recompiled, c.scans() - 1, countOccurrences(recompiled, "read: io"));
+                    Assert.assertEquals(recompiled, c.scans(), countOccurrences(recompiled, expectedReadDetail()));
+                    final QueryEngine previousEngine2 = sqlExecutionContext.getQueryEngine();
                     sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
                     try {
                         assertQuery(c.sql()).noLeakCheck().inferRandomAccess().inferTimestamp().sizeMayVary().returns(c.expected());
                     } finally {
-                        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                        sqlExecutionContext.setQueryEngine(previousEngine2);
                     }
 
                     // each step of the open waits once, so that the open of the scans past its first step waits too
                     createConvertedTables(walMode);
                     final ConcurrentLinkedQueue<Runnable> wakes = new ConcurrentLinkedQueue<>();
                     final AtomicInteger openSteps = new AtomicInteger();
+                    final QueryEngine previousEngine3 = sqlExecutionContext.getQueryEngine();
                     sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
                     try (RecordCursorFactory factory = select(c.sql())) {
                         engine.getBatchTestHooks().setPendingInjection((pipeline, sink, stage) -> {
@@ -4078,19 +4996,13 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                                 }
                             }
                             Assert.assertTrue(openSteps.get() > 1);
-                            if (c.isScanOpenDeferred()) {
-                                Assert.assertEquals(ResultBatch.Status.FAILED, status);
-                                Assert.assertSame(TableReferenceOutOfDateException.class, result.getFailure().getClass());
-                                TestUtils.assertEquals(stale, ((TableReferenceOutOfDateException) result.getFailure()).getFlyweightMessage());
-                            } else {
-                                Assert.assertEquals(ResultBatch.Status.END, status);
-                                TestUtils.assertEquals(c.expected(), rows);
-                            }
+                            Assert.assertEquals(ResultBatch.Status.END, status);
+                            TestUtils.assertEquals(c.expected(), rows);
                         } finally {
                             engine.getBatchTestHooks().setPendingInjection(null);
                         }
                     } finally {
-                        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                        sqlExecutionContext.setQueryEngine(previousEngine3);
                     }
                 }
             }
@@ -4110,6 +5022,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     CREATE TABLE opened AS (SELECT x, ((x - 1) * 86_400_000)::TIMESTAMP ts FROM long_sequence(3_000))
                     TIMESTAMP(ts) PARTITION BY DAY""", context);
             context.changePageFrameSizes(1_000, 1_000);
+            final QueryEngine previousEngine = context.getQueryEngine();
             context.setQueryEngine(QueryEngine.BATCH);
             final TaskWait.Sink previous = TaskWait.enter(wait -> {
             });
@@ -4135,7 +5048,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             } finally {
                 ff.releaseAll();
                 TaskWait.enter(previous);
-                context.setQueryEngine(QueryEngine.LEGACY);
+                context.setQueryEngine(previousEngine);
                 context.restoreToDefaultPageFrameSizes();
             }
             Assert.assertFalse(ff.isGuardFired());
@@ -4171,6 +5084,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
     public void testPinnedWindowReleasedAfterNextOpenFreesItsMemory() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t AS (SELECT x FROM long_sequence(10_000))");
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             QuietCloseable pin = null;
             try (RecordCursorFactory factory = select("SELECT x FROM t")) {
@@ -4199,7 +5113,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                 }
             } finally {
                 Misc.free(pin);
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
         });
     }
@@ -4208,6 +5122,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
     public void testPinnedWindowReleasedAroundNextOpenStaysCold() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t AS (SELECT x FROM long_sequence(10_000))");
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             QuietCloseable pin = null;
             try (RecordCursorFactory factory = select("SELECT x FROM t")) {
@@ -4268,7 +5183,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                 }
             } finally {
                 Misc.free(pin);
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
         });
     }
@@ -4323,11 +5238,11 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     CASE x % 3 WHEN 0 THEN NULL WHEN 1 THEN 'short' ELSE rpad(x::VARCHAR, 20, '.') END
                     FROM long_sequence(100_000)
                     """, context);
-            // the page frames of the test split each partition among the 4 workers, into 4 morsels, of which those of
-            // 7_500 rows take several windows; frames of at least 30_000 rows make each partition a morsel, which takes
+            // the page frames of the test split each partition among the 5 drivers of 4 workers and the query's thread, into
+            // 5 morsels, of which those of 6_000 rows take several windows; frames of at least 30_000 rows make each partition a morsel, which takes
             // many windows
-            for (int partitionFrames : new int[]{4, 1}) {
-                final int leastWindows = partitionFrames == 4 ? 4 * 4 : 4 * 10;
+            for (int partitionFrames : new int[]{5, 1}) {
+                final int leastWindows = partitionFrames == 5 ? 4 * 5 : 4 * 10;
                 if (partitionFrames == 1) {
                     context.changePageFrameSizes(30_000, 1_000_000);
                 }
@@ -4517,7 +5432,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                 final String sql = queries[i];
                 final StringSink legacy = new StringSink();
                 printSql(sql, legacy);
-                TestLatchedCounterFunctionFactory.reset(null);
+                TestLatchedCounterFunctionFactory.reset(TestLatchedCounterFunctionFactory.Callback.READ_AHEAD);
                 gate.grantedReads.set(0);
                 final StringSink actual = new StringSink();
                 pollBatches(sql, gate, actual);
@@ -4537,11 +5452,12 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             Assert.assertEquals(0, engine.getFileReadPool().getWorkerCount());
             execute("CREATE TABLE t AS (SELECT x a, timestamp_sequence(0, 1_000_000) ts FROM long_sequence(1_000)) TIMESTAMP(ts) PARTITION BY HOUR");
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             try {
                 assertQuery("SELECT count(), sum(a) FROM t").noRandomAccess().expectSize().returns("count\tsum\n1000\t500500\n");
             } finally {
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
         });
     }
@@ -4562,6 +5478,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                 final boolean isSearch = "ts.d".equals(shape[1]);
                 final FileHold hold = isSearch ? ff.holdRead("waited~", "", shape[1]) : ff.holdOpen("waited~", "", shape[1]);
                 final FileHold closed = ff.watchClose("waited~", "", shape[1]);
+                final QueryEngine previousEngine = context.getQueryEngine();
                 context.setQueryEngine(QueryEngine.BATCH);
                 final TaskWait.Sink previous = TaskWait.enter(wait -> {
                 });
@@ -4583,7 +5500,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                 } finally {
                     ff.releaseAll();
                     TaskWait.enter(previous);
-                    context.setQueryEngine(QueryEngine.LEGACY);
+                    context.setQueryEngine(previousEngine);
                 }
             }
             Assert.assertFalse(ff.isGuardFired());
@@ -4599,6 +5516,13 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
         final AlignedReads ff = new AlignedReads();
         assertMemoryLeak(ff, () -> TestUtils.execute(newPool(), (engine, compiler, context) -> {
             assertCarriedBlockShapesMatchLegacy(engine, compiler, context);
+            Assert.assertTrue("reads " + ff.reads.get(), ff.reads.get() > 0);
+            // a column chunk starts at any byte of a Parquet file, and the last ends before the end of the file
+            engine.execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '1970-01-01', '1970-01-02'", context);
+            ff.reads.set(0);
+            assertMatchesLegacy(compiler, context, "SELECT * FROM t WHERE ts < '1970-01-02T17:40:01.5'");
+            assertMatchesLegacy(compiler, context, "SELECT i, vc, bi FROM t WHERE i % 97 = 3 ORDER BY ts DESC");
+            assertMatchesLegacy(compiler, context, "SELECT * FROM t ORDER BY i, ts LIMIT 100");
             Assert.assertTrue("reads " + ff.reads.get(), ff.reads.get() > 0);
             Assert.assertEquals("first misaligned read: " + ff.misaligned.get(), 0, ff.misalignedReads.get());
         }, configuration, LOG));
@@ -4644,7 +5568,8 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             }
 
             private long track(long fd, LPSZ name) {
-                if (Utf8s.containsAscii(name, "counted~") && (Utf8s.endsWithAscii(name, ".d") || Utf8s.endsWithAscii(name, ".i"))) {
+                if (Utf8s.containsAscii(name, "counted~")
+                        && (Utf8s.endsWithAscii(name, ".d") || Utf8s.endsWithAscii(name, ".i") || Utf8s.endsWithAscii(name, "data.parquet"))) {
                     columnFds.add(fd);
                 }
                 return fd;
@@ -4653,18 +5578,27 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
         assertMemoryLeak(ff, () -> TestUtils.execute(newPool(), (engine, compiler, context) -> {
             engine.execute("CREATE TABLE counted (ts TIMESTAMP, a LONG, v VARCHAR) TIMESTAMP(ts) PARTITION BY HOUR", context);
             engine.execute("INSERT INTO counted SELECT (x * 60_000_000)::TIMESTAMP, x, 'value ' || x FROM long_sequence(300)", context);
-            context.setQueryEngine(QueryEngine.BATCH);
-            try {
-                final StringSink sink = new StringSink();
-                // rows 60 to 179, whose values sort with 'value 99' last
-                TestUtils.printSql(compiler, context, "SELECT count(), sum(a), max(v) FROM counted WHERE ts >= '1970-01-01T01:00' AND ts < '1970-01-01T03:00'", sink);
-                TestUtils.assertEquals("count\tsum\tmax\n120\t14340\tvalue 99\n", sink);
-            } finally {
-                context.setQueryEngine(QueryEngine.LEGACY);
+            for (String converted : new String[]{null, "1970-01-01T01", "1970-01-01T02"}) {
+                if (converted != null) {
+                    engine.execute("ALTER TABLE counted CONVERT PARTITION TO PARQUET LIST '" + converted + '\'', context);
+                }
+                columnReads.set(0);
+                columnMappings.set(0);
+                directOpens.set(0);
+                final QueryEngine previousEngine = context.getQueryEngine();
+                context.setQueryEngine(QueryEngine.BATCH);
+                try {
+                    final StringSink sink = new StringSink();
+                    // rows 60 to 179, whose values sort with 'value 99' last
+                    TestUtils.printSql(compiler, context, "SELECT count(), sum(a), max(v) FROM counted WHERE ts >= '1970-01-01T01:00' AND ts < '1970-01-01T03:00'", sink);
+                    TestUtils.assertEquals("count\tsum\tmax\n120\t14340\tvalue 99\n", sink);
+                } finally {
+                    context.setQueryEngine(previousEngine);
+                }
+                Assert.assertTrue("column reads " + columnReads.get(), columnReads.get() > 0);
+                Assert.assertEquals(0, columnMappings.get());
+                Assert.assertEquals(isDirect, directOpens.get() > 0);
             }
-            Assert.assertTrue("column reads " + columnReads.get(), columnReads.get() > 0);
-            Assert.assertEquals(0, columnMappings.get());
-            Assert.assertEquals(isDirect, directOpens.get() > 0);
         }, configuration, LOG));
     }
 
@@ -4691,12 +5625,17 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
         assertMemoryLeak(ff, () -> TestUtils.execute(newPool(), (engine, compiler, context) -> {
             engine.execute("CREATE TABLE failing (ts TIMESTAMP, a LONG, v VARCHAR) TIMESTAMP(ts) PARTITION BY DAY", context);
             engine.execute("INSERT INTO failing SELECT (x * 60_000_000)::TIMESTAMP, x, 'value ' || x FROM long_sequence(1_000)", context);
+            engine.execute("CREATE TABLE parquet_failing AS (SELECT * FROM failing) TIMESTAMP(ts) PARTITION BY DAY", context);
+            engine.execute("INSERT INTO parquet_failing VALUES ('1970-01-02', 0, NULL)", context);
+            engine.execute("ALTER TABLE parquet_failing CONVERT PARTITION TO PARQUET LIST '1970-01-01'", context);
             // the scan still holds the partition that the limit ends in when it lets go of the reader, and the search
             // that sizes the interval for the negative limit keeps the designated timestamp file it opened until then
             final String[][] shapes = {
                     {"a.d", "SELECT a, v FROM failing LIMIT 3", "a\tv\n1\tvalue 1\n2\tvalue 2\n3\tvalue 3\n"},
-                    {"ts.d", "SELECT a, v FROM failing WHERE ts > '1970-01-01T16:37' LIMIT -2", "a\tv\n999\tvalue 999\n1000\tvalue 1000\n"}
+                    {"ts.d", "SELECT a, v FROM failing WHERE ts > '1970-01-01T16:37' LIMIT -2", "a\tv\n999\tvalue 999\n1000\tvalue 1000\n"},
+                    {"data.parquet", "SELECT a, v FROM parquet_failing LIMIT 3", "a\tv\n1\tvalue 1\n2\tvalue 2\n3\tvalue 3\n"}
             };
+            final QueryEngine previousEngine = context.getQueryEngine();
             context.setQueryEngine(QueryEngine.BATCH);
             try {
                 for (String[] shape : shapes) {
@@ -4709,7 +5648,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                             }
                             Assert.fail(shape[1]);
                         } catch (CairoException e) {
-                            TestUtils.assertContains(e.getFlyweightMessage(), "could not close column file [fd=");
+                            TestUtils.assertContains(e.getFlyweightMessage(), "could not close " + (shape[0].endsWith(".parquet") ? "parquet" : "column") + " file [fd=");
                         }
                         // the release that failed let go of the readers of the execution all the same
                         Assert.assertEquals(shape[1], 0, engine.getBusyReaderCount());
@@ -4717,15 +5656,15 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     }
                 }
             } finally {
-                context.setQueryEngine(QueryEngine.LEGACY);
+                context.setQueryEngine(previousEngine);
             }
         }, configuration, LOG));
     }
 
     @Test
-    public void testRepeatPublishersByLocatorResumeFromWaitsAtEachStep() throws Exception {
+    public void testRepeatPublishersResumeFromWaitsAtEachStep() throws Exception {
         // a wait before every other step of every stage of every pipeline, the probe's and the joins' emissions included,
-        // and the waits of their read-backs for their opens and reads, which the consumer's task wait takes: each read-back
+        // and the waits of their scans for their opens and reads, which the consumer's task wait takes: each stage
         // continues where the wait left it, the outputs publish the rows they collected before it, and the rows are
         // legacy's, with reads inline and on the pool
         assertMemoryLeak(() -> {
@@ -4752,18 +5691,22 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     printSql(sql, expected);
                     final AtomicLong injected = new AtomicLong();
                     final StringSink actual = new StringSink();
-                    // a share of 1 MiB, past which the rows of wb and wr move to their locators
-                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 8L << 20);
+                    // a join by time puts out the rows in the order of the time, and keeps none of them but the latest
+                    final boolean isByTime = sql.contains("wr");
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, isByTime ? 8L << 20 : 64L << 20);
                     final ExchangeEvidence evidence;
                     try {
                         evidence = injectedRows(sql, injected, actual);
                     } finally {
                         setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
                     }
-                    TestUtils.assertEquals(sql, expected, actual);
+                    if (isByTime) {
+                        TestUtils.assertEquals(sql, expected, actual);
+                    } else {
+                        TestUtils.assertEquals(sql, sortedLines(expected), sortedLines(actual));
+                    }
                     Assert.assertTrue(sql, injected.get() > 0);
-                    Assert.assertTrue(sql, evidence.getRowStoreDemotedRows() > 0);
-                    Assert.assertTrue(sql, evidence.getRefetchedRows() > 0);
+                    Assert.assertEquals(sql, 0, evidence.getRefetchedRows());
                 }
             }
         });
@@ -4794,16 +5737,17 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             };
             try (
                     SqlCompiler compiler = engine.getSqlCompiler();
-                    SqlExecutionContextImpl counted = new SqlExecutionContextImpl(engine, 1).with(sqlExecutionContext.getSecurityContext(), null, null, -1, breaker)
+                    SqlExecutionContextImpl counted = new SqlExecutionContextImpl(engine, 0).with(sqlExecutionContext.getSecurityContext(), null, null, -1, breaker)
             ) {
                 for (String sql : queries) {
                     execute("INSERT INTO waiting VALUES (1)");
                     drainWalQueue();
                     final StringSink expected = new StringSink();
-                    printSql(sql, expected);
+                    withQueryEngine(QueryEngine.LEGACY, () -> printSql(sql, expected));
                     execute("INSERT INTO waiting VALUES (1)");
                     TestLatchedCounterFunctionFactory.reset(null);
                     ff.hold();
+                    final QueryEngine previousEngine = counted.getQueryEngine();
                     counted.setQueryEngine(QueryEngine.BATCH);
                     final TaskWait.Sink previous = TaskWait.enter(wait -> {
                     });
@@ -4832,7 +5776,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     } finally {
                         ff.release();
                         TaskWait.enter(previous);
-                        counted.setQueryEngine(QueryEngine.LEGACY);
+                        counted.setQueryEngine(previousEngine);
                     }
                     TestUtils.assertEquals(sql, expected, actual);
                     Assert.assertEquals(sql, 10_000, TestLatchedCounterFunctionFactory.getCount());
@@ -4855,6 +5799,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             execute("CREATE TABLE t AS (SELECT x a, (x * 60_000_000)::TIMESTAMP ts FROM long_sequence(600)) TIMESTAMP(ts) PARTITION BY HOUR");
             bindVariableService.clear();
             bindVariableService.setTimestamp("lo", 3_600_000_000L);
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             try (
                     SqlCompiler compiler = engine.getSqlCompiler();
@@ -4873,7 +5818,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     }
                 }
             } finally {
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
         });
     }
@@ -4886,6 +5831,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             engine.execute("CREATE TABLE waited AS (SELECT x FROM long_sequence(20_000))", context);
             // one morsel
             context.changePageFrameSizes(1_000_000, 1_000_000);
+            final QueryEngine previousEngine = context.getQueryEngine();
             context.setQueryEngine(QueryEngine.BATCH);
             final ReleasedWindows released = new ReleasedWindows(engine);
             try (RecordCursorFactory factory = compiler.compile("SELECT x FROM waited", context).getRecordCursorFactory()) {
@@ -4916,7 +5862,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             } finally {
                 released.close();
                 ff.release();
-                context.setQueryEngine(QueryEngine.LEGACY);
+                context.setQueryEngine(previousEngine);
                 context.restoreToDefaultPageFrameSizes();
             }
             Assert.assertEquals(0, engine.getBusyReaderCount());
@@ -4933,6 +5879,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             // one morsel
             context.changePageFrameSizes(1_000_000, 1_000_000);
             ff.hold();
+            final QueryEngine previousEngine = context.getQueryEngine();
             context.setQueryEngine(QueryEngine.BATCH);
             final ReleasedWindows released = new ReleasedWindows(engine);
             try (RecordCursorFactory factory = compiler.compile("SELECT x FROM waited", context).getRecordCursorFactory()) {
@@ -4960,7 +5907,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                 released.close();
                 ff.failCloses(false);
                 ff.release();
-                context.setQueryEngine(QueryEngine.LEGACY);
+                context.setQueryEngine(previousEngine);
                 context.restoreToDefaultPageFrameSizes();
             }
             Assert.assertEquals(0, engine.getBusyReaderCount());
@@ -5058,6 +6005,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             // one morsel
             context.changePageFrameSizes(1_000_000, 1_000_000);
             ff.hold();
+            final QueryEngine previousEngine = context.getQueryEngine();
             context.setQueryEngine(QueryEngine.BATCH);
             final ReleasedWindows released = new ReleasedWindows(engine);
             try (RecordCursorFactory factory = compiler.compile("SELECT x FROM waited", context).getRecordCursorFactory()) {
@@ -5098,7 +6046,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             } finally {
                 released.close();
                 ff.release();
-                context.setQueryEngine(QueryEngine.LEGACY);
+                context.setQueryEngine(previousEngine);
                 context.restoreToDefaultPageFrameSizes();
             }
             Assert.assertEquals(0, engine.getBusyReaderCount());
@@ -5164,6 +6112,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             final String sql = "SELECT x FROM waited WHERE x % 3 <> 0 LIMIT -5_000";
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
                 ff.hold();
+                final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
                 sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
                 final TaskWait.Sink previous = TaskWait.enter(wait -> {
                     if (ff.isEntered()) {
@@ -5194,7 +6143,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     released.close();
                     ff.release();
                     TaskWait.enter(previous);
-                    sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                    sqlExecutionContext.setQueryEngine(previousEngine);
                 }
                 Assert.assertEquals(0, engine.getBusyReaderCount());
                 assertMatchesLegacy(compiler, sqlExecutionContext, sql);
@@ -5227,6 +6176,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, mode);
                     for (Object[] size : sizes) {
                         final String sql = (String) size[0];
+                        final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
                         sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
                         try (
                                 RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory();
@@ -5237,7 +6187,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                             cursor.calculateSize(sqlExecutionContext.getCircuitBreaker(), counter);
                             Assert.assertEquals(mode + ": " + sql, size[2], counter.get());
                         } finally {
-                            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                            sqlExecutionContext.setQueryEngine(previousEngine);
                         }
                     }
                 }
@@ -5258,6 +6208,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     FROM long_sequence(40_000)) TIMESTAMP(ts) PARTITION BY DAY
                     """);
             final String sql = "SELECT a, v FROM t ORDER BY r LIMIT $1";
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             try (
                     TestUtils.ThreadMetricsScope<com.sun.management.ThreadMXBean> scope = TestUtils.threadAllocationScope();
@@ -5291,7 +6242,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                 // 12 batches more, of 2_048 rows each, so an allocation per batch or row would take kilobytes
                 Assert.assertTrue(allocated[0] + " then " + allocated[1], allocated[1] <= allocated[0] + 1_024);
             } finally {
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
         });
     }
@@ -5318,6 +6269,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                 for (boolean isPolled : new boolean[]{true, false}) {
                     breaker.reset();
                     ff.holdReadBack(false);
+                    final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
                     sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
                     try (RecordCursorFactory factory = select(sql)) {
                         final RecordCursor cursor = factory.getCursor(sqlExecutionContext);
@@ -5367,7 +6319,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                         Assert.assertEquals(0, tracker.getUsed());
                     } finally {
                         ff.reset();
-                        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                        sqlExecutionContext.setQueryEngine(previousEngine);
                     }
                     Assert.assertEquals(0, engine.getBusyReaderCount());
                 }
@@ -5470,6 +6422,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
         // rows, in an order of its own across the partitions: values of every type of variable size, NULL and empty ones,
         // 4-byte UTF-8, and a column added after the first rows, which the partitions before it hold no file of; and copies
         // vs, whose short values take no data
+        keepFileValuesWide();
         runParallel((engine, compiler, context) -> {
             engine.execute("""
                     CREATE TABLE t AS (SELECT
@@ -5477,7 +6430,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                         (x * 7_919 % 1_000)::INT k,
                         CASE WHEN x % 11 = 0 THEN NULL WHEN x % 11 = 1 THEN '' WHEN x % 11 = 2 THEN '\uD83D\uDE00' || x
                             ELSE rpad('v' || x, 20 + (x % 300)::INT, '\u00e9') END v,
-                        CASE WHEN x % 13 = 0 THEN NULL WHEN x % 13 = 1 THEN '' ELSE rpad('s' || x, 40 + (x % 40)::INT, '\uD834\uDD1E') END::STRING s,
+                        CASE WHEN x % 13 = 0 THEN NULL WHEN x % 13 = 1 THEN '' ELSE 's' || x || rpad('', 40 + 2 * (x % 20)::INT, '\uD834\uDD1E') END::STRING s,
                         rnd_bin(64, 160, 4) b,
                         CASE WHEN x % 6 = 0 THEN NULL ELSE ARRAY[x::DOUBLE, x * 0.5, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0] END arr,
                         CASE WHEN x % 7 = 0 THEN NULL ELSE 'i' || (x % 100) END vs,
@@ -5509,11 +6462,13 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     "SELECT a, v FROM e ORDER BY a",
                     "SELECT a, v FROM o ORDER BY a"
             };
-            for (String sql : shapes) {
-                assertMatchesLegacy(compiler, context, sql);
-                // the sort reads each row it emits back once
-                Assert.assertEquals(sql, legacyRowCount(compiler, context, sql), readEvidence(compiler, context, sql).getRefetchedRows());
-            }
+            overPartitionFormats(engine, compiler, context, "t", () -> {
+                for (String sql : shapes) {
+                    assertMatchesLegacy(compiler, context, sql);
+                    // the sort reads each row it emits back once
+                    Assert.assertEquals(sql, legacyRowCount(compiler, context, sql), readEvidence(compiler, context, sql).getRefetchedRows());
+                }
+            });
         });
     }
 
@@ -5581,6 +6536,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             final String sql = "SELECT a, v FROM rb ORDER BY r";
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
                 for (boolean isOpenFailing : new boolean[]{true, false}) {
+                    final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
                     sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
                     try (RecordCursorFactory factory = select(sql)) {
                         ff.failReadBack(isOpenFailing);
@@ -5595,7 +6551,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                         }
                         Assert.assertTrue(ff.isFailed());
                     } finally {
-                        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                        sqlExecutionContext.setQueryEngine(previousEngine);
                     }
                     Assert.assertEquals(0, engine.getBusyReaderCount());
                     assertMatchesLegacy(compiler, sqlExecutionContext, sql);
@@ -5630,9 +6586,10 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                         + (isWal ? "DAY WAL" : "NONE BYPASS WAL"));
                 drainWalQueue();
                 final StringSink expected = new StringSink();
-                printSql(sql, expected);
+                withQueryEngine(QueryEngine.LEGACY, () -> printSql(sql, expected));
                 ff.holdReadBack(true);
                 final StringSink actual = new StringSink();
+                final QueryEngine previousEngine2 = sqlExecutionContext.getQueryEngine();
                 sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
                 try (RecordCursorFactory factory = select(sql); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                     final ResultBatch result = Objects.requireNonNull(ResultBatch.of(cursor, wait -> {
@@ -5643,8 +6600,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                         Assert.assertNotEquals(change, ResultBatch.Status.FAILED, status);
                         if (!isChanged && ff.isEntered()) {
                             // the scan has read the table, and the read-back of the first batch waits for its open
-                            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
-                            try {
+                            withQueryEngine(QueryEngine.LEGACY, () -> {
                                 if (isWal) {
                                     execute(change);
                                     drainWalQueue();
@@ -5656,9 +6612,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                                         TestUtils.assertContains(e.getFlyweightMessage(), "there is an active query against 'snap'");
                                     }
                                 }
-                            } finally {
-                                sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
-                            }
+                            });
                             isChanged = true;
                             ff.releaseHold();
                         }
@@ -5669,7 +6623,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     Assert.assertTrue(change, isChanged);
                 } finally {
                     ff.reset();
-                    sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                    sqlExecutionContext.setQueryEngine(previousEngine2);
                 }
                 TestUtils.assertEquals(change, expected, actual);
                 Assert.assertEquals(0, engine.getBusyReaderCount());
@@ -5755,9 +6709,8 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
 
     @Test
     public void testSortByLocatorScanWithOnlyFilterColumnsReadsNoPayloadWindow() throws Exception {
-        // the scan reads g, the column of the filter and the key of the sort, first, and leaves s, which the sort keeps by
-        // locator, unread: the rows the filter keeps need no payload window. A window that has measured no value of g
-        // reads late, as a payload of no known width passes, so the first window of each driver does
+        // the scan reads g, the column of the filter and the key of the sort, and leaves s, which the sort keeps by
+        // locator, unread: with no payload columns to defer, every window reads in one phase (zero late/payload windows)
         assertMemoryLeak(() -> {
             execute("""
                     CREATE TABLE t AS (SELECT lpad(x::VARCHAR, 6, '0') g, rpad(x::VARCHAR, 200, 's')::VARCHAR s,
@@ -5771,7 +6724,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                 }) {
                     assertMatchesLegacy(compiler, sqlExecutionContext, sql);
                     final ExchangeEvidence evidence = readEvidence(compiler, sqlExecutionContext, sql);
-                    Assert.assertTrue(sql, evidence.getLateWindows() > 0);
+                    Assert.assertEquals(sql, 0, evidence.getLateWindows());
                     Assert.assertEquals(sql, 0, evidence.getPayloadWindows());
                     Assert.assertEquals(sql, legacyRowCount(compiler, sqlExecutionContext, sql), evidence.getRefetchedRows());
                 }
@@ -5791,7 +6744,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     """);
             try (
                     SqlCompiler compiler = engine.getSqlCompiler();
-                    SqlExecutionContextImpl serial = new SqlExecutionContextImpl(engine, 1).with(sqlExecutionContext.getSecurityContext())
+                    SqlExecutionContextImpl serial = new SqlExecutionContextImpl(engine, 0).with(sqlExecutionContext.getSecurityContext())
             ) {
                 final ExchangeEvidence located = readEvidence(compiler, serial, "SELECT id, s FROM t ORDER BY r");
                 final ExchangeEvidence read = readEvidence(compiler, serial, "SELECT id, r FROM t ORDER BY r");
@@ -5823,8 +6776,9 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     "SELECT v FROM t ORDER BY r"
             }) {
                 final StringSink expected = new StringSink();
-                printSql(sql, expected);
+                withQueryEngine(QueryEngine.LEGACY, () -> printSql(sql, expected));
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 64L << 20);
+                final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
                 sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
                 try (RecordCursorFactory factory = select(sql); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                     final MemoryTracker tracker = sqlExecutionContext.getMemoryTracker();
@@ -5837,7 +6791,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     Assert.assertTrue(sql + ": batch " + evidence.getEmittedBatchBytes() + ", limit " + batchByteLimit,
                             evidence.getEmittedBatchBytes() > 0 && evidence.getEmittedBatchBytes() <= batchByteLimit + batchByteLimit / 8);
                 } finally {
-                    sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                    sqlExecutionContext.setQueryEngine(previousEngine);
                     setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
                 }
             }
@@ -5884,6 +6838,11 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             final AtomicReference<LongHashSet> paused = new AtomicReference<>(new LongHashSet());
             TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
                 @Override
+                public boolean canReadAhead() {
+                    return true;
+                }
+
+                @Override
                 public boolean onGet(Record rec, int count) {
                     final long x = rec.getLong(0);
                     final TaskWait.Sink sink = TaskWait.current();
@@ -5901,6 +6860,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     return true;
                 }
             });
+            final QueryEngine previousEngine = context.getQueryEngine();
             context.setQueryEngine(QueryEngine.BATCH);
             final TaskWait.Sink previous = TaskWait.enter(wait -> {
             });
@@ -5957,7 +6917,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             } finally {
                 TaskWait.enter(previous);
                 TestLatchedCounterFunctionFactory.reset(null);
-                context.setQueryEngine(QueryEngine.LEGACY);
+                context.setQueryEngine(previousEngine);
                 context.restoreToDefaultPageFrameSizes();
             }
             Assert.assertFalse(ff.isGuardFired.get());
@@ -5979,6 +6939,11 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             // the first row of a morsel that a worker filters waits, once
             TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
                 @Override
+                public boolean canReadAhead() {
+                    return true;
+                }
+
+                @Override
                 public boolean onGet(Record rec, int count) {
                     final TaskWait.Sink sink = TaskWait.current();
                     if (rec.getLong(0) % 2_000 == 1 && sink != null && Thread.currentThread() != consumer && canWait.compareAndSet(true, false)) {
@@ -5988,6 +6953,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     return true;
                 }
             });
+            final QueryEngine previousEngine = context.getQueryEngine();
             context.setQueryEngine(QueryEngine.BATCH);
             final TaskWait.Sink previous = TaskWait.enter(wait -> {
             });
@@ -6009,7 +6975,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             } finally {
                 TaskWait.enter(previous);
                 TestLatchedCounterFunctionFactory.reset(null);
-                context.setQueryEngine(QueryEngine.LEGACY);
+                context.setQueryEngine(previousEngine);
                 context.restoreToDefaultPageFrameSizes();
             }
         }, configuration, LOG));
@@ -6023,7 +6989,8 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             execute("CREATE TABLE x (sym SYMBOL)");
             execute("INSERT INTO x VALUES ('alpha'), ('beta')");
             final String sql = "SELECT sym FROM x WHERE sym LIKE $1";
-            assertExplainContains(sql, "read: io");
+            assertExplainContains(sql, expectedReadDetail());
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             AbstractLikeSymbolFunctionFactory.testSymbolKeyScans.set(0);
             AbstractLikeSymbolFunctionFactory.isSymbolKeyScanCounterEnabled = true;
@@ -6037,32 +7004,29 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                 Assert.assertEquals(0, AbstractLikeSymbolFunctionFactory.testSymbolKeyScans.get());
             } finally {
                 AbstractLikeSymbolFunctionFactory.isSymbolKeyScanCounterEnabled = false;
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
         });
     }
 
     @Test
-    public void testTableWithParquetPartitionReadsThroughFrames() throws Exception {
+    public void testTableWithParquetPartitionReadsExplicitly() throws Exception {
         runParallel((engine, compiler, context) -> {
             engine.execute("CREATE TABLE t (ts TIMESTAMP, a LONG, v VARCHAR) TIMESTAMP(ts) PARTITION BY DAY", context);
             engine.execute("INSERT INTO t SELECT (x * 3_600_000_000)::TIMESTAMP, x, 'v' || x FROM long_sequence(100)", context);
+            final QueryEngine previousEngine = context.getQueryEngine();
             context.setQueryEngine(QueryEngine.BATCH);
             try (RecordCursorFactory factory = compiler.compile("SELECT count(), sum(a) FROM t", context).getRecordCursorFactory()) {
                 assertFactory(factory, context, "count\tsum\n100\t5050\n");
                 engine.execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '1970-01-01'", context);
-                // the plan read native partitions alone; its scan refuses the converted table, which compiles again
-                try (RecordCursor ignore = factory.getCursor(context)) {
-                    Assert.fail();
-                } catch (TableReferenceOutOfDateException e) {
-                    TestUtils.assertContains(e.getFlyweightMessage(), "cached query plan cannot be used because table schema has changed [table=t]");
-                }
+                // the plan of a table of native partitions reads the converted one too
+                assertFactory(factory, context, "count\tsum\n100\t5050\n");
             } finally {
-                context.setQueryEngine(QueryEngine.LEGACY);
+                context.setQueryEngine(previousEngine);
             }
-            // the plan of a table with a Parquet partition reads every partition through frames
-            assertMatchesLegacy(compiler, context, "SELECT * FROM t", ScanRead.MAPPED);
-            assertMatchesLegacy(compiler, context, "SELECT count(), sum(a), max(v) FROM t WHERE ts IN '1970-01-02'", ScanRead.MAPPED);
+            assertMatchesLegacy(compiler, context, "SELECT * FROM t");
+            assertMatchesLegacy(compiler, context, "SELECT count(), sum(a), max(v) FROM t WHERE ts IN '1970-01-02'");
+            assertMatchesLegacy(compiler, context, "SELECT count(), sum(a), max(v) FROM t WHERE ts IN '1970-01-01'");
         });
     }
 
@@ -6115,14 +7079,15 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                 for (Object[] query : queries) {
                     final String sql = (String) query[0];
                     final StringSink expected = new StringSink();
-                    TestUtils.printSql(compiler, sqlExecutionContext, sql, expected);
+                    withQueryEngine(QueryEngine.LEGACY, () -> TestUtils.printSql(compiler, sqlExecutionContext, sql, expected));
                     opened.clear();
                     final StringSink actual = new StringSink();
+                    final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
                     sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
                     try {
                         TestUtils.printSql(compiler, sqlExecutionContext, sql, actual);
                     } finally {
-                        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                        sqlExecutionContext.setQueryEngine(previousEngine);
                     }
                     TestUtils.assertEquals(sql, expected, actual);
                     TestUtils.assertEquals(sql, (String) query[1], opened.toString());
@@ -6179,8 +7144,6 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     } finally {
                         hooks.setRetainedCopyObserver(null);
                     }
-                    Assert.assertEquals(sql, 0, evidence.getRowStorePinnedBytes());
-                    Assert.assertEquals(sql, 0, evidence.getRowStoreOwnerCompactions());
                     Assert.assertEquals(sql, 0, copied.get());
                     Assert.assertEquals(sql, 1_000, evidence.getRefetchedRows());
                 }
@@ -6214,6 +7177,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
         assertMemoryLeak(ff, () -> {
             execute("CREATE TABLE touched (ts TIMESTAMP, a INT) TIMESTAMP(ts) PARTITION BY DAY");
             execute("INSERT INTO touched VALUES ('2024-01-01T01', 1), ('2024-01-02T01', NULL), ('2024-01-03T01', 3)");
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
                 final StringSink sink = new StringSink();
@@ -6231,7 +7195,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                 TestUtils.assertEquals("sum\tcount\n4\t2\n", sink);
                 Assert.assertEquals(mappings, columnMappings.get());
             } finally {
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
         });
     }
@@ -6239,94 +7203,48 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
     @Test
     public void testTrackerThatCannotOutliveItsOwnerIsCreditedAtTheHandOff() throws Exception {
         // the scan reads x for the rows the filter keeps alone, in the payload window that the facade holds, whose rows
-        // the storage of the window keeps beside it
-        final HeldRead ff = new HeldRead("waited~", "x.d");
-        assertMemoryLeak(ff, () -> TestUtils.execute(newPool(), (engine, compiler, context) -> {
-            engine.execute("CREATE TABLE waited AS (SELECT x, (x % 10)::INT k FROM long_sequence(10_000))", context);
-            final String sql = "SELECT sum(x) FROM waited WHERE k = 3";
-            // a tracker of another workload, which the query keeps, and which cannot outlive its owner
-            try (UnretainedTracker tracker = new UnretainedTracker()) {
-                context.setMemoryTracker(tracker);
-                context.setQueryEngine(QueryEngine.BATCH);
-                final ReleasedWindows released = new ReleasedWindows(engine);
-                try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
-                    // x = 10 * i + 3 for i in [0, 1_000)
-                    Assert.assertEquals(4_998_000, sumRows(factory.getCursor(context)));
-                    Assert.assertEquals(0, tracker.getUsed());
-                    final long idle = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_TABLE_READER);
-                    ff.hold();
-                    final TaskWait.Sink previous = TaskWait.enter(wait -> {
-                    });
-                    try {
-                        final RecordCursor cursor = factory.getCursor(context);
-                        try {
-                            final ResultBatch result = Objects.requireNonNull(ResultBatch.of(cursor));
-                            Assert.assertEquals(ResultBatch.Status.PENDING, result.poll());
-                            ff.awaitEntered();
-                            Assert.assertTrue("used " + tracker.getUsed(), tracker.getUsed() >= ff.heldSize);
-                        } catch (Throwable th) {
-                            ff.release();
-                            Misc.free(cursor);
-                            throw th;
-                        }
-                        cursor.close();
-                    } finally {
-                        TaskWait.enter(previous);
-                    }
-                    // the hand-off credited the tracker with the payload window and its rows, which the read still holds
-                    Assert.assertTrue(released.isInFlight());
-                    Assert.assertEquals(0, tracker.getUsed());
-                    final long held = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_TABLE_READER);
-                    Assert.assertTrue("held " + (held - idle), held - idle >= ff.heldSize);
-                    ff.release();
-                    released.awaitSettled();
-                    // the read freed them without the tracker
-                    Assert.assertEquals(idle, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_TABLE_READER));
-                    Assert.assertEquals(0, tracker.getUsed());
-                    Assert.assertEquals(4_998_000, sumRows(factory.getCursor(context)));
-                    Assert.assertEquals(0, tracker.getUsed());
-                } finally {
-                    released.close();
-                    ff.release();
-                    context.setQueryEngine(QueryEngine.LEGACY);
-                    context.setMemoryTracker(null);
-                }
-            }
-            Assert.assertEquals(0, engine.getBusyReaderCount());
-            Assert.assertFalse(ff.isGuardFired());
-        }, configuration, LOG));
+        // the storage of the window keeps beside it; and the chunks of a Parquet file, the first of which are those of k
+        assertTrackerCreditedAtTheHandOff(new HeldRead("waited~", "x.d"));
+        assertTrackerCreditedAtTheHandOff(new HeldRead("waited~", "data.parquet"));
     }
 
     @Test
     public void testTypesMatchLegacy() throws Exception {
-        runParallel((engine, compiler, context) -> {
-            engine.execute("""
-                    CREATE TABLE t AS (SELECT
-                        CASE WHEN x % 11 = 0 THEN NULL ELSE rnd_boolean() END bo,
-                        rnd_byte() by, rnd_short() sh, rnd_char() ch,
-                        CASE WHEN x % 7 = 0 THEN NULL ELSE rnd_int() END i,
-                        CASE WHEN x % 7 = 1 THEN NULL ELSE rnd_long() END l,
-                        rnd_float() f, rnd_double() d,
-                        rnd_date(to_date('2015', 'yyyy'), to_date('2016', 'yyyy'), 2) dt,
-                        rnd_timestamp(to_timestamp('2015', 'yyyy'), to_timestamp('2016', 'yyyy'), 2) tm,
-                        rnd_uuid4() u, rnd_ipv4() ip, rnd_long256() l256,
-                        rnd_geohash(5) g1, rnd_geohash(15) g2, rnd_geohash(30) g4, rnd_geohash(60) g8,
-                        rnd_symbol('aa', 'bbb', NULL, 'ç∂') sym,
-                        CASE WHEN x % 5 = 0 THEN NULL WHEN x % 5 = 1 THEN '' WHEN x % 5 = 2 THEN 'inline' ELSE rnd_varchar(10, 300, 0) END vc,
-                        CASE WHEN x % 6 = 0 THEN NULL WHEN x % 6 = 1 THEN '' ELSE rnd_str(1, 200, 0) END st,
-                        rnd_bin(1, 64, 3) bi,
-                        rnd_double_array(1, 2) arr,
-                        CASE WHEN x % 9 = 0 THEN NULL ELSE (x * 1.25)::DECIMAL(18, 2) END dec64,
-                        CASE WHEN x % 9 = 1 THEN NULL ELSE (x * 7)::DECIMAL(38, 3) END dec128,
-                        (x % 999)::DECIMAL(4, 1) dec16,
-                        timestamp_sequence('2024-01-01', 37_000_000) ts
-                    FROM long_sequence(5_000)) TIMESTAMP(ts) PARTITION BY HOUR
-                    """, context);
-            assertMatchesLegacy(compiler, context, "SELECT * FROM t");
-            assertMatchesLegacy(compiler, context, "SELECT * FROM t ORDER BY ts DESC");
-            assertMatchesLegacy(compiler, context, "SELECT * FROM t WHERE i > 0 AND length(vc) > 5");
-            assertMatchesLegacy(compiler, context, "SELECT * FROM t WHERE ts IN '2024-01-01T10;90m'");
-        });
+        for (boolean isRawArray : new boolean[]{true, false}) {
+            // a Parquet file has an array as bytes of its own, or its values as those of a repeated column
+            setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_RAW_ARRAY_ENCODING_ENABLED, String.valueOf(isRawArray));
+            runParallel((engine, compiler, context) -> {
+                engine.execute("""
+                        CREATE TABLE t AS (SELECT
+                            CASE WHEN x % 11 = 0 THEN NULL ELSE rnd_boolean() END bo,
+                            rnd_byte() by, rnd_short() sh, rnd_char() ch,
+                            CASE WHEN x % 7 = 0 THEN NULL ELSE rnd_int() END i,
+                            CASE WHEN x % 7 = 1 THEN NULL ELSE rnd_long() END l,
+                            rnd_float() f, rnd_double() d,
+                            rnd_date(to_date('2015', 'yyyy'), to_date('2016', 'yyyy'), 2) dt,
+                            rnd_timestamp(to_timestamp('2015', 'yyyy'), to_timestamp('2016', 'yyyy'), 2) tm,
+                            rnd_uuid4() u, rnd_ipv4() ip, rnd_long256() l256,
+                            rnd_geohash(5) g1, rnd_geohash(15) g2, rnd_geohash(30) g4, rnd_geohash(60) g8,
+                            rnd_symbol('aa', 'bbb', NULL, 'ç∂') sym,
+                            CASE WHEN x % 5 = 0 THEN NULL WHEN x % 5 = 1 THEN '' WHEN x % 5 = 2 THEN 'inline' ELSE rnd_varchar(10, 300, 0) END vc,
+                            CASE WHEN x % 6 = 0 THEN NULL WHEN x % 6 = 1 THEN '' ELSE rnd_str(1, 200, 0) END st,
+                            rnd_bin(1, 64, 3) bi,
+                            rnd_double_array(1, 2) arr,
+                            CASE WHEN x % 9 = 0 THEN NULL ELSE (x * 1.25)::DECIMAL(18, 2) END dec64,
+                            CASE WHEN x % 9 = 1 THEN NULL ELSE (x * 7)::DECIMAL(38, 3) END dec128,
+                            (x % 999)::DECIMAL(4, 1) dec16,
+                            timestamp_sequence('2024-01-01', 37_000_000) ts
+                        FROM long_sequence(5_000)) TIMESTAMP(ts) PARTITION BY HOUR
+                        """, context);
+                overPartitionFormats(engine, compiler, context, "t", () -> {
+                    assertMatchesLegacy(compiler, context, "SELECT * FROM t");
+                    assertMatchesLegacy(compiler, context, "SELECT * FROM t ORDER BY ts DESC");
+                    assertMatchesLegacy(compiler, context, "SELECT * FROM t WHERE i > 0 AND length(vc) > 5");
+                    assertMatchesLegacy(compiler, context, "SELECT * FROM t WHERE ts IN '2024-01-01T10;90m'");
+                });
+                engine.execute("DROP TABLE t", context);
+            });
+        }
     }
 
     @Test
@@ -6340,6 +7258,11 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             final AtomicInteger resumed = new AtomicInteger();
             final LongHashSet paused = new LongHashSet();
             TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
+                @Override
+                public boolean canReadAhead() {
+                    return true;
+                }
+
                 @Override
                 public boolean onGet(Record rec, int count) {
                     final long x = rec.getLong(0);
@@ -6370,6 +7293,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     return true;
                 }
             });
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             final AtomicReference<TaskWait> registered = new AtomicReference<>();
             final TaskWait.Sink previous = TaskWait.enter(registered::set);
@@ -6400,7 +7324,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             } finally {
                 TaskWait.enter(previous);
                 TestLatchedCounterFunctionFactory.reset(null);
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                sqlExecutionContext.setQueryEngine(previousEngine);
                 sqlExecutionContext.restoreToDefaultPageFrameSizes();
             }
         });
@@ -6439,7 +7363,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     super.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
                 }
             };
-            try (SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1).with(sqlExecutionContext.getSecurityContext(), null, null, -1, breaker)) {
+            try (SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 0).with(sqlExecutionContext.getSecurityContext(), null, null, -1, breaker)) {
                 for (String sql : queries) {
                     execute("INSERT INTO waiting VALUES (0)");
                     TestLatchedCounterFunctionFactory.reset(null);
@@ -6531,6 +7455,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     FROM long_sequence(40_000)) TIMESTAMP(ts) PARTITION BY DAY
                     """);
             final String sql = "SELECT a, v, row_number() OVER (PARTITION BY k ORDER BY r) rn FROM t WHERE a <= $1";
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             try (
                     TestUtils.ThreadMetricsScope<com.sun.management.ThreadMXBean> scope = TestUtils.threadAllocationScope();
@@ -6564,14 +7489,14 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                 // 12 batches more, of 2_048 rows each, so an allocation per batch or row would take kilobytes
                 Assert.assertTrue(allocated[0] + " then " + allocated[1], allocated[1] <= allocated[0] + 1_024);
             } finally {
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
         });
     }
 
     @Test
     public void testWindowByLocatorCancelledWhileComputingOrReadingBackReleasesEverything() throws Exception {
-        // a window cancelled as its drivers evaluate its partitions, before it read anything back, and one whose read-back
+        // a window cancelled at each check of its drivers in turn, until it reads something back, and one whose read-back
         // has a read in flight as the query ends: closed by its consumer, which polls under a task wait, or cancelled
         // while the read-back waits for it in place. The query fails with the cancellation, or lets go of the window,
         // which the read frees as it completes, and of the files, and the table reads again
@@ -6584,36 +7509,49 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     """, context);
             final String sql = "SELECT a, v, rank() OVER (PARTITION BY k ORDER BY r) rk FROM held";
             final SqlExecutionCircuitBreaker previous = context.getCircuitBreaker();
-            final AtomicBoolean isComputeCancelled = new AtomicBoolean();
+            // the number of the check that cancels, or 0
+            final AtomicInteger checksToCancel = new AtomicInteger();
             final AtomicBooleanCircuitBreaker breaker = new AtomicBooleanCircuitBreaker(engine) {
                 @Override
-                public void statefulThrowExceptionIfTrippedTimeThrottled() {
-                    if (isComputeCancelled.get() && StackWalker.getInstance().walk(frames -> frames.anyMatch(
-                            frame -> frame.getClassName().equals("io.questdb.griffin.batch.WindowEvaluator")))) {
+                public int getState(long millis, long fd) {
+                    if (checksToCancel.getAndDecrement() == 1) {
                         cancel();
                     }
-                    super.statefulThrowExceptionIfTrippedTimeThrottled();
+                    return super.getState(millis, fd);
+                }
+
+                @Override
+                public void statefulThrowExceptionIfTrippedTimeThrottled() {
+                    // the check of a driver that the query's thread runs alone
+                    if (checksToCancel.getAndDecrement() == 1) {
+                        cancel();
+                    }
+                    statefulThrowExceptionIfTrippedNoThrottle();
                 }
             };
             try (ReleasedWindows released = new ReleasedWindows(engine)) {
                 ((SqlExecutionContextImpl) context).with(breaker);
+                final QueryEngine previousEngine = context.getQueryEngine();
                 context.setQueryEngine(QueryEngine.BATCH);
                 try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
-                    // the evaluation of the partitions trips the breaker on the first check it makes
-                    isComputeCancelled.set(true);
-                    ff.reset();
-                    try (RecordCursor cursor = factory.getCursor(context)) {
-                        countRows(cursor);
-                        Assert.fail("expected the cancellation");
-                    } catch (CairoException e) {
-                        Assert.assertEquals(SqlExecutionCircuitBreaker.STATE_CANCELLED, e.getInterruptionReason());
+                    // the scan opens no file of v, which it leaves to the read-back
+                    int cancellations = 0;
+                    for (int check = 1; ff.opens("v.d") == 0; check++) {
+                        checksToCancel.set(check);
+                        try (RecordCursor cursor = factory.getCursor(context)) {
+                            countRows(cursor);
+                            Assert.fail("expected the cancellation");
+                        } catch (CairoException e) {
+                            Assert.assertEquals(SqlExecutionCircuitBreaker.STATE_CANCELLED, e.getInterruptionReason());
+                        }
+                        breaker.reset();
+                        released.awaitSettled();
+                        Assert.assertNull(context.getMemoryTracker());
+                        Assert.assertEquals(0, engine.getBusyReaderCount());
+                        cancellations++;
                     }
-                    isComputeCancelled.set(false);
-                    breaker.reset();
-                    Assert.assertNull(context.getMemoryTracker());
-                    // the read-back opened nothing, and the scan no file of v, which it leaves to the read-back
-                    Assert.assertEquals(0, ff.opens("v.d"));
-                    Assert.assertEquals(0, engine.getBusyReaderCount());
+                    checksToCancel.set(0);
+                    Assert.assertTrue("cancellations " + cancellations, cancellations > 1);
                     for (boolean isPolled : new boolean[]{true, false}) {
                         breaker.reset();
                         ff.holdReadBack(false);
@@ -6667,7 +7605,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     }
                 } finally {
                     ff.reset();
-                    context.setQueryEngine(QueryEngine.LEGACY);
+                    context.setQueryEngine(previousEngine);
                 }
                 breaker.reset();
                 assertMatchesLegacy(compiler, context, sql);
@@ -6684,7 +7622,8 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
         // from the column files in the order of its rows as it emits them: values of every type, NULL and empty ones,
         // 4-byte UTF-8, and columns added after the first rows, which the partitions before them hold no file of; under
         // PARTITION BY, whose partitions the drivers evaluate in parallel, frames of rows and of time, several functions,
-        // a filter and intervals
+        // a filter and intervals; the sums of d are exact, in whatever order an engine adds its values
+        keepFileValuesWide();
         runParallel((engine, compiler, context) -> {
             engine.execute("""
                     CREATE TABLE t AS (SELECT
@@ -6693,7 +7632,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                         rnd_byte() by, rnd_short() sh, rnd_char() ch,
                         CASE WHEN x % 7 = 0 THEN NULL ELSE rnd_int() END i,
                         CASE WHEN x % 7 = 1 THEN NULL ELSE rnd_long() END l,
-                        rnd_float() f, rnd_double() d,
+                        rnd_float() f, (rnd_int() % 512_000) / 1024.0 d,
                         rnd_date(to_date('2015', 'yyyy'), to_date('2016', 'yyyy'), 2) dt,
                         rnd_timestamp(to_timestamp('2015', 'yyyy'), to_timestamp('2016', 'yyyy'), 2) tm,
                         rnd_uuid4() u, rnd_ipv4() ip, rnd_long256() l256,
@@ -6701,7 +7640,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                         rnd_symbol('aa', 'bbb', NULL, 'ç∂') sym,
                         CASE WHEN x % 11 = 0 THEN NULL WHEN x % 11 = 1 THEN '' WHEN x % 11 = 2 THEN '😀' || x
                             ELSE rpad('v' || x, 20 + (x % 300)::INT, 'é') END vc,
-                        CASE WHEN x % 13 = 0 THEN NULL WHEN x % 13 = 1 THEN '' ELSE rpad('s' || x, 3 + (x % 40)::INT, '𝄞') END::STRING st,
+                        CASE WHEN x % 13 = 0 THEN NULL WHEN x % 13 = 1 THEN '' ELSE 's' || x || rpad('', 2 * (x % 20)::INT, '𝄞') END::STRING st,
                         rnd_bin(1, 64, 3) bi,
                         CASE WHEN x % 6 = 0 THEN NULL ELSE ARRAY[x::DOUBLE, x * 0.5] END arr,
                         (x % 9)::DECIMAL(2, 1) dec8,
@@ -6740,18 +7679,21 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             };
             // the drivers that read the scan evaluate the partitions of the window
             final StringSink plan = new StringSink();
+            final QueryEngine previousEngine = context.getQueryEngine();
             context.setQueryEngine(QueryEngine.BATCH);
             try {
                 TestUtils.printSql(compiler, context, "EXPLAIN " + shapes[0], plan);
             } finally {
-                context.setQueryEngine(QueryEngine.LEGACY);
+                context.setQueryEngine(previousEngine);
             }
-            TestUtils.assertContains(plan, "| └─Cached Window    |       |       4 |");
-            for (String sql : shapes) {
-                assertMatchesLegacy(compiler, context, sql);
-                // the window reads each row it emits back once
-                Assert.assertEquals(sql, legacyRowCount(compiler, context, sql), readEvidence(compiler, context, sql).getRefetchedRows());
-            }
+            TestUtils.assertContains(plan, "└─Cached Window |       |       4 |");
+            overPartitionFormats(engine, compiler, context, "t", () -> {
+                for (String sql : shapes) {
+                    assertMatchesLegacy(compiler, context, sql);
+                    // the window reads each row it emits back once
+                    Assert.assertEquals(sql, legacyRowCount(compiler, context, sql), readEvidence(compiler, context, sql).getRefetchedRows());
+                }
+            });
         });
     }
 
@@ -6771,6 +7713,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             final String sql = "SELECT a, v, sum(r) OVER (PARTITION BY k) s FROM rb";
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
                 for (boolean isOpenFailing : new boolean[]{true, false}) {
+                    final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
                     sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
                     try (RecordCursorFactory factory = select(sql)) {
                         ff.failReadBack(isOpenFailing);
@@ -6786,7 +7729,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                         Assert.assertTrue(ff.isFailed());
                         Assert.assertNull(sqlExecutionContext.getMemoryTracker());
                     } finally {
-                        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                        sqlExecutionContext.setQueryEngine(previousEngine);
                     }
                     Assert.assertEquals(0, engine.getBusyReaderCount());
                     assertMatchesLegacy(compiler, sqlExecutionContext, sql);
@@ -6907,7 +7850,8 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
         // the window reads back values of 1 KiB and more, which take their bytes twice as a batch leaves, in the windows
         // of the read-back and in the batch: under a limit, the first batch takes a few rows, which tell their width, and
         // each batch after it the rows whose values and the windows that read them back fit its share of the limit, an
-        // eighth at most; without a limit, or without a tracker, as the batch factory runs on its own, whole batches
+        // eighth at most; without a limit, or without a tracker, as the batch factory runs on its own, the batches of the
+        // window, which hold those of the scan whole: the 1_000 rows of each partition of the table
         assertMemoryLeak(() -> {
             execute("""
                     CREATE TABLE sized AS (SELECT x a, (x % 7)::INT k, rnd_long() r, rpad(x::VARCHAR, 1_000 + (x % 50)::INT, 'v')::VARCHAR v,
@@ -6918,6 +7862,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             final long limit = 8L << 20;
             // a row takes 8 bytes of a, and the 16-byte aux entry of v and its value, of 1_000 bytes at the least
             final long maxSizedRows = limit / 8 / (2 * (Long.BYTES + 16 + 1_000));
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             try (RecordCursorFactory factory = select(sql)) {
                 for (int run = 0; run < 3; run++) {
@@ -6951,12 +7896,12 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     for (int i = 0, n = batches.size(); i < n; i++) {
                         final int batchRows = batches.getQuick(i);
                         rows += batchRows;
-                        if (i == 0) {
-                            Assert.assertEquals(batches.toString(), isLimited ? 32 : BatchRuntime.BATCH_ROW_COUNT, batchRows);
-                        } else if (isLimited) {
+                        if (!isLimited) {
+                            Assert.assertEquals(batches.toString(), 0, batchRows % 1_000);
+                        } else if (i == 0) {
+                            Assert.assertEquals(batches.toString(), 32, batchRows);
+                        } else {
                             Assert.assertTrue(batches.toString(), batchRows <= maxSizedRows);
-                        } else if (i < n - 1) {
-                            Assert.assertEquals(batches.toString(), BatchRuntime.BATCH_ROW_COUNT, batchRows);
                         }
                     }
                     Assert.assertEquals(12_000, rows);
@@ -6966,7 +7911,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     }
                 }
             } finally {
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
         });
     }
@@ -6985,7 +7930,8 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             final String sql = "SELECT x FROM t WHERE x % 3 <> 0 LIMIT -5_000";
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
                 final StringSink expected = new StringSink();
-                TestUtils.printSql(compiler, sqlExecutionContext, sql, expected);
+                withQueryEngine(QueryEngine.LEGACY, () -> TestUtils.printSql(compiler, sqlExecutionContext, sql, expected));
+                final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
                 sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
                 final AtomicInteger waits = new AtomicInteger();
                 final TaskWait.Sink previous = TaskWait.enter(wait -> waits.incrementAndGet());
@@ -6997,7 +7943,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     Assert.assertEquals(0, waits.get());
                 } finally {
                     TaskWait.enter(previous);
-                    sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                    sqlExecutionContext.setQueryEngine(previousEngine);
                 }
             }
         });
@@ -7056,6 +8002,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             context.changePageFrameSizes(1_000_000, 1_000_000);
             try {
                 ff.hold();
+                final QueryEngine previousEngine = context.getQueryEngine();
                 context.setQueryEngine(QueryEngine.BATCH);
                 try (
                         RecordCursorFactory factory = compiler.compile("SELECT x, v FROM ahead", context).getRecordCursorFactory();
@@ -7089,11 +8036,11 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                         ff.awaitEntered();
                         // the windows of the second day: the first, a batch of 2_048 rows, asks for 56 bytes a row, x
                         // and the 48 a value of v takes before a window measured it, and publishes the 24 bytes a row
-                        // it reads of x and the entries of v, past each buffer a 4 KiB block; the second asks for the
-                        // other 17_952 rows, and its byte limit holds their whole batches; the third asks for the 24
-                        // bytes the first measured of each of the rows the second gave up
+                        // it reads of x and the entries of v, past the page cache with a block to align each; the
+                        // second asks for the other 17_952 rows, and its byte limit holds their whole batches; the third
+                        // asks for the 24 bytes the first measured of each of the rows the second gave up
                         final long firstLimit = 2_048 * 56;
-                        final long firstStorage = 2_048 * 24 + 2 * 4_096;
+                        final long firstStorage = 2_048 * 24 + (isDirect ? 2 * Files.DIRECT_IO_ALIGNMENT : 0);
                         final long secondAsk = 17_952 * 56;
                         final long secondLimit = 16_384 * 56;
                         // the second window holds the rows its byte limit holds the data of, and reads that data alone
@@ -7114,7 +8061,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     Assert.assertNull(failure.get());
                     Assert.assertEquals(40_000, rows.get());
                 } finally {
-                    context.setQueryEngine(QueryEngine.LEGACY);
+                    context.setQueryEngine(previousEngine);
                 }
             } finally {
                 context.restoreToDefaultPageFrameSizes();
@@ -7144,6 +8091,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     engine.clear();
                     Assert.assertEquals(workerCount, engine.getFileReadPool().getWorkerCount());
                     ff.hold();
+                    final QueryEngine previousEngine = context.getQueryEngine();
                     context.setQueryEngine(QueryEngine.BATCH);
                     try (
                             RecordCursorFactory factory = compiler.compile("SELECT x FROM ahead", context).getRecordCursorFactory();
@@ -7178,15 +8126,20 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                             // the driver of the second day reads its second window, the rest of the day from the offset of
                             // its read, while the head waits. The gather keeps the share of the first window, its byte
                             // limit, the offset, beside what the second asks for until the first publishes its storage,
-                            // the bytes it read and a 4 KiB block past them; with reads on the driver, the first
-                            // publishes before the driver asks for the second
+                            // the bytes it read and, past the page cache, a block to align them; with reads on the
+                            // driver, the first publishes before the driver asks for the second
                             final long dayBytes = 20_000L * Long.BYTES;
                             final long secondAsk = dayBytes - ff.secondDayOffset;
                             // the read of the second window ends at the end of the day, aligned up
                             Assert.assertEquals(((dayBytes + alignment() - 1) & -alignment()) - ff.secondDayOffset, ff.secondDaySize);
-                            final long published = ff.secondDayOffset + 4_096 + secondAsk;
+                            final long published = ff.secondDayOffset + (isDirect ? Files.DIRECT_IO_ALIGNMENT : 0) + secondAsk;
                             if (workerCount > 0) {
-                                assertGatherAheadPath(context.getMemoryTracker(), ff.secondDayOffset + secondAsk, published);
+                                if (isDirect) {
+                                    assertGatherAheadPath(context.getMemoryTracker(), dayBytes, published);
+                                } else {
+                                    // the first window publishes the bytes of its limit
+                                    Assert.assertEquals(dayBytes, published);
+                                }
                                 // the later batches of the first window publish no storage of their own
                                 awaitDriversParked(pool);
                                 Assert.assertEquals(published, context.getMemoryTracker().getBudget().getGatherAheadBytes());
@@ -7202,7 +8155,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                         Assert.assertEquals(40_000, rows.get());
                         Assert.assertEquals(0, context.getMemoryTracker().getBudget().getGatherAheadBytes());
                     } finally {
-                        context.setQueryEngine(QueryEngine.LEGACY);
+                        context.setQueryEngine(previousEngine);
                     }
                 }
             } finally {
@@ -7223,6 +8176,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             // that write the values hold more of them than the limit takes
             execute("CREATE TABLE t AS (SELECT rpad(x::STRING, " + WIDE_VALUE_CHARS + ", '.') v FROM long_sequence(10))");
             setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 4 << 20);
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             try (
                     TestUtils.ThreadMetricsScope<com.sun.management.ThreadMXBean> scope = TestUtils.threadAllocationScope();
@@ -7237,7 +8191,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                 // execution: the 20 more windows allocate nothing
                 Assert.assertTrue("10 windows " + tenWindows + ", 30 windows " + thirtyWindows, thirtyWindows <= tenWindows);
             } finally {
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
         });
     }
@@ -7294,6 +8248,25 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testWindowsNearTheMemoryLimitHoldOneBatch() throws Exception {
+        // hours of 3_600 rows of 20 bytes: a batch takes 40 KiB, and the window of the 1_552 rows behind it 31 KiB. Where the
+        // query has room for one of them, the scan reads the second after it served the first, into the same memory. It read
+        // the whole hour at once, or the second window ahead of the batches of the first, and needed 80 KiB
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t AS (SELECT x id, x::INT k, timestamp_sequence('2024-01-01', 1_000_000) ts FROM long_sequence(20_000))"
+                    + " TIMESTAMP(ts) PARTITION BY HOUR");
+            final int columns = 3;
+            final long blockBytes = isDirect ? 3 * Files.DIRECT_IO_ALIGNMENT : 0;
+            final long limit = 20 * BatchRuntime.BATCH_ROW_COUNT + columns * blockBytes + 1_024;
+            for (String sql : new String[]{"SELECT id, k, ts FROM t", "SELECT id, k, ts FROM t ORDER BY ts DESC"}) {
+                try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                    limitedEvidence(compiler, sqlExecutionContext, sql, limit, null, false);
+                }
+            }
+        });
+    }
+
+    @Test
     public void testWindowsStayWithinQueryMemoryLimit() throws Exception {
         setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 8 << 20);
         runParallel((engine, compiler, context) -> {
@@ -7303,6 +8276,31 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     FROM long_sequence(300_000)) TIMESTAMP(ts) PARTITION BY DAY
                     """, context);
             assertMatchesLegacy(compiler, context, "SELECT count(), sum(a), sum(length(v)), max(v) FROM t");
+
+            // a day of p is one row group, whose uncompressed pages take the 1.8 MiB of its values, which the batches read
+            // in place: 4 drivers that held one each would take the limit. Legacy runs without the limit, as it decodes
+            // whole row groups
+            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
+            setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_COMPRESSION_CODEC, "uncompressed");
+            engine.execute("CREATE TABLE p AS (SELECT a, v::VARCHAR v, ts FROM t) TIMESTAMP(ts) PARTITION BY DAY", context);
+            engine.execute("ALTER TABLE p CONVERT PARTITION TO PARQUET WHERE ts < '2024-02-03'", context);
+            for (String sql : new String[]{
+                    "SELECT count(), sum(a), sum(length(v)), max(v) FROM p",
+                    "SELECT count(), sum(a), max(v) FROM p WHERE a % 3 = 1 AND ts > '2024-01-02T12'",
+                    "SELECT a, v FROM p WHERE a % 50 = 1"
+            }) {
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
+                final StringSink expected = new StringSink();
+                withQueryEngine(QueryEngine.LEGACY, context, () -> TestUtils.printSql(compiler, context, sql, expected));
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 8 << 20);
+                final QueryEngine previousEngine = context.getQueryEngine();
+                context.setQueryEngine(QueryEngine.BATCH);
+                try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
+                    assertFactory(factory, context, expected.toString());
+                } finally {
+                    context.setQueryEngine(previousEngine);
+                }
+            }
         });
     }
 
@@ -7312,8 +8310,10 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
         runParallel((engine, compiler, context) -> {
             Assert.assertEquals(0, engine.getFileReadPool().getWorkerCount());
             createWideTable(engine, context, 50_000);
-            assertMatchesLegacy(compiler, context, "SELECT * FROM t WHERE a % 997 = 0");
-            assertMatchesLegacy(compiler, context, "SELECT count(), max(v), min(s) FROM t WHERE ts IN '2024-01-01T03;4h'");
+            overPartitionFormats(engine, compiler, context, "t", () -> {
+                assertMatchesLegacy(compiler, context, "SELECT * FROM t WHERE a % 997 = 0");
+                assertMatchesLegacy(compiler, context, "SELECT count(), max(v), min(s) FROM t WHERE ts IN '2024-01-01T03;4h'");
+            });
         });
     }
 
@@ -7324,19 +8324,20 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
      * Asserts that the batch engine returns {@code expected} for {@code sql}.
      */
     private static void assertBatchReturns(String sql, String expected) throws Exception {
+        final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
         sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
         try {
             final StringSink sink = new StringSink();
             printSql(sql, sink);
             TestUtils.assertEquals(expected, sink);
         } finally {
-            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+            sqlExecutionContext.setQueryEngine(previousEngine);
         }
     }
 
     private static void assertBatches(String sql, IntList expected) throws Exception {
         final StringSink legacy = new StringSink();
-        printSql(sql, legacy);
+        withQueryEngine(QueryEngine.LEGACY, () -> printSql(sql, legacy));
         final StringSink actual = new StringSink();
         TestUtils.assertEquals(sql, expected.toString(), pollBatches(sql, null, actual).toString());
         TestUtils.assertEquals(sql, legacy, actual);
@@ -7399,6 +8400,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
         try (SqlExecutionContextImpl cancellable = new SqlExecutionContextImpl(engine, 4).with(context.getSecurityContext(), null, null, -1, breaker)) {
             for (boolean isCancelled : new boolean[]{false, true}) {
                 final FileHold hold = holder.get();
+                final QueryEngine previousEngine = cancellable.getQueryEngine();
                 cancellable.setQueryEngine(QueryEngine.BATCH);
                 final TaskWait.Sink previous = TaskWait.enter(wait -> {
                 });
@@ -7445,16 +8447,17 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     released.close();
                     ff.releaseAll();
                     TaskWait.enter(previous);
-                    cancellable.setQueryEngine(QueryEngine.LEGACY);
+                    cancellable.setQueryEngine(previousEngine);
                     breaker.reset();
                 }
                 Assert.assertEquals(sql, 0, engine.getBusyReaderCount());
                 final StringSink sink = new StringSink();
+                final QueryEngine previousEngine2 = cancellable.getQueryEngine();
                 cancellable.setQueryEngine(QueryEngine.BATCH);
                 try {
                     TestUtils.printSql(compiler, cancellable, sql, sink);
                 } finally {
-                    cancellable.setQueryEngine(QueryEngine.LEGACY);
+                    cancellable.setQueryEngine(previousEngine2);
                 }
                 TestUtils.assertEquals(sql, expected, sink);
             }
@@ -7561,8 +8564,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             try {
                 for (String sql : sqls) {
                     final StringSink expected = new StringSink();
-                    context.setQueryEngine(QueryEngine.LEGACY);
-                    TestUtils.printSql(compiler, context, sql, expected);
+                    withQueryEngine(QueryEngine.LEGACY, context, () -> TestUtils.printSql(compiler, context, sql, expected));
                     for (long[] limit : limits) {
                         final boolean isOverlapExpected = limit[1] == 1;
                         setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, limit[0]);
@@ -7570,23 +8572,27 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                         isGuardFired.set(false);
                         isHolding.set(isOverlapExpected);
                         final ExchangeEvidence evidence = new ExchangeEvidence();
-                        context.setQueryEngine(QueryEngine.BATCH);
                         isTracking.set(true);
-                        try (
-                                RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory();
-                                RecordCursor cursor = factory.getCursor(context)
-                        ) {
-                            TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
-                            ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(evidence);
+                        try {
+                            withQueryEngine(QueryEngine.BATCH, context, () -> {
+                                try (
+                                        RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory();
+                                        RecordCursor cursor = factory.getCursor(context)
+                                ) {
+                                    final StringSink actual = new StringSink();
+                                    CursorPrinter.println(cursor, factory.getMetadata(), actual);
+                                    TestUtils.assertEquals(sql, sortedLines(expected), sortedLines(actual));
+                                    ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(evidence);
+                                }
+                            });
                         } finally {
                             isTracking.set(false);
-                            context.setQueryEngine(QueryEngine.LEGACY);
                         }
                         // a read of next_build ended the hold of first_build's read where the builds overlap, and the
                         // evidence counts the build that started before the one ahead of it completed
                         Assert.assertFalse(isHolding.get());
                         Assert.assertFalse(isGuardFired.get());
-                        Assert.assertEquals(sql, isOverlapExpected ? 1 : 0, evidence.getOverlappedBuilds());
+                        Assert.assertEquals(sql, isOverlapExpected ? 1 : 0, evidence.getOverlappedPreparations());
                     }
                 }
             } finally {
@@ -7596,27 +8602,28 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
     }
 
     /**
-     * Asserts that the batch engine, with explicit reads, returns what legacy returns, on two executions of one
-     * factory, whose scans read the column files explicitly, see {@link #assertMatchesLegacy(SqlCompiler, SqlExecutionContext, String, ScanRead)}.
-     */
-    /**
      * Asserts that the batch engine returns what legacy returns for {@code sql}, whose scan reads the columns of its
      * filter first, as EXPLAIN shows, in every window it serves.
      */
     private static void assertLateMatchesLegacy(SqlCompiler compiler, SqlExecutionContext context, String sql) throws Exception {
         assertMatchesLegacy(compiler, context, sql);
         final StringSink plan = new StringSink();
+        final QueryEngine previousEngine = context.getQueryEngine();
         context.setQueryEngine(QueryEngine.BATCH);
         try {
             TestUtils.printSql(compiler, context, "EXPLAIN " + sql, plan);
         } finally {
-            context.setQueryEngine(QueryEngine.LEGACY);
+            context.setQueryEngine(previousEngine);
         }
         Assert.assertTrue(plan.toString(), Chars.contains(plan, "read after filter: "));
         final ExchangeEvidence evidence = readEvidence(compiler, context, sql);
         Assert.assertEquals(sql, evidence.getDecodeWindows(), evidence.getLateWindows());
     }
 
+    /**
+     * Asserts that the batch engine, with explicit reads, returns what legacy returns, on two executions of one
+     * factory, whose scans read the column files explicitly, see {@link #assertMatchesLegacy(SqlCompiler, SqlExecutionContext, String, ScanRead)}.
+     */
     private static void assertMatchesLegacy(SqlCompiler compiler, SqlExecutionContext context, String sql) throws Exception {
         assertMatchesLegacy(compiler, context, sql, ScanRead.EXPLICIT);
     }
@@ -7629,15 +8636,16 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
     private static void assertMatchesLegacy(SqlCompiler compiler, SqlExecutionContext context, String sql, ScanRead read) throws Exception {
         final boolean isExplicitRead = read != ScanRead.MAPPED;
         final StringSink expected = new StringSink();
-        context.setQueryEngine(QueryEngine.LEGACY);
-        TestUtils.printSql(compiler, context, sql, expected);
+        withQueryEngine(QueryEngine.LEGACY, context, () -> TestUtils.printSql(compiler, context, sql, expected));
         // the header and at least one row
         final boolean hasRows = Chars.indexOf(expected, '\n') < expected.length() - 1;
+        final QueryEngine previousEngine = context.getQueryEngine();
         context.setQueryEngine(QueryEngine.BATCH);
         try {
             final StringSink plan = new StringSink();
             TestUtils.printSql(compiler, context, "EXPLAIN " + sql, plan);
-            Assert.assertEquals(plan.toString(), isExplicitRead, Chars.contains(plan, "read: io"));
+            final String expectedRead = context.getCairoEngine().getConfiguration().isBatchReadDirectIoEnabled() ? "read: direct_io" : "read: io";
+            Assert.assertEquals(plan.toString(), isExplicitRead, Chars.contains(plan, expectedRead));
             try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
                 for (int i = 0; i < 2; i++) {
                     try (RecordCursor cursor = factory.getCursor(context)) {
@@ -7655,7 +8663,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
         } catch (AssertionError e) {
             throw new AssertionError(sql, e);
         } finally {
-            context.setQueryEngine(QueryEngine.LEGACY);
+            context.setQueryEngine(previousEngine);
         }
     }
 
@@ -7669,7 +8677,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
         execute("INSERT INTO waiting VALUES (1)");
         drainWalQueue();
         final StringSink expected = new StringSink();
-        printSql(sql, expected);
+        withQueryEngine(QueryEngine.LEGACY, () -> printSql(sql, expected));
         execute("INSERT INTO waiting VALUES (1)");
         if (isHeld) {
             ff.hold();
@@ -7692,14 +8700,15 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
      */
     private static int assertPlannedWindows(String sql, @Nullable HeldReads ff, @Nullable String expectedBatches) throws Exception {
         final StringSink expected = new StringSink();
-        printSql(sql, expected);
-        TestLatchedCounterFunctionFactory.reset(null);
+        withQueryEngine(QueryEngine.LEGACY, () -> printSql(sql, expected));
+        TestLatchedCounterFunctionFactory.reset(TestLatchedCounterFunctionFactory.Callback.READ_AHEAD);
         final AtomicReference<TaskWait> registered = new AtomicReference<>();
         final StringSink actual = new StringSink();
         final ExchangeEvidence evidence = new ExchangeEvidence();
         final IntList batches = new IntList();
         boolean isReadHeld = false;
         int waits = 0;
+        final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
         sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
         if (ff != null) {
             ff.hold();
@@ -7745,7 +8754,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             }
             ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(evidence);
         } finally {
-            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+            sqlExecutionContext.setQueryEngine(previousEngine);
         }
         Assert.assertEquals(sql, ff != null, waits > 0);
         TestUtils.assertEquals(sql, expected, actual);
@@ -7782,9 +8791,14 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
      * {@link #pollWaits} lists them, shows, as its reads were held until a poll waited for one.
      */
     private static void assertReadWaited(String sql, IntList waits) throws Exception {
-        if (explain(sql).contains("read: io")) {
+        final String expectedRead = configuration.isBatchReadDirectIoEnabled() ? "read: direct_io" : "read: io";
+        if (explain(sql).contains(expectedRead)) {
             Assert.assertTrue(sql + " " + waits, countWaits(waits, READ_WAIT) > 0);
         }
+    }
+
+    private String expectedReadDetail() {
+        return isDirect ? "read: direct_io" : "read: io";
     }
 
     /**
@@ -7796,6 +8810,73 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             Assert.assertEquals(expected++, cursor.getRecord().getLong(0));
         }
         Assert.assertEquals(last + 1, expected);
+    }
+
+    /**
+     * Asserts that a query whose read {@code ff} holds credits a tracker that cannot outlive its owner with the memory of
+     * the read as it closes.
+     */
+    private static void assertTrackerCreditedAtTheHandOff(HeldRead ff) throws Exception {
+        assertMemoryLeak(ff, () -> TestUtils.execute(newPool(), (engine, compiler, context) -> {
+            engine.execute("CREATE TABLE waited AS (SELECT x, (x % 10)::INT k, x::TIMESTAMP ts FROM long_sequence(10_000)) TIMESTAMP(ts) PARTITION BY DAY", context);
+            if (ff.file.endsWith(".parquet")) {
+                engine.execute("INSERT INTO waited VALUES (0, 0, '1970-01-02')", context);
+                engine.execute("ALTER TABLE waited CONVERT PARTITION TO PARQUET LIST '1970-01-01'", context);
+            }
+            final String sql = "SELECT sum(x) FROM waited WHERE k = 3";
+            // a tracker of another workload, which the query keeps, and which cannot outlive its owner
+            try (UnretainedTracker tracker = new UnretainedTracker()) {
+                context.setMemoryTracker(tracker);
+                final QueryEngine previousEngine = context.getQueryEngine();
+                context.setQueryEngine(QueryEngine.BATCH);
+                final ReleasedWindows released = new ReleasedWindows(engine);
+                try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
+                    // x = 10 * i + 3 for i in [0, 1_000)
+                    Assert.assertEquals(4_998_000, sumRows(factory.getCursor(context)));
+                    Assert.assertEquals(0, tracker.getUsed());
+                    final long idle = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_TABLE_READER);
+                    ff.hold();
+                    final TaskWait.Sink previous = TaskWait.enter(wait -> {
+                    });
+                    try {
+                        final RecordCursor cursor = factory.getCursor(context);
+                        try {
+                            final ResultBatch result = Objects.requireNonNull(ResultBatch.of(cursor));
+                            Assert.assertEquals(ResultBatch.Status.PENDING, result.poll());
+                            ff.awaitEntered();
+                            Assert.assertTrue("used " + tracker.getUsed(), tracker.getUsed() >= ff.heldSize);
+                        } catch (Throwable th) {
+                            ff.release();
+                            Misc.free(cursor);
+                            throw th;
+                        }
+                        cursor.close();
+                    } finally {
+                        TaskWait.enter(previous);
+                    }
+                    // the hand-off credited the tracker with the payload window and its rows, which the read still holds
+                    Assert.assertTrue(released.isInFlight());
+                    Assert.assertEquals(0, tracker.getUsed());
+                    final long held = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_TABLE_READER);
+                    Assert.assertTrue("held " + (held - idle), held - idle >= ff.heldSize);
+                    ff.release();
+                    released.awaitSettled();
+                    // the read freed them without the tracker
+                    Assert.assertEquals(idle, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_TABLE_READER));
+                    Assert.assertEquals(0, tracker.getUsed());
+                    Assert.assertEquals(4_998_000, sumRows(factory.getCursor(context)));
+                    Assert.assertEquals(0, tracker.getUsed());
+                } finally {
+                    released.close();
+                    ff.release();
+                    context.setQueryEngine(previousEngine);
+                    context.setMemoryTracker(null);
+                }
+            }
+            Assert.assertEquals(0, engine.getBusyReaderCount());
+            engine.execute("DROP TABLE waited", context);
+            Assert.assertFalse(ff.isGuardFired());
+        }, configuration, LOG));
     }
 
     /**
@@ -7878,6 +8959,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
      * execution.
      */
     private static ExchangeEvidence batchEvidence(SqlCompiler compiler, String sql, CharSequence expected) throws Exception {
+        final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
         sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
         try (
                 RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory();
@@ -7888,7 +8970,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(evidence);
             return evidence;
         } finally {
-            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+            sqlExecutionContext.setQueryEngine(previousEngine);
         }
     }
 
@@ -8008,6 +9090,26 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
         drainWalQueue();
     }
 
+    /**
+     * Creates table {@code p} of three days of 4_000 rows, whose first two are Parquet, in row groups of 1_000 rows and pages
+     * of few values. Its symbol is 'rare' in 100 rows in a row of the first day alone.
+     */
+    private static void createParquetTable(CairoEngine engine, SqlExecutionContext context) throws Exception {
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 1_000);
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_DATA_PAGE_SIZE, 1_024);
+        engine.execute("""
+                CREATE TABLE p AS (SELECT
+                    x,
+                    (x * 7_919 % 10_007)::INT i,
+                    (CASE WHEN x > 2_100 AND x <= 2_200 THEN 'rare' ELSE 'k' || (x % 4) END)::SYMBOL k,
+                    x / 4.0 d,
+                    CASE WHEN x % 11 = 0 THEN NULL ELSE rpad('v' || x, 60 + (x % 50)::INT, 'v') END v,
+                    's' || x s,
+                    ((x - 1) * 21_600_000)::TIMESTAMP ts
+                FROM long_sequence(12_000)) TIMESTAMP(ts) PARTITION BY DAY""", context);
+        engine.execute("ALTER TABLE p CONVERT PARTITION TO PARQUET LIST '1970-01-01', '1970-01-02'", context);
+    }
+
     private static void createWideTable(CairoEngine engine, SqlExecutionContext context, int rows) throws Exception {
         engine.execute("CREATE TABLE t AS (SELECT x a, (x % 13)::INT k, CASE WHEN x % 10 = 0 THEN NULL WHEN x % 3 = 0 THEN 'v' || x "
                 + "ELSE 'a longer value that lives in the data file ' || x END v, CASE WHEN x % 8 = 0 THEN NULL ELSE 's' || x END s, "
@@ -8042,13 +9144,14 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
      * The batch plan of {@code sql} as EXPLAIN shows it.
      */
     private static String explain(String sql) throws Exception {
+        final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
         sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
         try (SqlCompiler compiler = engine.getSqlCompiler()) {
             final StringSink plan = new StringSink();
             TestUtils.printSql(compiler, sqlExecutionContext, "EXPLAIN " + sql, plan);
             return plan.toString();
         } finally {
-            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+            sqlExecutionContext.setQueryEngine(previousEngine);
         }
     }
 
@@ -8092,6 +9195,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
     private static ExchangeEvidence injectedRows(String sql, AtomicLong injected, StringSink rows) throws Exception {
         final IdentityHashMap<Object, IntHashSet> paused = new IdentityHashMap<>();
         final ConcurrentLinkedQueue<Runnable> wakes = new ConcurrentLinkedQueue<>();
+        final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
         sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
         engine.getBatchTestHooks().setPendingInjection((pipeline, sink, stage) -> {
             synchronized (paused) {
@@ -8124,8 +9228,16 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             return evidence;
         } finally {
             engine.getBatchTestHooks().setPendingInjection(null);
-            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+            sqlExecutionContext.setQueryEngine(previousEngine);
         }
+    }
+
+    /**
+     * Has the Parquet files of the test store their values as they are, as wide as in the column files, so that consumers keep
+     * them by locator where they do over column files, see IoRetainedRows.LOCATED_MIN_WIDTH.
+     */
+    private static void keepFileValuesWide() {
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_COMPRESSION_CODEC, "uncompressed");
     }
 
     /**
@@ -8136,23 +9248,26 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
     }
 
     /**
+     * The rows legacy returns for {@code sql}.
+     */
+    private static long legacyRowCount(SqlCompiler compiler, SqlExecutionContext context, String sql) throws Exception {
+        final long[] rows = new long[1];
+        withQueryEngine(QueryEngine.LEGACY, context, () -> {
+            try (
+                    RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory();
+                    RecordCursor cursor = factory.getCursor(context)
+            ) {
+                rows[0] = countRows(cursor);
+            }
+        });
+        return rows[0];
+    }
+
+    /**
      * The fewest bytes the test thread allocated to run {@code factory} to its row in one of a few executions, which
      * each read {@code windows} windows of the table of {@link #testWindowsBeyondTheWindowBudgetAllocateNoObjects}
      * into memory of their own.
      */
-    /**
-     * The rows legacy returns for {@code sql}.
-     */
-    private static long legacyRowCount(SqlCompiler compiler, SqlExecutionContext context, String sql) throws Exception {
-        context.setQueryEngine(QueryEngine.LEGACY);
-        try (
-                RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory();
-                RecordCursor cursor = factory.getCursor(context)
-        ) {
-            return countRows(cursor);
-        }
-    }
-
     private static long leastAllocatedBytes(com.sun.management.ThreadMXBean bean, RecordCursorFactory factory, int windows) throws Exception {
         long least = Long.MAX_VALUE;
         for (int i = 0; i < 4; i++) {
@@ -8180,6 +9295,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
     private static ExchangeEvidence limitedEvidence(SqlCompiler compiler, SqlExecutionContext context, String sql, long limit,
                                                     @Nullable IntList batches, boolean isUnordered) throws Exception {
         final StringSink expected = new StringSink();
+        final QueryEngine previousEngine = context.getQueryEngine();
         context.setQueryEngine(QueryEngine.LEGACY);
         TestUtils.printSql(compiler, context, sql, expected);
         setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, limit);
@@ -8215,7 +9331,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             return evidence;
         } finally {
             setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
-            context.setQueryEngine(QueryEngine.LEGACY);
+            context.setQueryEngine(previousEngine);
         }
     }
 
@@ -8230,6 +9346,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
      */
     private static IntList pollBatches(String sql, @Nullable ReadGate gate, StringSink rows) throws Exception {
         final IntList batches = new IntList();
+        final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
         sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
         final AtomicReference<TaskWait> registered = new AtomicReference<>();
         final TaskWait.Sink previous = TaskWait.enter(registered::set);
@@ -8265,7 +9382,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                 gate.open();
             }
             TaskWait.enter(previous);
-            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+            sqlExecutionContext.setQueryEngine(previousEngine);
         }
         return batches;
     }
@@ -8297,6 +9414,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
         try {
             rows.clear();
             setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, limit);
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             final TaskWait.Sink previous = TaskWait.enter(wait -> {
             });
@@ -8336,7 +9454,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                 return e;
             } finally {
                 TaskWait.enter(previous);
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                sqlExecutionContext.setQueryEngine(previousEngine);
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
             }
         } finally {
@@ -8452,6 +9570,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
      */
     private static ExchangeEvidence readEvidence(SqlCompiler compiler, SqlExecutionContext context, String sql) throws Exception {
         final StringSink expected = new StringSink();
+        final QueryEngine previousEngine = context.getQueryEngine();
         context.setQueryEngine(QueryEngine.LEGACY);
         TestUtils.printSql(compiler, context, sql, expected);
         context.setQueryEngine(QueryEngine.BATCH);
@@ -8466,12 +9585,42 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
         } catch (AssertionError e) {
             throw new AssertionError(sql, e);
         } finally {
-            context.setQueryEngine(QueryEngine.LEGACY);
+            context.setQueryEngine(previousEngine);
+        }
+    }
+
+    /**
+     * Runs {@code shapes} over {@code table} as it is, again with every second of its partitions converted to Parquet, and
+     * again with every one but the last, which a table without WAL keeps native. The files have row groups of 500 rows, in
+     * pages of few values.
+     */
+    private static void overPartitionFormats(CairoEngine engine, SqlCompiler compiler, SqlExecutionContext context, String table,
+                                             TestUtils.LeakProneCode shapes) throws Exception {
+        shapes.run();
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 500);
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_DATA_PAGE_SIZE, 1_024);
+        final StringSink names = new StringSink();
+        TestUtils.printSql(compiler, context, "SELECT name FROM table_partitions('" + table + "')", names);
+        // the names follow a header
+        final String[] partitions = names.toString().split("\n");
+        Assert.assertTrue("partitions: " + names, partitions.length > 2);
+        for (int step = 2; step > 0; step--) {
+            final StringSink converted = new StringSink();
+            for (int i = 1; i < partitions.length - 1; i += step) {
+                converted.put(i > 1 ? ", '" : "'").put(partitions[i]).put('\'');
+            }
+            engine.execute("ALTER TABLE " + table + " CONVERT PARTITION TO PARQUET LIST " + converted, context);
+            shapes.run();
         }
     }
 
     private static void runParallel(CustomisableRunnable runnable) throws Exception {
-        assertMemoryLeak(() -> TestUtils.execute(newPool(), runnable, configuration, LOG));
+        assertMemoryLeak(() -> TestUtils.execute(
+                newPool(),
+                (engine, compiler, context) -> withQueryEngine(QueryEngine.LEGACY, context, () -> runnable.run(engine, compiler, context)),
+                configuration,
+                LOG
+        ));
     }
 
     /**
@@ -8494,6 +9643,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             context.changePageFrameSizes(5_000, 1_000_000);
             final String sql = "SELECT sum(a), max(v) FROM failing WHERE ts > '1970-01-01T00:00:01'";
             try {
+                final QueryEngine previousEngine = context.getQueryEngine();
                 context.setQueryEngine(QueryEngine.BATCH);
                 try {
                     TestUtils.printSql(compiler, context, sql, new StringSink());
@@ -8501,7 +9651,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                 } catch (CairoException e) {
                     TestUtils.assertContains(e.getFlyweightMessage(), "could not read column file [table=failing, " + message);
                 } finally {
-                    context.setQueryEngine(QueryEngine.LEGACY);
+                    context.setQueryEngine(previousEngine);
                 }
                 assertMatchesLegacy(compiler, context, sql);
             } finally {
@@ -8527,11 +9677,77 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                 .assertReads(evidence, bounds.length - 1, carriedBlocks);
     }
 
+    /**
+     * Asserts that {@code sql} over a table of two days, whose first is Parquet when {@code ff} holds a read of its file, lets
+     * go of everything when it closes or is cancelled while the read is in flight.
+     */
+    private void assertCloseOrCancelWhileReadIsInFlight(HeldRead ff, String sql) throws Exception {
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_COMPRESSION_CODEC, "uncompressed");
+        assertMemoryLeak(ff, () -> TestUtils.execute(newPool(), (engine, compiler, context) -> {
+            // two days of rows
+            engine.execute("CREATE TABLE waited AS (SELECT x * 7_919 % 10_007 r, x, rpad(x::VARCHAR, 300, 'v')::VARCHAR v, (x * 17_000_000)::TIMESTAMP ts"
+                    + " FROM long_sequence(10_000)) TIMESTAMP(ts) PARTITION BY DAY", context);
+            if (ff.file.endsWith(".parquet")) {
+                engine.execute("ALTER TABLE waited CONVERT PARTITION TO PARQUET LIST '1970-01-01'", context);
+            }
+            final AtomicBooleanCircuitBreaker breaker = new AtomicBooleanCircuitBreaker(engine);
+            try (SqlExecutionContextImpl cancellable = new SqlExecutionContextImpl(engine, 4).with(context.getSecurityContext(), null, null, -1, breaker)) {
+                for (boolean isCancelled : new boolean[]{false, true}) {
+                    ff.hold();
+                    final QueryEngine previousEngine = cancellable.getQueryEngine();
+                    cancellable.setQueryEngine(QueryEngine.BATCH);
+                    final TaskWait.Sink previous = TaskWait.enter(wait -> {
+                    });
+                    final ReleasedWindows released = new ReleasedWindows(engine);
+                    try (RecordCursorFactory factory = compiler.compile(sql, cancellable).getRecordCursorFactory()) {
+                        final RecordCursor cursor = factory.getCursor(cancellable);
+                        final MemoryTracker tracker = cancellable.getMemoryTracker();
+                        try {
+                            final ResultBatch result = Objects.requireNonNull(ResultBatch.of(cursor));
+                            // the reads that the facade does not hold may complete first
+                            while (!ff.isEntered()) {
+                                Assert.assertEquals(ResultBatch.Status.PENDING, result.poll());
+                            }
+                            Assert.assertEquals(ResultBatch.Status.PENDING, result.poll());
+                            if (isCancelled) {
+                                // the cancellation wakes the driver that waits for the read, and the query fails with it
+                                breaker.cancel();
+                                ResultBatch.Status status;
+                                do {
+                                    status = result.poll();
+                                } while (status == ResultBatch.Status.PENDING);
+                                Assert.assertEquals(ResultBatch.Status.FAILED, status);
+                                Assert.assertTrue(result.getFailure() instanceof CairoException e && e.isCancellation());
+                            }
+                        } catch (Throwable th) {
+                            ff.release();
+                            Misc.free(cursor);
+                            throw th;
+                        }
+                        // the read still fills the window of a driver, which it frees as it completes, after the close
+                        closeWhileReadIsHeld(cursor, ff, released, tracker);
+                    } finally {
+                        released.close();
+                        ff.release();
+                        TaskWait.enter(previous);
+                        cancellable.setQueryEngine(previousEngine);
+                        breaker.reset();
+                    }
+                    Assert.assertEquals(0, engine.getBusyReaderCount());
+                    Assert.assertEquals(0, engine.getTimerShards().size());
+                    assertMatchesLegacy(compiler, cancellable, sql);
+                }
+            }
+            Assert.assertFalse(ff.isGuardFired());
+        }, configuration, LOG));
+    }
+
     private void assertFailureThenRecovery(FilesFacade ff, String message) throws Exception {
         assertMemoryLeak(ff, () -> TestUtils.execute(newPool(), (engine, compiler, context) -> {
             engine.execute("CREATE TABLE failing (ts TIMESTAMP, a LONG, v VARCHAR) TIMESTAMP(ts) PARTITION BY DAY", context);
             engine.execute("INSERT INTO failing SELECT (x * 60_000_000)::TIMESTAMP, x, 'a value long enough for the data file ' || x "
                     + "FROM long_sequence(1_000)", context);
+            final QueryEngine previousEngine = context.getQueryEngine();
             context.setQueryEngine(QueryEngine.BATCH);
             try {
                 try {
@@ -8544,7 +9760,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                 TestUtils.printSql(compiler, context, "SELECT sum(a), max(v) FROM failing", sink);
                 TestUtils.assertEquals("sum\tmax\n500500\ta value long enough for the data file 999\n", sink);
             } finally {
-                context.setQueryEngine(QueryEngine.LEGACY);
+                context.setQueryEngine(previousEngine);
             }
         }, configuration, LOG));
     }
@@ -8582,6 +9798,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             // values of 20 bytes, which the data file holds: row r takes [r * 20, (r + 1) * 20) of it
             engine.execute("INSERT INTO failing SELECT (x * 60_000_000)::TIMESTAMP, x::INT, x, rpad(x::VARCHAR, 20, '.') FROM long_sequence(1_000)", context);
             final String sql = "SELECT k, l, v FROM failing WHERE k = 401";
+            final QueryEngine previousEngine = context.getQueryEngine();
             context.setQueryEngine(QueryEngine.BATCH);
             try {
                 try {
@@ -8594,7 +9811,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                 TestUtils.printSql(compiler, context, sql, sink);
                 TestUtils.assertEquals("k\tl\tv\n401\t401\t401.................\n", sink);
             } finally {
-                context.setQueryEngine(QueryEngine.LEGACY);
+                context.setQueryEngine(previousEngine);
             }
             engine.execute("DROP TABLE failing", context);
         }, configuration, LOG));
@@ -8784,7 +10001,8 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
         }
 
         private long track(long fd, LPSZ name) {
-            if (Utf8s.containsAscii(name, Files.SEPARATOR + "t~") && (Utf8s.endsWithAscii(name, ".d") || Utf8s.endsWithAscii(name, ".i"))) {
+            if (Utf8s.containsAscii(name, Files.SEPARATOR + "t~")
+                    && (Utf8s.endsWithAscii(name, ".d") || Utf8s.endsWithAscii(name, ".i") || Utf8s.endsWithAscii(name, ".parquet"))) {
                 fds.add(fd);
             }
             return fd;
@@ -8815,94 +10033,6 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
          * Watches {@code fd}, which file {@code name} opened as, and returns it.
          */
         abstract long track(long fd, LPSZ name);
-    }
-
-    /**
-     * A files facade that holds the first read of each thread from file {@code file} of table {@code table} that a
-     * read-back opens, as {@link ReadBackFiles} tells it, until {@code parties} threads read it at once; a guard ends the
-     * hold after 60 seconds, so a test whose reads never meet fails rather than hangs.
-     */
-    private static final class ConcurrentReadBacks extends TestFilesFacadeImpl {
-        private final AtomicInteger arrivals = new AtomicInteger();
-        private final CyclicBarrier barrier;
-        private final Set<Long> fds = ConcurrentHashMap.newKeySet();
-        private final String file;
-        private final ConcurrentHashMap<String, AtomicInteger> opens = new ConcurrentHashMap<>();
-        private final int parties;
-        private final String table;
-        private final Set<Thread> threads = ConcurrentHashMap.newKeySet();
-        private volatile boolean isArmed;
-        private volatile boolean isGuardFired;
-        private volatile boolean isMet;
-
-        private ConcurrentReadBacks(String table, String file, int parties) {
-            this.table = table;
-            this.file = file;
-            this.parties = parties;
-            this.barrier = new CyclicBarrier(parties, () -> isMet = true);
-        }
-
-        @Override
-        public boolean close(long fd) {
-            fds.remove(fd);
-            return super.close(fd);
-        }
-
-        @Override
-        public long openRODirect(LPSZ name) {
-            return track(super.openRODirect(name), name);
-        }
-
-        @Override
-        public long openRONoCache(LPSZ name) {
-            return track(super.openRONoCache(name), name);
-        }
-
-        @Override
-        public long read(long fd, long buf, long size, long offset) {
-            if (isArmed && fds.contains(fd) && threads.add(Thread.currentThread()) && arrivals.incrementAndGet() <= parties) {
-                try {
-                    barrier.await(60, TimeUnit.SECONDS);
-                } catch (InterruptedException e) {
-                    isGuardFired = true;
-                    Thread.currentThread().interrupt();
-                } catch (BrokenBarrierException | TimeoutException e) {
-                    isGuardFired = true;
-                }
-            }
-            return super.read(fd, buf, size, offset);
-        }
-
-        /**
-         * Holds the first read-back read of each thread from now on, until {@code parties} threads read.
-         */
-        private void arm() {
-            barrier.reset();
-            threads.clear();
-            arrivals.set(0);
-            isMet = false;
-            isGuardFired = false;
-            isArmed = true;
-        }
-
-        private boolean isGuardFired() {
-            return isGuardFired;
-        }
-
-        /**
-         * Whether {@code parties} threads read at once.
-         */
-        private boolean isMet() {
-            return isMet;
-        }
-
-        private long track(long fd, LPSZ name) {
-            if (fd > -1 && Utf8s.containsAscii(name, table) && Utf8s.endsWithAscii(name, file)
-                    && opens.computeIfAbsent(Utf8s.stringFromUtf8Bytes(name), path -> new AtomicInteger()).incrementAndGet() > 1) {
-                fds.add(fd);
-            }
-            return fd;
-        }
     }
 
     private final class FileRanges {
@@ -9431,6 +10561,99 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
     }
 
     /**
+     * A files facade that records the reads of the files of the Parquet partitions of a table.
+     */
+    private static final class ParquetReads extends ColumnOpens {
+        // the end of the last bytes of each file that a read has ever returned
+        private final Map<String, Long> ends = new ConcurrentHashMap<>();
+        private final Map<Long, String> fileOfFd = new ConcurrentHashMap<>();
+        // the ranges read of each file, two numbers each
+        private final Map<String, ConcurrentLinkedQueue<long[]>> reads = new ConcurrentHashMap<>();
+        private final String table;
+
+        private ParquetReads(String table) {
+            this.table = table;
+        }
+
+        @Override
+        public boolean close(long fd) {
+            fileOfFd.remove(fd);
+            return super.close(fd);
+        }
+
+        @Override
+        public long read(long fd, long buf, long size, long offset) {
+            final String file = fileOfFd.get(fd);
+            final long bytes = super.read(fd, buf, size, offset);
+            if (file != null) {
+                reads.computeIfAbsent(file, ignore -> new ConcurrentLinkedQueue<>()).add(new long[]{offset, offset + bytes});
+                ends.merge(file, offset + bytes, Math::max);
+            }
+            return bytes;
+        }
+
+        /**
+         * Asserts that no byte of a file was read twice since {@link #reset()}, and returns the bytes read. Direct IO reads
+         * whole blocks, so chunks that meet within one both read it when different readers read them: two drivers their row
+         * groups, or a scan and the read-back of the columns it left. A file of four row groups has at most three such
+         * blocks of the first kind and, where one column a scan reads lies before one it leaves, four of the second. With
+         * {@code isReadBack} a read of the one may also span what the other reads between two of its own ranges, where that
+         * takes at most a tenth of it, see {@link io.questdb.cairo.read.ExtentPlan}: another read costs more. The blocks at
+         * the ends of the other read come on top.
+         */
+        private long assertReadOnce(String message, boolean isDirect, boolean isReadBack) {
+            long bytes = 0;
+            for (Map.Entry<String, ConcurrentLinkedQueue<long[]>> entry : reads.entrySet()) {
+                final long[][] ranges = entry.getValue().toArray(new long[0][]);
+                Arrays.sort(ranges, (a, b) -> Long.compare(a[0], b[0]));
+                final long edgeBytes = isDirect ? 2 * Files.DIRECT_IO_ALIGNMENT : 0;
+                int sharedBlocks = 0;
+                // the read before that reaches furthest
+                long[] last = {0, 0};
+                for (long[] range : ranges) {
+                    final long shared = Math.min(last[1], range[1]) - range[0];
+                    final boolean isSpanned = isReadBack && 10 * (shared - edgeBytes) <= Math.max(last[1] - last[0], range[1] - range[0]);
+                    if (shared > 0 && !isSpanned && (!isDirect || shared > Files.DIRECT_IO_ALIGNMENT || ++sharedBlocks > 7)) {
+                        Assert.fail(message + ": read " + Arrays.toString(last) + " and " + Arrays.toString(range) + " of " + entry.getKey());
+                    }
+                    bytes += range[1] - range[0];
+                    last = range[1] > last[1] ? range : last;
+                }
+            }
+            return bytes;
+        }
+
+        /**
+         * The bytes between the magic number of each file and the end of the last read of it, which lies before the footer,
+         * whose length precedes the magic number at the end, or within {@code blockBytes} of it.
+         */
+        private long getChunkBytes(long blockBytes) throws IOException {
+            long bytes = 0;
+            for (Map.Entry<String, Long> entry : ends.entrySet()) {
+                try (RandomAccessFile opened = new RandomAccessFile(entry.getKey(), "r")) {
+                    opened.seek(opened.length() - 2 * Integer.BYTES);
+                    final long footerLo = opened.length() - 2 * Integer.BYTES - Integer.reverseBytes(opened.readInt());
+                    Assert.assertTrue(entry + ", footer at " + footerLo, entry.getValue() <= footerLo + blockBytes);
+                }
+                bytes += entry.getValue() - Integer.BYTES;
+            }
+            return bytes;
+        }
+
+        private void reset() {
+            reads.clear();
+        }
+
+        @Override
+        long track(long fd, LPSZ name) {
+            if (Utf8s.containsAscii(name, table) && Utf8s.endsWithAscii(name, "data.parquet")) {
+                fileOfFd.put(fd, Utf8s.stringFromUtf8Bytes(name));
+            }
+            return fd;
+        }
+    }
+
+    /**
      * Fails or holds the opens of a file of a table by the read-back of rows kept by locator, and the reads of the
      * descriptors those opens return. The scan opens the files of a partition before it reads any of them, and opens
      * none of a column its consumer reads back, and the read-back opens the files of the located columns of a partition
@@ -9829,7 +11052,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
      * Counts the windows of the queries of an engine that a release handed to their reads in flight, and those whose
      * reads then settled and freed them, see {@link FileReadPool#setReleaseObserver}, from its creation to its close.
      */
-    private static final class ReleasedWindows implements ColumnWindow.ReleaseObserver, QuietCloseable {
+    private static final class ReleasedWindows implements FileWindow.ReleaseObserver, QuietCloseable {
         private final FileReadPool pool;
         private int handOffs;
         private int settles;
@@ -9845,12 +11068,12 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
         }
 
         @Override
-        public synchronized void onHandOff(ColumnWindow window) {
+        public synchronized void onHandOff(FileWindow window) {
             handOffs++;
         }
 
         @Override
-        public synchronized void onSettled(ColumnWindow window) {
+        public synchronized void onSettled(FileWindow window) {
             settles++;
             notifyAll();
         }

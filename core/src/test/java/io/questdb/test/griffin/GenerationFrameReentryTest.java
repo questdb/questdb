@@ -49,6 +49,34 @@ public class GenerationFrameReentryTest extends AbstractCairoTest {
             assertQuery("SELECT ts, sym, f, s, c FROM (SELECT ts, sym, first(v) f, sum(CASE WHEN v * 10 > " + KEYED_SUBQUERY + " THEN v ELSE 0.0 END) s, count() c"
                     + " FROM t SAMPLE BY 1h ALIGN TO FIRST OBSERVATION) ORDER BY ts, sym")
                     .timestamp("ts")
+                    .withBatchPlan("""
+                            -------------------------------------------------
+                            | Id | Operation              | Table | Workers |
+                            -------------------------------------------------
+                            |  0 | Sort                   |       |       1 |
+                            |  1 | └─Sample By            |       |       1 |
+                            |  2 |   ├─Table Scan         | t     |       1 |
+                            |  3 |   └─Subquery #1        |       |       1 |
+                            |  4 |     └─Top K            |       |       1 |
+                            |  5 |       └─Group By       |       |       1 |
+                            |  6 |         └─Union All    |       |       1 |
+                            |  7 |           ├─Table Scan | r     |       1 |
+                            |  8 |           └─Table Scan | r     |       1 |
+                            -------------------------------------------------
+
+                              0 - keys: [ts, sym]
+                              1 - stride: 1h
+                                  keys: [ts, sym]
+                                  values: [first(v) AS f, sum(case(v * 10 > (subquery #1), v, 0.0)) AS s, count() AS c]
+                                  align: first observation
+                              4 - keys: [w]
+                                  limit: 1
+                              5 - keys: [w]
+                                  values: []
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .withPlanContaining("Sample By")
                     .returns("""
                             ts\tsym\tf\ts\tc
@@ -70,6 +98,35 @@ public class GenerationFrameReentryTest extends AbstractCairoTest {
                     + " RANGE BETWEEN 1 minute PRECEDING AND 1 minute FOLLOWING EXCLUDE PREVAILING ORDER BY t.ts")
                     .timestamp("ts")
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            --------------------------------------------------
+                            | Id | Operation              | Table  | Workers |
+                            --------------------------------------------------
+                            |  0 | Projection             |        |       1 |
+                            |* 1 | └─Window Join          |        |       1 |
+                            |  2 |   ├─Table Scan         | trades |       1 |
+                            |  3 |   ├─Table Scan         | prices |       1 |
+                            |  4 |   └─Subquery #1        |        |       1 |
+                            |  5 |     └─Top K            |        |       1 |
+                            |  6 |       └─Group By       |        |       1 |
+                            |  7 |         └─Union All    |        |       1 |
+                            |  8 |           ├─Table Scan | r      |       1 |
+                            |  9 |           └─Table Scan | r      |       1 |
+                            --------------------------------------------------
+
+                              0 - columns: [sym, ts, s, w, c]
+                              1 - range: between 1m preceding and 1m following
+                                  prevailing: exclude
+                                  condition: sym = sym
+                                  values: [sum(price) AS s, sum(case(price - price > (subquery #1), price, 0.0)) AS w, count() AS c]
+                              5 - keys: [w]
+                                  limit: 1
+                              6 - keys: [w]
+                                  values: []
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .withPlanContaining("Window")
                     .returns("""
                             sym\tts\ts\tw\tc

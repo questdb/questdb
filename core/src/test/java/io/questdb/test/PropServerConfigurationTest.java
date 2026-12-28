@@ -3448,6 +3448,8 @@ public class PropServerConfigurationTest {
         Assert.assertTrue(new DefaultCairoConfiguration(root).isBatchReadLateMaterializationEnabled());
         Assert.assertEquals(16, cairo.getBatchReadLocatorOpenPartitions());
         Assert.assertEquals(16, new DefaultCairoConfiguration(root).getBatchReadLocatorOpenPartitions());
+        Assert.assertEquals(65_536, cairo.getParquetPageIndexMinSliceRows());
+        Assert.assertEquals(65_536, new DefaultCairoConfiguration(root).getParquetPageIndexMinSliceRows());
         Assert.assertEquals(4, cairo.getBatchReadWorkerCount());
 
         properties.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE.getPropertyPath(), "IO");
@@ -3455,6 +3457,7 @@ public class PropServerConfigurationTest {
         properties.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_LATE_GAP_BYTES.getPropertyPath(), "64k");
         properties.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_LATE_MATERIALIZATION_ENABLED.getPropertyPath(), "false");
         properties.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_LOCATOR_OPEN_PARTITIONS.getPropertyPath(), "1");
+        properties.setProperty(PropertyKey.CAIRO_PARQUET_PAGE_INDEX_MIN_SLICE_ROWS.getPropertyPath(), "4096");
         properties.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_WORKER_COUNT.getPropertyPath(), "0");
         cairo = newPropServerConfiguration(properties).getCairoConfiguration();
         Assert.assertEquals(ColumnReadMode.IO, cairo.getBatchReadMode());
@@ -3462,7 +3465,19 @@ public class PropServerConfigurationTest {
         Assert.assertEquals(65_536, cairo.getBatchReadLateGapBytes());
         Assert.assertFalse(cairo.isBatchReadLateMaterializationEnabled());
         Assert.assertEquals(1, cairo.getBatchReadLocatorOpenPartitions());
+        Assert.assertEquals(4_096, cairo.getParquetPageIndexMinSliceRows());
         Assert.assertEquals(0, cairo.getBatchReadWorkerCount());
+
+        for (String value : new String[]{"0", "-1", "many"}) {
+            properties.setProperty(PropertyKey.CAIRO_PARQUET_PAGE_INDEX_MIN_SLICE_ROWS.getPropertyPath(), value);
+            try {
+                newPropServerConfiguration(properties);
+                Assert.fail("expected an invalid parquet page index min slice rows: " + value);
+            } catch (ServerConfigurationException e) {
+                TestUtils.assertContains(e.getMessage(), "invalid configuration value [key=cairo.parquet.page.index.min.slice.rows, value=" + value + ']');
+            }
+        }
+        properties.setProperty(PropertyKey.CAIRO_PARQUET_PAGE_INDEX_MIN_SLICE_ROWS.getPropertyPath(), "65536");
 
         properties.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_LATE_GAP_BYTES.getPropertyPath(), "0");
         Assert.assertEquals(0, newPropServerConfiguration(properties).getCairoConfiguration().getBatchReadLateGapBytes());

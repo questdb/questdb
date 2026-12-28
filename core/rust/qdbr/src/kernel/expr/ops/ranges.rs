@@ -1,0 +1,1081 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+
+//! Comparisons of a column with a value that every row shares: a constant, a bind
+//! variable, or a value an execution computes once.
+//!
+//! The values that pass one are a range of the column's type, or all outside of it.
+//! A batch finds the range first, by the rule of the general comparison, and then
+//! tests its rows against the ends: with one or two instructions, and in the type
+//! the column stores, while the general kernels convert each value to the type of the
+//! comparison, and test it for NULL and doubles for their tolerance.
+
+use crate::allocator::AcVec;
+use crate::kernel::error::KernelResult;
+use crate::kernel::expr::ops::arith::DOUBLE_TOLERANCE;
+use crate::kernel::expr::ops::kernels::{
+    map1_by_width, run_map1, run_map1_n, run_wide1_n, splat, Lane, LANES, V,
+};
+use crate::kernel::expr::program::{flags, Context, RawInstr};
+use crate::kernel::expr::registry::{Args, Conversion, Cx, Kernel, KernelFn, Scope};
+use crate::kernel::expr::types::{tag, SqlType};
+use crate::kernel::expr::vector::{Value, Vector};
+use std::cmp::Ordering;
+use std::simd::cmp::{SimdPartialEq, SimdPartialOrd};
+use std::simd::num::SimdFloat;
+use std::simd::Mask;
+
+/// What a comparison asks of a value of the column, on whichever side it stands.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum Test {
+    Equal,
+    NotEqual,
+    Less,
+    AtMost,
+    Greater,
+    AtLeast,
+}
+
+impl Test {
+    /// That of `a < b` when `is_less`, and else of `a = b`, or of the complement of
+    /// either, where `column` tells which of the two is the column.
+    pub fn of(is_less: bool, is_negated: bool, column: usize) -> Self {
+        match (is_less, is_negated) {
+            (false, false) => Self::Equal,
+            (false, true) => Self::NotEqual,
+            (true, false) if column == 0 => Self::Less,
+            (true, false) => Self::Greater,
+            (true, true) if column == 0 => Self::AtLeast,
+            (true, true) => Self::AtMost,
+        }
+    }
+}
+
+/// The value all rows share.
+#[derive(Copy, Clone, PartialEq, Debug)]
+enum Shared {
+    /// NULL, and how every value compares with it: as neither less nor greater, but
+    /// for an infinite DOUBLE, which only equals NULL.
+    Null(Ordering),
+    Integer(i128),
+    /// A finite one.
+    Double(f64),
+}
+
+/// The values of a column that pass a test.
+#[derive(Copy, Clone, PartialEq, Debug)]
+struct Passing<T> {
+    /// The first and the last value of a range, or `None` for an empty one.
+    range: Option<(T, T)>,
+    /// Whether the values of the range pass, or all others, NULL among them.
+    is_inside: bool,
+}
+
+impl<T: Stored> Passing<T> {
+    /// Those of a column whose type has a NULL when `has_null`.
+    fn new(test: Test, shared: Shared, has_null: bool) -> Self {
+        let range = match shared {
+            Shared::Null(order) => return Self::of_null(test, order, has_null),
+            Shared::Integer(value) => integers(test, value, T::ends(has_null)),
+            Shared::Double(value) => near(test, value, T::ends(has_null)),
+        };
+        Self { range, is_inside: test != Test::NotEqual }
+    }
+
+    /// Those that pass a test against a NULL that every value compares with as `order`.
+    fn of_null(test: Test, order: Ordering, has_null: bool) -> Self {
+        let (are_values, are_nulls) = match test {
+            Test::Equal => (false, true),
+            Test::NotEqual => (true, false),
+            Test::Less => (order.is_lt(), false),
+            Test::AtMost => (order.is_lt(), true),
+            Test::Greater => (order.is_gt(), false),
+            Test::AtLeast => (order.is_gt(), true),
+        };
+        if are_values == are_nulls {
+            return Self { range: None, is_inside: !are_values };
+        }
+        let nulls = T::nulls(has_null);
+        Self { is_inside: nulls.is_inside == are_nulls, ..nulls }
+    }
+}
+
+/// A type a column stores its values in, which compare as numbers.
+trait Stored: Lane {
+    /// The first and the last value that is not NULL.
+    fn ends(has_null: bool) -> (Self, Self);
+    fn nulls(has_null: bool) -> Passing<Self>;
+
+    /// The place of the value in the order of its type.
+    fn key(self) -> i64;
+    fn of_key(key: i64) -> Self;
+    /// The value as a comparison of doubles reads it.
+    fn to_double(self) -> f64;
+    /// A value at `double` or next to it.
+    fn of_double(double: f64) -> Self;
+
+    /// Tests each selected row.
+    fn test(cx: &Cx, column: &Vector, passing: Passing<Self>, out: &mut Vector)
+        -> KernelResult<()>;
+}
+
+/// A type the shared value of a comparison has.
+trait Compared: Value {
+    fn shared(self) -> Shared;
+}
+
+macro_rules! compared {
+    ($($ty:ty),*) => {$(
+        impl Compared for $ty {
+            fn shared(self) -> Shared {
+                if self == <$ty>::MIN {
+                    Shared::Null(Ordering::Equal)
+                } else {
+                    Shared::Integer(self as i128)
+                }
+            }
+        }
+    )*};
+}
+
+// the address 0 is NULL, and the others compare unsigned
+compared!(i32, i64, u32);
+
+impl Compared for f64 {
+    fn shared(self) -> Shared {
+        if self.is_finite() {
+            Shared::Double(self)
+        } else {
+            // NaN is neither
+            Shared::Null(0f64.partial_cmp(&self).unwrap_or(Ordering::Equal))
+        }
+    }
+}
+
+/// [`select`] of the values that pass a test, written as a formula of a vector:
+/// `byte` (32 / 64 lanes), `short` (16 / 32 lanes), `narrow` (8 / 16 lanes), or `whole` (8 lanes).
+macro_rules! select {
+    (byte $ty:ty, $cx:ident, $column:ident, $out:ident, $is_inside:ident, |$x:ident| $test:expr) => {
+        match ($cx.tier.wide(), $is_inside) {
+            (Some(tier), true) => run_wide1_n::<$ty, u8, _, _, 64>(
+                tier,
+                $cx,
+                $column,
+                $out,
+                #[inline(always)]
+                move |$x| $test,
+            ),
+            (Some(tier), false) => run_wide1_n::<$ty, u8, _, _, 64>(
+                tier,
+                $cx,
+                $column,
+                $out,
+                #[inline(always)]
+                move |$x| !($test),
+            ),
+            (None, true) => run_map1_n::<$ty, u8, _, _, true, 32>(
+                $cx,
+                $column,
+                $out,
+                #[inline(always)]
+                move |$x| $test,
+            ),
+            (None, false) => run_map1_n::<$ty, u8, _, _, true, 32>(
+                $cx,
+                $column,
+                $out,
+                #[inline(always)]
+                move |$x| !($test),
+            ),
+        }
+    };
+    (short $ty:ty, $cx:ident, $column:ident, $out:ident, $is_inside:ident, |$x:ident| $test:expr) => {
+        match ($cx.tier.wide(), $is_inside) {
+            (Some(tier), true) => run_wide1_n::<$ty, u8, _, _, 32>(
+                tier,
+                $cx,
+                $column,
+                $out,
+                #[inline(always)]
+                move |$x| $test,
+            ),
+            (Some(tier), false) => run_wide1_n::<$ty, u8, _, _, 32>(
+                tier,
+                $cx,
+                $column,
+                $out,
+                #[inline(always)]
+                move |$x| !($test),
+            ),
+            (None, true) => run_map1_n::<$ty, u8, _, _, true, 16>(
+                $cx,
+                $column,
+                $out,
+                #[inline(always)]
+                move |$x| $test,
+            ),
+            (None, false) => run_map1_n::<$ty, u8, _, _, true, 16>(
+                $cx,
+                $column,
+                $out,
+                #[inline(always)]
+                move |$x| !($test),
+            ),
+        }
+    };
+    (narrow $ty:ty, $cx:ident, $column:ident, $out:ident, $is_inside:ident, |$x:ident| $test:expr) => {
+        if $is_inside {
+            map1_by_width!($ty => u8, $cx, $column, $out, |$x| $test)
+        } else {
+            map1_by_width!($ty => u8, $cx, $column, $out, |$x| !($test))
+        }
+    };
+    (whole $ty:ty, $cx:ident, $column:ident, $out:ident, $is_inside:ident, |$x:ident| $test:expr) => {
+        select::<$ty>(
+            $cx,
+            $column,
+            $out,
+            $is_inside,
+            #[inline(always)]
+            move |$x| $test,
+        )
+    };
+}
+
+macro_rules! stored_integer {
+    ($($width:ident $ty:ty as $signed:ident),*) => {$(
+        impl Stored for $ty {
+            fn ends(has_null: bool) -> (Self, Self) {
+                (<$ty>::MIN + has_null as $ty, <$ty>::MAX)
+            }
+
+            fn nulls(has_null: bool) -> Passing<Self> {
+                let range = has_null.then_some((<$ty>::MIN, <$ty>::MIN));
+                Passing { range, is_inside: true }
+            }
+
+            fn key(self) -> i64 {
+                self as i64
+            }
+
+            fn of_key(key: i64) -> Self {
+                key as $ty
+            }
+
+            fn to_double(self) -> f64 {
+                self as f64
+            }
+
+            fn of_double(double: f64) -> Self {
+                double as $ty
+            }
+
+            fn test(
+                cx: &Cx,
+                column: &Vector,
+                Passing { range, is_inside }: Passing<Self>,
+                out: &mut Vector,
+            ) -> KernelResult<()> {
+                let Some((first, last)) = range else {
+                    return out.set_scalar(!is_inside as u8);
+                };
+                // no tier orders unsigned lanes in one instruction
+                let (first, last) = (first as $signed, last as $signed);
+                if first == last {
+                    return select!($width $signed, cx, column, out, is_inside, |x| x.simd_eq(splat(first)));
+                }
+                if last == $signed::MAX && first > $signed::MIN {
+                    let below = first - 1;
+                    return select!($width $signed, cx, column, out, is_inside, |x| x.simd_gt(splat(below)));
+                }
+                // the range moves to the smallest value on, those outside wrap past its end
+                let start = first.wrapping_sub($signed::MIN);
+                match last.wrapping_sub(start).checked_add(1) {
+                    Some(end) => select!($width $signed, cx, column, out, is_inside, |x| {
+                        (x - splat(start)).simd_lt(splat(end))
+                    }),
+                    // every value of the type
+                    None => out.set_scalar(is_inside as u8),
+                }
+            }
+        }
+    )*};
+}
+
+// NULL is the smallest value, of an address too
+stored_integer!(byte i8 as i8, short i16 as i16, narrow i32 as i32, whole i64 as i64, narrow u32 as i32);
+
+macro_rules! stored_float {
+    ($($width:ident $ty:ident as $bits:ident),*) => {$(
+        impl Stored for $ty {
+            fn ends(_: bool) -> (Self, Self) {
+                ($ty::NEG_INFINITY, $ty::INFINITY)
+            }
+
+            // a value that is not finite is NULL
+            fn nulls(_: bool) -> Passing<Self> {
+                Passing { range: Some(($ty::MIN, $ty::MAX)), is_inside: false }
+            }
+
+            fn key(self) -> i64 {
+                // the bits order the magnitudes
+                let bits = self.to_bits() as $bits;
+                (if bits < 0 { bits ^ $bits::MAX } else { bits }) as i64
+            }
+
+            fn of_key(key: i64) -> Self {
+                let bits = key as $bits;
+                Self::from_bits((if bits < 0 { bits ^ $bits::MAX } else { bits }) as _)
+            }
+
+            fn to_double(self) -> f64 {
+                self as f64
+            }
+
+            fn of_double(double: f64) -> Self {
+                double as $ty
+            }
+
+            fn test(
+                cx: &Cx,
+                column: &Vector,
+                Passing { range, is_inside }: Passing<Self>,
+                out: &mut Vector,
+            ) -> KernelResult<()> {
+                let Some((first, last)) = range else {
+                    return out.set_scalar(!is_inside as u8);
+                };
+                // no comparison holds for a NaN
+                if first == last {
+                    select!($width $ty, cx, column, out, is_inside, |x| x.simd_eq(splat(first)))
+                } else if first == Self::NEG_INFINITY {
+                    select!($width $ty, cx, column, out, is_inside, |x| x.simd_le(splat(last)))
+                } else if last == Self::INFINITY {
+                    select!($width $ty, cx, column, out, is_inside, |x| x.simd_ge(splat(first)))
+                } else if (first, last) == (Self::MIN, Self::MAX) {
+                    select!($width $ty, cx, column, out, is_inside, |x| x.abs().simd_le(splat(last)))
+                } else {
+                    select!($width $ty, cx, column, out, is_inside, |x| {
+                        x.simd_ge(splat(first)) & x.simd_le(splat(last))
+                    })
+                }
+            }
+        }
+    )*};
+}
+
+stored_float!(narrow f32 as i32, whole f64 as i64);
+
+/// The BOOLEAN of each selected row: whether its value is one of the range that
+/// `is_within` tests for, or whether it is not.
+fn select<T: Lane>(
+    cx: &Cx,
+    column: &Vector,
+    out: &mut Vector,
+    is_inside: bool,
+    is_within: impl Fn(V<T>) -> Mask<T::Mask, LANES> + Copy,
+) -> KernelResult<()> {
+    if is_inside {
+        run_map1::<T, u8, _, _, true>(cx, column, out, is_within)
+    } else {
+        run_map1::<T, u8, _, _, true>(
+            cx,
+            column,
+            out,
+            #[inline(always)]
+            move |x| !is_within(x),
+        )
+    }
+}
+
+/// The range of the values from the first to the last of `ends` that pass a test
+/// against the integer `value`.
+fn integers<T: Stored>(test: Test, value: i128, ends: (T, T)) -> Option<(T, T)> {
+    let range = match test {
+        Test::Equal | Test::NotEqual => (value, value),
+        Test::Less => (i128::MIN, value - 1),
+        Test::AtMost => (i128::MIN, value),
+        Test::Greater => (value + 1, i128::MAX),
+        Test::AtLeast => (value, i128::MAX),
+    };
+    within(range, ends)
+}
+
+/// The integers from `from` to `to` that are none past the `ends`.
+fn within<T: Stored>((from, to): (i128, i128), (first, last): (T, T)) -> Option<(T, T)> {
+    let (from, to) = (from.max(first.key() as i128), to.min(last.key() as i128));
+    (from <= to).then(|| (T::of_key(from as i64), T::of_key(to as i64)))
+}
+
+/// The range of the values from the first to the last of `ends` that pass a test
+/// against the finite `value`, which equals those within the tolerance of a comparison
+/// of doubles.
+///
+/// The difference of a value of the column and `value` never falls from one value of
+/// the column to the next, rounded as it is, so a search finds the last value whose
+/// difference passes. It starts where an exact difference has it, which is at most a
+/// value or two away, unless `value` is about as small as the tolerance.
+fn near<T: Stored>(test: Test, value: f64, ends: (T, T)) -> Option<(T, T)> {
+    let ends = (ends.0.key(), ends.1.key());
+    let difference = |key: i64| T::of_key(key).to_double() - value;
+    let is_at_least = |key: i64| difference(key) >= -DOUBLE_TOLERANCE;
+    let is_at_most = |key: i64| difference(key) <= DOUBLE_TOLERANCE;
+    let low = T::of_double(value - DOUBLE_TOLERANCE).key();
+    let high = T::of_double(value + DOUBLE_TOLERANCE).key();
+    let from = match test {
+        Test::Less | Test::AtMost => ends.0,
+        Test::Greater => first_where(ends, high, |key| !is_at_most(key))?,
+        _ => first_where(ends, low, is_at_least)?,
+    };
+    let to = match test {
+        Test::Greater | Test::AtLeast => ends.1,
+        Test::Less => last_where(ends, low, |key| !is_at_least(key))?,
+        _ => last_where(ends, high, is_at_most)?,
+    };
+    (from <= to).then(|| (T::of_key(from), T::of_key(to)))
+}
+
+/// The last of the keys from `first` to `last` for which `holds`, which is so for none
+/// after one for which it is not. The search goes from `guess` in steps that double,
+/// and then halves the last one.
+fn last_where((first, last): (i64, i64), guess: i64, holds: impl Fn(i64) -> bool) -> Option<i64> {
+    let guess = guess.clamp(first, last);
+    let mut step = 1u64;
+    let (mut held, mut failed) = (guess, guess);
+    if holds(guess) {
+        loop {
+            if held == last {
+                return Some(last);
+            }
+            failed = held.saturating_add_unsigned(step).min(last);
+            if !holds(failed) {
+                break;
+            }
+            held = failed;
+            step = step.saturating_mul(2);
+        }
+    } else {
+        loop {
+            if failed == first {
+                return None;
+            }
+            held = failed.saturating_sub_unsigned(step).max(first);
+            if holds(held) {
+                break;
+            }
+            failed = held;
+            step = step.saturating_mul(2);
+        }
+    }
+    while held.abs_diff(failed) > 1 {
+        let middle = held.wrapping_add_unsigned(held.abs_diff(failed) / 2);
+        if holds(middle) {
+            held = middle;
+        } else {
+            failed = middle;
+        }
+    }
+    Some(held)
+}
+
+/// The first of the keys from `first` to `last` for which `holds`, which is so for
+/// every one after it.
+fn first_where((first, last): (i64, i64), guess: i64, holds: impl Fn(i64) -> bool) -> Option<i64> {
+    // `!` reverses the order
+    last_where((!last, !first), !guess, |key| holds(!key)).map(|key| !key)
+}
+
+/// Compares argument `column`, whose values are of the type `T`, with the other one, a
+/// value of the type `C` that all rows share.
+fn run<T: Stored, C: Compared>(
+    cx: &Cx,
+    args: &Args,
+    out: &mut Vector,
+    column: usize,
+    test: Test,
+) -> KernelResult<()> {
+    let shared = args.get(1 - column)?.first::<C>()?.shared();
+    // the types of 1 and 2 bytes that compare as a wider one have no NULL
+    let has_null = size_of::<T>() > 2;
+    T::test(
+        cx,
+        args.get(column)?,
+        Passing::new(test, shared, has_null),
+        out,
+    )
+}
+
+/// [`run`] of doubles. Their distance tells which are equal in one comparison, where a
+/// range takes two.
+fn run_doubles(
+    cx: &Cx,
+    args: &Args,
+    out: &mut Vector,
+    column: usize,
+    test: Test,
+) -> KernelResult<()> {
+    match (test, args.get(1 - column)?.first::<f64>()?.shared()) {
+        (Test::Equal | Test::NotEqual, Shared::Double(value)) => {
+            let (value, tolerance) = (splat(value), splat(DOUBLE_TOLERANCE));
+            select(
+                cx,
+                args.get(column)?,
+                out,
+                test == Test::Equal,
+                #[inline(always)]
+                move |x: V<f64>| (x - value).abs().simd_le(tolerance),
+            )
+        }
+        (_, shared) => f64::test(cx, args.get(column)?, Passing::new(test, shared, true), out),
+    }
+}
+
+/// The kernel function that calls `$run` for a column and a test.
+macro_rules! kernel_fn {
+    ($run:expr, $at:expr; $($test:ident),*) => {
+        match $at {
+            $(
+                (0, Test::$test) => |cx, args, out| $run(cx, args, out, 0, Test::$test),
+                (_, Test::$test) => |cx, args, out| $run(cx, args, out, 1, Test::$test),
+            )*
+        }
+    };
+}
+
+/// `general`, a kernel that compares the two arguments of `raw` as values of `ty`,
+/// `a < b` when `is_less` and else `a = b`, or the complement of either. Where all rows
+/// share one argument, a kernel that tests the other one for a range takes its place,
+/// and drops its conversion to `ty` from `conversions`.
+pub fn with_shared(
+    general: Kernel,
+    raw: &RawInstr,
+    cx: &Context,
+    ty: SqlType,
+    is_less: bool,
+    conversions: &mut AcVec<Option<Conversion>>,
+) -> KernelResult<Kernel> {
+    let column = match (cx.arg(raw, 0)?.scope, cx.arg(raw, 1)?.scope) {
+        (Scope::Row, Scope::Row) => return Ok(general),
+        (Scope::Row, _) => 0,
+        (_, Scope::Row) => 1,
+        _ => return Ok(general),
+    };
+    let stored = match conversions.get(column) {
+        Some(Some(conversion)) if conversion.target == ty => cx.arg_type(raw, column)?,
+        Some(Some(_)) => return Ok(general),
+        _ => ty,
+    };
+    let test = Test::of(is_less, raw.flags & flags::NEGATED != 0, column);
+    macro_rules! run {
+        ($run:expr) => {
+            kernel_fn!($run, (column, test); Equal, NotEqual, Less, AtMost, Greater, AtLeast)
+        };
+    }
+    let run: KernelFn = match (ty.tag(), stored.tag()) {
+        // one comparison as it is
+        (tag::INT, tag::INT) | (tag::LONG, tag::LONG) | (tag::IPV4, tag::IPV4) if !is_less => {
+            return Ok(general)
+        }
+        (tag::INT, tag::BYTE) => run!(run::<i8, i32>),
+        (tag::INT, tag::SHORT) => run!(run::<i16, i32>),
+        (tag::INT, tag::INT) => run!(run::<i32, i32>),
+        (tag::LONG, tag::BYTE) => run!(run::<i8, i64>),
+        (tag::LONG, tag::SHORT) => run!(run::<i16, i64>),
+        (tag::LONG, tag::INT) => run!(run::<i32, i64>),
+        (tag::LONG, tag::LONG) => run!(run::<i64, i64>),
+        (tag::IPV4, tag::IPV4) => run!(run::<u32, u32>),
+        (tag::DOUBLE, tag::BYTE) => run!(run::<i8, f64>),
+        (tag::DOUBLE, tag::SHORT) => run!(run::<i16, f64>),
+        (tag::DOUBLE, tag::INT) => run!(run::<i32, f64>),
+        (tag::DOUBLE, tag::LONG) => run!(run::<i64, f64>),
+        (tag::DOUBLE, tag::FLOAT) => run!(run::<f32, f64>),
+        (tag::DOUBLE, tag::DOUBLE) => run!(run_doubles),
+        _ => return Ok(general),
+    };
+    if let Some(conversion) = conversions.get_mut(column) {
+        *conversion = None;
+    }
+    Ok(Kernel { run, ..general })
+}
+
+/// How a column of integers, or of decimals, stores its values.
+#[derive(Copy, Clone)]
+pub enum Integers {
+    Byte { has_null: bool },
+    Short { has_null: bool },
+    Int,
+    Long,
+}
+
+/// Evaluates `$body` with `$t` the type that stores `$integers`, and `$has_null`
+/// whether it has a NULL.
+macro_rules! stored_as {
+    ($integers:expr, ($t:ident, $has_null:ident) => $body:expr) => {{
+        macro_rules! with {
+            ($ty:ty, $null:expr) => {{
+                type $t = $ty;
+                let $has_null = $null;
+                $body
+            }};
+        }
+        match $integers {
+            Integers::Byte { has_null } => with!(i8, has_null),
+            Integers::Short { has_null } => with!(i16, has_null),
+            Integers::Int => with!(i32, true),
+            Integers::Long => with!(i64, true),
+        }
+    }};
+}
+
+/// Whether each selected value of `column`, stored as `integers`, passes `test`
+/// against `value`, or against NULL.
+pub fn compare(
+    cx: &Cx,
+    column: &Vector,
+    integers: Integers,
+    test: Test,
+    value: Option<i128>,
+    out: &mut Vector,
+) -> KernelResult<()> {
+    let shared = value.map_or(Shared::Null(Ordering::Equal), Shared::Integer);
+    stored_as!(integers, (T, has_null) => {
+        T::test(cx, column, Passing::new(test, shared, has_null), out)
+    })
+}
+
+/// Whether each selected value of `column`, stored as `integers`, is one from `first`
+/// to `last`.
+pub fn is_between(
+    cx: &Cx,
+    column: &Vector,
+    integers: Integers,
+    [first, last]: [i128; 2],
+    out: &mut Vector,
+) -> KernelResult<()> {
+    stored_as!(integers, (T, has_null) => {
+        let range = within((first, last), T::ends(has_null));
+        T::test(cx, column, Passing { range, is_inside: true }, out)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernel::expr::ops::arith::{
+        double_equals, less_than_double, less_than_int, less_than_long,
+    };
+    use crate::kernel::expr::ops::compare::less_than_ipv4;
+    use crate::kernel::expr::types::nulls;
+    use crate::kernel::test_seed;
+    use rand::rngs::StdRng;
+    use rand::{RngExt, SeedableRng};
+    use std::fmt::Debug;
+
+    trait Tested: Stored + PartialOrd + Debug {}
+
+    impl<T: Stored + PartialOrd + Debug> Tested for T {}
+
+    const TESTS: [Test; 6] = [
+        Test::Equal,
+        Test::NotEqual,
+        Test::Less,
+        Test::AtMost,
+        Test::Greater,
+        Test::AtLeast,
+    ];
+
+    /// The test of `x` against `value` by the rule of the general comparison, whose
+    /// `less_than(a, b, true)` is `a >= b`.
+    fn holds<C: Copy>(
+        test: Test,
+        x: C,
+        value: C,
+        equals: impl Fn(C, C) -> bool,
+        less_than: impl Fn(C, C, bool) -> bool,
+    ) -> bool {
+        match test {
+            Test::Equal => equals(x, value),
+            Test::NotEqual => !equals(x, value),
+            Test::Less => less_than(x, value, false),
+            Test::AtMost => less_than(value, x, true),
+            Test::Greater => less_than(value, x, false),
+            Test::AtLeast => less_than(x, value, true),
+        }
+    }
+
+    fn passes<T: Tested>(passing: Passing<T>, x: T) -> bool {
+        let is_within = |(first, last)| first <= x && x <= last;
+        passing.range.is_some_and(is_within) == passing.is_inside
+    }
+
+    /// `x`, and the values of its type up to `count` places from it.
+    fn neighbours<T: Stored>(x: T, count: i64, has_null: bool) -> impl Iterator<Item = T> {
+        let (first, last) = T::ends(has_null);
+        (-count..=count)
+            .map(move |by| x.key().saturating_add(by))
+            .filter(move |key| (first.key()..=last.key()).contains(key))
+            .map(T::of_key)
+    }
+
+    /// Doubles with every kind of tolerance around them: one that is many values wide,
+    /// one that is no wider than a value, and one that rounds away.
+    fn doubles() -> Vec<f64> {
+        let mut doubles = vec![
+            f64::NAN,
+            f64::INFINITY,
+            0.0,
+            5e-324,
+            1e-310,
+            f64::MIN_POSITIVE,
+            DOUBLE_TOLERANCE,
+            DOUBLE_TOLERANCE.next_up(),
+            DOUBLE_TOLERANCE.next_down(),
+            DOUBLE_TOLERANCE * 2.0,
+            0.05,
+            0.07,
+            0.1,
+            1.0,
+            1.0 + DOUBLE_TOLERANCE,
+            1.5,
+            127.0,
+            128.0,
+            32_767.5,
+            32_768.0,
+            1e5,
+            // the values of FLOAT, INT, DOUBLE and LONG are this far apart, or end here
+            16_777_216.0,
+            16_777_217.0,
+            i32::MAX as f64,
+            i32::MAX as f64 + 1.0,
+            9_007_199_254_740_992.0,
+            9_007_199_254_740_994.0,
+            i64::MAX as f64,
+            (i64::MAX as f64).next_down(),
+            f32::MIN_POSITIVE as f64,
+            f32::from_bits(1) as f64,
+            f32::MAX as f64,
+            (f32::MAX as f64).next_up(),
+            f32::MAX as f64 * 2.0,
+            f64::MAX.next_down(),
+            f64::MAX,
+        ];
+        let mut rng = StdRng::seed_from_u64(test_seed());
+        for _ in 0..400 {
+            let magnitude = rng.random_range(-14.0..20.0f64);
+            doubles.push(10f64.powf(magnitude));
+            // a decimal, as a query writes it
+            doubles.push(rng.random_range(0..1_000_000) as f64 / 10_000.0);
+            doubles.push(f64::from_bits(rng.random()));
+        }
+        doubles.iter().flat_map(|&x| [x, -x]).collect()
+    }
+
+    /// Compares every value of `T` around the ends of a range, and around those of the
+    /// type, with the shared doubles by the rule that converts it with `to_double`.
+    fn check_doubles<T: Tested>(nulls: &[T], to_double: impl Fn(T) -> f64) {
+        let has_null = !nulls.is_empty();
+        let (first, last) = T::ends(has_null);
+        for value in doubles() {
+            let mut xs = nulls.to_vec();
+            for near in [
+                first,
+                last,
+                T::of_key(0),
+                T::of_double(value),
+                T::of_double(value - DOUBLE_TOLERANCE),
+                T::of_double(value + DOUBLE_TOLERANCE),
+                T::of_double(value - 2.0 * DOUBLE_TOLERANCE),
+                T::of_double(value + 2.0 * DOUBLE_TOLERANCE),
+            ] {
+                xs.extend(neighbours(near, 6, has_null));
+            }
+            for test in TESTS {
+                let passing = Passing::<T>::new(test, value.shared(), has_null);
+                for &x in &xs {
+                    assert_eq!(
+                        passes(passing, x),
+                        holds(test, to_double(x), value, double_equals, less_than_double),
+                        "{x:?} {test:?} {value:e}: {passing:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_range_holds_the_values_a_comparison_of_doubles_passes() {
+        let infinite = [f64::NAN, -f64::NAN, f64::INFINITY, f64::NEG_INFINITY];
+        check_doubles::<f64>(&infinite, |x| x);
+        check_doubles::<f32>(&infinite.map(|x| x as f32), |x| x as f64);
+        check_doubles::<i8>(&[], |x| x as f64);
+        check_doubles::<i16>(&[], |x| x as f64);
+        let or_null = |x: f64, is_null: bool| if is_null { f64::NAN } else { x };
+        check_doubles::<i32>(&[nulls::INT], |x| or_null(x as f64, x == nulls::INT));
+        check_doubles::<i64>(&[nulls::LONG], |x| or_null(x as f64, x == nulls::LONG));
+    }
+
+    #[test]
+    fn a_range_holds_every_double_and_float_around_its_ends() {
+        // the ends of the ranges themselves, wherever the tolerance puts them
+        fn check<T: Tested>() {
+            for value in doubles() {
+                for test in TESTS {
+                    let passing = Passing::<T>::new(test, value.shared(), true);
+                    let Some((first, last)) = passing.range else {
+                        continue;
+                    };
+                    for x in neighbours(first, 40, true).chain(neighbours(last, 40, true)) {
+                        assert_eq!(
+                            passes(passing, x),
+                            holds(test, x.to_double(), value, double_equals, less_than_double),
+                            "{x:?} {test:?} {value:e}: {passing:?}"
+                        );
+                    }
+                }
+            }
+        }
+        check::<f64>();
+        check::<f32>();
+    }
+
+    /// The integers where one of the types ends, and those next to them.
+    fn integers_at_ends() -> impl Iterator<Item = i64> {
+        [
+            0,
+            10,
+            i8::MIN as i64,
+            i8::MAX as i64,
+            i16::MIN as i64,
+            i16::MAX as i64,
+            i32::MIN as i64,
+            i32::MAX as i64,
+            u32::MAX as i64,
+            i64::MIN,
+            i64::MAX,
+        ]
+        .into_iter()
+        .flat_map(|end| (-2..=2).filter_map(move |by: i64| end.checked_add(by)))
+    }
+
+    /// Compares each of `xs` as `widen` converts it to a LONG.
+    fn check_longs<T: Tested>(has_null: bool, widen: impl Fn(T) -> i64) {
+        let (first, last) = T::ends(has_null);
+        for value in integers_at_ends() {
+            let shared = value.shared();
+            for test in TESTS {
+                let passing = Passing::<T>::new(test, shared, has_null);
+                let ends = integers_at_ends()
+                    .filter(|x| (first.key()..=last.key()).contains(x))
+                    .map(T::of_key);
+                let null = T::nulls(has_null).range.map(|(null, _)| null);
+                for x in ends.chain(null) {
+                    assert_eq!(
+                        passes(passing, x),
+                        holds(test, widen(x), value, |a, b| a == b, less_than_long),
+                        "{x:?} {test:?} {value}: {passing:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_range_holds_the_values_a_comparison_of_integers_passes() {
+        check_longs::<i8>(false, |x| x as i64);
+        check_longs::<i16>(false, |x| x as i64);
+        check_longs::<i32>(true, |x| {
+            if x == nulls::INT {
+                nulls::LONG
+            } else {
+                x as i64
+            }
+        });
+        check_longs::<i64>(true, |x| x);
+        // decimals of the narrow widths, whose smallest value is NULL
+        check_longs::<i8>(true, |x| if x == i8::MIN { nulls::LONG } else { x as i64 });
+        check_longs::<i16>(true, |x| if x == i16::MIN { nulls::LONG } else { x as i64 });
+        for value in integers_at_ends().filter_map(|x| i32::try_from(x).ok()) {
+            for x in integers_at_ends().filter_map(|x| i32::try_from(x).ok()) {
+                for test in TESTS {
+                    let equals = |a, b| a == b;
+                    let passing = Passing::<i32>::new(test, value.shared(), true);
+                    let expected = holds(test, x, value, equals, less_than_int);
+                    assert_eq!(passes(passing, x), expected, "{x} {test:?} {value}");
+                    // the bits of an address
+                    let (x, value) = (x as u32, value as u32);
+                    let passing = Passing::<u32>::new(test, value.shared(), true);
+                    let expected = holds(test, x as i32, value as i32, equals, less_than_ipv4);
+                    assert_eq!(passes(passing, x), expected, "{x} {test:?} {value}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_search_finds_the_last_key_from_any_guess() {
+        for (first, last) in [(-3, 9), (i64::MIN, i64::MAX), (5, 5)] {
+            for end in [i64::MIN, -4, -3, 0, 4, 5, 8, 9, 10, i64::MAX] {
+                for guess in [i64::MIN, -100, -4, 0, 5, 9, 100, i64::MAX] {
+                    let expected = (end >= first).then_some(end.min(last));
+                    assert_eq!(last_where((first, last), guess, |key| key <= end), expected);
+                    let expected = (end <= last).then_some(end.max(first));
+                    assert_eq!(
+                        first_where((first, last), guess, |key| key >= end),
+                        expected
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn byte_and_short_range_execution_matches_scalar_across_tiers() {
+        use crate::allocator::TestAllocatorState;
+        use crate::kernel::expr::errors::Failures;
+        use crate::kernel::expr::services::Services;
+        use crate::kernel::expr::vector::{OwnedVector, Sel};
+        use crate::kernel::simd::{Isa, Tier};
+
+        let tas = TestAllocatorState::new();
+        let sizes = [0, 1, 7, 15, 16, 31, 32, 33, 63, 64, 65, 127, 128, 131];
+        let i8_vals = [
+            i8::MIN,
+            i8::MIN + 1,
+            -42,
+            -1,
+            0,
+            1,
+            42,
+            i8::MAX - 1,
+            i8::MAX,
+        ];
+        let i16_vals = [
+            i16::MIN,
+            i16::MIN + 1,
+            -1000,
+            -1,
+            0,
+            1,
+            1000,
+            i16::MAX - 1,
+            i16::MAX,
+        ];
+
+        fn verify_int<T: Tested>(
+            tas: &TestAllocatorState,
+            pool: &[T],
+            bounds: &[i64],
+            sizes: &[usize],
+        ) {
+            for has_null in [false, true] {
+                for &bound in bounds {
+                    let shared = bound.shared();
+                    for test in TESTS {
+                        let passing = Passing::<T>::new(test, shared, has_null);
+                        for &len in sizes {
+                            let mut col = OwnedVector::new(size_of::<T>(), tas.allocator());
+                            for (i, slot) in col.dense::<T>(len).unwrap().iter_mut().enumerate() {
+                                *slot = pool[i % pool.len()];
+                            }
+                            let sparse: Vec<u32> = (0..len as u32).filter(|r| r % 3 == 0).collect();
+                            for tier in Isa::ALL.iter().filter_map(|&isa| Tier::new(isa).ok()) {
+                                for sel in [Sel::All(len), Sel::Rows(&sparse)] {
+                                    let mut failures = Failures::new(tas.allocator());
+                                    let cx = Cx {
+                                        tier,
+                                        rows: len,
+                                        sel,
+                                        failures: &mut failures,
+                                        ty: SqlType::BOOLEAN,
+                                        imms: &[],
+                                        services: Services::NONE,
+                                        texts: None,
+                                    };
+                                    let mut out = OwnedVector::new(1, tas.allocator());
+                                    T::test(&cx, &col, passing, out.with_room(len.max(1)).unwrap())
+                                        .unwrap();
+                                    for idx in 0..sel.len() {
+                                        let r = sel.row(idx);
+                                        let actual = if out.is_scalar() {
+                                            out.first::<u8>().unwrap()
+                                        } else {
+                                            out.values::<u8>().unwrap()[r]
+                                        };
+                                        let expected = passes(passing, pool[r % pool.len()]) as u8;
+                                        assert_eq!(
+                                            actual,
+                                            expected,
+                                            "{}: has_null={has_null} bound={bound} test={test:?} len={len} r={r}",
+                                            tier.isa().name()
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        // Scalar column input (`col.set_scalar(v)`)
+                        for &val in pool {
+                            let mut scol = OwnedVector::new(size_of::<T>(), tas.allocator());
+                            scol.set_scalar(val).unwrap();
+                            for tier in Isa::ALL.iter().filter_map(|&isa| Tier::new(isa).ok()) {
+                                let mut failures = Failures::new(tas.allocator());
+                                let cx = Cx {
+                                    tier,
+                                    rows: 73,
+                                    sel: Sel::All(73),
+                                    failures: &mut failures,
+                                    ty: SqlType::BOOLEAN,
+                                    imms: &[],
+                                    services: Services::NONE,
+                                    texts: None,
+                                };
+                                let mut out = OwnedVector::new(1, tas.allocator());
+                                T::test(&cx, &scol, passing, out.with_room(73).unwrap()).unwrap();
+                                assert!(out.is_scalar());
+                                assert_eq!(
+                                    out.first::<u8>().unwrap(),
+                                    passes(passing, val) as u8,
+                                    "{}: scalar val={val:?} has_null={has_null} bound={bound} test={test:?}",
+                                    tier.isa().name()
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        verify_int::<i8>(
+            &tas,
+            &i8_vals,
+            &[i8::MIN as i64, -10, 0, 10, i8::MAX as i64],
+            &sizes,
+        );
+        verify_int::<i16>(
+            &tas,
+            &i16_vals,
+            &[i16::MIN as i64, -500, 0, 500, i16::MAX as i64],
+            &sizes,
+        );
+    }
+}

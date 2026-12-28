@@ -37,6 +37,7 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryDescriptor;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -141,7 +142,11 @@ public class TableFunctionSourceTest extends AbstractCairoTest {
                 });
                 Assert.assertEquals(1, sources.size());
             }
-            assertQuery(sql).noLeakCheck().withPlanContaining("(Shared)").returns("""
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .withBatchPlanContaining("Shared Result #1", "Shared Read #1", "rows: stored for 2 readers")
+                    .withPlanContaining("(Shared)")
+                    .returns("""
                     table_name\tc
                     lp_a\t3
                     lp_bb\t4
@@ -533,16 +538,22 @@ public class TableFunctionSourceTest extends AbstractCairoTest {
                 }
             }));
             factories.put(name, descriptors);
+            final QueryEngine previous = sqlExecutionContext.getQueryEngine();
             try {
-                assertQuery("SELECT x, (information_schema._pg_expandarray(x, s, arr)).n AS n FROM t")
-                        .noLeakCheck().noRandomAccess().returns("x\tn\n");
+                for (QueryEngine queryEngine : QueryEngine.values()) {
+                    argumentTypes.clear();
+                    sqlExecutionContext.setQueryEngine(queryEngine);
+                    assertQuery("SELECT x, (information_schema._pg_expandarray(x, s, arr)).n AS n FROM t")
+                            .noLeakCheck().noRandomAccess().returns("x\tn\n");
+                    Assert.assertEquals(3, argumentTypes.size());
+                    Assert.assertEquals(ColumnType.INT, argumentTypes.getQuick(0));
+                    Assert.assertEquals(ColumnType.STRING, argumentTypes.getQuick(1));
+                    Assert.assertEquals(ColumnType.encodeArrayType(ColumnType.DOUBLE, 1), argumentTypes.getQuick(2));
+                }
             } finally {
+                sqlExecutionContext.setQueryEngine(previous);
                 factories.put(name, original);
             }
-            Assert.assertEquals(3, argumentTypes.size());
-            Assert.assertEquals(ColumnType.INT, argumentTypes.getQuick(0));
-            Assert.assertEquals(ColumnType.STRING, argumentTypes.getQuick(1));
-            Assert.assertEquals(ColumnType.encodeArrayType(ColumnType.DOUBLE, 1), argumentTypes.getQuick(2));
 
             // A runtime-constant cursor factory that does not declare isArgumentIgnoring() must reject input columns.
             final ObjList<FunctionFactoryDescriptor> nonIgnoring = new ObjList<>();
@@ -648,11 +659,31 @@ public class TableFunctionSourceTest extends AbstractCairoTest {
                     TestUtils.assertEquals(sql, expected, printFactory(bound));
                     assertQuery("SELECT * FROM long_sequence(2, " + constants[i][0] + ", " + constants[i][1] + ")")
                             .noLeakCheck()
+                            .withBatchPlan("""
+                                    ------------------------------------------------
+                                    | Id | Operation     | Table         | Workers |
+                                    ------------------------------------------------
+                                    |  0 | Function Scan | long_sequence |       1 |
+                                    ------------------------------------------------
+
+                                      0 - count: 2
+                                          seed: %s, %s
+                                    """.formatted(constants[i][0], constants[i][1]))
                             .assertsPlan("long_sequence count: 2 seedLo: " + plans[i] + "\n");
                 }
             }
             assertQuery("SELECT * FROM long_sequence(2, $1, $2)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------------
+                            | Id | Operation     | Table         | Workers |
+                            ------------------------------------------------
+                            |  0 | Function Scan | long_sequence |       1 |
+                            ------------------------------------------------
+
+                              0 - count: 2
+                                  seed: $1, $2
+                            """)
                     .assertsPlan("long_sequence count: 2 seedLo: $0::long seedHi: $1::long\n");
         });
     }

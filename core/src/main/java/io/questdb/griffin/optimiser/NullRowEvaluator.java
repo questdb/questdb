@@ -27,6 +27,7 @@ package io.questdb.griffin.optimiser;
 import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryDescriptor;
+import io.questdb.griffin.SqlExecutionRequirements;
 import io.questdb.griffin.engine.functions.bool.AndFunctionFactory;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.BoundExpressionRewriter;
@@ -37,6 +38,7 @@ import io.questdb.griffin.plan.logical.Fallibility;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.NullValue;
+import io.questdb.griffin.plan.logical.RequirementFact;
 import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.griffin.plan.logical.TypeExpression;
 import io.questdb.std.IntList;
@@ -62,9 +64,12 @@ final class NullRowEvaluator implements Mutable {
         case ConstantExpression _, TypeExpression _ -> TreeWalk.CONTINUE;
         case FunctionExpression call ->
                 (call.getFunctionFlags() & (BoundExpression.NON_DETERMINISTIC | BoundExpression.RUNTIME_CONSTANT)) == 0
-                        && call.getAdministrativeFact() == null && Fallibility.areArgumentsInfallible(call) ? TreeWalk.CONTINUE : TreeWalk.STOP;
+                        && call.getAdministrativeFact() == null
+                        && !SqlExecutionRequirements.isObservedCall(call)
+                        && Fallibility.areArgumentsInfallible(call) ? TreeWalk.CONTINUE : TreeWalk.STOP;
         default -> TreeWalk.STOP;
     };
+    private static final IntPredicate NO_COLUMNS = _ -> false;
     private final ObjList<ArgumentValues> argumentValues = new ObjList<>();
     private final OptimiserContext context;
     private final RetainedCapacity depthRoom = new RetainedCapacity(0);
@@ -176,6 +181,20 @@ final class NullRowEvaluator implements Mutable {
     }
 
     /**
+     * The expression with the parts that read no column folded as {@link #overNullRow(BoundExpression)} folds them, and
+     * its columns as they are; null when a call over constants fails.
+     */
+    @Nullable
+    BoundExpression foldConstants(BoundExpression expression) {
+        nullColumns = NO_COLUMNS;
+        try {
+            return fold(expression, 0);
+        } finally {
+            nullColumns = null;
+        }
+    }
+
+    /**
      * The {@link NullValue} of the call on the row whose every column it reads is NULL: the value its factory declares
      * over the values of its arguments, unless reading an argument may fail, which the call may then too: a call over
      * timestamps of different precision converts the coarser one, which fails for a value out of the finer one's range.
@@ -226,14 +245,16 @@ final class NullRowEvaluator implements Mutable {
     }
 
     /**
-     * The expression over the NULL row, folded, see {@link #overNullRow(BoundExpression)}, or null when a call over
-     * constants in it fails; sets {@link #foldedValue} to the {@link NullValue} of the folded expression.
+     * The expression over the row whose every column it reads is NULL, or every column {@link #nullColumns} accepts when
+     * the evaluation sets it, folded, see {@link #overNullRow(BoundExpression)}, or null when a call over constants in
+     * it fails; sets {@link #foldedValue} to the {@link NullValue} of the folded expression.
      */
     private @Nullable BoundExpression fold(BoundExpression expression, int depth) {
         final BoundExpressionRewriter rewriter = context.getRewriter();
         if (!(expression instanceof FunctionExpression call)) {
             foldedValue = nullValueOf(expression, depth);
-            return rewriter.overNullRow(expression);
+            return expression instanceof ColumnExpression column && nullColumns != null && !nullColumns.test(column.getColumnId())
+                    ? expression : rewriter.overNullRow(expression);
         }
         final ArgumentValues frame = argumentsAt(depth);
         final IntList values = frame.values;
@@ -260,33 +281,115 @@ final class NullRowEvaluator implements Mutable {
                 for (int i = 0; i < 2; i++) {
                     if (arguments.getQuick(i) instanceof ConstantExpression constant) {
                         final int kept = constant.getBooleanValue() == identity ? 1 - i : i;
-                        foldedValue = values.getQuick(kept);
-                        return arguments.getQuick(kept);
+                        final BoundExpression keptExpression = arguments.getQuick(kept);
+                        final BoundExpression droppedExpression = arguments.getQuick(1 - kept);
+                        if (SqlExecutionRequirements.isObservedIncludingSubqueries(droppedExpression)) {
+                            continue;
+                        }
+                        if (keptExpression instanceof ConstantExpression keptConstant) {
+                            final boolean resultValue = keptConstant.getBooleanValue();
+                            foldedValue = resultValue ? NullValue.TRUE : NullValue.FALSE;
+                            final RequirementFact fact = firstAdministrative(call, arguments);
+                            final boolean hasSubqueries = call.hasFoldedSubqueries()
+                                    || rewriter.hasTrackedSubqueries(arguments.getQuick(0))
+                                    || rewriter.hasTrackedSubqueries(arguments.getQuick(1));
+                            if (!hasSubqueries && keptConstant.getDataType() == ColumnType.BOOLEAN && fact == keptConstant.getAdministrativeFact()) {
+                                return keptConstant;
+                            }
+                            final ConstantExpression result = rewriter.newBooleanConstant(resultValue, call.getPosition(), fact);
+                            if (hasSubqueries) {
+                                copyTrackedSubqueries(rewriter, result, call, arguments);
+                            }
+                            return result;
+                        }
+                        if (keptExpression.getDataType() == ColumnType.NULL && !SqlExecutionRequirements.isObservedIncludingSubqueries(keptExpression)) {
+                            // A ColumnType.NULL expression always evaluates to NULL (boolean false in AND/OR).
+                            foldedValue = NullValue.FALSE;
+                            final ConstantExpression result = rewriter.newBooleanConstant(false, call.getPosition(), firstAdministrative(call, arguments));
+                            copyTrackedSubqueries(rewriter, result, call, arguments);
+                            return result;
+                        }
+                        if (keptExpression.getDataType() == ColumnType.BOOLEAN
+                                && call.getAdministrativeFact() == null
+                                && RequirementFact.firstAdministrative(droppedExpression) == null) {
+                            foldedValue = values.getQuick(kept);
+                            if (call.hasFoldedSubqueries() || rewriter.hasTrackedSubqueries(droppedExpression)) {
+                                final BoundExpression result = rewriter.copy(keptExpression);
+                                result.copyFoldedSubqueriesFrom(call);
+                                rewriter.collectSubqueriesOnto(result, droppedExpression);
+                                return result;
+                            }
+                            return keptExpression;
+                        }
                     }
                 }
             }
             final int value = isFallible ? NullValue.MAY_FAIL : callValue(call, values);
-            if (ColumnType.isBoolean(call.getDataType()) && (value == NullValue.TRUE || value == NullValue.FALSE)) {
-                foldedValue = value;
-                return rewriter.newBooleanConstant(value == NullValue.TRUE, call.getPosition());
+            if (!isCallOrArgumentsObserved(call, arguments)) {
+                if (ColumnType.isBoolean(call.getDataType()) && (value == NullValue.TRUE || value == NullValue.FALSE)) {
+                    foldedValue = value;
+                    final ConstantExpression result = rewriter.newBooleanConstant(value == NullValue.TRUE, call.getPosition(), firstAdministrative(call, arguments));
+                    copyTrackedSubqueries(rewriter, result, call, arguments);
+                    return result;
+                }
+                if (value == NullValue.NULL && NullValue.ofNullColumn(call.getDataType()) == NullValue.NULL
+                        && isNullRepresentable(call.getDataType())) {
+                    // NULL in every execution, as a call that propagates the NULL of an argument, which binding folds
+                    foldedValue = value;
+                    final ConstantExpression result = rewriter.newNullConstant(call.getDataType(), call.getPosition(), firstAdministrative(call, arguments));
+                    copyTrackedSubqueries(rewriter, result, call, arguments);
+                    return result;
+                }
             }
-            if (value == NullValue.NULL && NullValue.ofNullColumn(call.getDataType()) == NullValue.NULL
-                    && isNullRepresentable(call.getDataType())) {
-                // NULL in every execution, as a call that propagates the NULL of an argument, which binding folds
-                foldedValue = value;
-                return rewriter.newNullConstant(call.getDataType(), call.getPosition());
-            }
-            final FunctionExpression rebuilt = rewriter.overNullRow(call, arguments);
-            if ((rebuilt.getFunctionFlags() & (BoundExpression.CONSTANT | BoundExpression.NON_DETERMINISTIC)) != BoundExpression.CONSTANT) {
+            final FunctionExpression rebuilt = rewriter.overArguments(call, arguments);
+            if ((rebuilt.getFunctionFlags() & (BoundExpression.CONSTANT | BoundExpression.NON_DETERMINISTIC)) != BoundExpression.CONSTANT
+                    || SqlExecutionRequirements.isObservedIncludingSubqueries(rebuilt)) {
                 foldedValue = value;
                 return rebuilt;
             }
             final BoundExpression folded = context.foldConstantCall(rebuilt);
+            if (folded != null && folded != rebuilt) {
+                copyTrackedSubqueries(rewriter, folded, call, arguments);
+            }
             foldedValue = folded instanceof ConstantExpression constant ? NullValue.of(constant) : value;
             return folded;
         } finally {
             arguments.clear();
         }
+    }
+
+    private static void copyTrackedSubqueries(
+            BoundExpressionRewriter rewriter,
+            BoundExpression target,
+            FunctionExpression call,
+            ObjList<BoundExpression> arguments
+    ) {
+        target.copyFoldedSubqueriesFrom(call);
+        for (int i = 0, n = arguments.size(); i < n; i++) {
+            rewriter.collectSubqueriesOnto(target, arguments.getQuick(i));
+        }
+    }
+
+    private static boolean isCallOrArgumentsObserved(FunctionExpression call, ObjList<BoundExpression> arguments) {
+        if (SqlExecutionRequirements.isObservedCall(call)) {
+            return true;
+        }
+        for (int i = 0, n = arguments.size(); i < n; i++) {
+            if (SqlExecutionRequirements.isObservedIncludingSubqueries(arguments.getQuick(i))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static @Nullable RequirementFact firstAdministrative(FunctionExpression call, ObjList<BoundExpression> arguments) {
+        for (int i = arguments.size() - 1; i > -1; i--) {
+            final RequirementFact fact = RequirementFact.firstAdministrative(arguments.getQuick(i));
+            if (fact != null) {
+                return fact;
+            }
+        }
+        return call.getAdministrativeFact();
     }
 
     /**

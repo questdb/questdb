@@ -150,6 +150,14 @@ JNIEXPORT jint JNICALL Java_io_questdb_std_Files_getMadvPopulateWrite(JNIEnv *e,
     return MADV_POPULATE_WRITE;
 }
 
+JNIEXPORT jint JNICALL Java_io_questdb_std_Files_getMadvHugepage(JNIEnv *e, jclass cls) {
+#ifdef MADV_HUGEPAGE
+    return MADV_HUGEPAGE;
+#else
+    return -1;
+#endif
+}
+
 JNIEXPORT jint JNICALL Java_io_questdb_std_Files_getPosixMadvRandom(JNIEnv *e, jclass cls) {
     return MADV_RANDOM;
 }

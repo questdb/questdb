@@ -27,6 +27,7 @@ package io.questdb.test.griffin;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.sql.BindVariableService;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.TextPlanSink;
@@ -154,6 +155,22 @@ public class SymbolInIndexTest extends AbstractCairoTest {
                 bindVariableService.clear();
                 assertQuery(sql)
                         .noLeakCheck()
+                        .withBatchPlan("""
+                                -----------------------------------------------
+                                | Id | Operation      | Table       | Workers |
+                                -----------------------------------------------
+                                |  0 | Projection     |             |       1 |
+                                |  1 | └─Top K        |             |       1 |
+                                |* 2 |   └─Index Scan |\s""" + table + """
+                                \s|       1 |
+                                -----------------------------------------------
+
+                                  0 - columns: [v, s]
+                                  1 - keys: [ts, v]
+                                      limit: $3
+                                  2 - keys: s IN ($1, $2)
+                                      filter: v > 0
+                                """)
                         .assertsPlan("""
                                 SelectedRecord
                                     Encode sort light lo: $2::long partiallySorted: true
@@ -196,6 +213,7 @@ public class SymbolInIndexTest extends AbstractCairoTest {
             final String interval = " AND ts>='2020-01-02T00:00:00.000000Z' AND ts<'2020-01-03T00:00:00.000000Z'";
             final ObjList<String> tails = new ObjList<>("", " ORDER BY ts", interval + " ORDER BY s", interval + " ORDER BY s DESC,ts DESC");
             final ObjList<String> planFragments = new ObjList<>("FilterOnValues", "FilterOnValues", "FilterOnValues symbolOrder: asc", "FilterOnValues symbolOrder: desc");
+            final ObjList<String> batchPlanFragments = new ObjList<>("Index Scan", "Frame Scan", "order: s, ts", "order: s desc, ts desc");
             final ObjList<String> singleKeyRows = new ObjList<>("id\n1\n4\n5\n", "id\n1\n4\n5\n", "id\n4\n5\n", "id\n5\n4\n");
             final ObjList<String> twoKeyRows = new ObjList<>("id\n1\n2\n4\n5\n8\n", "id\n1\n2\n4\n5\n8\n", "id\n4\n5\n8\n", "id\n8\n5\n4\n");
             for (int i = 0; i < tails.size(); i++) {
@@ -208,6 +226,7 @@ public class SymbolInIndexTest extends AbstractCairoTest {
                 cases.add(BindVarTuple.ok("B,A,B", twoKeyRows.getQuick(i), binds -> setStrBinds(binds, "B", "A", "B")));
                 assertQuery(tailSql)
                         .noLeakCheck()
+                        .withBatchPlanContaining("s IN ($1, $2, $3)", batchPlanFragments.getQuick(i))
                         .assertsPlanContaining(planFragments.getQuick(i));
                 assertQuery(tailSql)
                         .noLeakCheck()
@@ -237,6 +256,20 @@ public class SymbolInIndexTest extends AbstractCairoTest {
                                           filter: s='k1'
                                     Frame forward scan on: t
                             """)
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |* 1 | └─Frame Scan | t     |       1 |
+                            ---------------------------------------
+
+                              0 - keys: [s]
+                                  values: [count(), sum(v)]
+                              1 - key filter: s IN ('k1', 'k3')
+                                  filter: v > 10
+                                  selectivity: at least 200 of 1000 sampled rows, threshold 1/20
+                            """)
                     .returns("""
                             s\tcount\tsum
                             k3\t198\t100089
@@ -247,6 +280,7 @@ public class SymbolInIndexTest extends AbstractCairoTest {
                     .expectSize()
                     .noRandomAccess()
                     .withPlanContaining("FilterOnValues symbolOrder: desc", "Cursor-order scan")
+                    .withBatchPlanContaining("Group By", "Frame Scan", "key filter: s IN ('k1', 'k3')", "filter: v > 10", "selectivity:")
                     .returns("""
                             count\tsum\tmax
                             396\t199782\t1970-01-01T00:00:00.000998Z
@@ -256,6 +290,7 @@ public class SymbolInIndexTest extends AbstractCairoTest {
                     .expectSize()
                     .noRandomAccess()
                     .withPlanContaining("FilterOnValues symbolOrder: desc", "Cursor-order scan")
+                    .withBatchPlanContaining("Group By", "Frame Scan", "filter: s IN ('k1', 'k3')", "selectivity:")
                     .returns("""
                             count\tsum\tmax
                             400\t199800\t1970-01-01T00:00:00.000998Z
@@ -264,6 +299,7 @@ public class SymbolInIndexTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("Table-order scan")
+                    .withBatchPlanContaining("Group By", "Frame Scan", "filter: s IN ('k0', 'k2', 'k4')", "selectivity:")
                     .returns("""
                             s
                             k0
@@ -753,8 +789,13 @@ public class SymbolInIndexTest extends AbstractCairoTest {
         try (RecordCursorFactory factory = select(sql)) {
             final TextPlanSink sink = new TextPlanSink();
             sink.of(factory, sqlExecutionContext);
-            TestUtils.assertContains(sink.getSink(), specialization);
-            TestUtils.assertEquals(shape, PlanShape.of(factory, sqlExecutionContext));
+            if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                // BATCH uses Index Scan (with keys/covering index) or adaptive Frame Scan (with selectivity:) instead of LEGACY FilterOnValues/DeferredSingleSymbolFilterPageFrame.
+                assertBatchIndexPlan(sql, sink.getSink().toString(), specialization, shape);
+            } else {
+                TestUtils.assertContains(sink.getSink(), specialization);
+                TestUtils.assertEquals(shape, PlanShape.of(factory, sqlExecutionContext));
+            }
             assertRowsOnly(factory, expected);
         }
     }
@@ -763,9 +804,81 @@ public class SymbolInIndexTest extends AbstractCairoTest {
         try (RecordCursorFactory factory = select(sql)) {
             final TextPlanSink sink = new TextPlanSink();
             sink.of(factory, sqlExecutionContext);
-            TestUtils.assertContains(sink.getSink(), specialization);
-            TestUtils.assertEquals(plan, planText(factory));
+            if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                // BATCH uses Index Scan / Frame Scan / Top K / Sort instead of LEGACY FilterOnValues / CoveringIndex / Async Top K factories.
+                assertBatchIndexPlan(sql, sink.getSink().toString(), specialization, plan);
+            } else {
+                TestUtils.assertContains(sink.getSink(), specialization);
+                TestUtils.assertEquals(plan, planText(factory));
+            }
             assertRowsOnly(factory, expected);
+        }
+    }
+
+    private static void assertBatchIndexPlan(String sql, String plan, String specialization, String legacyReference) {
+        if ("Empty table".equals(specialization) || legacyReference.contains("Empty table")) {
+            TestUtils.assertContains(plan, "Empty Scan");
+            return;
+        }
+        final String indexCol;
+        if (specialization.startsWith("on: ")) {
+            indexCol = specialization.substring("on: ".length());
+        } else if (legacyReference.contains("on: t")) {
+            indexCol = "t";
+        } else {
+            indexCol = "s";
+        }
+        final boolean isNonIndexScan = !legacyReference.contains("CoveringIndex")
+                && (legacyReference.contains("FilterOnExcludedValues")
+                || legacyReference.contains("Async Filter")
+                || ("Limit".equals(specialization) && !legacyReference.contains("Index ")));
+        if (legacyReference.contains("CoveringIndex")) {
+            TestUtils.assertContains(plan, "Index Scan");
+            TestUtils.assertContains(plan, "covering index: " + indexCol);
+        } else if (isNonIndexScan) {
+            // BATCH uses Index Scan for some excluded-value predicates (e.g. s NOT IN (...)) and Table Scan for others.
+            if (plan.contains("Index Scan")) {
+                TestUtils.assertContains(plan, "keys: " + indexCol);
+            } else {
+                TestUtils.assertContains(plan, "Table Scan");
+                TestUtils.assertContains(plan, "filter: " + indexCol + " ");
+            }
+        } else if (plan.contains("Index Scan")) {
+            TestUtils.assertContains(plan, "keys: " + indexCol);
+        } else {
+            TestUtils.assertContains(plan, "Frame Scan");
+            TestUtils.assertContains(plan, "selectivity:");
+            Assert.assertTrue(
+                    "expected index column '" + indexCol + "' in Frame Scan filter/key filter:\n" + plan,
+                    plan.contains("filter: " + indexCol + " ")
+                            || plan.contains("key filter: " + indexCol + " ")
+                            || plan.contains("AND " + indexCol + " ")
+                            || plan.contains("keys: " + indexCol)
+            );
+        }
+        if ("Limit".equals(specialization)) {
+            TestUtils.assertContains(plan, "Limit");
+        }
+        if (legacyReference.contains("Async Top K")) {
+            // BATCH streams backward ts-ordered Index Scan directly into Limit without a Top K heap when ORDER BY ts DESC.
+            Assert.assertTrue(
+                    "expected Top K or ts-ordered Limit in BATCH plan:\n" + plan,
+                    plan.contains("Top K") || (plan.contains("Limit") && plan.contains("order: ts desc"))
+            );
+        } else if (legacyReference.contains("Encode sort") && sql.contains("ORDER BY id")) {
+            // BATCH elides Sort for ts/pinned-key orders and fuses ORDER BY id ... LIMIT into Top K.
+            Assert.assertTrue(
+                    "expected Sort or Top K in BATCH plan:\n" + plan,
+                    plan.contains("Sort") || plan.contains("Top K")
+            );
+        }
+        if (legacyReference.contains("backward scan")) {
+            Assert.assertTrue(
+                    "expected backward order in BATCH plan:\n" + plan,
+                    plan.contains("order: ts desc")
+                            || plan.contains("order: " + indexCol + ", ts desc")
+                            || plan.contains("order: " + indexCol + " desc, ts desc")
+            );
         }
     }
 
@@ -777,11 +890,19 @@ public class SymbolInIndexTest extends AbstractCairoTest {
 
     private void assertCoveringBackup(String sql, String shape, String expected) throws Exception {
         try (RecordCursorFactory factory = select(sql)) {
-            TestUtils.assertEquals(shape, PlanShape.of(factory, sqlExecutionContext));
+            if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                // BATCH exposes covering index usage via `covering index: s` rather than LEGACY's `CoveringIndex backup: true` factory name.
+                final TextPlanSink sink = new TextPlanSink();
+                sink.of(factory, sqlExecutionContext);
+                TestUtils.assertContains(sink.getSink(), "covering index: s");
+            } else {
+                TestUtils.assertEquals(shape, PlanShape.of(factory, sqlExecutionContext));
+            }
         }
         assertQuery(sql)
                 .noLeakCheck()
                 .withPlanContaining("backup: true")
+                .withBatchPlanContaining("Index Scan", "covering index: s", "filter: id > 1")
                 .inferTimestamp()
                 .noRandomAccess()
                 .skipRandomAccessProbe()

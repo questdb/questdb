@@ -11,14 +11,22 @@ mod delta_binary_packed;
 mod delta_length_array;
 /// Dictionary page readers and dictionary lookup abstractions.
 mod dictionary;
+/// Tests of the encoded indexes of dictionary pages (`RLE_DICTIONARY`).
+pub mod index_set;
 /// Plain-encoded primitive decoder (`PLAIN`).
 mod plain;
 /// Lightweight iterators used by hybrid RLE dictionary decoding.
 mod rle;
+/// Direct dictionary-code decoder for `LAYOUT_DICT` VarcharSlice columns.
+pub(crate) mod rle_dict_codes;
 /// Specialized RLE dictionary decoder for VarcharSlice columns.
 mod rle_dict_varchar_slice;
 /// Hybrid RLE + dictionary index decoder (`RLE_DICTIONARY`).
 mod rle_dictionary;
+/// Shared SIMD bit-unpacker for dictionary and delta decoders.
+pub(crate) mod simd_unpack;
+/// Moves values decoded one after the other to the rows that have one.
+pub(crate) mod spread;
 pub(crate) mod unpack;
 
 use crate::parquet::error::{fmt_err, ParquetResult};
@@ -33,6 +41,9 @@ pub(crate) use delta_binary_packed::MiniblockIterator;
 pub use delta_length_array::DeltaLAVarcharSliceDecoder;
 pub use plain::{PlainBooleanDecoder, PlainPrimitiveDecoder};
 pub use rle::{RepeatN, RleBooleanDecoder, RleIterator};
+pub(crate) use rle_dict_codes::{
+    build_dict_aux_entries, is_eligible_dict_len, next_dict_id, RleDictCodesDecoder,
+};
 pub use rle_dict_varchar_slice::RleDictVarcharSliceDecoder;
 pub use rle_dictionary::RleDictionaryDecoder;
 

@@ -32,10 +32,11 @@
 use crate::allocator::AcVec;
 use crate::kernel::error::KernelResult;
 use crate::kernel::expr::arena::Arena;
-use crate::kernel::expr::ops::text::kernels::compute;
+use crate::kernel::expr::ops::kernels::{splat, ALL_LANES, LANES};
+use crate::kernel::expr::ops::text::kernels::{compute, heads, lengths, map_views1};
 use crate::kernel::expr::ops::text::text_arg;
 use crate::kernel::expr::ops::text::unicode::{is_letter_or_digit, CaseMap, TO_LOWER, TO_UPPER};
-use crate::kernel::expr::ops::text::units::{copy_units, store, Units};
+use crate::kernel::expr::ops::text::units::{copy_units, store, Short, Units};
 use crate::kernel::expr::ops::text::utf::{decode, DECODE_SPARE};
 use crate::kernel::expr::ops::Family;
 use crate::kernel::expr::program::{Context, RawInstr};
@@ -43,7 +44,7 @@ use crate::kernel::expr::registry::{Args, Conversion, Cx, Kernel, KernelFn, Op};
 use crate::kernel::expr::types::{tag, SqlType};
 use crate::kernel::expr::vector::Vector;
 use crate::kernel::expr::view::{map_units, Encoding, Utf16, Utf8, View};
-use std::simd::cmp::SimdPartialOrd;
+use std::simd::cmp::{SimdPartialEq, SimdPartialOrd};
 use std::simd::{Select, Simd};
 
 pub(in crate::kernel::expr::ops) const FAMILY: Family = Family::new(resolve);
@@ -59,19 +60,19 @@ fn resolve(
     let is_utf8 = raw.ty.tag() == tag::VARCHAR;
     // a VARCHAR changes its case on the way to a STRING
     let reads_utf8 = is_utf8 || cx.arg_type(raw, 0)?.tag() == tag::VARCHAR;
-    let (name, run): (_, KernelFn) = match (raw.name, is_utf8) {
-        ("LOWER", false) if reads_utf8 => ("LOWER_VARCHAR", change_utf8::<false>),
-        ("UPPER", false) if reads_utf8 => ("UPPER_VARCHAR", change_utf8::<true>),
-        ("LOWER", false) => ("LOWER", change_utf16::<false>),
-        ("UPPER", false) => ("UPPER", change_utf16::<true>),
-        ("TRIM", false) => ("TRIM", trim::<Utf16, true, true>),
-        ("LTRIM", false) => ("LTRIM", trim::<Utf16, true, false>),
-        ("RTRIM", false) => ("RTRIM", trim::<Utf16, false, true>),
-        ("TRIM", true) => ("TRIM", trim::<Utf8, true, true>),
-        ("LTRIM", true) => ("LTRIM", trim::<Utf8, true, false>),
-        ("RTRIM", true) => ("RTRIM", trim::<Utf8, false, true>),
-        ("QUOTE_IDENT", false) => ("QUOTE_IDENT", quote::<Utf16>),
-        ("QUOTE_IDENT", true) => ("QUOTE_IDENT", quote::<Utf8>),
+    let run: KernelFn = match (raw.name, is_utf8) {
+        ("LOWER", false) if reads_utf8 => change_utf8::<false>,
+        ("UPPER", false) if reads_utf8 => change_utf8::<true>,
+        ("LOWER", false) => change_utf16::<false>,
+        ("UPPER", false) => change_utf16::<true>,
+        ("TRIM", false) => trim::<Utf16, true, true>,
+        ("LTRIM", false) => trim::<Utf16, true, false>,
+        ("RTRIM", false) => trim::<Utf16, false, true>,
+        ("TRIM", true) => trim::<Utf8, true, true>,
+        ("LTRIM", true) => trim::<Utf8, true, false>,
+        ("RTRIM", true) => trim::<Utf8, false, true>,
+        ("QUOTE_IDENT", false) => quote::<Utf16>,
+        ("QUOTE_IDENT", true) => quote::<Utf8>,
         _ => return Ok(None),
     };
     let encoding = if reads_utf8 && matches!(raw.name, "LOWER" | "UPPER") {
@@ -79,8 +80,7 @@ fn resolve(
     } else {
         raw.ty
     };
-    Ok(text_arg(raw, cx, 0, encoding, conversions)?
-        .then_some(Op::Kernel(Kernel::new(name, run, false))))
+    Ok(text_arg(raw, cx, 0, encoding, conversions)?.then_some(Op::Kernel(Kernel::new(run, false))))
 }
 
 /// The other case of a character of ASCII.
@@ -88,6 +88,19 @@ fn resolve(
 fn change_ascii<const UPPER: bool>(byte: u8) -> u8 {
     let first = if UPPER { b'a' } else { b'A' };
     byte ^ (((byte.wrapping_sub(first) < 26) as u8) << 5)
+}
+
+/// [`change_ascii`] of each character of a text.
+#[inline(always)]
+fn change_short<const UPPER: bool>(short: Short) -> Short {
+    short.map(
+        #[inline(always)]
+        |text| {
+            let first = if UPPER { b'a' } else { b'A' };
+            let is_changed = (text - Simd::splat(first)).simd_lt(Simd::splat(26));
+            is_changed.select(text ^ Simd::splat(0x20), text)
+        },
+    )
 }
 
 const fn case_map<const UPPER: bool>() -> &'static CaseMap {
@@ -134,6 +147,9 @@ fn change_utf16<const UPPER: bool>(cx: &mut Cx, args: &Args, out: &mut Vector) -
         out,
         #[inline(always)]
         |text, units, arena| {
+            if let Some(short) = Short::of::<Utf16>(units, text.is_ascii()) {
+                return change_short::<UPPER>(short).store::<Utf16>(arena);
+            }
             store::<Utf16>(arena, units.len() + UNITS, |room| {
                 let to = &mut room[..units.len()];
                 let is_ascii = text.is_ascii() || <Utf16 as Encoding>::is_ascii(units);
@@ -162,6 +178,9 @@ fn change_utf8<const UPPER: bool>(cx: &mut Cx, args: &Args, out: &mut Vector) ->
         out,
         #[inline(always)]
         |text, bytes, arena| {
+            if let Some(short) = Short::of::<Utf8>(bytes, text.is_ascii()) {
+                return change_short::<UPPER>(short).store::<Utf16>(arena);
+            }
             let mut is_malformed = false;
             let view = store::<Utf16>(arena, bytes.len() + DECODE_SPARE, |to| {
                 if text.is_ascii() || bytes.is_ascii() {
@@ -213,6 +232,43 @@ fn transform<E: Units>(
     )
 }
 
+/// Trims leading and/or trailing U+0020 spaces from one non-empty view that is
+/// already known to start or end with a space.
+#[inline]
+fn trim_one<E: Units, const START: bool, const END: bool>(text: View) -> View {
+    // SAFETY: called only on selected non-empty views of encoding `E`.
+    let units = unsafe { text.units::<E>() };
+    let space = E::of_ascii(b' ');
+    let mut end = units.len();
+    if END {
+        while end > 0 && units[end - 1] == space {
+            end -= 1;
+        }
+    }
+    let mut start = 0usize;
+    if START {
+        while start < end && units[start] == space {
+            start += 1;
+        }
+    }
+    if start == 0 {
+        return text.first::<E>(end);
+    }
+    let trimmed = &units[start..end];
+    let bytes = E::bytes(trimmed);
+    let prefix = crate::kernel::expr::view::prefix_of(bytes);
+    View::from_parts(
+        trimmed.len(),
+        text.is_ascii(),
+        prefix,
+        if trimmed.is_empty() {
+            0
+        } else {
+            bytes.as_ptr() as u64
+        },
+    )
+}
+
 /// `Chars.trim` and `Utf8s.trim`: the text without the spaces at its start,
 /// its end, or both. Of all white space Java trims U+0020 alone.
 fn trim<E: Units, const START: bool, const END: bool>(
@@ -220,29 +276,47 @@ fn trim<E: Units, const START: bool, const END: bool>(
     args: &Args,
     out: &mut Vector,
 ) -> KernelResult<()> {
-    transform::<E>(
+    let a = args.get(0)?;
+    let unit_mask = if size_of::<E::Unit>() == 1 {
+        0xFFu64 << 32
+    } else {
+        0xFFFFu64 << 32
+    };
+    let space_first = (b' ' as u64) << 32;
+    let space_unit = E::of_ascii(b' ');
+    map_views1(
         cx,
-        args,
+        a,
         out,
         #[inline(always)]
-        |text, units, _| {
-            let is_kept = |&unit: &E::Unit| unit != E::of_ascii(b' ');
-            let end = if END {
-                units.iter().rposition(is_kept).map_or(0, |last| last + 1)
-            } else {
-                units.len()
-            };
-            let units = &units[..end];
-            let start = if START {
-                units.iter().position(is_kept).unwrap_or(end)
+        move |views| {
+            let mut result = *views;
+            let h = heads(views);
+            let non_empty = lengths(h).simd_gt(splat(0));
+            let mut todo = if START {
+                let lead_space = (h & splat(unit_mask)).simd_eq(splat(space_first));
+                (non_empty & lead_space).to_bitmask() & ALL_LANES
             } else {
                 0
             };
-            if start == 0 {
-                // it needs no look at the text
-                return Ok(text.first::<E>(end));
+            if END {
+                let mut check_end = (non_empty.to_bitmask() & ALL_LANES) & !todo;
+                while check_end != 0 {
+                    let lane = check_end.trailing_zeros() as usize % LANES;
+                    check_end &= check_end - 1;
+                    // SAFETY: selected non-empty view of encoding `E`.
+                    let units = unsafe { views[lane].units::<E>() };
+                    if units[units.len() - 1] == space_unit {
+                        todo |= 1 << lane;
+                    }
+                }
             }
-            View::text::<E>(&units[start..], text.is_ascii())
+            while todo != 0 {
+                let lane = todo.trailing_zeros() as usize % LANES;
+                todo &= todo - 1;
+                result[lane] = trim_one::<E, START, END>(views[lane]);
+            }
+            result
         },
     )
 }

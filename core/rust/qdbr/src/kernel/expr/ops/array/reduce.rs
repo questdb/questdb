@@ -71,7 +71,7 @@ fn resolve(
 ) -> KernelResult<Option<Op>> {
     // a closure, which compiles for the tier, see `ops::kernels`
     macro_rules! reducing {
-        ($null:expr, |$array:ident| $value:expr) => {
+        ($null:expr, |$elems:ident| $fast:expr, |$array:ident| $value:expr) => {
             |cx, args, out| {
                 reduce(
                     cx,
@@ -79,24 +79,40 @@ fn resolve(
                     out,
                     $null,
                     #[inline(always)]
+                    |$elems| $fast,
+                    #[inline(always)]
                     |$array| $value,
                 )
             }
         };
     }
     let run: KernelFn = match raw.name {
-        "ARRAY_AVG" => reducing!(NULL, |array| average(array)),
-        "ARRAY_COUNT" => reducing!(0, |array| Ok(count_finite(array)? as i32)),
-        "ARRAY_MAX" => reducing!(NULL, |array| extreme::<true>(array)),
-        "ARRAY_MIN" => reducing!(NULL, |array| extreme::<false>(array)),
-        "ARRAY_STDDEV_POP" => reducing!(NULL, |array| deviation::<false>(array)),
-        "ARRAY_STDDEV_SAMP" => reducing!(NULL, |array| deviation::<true>(array)),
-        "ARRAY_SUM" => reducing!(NULL, |array| sum(array)),
+        "ARRAY_AVG" => reducing!(NULL, |elems| average_elems(elems), |array| average(array)),
+        "ARRAY_COUNT" => reducing!(0, |elems| count_finite_elems(elems) as i32, |array| Ok(
+            count_finite(array)? as i32
+        )),
+        "ARRAY_MAX" => reducing!(
+            NULL,
+            |elems| extreme_elems::<true>(elems),
+            |array| extreme::<true>(array)
+        ),
+        "ARRAY_MIN" => reducing!(
+            NULL,
+            |elems| extreme_elems::<false>(elems),
+            |array| extreme::<false>(array)
+        ),
+        "ARRAY_STDDEV_POP" => reducing!(NULL, |elems| deviation_elems::<false>(elems), |array| {
+            deviation::<false>(array)
+        }),
+        "ARRAY_STDDEV_SAMP" => reducing!(NULL, |elems| deviation_elems::<true>(elems), |array| {
+            deviation::<true>(array)
+        }),
+        "ARRAY_SUM" => reducing!(NULL, |elems| sum_elems(elems), |array| sum(array)),
         "ARRAY_DOT_PRODUCT" => {
             check_call(raw, 2, 1)?;
             let is_array =
                 array_arg(raw, cx, 0, conversions)? && array_arg(raw, cx, 1, conversions)?;
-            let kernel = Kernel::new("ARRAY_DOT_PRODUCT", dot_product, true);
+            let kernel = Kernel::new(dot_product, true);
             return Ok(is_array.then_some(Op::Kernel(kernel)));
         }
         "ARRAY_SCALAR_DOT_PRODUCT" => {
@@ -106,7 +122,7 @@ fn resolve(
             }
             convert_arg(raw, cx, 1, SqlType::DOUBLE, Mode::Implicit, conversions)?;
             return Ok(Some(Op::Guarded {
-                kernel: Kernel::new("ARRAY_SCALAR_DOT_PRODUCT", scalar_dot_product, false),
+                kernel: Kernel::new(scalar_dot_product, false),
                 first: 0,
                 guard: rows::keep_present::<{ tag::ARRAY as i32 }>,
             }));
@@ -117,27 +133,56 @@ fn resolve(
             let is_array =
                 array_arg(raw, cx, 1, conversions)? && array_arg(raw, cx, 2, conversions)?;
             return Ok(is_array.then_some(Op::Staged {
-                kernel: Kernel::new("L2PRICE_ARRAY", l2_price, true),
-                staging: Staging { operand: target_prices_sizes, keep: keep_all },
+                kernel: Kernel::new(l2_price, true),
+                staging: &Staging { operand: target_prices_sizes, keep: keep_all },
             }));
         }
         _ => return Ok(None),
     };
     check_call(raw, 1, 0)?;
-    let kernel = Kernel::new("ARRAY_REDUCE", run, false);
+    let kernel = Kernel::new(run, false);
     Ok(array_arg(raw, cx, 0, conversions)?.then_some(Op::Kernel(kernel)))
 }
 
-/// Applies `f` to the array of each row; the result for NULL is `null`.
+#[inline(always)]
+fn reduce_fallback<T: Value>(
+    arrays: &Arrays,
+    row: usize,
+    null: T,
+    f: impl Fn(&Array) -> KernelResult<T>,
+) -> KernelResult<T> {
+    std::hint::cold_path();
+    match arrays.at(row)? {
+        Some(array) => f(&array),
+        None => Ok(null),
+    }
+}
+
+/// Applies `f_1d` (when 1D stored entry) or `f` to the array of each row;
+/// the result for NULL is `null`.
 #[inline(always)]
 fn reduce<T: Value>(
     cx: &mut Cx,
     args: &Args,
     out: &mut Vector,
     null: T,
+    f_1d: impl Fn(&[Element]) -> T,
     f: impl Fn(&Array) -> KernelResult<T>,
 ) -> KernelResult<()> {
     let arrays = Arrays::of(args, 0, cx.rows)?;
+    if arrays.is_1d_double() {
+        return compute_values(
+            cx,
+            is_shared(args)?,
+            out,
+            #[inline(always)]
+            |row, _| match arrays.at_1d(row) {
+                Some(Some(elems)) => Ok(f_1d(elems)),
+                Some(None) => Ok(null),
+                None => Ok(reduce_fallback(&arrays, row, null, &f)?),
+            },
+        );
+    }
     compute_values(
         cx,
         is_shared(args)?,
@@ -148,6 +193,152 @@ fn reduce<T: Value>(
             None => Ok(null),
         },
     )
+}
+
+/// 1D contiguous finite count, skipping SIMD reduction for short arrays (`len < LANES`).
+#[inline(always)]
+fn count_finite_elems(elements: &[Element]) -> usize {
+    let (chunks, rest) = elements.as_chunks::<LANES>();
+    let mut count = 0usize;
+    if !chunks.is_empty() {
+        let mut counts = splat(0i64);
+        for chunk in chunks {
+            counts -= load(chunk).is_finite().to_simd();
+        }
+        count = counts.reduce_sum() as usize;
+    }
+    for element in rest {
+        count += is_finite(double(element)) as usize;
+    }
+    count
+}
+
+/// 1D contiguous compensated sum, preserving exact Java Kahan overflow semantics.
+#[inline(always)]
+fn sum_elems(elements: &[Element]) -> f64 {
+    if SUMS_BY_COLUMNS {
+        let sum = by_columns::<true>(elements);
+        if is_finite(sum) {
+            return sum;
+        }
+    }
+    let mut kahan = Kahan { sum: NULL, compensation: 0.0 };
+    for element in elements {
+        let value = double(element);
+        if is_finite(value) {
+            if !is_finite(kahan.sum) && kahan.compensation == 0.0 {
+                kahan.sum = 0.0;
+            }
+            kahan.add(value);
+        }
+    }
+    kahan.sum
+}
+
+/// 1D contiguous average, skipping SIMD horizontal reduction on short arrays.
+#[inline(always)]
+fn average_elems(elements: &[Element]) -> f64 {
+    if SUMS_BY_COLUMNS {
+        let sum = by_columns::<false>(elements);
+        if is_finite(sum) {
+            return sum / count_finite_elems(elements) as f64;
+        }
+    }
+    let (chunks, rest) = elements.as_chunks::<LANES>();
+    let mut sum = 0.0;
+    let mut count = 0i64;
+    if !chunks.is_empty() {
+        let mut counts = splat(0i64);
+        for chunk in chunks {
+            let x = load(chunk);
+            let is_counted = x.is_finite();
+            counts -= is_counted.to_simd();
+            add_in_order(&mut sum, x, is_counted);
+        }
+        count = counts.reduce_sum();
+    }
+    for element in rest {
+        let x = double(element);
+        if is_finite(x) {
+            sum += x;
+            count += 1;
+        }
+    }
+    if count == 0 {
+        NULL
+    } else {
+        sum / count as f64
+    }
+}
+
+/// 1D contiguous min or max, preserving exact Java signed-zero tie breaking.
+#[inline(always)]
+fn extreme_elems<const IS_MAX: bool>(elements: &[Element]) -> f64 {
+    let start = if IS_MAX {
+        f64::NEG_INFINITY
+    } else {
+        f64::INFINITY
+    };
+    let (chunks, rest) = elements.as_chunks::<LANES>();
+    let mut result = start;
+    if !chunks.is_empty() {
+        let mut best = splat(start);
+        for chunk in chunks {
+            let x = load(chunk);
+            let is_better = if IS_MAX {
+                x.simd_gt(best)
+            } else {
+                x.simd_lt(best)
+            };
+            best = (x.is_finite() & is_better).select(x, best);
+        }
+        result = if IS_MAX {
+            best.reduce_max()
+        } else {
+            best.reduce_min()
+        };
+    }
+    for element in rest {
+        let x = double(element);
+        let is_better = if IS_MAX { x > result } else { x < result };
+        if is_better && is_finite(x) {
+            result = x;
+        }
+    }
+    if result == 0.0 {
+        result = elements
+            .iter()
+            .map(double)
+            .find(|&value| value == 0.0)
+            .unwrap_or(result);
+    }
+    if is_finite(result) {
+        result
+    } else {
+        NULL
+    }
+}
+
+/// 1D contiguous standard deviation via Welford's algorithm.
+#[inline(always)]
+fn deviation_elems<const IS_SAMPLE: bool>(elements: &[Element]) -> f64 {
+    let (mut mean, mut squares, mut count) = (0.0, 0.0, 0i64);
+    for element in elements {
+        let value = double(element);
+        if is_finite(value) {
+            let old = mean;
+            count += 1;
+            mean += (value - mean) / count as f64;
+            squares += (value - mean) * (value - old);
+        }
+    }
+    let divisor = count - IS_SAMPLE as i64;
+    if divisor <= 0 {
+        return NULL;
+    }
+    let variance: f64 = squares / divisor as f64;
+    let variance = if variance < 0.0 { 0.0 } else { variance };
+    variance.sqrt()
 }
 
 /// Adds the elements to `state` in row-major order: [`LANES`] at a time with
@@ -419,60 +610,96 @@ fn deviation<const IS_SAMPLE: bool>(array: &Array) -> KernelResult<f64> {
     Ok(variance.sqrt())
 }
 
+/// Contiguous dot product of two equal-length element slices.
+#[inline(always)]
+fn dot_product_elems(xs: &[Element], ys: &[Element]) -> f64 {
+    let mut sum = 0.0;
+    let (x_chunks, x_rest) = xs.as_chunks::<LANES>();
+    let (y_chunks, y_rest) = ys.as_chunks::<LANES>();
+    for (x, y) in x_chunks.iter().zip(y_chunks) {
+        let (x, y) = (load(x), load(y));
+        add_in_order(&mut sum, x * y, x.is_finite() & y.is_finite());
+    }
+    for (x, y) in x_rest.iter().zip(y_rest) {
+        add_product(&mut sum, double(x), double(y));
+    }
+    sum
+}
+
 /// The sum of the products of the elements that are finite in both arrays, 0
 /// when one of them is NULL.
 fn dot_product(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
     let (left, right) = (Arrays::of(args, 0, cx.rows)?, Arrays::of(args, 1, cx.rows)?);
     let position = extra(cx, 2, 0)?;
+    if left.is_1d_double() && right.is_1d_double() {
+        return compute_values(
+            cx,
+            is_shared(args)?,
+            out,
+            #[inline(always)]
+            |row, arena| {
+                if let (Some(a), Some(b)) = (left.at_1d(row), right.at_1d(row)) {
+                    let (Some(xs), Some(ys)) = (a, b) else {
+                        return Ok(0.0);
+                    };
+                    if xs.len() == ys.len() {
+                        return Ok(dot_product_elems(xs, ys));
+                    }
+                }
+                std::hint::cold_path();
+                dot_product_row(&left, &right, row, position, arena)
+            },
+        );
+    }
     compute_values(
         cx,
         is_shared(args)?,
         out,
         #[inline(always)]
-        |row, arena| {
-            let (Some(a), Some(b)) = (left.at(row)?, right.at(row)?) else {
-                return Ok(0.0);
-            };
-            if a.shape() != b.shape() {
-                let kind = ErrorKind::ArrayShapesDiffer;
-                return Err(shapes_error(kind, position, &a, &b, arena));
-            }
-            let mut sum = 0.0;
-            if let (Some(xs), Some(ys)) = (a.contiguous(), b.contiguous()) {
-                let (x_chunks, x_rest) = xs.as_chunks::<LANES>();
-                let (y_chunks, y_rest) = ys.as_chunks::<LANES>();
-                for (x, y) in x_chunks.iter().zip(y_chunks) {
-                    let (x, y) = (load(x), load(y));
-                    add_in_order(&mut sum, x * y, x.is_finite() & y.is_finite());
-                }
-                for (x, y) in x_rest.iter().zip(y_rest) {
+        |row, arena| dot_product_row(&left, &right, row, position, arena),
+    )
+}
+
+#[inline(always)]
+fn dot_product_row(
+    left: &Arrays,
+    right: &Arrays,
+    row: usize,
+    position: i64,
+    arena: &mut crate::kernel::expr::arena::Arena,
+) -> Result<f64, Fault> {
+    let (Some(a), Some(b)) = (left.at(row)?, right.at(row)?) else {
+        return Ok(0.0);
+    };
+    if a.shape() != b.shape() {
+        let kind = ErrorKind::ArrayShapesDiffer;
+        return Err(shapes_error(kind, position, &a, &b, arena));
+    }
+    if let (Some(xs), Some(ys)) = (a.contiguous(), b.contiguous()) {
+        return Ok(dot_product_elems(xs, ys));
+    }
+    let mut sum = 0.0;
+    let dims = a.dims();
+    let (a_strides, b_strides) = (a.broadcast_strides(dims), b.broadcast_strides(dims));
+    let inner = dims.saturating_sub(1);
+    let len = a.length(inner);
+    walk(
+        a.shape(),
+        [&a_strides, &b_strides],
+        #[inline(always)]
+        |[at_a, at_b]| -> KernelResult<()> {
+            let x = a.run(at_a, a_strides[inner], len)?;
+            let y = b.run(at_b, b_strides[inner], len)?;
+            for at in 0..len {
+                let pair = (x.elements.get(at * x.stride), y.elements.get(at * y.stride));
+                if let (Some(x), Some(y)) = pair {
                     add_product(&mut sum, double(x), double(y));
                 }
-                return Ok(sum);
             }
-            let dims = a.dims();
-            let (a_strides, b_strides) = (a.broadcast_strides(dims), b.broadcast_strides(dims));
-            let inner = dims.saturating_sub(1);
-            let len = a.length(inner);
-            walk(
-                a.shape(),
-                [&a_strides, &b_strides],
-                #[inline(always)]
-                |[at_a, at_b]| -> KernelResult<()> {
-                    let x = a.run(at_a, a_strides[inner], len)?;
-                    let y = b.run(at_b, b_strides[inner], len)?;
-                    for at in 0..len {
-                        let pair = (x.elements.get(at * x.stride), y.elements.get(at * y.stride));
-                        if let (Some(x), Some(y)) = pair {
-                            add_product(&mut sum, double(x), double(y));
-                        }
-                    }
-                    Ok(())
-                },
-            )?;
-            Ok(sum)
+            Ok(())
         },
-    )
+    )?;
+    Ok(sum)
 }
 
 #[inline(always)]
@@ -485,6 +712,53 @@ fn add_product(sum: &mut f64, x: f64, y: f64) {
 fn scalar_dot_product(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
     let arrays = Arrays::of(args, 0, cx.rows)?;
     let numbers = args.get(1)?.per_row::<f64>(cx.rows)?;
+    if arrays.is_1d_double() {
+        return compute_values(
+            cx,
+            is_shared(args)?,
+            out,
+            #[inline(always)]
+            |row, _| {
+                if let Some(entry) = arrays.at_1d(row) {
+                    let Some(elems) = entry else {
+                        return Ok(NULL);
+                    };
+                    let number = numbers.at(row);
+                    if !is_finite(number) {
+                        return Ok(NULL);
+                    }
+                    let mut sum = 0.0;
+                    let (chunks, rest) = elems.as_chunks::<LANES>();
+                    if !chunks.is_empty() {
+                        let factor = splat(number);
+                        for chunk in chunks {
+                            let x = load(chunk);
+                            add_in_order(&mut sum, x * factor, x.is_finite());
+                        }
+                    }
+                    for element in rest {
+                        add_product(&mut sum, double(element), number);
+                    }
+                    return Ok(sum);
+                }
+                let Some(array) = arrays.at(row)? else {
+                    return Ok(NULL);
+                };
+                let number = numbers.at(row);
+                if !is_finite(number) {
+                    return Ok(NULL);
+                }
+                Ok(fold(
+                    &array,
+                    0.0,
+                    #[inline(always)]
+                    |sum, x| add_in_order(sum, x * splat(number), x.is_finite()),
+                    #[inline(always)]
+                    |sum, x| add_product(sum, x, number),
+                )?)
+            },
+        );
+    }
     compute_values(
         cx,
         is_shared(args)?,
@@ -533,53 +807,100 @@ fn l2_price(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
     let targets = args.get(0)?.per_row::<f64>(cx.rows)?;
     let (all_sizes, all_prices) = (Arrays::of(args, 1, cx.rows)?, Arrays::of(args, 2, cx.rows)?);
     let (sizes_at, prices_at) = (extra(cx, 3, 0)?, extra(cx, 3, 1)?);
+    if all_sizes.is_1d_double() && all_prices.is_1d_double() {
+        return compute_values(
+            cx,
+            is_shared(args)?,
+            out,
+            #[inline(always)]
+            |row, _| {
+                if let (Some(sizes_opt), Some(prices_opt)) =
+                    (all_sizes.at_1d(row), all_prices.at_1d(row))
+                {
+                    let (Some(sizes), Some(prices)) = (sizes_opt, prices_opt) else {
+                        return Ok(NULL);
+                    };
+                    if sizes.len() != prices.len() {
+                        return Err(RowError::new(ErrorKind::ArrayPriceCount, [sizes_at]).into());
+                    }
+                    let target = targets.at(row);
+                    let (mut total_size, mut total_price, mut remaining) = (0.0, 0.0, target);
+                    for (level, (s, p)) in sizes.iter().zip(prices).enumerate() {
+                        let (size, price) = (double(s), double(p));
+                        total_size += size;
+                        if total_size >= target {
+                            return Ok(match level {
+                                0 => price,
+                                _ => (total_price + remaining * price) / target,
+                            });
+                        }
+                        total_price += size * price;
+                        remaining -= size;
+                    }
+                    return Ok(NULL);
+                }
+                std::hint::cold_path();
+                l2_price_row(&targets, &all_sizes, &all_prices, row, sizes_at, prices_at)
+            },
+        );
+    }
     compute_values(
         cx,
         is_shared(args)?,
         out,
         #[inline(always)]
-        |row, _| {
-            let (Some(sizes), Some(prices)) = (all_sizes.at(row)?, all_prices.at(row)?) else {
-                return Ok(NULL);
-            };
-            if sizes.dims() != 1 || prices.dims() != 1 {
-                let position = if sizes.dims() != 1 {
-                    sizes_at
-                } else {
-                    prices_at
-                };
-                return Err(not_one_dimensional(position, 1));
-            }
-            let count = prices.length(0);
-            if sizes.length(0) != count {
-                return Err(RowError::new(ErrorKind::ArrayPriceCount, [sizes_at]).into());
-            }
-            let (sizes, prices) = (
-                sizes.run(0, sizes.stride(0), count)?,
-                prices.run(0, prices.stride(0), count)?,
-            );
-            let target = targets.at(row);
-            let (mut total_size, mut total_price, mut remaining) = (0.0, 0.0, target);
-            for level in 0..count {
-                let (Some(size), Some(price)) = (
-                    sizes.elements.get(level * sizes.stride).map(double),
-                    prices.elements.get(level * prices.stride).map(double),
-                ) else {
-                    break;
-                };
-                total_size += size;
-                if total_size >= target {
-                    return Ok(match level {
-                        0 => price,
-                        _ => (total_price + remaining * price) / target,
-                    });
-                }
-                total_price += size * price;
-                remaining -= size;
-            }
-            Ok(NULL)
-        },
+        |row, _| l2_price_row(&targets, &all_sizes, &all_prices, row, sizes_at, prices_at),
     )
+}
+
+#[inline(always)]
+fn l2_price_row(
+    targets: &crate::kernel::expr::vector::PerRow<f64>,
+    all_sizes: &Arrays,
+    all_prices: &Arrays,
+    row: usize,
+    sizes_at: i64,
+    prices_at: i64,
+) -> Result<f64, Fault> {
+    let (Some(sizes), Some(prices)) = (all_sizes.at(row)?, all_prices.at(row)?) else {
+        return Ok(NULL);
+    };
+    if sizes.dims() != 1 || prices.dims() != 1 {
+        let position = if sizes.dims() != 1 {
+            sizes_at
+        } else {
+            prices_at
+        };
+        return Err(not_one_dimensional(position, 1));
+    }
+    let count = prices.length(0);
+    if sizes.length(0) != count {
+        return Err(RowError::new(ErrorKind::ArrayPriceCount, [sizes_at]).into());
+    }
+    let (sizes, prices) = (
+        sizes.run(0, sizes.stride(0), count)?,
+        prices.run(0, prices.stride(0), count)?,
+    );
+    let target = targets.at(row);
+    let (mut total_size, mut total_price, mut remaining) = (0.0, 0.0, target);
+    for level in 0..count {
+        let (Some(size), Some(price)) = (
+            sizes.elements.get(level * sizes.stride).map(double),
+            prices.elements.get(level * prices.stride).map(double),
+        ) else {
+            break;
+        };
+        total_size += size;
+        if total_size >= target {
+            return Ok(match level {
+                0 => price,
+                _ => (total_price + remaining * price) / target,
+            });
+        }
+        total_price += size * price;
+        remaining -= size;
+    }
+    Ok(NULL)
 }
 
 /// The error of an operation over one-dimensional arrays; `words` picks its

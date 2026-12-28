@@ -28,6 +28,7 @@
 use crate::allocator::AcVec;
 use crate::kernel::error::KernelResult;
 use crate::kernel::expr::errors::{ErrorKind, RowError};
+use crate::kernel::expr::ops::kernels::V;
 use crate::kernel::expr::ops::text::format::{short_digits, signed};
 use crate::kernel::expr::ops::text::kernels::compute;
 use crate::kernel::expr::ops::text::limit_of;
@@ -35,7 +36,7 @@ use crate::kernel::expr::ops::text::units::{store, Ascii, Units};
 use crate::kernel::expr::ops::{convert_arg, Family};
 use crate::kernel::expr::program::{Context, RawInstr};
 use crate::kernel::expr::registry::{Args, Conversion, Cx, Kernel, Mode, Op};
-use crate::kernel::expr::rows::split;
+use crate::kernel::expr::rows::{by_lanes, split};
 use crate::kernel::expr::types::{nulls, tag, SqlType};
 use crate::kernel::expr::vector::Vector;
 use crate::kernel::expr::view::{Utf16, Utf8, View};
@@ -51,11 +52,7 @@ fn resolve(
     match (raw.name, raw.ty.tag(), raw.args.len()) {
         ("SIZE_PRETTY", tag::STRING, 1) => {
             convert_arg(raw, cx, 0, SqlType::LONG, Mode::Implicit, conversions)?;
-            Ok(Some(Op::Kernel(Kernel::new(
-                "SIZE_PRETTY",
-                size_pretty,
-                false,
-            ))))
+            Ok(Some(Op::Kernel(Kernel::new(size_pretty, false))))
         }
         ("BAR", tag::VARCHAR, 4) => {
             for index in 0..3 {
@@ -64,12 +61,13 @@ fn resolve(
             convert_arg(raw, cx, 3, SqlType::INT, Mode::Implicit, conversions)?;
             limit_of(raw.name, raw.imms, raw.args.len())?;
             Ok(Some(Op::Guarded {
-                kernel: Kernel::new("BAR", bar, true),
+                kernel: Kernel::new(bar, true),
                 // Java reads the range and the width where the value is a
                 // number, infinities included
                 first: 0,
                 guard: |tier, value, sel, kept| {
-                    split::<f64, _>(tier, value, sel, |v| v.simd_eq(v).to_bitmask(), kept, None)
+                    let is_number = by_lanes(|v: V<f64>| v.simd_eq(v).to_bitmask());
+                    split::<f64, _>(tier, value, sel, is_number, kept, None)
                 },
             }))
         }
@@ -80,11 +78,7 @@ fn resolve(
             } else if source != tag::BINARY {
                 return Ok(None);
             }
-            Ok(Some(Op::Kernel(Kernel::new(
-                "TO_CHAR_BINARY",
-                hex_dump,
-                false,
-            ))))
+            Ok(Some(Op::Kernel(Kernel::new(hex_dump, false))))
         }
         _ => Ok(None),
     }

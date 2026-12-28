@@ -38,7 +38,8 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.batch.BatchRecordCursorFactory;
-import io.questdb.griffin.batch.ExplainNode;
+import io.questdb.griffin.batch.plan.ExplainNode;
+import io.questdb.griffin.batch.ResultBatch;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.mp.WorkerPoolMode;
 import io.questdb.mp.continuation.TaskWait;
@@ -53,6 +54,7 @@ import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -61,7 +63,142 @@ import java.util.concurrent.atomic.AtomicInteger;
  * is the reference of their rows.
  */
 public class BatchWaitingPredicateTest extends AbstractCairoTest {
+    private static final String SEQ_TABLE = "CREATE TABLE seq AS (SELECT x n, timestamp_sequence(0, 3_600_000_000L) ts FROM long_sequence(512))"
+            + " TIMESTAMP(ts) PARTITION BY DAY";
     private static final String WAITS = " FROM long_sequence(1) WHERE wait_wal_table('foo')";
+
+    @Test
+    public void testAPredicateCallsAFunctionForTheRowsThatItsConsumerReads() throws Exception {
+        // a predicate that a consumer drives calls the function of an extension as LEGACY does, which reads row by row
+        assertMemoryLeak(() -> {
+            for (String[] test : new String[][]{
+                    {"SELECT x FROM (SELECT x FROM long_sequence(9) LIMIT 5) WHERE test_latched_counter()", "1 2 3 4 5 "},
+                    {"SELECT x FROM (SELECT x FROM long_sequence(9) LIMIT 5) WHERE x % 2 = 0 AND test_latched_counter()", "1 2 "},
+                    {"SELECT y FROM (SELECT x + 1 y FROM (SELECT x FROM long_sequence(9) LIMIT 5)) WHERE test_latched_counter() OR y < 3", "1 2 3 4 5 "},
+                    {"SELECT s, c FROM (SELECT x % 2 s, count() c FROM long_sequence(9) GROUP BY s ORDER BY s) WHERE s = 1 OR test_latched_counter()", "1 1 "},
+                    // each row of the probe has three pairs, and each pair that a join tests is a row of the consumer
+                    {"SELECT b.x FROM (SELECT x % 3 k FROM long_sequence(3)) a JOIN (SELECT x, x % 3 k FROM long_sequence(9)) b"
+                            + " ON a.k = b.k AND test_latched_counter()", "1 2 3 4 5 6 7 8 9 "},
+                    {"SELECT b.x FROM (SELECT x % 3 k FROM long_sequence(3)) a LEFT JOIN (SELECT x, x % 3 k FROM long_sequence(9)) b"
+                            + " ON a.k = b.k AND (a.k + b.x < 0 OR test_latched_counter())", "1 2 3 4 5 6 7 8 9 "},
+                    {"SELECT b.x FROM (SELECT x % 3 k FROM long_sequence(3)) a JOIN (SELECT x, x % 3 k FROM long_sequence(9)) b"
+                            + " ON a.k < b.k AND test_latched_counter()", "1 2 3 4 5 6 7 8 9 "},
+            }) {
+                assertCalls(test[0], test[1]);
+            }
+        });
+    }
+
+    @Test
+    public void testAPredicateCallsAFunctionForTheRowsThatItsConsumerReadsBehindDrivers() throws Exception {
+        // the drivers read ahead of the consumer, so they leave it the calls that others observe. They evaluate the
+        // conjuncts before such a call, and all of them where every row is read anyway
+        assertParallel((engine, context) -> {
+            for (String[] test : new String[][]{
+                    {"SELECT x FROM long_sequence(5_000) WHERE test_latched_counter()", "1 2 3 "},
+                    {"SELECT x FROM long_sequence(5_000) WHERE x % 2 = 0 AND test_latched_counter()", "1 2 3 "},
+                    {"SELECT n FROM seq WHERE test_latched_counter()", "1 2 3 "},
+                    {"SELECT n FROM seq WHERE n % 2 = 0 AND test_latched_counter()", "1 2 3 "},
+                    {"SELECT m FROM (SELECT n + 1 m FROM seq) WHERE m = 3 OR test_latched_counter()", "1 1 2 "},
+                    {"SELECT a.n FROM seq a JOIN seq b ON a.n = b.n AND test_latched_counter()", "1 2 3 "},
+                    {"SELECT a.n FROM seq a LEFT JOIN seq b ON a.n = b.n AND test_latched_counter()", "1 2 3 "},
+                    {"SELECT a.n FROM seq a LEFT JOIN seq b ON a.n = b.n WHERE b.n > 1 OR test_latched_counter()", "1 1 1 "},
+                    {"SELECT n FROM seq WHERE EXISTS (SELECT 1 FROM seq b WHERE b.n = seq.n"
+                            + " AND (dateadd('y', 100, b.ts) < seq.ts OR test_latched_counter()))", "1 2 3 "},
+                    // the build reads all 512 rows of its input first
+                    {"SELECT n FROM seq WHERE EXISTS (SELECT 1 FROM seq b WHERE b.n % 8 = seq.n AND test_latched_counter())", "512 512 512 "},
+            }) {
+                assertFirstCalls(engine, context, test[0], test[1]);
+            }
+            for (String sql : new String[]{
+                    "SELECT n FROM seq WHERE n % 2 = 0 AND test_latched_counter()",
+                    "SELECT x FROM long_sequence(5_000) WHERE x % 2 = 0 AND test_latched_counter()",
+                    "SELECT count() FROM seq WHERE test_latched_counter()",
+            }) {
+                try (RecordCursorFactory factory = engine.select(sql, context)) {
+                    Assert.assertTrue(sql, hasParallelPredicate(factory));
+                }
+            }
+            // Decision 1: an observed predicate under a hash build runs on one worker over a Gather
+            final String observedUnderBuild = "SELECT a.n FROM seq a JOIN (SELECT n FROM seq WHERE test_latched_counter()) b ON a.n = b.n";
+            try (RecordCursorFactory factory = engine.select(observedUnderBuild, context)) {
+                Assert.assertFalse(observedUnderBuild, hasParallelFilter(factory));
+            }
+            final StringSink plan = new StringSink();
+            TestUtils.printSql(engine, context, "EXPLAIN " + observedUnderBuild, plan);
+            TestUtils.assertContains(plan, "Filter");
+            TestUtils.assertContains(plan, "Gather");
+            Assert.assertTrue(plan.toString(), plan.toString().lines().anyMatch(line -> line.contains("Filter") && line.endsWith(" 1 |")));
+        });
+    }
+
+    @Test
+    public void testAPredicateThatDrawsNumbersCallsAFunctionForAFrame() throws Exception {
+        // 24 rows of a day: LEGACY filters them all before the consumer reads one, so that the numbers come in its order
+        final String[] queries = {
+                "SELECT n FROM seq WHERE test_latched_counter() AND rnd_int() IS NOT NULL",
+                "SELECT n FROM seq WHERE test_latched_counter() AND rnd_int() IS NOT NULL LIMIT 3",
+                "SELECT n FROM seq WHERE rnd_int() IS NOT NULL AND test_latched_counter() LIMIT 3",
+                "SELECT n FROM seq WHERE rnd_int() IS NULL OR test_latched_counter()",
+        };
+        assertMemoryLeak(() -> {
+            execute(SEQ_TABLE);
+            for (QueryEngine queryEngine : QueryEngine.values()) {
+                final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+                sqlExecutionContext.setQueryEngine(queryEngine);
+                try {
+                    for (String sql : queries) {
+                        assertFirstCalls(engine, sqlExecutionContext, sql, "24 24 24 ");
+                    }
+                } finally {
+                    sqlExecutionContext.setQueryEngine(previousEngine);
+                }
+            }
+        });
+        // the drivers of the scan leave the call to the one thread
+        assertParallel((engine, context) -> {
+            for (String sql : queries) {
+                assertFirstCalls(engine, context, sql, "24 24 24 ");
+            }
+        });
+    }
+
+    @Test
+    public void testAProjectionCallsAFunctionForTheRowsThatItsConsumerReads() throws Exception {
+        assertMemoryLeak(() -> {
+            for (String[] test : new String[][]{
+                    {"SELECT test_latched_counter() FROM long_sequence(5)", "1 2 3 4 5 "},
+                    {"SELECT x, test_latched_counter() c FROM long_sequence(9) LIMIT 3", "1 2 3 "},
+                    {"SELECT x, CASE WHEN x % 2 = 0 THEN test_latched_counter() END c FROM long_sequence(5)", "0 1 1 2 2 "},
+                    {"SELECT y + 1 z FROM (SELECT CASE WHEN test_latched_counter() THEN x END y FROM long_sequence(9) LIMIT 5)", "1 2 3 4 5 "},
+                    {"SELECT x, c FROM (SELECT x, test_latched_counter() c FROM long_sequence(9)) WHERE x % 2 = 0", "1 2 3 4 "},
+                    // each list has two elements
+                    {"SELECT u.v FROM long_sequence(3) t, UNNEST(CASE WHEN test_latched_counter() THEN ARRAY[t.x::DOUBLE, 1] END) u(v)", "1 1 2 2 3 3 "},
+            }) {
+                assertCalls(test[0], test[1]);
+            }
+        });
+    }
+
+    @Test
+    public void testAProjectionCallsAFunctionForTheRowsThatItsConsumerReadsBehindDrivers() throws Exception {
+        // one thread calls the function for one row after another, also where every row is read
+        assertParallel((engine, context) -> {
+            for (String[] test : new String[][]{
+                    {"SELECT n, test_latched_counter() c FROM seq", "1 2 3 "},
+                    {"SELECT n, test_latched_counter() c FROM seq WHERE n % 2 = 0", "1 2 3 "},
+                    {"SELECT x, test_latched_counter() c FROM long_sequence(5_000)", "1 2 3 "},
+                    // LEGACY calls it again for each column that reads c
+                    {"SELECT n, test_latched_counter() c, c d, NOT c e FROM seq", "1 2 3 "},
+                    {"SELECT a.n, test_latched_counter() c FROM seq a JOIN seq b ON a.n = b.n", "1 2 3 "},
+                    {"SELECT t.n, u.v FROM seq t, UNNEST(CASE WHEN test_latched_counter() THEN ARRAY[t.n::DOUBLE, 1] END) u(v)", "1 1 2 "},
+                    {"SELECT n, c FROM (SELECT n, test_latched_counter() c FROM seq) ORDER BY c, n", "512 512 512 "},
+                    {"SELECT c, count() FROM (SELECT n % 3 k, test_latched_counter() c FROM seq) GROUP BY k, c", "512 512 512 "},
+            }) {
+                assertFirstCalls(engine, context, test[0], test[1]);
+            }
+        });
+    }
 
     @Test
     public void testDecimalSubqueryThatWaitsKeepsOneDriver() throws Exception {
@@ -186,6 +323,8 @@ public class BatchWaitingPredicateTest extends AbstractCairoTest {
                 assertWaitingRows("SELECT x FROM long_sequence(4) WHERE x = 1 OR " + predicate, 1, 1);
                 // a query that reads no such row does not wait
                 assertWaitingRows("SELECT x FROM long_sequence(4) WHERE x > 0 OR " + predicate, 4, 0);
+                // nor does a computed column under the filter keep the rows before the wait
+                assertWaitingRows("SELECT * FROM (SELECT x, x * 2.5 y FROM long_sequence(4)) WHERE y < 3 OR " + predicate, 1, 1);
             }
             for (String[] failing : new String[][]{
                     {"x::TIMESTAMP < (SELECT 'abc'" + WAITS + ")", "the cursor selected invalid timestamp value: abc"},
@@ -200,9 +339,23 @@ public class BatchWaitingPredicateTest extends AbstractCairoTest {
         });
     }
 
+    /** Asserts how often {@code test_latched_counter()} ran, with both engines, as a consumer had each row of {@code sql}. */
+    private static void assertCalls(String sql, String expected) throws Exception {
+        for (QueryEngine queryEngine : QueryEngine.values()) {
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+            sqlExecutionContext.setQueryEngine(queryEngine);
+            try (RecordCursorFactory factory = select(sql)) {
+                TestUtils.assertEquals(queryEngine + ": " + sql, expected, calls(factory, sqlExecutionContext, Integer.MAX_VALUE));
+            } finally {
+                sqlExecutionContext.setQueryEngine(previousEngine);
+            }
+        }
+    }
+
     /** Asserts that both engines fail to execute {@code sql} with {@code message} at {@code position}. */
     private static void assertFailure(String sql, int position, String message) throws Exception {
         for (QueryEngine queryEngine : QueryEngine.values()) {
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setQueryEngine(queryEngine);
             try (RecordCursorFactory factory = select(sql); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                 CursorPrinter.println(cursor, factory.getMetadata(), new StringSink());
@@ -211,7 +364,19 @@ public class BatchWaitingPredicateTest extends AbstractCairoTest {
                 TestUtils.assertContains(((FlyweightMessageContainer) e).getFlyweightMessage(), message);
                 Assert.assertEquals(sql, position, ((FlyweightMessageContainer) e).getPosition());
             } finally {
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                sqlExecutionContext.setQueryEngine(previousEngine);
+            }
+        }
+    }
+
+    /**
+     * Asserts how often {@code test_latched_counter()} ran, for the rows in their order, as a consumer had each of the first
+     * three rows of {@code sql}, in two executions.
+     */
+    private static void assertFirstCalls(CairoEngine engine, SqlExecutionContext context, String sql, String expected) throws Exception {
+        try (RecordCursorFactory factory = engine.select(sql, context)) {
+            for (int i = 0; i < 2; i++) {
+                TestUtils.assertEquals(sql, expected, calls(factory, context, 3));
             }
         }
     }
@@ -220,8 +385,9 @@ public class BatchWaitingPredicateTest extends AbstractCairoTest {
     private static void assertParallel(ParallelTest test) throws Exception {
         final TestWorkerPool pool = new TestWorkerPool("waiting-predicate", 4, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
         assertMemoryLeak(() -> TestUtils.execute(pool, (local, _, context) -> {
+            local.getBatchTestHooks().setSmallDataShared(true);
             local.execute("CREATE TABLE foo (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL", context);
-            local.execute("CREATE TABLE seq AS (SELECT x n, timestamp_sequence(0, 3_600_000_000L) ts FROM long_sequence(512)) TIMESTAMP(ts) PARTITION BY DAY", context);
+            local.execute(SEQ_TABLE, context);
             context.setQueryEngine(QueryEngine.BATCH);
             test.run(local, context);
         }, new DefaultTestCairoConfiguration(temp.newFolder().getAbsolutePath()), LOG));
@@ -253,8 +419,8 @@ public class BatchWaitingPredicateTest extends AbstractCairoTest {
     }
 
     /**
-     * Asserts that BATCH returns LEGACY's rows of {@code sql} twice, waiting {@code waits} times, the first time after
-     * {@code rowsBefore} rows.
+     * Asserts that BATCH returns LEGACY's rows of {@code sql} to a consumer of its cursor and to one of its batches that
+     * reads row by row, waiting {@code waits} times, the first time after {@code rowsBefore} rows.
      */
     private static void assertWaitingRows(String sql, int rowsBefore, int waits) throws Exception {
         drainWalQueue();
@@ -263,7 +429,7 @@ public class BatchWaitingPredicateTest extends AbstractCairoTest {
         try (RecordCursorFactory factory = select(sql); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
             CursorPrinter.println(cursor, factory.getMetadata(), expected);
         }
-        try (SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1).with(sqlExecutionContext.getSecurityContext())) {
+        try (SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 0).with(sqlExecutionContext.getSecurityContext())) {
             context.setQueryEngine(QueryEngine.BATCH);
             try (RecordCursorFactory factory = select(sql, context)) {
                 for (int i = 0; i < 2; i++) {
@@ -274,10 +440,11 @@ public class BatchWaitingPredicateTest extends AbstractCairoTest {
                     final StringSink actual = new StringSink();
                     int rowCount = 0;
                     try (RecordCursor cursor = factory.getCursor(context)) {
+                        final ResultBatch batches = i > 0 ? Objects.requireNonNull(ResultBatch.of(cursor)) : null;
                         CursorPrinter.println(factory.getMetadata(), actual);
                         while (true) {
                             try {
-                                if (!cursor.hasNext()) {
+                                if (!(batches != null ? batches.advanceRow() : cursor.hasNext())) {
                                     break;
                                 }
                             } catch (QueryPendingException e) {
@@ -301,9 +468,43 @@ public class BatchWaitingPredicateTest extends AbstractCairoTest {
         }
     }
 
+    /** How often {@code test_latched_counter()} ran as a consumer had read each of the first {@code maxRows} rows. */
+    private static StringSink calls(RecordCursorFactory factory, SqlExecutionContext context, int maxRows) throws Exception {
+        final StringSink calls = new StringSink();
+        final StringSink row = new StringSink();
+        TestLatchedCounterFunctionFactory.reset(null);
+        try (RecordCursor cursor = factory.getCursor(context)) {
+            for (int i = 0; i < maxRows && cursor.hasNext(); i++) {
+                row.clear();
+                CursorPrinter.println(cursor.getRecord(), factory.getMetadata(), row);
+                calls.put(TestLatchedCounterFunctionFactory.getCount()).put(' ');
+            }
+        }
+        return calls;
+    }
+
     private static void createWalTables() throws Exception {
         execute("CREATE TABLE foo (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
         execute("CREATE TABLE bar (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+    }
+
+    private static boolean hasParallelFilter(ExplainNode plan) {
+        if (plan.getWorkers() > 1 && plan.hasPredicate() && ("Filter".equals(plan.getOperation()) || plan.getOperation().contains("Scan"))) {
+            return true;
+        }
+        for (int i = 0; i < plan.getChildCount(); i++) {
+            if (hasParallelFilter(plan.getChild(i))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasParallelFilter(RecordCursorFactory factory) {
+        while (!(factory instanceof BatchRecordCursorFactory batch)) {
+            factory = factory.getBaseFactory();
+        }
+        return hasParallelFilter(batch.getExplainRoot());
     }
 
     private static boolean hasParallelPredicate(ExplainNode plan) {

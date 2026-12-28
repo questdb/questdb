@@ -37,12 +37,12 @@ import org.jetbrains.annotations.Nullable;
  * BOOLEAN as 0 or 1, a CHAR as its code, a FLOAT or DOUBLE as its raw bits, a GEOHASH or a DECIMAL of up to 64 bits as
  * its value sign-extended, NULL as the type's sentinel.
  */
-final class FixedBits {
+public final class FixedBits {
     private FixedBits() {
     }
 
     /** Whether {@code type} is a type of at most 64 bits other than a GEOHASH and a DECIMAL. */
-    static boolean isPrimitive(int type) {
+    public static boolean isPrimitive(int type) {
         return switch (ColumnType.tagOf(type)) {
             case ColumnType.BOOLEAN, ColumnType.BYTE, ColumnType.SHORT, ColumnType.CHAR, ColumnType.INT, ColumnType.LONG,
                  ColumnType.DATE, ColumnType.TIMESTAMP, ColumnType.FLOAT, ColumnType.DOUBLE, ColumnType.IPv4 -> true;
@@ -51,7 +51,7 @@ final class FixedBits {
     }
 
     /** The value {@code function} computes for {@code record}, null for a row-independent function. */
-    static long read(Function function, @Nullable Record record, int type) {
+    public static long read(Function function, @Nullable Record record, int type) {
         return switch (ColumnType.tagOf(type)) {
             case ColumnType.DATE -> function.getDate(record);
             case ColumnType.TIMESTAMP -> function.getTimestamp(record);

@@ -30,10 +30,10 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
-import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.batch.expr.HostFunctionFactory;
 import io.questdb.griffin.engine.functions.LongFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.std.IntList;
@@ -54,6 +54,16 @@ import org.junit.Test;
  * constructing and initialising the column's function, and keeps the plan free of calls the query never makes.
  */
 public class CountColumnPruningTest extends AbstractCairoTest {
+    private static final String SCAN_BATCH_PLAN = """
+            ---------------------------------------
+            | Id | Operation    | Table | Workers |
+            ---------------------------------------
+            |  0 | Group By     |       |       1 |
+            |  1 | └─Table Scan | t     |       1 |
+            ---------------------------------------
+
+              0 - values: [count()]
+            """;
     private static final String SCAN_PLAN = """
             Count
                 PageFrame
@@ -81,6 +91,17 @@ public class CountColumnPruningTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: t
                             """,
+                    """
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |* 1 | └─Table Scan | t     |       1 |
+                            ---------------------------------------
+
+                              0 - values: [count()]
+                              1 - filter: y + 1 > 2
+                            """,
                     8
             );
             // the sort key of a sort with a LIMIT
@@ -95,6 +116,21 @@ public class CountColumnPruningTest extends AbstractCairoTest {
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: t
+                            """,
+                    """
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Group By         |       |       1 |
+                            |  1 | └─Top K          |       |       1 |
+                            |  2 |   └─Projection   |       |       1 |
+                            |  3 |     └─Table Scan | t     |       1 |
+                            -------------------------------------------
+
+                              0 - values: [count()]
+                              1 - keys: [z]
+                                  limit: 3
+                              2 - columns: [y + 1 AS z]
                             """,
                     3
             );
@@ -111,6 +147,19 @@ public class CountColumnPruningTest extends AbstractCairoTest {
                                         Row forward scan
                                         Frame forward scan on: t
                             """,
+                    """
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Group By       |       |       1 |
+                            |  1 | └─Group By     |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+
+                              0 - values: [count()]
+                              1 - keys: [x % 3 AS k]
+                                  values: []
+                            """,
                     3
             );
             // DISTINCT compares every column: the ten (x % 3, y + 1) pairs differ, the two NULL ones by x % 3
@@ -126,6 +175,19 @@ public class CountColumnPruningTest extends AbstractCairoTest {
                                         Row forward scan
                                         Frame forward scan on: t
                             """,
+                    """
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Group By       |       |       1 |
+                            |  1 | └─Group By     |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+
+                              0 - values: [count()]
+                              1 - keys: [x % 3 AS k, y + 1 AS z]
+                                  values: []
+                            """,
                     10
             );
             // a computed partition key and the designated timestamp of LATEST ON
@@ -139,6 +201,21 @@ public class CountColumnPruningTest extends AbstractCairoTest {
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: t
+                            """,
+                    """
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Group By         |       |       1 |
+                            |  1 | └─Latest By      |       |       1 |
+                            |  2 |   └─Projection   |       |       1 |
+                            |  3 |     └─Table Scan | t     |       1 |
+                            -------------------------------------------
+
+                              0 - values: [count()]
+                              1 - keys: [k]
+                                  timestamp: ts
+                              2 - columns: [x % 3 AS k, ts]
                             """,
                     3
             );
@@ -158,6 +235,25 @@ public class CountColumnPruningTest extends AbstractCairoTest {
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: u
+                            """,
+                    """
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Group By         |       |       1 |
+                            |* 1 | └─Hash Join      |       |       1 |
+                            |  2 |   ├─Projection   |       |       1 |
+                            |  3 |   │ └─Table Scan | t     |       1 |
+                            |  4 |   └─Hash Build   |       |       1 |
+                            |  5 |     └─Table Scan | u     |       1 |
+                            -------------------------------------------
+
+                              0 - values: [count()]
+                              1 - condition: a.k = u.x
+                              2 - columns: [x + 1 AS k]
+
+                            Note
+                              - operation 4 counts matches per key
                             """,
                     9
             );
@@ -200,6 +296,38 @@ public class CountColumnPruningTest extends AbstractCairoTest {
                                                                 Row forward scan
                                                                 Frame forward scan on: t
                             """,
+                    """
+                            ------------------------------------------------------
+                            |  Id | Operation                  | Table | Workers |
+                            ------------------------------------------------------
+                            |   0 | Group By                   |       |       1 |
+                            |*  1 | └─Hash Left Join           |       |       1 |
+                            |   2 |   ├─Projection             |       |       1 |
+                            |   3 |   │ └─Table Scan           | t     |       1 |
+                            |   4 |   └─Hash Build             |       |       1 |
+                            |   5 |     └─Group By             |       |       1 |
+                            |*  6 |       └─Filter             |       |       1 |
+                            |   7 |         └─Cross Join       |       |       1 |
+                            |   8 |           ├─Table Scan     | u     |       1 |
+                            |   9 |           └─Group By       |       |       1 |
+                            |  10 |             └─Projection   |       |       1 |
+                            |  11 |               └─Table Scan | t     |       1 |
+                            ------------------------------------------------------
+
+                               0 - values: [count()]
+                               1 - condition: m.a = l.__qdb_outer_ref__0_a
+                               2 - columns: [x + 1 AS a]
+                               5 - keys: [__qdb_outer_ref__0.__qdb_outer_ref__0_a]
+                                   values: []
+                               6 - filter: x > __qdb_outer_ref__0.__qdb_outer_ref__0_a
+                               9 - keys: [a AS __qdb_outer_ref__0_a]
+                                   values: []
+                              10 - columns: [x + 1 AS a]
+
+                            Note
+                              - operation 4 counts matches per key
+                              - operation 7 builds the input that reports fewer rows when it executes and probes the other
+                            """,
                     10
             );
             assertSqlCursors("SELECT count() FROM t", scalarBody);
@@ -225,6 +353,33 @@ public class CountColumnPruningTest extends AbstractCairoTest {
                                                     PageFrame
                                                         Row forward scan
                                                         Frame forward scan on: u
+                            """,
+                    """
+                            -------------------------------------------------
+                            | Id | Operation              | Table | Workers |
+                            -------------------------------------------------
+                            |  0 | Group By               |       |       1 |
+                            |* 1 | └─Hash Join            |       |       1 |
+                            |  2 |   ├─Projection         |       |       1 |
+                            |  3 |   │ └─Table Scan       | t     |       1 |
+                            |  4 |   └─Hash Build         |       |       1 |
+                            |* 5 |     └─Filter           |       |       1 |
+                            |  6 |       └─Window         |       |       1 |
+                            |  7 |         └─Projection   |       |       1 |
+                            |  8 |           └─Table Scan | u     |       1 |
+                            -------------------------------------------------
+
+                              0 - values: [count()]
+                              1 - condition: m.a = l.__qdb_outer_ref__0_a
+                              2 - columns: [x + 1 AS a]
+                              5 - filter: 2 >= l.__lateral_rn
+                              6 - functions: [row_number() AS __lateral_rn]
+                                  partition by: [l.__qdb_outer_ref__0_a]
+                                  frame: range between unbounded preceding and unbounded following
+                              7 - columns: [x AS __qdb_outer_ref__0_a]
+
+                            Note
+                              - operation 4 counts matches per key
                             """,
                     9
             );
@@ -267,6 +422,41 @@ public class CountColumnPruningTest extends AbstractCairoTest {
                                                                 Row forward scan
                                                                 Frame forward scan on: t
                             """,
+                    """
+                            --------------------------------------------------------
+                            |  Id | Operation                    | Table | Workers |
+                            --------------------------------------------------------
+                            |   0 | Group By                     |       |       1 |
+                            |*  1 | └─Hash Left Join             |       |       1 |
+                            |   2 |   ├─Shared Result #1         |       |       1 |
+                            |   3 |   │ └─Projection             |       |       1 |
+                            |   4 |   │   └─Group By             |       |       1 |
+                            |   5 |   │     └─Table Scan         | t     |       1 |
+                            |   6 |   └─Hash Build               |       |       1 |
+                            |   7 |     └─Group By               |       |       1 |
+                            |*  8 |       └─Filter               |       |       1 |
+                            |   9 |         └─Cross Join         |       |       1 |
+                            |  10 |           ├─Table Scan       | u     |       1 |
+                            |  11 |           └─Group By         |       |       1 |
+                            |  12 |             └─Shared Read #1 |       |       1 |
+                            --------------------------------------------------------
+
+                               0 - values: [count()]
+                               1 - condition: m.sx = l.__qdb_outer_ref__0_sx
+                               2 - rows: stored for 2 readers
+                               3 - columns: [sx]
+                               4 - keys: [x % 3 AS k]
+                                   values: [sum(x) AS sx]
+                               7 - keys: [__qdb_outer_ref__0.__qdb_outer_ref__0_sx]
+                                   values: []
+                               8 - filter: x > __qdb_outer_ref__0.__qdb_outer_ref__0_sx
+                              11 - keys: [sx AS __qdb_outer_ref__0_sx]
+                                   values: []
+
+                            Note
+                              - operation 6 counts matches per key
+                              - operation 9 builds the input that reports fewer rows when it executes and probes the other
+                            """,
                     3
             );
 
@@ -302,6 +492,41 @@ public class CountColumnPruningTest extends AbstractCairoTest {
                                                                         Row forward scan
                                                                         Frame forward scan on: t
                             """,
+                    """
+                            ------------------------------------------------------------
+                            |  Id | Operation                        | Table | Workers |
+                            ------------------------------------------------------------
+                            |   0 | Group By                         |       |       1 |
+                            |*  1 | └─Hash Left Join                 |       |       1 |
+                            |   2 |   ├─Projection                   |       |       1 |
+                            |   3 |   │ └─Table Scan                 | t     |       1 |
+                            |   4 |   └─Hash Build                   |       |       1 |
+                            |*  5 |     └─Filter                     |       |       1 |
+                            |   6 |       └─Window                   |       |       1 |
+                            |   7 |         └─Projection             |       |       1 |
+                            |*  8 |           └─Filter               |       |       1 |
+                            |   9 |             └─Cross Join         |       |       1 |
+                            |  10 |               ├─Table Scan       | u     |       1 |
+                            |  11 |               └─Build            |       |       1 |
+                            |  12 |                 └─Group By       |       |       1 |
+                            |  13 |                   └─Projection   |       |       1 |
+                            |  14 |                     └─Table Scan | t     |       1 |
+                            ------------------------------------------------------------
+
+                               0 - values: [count()]
+                               1 - condition: m.a = l.__qdb_outer_ref__0_a
+                                   filter: true
+                               2 - columns: [x + 1 AS a]
+                               5 - filter: 2 >= l.__lateral_rn
+                               6 - functions: [row_number() AS __lateral_rn]
+                                   partition by: [l.__qdb_outer_ref__0_a]
+                                   frame: range between unbounded preceding and unbounded following
+                               7 - columns: [__qdb_outer_ref__0.__qdb_outer_ref__0_a]
+                               8 - filter: x > __qdb_outer_ref__0.__qdb_outer_ref__0_a
+                              12 - keys: [a AS __qdb_outer_ref__0_a]
+                                   values: []
+                              13 - columns: [x + 1 AS a]
+                            """,
                     17
             );
         });
@@ -324,6 +549,18 @@ public class CountColumnPruningTest extends AbstractCairoTest {
                                         Row forward scan
                                         Frame forward scan on: u
                             """,
+                    """
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Group By       |       |       1 |
+                            |  1 | └─Union All    |       |       1 |
+                            |  2 |   ├─Table Scan | t     |       1 |
+                            |  3 |   └─Table Scan | u     |       1 |
+                            -----------------------------------------
+
+                              0 - values: [count()]
+                            """,
                     20
             );
             // UNION, INTERSECT and EXCEPT compare whole rows, so each branch computes all its columns. Pairs (x, y + 1)
@@ -345,6 +582,25 @@ public class CountColumnPruningTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: u
                             """,
+                    """
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Group By           |       |       1 |
+                            |  1 | └─Group By         |       |       1 |
+                            |  2 |   └─Union All      |       |       1 |
+                            |  3 |     ├─Projection   |       |       1 |
+                            |  4 |     │ └─Table Scan | t     |       1 |
+                            |  5 |     └─Projection   |       |       1 |
+                            |  6 |       └─Table Scan | u     |       1 |
+                            ---------------------------------------------
+
+                              0 - values: [count()]
+                              1 - keys: [x, z]
+                                  values: []
+                              3 - columns: [x, y + 1 AS z]
+                              5 - columns: [x, z + 1 AS column]
+                            """,
                     20
             );
             assertCount(
@@ -364,6 +620,30 @@ public class CountColumnPruningTest extends AbstractCairoTest {
                                                 Row forward scan
                                                 Frame forward scan on: u
                             """,
+                    """
+                            -----------------------------------------------
+                            | Id | Operation            | Table | Workers |
+                            -----------------------------------------------
+                            |  0 | Group By             |       |       1 |
+                            |  1 | └─Group By           |       |       1 |
+                            |* 2 |   └─Hash Semi Join   |       |       1 |
+                            |  3 |     ├─Projection     |       |       1 |
+                            |  4 |     │ └─Table Scan   | t     |       1 |
+                            |  5 |     └─Hash Build     |       |       1 |
+                            |  6 |       └─Projection   |       |       1 |
+                            |  7 |         └─Table Scan | u     |       1 |
+                            -----------------------------------------------
+
+                              0 - values: [count()]
+                              1 - keys: [x, z]
+                                  values: []
+                              2 - condition: x = right.x AND z = right.column
+                              3 - columns: [x, y + 1 AS z]
+                              6 - columns: [x, 2 * x + 1 AS column]
+
+                            Note
+                              - operation 5 keeps the keys of its rows
+                            """,
                     8
             );
             assertCount(
@@ -382,6 +662,30 @@ public class CountColumnPruningTest extends AbstractCairoTest {
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: u
+                            """,
+                    """
+                            -----------------------------------------------
+                            | Id | Operation            | Table | Workers |
+                            -----------------------------------------------
+                            |  0 | Group By             |       |       1 |
+                            |  1 | └─Group By           |       |       1 |
+                            |* 2 |   └─Hash Anti Join   |       |       1 |
+                            |  3 |     ├─Projection     |       |       1 |
+                            |  4 |     │ └─Table Scan   | t     |       1 |
+                            |  5 |     └─Hash Build     |       |       1 |
+                            |  6 |       └─Projection   |       |       1 |
+                            |  7 |         └─Table Scan | u     |       1 |
+                            -----------------------------------------------
+
+                              0 - values: [count()]
+                              1 - keys: [x, z]
+                                  values: []
+                              2 - condition: x = right.x AND z = right.column
+                              3 - columns: [x, y + 1 AS z]
+                              6 - columns: [x, 2 * x + 1 AS column]
+
+                            Note
+                              - operation 5 keeps the keys of its rows
                             """,
                     2
             );
@@ -411,13 +715,23 @@ public class CountColumnPruningTest extends AbstractCairoTest {
                     "SELECT count() FROM (SELECT x, y + 1 z, sum(x) OVER (ORDER BY x DESC) w FROM t)"
             };
             for (String query : queries) {
-                assertCount(query, SCAN_PLAN, 10);
+                assertCount(query, SCAN_PLAN, SCAN_BATCH_PLAN, 10);
             }
             assertQuery("SELECT count() c FROM (SELECT x, y + 1 z FROM t)")
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
                     .withPlan(SCAN_PLAN)
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |  1 | └─Table Scan | t     |       1 |
+                            ---------------------------------------
+
+                              0 - values: [count() AS c]
+                            """)
                     .returns("""
                             c
                             10
@@ -433,6 +747,18 @@ public class CountColumnPruningTest extends AbstractCairoTest {
                                         Row forward scan
                                         Frame forward scan on: t
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Limit          |       |       1 |
+                            |  1 | └─Group By     |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+
+                              0 - limit: 1
+                              1 - values: [count()]
+                            """)
                     .returns("""
                             count
                             10
@@ -447,6 +773,16 @@ public class CountColumnPruningTest extends AbstractCairoTest {
                                 PageFrame
                                     Row forward scan
                                     Frame forward scan on: e
+                            """)
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |  1 | └─Table Scan | e     |       1 |
+                            ---------------------------------------
+
+                              0 - values: [count()]
                             """)
                     .returns("""
                             count
@@ -469,6 +805,17 @@ public class CountColumnPruningTest extends AbstractCairoTest {
                                         Row forward scan
                                         Frame forward scan on: t
                             """,
+                    """
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |* 1 | └─Table Scan | t     |       1 |
+                            ---------------------------------------
+
+                              0 - values: [count()]
+                              1 - filter: x > 2
+                            """,
                     8
             );
             bindVariableService.clear();
@@ -484,6 +831,17 @@ public class CountColumnPruningTest extends AbstractCairoTest {
                                         Row forward scan
                                         Frame forward scan on: t
                             """,
+                    """
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |* 1 | └─Table Scan | t     |       1 |
+                            ---------------------------------------
+
+                              0 - values: [count()]
+                              1 - filter: x > $2
+                            """,
                     8
             );
             bindVariableService.clear();
@@ -495,6 +853,18 @@ public class CountColumnPruningTest extends AbstractCairoTest {
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: t
+                            """,
+                    """
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Group By       |       |       1 |
+                            |  1 | └─Limit        |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+
+                              0 - values: [count()]
+                              1 - limit: 3
                             """,
                     3
             );
@@ -509,6 +879,19 @@ public class CountColumnPruningTest extends AbstractCairoTest {
                                         Row forward scan
                                         Frame forward scan on: t
                             """,
+                    """
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Group By       |       |       1 |
+                            |  1 | └─Top K        |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+
+                              0 - values: [count()]
+                              1 - keys: [x desc]
+                                  limit: 3
+                            """,
                     3
             );
             // the sort by the designated timestamp becomes a backward scan
@@ -521,6 +904,19 @@ public class CountColumnPruningTest extends AbstractCairoTest {
                                         Row backward scan
                                         Frame backward scan on: t
                             """,
+                    """
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Group By       |       |       1 |
+                            |  1 | └─Limit        |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+
+                              0 - values: [count()]
+                              1 - limit: 4
+                              2 - order: ts desc
+                            """,
                     4
             );
             // the interval scan takes the designated timestamp conjunct, ts = 4..9 seconds
@@ -532,6 +928,17 @@ public class CountColumnPruningTest extends AbstractCairoTest {
                                     Row forward scan
                                     Interval forward scan on: t
                                       intervals: [("1970-01-01T00:00:03.000001Z","MAX")]
+                            """,
+                    """
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Group By        |       |       1 |
+                            |* 1 | └─Interval Scan | t     |       1 |
+                            ------------------------------------------
+
+                              0 - values: [count()]
+                              1 - intervals: ts in [1970-01-01T00:00:03.000001Z, +inf)
                             """,
                     6
             );
@@ -571,6 +978,7 @@ public class CountColumnPruningTest extends AbstractCairoTest {
                         .noRandomAccess()
                         .expectSize()
                         .withPlan(SCAN_PLAN)
+                        .withBatchPlan(SCAN_BATCH_PLAN)
                         .returns("""
                                 count
                                 10
@@ -583,12 +991,13 @@ public class CountColumnPruningTest extends AbstractCairoTest {
         });
     }
 
-    private void assertCount(String query, String expectedPlan, long expectedCount) throws Exception {
+    private void assertCount(String query, String expectedPlan, String expectedBatchPlan, long expectedCount) throws Exception {
         assertQuery(query)
                 .noLeakCheck()
                 .noRandomAccess()
                 .expectSize()
                 .withPlan(expectedPlan)
+                .withBatchPlan(expectedBatchPlan)
                 .returns("count\n" + expectedCount + '\n');
     }
 
@@ -667,7 +1076,7 @@ public class CountColumnPruningTest extends AbstractCairoTest {
         }
     }
 
-    private static class CountedFunctionFactory implements FunctionFactory {
+    private static class CountedFunctionFactory implements HostFunctionFactory {
         @Override
         public Constness getConstness() {
             return Constness.ARGUMENTS;
@@ -719,7 +1128,7 @@ public class CountColumnPruningTest extends AbstractCairoTest {
         }
     }
 
-    private static class FailsFunctionFactory implements FunctionFactory {
+    private static class FailsFunctionFactory implements HostFunctionFactory {
         @Override
         public Constness getConstness() {
             return Constness.ARGUMENTS;

@@ -34,6 +34,7 @@ import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.BindVariableService;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.functions.bind.BindVariableServiceImpl;
@@ -198,7 +199,10 @@ public class HashJoinGroupByRuntimeConstantTest extends AbstractCairoTest {
                         final String expected = ordinary(engine, sql, context);
                         try (RecordCursorFactory factory = engine.select(sql, context)) {
                             final String actualPlan = plan(factory, context);
-                            Assert.assertTrue("expected Hash Join Group By for " + sql + "\n" + actualPlan, actualPlan.contains("Hash Join Group By"));
+                            // Batch executes Hash Join + Group By natively without the legacy fused operator.
+                            if (!isBatchEngine()) {
+                                Assert.assertTrue("expected Hash Join Group By for " + sql + "\n" + actualPlan, actualPlan.contains("Hash Join Group By"));
+                            }
                             Assert.assertEquals(sql, expected, result(factory, context));
                             Assert.assertEquals(sql, expected, result(factory, context));
                         }
@@ -210,11 +214,14 @@ public class HashJoinGroupByRuntimeConstantTest extends AbstractCairoTest {
                         try (RecordCursorFactory factory = engine.select(sql, context)) {
                             final String actualPlan = plan(factory, context);
                             Assert.assertFalse("EXPLAIN must succeed for " + sql, actualPlan.isEmpty());
-                            Assert.assertEquals(
-                                    (isFused ? "expected" : "must not fuse into") + " Hash Join Group By for " + sql + "\n" + actualPlan,
-                                    isFused,
-                                    actualPlan.contains("Hash Join Group By")
-                            );
+                            if (!isBatchEngine()) {
+                                // Batch uses separate vectorized Hash Join and Group By operators rather than legacy fused HJGB.
+                                Assert.assertEquals(
+                                        (isFused ? "expected" : "must not fuse into") + " Hash Join Group By for " + sql + "\n" + actualPlan,
+                                        isFused,
+                                        actualPlan.contains("Hash Join Group By")
+                                );
+                            }
                             assertExecution(sql, factory, context);
                             setNow(context, "2024-01-02T12:00:00.000000Z");
                             assertExecution(sql, factory, context);
@@ -279,7 +286,10 @@ public class HashJoinGroupByRuntimeConstantTest extends AbstractCairoTest {
                                     final String substituted = query.replace("~", ", " + start + cast + " s, " + end + cast + " e")
                                             .replace("#", condition.replace(":s", "s").replace(":e", "e"));
                                     try (RecordCursorFactory factory = engine.select(substituted, context)) {
-                                        Assert.assertEquals(substituted, isFused, plan(factory, context).contains("Hash Join Group By"));
+                                        if (!isBatchEngine()) {
+                                            // Batch uses separate vectorized Hash Join and Group By operators rather than legacy fused HJGB.
+                                            Assert.assertEquals(substituted, isFused, plan(factory, context).contains("Hash Join Group By"));
+                                        }
                                         Assert.assertEquals(substituted, expected, result(factory, context));
                                         Assert.assertEquals(substituted, expected, result(factory, context));
                                     }
@@ -303,7 +313,7 @@ public class HashJoinGroupByRuntimeConstantTest extends AbstractCairoTest {
                         + " WHERE r.reading_ts >= '2020-01-01' AND r.reading_ts < now() ORDER BY country";
                 setNow(context, "2020-01-01T04:00:00.000000Z");
                 try (RecordCursorFactory factory = engine.select(sql, context)) {
-                    final HashJoinGroupByBuildChoiceRecordCursorFactory choice = choice(factory);
+                    final HashJoinGroupByBuildChoiceRecordCursorFactory choice = isBatchEngine() ? null : choice(factory);
                     // 4 interval rows of r against 8 of p: r builds.
                     assertChoice(sql, factory, choice, context, true, 4);
                     // 24 rows: p builds.
@@ -321,7 +331,7 @@ public class HashJoinGroupByRuntimeConstantTest extends AbstractCairoTest {
                         + " WHERE r.reading_ts >= dateadd('h', -10, now()) AND r.reading_ts < now() ORDER BY country";
                 setNow(context, "2020-01-02T10:00:00.000000Z");
                 try (RecordCursorFactory factory = engine.select(window, context)) {
-                    final HashJoinGroupByBuildChoiceRecordCursorFactory choice = choice(factory);
+                    final HashJoinGroupByBuildChoiceRecordCursorFactory choice = isBatchEngine() ? null : choice(factory);
                     assertChoice(window, factory, choice, context, false, 8);
                     setNow(context, "2020-01-05T03:00:00.000000Z");
                     assertChoice(window, factory, choice, context, true, 7);
@@ -376,7 +386,7 @@ public class HashJoinGroupByRuntimeConstantTest extends AbstractCairoTest {
                 // Bind before compiling, as a client that sends typed parameters does.
                 bindInterval("2020-01-01T00:00:00.000000Z", "2020-01-01T05:00:00.000000Z");
                 try (RecordCursorFactory factory = engine.select(sql, context)) {
-                    final HashJoinGroupByBuildChoiceRecordCursorFactory choice = choice(factory);
+                    final HashJoinGroupByBuildChoiceRecordCursorFactory choice = isBatchEngine() ? null : choice(factory);
                     assertChoice(sql, factory, choice, context, true, 5);
                     // A NULL bound leaves r's interval empty, as in the ordinary plan, so the row count
                     // that picks the build reads no rows of r, and r builds none.
@@ -411,7 +421,10 @@ public class HashJoinGroupByRuntimeConstantTest extends AbstractCairoTest {
                     for (String end : new String[]{"2020-01-04T04:48", "2020-01-04T04:42", "2020-01-04T04:48", "2019-12-31T00:00"}) {
                         bindVariableService.setTimestamp(0, MicrosFormatUtils.parseTimestamp(end + ":00.000000Z"));
                         assertExecution(sql, factory, context);
-                        assertPayloadCopy(factory, context, end.equals("2020-01-04T04:48"), false);
+                        // Batch has no legacy AsyncHashJoinGroupByAtom payload-copy flag.
+                        if (!isBatchEngine()) {
+                            assertPayloadCopy(factory, context, end.equals("2020-01-04T04:48"), false);
+                        }
                     }
                 }
             }
@@ -437,7 +450,10 @@ public class HashJoinGroupByRuntimeConstantTest extends AbstractCairoTest {
                     for (String end : new String[]{"2020-01-03T00:00", "2020-01-02T23:54", "2020-01-03T00:00", "2020-01-02T23:54"}) {
                         bindInterval("2020-01-02T00:00:00.000000Z", end + ":00.000000Z");
                         assertExecution(sql, factory, context);
-                        assertPayloadCopy(factory, context, end.equals("2020-01-03T00:00"), true);
+                        // Batch has no legacy AsyncHashJoinGroupByAtom payload-copy flag.
+                        if (!isBatchEngine()) {
+                            assertPayloadCopy(factory, context, end.equals("2020-01-03T00:00"), true);
+                        }
                     }
                 }
             }
@@ -455,8 +471,9 @@ public class HashJoinGroupByRuntimeConstantTest extends AbstractCairoTest {
                 final String gatedBuild = KEYED + " FROM r JOIN (SELECT * FROM p WHERE $1 = 1) p ON r.plant_id = p.plant_id"
                         + " WHERE r.reading_ts >= '2020-01-01' AND r.reading_ts < '2020-01-01T04:00' ORDER BY country";
                 try (RecordCursorFactory factory = engine.select(gatedBuild, context)) {
-                    final HashJoinGroupByBuildChoiceRecordCursorFactory choice = choice(factory);
-                    Assert.assertTrue(plan(factory, context).contains("Filter filter: $0::int=1"));
+                    final HashJoinGroupByBuildChoiceRecordCursorFactory choice = isBatchEngine() ? null : choice(factory);
+                    final String planText = plan(factory, context);
+                    Assert.assertTrue(planText, isBatchEngine() ? planText.contains("$1 = 1") : planText.contains("Filter filter: $0::int=1"));
                     assertChoice(gatedBuild, factory, choice, context, true, 4);
                     bindVariableService.setInt(0, 2);
                     assertChoice(gatedBuild, factory, choice, context, false, 0);
@@ -470,7 +487,7 @@ public class HashJoinGroupByRuntimeConstantTest extends AbstractCairoTest {
                 final String gatedProbe = KEYED + " FROM (SELECT * FROM r WHERE $1 = 1) r JOIN p ON r.plant_id = p.plant_id"
                         + " WHERE r.reading_ts < '2020-01-02' ORDER BY country";
                 try (RecordCursorFactory factory = engine.select(gatedProbe, context)) {
-                    final HashJoinGroupByBuildChoiceRecordCursorFactory choice = choice(factory);
+                    final HashJoinGroupByBuildChoiceRecordCursorFactory choice = isBatchEngine() ? null : choice(factory);
                     assertChoice(gatedProbe, factory, choice, context, false, 8);
                     bindVariableService.setInt(0, 2);
                     assertChoice(gatedProbe, factory, choice, context, true, 0);
@@ -510,12 +527,16 @@ public class HashJoinGroupByRuntimeConstantTest extends AbstractCairoTest {
                         bindVariableService.setInt(0, 1);
                         try (RecordCursorFactory factory = engine.select(sql, context)) {
                             final String plan = plan(factory, context);
-                            Assert.assertEquals(sql + '\n' + plan, isFused, plan.contains("Hash Join Group By"));
-                            Assert.assertTrue(sql + '\n' + plan, plan.contains("Filter filter: $0::int=1"));
+                            if (!isBatchEngine()) {
+                                Assert.assertEquals(sql + '\n' + plan, isFused, plan.contains("Hash Join Group By"));
+                                Assert.assertTrue(sql + '\n' + plan, plan.contains("Filter filter: $0::int=1"));
+                            } else {
+                                Assert.assertTrue(sql + '\n' + plan, plan.contains("$1 = 1"));
+                            }
                             for (int value : new int[]{1, 2, 1, Numbers.INT_NULL, 1}) {
                                 bindVariableService.setInt(0, value);
                                 assertExecution(sql, factory, context);
-                                if (isBuildGated) {
+                                if (isBuildGated && !isBatchEngine()) {
                                     // A false gate yields no frames, so the build walks none.
                                     Assert.assertEquals(sql, value == 1 ? 8 : 0, buildRows(factory, context));
                                 }
@@ -553,12 +574,15 @@ public class HashJoinGroupByRuntimeConstantTest extends AbstractCairoTest {
                         for (int value : new int[]{1, 2, 1, Numbers.INT_NULL, 1}) {
                             bindVariableService.setInt(0, value);
                             assertExecution(sql, factory, context);
-                            final AsyncHashJoinGroupByAtom atom = fused(factory).getAtom();
-                            try (RecordCursor cursor = factory.getCursor(context)) {
-                                cursor.hasNext();
-                                Assert.assertEquals(sql, value == 1 ? 8 : 0, atom.getFrozenBuild().getRowCount());
-                                if (value == 1) {
-                                    Assert.assertTrue(sql, atom.isBuiltInRounds());
+                            // Batch has no legacy AsyncHashJoinGroupByAtom build-row/rounds inspection.
+                            if (!isBatchEngine()) {
+                                final AsyncHashJoinGroupByAtom atom = fused(factory).getAtom();
+                                try (RecordCursor cursor = factory.getCursor(context)) {
+                                    cursor.hasNext();
+                                    Assert.assertEquals(sql, value == 1 ? 8 : 0, atom.getFrozenBuild().getRowCount());
+                                    if (value == 1) {
+                                        Assert.assertTrue(sql, atom.isBuiltInRounds());
+                                    }
                                 }
                             }
                         }
@@ -636,7 +660,7 @@ public class HashJoinGroupByRuntimeConstantTest extends AbstractCairoTest {
                         bindVariableService.setStr(0, "Europe/Berlin");
                         try (RecordCursorFactory factory = engine.select(sql, context)) {
                             final String plan = assertFusedPlan(sql, factory, context);
-                            Assert.assertTrue(sql + '\n' + plan, plan.contains("$0::string"));
+                            Assert.assertTrue(sql + '\n' + plan, plan.contains(isBatchEngine() ? "$1" : "$0::string"));
                             String previous = null;
                             // A NULL time zone floors in UTC, as the ordinary plan does.
                             for (String timeZone : new String[]{"Europe/Berlin", "America/New_York", "Asia/Kolkata", "+03:00", null, "Europe/Berlin"}) {
@@ -692,10 +716,13 @@ public class HashJoinGroupByRuntimeConstantTest extends AbstractCairoTest {
                             for (String timeZone : new String[]{"Europe/Berlin", "Asia/Kolkata", "America/New_York", "Europe/Berlin"}) {
                                 bindVariables.setStr(0, timeZone);
                                 final String expected;
+                                final QueryEngine prevEngine = context.getQueryEngine();
                                 context.setParallelHashJoinGroupByEnabled(false);
+                                context.setQueryEngine(QueryEngine.LEGACY);
                                 try (RecordCursorFactory baseline = db.select(sql, context)) {
                                     expected = result(baseline, context);
                                 } finally {
+                                    context.setQueryEngine(prevEngine);
                                     context.setParallelHashJoinGroupByEnabled(true);
                                 }
                                 Assert.assertEquals(mode + " " + timeZone, expected, result(factory, context));
@@ -734,7 +761,11 @@ public class HashJoinGroupByRuntimeConstantTest extends AbstractCairoTest {
                         try (RecordCursorFactory factory = engine.select(sql, context)) {
                             final String plan = plan(factory, context);
                             Assert.assertFalse(sql + '\n' + plan, plan.contains("Hash Join Group By"));
-                            Assert.assertTrue(sql + '\n' + plan, plan.startsWith("Sample By"));
+                            if (!isBatchEngine()) {
+                                Assert.assertTrue(sql + '\n' + plan, plan.startsWith("Sample By"));
+                            } else {
+                                Assert.assertTrue(sql + '\n' + plan, plan.contains("Sample By") || plan.contains("Group By"));
+                            }
                         }
                     }
                 }
@@ -791,9 +822,13 @@ public class HashJoinGroupByRuntimeConstantTest extends AbstractCairoTest {
                             try (RecordCursorFactory factory = engine.select(sql, context)) {
                                 // FROM and TO narrow r's scan to their interval, inside the fused plan.
                                 final String plan = plan(factory, context);
-                                Assert.assertTrue(sql + '\n' + plan, plan.contains("Interval forward scan on: r"));
-                                // An INNER join with an interval may build either input.
-                                Assert.assertEquals(sql + '\n' + plan, join.equals(" JOIN "), plan.contains("Build Choice"));
+                                if (!isBatchEngine()) {
+                                    Assert.assertTrue(sql + '\n' + plan, plan.contains("Interval forward scan on: r"));
+                                    // An INNER join with an interval may build either input.
+                                    Assert.assertEquals(sql + '\n' + plan, join.equals(" JOIN "), plan.contains("Build Choice"));
+                                } else {
+                                    Assert.assertTrue(sql + '\n' + plan, plan.contains("Interval Scan"));
+                                }
                             }
                         }
                     }
@@ -829,7 +864,8 @@ public class HashJoinGroupByRuntimeConstantTest extends AbstractCairoTest {
                             try (RecordCursorFactory factory = engine.select(sql, context)) {
                                 // The fused plan floors the timestamp in its key, with the zone and offset.
                                 final String plan = plan(factory, context);
-                                Assert.assertTrue(sql + '\n' + plan, plan.contains("keyFunctions: [timestamp_floor_utc("));
+                                Assert.assertTrue(sql + '\n' + plan,
+                                        plan.contains(isBatchEngine() ? "timestamp_floor_utc(" : "keyFunctions: [timestamp_floor_utc("));
                             }
                         }
                     }
@@ -840,7 +876,13 @@ public class HashJoinGroupByRuntimeConstantTest extends AbstractCairoTest {
 
     private static String assertFusedPlan(String sql, RecordCursorFactory factory, SqlExecutionContextImpl context) {
         final String plan = plan(factory, context);
-        Assert.assertTrue(sql + '\n' + plan, plan.contains("Hash Join Group By"));
+        if (!isBatchEngine()) {
+            Assert.assertTrue(sql + '\n' + plan, plan.contains("Hash Join Group By"));
+        } else {
+            // Batch executes Hash Join + Group By / Sample By as separate vectorized operators.
+            Assert.assertTrue(sql + '\n' + plan,
+                    (plan.contains("Group By") || plan.contains("Sample By")) && plan.contains("Hash "));
+        }
         return plan;
     }
 
@@ -877,12 +919,18 @@ public class HashJoinGroupByRuntimeConstantTest extends AbstractCairoTest {
 
     // Returns two reads of the query's rows, or its error, with the fused path off or on.
     private static String outcome(String sql, SqlExecutionContextImpl context, boolean isEnabled) throws Exception {
+        final QueryEngine prevEngine = context.getQueryEngine();
         context.setParallelHashJoinGroupByEnabled(isEnabled);
+        if (!isEnabled && prevEngine == QueryEngine.BATCH) {
+            // Compare batch outcomes against the LEGACY ordinary baseline.
+            context.setQueryEngine(QueryEngine.LEGACY);
+        }
         try (RecordCursorFactory factory = context.getCairoEngine().select(sql, context)) {
             return result(factory, context) + result(factory, context);
         } catch (SqlException | CairoException e) {
             return "error: " + e.getFlyweightMessage();
         } finally {
+            context.setQueryEngine(prevEngine);
             context.setParallelHashJoinGroupByEnabled(true);
         }
     }
@@ -904,6 +952,13 @@ public class HashJoinGroupByRuntimeConstantTest extends AbstractCairoTest {
             long buildRows
     ) throws Exception {
         final String expected = ordinary(engine, sql, context);
+        if (choice == null) {
+            // Batch performs runtime build-side choice natively without HashJoinGroupByBuildChoiceRecordCursorFactory.
+            Assert.assertEquals(sql, expected, result(factory, context));
+            Assert.assertEquals(sql, expected, result(factory, context));
+            Assert.assertNull(context.getMemoryTracker());
+            return;
+        }
         try (RecordCursor cursor = factory.getCursor(context)) {
             Assert.assertEquals(sql, isAlternate, choice.isAlternateChosen());
             final StringSink sink = new StringSink();
@@ -926,10 +981,14 @@ public class HashJoinGroupByRuntimeConstantTest extends AbstractCairoTest {
         bindVariableService.setInt(0, 1);
         try (RecordCursorFactory factory = engine.select(sql, context)) {
             final String plan = assertFusedPlan(sql, factory, context);
-            if (isBuildOnFilter) {
-                Assert.assertTrue(sql + '\n' + plan, plan.contains("buildOnFilter: $0::int=1"));
+            if (!isBatchEngine()) {
+                if (isBuildOnFilter) {
+                    Assert.assertTrue(sql + '\n' + plan, plan.contains("buildOnFilter: $0::int=1"));
+                } else {
+                    Assert.assertEquals(sql + '\n' + plan, 2, occurrences(plan, "Filter filter: $0::int=1"));
+                }
             } else {
-                Assert.assertEquals(sql + '\n' + plan, 2, occurrences(plan, "Filter filter: $0::int=1"));
+                Assert.assertTrue(sql + '\n' + plan, plan.contains("$1 = 1"));
             }
             for (int value : new int[]{1, 2, Numbers.INT_NULL, 1}) {
                 bindVariableService.setInt(0, value);

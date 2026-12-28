@@ -107,9 +107,9 @@ public class PGJoinResumeTest extends AbstractBootstrapTest {
                 final int port = server.getPgWireServerPort();
                 for (String engine : new String[]{"legacy", "batch"}) {
                     try (RawPGClient client = new RawPGClient(port, engine); RawPGClient other = new RawPGClient(port, engine)) {
-                        final String join = engine.equals("legacy") ? "Hash Left Outer Join Light" : "Hash Left Join";
-                        assertChain(client, other, join, 5000);
-                        assertChain(client, other, join, 200);
+                        final boolean isLegacy = engine.equals("legacy");
+                        assertChain(client, other, isLegacy, 5000);
+                        assertChain(client, other, isLegacy, 200);
                     }
                 }
             }
@@ -160,18 +160,20 @@ public class PGJoinResumeTest extends AbstractBootstrapTest {
         });
     }
 
-    private static void assertChain(RawPGClient client, RawPGClient other, String join, int count) throws Exception {
+    /** The rows of a key come in the order of the build, or from the last one on where LEGACY chains them. */
+    private static void assertChain(RawPGClient client, RawPGClient other, boolean isLegacy, int count) throws Exception {
         final String sql = "select b.payload from probe p left join build" + count + " b on p.k=b.k";
         final String plan = client.query("explain " + sql, new short[0]).toString();
-        Assert.assertTrue(plan, plan.contains(join));
+        Assert.assertTrue(plan, plan.contains(isLegacy ? "Hash Left Outer Join Light" : "Hash Left Join"));
         client.openPortal(sql);
-        int next = count - 1;
+        int next = 0;
         for (int consumed = 0; consumed < count; consumed += 100) {
             final RawPGClient.PortalPage page = client.fetch(100);
             Assert.assertEquals("PortalSuspended", page.terminal());
             Assert.assertEquals(100, page.rows().size());
             for (int row = 0; row < 100; row++) {
-                Assert.assertEquals(next--, Integer.parseInt(page.rows().getQuick(row).getQuick(0)));
+                Assert.assertEquals(isLegacy ? count - 1 - next : next, Integer.parseInt(page.rows().getQuick(row).getQuick(0)));
+                next++;
             }
             if (consumed == 0) {
                 final ObjList<ObjList<String>> independent = other.query("select count(), sum(payload) from build" + count, new short[0]);
@@ -180,7 +182,6 @@ public class PGJoinResumeTest extends AbstractBootstrapTest {
                 Assert.assertEquals((long) count * (count - 1) / 2, Long.parseLong(independent.getQuick(0).getQuick(1)));
             }
         }
-        Assert.assertEquals(-1, next);
         final RawPGClient.PortalPage done = client.fetch(100);
         Assert.assertEquals(0, done.rows().size());
         Assert.assertEquals("SELECT 0", done.terminal());

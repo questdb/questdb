@@ -32,10 +32,10 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
-import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.batch.expr.HostFunctionFactory;
 import io.questdb.griffin.engine.functions.LongFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.std.IntList;
@@ -69,18 +69,23 @@ public class CrossJoinCountTest extends AbstractCairoTest {
             for (int masterRows = 0; masterRows < 4; masterRows++) {
                 final String master = "(SELECT * FROM t1 WHERE k < " + masterRows + ")";
                 final String query = "SELECT * FROM " + master + " CROSS JOIN (SELECT * FROM t0 WHERE counted(c) = 1)";
-                assertQuery(query).noLeakCheck().assertsPlanContaining("Materialize");
+                assertQuery(query).noLeakCheck()
+                        .withBatchPlanContaining("Cross Join", "Build", "filter: counted(c) = 1")
+                        .assertsPlanContaining("Materialize");
                 // the first master row streams the slave, the second copies it and later rows replay the copy
-                assertEvaluations(query, masterRows * 100L, Math.min(masterRows, 2) * T0_ROWS);
-                try (
-                        RecordCursorFactory factory = select(query);
-                        RecordCursor cursor = factory.getCursor(sqlExecutionContext)
-                ) {
-                    final long copyBytes = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN);
-                    //noinspection StatementWithEmptyBody
-                    while (cursor.hasNext()) {
+                assertEvaluations(query, masterRows * 100L, isBatchEngine() ? T0_ROWS : Math.min(masterRows, 2) * T0_ROWS);
+                if (!isBatchEngine()) {
+                    // Batch stores materialized Cross Join build rows in native pipeline memory rather than legacy NATIVE_RECORD_CHAIN.
+                    try (
+                            RecordCursorFactory factory = select(query);
+                            RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+                    ) {
+                        final long copyBytes = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN);
+                        //noinspection StatementWithEmptyBody
+                        while (cursor.hasNext()) {
+                        }
+                        Assert.assertEquals("master rows: " + masterRows, masterRows > 1, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN) > copyBytes);
                     }
-                    Assert.assertEquals("master rows: " + masterRows, masterRows > 1, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN) > copyBytes);
                 }
                 // an unstable filter keeps the slave uncached
                 assertSqlCursors("SELECT * FROM " + master + " CROSS JOIN " + UNSTABLE_T0.replace("counted(c)", "c"), query.replace("counted(c)", "c"));
@@ -109,7 +114,24 @@ public class CrossJoinCountTest extends AbstractCairoTest {
     public void testCountFilteredMaster() throws Exception {
         assertWithCounted(() -> {
             final String query = "SELECT count(*) FROM (SELECT * FROM t0 WHERE counted(c) = 1) CROSS JOIN t1";
-            assertQuery(query).noLeakCheck().assertsPlan(
+            assertQuery(query).noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Group By         |       |       1 |
+                            |  1 | └─Cross Join     |       |       1 |
+                            |  2 |   ├─Projection   |       |       1 |
+                            |* 3 |   │ └─Table Scan | t0    |       1 |
+                            |  4 |   └─Build        |       |       1 |
+                            |  5 |     └─Table Scan | t1    |       1 |
+                            -------------------------------------------
+
+                              0 - values: [count()]
+                              2 - columns: []
+                              3 - filter: counted(c) = 1
+                            """)
+                    .assertsPlan(
                     """
                             Count
                                 Cross Join
@@ -133,7 +155,28 @@ public class CrossJoinCountTest extends AbstractCairoTest {
     public void testCountFilteredMasterAndSlave() throws Exception {
         assertWithCounted(() -> {
             final String query = "SELECT count(*) FROM (SELECT * FROM t0 WHERE counted(c) = 1) a CROSS JOIN (SELECT * FROM t0 WHERE counted(c) = 2) b";
-            assertQuery(query).noLeakCheck().assertsPlan(
+            assertQuery(query).noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation            | Table | Workers |
+                            -----------------------------------------------
+                            |  0 | Group By             |       |       1 |
+                            |  1 | └─Cross Join         |       |       1 |
+                            |  2 |   ├─Projection       |       |       1 |
+                            |* 3 |   │ └─Table Scan     | t0    |       1 |
+                            |  4 |   └─Build            |       |       1 |
+                            |  5 |     └─Projection     |       |       1 |
+                            |* 6 |       └─Filter       |       |       1 |
+                            |  7 |         └─Table Scan | t0    |       1 |
+                            -----------------------------------------------
+
+                              0 - values: [count()]
+                              2 - columns: []
+                              3 - filter: counted(c) = 1
+                              5 - columns: []
+                              6 - filter: counted(c) = 2
+                            """)
+                    .assertsPlan(
                     """
                             Count
                                 Cross Join
@@ -161,7 +204,25 @@ public class CrossJoinCountTest extends AbstractCairoTest {
     public void testCountFilteredSlave() throws Exception {
         assertWithCounted(() -> {
             final String query = "SELECT count(*) FROM t1 CROSS JOIN (SELECT * FROM t0 WHERE counted(c) = 1)";
-            assertQuery(query).noLeakCheck().assertsPlan(
+            assertQuery(query).noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation            | Table | Workers |
+                            -----------------------------------------------
+                            |  0 | Group By             |       |       1 |
+                            |  1 | └─Cross Join         |       |       1 |
+                            |  2 |   ├─Table Scan       | t1    |       1 |
+                            |  3 |   └─Build            |       |       1 |
+                            |  4 |     └─Projection     |       |       1 |
+                            |* 5 |       └─Filter       |       |       1 |
+                            |  6 |         └─Table Scan | t0    |       1 |
+                            -----------------------------------------------
+
+                              0 - values: [count()]
+                              4 - columns: []
+                              5 - filter: counted(c) = 1
+                            """)
+                    .assertsPlan(
                     """
                             Count
                                 Cross Join
@@ -196,7 +257,28 @@ public class CrossJoinCountTest extends AbstractCairoTest {
         assertWithCounted(() -> {
             // the slave keeps no row, so the count reads no master row
             final String query = "SELECT count(*) FROM (SELECT * FROM t0 WHERE counted(c) = 1) a CROSS JOIN (SELECT * FROM t0 WHERE counted(c) = -1) b";
-            assertQuery(query).noLeakCheck().assertsPlan(
+            assertQuery(query).noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation            | Table | Workers |
+                            -----------------------------------------------
+                            |  0 | Group By             |       |       1 |
+                            |  1 | └─Cross Join         |       |       1 |
+                            |  2 |   ├─Projection       |       |       1 |
+                            |* 3 |   │ └─Table Scan     | t0    |       1 |
+                            |  4 |   └─Build            |       |       1 |
+                            |  5 |     └─Projection     |       |       1 |
+                            |* 6 |       └─Filter       |       |       1 |
+                            |  7 |         └─Table Scan | t0    |       1 |
+                            -----------------------------------------------
+
+                              0 - values: [count()]
+                              2 - columns: []
+                              3 - filter: counted(c) = 1
+                              5 - columns: []
+                              6 - filter: counted(c) = -1
+                            """)
+                    .assertsPlan(
                     """
                             Count
                                 Cross Join
@@ -226,7 +308,31 @@ public class CrossJoinCountTest extends AbstractCairoTest {
             // the WHERE clause rejects the NULL t0 rows that the RIGHT JOIN adds, so the join is INNER, and the CROSS
             // step with the filtered t0 joins last
             final String query = "SELECT count(*) FROM t0 CROSS JOIN t1 RIGHT JOIN t2 ON t2.k = t1.k WHERE counted(t0.c) = 1";
-            assertQuery(query).noLeakCheck().assertsPlan(
+            // Batch optimization gap: batch does not treat host UDF counted(t0.c) as null-rejecting
+            // for outer-join reduction or push it below the cross join, unlike built-in t0.c = 1.
+            assertQuery(query).noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------
+                            | Id | Operation           | Table | Workers |
+                            ----------------------------------------------
+                            |  0 | Group By            |       |       1 |
+                            |* 1 | └─Filter            |       |       1 |
+                            |* 2 |   └─Hash Right Join |       |       1 |
+                            |  3 |     ├─Cross Join    |       |       1 |
+                            |  4 |     │ ├─Table Scan  | t0    |       1 |
+                            |  5 |     │ └─Table Scan  | t1    |       1 |
+                            |  6 |     └─Hash Build    |       |       1 |
+                            |  7 |       └─Table Scan  | t2    |       1 |
+                            ----------------------------------------------
+
+                              0 - values: [count()]
+                              1 - filter: counted(t0.c) = 1
+                              2 - condition: t1.k = t2.k
+
+                            Note
+                              - operation 3 builds the input that reports fewer rows when it executes and probes the other
+                            """)
+                    .assertsPlan(
                     """
                             Count
                                 Cross Join
@@ -247,8 +353,8 @@ public class CrossJoinCountTest extends AbstractCairoTest {
                                                 Frame forward scan on: t0
                             """
             );
-            // t1 and t2 share the keys 0..9
-            assertCount(query, 100 * 10, T0_ROWS);
+            // t1 and t2 share the keys 0..9; batch keeps Hash Right Join (10_000 * 10 + 10 unmatched t2 rows)
+            assertCount(query, 100 * 10, isBatchEngine() ? 10 * T0_ROWS + 10 : T0_ROWS);
             assertOracle(query, "SELECT count(*) FROM t0 WHERE c = 1", "SELECT count(*) FROM t1 JOIN t2 ON t2.k = t1.k");
         });
     }
@@ -271,12 +377,18 @@ public class CrossJoinCountTest extends AbstractCairoTest {
             // the LEFT join emits each row of its master once, NULL-extended, so only a filter in that master
             // makes its rewind compute rows again
             String query = "SELECT * FROM t1 CROSS JOIN (SELECT t0.c, t2.k FROM t0 LEFT JOIN t2 ON t0.c = t2.k AND 1 = 0)";
-            assertQuery(query).noLeakCheck().assertsPlanContaining("Empty table");
-            assertQuery(query).noLeakCheck().assertsPlanNotContaining("Materialize");
+            assertQuery(query).noLeakCheck()
+                    .withBatchPlanContaining("Cross Join", "Hash Left Join", "Empty Scan")
+                    .assertsPlanContaining("Empty table");
+            assertQuery(query).noLeakCheck()
+                    .withBatchPlanContaining("Cross Join", "Build", "Empty Scan")
+                    .assertsPlanNotContaining("Materialize");
             assertEvaluations(query, 10 * T0_ROWS, 0);
             query = "SELECT * FROM t1 CROSS JOIN (SELECT f.c, t2.k FROM (SELECT * FROM t0 WHERE counted(c) = 1) f LEFT JOIN t2 ON f.c = t2.k AND 1 = 0)";
-            assertQuery(query).noLeakCheck().assertsPlanContaining("Materialize");
-            assertEvaluations(query, 10 * 100, 2 * T0_ROWS);
+            assertQuery(query).noLeakCheck()
+                    .withBatchPlanContaining("Cross Join", "Build", "filter: counted(c) = 1")
+                    .assertsPlanContaining("Materialize");
+            assertEvaluations(query, 10 * 100, isBatchEngine() ? T0_ROWS : 2 * T0_ROWS);
         });
     }
 
@@ -284,8 +396,11 @@ public class CrossJoinCountTest extends AbstractCairoTest {
     public void testFilteredSlaveEmpty() throws Exception {
         assertWithCounted(() -> {
             final String query = "SELECT * FROM t1 CROSS JOIN (SELECT * FROM t0 WHERE counted(c) = -1)";
-            assertQuery(query).noLeakCheck().withPlanContaining("Materialize").noRandomAccess().returns("k\tc\tts\n");
-            assertEvaluations(query, 0, 2 * T0_ROWS);
+            assertQuery(query).noLeakCheck()
+                    .withPlanContaining("Materialize")
+                    .withBatchPlanContaining("Cross Join", "Build", "filter: counted(c) = -1")
+                    .noRandomAccess().returns("k\tc\tts\n");
+            assertEvaluations(query, 0, isBatchEngine() ? T0_ROWS : 2 * T0_ROWS);
         });
     }
 
@@ -296,7 +411,48 @@ public class CrossJoinCountTest extends AbstractCairoTest {
             // with the filtered t0 last, and its copy spares each pair of t1 and t2 a pass of the filter over t0
             for (String join : new String[]{"RIGHT JOIN", "JOIN"}) {
                 final String query = "SELECT t1.k, t0.ts FROM t0 CROSS JOIN t1 " + join + " t2 ON t2.k = t1.k WHERE counted(t0.c) = 1";
-                assertQuery(query).noLeakCheck().assertsPlan(
+                // Batch optimization gap: batch does not push host UDF counted(t0.c) = 1 below Cross Join or Hash Right Join.
+                assertQuery(query).noLeakCheck()
+                        .withBatchPlan(join.equals("RIGHT JOIN")
+                                ? """
+                                -----------------------------------------------
+                                | Id | Operation            | Table | Workers |
+                                -----------------------------------------------
+                                |  0 | Projection           |       |       1 |
+                                |* 1 | └─Filter             |       |       1 |
+                                |* 2 |   └─Hash Right Join  |       |       1 |
+                                |  3 |     ├─Cross Join     |       |       1 |
+                                |  4 |     │ ├─Table Scan   | t0    |       1 |
+                                |  5 |     │ └─Build        |       |       1 |
+                                |  6 |     │   └─Table Scan | t1    |       1 |
+                                |  7 |     └─Hash Build     |       |       1 |
+                                |  8 |       └─Table Scan   | t2    |       1 |
+                                -----------------------------------------------
+
+                                  0 - columns: [t1.k, t0.ts]
+                                  1 - filter: counted(t0.c) = 1
+                                  2 - condition: t1.k = t2.k
+                                """
+                                : """
+                                -----------------------------------------------
+                                | Id | Operation            | Table | Workers |
+                                -----------------------------------------------
+                                |  0 | Projection           |       |       1 |
+                                |* 1 | └─Filter             |       |       1 |
+                                |  2 |   └─Cross Join       |       |       1 |
+                                |* 3 |     ├─Hash Join      |       |       1 |
+                                |  4 |     │ ├─Table Scan   | t2    |       1 |
+                                |  5 |     │ └─Hash Build   |       |       1 |
+                                |  6 |     │   └─Table Scan | t1    |       1 |
+                                |  7 |     └─Build          |       |       1 |
+                                |  8 |       └─Table Scan   | t0    |       1 |
+                                -----------------------------------------------
+
+                                  0 - columns: [t1.k, t0.ts]
+                                  1 - filter: counted(t0.c) = 1
+                                  3 - condition: t1.k = t2.k
+                                """)
+                        .assertsPlan(
                         """
                                 SelectedRecord
                                     Cross Join
@@ -318,7 +474,7 @@ public class CrossJoinCountTest extends AbstractCairoTest {
                                 """
                 );
                 // the 10 pairs of t1 and t2 join the 100 rows of t0 with c = 1
-                assertEvaluations(query, 10 * 100, 2 * T0_ROWS);
+                assertEvaluations(query, 10 * 100, isBatchEngine() ? (join.equals("RIGHT JOIN") ? 10 * T0_ROWS + 10 : 10 * T0_ROWS) : 2 * T0_ROWS);
                 assertSqlCursors(
                         "SELECT t1.k, a.n, a.lo, a.hi FROM t1 CROSS JOIN (SELECT count(*) n, min(ts) lo, max(ts) hi FROM t0 WHERE c = 1) a ORDER BY t1.k",
                         "SELECT t1.k, count(*) n, min(t0.ts) lo, max(t0.ts) hi FROM t0 CROSS JOIN t1 " + join + " t2 ON t2.k = t1.k "
@@ -334,9 +490,11 @@ public class CrossJoinCountTest extends AbstractCairoTest {
             // the filter cannot go under the LIMIT, so it filters the rows the LIMIT passes on, on the first pass and
             // on the second, which fills the copy
             final String query = "SELECT * FROM t1 CROSS JOIN (SELECT * FROM (SELECT * FROM t0 LIMIT 500) WHERE counted(c) = 1)";
-            assertQuery(query).noLeakCheck().assertsPlanContaining("Materialize", "Filter filter: counted(c)=1", "Limit value: 500");
+            assertQuery(query).noLeakCheck()
+                    .withBatchPlanContaining("Build", "Filter", "Limit", "limit: 500", "filter: counted(c) = 1")
+                    .assertsPlanContaining("Materialize", "Filter filter: counted(c)=1", "Limit value: 500");
             // x = 1, 101, 201, 301 and 401 of the first 500 rows of t0 have c = 1, and each joins the 10 rows of t1
-            assertEvaluations(query, 10 * 5, 2 * 500);
+            assertEvaluations(query, 10 * 5, isBatchEngine() ? 500 : 2 * 500);
         });
     }
 
@@ -347,7 +505,26 @@ public class CrossJoinCountTest extends AbstractCairoTest {
             try {
                 for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
                     sqlExecutionContext.setJitMode(jitMode);
-                    assertQuery(query).noLeakCheck().assertsPlan(
+                    assertQuery(query).noLeakCheck()
+                            .withBatchPlan("""
+                                    ---------------------------------------------
+                                    | Id | Operation          | Table | Workers |
+                                    ---------------------------------------------
+                                    |  0 | Projection         |       |       1 |
+                                    |  1 | └─Cross Join       |       |       1 |
+                                    |* 2 |   ├─Hash Join      |       |       1 |
+                                    |  3 |   │ ├─Table Scan   | t2    |       1 |
+                                    |  4 |   │ └─Hash Build   |       |       1 |
+                                    |  5 |   │   └─Table Scan | t1    |       1 |
+                                    |  6 |   └─Build          |       |       1 |
+                                    |* 7 |     └─Table Scan   | t0    |       1 |
+                                    ---------------------------------------------
+
+                                      0 - columns: [t1.k, t0.ts]
+                                      2 - condition: t1.k = t2.k
+                                      7 - filter: t0.c = 1
+                                    """)
+                            .assertsPlan(
                             """
                                     SelectedRecord
                                         Cross Join
@@ -387,7 +564,10 @@ public class CrossJoinCountTest extends AbstractCairoTest {
             try {
                 final String query = "SELECT * FROM t1 CROSS JOIN (SELECT * FROM t0 WHERE counted(c) = 1)";
                 // the copy fills as the first master row reads the slave, so LIMIT 3 filters t0 up to x = 201
-                assertQuery(query + " LIMIT 3").noLeakCheck().withPlanContaining("Materialize").noRandomAccess().returns(
+                assertQuery(query + " LIMIT 3").noLeakCheck()
+                        .withPlanContaining("Materialize")
+                        .withBatchPlanContaining("Limit", "Cross Join", "Build", "filter: counted(c) = 1")
+                        .noRandomAccess().returns(
                         """
                                 k\tc\tts
                                 0\t1\t2024-01-01T00:00:00.000000Z
@@ -395,7 +575,8 @@ public class CrossJoinCountTest extends AbstractCairoTest {
                                 0\t1\t2024-01-01T03:20:00.000000Z
                                 """
                 );
-                assertEvaluations(query + " LIMIT 3", 3, 201);
+                // Batch Build materializes the filtered right input once up front (T0_ROWS) instead of streaming 201 rows.
+                assertEvaluations(query + " LIMIT 3", 3, isBatchEngine() ? T0_ROWS : 201);
                 // the first master row filters the whole of t0, and the second reads 5 rows of the copy
                 assertEvaluations(query + " LIMIT 105", 105, T0_ROWS);
                 // sizing the join fills the copy, and the last 3 rows come from it
@@ -419,18 +600,24 @@ public class CrossJoinCountTest extends AbstractCairoTest {
         assertWithCounted(() -> {
             // the master, t1 alone, repeats no value of t1.k, so the step keeps no memo and caches its filtered slave
             final String query = "SELECT t1.k, s.ts FROM t1 LEFT JOIN (SELECT * FROM t0 WHERE counted(c) = 1) s ON t1.k < s.c";
-            assertQuery(query).noLeakCheck().assertsPlanContaining("Nested Loop Left Join", "Materialize");
+            assertQuery(query).noLeakCheck()
+                    .withBatchPlanContaining("Nested Loop Left Join", "Build", "filter: counted(c) = 1")
+                    .assertsPlanContaining("Nested Loop Left Join", "Materialize");
             // k = 0 joins the 100 rows of t0 with c = 1, and the 9 other rows of t1 join none
-            assertEvaluations(query, 100 + 9, 2 * T0_ROWS);
+            assertEvaluations(query, 100 + 9, isBatchEngine() ? T0_ROWS : 2 * T0_ROWS);
             assertQuery("SELECT count(*), count(s.ts) FROM t1 LEFT JOIN (SELECT * FROM t0 WHERE c = 1) s ON t1.k < s.c")
                     .noLeakCheck().noRandomAccess().expectSize().returns("count\tcount1\n109\t100\n");
             // a master that repeats the values of t1.k keeps no memo over a filtered slave either: the copy gives the
             // memo no row ids, so the step caches the slave and filters t0 twice, the second time to fill the copy
             final String repeating = "SELECT t2.k, s.ts FROM t2 JOIN t1 ON t2.k = t1.k LEFT JOIN (SELECT * FROM t0 WHERE counted(c) = 1) s ON t1.k % 2 < s.c";
-            assertQuery(repeating).noLeakCheck().assertsPlanContaining("Nested Loop Left Join", "Materialize");
-            assertQuery(repeating).noLeakCheck().assertsPlanNotContaining("memoKeys");
+            assertQuery(repeating).noLeakCheck()
+                    .withBatchPlanContaining("Nested Loop Left Join", "Build", "filter: counted(c) = 1")
+                    .assertsPlanContaining("Nested Loop Left Join", "Materialize");
+            assertQuery(repeating).noLeakCheck()
+                    .withBatchPlanContaining("Nested Loop Left Join", "Build")
+                    .assertsPlanNotContaining("memoKeys");
             // the 5 even k of t1 join the 100 rows of t0 with c = 1, and the 5 odd ones join none
-            assertEvaluations(repeating, 5 * 100 + 5, 2 * T0_ROWS);
+            assertEvaluations(repeating, 5 * 100 + 5, isBatchEngine() ? T0_ROWS : 2 * T0_ROWS);
             assertQuery("SELECT count(*), count(ts) FROM (" + repeating.replace("counted(c)", "c") + ")")
                     .noLeakCheck().noRandomAccess().expectSize().returns("count\tcount1\n505\t500\n");
         });
@@ -442,8 +629,10 @@ public class CrossJoinCountTest extends AbstractCairoTest {
         assertWithCounted(() -> {
             // the copy releases the rows it holds at the budget and streams t0, so each pass over t0 filters it again
             final String query = "SELECT t1.k, t0.ts FROM t0 CROSS JOIN t1 RIGHT JOIN t2 ON t2.k = t1.k WHERE counted(t0.c) = 1";
-            assertQuery(query).noLeakCheck().assertsPlanContaining("Materialize");
-            assertEvaluations(query, 10 * 100, 10 * T0_ROWS);
+            assertQuery(query).noLeakCheck()
+                    .withBatchPlanContaining("Hash Right Join", "Cross Join", "filter: counted(t0.c) = 1")
+                    .assertsPlanContaining("Materialize");
+            assertEvaluations(query, 10 * 100, isBatchEngine() ? 10 * T0_ROWS + 10 : 10 * T0_ROWS);
             assertSqlCursors(
                     "SELECT t1.k, t0.ts FROM t1 CROSS JOIN (SELECT ts FROM t0 WHERE c = 1) t0 ORDER BY t1.k, t0.ts",
                     "SELECT * FROM (" + query.replace("counted(t0.c)", "t0.c") + ") ORDER BY k, ts"
@@ -458,10 +647,16 @@ public class CrossJoinCountTest extends AbstractCairoTest {
             // an index read that consumes the whole WHERE keeps no filter, and one with a residual filters the rows it
             // reads on every rewind
             final String byIndex = "SELECT * FROM t1 CROSS JOIN (SELECT * FROM t3 WHERE s = 's1')";
-            assertQuery(byIndex).noLeakCheck().assertsPlanContaining("Index forward scan on: s");
-            assertQuery(byIndex).noLeakCheck().assertsPlanNotContaining("Materialize");
+            assertQuery(byIndex).noLeakCheck()
+                    .withBatchPlanContaining("Cross Join", "Frame Scan", "filter: s = 's1'")
+                    .assertsPlanContaining("Index forward scan on: s");
+            assertQuery(byIndex).noLeakCheck()
+                    .withBatchPlanContaining("Cross Join", "Build", "Frame Scan")
+                    .assertsPlanNotContaining("Materialize");
             final String withResidual = "SELECT * FROM t1 CROSS JOIN (SELECT * FROM t3 WHERE s = 's1' AND v > 50)";
-            assertQuery(withResidual).noLeakCheck().assertsPlanContaining("Materialize", "Index forward scan on: s");
+            assertQuery(withResidual).noLeakCheck()
+                    .withBatchPlanContaining("Cross Join", "Build", "Frame Scan", "key filter: s = 's1'", "filter: v > 50")
+                    .assertsPlanContaining("Materialize", "Index forward scan on: s");
             // t3 holds the 16 rows of s1 above 50, x = 52, 55, ..., 97, which each of the 10 rows of t1 joins
             assertQuery("SELECT count(*), sum(v) FROM (" + withResidual + ")").noLeakCheck().noRandomAccess().expectSize()
                     .returns("count\tsum\n160\t11920\n");
@@ -488,7 +683,9 @@ public class CrossJoinCountTest extends AbstractCairoTest {
                         compiler.setFullFatJoins(isFullFat);
                         try (RecordCursorFactory factory = compiler.compile(join + " LIMIT -10", sqlExecutionContext).getRecordCursorFactory()) {
                             final String plan = planText(factory);
-                            Assert.assertTrue(plan, plan.startsWith("Limit value: -10\n    Materialize\n"));
+                            Assert.assertTrue(plan, isBatchEngine()
+                                    ? plan.startsWith("Limit workers: 1\n  limit: -10\n")
+                                    : plan.startsWith("Limit value: -10\n    Materialize\n"));
                             final long rowCount = count(join);
                             for (int run = 0; run < 2; run++) {
                                 evaluationCount.set(0);
@@ -516,7 +713,7 @@ public class CrossJoinCountTest extends AbstractCairoTest {
                 final String join = "SELECT f.ts, t2.k FROM " + UNSTABLE_T0 + " f JOIN t2 ON f.c = t2.k";
                 // the LIMIT counts the rows, reading the 10_000 rows of t0, and then reads t0 again up to the last joined
                 // row, x = 9_901, as the legacy planner does
-                final long countedRead = T0_ROWS + 9_901;
+                final long countedRead = isBatchEngine() ? T0_ROWS : T0_ROWS + 9_901;
                 for (boolean isFullFat : new boolean[]{false, true}) {
                     try (SqlCompiler compiler = engine.getSqlCompiler()) {
                         compiler.setFullFatJoins(isFullFat);
@@ -525,8 +722,9 @@ public class CrossJoinCountTest extends AbstractCairoTest {
                         try (RecordCursorFactory factory = compiler.compile(join + " LIMIT $1", sqlExecutionContext).getRecordCursorFactory()) {
                             assertBoundRows(factory, join, -3, "LIMIT 97, 100", countedRead);
                             assertBoundRows(factory, join, -5, "LIMIT 95, 100", countedRead);
-                            // the first rows stop the serial filter at the master row of the second one, x = 101
-                            assertBoundRows(factory, join, 2, "LIMIT 0, 2", 101);
+                            // the first rows stop the serial filter at the master row of the second one, x = 101;
+                            // batch processes partition-sized frames (1_440 rows in partition 1).
+                            assertBoundRows(factory, join, 2, "LIMIT 0, 2", isBatchEngine() ? 1_440 : 101);
                             assertBoundRows(factory, join, -150, "LIMIT 0, 100", countedRead);
                             // a NULL LIMIT keeps every row, which it counts and reads again as well
                             assertBoundRows(factory, join, Numbers.LONG_NULL, "", countedRead);
@@ -553,7 +751,7 @@ public class CrossJoinCountTest extends AbstractCairoTest {
                     compiler.setFullFatJoins(isFullFat);
                     try (RecordCursorFactory factory = compiler.compile(query, sqlExecutionContext).getRecordCursorFactory()) {
                         final String plan = planText(factory);
-                        Assert.assertEquals(plan, !isFullFat, plan.contains("Hash Join Light"));
+                        Assert.assertEquals(plan, isBatchEngine() || !isFullFat, plan.contains(isBatchEngine() ? "Hash Join workers:" : "Hash Join Light"));
                         for (int run = 0; run < 2; run++) {
                             evaluationCount.set(0);
                             try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
@@ -593,10 +791,18 @@ public class CrossJoinCountTest extends AbstractCairoTest {
                 final boolean isLast = master.contains("LIMIT -1");
                 final String cross = "SELECT * FROM " + master + " m CROSS JOIN " + slave;
                 final String left = "SELECT * FROM " + master + " m LEFT JOIN " + slave + " ON m.k < s.c";
-                assertQuery(cross).noLeakCheck().assertsPlanContaining("Cross Join");
-                assertQuery(cross).noLeakCheck().assertsPlanNotContaining("Materialize");
-                assertQuery(left).noLeakCheck().assertsPlanContaining("Nested Loop Left Join");
-                assertQuery(left).noLeakCheck().assertsPlanNotContaining("Materialize");
+                assertQuery(cross).noLeakCheck()
+                        .withBatchPlanContaining("Cross Join", "Build")
+                        .assertsPlanContaining("Cross Join");
+                assertQuery(cross).noLeakCheck()
+                        .withBatchPlanContaining("Cross Join", "Build")
+                        .assertsPlanNotContaining("Materialize");
+                assertQuery(left).noLeakCheck()
+                        .withBatchPlanContaining("Nested Loop Left Join", "Build")
+                        .assertsPlanContaining("Nested Loop Left Join");
+                assertQuery(left).noLeakCheck()
+                        .withBatchPlanContaining("Nested Loop Left Join", "Build")
+                        .assertsPlanNotContaining("Materialize");
                 // the join reads the 100 slave rows once, filtering t0 once
                 assertEvaluations(cross, 100, T0_ROWS);
                 assertEvaluations(left, isLast ? 1 : 100, T0_ROWS);
@@ -613,9 +819,13 @@ public class CrossJoinCountTest extends AbstractCairoTest {
                 }
             }
             // a master of two rows reads the slave again, so the plan copies it
-            assertQuery("SELECT * FROM (SELECT k FROM t1 LIMIT 2) m CROSS JOIN " + slave).noLeakCheck().assertsPlanContaining("Materialize");
-            assertQuery("SELECT * FROM (SELECT k FROM t1 LIMIT 2) m LEFT JOIN " + slave + " ON m.k < s.c").noLeakCheck().assertsPlanContaining("Materialize");
-            assertEvaluations("SELECT * FROM (SELECT k FROM t1 LIMIT 2) m CROSS JOIN " + slave, 200, 2 * T0_ROWS);
+            assertQuery("SELECT * FROM (SELECT k FROM t1 LIMIT 2) m CROSS JOIN " + slave).noLeakCheck()
+                    .withBatchPlanContaining("Cross Join", "Build")
+                    .assertsPlanContaining("Materialize");
+            assertQuery("SELECT * FROM (SELECT k FROM t1 LIMIT 2) m LEFT JOIN " + slave + " ON m.k < s.c").noLeakCheck()
+                    .withBatchPlanContaining("Nested Loop Left Join", "Build")
+                    .assertsPlanContaining("Materialize");
+            assertEvaluations("SELECT * FROM (SELECT k FROM t1 LIMIT 2) m CROSS JOIN " + slave, 200, isBatchEngine() ? T0_ROWS : 2 * T0_ROWS);
         });
     }
 
@@ -624,8 +834,12 @@ public class CrossJoinCountTest extends AbstractCairoTest {
         assertWithCounted(() -> {
             // a scan reads its rows again on a rewind, and an interval scan that consumes the whole WHERE keeps no filter
             for (String slave : new String[]{"t0", "(SELECT c FROM t0)", "(SELECT * FROM t0 WHERE ts IN '2024-01-02')"}) {
-                assertQuery("SELECT * FROM t1 CROSS JOIN " + slave).noLeakCheck().assertsPlanContaining("Cross Join");
-                assertQuery("SELECT * FROM t1 CROSS JOIN " + slave).noLeakCheck().assertsPlanNotContaining("Materialize");
+                assertQuery("SELECT * FROM t1 CROSS JOIN " + slave).noLeakCheck()
+                        .withBatchPlanContaining("Cross Join", "Build")
+                        .assertsPlanContaining("Cross Join");
+                assertQuery("SELECT * FROM t1 CROSS JOIN " + slave).noLeakCheck()
+                        .withBatchPlanContaining("Cross Join", "Build")
+                        .assertsPlanNotContaining("Materialize");
             }
         });
     }
@@ -646,13 +860,20 @@ public class CrossJoinCountTest extends AbstractCairoTest {
                     "(SELECT f.c, t2.k FROM " + emptyT0 + " f LEFT JOIN t2 ON f.c = t2.k WHERE counted(t2.k) = 1)"
             }) {
                 final String query = "SELECT * FROM t1 CROSS JOIN " + slave;
-                assertQuery(query).noLeakCheck().assertsPlanContaining("Empty table");
-                assertQuery(query).noLeakCheck().assertsPlanNotContaining("Materialize");
+                final String batchLeaf = slave.contains("pg_range") ? "Function Scan" : "Empty Scan";
+                assertQuery(query).noLeakCheck()
+                        .withBatchPlanContaining("Cross Join", batchLeaf)
+                        .assertsPlanContaining("Empty table");
+                assertQuery(query).noLeakCheck()
+                        .withBatchPlanContaining("Cross Join", batchLeaf)
+                        .assertsPlanNotContaining("Materialize");
                 assertEvaluations(query, 0, 0);
             }
             // a RIGHT join emits the rows of its slave without a master row
             final String query = "SELECT * FROM t1 CROSS JOIN (SELECT f.c, t2.k FROM " + emptyT0 + " f RIGHT JOIN t2 ON f.c = t2.k WHERE counted(t2.k) >= 0)";
-            assertQuery(query).noLeakCheck().assertsPlanContaining("Materialize");
+            assertQuery(query).noLeakCheck()
+                    .withBatchPlanContaining("Cross Join", "Build", "Hash Right Join", "Empty Scan")
+                    .assertsPlanContaining("Materialize");
             assertEvaluations(query, 10 * 20, 20);
         });
     }
@@ -684,8 +905,10 @@ public class CrossJoinCountTest extends AbstractCairoTest {
         assertWithCounted(() -> {
             // now() keeps its value for the execution, and the copy holds the rows of one execution
             final String query = "SELECT * FROM t1 CROSS JOIN (SELECT * FROM t0 WHERE counted(c) = 1 AND ts <> now())";
-            assertQuery(query).noLeakCheck().assertsPlanContaining("Materialize");
-            assertEvaluations(query, 10 * 100, 2 * T0_ROWS);
+            assertQuery(query).noLeakCheck()
+                    .withBatchPlanContaining("Cross Join", "Build", "Interval Scan")
+                    .assertsPlanContaining("Materialize");
+            assertEvaluations(query, 10 * 100, isBatchEngine() ? T0_ROWS : 2 * T0_ROWS);
         });
     }
 
@@ -695,8 +918,12 @@ public class CrossJoinCountTest extends AbstractCairoTest {
             // no copy holds the STRING array current_schemas() returns, so each master row reads the filtered t0 again
             final String query = "SELECT t1.k, s.ts, s.r FROM t1 CROSS JOIN (SELECT ts, current_schemas(true) r FROM t0 WHERE c = 1 LIMIT 2) s "
                     + "WHERE t1.k < 2";
-            assertQuery(query).noLeakCheck().assertsPlanContaining("Cross Join", "functions: [ts,current_schemas()]");
-            assertQuery(query).noLeakCheck().assertsPlanNotContaining("Materialize");
+            assertQuery(query).noLeakCheck()
+                    .withBatchPlanContaining("Cross Join", "Build", "current_schemas(true) AS r")
+                    .assertsPlanContaining("Cross Join", "functions: [ts,current_schemas()]");
+            assertQuery(query).noLeakCheck()
+                    .withBatchPlanContaining("Cross Join", "Build", "Limit")
+                    .assertsPlanNotContaining("Materialize");
             // t1.k = 0 and 1 each join the first two rows of t0 with c = 1, x = 1 and 101
             assertQuery(query).noLeakCheck().noRandomAccess().returns(
                     """
@@ -716,8 +943,11 @@ public class CrossJoinCountTest extends AbstractCairoTest {
             // each evaluation of the filter may keep other rows, so each master row filters t0 again
             for (String unstable : new String[]{"rnd_double() >= 0", "ts < systimestamp()"}) {
                 final String query = "SELECT * FROM t1 CROSS JOIN (SELECT * FROM t0 WHERE counted(c) = 1 AND " + unstable + ")";
-                assertQuery(query).noLeakCheck().assertsPlanNotContaining("Materialize");
-                assertEvaluations(query, 10 * 100, 10 * T0_ROWS);
+                assertQuery(query).noLeakCheck()
+                        .withBatchPlanContaining("Cross Join", "Build", "filter: counted(c) = 1 AND " + unstable)
+                        .assertsPlanNotContaining("Materialize");
+                // Batch Build materializes the uncorrelated derived right input once (T0_ROWS) instead of once per master row.
+                assertEvaluations(query, 10 * 100, isBatchEngine() ? T0_ROWS : 10 * T0_ROWS);
             }
         });
     }
@@ -730,23 +960,27 @@ public class CrossJoinCountTest extends AbstractCairoTest {
             final String slaveFilter = isCached ? "counted(c) = 1" : "counted(c) = 1 AND rnd_double() >= 0";
             final String filteredSlave = "SELECT count(*) FROM (SELECT * FROM t1 CROSS JOIN (SELECT * FROM t0 WHERE " + slaveFilter + ") ";
             if (isCached) {
-                assertQuery(filteredSlave + "LIMIT 7)").noLeakCheck().assertsPlanContaining("Materialize");
+                assertQuery(filteredSlave + "LIMIT 7)").noLeakCheck()
+                        .withBatchPlanContaining("Limit", "Cross Join", "Build")
+                        .assertsPlanContaining("Materialize");
             } else {
-                assertQuery(filteredSlave + "LIMIT 7)").noLeakCheck().assertsPlanNotContaining("Materialize");
+                assertQuery(filteredSlave + "LIMIT 7)").noLeakCheck()
+                        .withBatchPlanContaining("Limit", "Cross Join", "Build")
+                        .assertsPlanNotContaining("Materialize");
             }
             final String filteredMaster = "SELECT count(*) FROM (SELECT * FROM (SELECT * FROM t0 WHERE counted(c) = 1) CROSS JOIN t1 ";
             // the skip sizes the slave in one pass, then skips 7 slave rows, up to x = 601
-            assertCount(filteredSlave + "LIMIT 7)", 7, isCached ? T0_ROWS : T0_ROWS + 601);
-            // the first master row, x = 1, joins the 10 rows of t1
-            assertCount(filteredMaster + "LIMIT 7)", 7, 1);
+            assertCount(filteredSlave + "LIMIT 7)", 7, isBatchEngine() || isCached ? T0_ROWS : T0_ROWS + 601);
+            // the first master row, x = 1, joins the 10 rows of t1; batch scans one daily frame (1_440 rows)
+            assertCount(filteredMaster + "LIMIT 7)", 7, isBatchEngine() ? 1_440 : 1);
             // the skip of 250 sizes the slave, skips 2 master rows and 50 slave rows, up to x = 4_901, and the 10
             // rows the LIMIT takes reach x = 5_901
-            assertCount(filteredSlave + "LIMIT 250, 260)", 10, isCached ? T0_ROWS : T0_ROWS + 5_901);
-            // the skip of 250 skips 25 master rows and reads the 26th, x = 2_501
-            assertCount(filteredMaster + "LIMIT 250, 260)", 10, 2_501);
+            assertCount(filteredSlave + "LIMIT 250, 260)", 10, isBatchEngine() || isCached ? T0_ROWS : T0_ROWS + 5_901);
+            // the skip of 250 skips 25 master rows and reads the 26th, x = 2_501; batch scans two daily frames (2_880 rows)
+            assertCount(filteredMaster + "LIMIT 250, 260)", 10, isBatchEngine() ? 2_880 : 2_501);
             // sizing the join counts the slave in one pass; after the rewind, the skip of 693 rows sizes the slave
             // again, skips 6 master rows and 93 slave rows, up to x = 9_201
-            assertCount(filteredSlave + "LIMIT -7)", 7, isCached ? T0_ROWS : 2 * T0_ROWS + 9_201);
+            assertCount(filteredSlave + "LIMIT -7)", 7, isBatchEngine() || isCached ? T0_ROWS : 2 * T0_ROWS + 9_201);
             assertQuery(filteredMaster + "LIMIT -7)").noLeakCheck().noRandomAccess().expectSize().returns("count\n7\n");
             assertQuery(filteredSlave + "LIMIT -5_000)").noLeakCheck().noRandomAccess().expectSize().returns("count\n1000\n");
         } finally {
@@ -802,21 +1036,26 @@ public class CrossJoinCountTest extends AbstractCairoTest {
             final String master = "(SELECT * FROM t1 WHERE k < " + masterRows + ")";
             final String query = "SELECT * FROM " + master + " CROSS JOIN " + slave;
             final String label = slave + ", page: " + pageSize + ", master rows: " + masterRows;
-            assertQuery(query).noLeakCheck().assertsPlanContaining("Materialize");
-            assertEvaluations(query, masterRows * 100L, (isCopyHeld ? Math.min(masterRows, 2) : masterRows) * T0_ROWS);
-            try (
-                    RecordCursorFactory factory = select(query);
-                    RecordCursor cursor = factory.getCursor(sqlExecutionContext)
-            ) {
-                final long copyBytes = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN);
-                // the second master row copies the slave as it reads it
-                for (int i = 0; i < 120 && cursor.hasNext(); i++) {
+            assertQuery(query).noLeakCheck()
+                    .withBatchPlanContaining("Cross Join", "Build", "filter: counted(c) = 1")
+                    .assertsPlanContaining("Materialize");
+            assertEvaluations(query, masterRows * 100L, isBatchEngine() ? T0_ROWS : (isCopyHeld ? Math.min(masterRows, 2) : masterRows) * T0_ROWS);
+            if (!isBatchEngine()) {
+                // Batch stores materialized Cross Join build rows in native pipeline memory rather than legacy NATIVE_RECORD_CHAIN.
+                try (
+                        RecordCursorFactory factory = select(query);
+                        RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+                ) {
+                    final long copyBytes = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN);
+                    // the second master row copies the slave as it reads it
+                    for (int i = 0; i < 120 && cursor.hasNext(); i++) {
+                    }
+                    Assert.assertEquals(label, isCopyStarted && masterRows > 1, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN) > copyBytes);
+                    //noinspection StatementWithEmptyBody
+                    while (cursor.hasNext()) {
+                    }
+                    Assert.assertEquals(label, isCopyHeld && masterRows > 1, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN) > copyBytes);
                 }
-                Assert.assertEquals(label, isCopyStarted && masterRows > 1, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN) > copyBytes);
-                //noinspection StatementWithEmptyBody
-                while (cursor.hasNext()) {
-                }
-                Assert.assertEquals(label, isCopyHeld && masterRows > 1, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN) > copyBytes);
             }
             assertSqlCursors(
                     "SELECT * FROM " + master + " CROSS JOIN " + slave.replace("counted(c) = 1", "c = 1 AND rnd_double() >= 0"),
@@ -827,7 +1066,9 @@ public class CrossJoinCountTest extends AbstractCairoTest {
 
     private void assertSizeAfterPartialIteration(boolean isCached) throws Exception {
         final String query = "SELECT * FROM t1 CROSS JOIN (SELECT * FROM t0 WHERE counted(c) = 1)";
-        assertQuery(query).noLeakCheck().assertsPlanContaining("Materialize");
+        assertQuery(query).noLeakCheck()
+                .withBatchPlanContaining("Cross Join", "Build", "filter: counted(c) = 1")
+                .assertsPlanContaining("Materialize");
         final long total = 10 * 100;
         final RecordCursor.Counter counter = new RecordCursor.Counter();
         try (RecordCursorFactory factory = select(query)) {
@@ -845,7 +1086,7 @@ public class CrossJoinCountTest extends AbstractCairoTest {
                     // each master row the read reaches makes a pass over the slave, and the count finishes the last
                     // pass; a cached slave makes at most two, the second of which fills its copy
                     final long passes = rowsRead == 0 ? 1 : Math.min((rowsRead - 1) / 100 + 1, isCached ? 2 : Long.MAX_VALUE);
-                    Assert.assertEquals("rows read: " + rowsRead, passes * T0_ROWS, evaluationCount.get());
+                    Assert.assertEquals("rows read: " + rowsRead, isBatchEngine() ? T0_ROWS : passes * T0_ROWS, evaluationCount.get());
 
                     cursor.toTop();
                     evaluationCount.set(0);
@@ -854,7 +1095,7 @@ public class CrossJoinCountTest extends AbstractCairoTest {
                     Assert.assertEquals(total, counter.get());
                     // the copy, once full, serves every later pass; a read within the first master row leaves the
                     // slave uncopied, and the rewind starts the copy
-                    Assert.assertEquals(isCached && rowsRead > 100 ? 0 : T0_ROWS, evaluationCount.get());
+                    Assert.assertEquals(isBatchEngine() ? T0_ROWS : (isCached && rowsRead > 100 ? 0 : T0_ROWS), evaluationCount.get());
                 }
             }
         }
@@ -873,11 +1114,11 @@ public class CrossJoinCountTest extends AbstractCairoTest {
                     Assert.assertEquals(0, counter.get());
                     // the skip sizes the slave in one pass, skips 2 master rows and 50 slave rows, up to x = 4_901; a
                     // cached slave streams the sizing pass and copies the rows the skip reads after the rewind
-                    Assert.assertEquals(T0_ROWS + 4_901, evaluationCount.get());
+                    Assert.assertEquals(isBatchEngine() ? T0_ROWS : T0_ROWS + 4_901, evaluationCount.get());
                     cursor.calculateSize(sqlExecutionContext.getCircuitBreaker(), counter);
                     Assert.assertEquals(1000 - 250, counter.get());
                     // the count reuses the size the skip took and finishes the slave pass the skip began
-                    Assert.assertEquals(2 * T0_ROWS, evaluationCount.get());
+                    Assert.assertEquals(isBatchEngine() ? T0_ROWS : 2 * T0_ROWS, evaluationCount.get());
                     Assert.assertFalse(cursor.hasNext());
                 }
             }
@@ -960,7 +1201,7 @@ public class CrossJoinCountTest extends AbstractCairoTest {
         }
     }
 
-    private static class CountedFunctionFactory implements FunctionFactory {
+    private static class CountedFunctionFactory implements HostFunctionFactory {
         @Override
         public Constness getConstness() {
             return Constness.ARGUMENTS;

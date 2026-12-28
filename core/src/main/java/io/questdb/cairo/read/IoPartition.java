@@ -27,20 +27,24 @@ package io.questdb.cairo.read;
 
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.PartitionGeometry;
+import io.questdb.cairo.TableReader;
+import io.questdb.cairo.TableReaderSnapshot;
 import io.questdb.std.BoolList;
+import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import io.questdb.std.str.Path;
 import org.jetbrains.annotations.Nullable;
 
 /**
- * The column files of one native partition that an {@link IoTableReader} opened for explicit reads: for each of its
- * columns, its top and the descriptors of its data and aux files, of which a column the read leaves unread has none.
- * The reader's scan holds a reference while it hands out the rows of the partition and each morsel holds one while it
- * reads them, as does each released window whose reads are still in flight, see {@link ColumnWindow#release}; the last
- * release closes the files.
+ * The files of one partition that an {@link IoTableReader} opened for explicit reads. Of a native partition: for each of
+ * its columns, its top and the descriptors of its data and aux files, of which a column the read leaves unread has none.
+ * Of a Parquet partition: its {@link ParquetFile}, which holds every column. The reader's scan holds a reference while it
+ * hands out the rows of the partition and each morsel holds one while it reads them, as does each released window whose
+ * reads are still in flight, see {@link FileWindow#release}; the last release closes the files.
  * <p>
  * The first reference starts the open of the files, which a thread of the reader's pool runs, see {@link FileTask}:
  * the descriptors are valid once {@link #getPendingOpen()} returns null and {@link #checkFiles()} passes. The bind
@@ -64,19 +68,29 @@ public final class IoPartition {
     private final LongList tops = new LongList();
     // the directory of the table, under the root of the database
     private String dirName;
+    private long deltaState;
     // what failed the open of the files, which closed those it had opened; null when they opened
     private @Nullable Throwable failure;
     private long fileRowCount;
     private @Nullable PartitionGeometry geometry;
+    private boolean isDeltaOnly;
     private boolean isDirect;
     // whether the last release let go of the partition while its open ran, which closes the files as it completes
     private boolean isHandedOff;
+    private boolean isParquet;
+    private volatile boolean isPendingDelta;
     private long nameTxn;
     // the queue the open waits in or runs from, null once it completed or when it ran on the binding thread
     private @Nullable FileReadQueue openQueue;
+    // the file of a Parquet partition, null until the instance first serves one, and its bytes in the snapshot
+    private @Nullable ParquetFile parquetFile;
+    private long parquetFileSize;
+    private int parquetMetadataSlot;
     private int partitionBy;
     private int partitionIndex = -1;
     private long partitionTimestamp;
+    private @Nullable TableReader pinnedDeltaReader;
+    private @Nullable TableReaderSnapshot pinnedDeltaSnapshot;
     // the references of released windows whose reads are in flight, which the reader lets keep the files open
     private int readReferences;
     private int references;
@@ -117,6 +131,14 @@ public final class IoPartition {
         return fileRowCount;
     }
 
+    /**
+     * The file of a Parquet partition, once the open of the partition passed {@link #checkFiles()}.
+     */
+    public ParquetFile getParquetFile() {
+        assert isParquet && parquetFile != null;
+        return parquetFile;
+    }
+
     public int getPartitionIndex() {
         return partitionIndex;
     }
@@ -145,29 +167,84 @@ public final class IoPartition {
         return dataFds.getQuick(columnIndex) != -1 || auxFds.getQuick(columnIndex) != -1;
     }
 
+    public long getDeltaState() {
+        return deltaState;
+    }
+
+    public boolean isDelta() {
+        return deltaState != 0;
+    }
+
+    public boolean isDeltaOnly() {
+        return isDeltaOnly;
+    }
+
+    public boolean isDirect() {
+        return isDirect;
+    }
+
+    /**
+     * Whether the partition holds its columns in a {@link #getParquetFile() Parquet file}.
+     */
+    public boolean isParquet() {
+        return isParquet;
+    }
+
+    /**
+     * Whether the partition is waiting for its async open task to resolve Delta catalog state.
+     */
+    public boolean isPendingDelta() {
+        return isPendingDelta;
+    }
+
+    /**
+     * The alignment of explicit reads against this partition's files: 4096 bytes for direct I/O,
+     * 8 bytes for buffered I/O.
+     */
+    public long getReadAlignment() {
+        return isDirect ? Files.DIRECT_IO_ALIGNMENT : Long.BYTES;
+    }
+
     /**
      * Lets go of a reference. The last one closes the files, takes back an open no thread started, or hands an open in
      * progress the close of what it opens.
      */
-    public synchronized void release() {
-        assert references > 0;
-        if (--references > 0) {
-            return;
-        }
-        if (open.isPending()) {
-            final FileReadQueue queue = openQueue;
-            if (queue.cancel(open)) {
-                openQueue = null;
-            } else {
-                isHandedOff = true;
-                final FileTask.ReleaseObserver observer = queue.getTaskReleaseObserver();
-                if (observer != null) {
-                    observer.onHandOff(open);
-                }
+    public void release() {
+        TableReaderSnapshot snap = null;
+        Throwable failure = null;
+        synchronized (this) {
+            assert references > 0;
+            if (--references > 0) {
                 return;
             }
+            if (openQueue != null) {
+                final FileReadQueue queue = openQueue;
+                if (queue.cancel(open)) {
+                    openQueue = null;
+                } else {
+                    isHandedOff = true;
+                    final FileTask.ReleaseObserver observer = queue.getTaskReleaseObserver();
+                    if (observer != null) {
+                        observer.onHandOff(open);
+                    }
+                    return;
+                }
+            }
+            snap = detachPinnedSnapshot();
+            try {
+                closeFiles();
+            } catch (Throwable th) {
+                failure = th;
+            }
         }
-        closeFiles();
+        if (snap != null) {
+            try {
+                snap.close();
+            } catch (Throwable th) {
+                failure = Misc.foldCleanupFailure(failure, th);
+            }
+        }
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     /**
@@ -191,7 +268,7 @@ public final class IoPartition {
             references++;
             return true;
         }
-        if (isHandedOff) {
+        if (isHandedOff || openQueue != null) {
             return false;
         }
         owner.bind(this, partitionIndex);
@@ -264,16 +341,16 @@ public final class IoPartition {
         return timestampType;
     }
 
+    synchronized boolean isHandedOff() {
+        return isHandedOff;
+    }
+
     /**
      * Whether no reference holds the partition but those of released windows whose reads are in flight, if any, see
      * {@link #acquireForReads()}.
      */
     synchronized boolean isHeldByReadsAlone() {
         return references == readReferences;
-    }
-
-    boolean isDirect() {
-        return isDirect;
     }
 
     /**
@@ -287,13 +364,38 @@ public final class IoPartition {
         return references > 0;
     }
 
+    @Nullable TableReader getPinnedDeltaReader() {
+        return pinnedDeltaReader;
+    }
+
+    void markDeltaBound() {
+        isPendingDelta = false;
+    }
+
+    void ofPendingDelta(int partitionIndex, boolean isDirect, TableReader reader, TableReaderSnapshot snapshot) {
+        assert dataFds.size() == 0 && !isHandedOff;
+        this.partitionIndex = partitionIndex;
+        this.rowCount = 0;
+        this.fileRowCount = 0;
+        this.geometry = null;
+        this.isDirect = isDirect;
+        this.deltaState = 0;
+        this.isDeltaOnly = false;
+        this.isParquet = false;
+        this.parquetMetadataSlot = 0;
+        this.pinnedDeltaReader = reader;
+        this.pinnedDeltaSnapshot = snapshot;
+        this.isPendingDelta = true;
+        snapshot.retain();
+    }
+
     /**
-     * Binds the closed partition to partition {@code partitionIndex} of table directory {@code dirName}, of which the
-     * caller then adds the columns, see {@link #addColumn}.
+     * Binds the closed partition to partition {@code partitionIndex} of table directory {@code dirName}. The caller then
+     * adds the columns of a native partition, see {@link #addColumn}, or the file of a Parquet one, see {@link #setParquet}.
      */
     void of(int partitionIndex, long rowCount, long fileRowCount, @Nullable PartitionGeometry geometry, String dirName, int timestampType,
             int partitionBy, long partitionTimestamp, long nameTxn, boolean isDirect) {
-        assert dataFds.size() == 0 && !isHandedOff;
+        assert dataFds.size() == 0;
         this.partitionIndex = partitionIndex;
         this.rowCount = rowCount;
         this.fileRowCount = fileRowCount;
@@ -304,6 +406,17 @@ public final class IoPartition {
         this.partitionTimestamp = partitionTimestamp;
         this.nameTxn = nameTxn;
         this.isDirect = isDirect;
+        deltaState = 0;
+        isDeltaOnly = false;
+        isParquet = false;
+        parquetMetadataSlot = 0;
+    }
+
+    /**
+     * Opens the file of the Parquet partition, whose directory is {@code path}, see {@link ParquetFile#open}.
+     */
+    void openParquetFile(Path path) {
+        getParquetFile().open(path, parquetFileSize, isDirect, parquetMetadataSlot);
     }
 
     synchronized void releaseForReads() {
@@ -312,9 +425,30 @@ public final class IoPartition {
         release();
     }
 
+    void setDeltaState(long state, boolean isDeltaOnly) {
+        this.deltaState = state;
+        this.isDeltaOnly = isDeltaOnly;
+    }
+
     void setFiles(int columnIndex, long dataFd, long auxFd) {
         dataFds.setQuick(columnIndex, dataFd);
         auxFds.setQuick(columnIndex, auxFd);
+    }
+
+    /**
+     * The partition holds its columns in a Parquet file, of {@code fileSize} bytes in the snapshot.
+     */
+    void setParquet(long fileSize) {
+        setParquet(fileSize, 0);
+    }
+
+    void setParquet(long fileSize, int metadataSlot) {
+        isParquet = true;
+        parquetFileSize = fileSize;
+        parquetMetadataSlot = metadataSlot;
+        if (parquetFile == null) {
+            parquetFile = new ParquetFile(ff);
+        }
     }
 
     private CairoException close(long fd, CairoException failure) {
@@ -322,6 +456,14 @@ public final class IoPartition {
             return CairoException.critical(ff.errno()).put("could not close column file [fd=").put(fd).put(']');
         }
         return failure;
+    }
+
+    private @Nullable TableReaderSnapshot detachPinnedSnapshot() {
+        final TableReaderSnapshot snap = pinnedDeltaSnapshot;
+        pinnedDeltaSnapshot = null;
+        pinnedDeltaReader = null;
+        isPendingDelta = false;
+        return snap;
     }
 
     private void closeFiles() {
@@ -333,6 +475,10 @@ public final class IoPartition {
         columnTypes.clear();
         columnTxns.clear();
         readColumns.clear();
+        deltaState = 0;
+        isDeltaOnly = false;
+        isPendingDelta = false;
+        parquetMetadataSlot = 0;
         this.failure = null;
         if (failure != null) {
             throw failure;
@@ -350,6 +496,10 @@ public final class IoPartition {
             dataFds.setQuick(i, -1);
             auxFds.setQuick(i, -1);
         }
+        if (parquetFile != null) {
+            final CairoException parquetFailure = parquetFile.close();
+            failure = failure != null ? failure : parquetFailure;
+        }
         return failure;
     }
 
@@ -361,22 +511,43 @@ public final class IoPartition {
 
         @Override
         protected void complete() {
+            final FileReadQueue queue;
+            final TableReaderSnapshot snap;
+            final boolean isAlreadyHandedOff;
+            Throwable closeFailure = null;
             synchronized (IoPartition.this) {
-                final FileReadQueue queue = openQueue;
-                openQueue = null;
-                if (isHandedOff) {
-                    // a failed close reaches the pool, which logs it
-                    isHandedOff = false;
+                queue = openQueue;
+                snap = detachPinnedSnapshot();
+                isAlreadyHandedOff = isHandedOff;
+                if (isAlreadyHandedOff) {
                     try {
                         closeFiles();
+                    } catch (Throwable th) {
+                        closeFailure = th;
                     } finally {
-                        final FileTask.ReleaseObserver observer = queue.getTaskReleaseObserver();
-                        if (observer != null) {
-                            observer.onSettled(this);
-                        }
+                        openQueue = null;
                     }
-                    return;
+                } else {
+                    openQueue = null;
                 }
+            }
+            if (isAlreadyHandedOff) {
+                if (snap != null) {
+                    try {
+                        snap.close();
+                    } catch (Throwable th) {
+                        closeFailure = Misc.foldCleanupFailure(closeFailure, th);
+                    }
+                }
+                final FileTask.ReleaseObserver observer = queue != null ? queue.getTaskReleaseObserver() : null;
+                if (observer != null) {
+                    observer.onSettled(this);
+                }
+                CairoException.rethrowCleanupFailure(closeFailure);
+                return;
+            }
+            if (snap != null) {
+                snap.close();
             }
             owner.onTaskComplete();
         }
@@ -384,8 +555,18 @@ public final class IoPartition {
         @Override
         protected void execute() {
             try {
+                if (isHandedOff()) {
+                    return;
+                }
+                if (isPendingDelta) {
+                    owner.bindPendingDelta(IoPartition.this);
+                    if (isHandedOff()) {
+                        return;
+                    }
+                }
                 owner.openFiles(IoPartition.this);
             } catch (Throwable th) {
+                isPendingDelta = false;
                 try {
                     CairoException.rethrowCleanupFailure(closeOpenedFiles());
                 } catch (Throwable closeFailure) {

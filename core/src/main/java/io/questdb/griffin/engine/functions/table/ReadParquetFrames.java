@@ -24,12 +24,13 @@
 
 package io.questdb.griffin.engine.functions.table;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.PageFrameCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.batch.TableScan;
+import io.questdb.griffin.batch.scan.TableScan;
 import io.questdb.griffin.engine.table.PushdownFilterCondition;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
@@ -60,9 +61,12 @@ final class ReadParquetFrames implements TableScan.PageFrames {
 
     @Override
     public void close() {
-        cursor = Misc.free(cursor);
-        Misc.freeObjList(conditions);
-        Misc.free(factory);
+        final ReadParquetPageFrameCursor cursor = this.cursor;
+        this.cursor = null;
+        Throwable failure = Misc.freeBestEffort(null, cursor);
+        failure = Misc.freeObjListBestEffort(failure, conditions);
+        failure = Misc.freeBestEffort(failure, factory);
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     @Override
@@ -73,7 +77,7 @@ final class ReadParquetFrames implements TableScan.PageFrames {
         try {
             cursor.of(path.$(), executionContext);
         } catch (Throwable th) {
-            cursor.close();
+            Misc.free(cursor, th);
             throw th;
         }
         return cursor;

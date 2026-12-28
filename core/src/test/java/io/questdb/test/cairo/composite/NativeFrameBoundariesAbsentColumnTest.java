@@ -67,6 +67,8 @@ public class NativeFrameBoundariesAbsentColumnTest extends AbstractCairoTest {
                     .expectSize()
                     .noRandomAccess()
                     .withPlanContaining("AsOf Join Indexed")
+                    // BATCH uses frame lookup for ASOF joins regardless of the legacy asof_index hint.
+                    .withBatchPlanContaining("Asof Join Frame Lookup")
                     .returns("sv\tcv\tce\tc\n40000455\t50\t0\t50\n");
 
             engine.releaseAllReaders();
@@ -109,6 +111,8 @@ public class NativeFrameBoundariesAbsentColumnTest extends AbstractCairoTest {
                     .expectSize()
                     .noRandomAccess()
                     .withPlanContaining("AsOf Join Indexed")
+                    // BATCH uses frame lookup for ASOF joins regardless of the legacy asof_index hint.
+                    .withBatchPlanContaining("Asof Join Frame Lookup")
                     .returns("c\tcv\tce\tsv\n1200\t1200\t0\t1080220100\n");
 
             engine.releaseAllReaders();
@@ -139,6 +143,7 @@ public class NativeFrameBoundariesAbsentColumnTest extends AbstractCairoTest {
                     .expectSize()
                     .noRandomAccess()
                     .withPlanContaining("AsOf Join Fast")
+                    .withBatchPlanContaining("Asof Join Frame Lookup")
                     .returns("sv\tcv\tce\tc\n40000455\t50\t0\t50\n");
         });
     }

@@ -25,6 +25,7 @@
 package io.questdb.test;
 
 import io.questdb.griffin.SqlCompiler;
+import io.questdb.test.cairo.Overrides;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
@@ -53,6 +54,7 @@ public class QueryAssertionFullFatJoinsTest extends AbstractCairoTest {
 
     @Test
     public void testFullFatJoinsWithPlan() throws Exception {
+        Overrides.assumeLegacyEngine("fullFatJoins() switches between legacy light and full-fat hash join factories");
         // The plan has the shape that ExplainPlanTest.testFullFatHashJoin1 pins for a full-fat hash join.
         // The builder runs the DDL and its own leak check here.
         assertQuery(QUERY)
@@ -77,6 +79,7 @@ public class QueryAssertionFullFatJoinsTest extends AbstractCairoTest {
 
     @Test
     public void testFullFatJoinsWithPlanContaining() throws Exception {
+        Overrides.assumeLegacyEngine("fullFatJoins() switches between legacy light and full-fat hash join factories");
         assertMemoryLeak(() -> {
             execute(CREATE_M);
             execute(CREATE_S);

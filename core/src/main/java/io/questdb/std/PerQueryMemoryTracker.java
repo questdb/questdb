@@ -102,7 +102,8 @@ public final class PerQueryMemoryTracker extends MemoryTracker {
         // A pooled tracker must come back clean: a non-zero used means a prior query released it
         // with a native allocation still bound, so that charge would misattribute to the next
         // query that recycles this block. Guard the invariant at the recycle boundary.
-        assert getUsed() == 0 : "tracker recycled with used=" + getUsed();
+        // A negative one means that a query released more than it had charged.
+        assert getBalance() == 0 : "tracker recycled with used=" + getBalance();
         this.queryId = queryId;
         this.workload = workload;
         Unsafe.putLongVolatile(nativeAddress() + Unsafe.MEMORY_TRACKER_USED_OFFSET, 0L);

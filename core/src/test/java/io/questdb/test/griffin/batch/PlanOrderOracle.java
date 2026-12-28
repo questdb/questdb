@@ -26,6 +26,7 @@ package io.questdb.test.griffin.batch;
 
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.EntityColumnFilter;
 import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.TableWriter;
@@ -43,6 +44,7 @@ import io.questdb.griffin.model.QueryModel;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
+import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.LimitPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlanPrinter;
@@ -64,19 +66,25 @@ import io.questdb.std.str.FlyweightCharSequence;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.griffin.fuzz.FuzzQueryProbe;
 import io.questdb.test.griffin.fuzz.GeneratedQuery;
+import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 
 import java.math.BigDecimal;
 import java.math.MathContext;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.regex.Pattern;
 
 public final class PlanOrderOracle {
     private static final AtomicLong CUT_ID = new AtomicLong();
+    // what may hold the words of a clause without being one: texts, quoted names and comments
+    private static final Pattern NO_CLAUSE = Pattern.compile("'(?:[^']|'')*'|\"[^\"]*\"|--[^\\n]*|/\\*.*?\\*/", Pattern.DOTALL);
+    private static final Pattern ORDER_BY = Pattern.compile("\\border\\s+by\\b", Pattern.CASE_INSENSITIVE);
     private final SqlExecutionContext context;
     private final CairoEngine engine;
 
@@ -114,6 +122,49 @@ public final class PlanOrderOracle {
             }
             final Case query = new Case(sql, plan, parse(legacyRows));
             query.compare(parse(batchRows));
+        } finally {
+            context.setQueryEngine(previous);
+        }
+    }
+
+    /**
+     * Asserts that {@code actual}, the rows that the batch engine returned for {@code sql}, are {@code expected}, those a
+     * test expects of legacy, but for what the plan leaves open, see {@link PlanOrder#ofExpected}: the order of rows that
+     * no ORDER BY of the statement and no timestamp orders, and the last digits of floating-point sums. Both are printed
+     * as tests print rows, with a header.
+     */
+    public void comparePrinted(String sql, CharSequence expected, CharSequence actual) throws SqlException {
+        final QueryEngine previous = context.getQueryEngine();
+        context.setQueryEngine(QueryEngine.LEGACY);
+        try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+             RecordCursorFactory ignored = compiler.compile(sql, context).getRecordCursorFactory()) {
+            final LogicalPlan root = compiler.getPlanForTesting();
+            final List<List<String>> expectedRows = printedRows(expected);
+            final List<List<String>> actualRows = printedRows(actual);
+            // SHOW and its like have no plan, and a text may hold the tab or the line feed that separates the cells
+            if (root == null || !hasCells(expectedRows, root.getOutput().getColumnCount())
+                    || !hasCells(actualRows, root.getOutput().getColumnCount()) || !expectedRows.getFirst().equals(actualRows.getFirst())) {
+                TestUtils.assertEquals(expected, actual);
+            } else {
+                new Case(sql, root, expectedRows.subList(1, expectedRows.size()), true).compare(actualRows.subList(1, actualRows.size()));
+            }
+        } catch (AssertionError e) {
+            throw new AssertionError(e.getMessage() + ", expected:\n" + expected + "\nactual:\n" + actual, e);
+        } finally {
+            context.setQueryEngine(previous);
+        }
+    }
+
+    /**
+     * Whether the engines may designate different timestamps for {@code sql}, see
+     * {@link PlanOrder#joinsKeyedSetOperation}.
+     */
+    public boolean hasOpenDesignation(String sql) throws SqlException {
+        final QueryEngine previous = context.getQueryEngine();
+        context.setQueryEngine(QueryEngine.LEGACY);
+        try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+             RecordCursorFactory ignored = compiler.compile(sql, context).getRecordCursorFactory()) {
+            return PlanOrder.joinsKeyedSetOperation(compiler.getPlanForTesting());
         } finally {
             context.setQueryEngine(previous);
         }
@@ -401,6 +452,50 @@ public final class PlanOrderOracle {
         return false;
     }
 
+    private static boolean hasCells(List<List<String>> rows, int columnCount) {
+        for (List<String> row : rows) {
+            if (row.size() != columnCount) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Whether {@code sql} has an ORDER BY of its own, outside of parentheses.
+     */
+    private static boolean hasOrderBy(String sql) {
+        final String clauses = NO_CLAUSE.matcher(sql).replaceAll(" ");
+        final StringBuilder outside = new StringBuilder();
+        int depth = 0;
+        for (int i = 0, n = clauses.length(); i < n; i++) {
+            final char c = clauses.charAt(i);
+            depth += c == '(' ? 1 : c == ')' ? -1 : 0;
+            if (depth == 0) {
+                outside.append(c);
+            }
+        }
+        return ORDER_BY.matcher(outside).find();
+    }
+
+    /** The rows of {@code factory} as a test prints them. */
+    private static List<List<String>> print(RecordCursorFactory factory, SqlExecutionContext context) throws SqlException {
+        final StringSink printed = new StringSink();
+        try (RecordCursor cursor = factory.getCursor(context)) {
+            CursorPrinter.println(cursor, factory.getMetadata(), printed, true, false);
+        }
+        final List<List<String>> rows = printedRows(printed);
+        return rows.subList(1, rows.size());
+    }
+
+    private static List<List<String>> printedRows(CharSequence printed) {
+        final List<List<String>> rows = new ArrayList<>();
+        for (String row : printed.toString().split("\n")) {
+            rows.add(List.of(row.split("\t", -1)));
+        }
+        return rows;
+    }
+
     // LIMIT and other ambiguous boundaries are checked independently even when both engines return identical text.
     private static boolean sameEncodedRows(CharSequence a, CharSequence b, int columnCount) {
         final int n = a.length();
@@ -522,9 +617,13 @@ public final class PlanOrderOracle {
         final PlanOrder order;
         final List<List<String>> reference;
         private final PlanOrder boundaryOrder;
+        // the columns of the reference that a projection above it returns, null when the case returns them all
+        private final int[] columns;
         private final List<List<String>> expected;
         private final int hi;
         private final int lo;
+        // the expected rows are those of a test, see PlanOrder#ofExpected
+        private final boolean isPrinted;
         // the path of the node the replay table stands for, and the table, when the case is the part of a plan above a cut
         private final List<Integer> replayPath;
         private final String replayTable;
@@ -532,32 +631,40 @@ public final class PlanOrderOracle {
         private final String sql;
 
         Case(String sql, LogicalPlan root, List<List<String>> expected) throws SqlException {
-            this(sql, root, expected, null, null);
+            this(sql, root, expected, false);
         }
 
-        private Case(String sql, LogicalPlan root, List<List<String>> expected, List<Integer> replayPath, String replayTable)
+        Case(String sql, LogicalPlan root, List<List<String>> expected, boolean isPrinted) throws SqlException {
+            this(sql, root, expected, isPrinted, null, null);
+        }
+
+        private Case(String sql, LogicalPlan root, List<List<String>> expected, boolean isPrinted, List<Integer> replayPath, String replayTable)
                 throws SqlException {
             this.sql = sql;
             this.root = root;
-            this.order = PlanOrder.of(root);
+            this.isPrinted = isPrinted;
+            this.order = isPrinted ? PlanOrder.ofExpected(root, hasOrderBy(sql)) : PlanOrder.of(root);
+            final PlanOrder hiddenKeys = isPrinted ? PlanOrder.ofHiddenKeys(root, hasOrderBy(sql)) : null;
+            columns = hiddenKeys != null ? PlanOrder.projectedColumns(root) : null;
+            final LimitPlan limit = hiddenKeys != null ? hiddenKeys.limit : order.limit;
             this.expected = expected;
             this.replayPath = replayPath;
             this.replayTable = replayTable;
-            final LogicalPlan input = order.limit == null ? order.boundary : order.limit.getChild();
+            final LogicalPlan input = hiddenKeys != null ? hiddenKeys.boundary : limit != null ? limit.getChild() : order.boundary;
             if (input == null) {
                 reference = expected;
                 boundaryOrder = order;
             } else {
                 try (SubtreeCompiler compiler = subtreeCompiler(input);
                      RecordCursorFactory child = compiler.compile(sql, context).getRecordCursorFactory()) {
-                    reference = read(child, context);
+                    reference = isPrinted ? print(child, context) : read(child, context);
                 }
-                boundaryOrder = PlanOrder.of(input);
+                boundaryOrder = isPrinted ? PlanOrder.ofExpected(input, false) : PlanOrder.of(input);
             }
-            if (order.limit != null) {
+            if (limit != null) {
                 final LimitBounds.Values bounds = new LimitBounds.Values();
-                final boolean hasHi = order.limit.getHi() != null;
-                bounds.of(bound(order.limit.getLo()), hasHi ? bound(order.limit.getHi()) : 0, hasHi, order.limit.getPosition());
+                final boolean hasHi = limit.getHi() != null;
+                bounds.of(bound(limit.getLo()), hasHi ? bound(limit.getHi()) : 0, hasHi, limit.getPosition());
                 if (bounds.getLo() == Numbers.LONG_NULL || bounds.getHi() == Numbers.LONG_NULL) {
                     lo = hi = 0;
                 } else {
@@ -579,6 +686,12 @@ public final class PlanOrderOracle {
                 } else {
                     unbounded.compare(expected, rows);
                 }
+            } else if (columns != null) {
+                final List<List<String>> projected = new ArrayList<>(reference.size());
+                for (List<String> row : reference) {
+                    projected.add(Arrays.stream(columns).mapToObj(row::get).toList());
+                }
+                boundaryOrder.compareSlice(reference, projected, order, lo, hi, rows);
             } else {
                 boundaryOrder.compareSlice(reference, lo, hi, rows);
             }
@@ -669,22 +782,6 @@ public final class PlanOrderOracle {
                  RecordCursor cursor = factory.getCursor(context)) {
                 Assert.assertTrue(cursor.hasNext());
                 return cursor.getRecord().getLong(0);
-            }
-        }
-
-        /**
-         * Compares the projections of the sorted rows of the cut run by run of equal keys, see {@link #isProjectedSort}.
-         */
-        private void compareSortedRuns(List<List<String>> input, List<List<String>> replay, List<List<String>> result) {
-            Assert.assertEquals(input.size(), replay.size());
-            Assert.assertEquals(input.size(), result.size());
-            for (int start = 0; start < input.size();) {
-                int end = start + 1;
-                while (end < input.size() && boundaryOrder.sameKeys(input.get(start), input.get(end))) {
-                    end++;
-                }
-                order.checkMembers(replay.subList(start, end), result.subList(start, end));
-                start = end;
             }
         }
 
@@ -801,9 +898,10 @@ public final class PlanOrderOracle {
                  RecordCursorFactory reference = replay.compile(query.sql, context).getRecordCursorFactory()) {
                 final List<List<String>> replayed = read(reference, context);
                 if (query.isProjectedSort()) {
-                    query.compareSortedRuns(input, replayed, actual);
+                    Assert.assertEquals(input.size(), replayed.size());
+                    query.boundaryOrder.compareSlice(input, replayed, query.order, 0, input.size(), actual);
                 } else {
-                    final Case upper = new Case(query.sql, replay.getReplayedRoot(), replayed, query.pathTo(query.order.boundary), table);
+                    final Case upper = new Case(query.sql, replay.getReplayedRoot(), replayed, false, query.pathTo(query.order.boundary), table);
                     if (upper.order.mode == PlanOrder.Mode.CUT) {
                         Assert.assertEquals(query.sql, replayed, actual);
                     } else {
@@ -853,9 +951,31 @@ public final class PlanOrderOracle {
             replayedRoot = root;
             LogicalPlan node = root;
             for (int next : generatedPath) {
+                final LimitPlan limit = node instanceof LimitPlan bound ? bound : null;
                 node = node.inputAt(next);
+                if (limit != null) {
+                    readEveryRow(node, limit);
+                }
             }
             return generatePlan(node, context);
+        }
+
+        /**
+         * Takes the count of {@code limit} from the scans and the filters under {@code node}, its input, where order
+         * planning recorded it: they read for the LIMIT alone the rows it may keep, and without it they read them all.
+         */
+        private static void readEveryRow(LogicalPlan node, LimitPlan limit) {
+            node.walkBottomUp(input -> {
+                if (input instanceof ScanPlan scan && scan.getLimitLo() == limit.getLo()) {
+                    scan.readMasterSuffix(null, null);
+                } else if (input instanceof FilterPlan filter && filter.getLimitCount() == limit.getLo()) {
+                    final PlanStage stage = filter.getStage();
+                    filter.setStage(PlanStage.DECORRELATED);
+                    filter.setLimitCount(null);
+                    filter.setStage(stage);
+                }
+                return true;
+            });
         }
 
         private LogicalPlan replay(LogicalPlan root, SqlExecutionContext context) throws SqlException {

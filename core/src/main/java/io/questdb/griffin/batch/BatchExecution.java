@@ -24,22 +24,27 @@
 
 package io.questdb.griffin.batch;
 
+import io.questdb.griffin.batch.expr.ExpressionShares;
+import io.questdb.griffin.batch.scan.TableScan;
 import io.questdb.cairo.AbstractPartitionFrameCursorFactory;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.NoRandomAccessRecordCursor;
 import io.questdb.cairo.sql.PageFrameCursor;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.async.AsyncQueryErrorState;
 import io.questdb.griffin.QueryPendingException;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.batch.kernel.NativeExpressions;
 import io.questdb.griffin.engine.functions.table.WaitWalFunction;
 import io.questdb.griffin.engine.lv.LiveViewRouting;
 import io.questdb.mp.continuation.TaskWait;
 import io.questdb.std.IntObjHashMap;
+import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.QuietCloseable;
@@ -58,19 +63,30 @@ import java.util.function.Consumer;
  */
 public final class BatchExecution implements QuietCloseable {
     // the context the execution runs under while a consumer holds it
-    private final CursorContext context = new CursorContext();
+    private final CursorContext context;
     // the drivers each parallel segment of the execution runs, see ExecutionScope#getDriverCount
     private final int driverCount;
-    // what EXPLAIN samples the adaptive indexes of the plan on in this execution
-    private final ExplainSampling explainSampling;
+    // what EXPLAIN samples the adaptive indexes of the plan on in this execution, or null for a plan without any
+    private final @Nullable ExplainSampling explainSampling;
+    private final BatchOpen.Step beginOpenStep = this::beginOpen;
+    private final BatchOpen.Step finishOpenStep = this::finishOpen;
     private final @Nullable TableScan frameScan;
     private final Frames frames = new Frames();
+    // whether expressions were lowered under the default system clock, see SqlExecutionContext#isSystemClock
+    private final boolean isSystemClock;
+    private final ExecutionMemory memory;
     private final ResultBatch.Output output;
     private final BatchPipeline pipeline;
     // The failure the open execution reported to its consumer: every later pull reports it again.
     private final AsyncQueryErrorState reportedFailure = new AsyncQueryErrorState();
+    private final BatchOpen reusableOpen = new BatchOpen();
     private final ObjList<DriverSegment> segments = new ObjList<>();
+    private final @Nullable ExpressionShares shares;
     private RowView cursor;
+    // sticky: whether any release/cleanup of this execution failed, preventing future pool reuse
+    private boolean hasCleanupFailure;
+    // sticky: whether a driver or open met a defect of the engine, which the consumer of a LIMIT may not
+    private boolean hasDefect;
     // the open of the execution while it is pending at a wait, which the cursor's consumer resumes
     private @Nullable BatchOpen pendingOpen;
     // the pool of the prepared plan, which takes the execution back when its consumer closes it
@@ -81,16 +97,30 @@ public final class BatchExecution implements QuietCloseable {
     /**
      * Takes {@code output}, what a consumer reads of the rows of {@code pipeline}. {@code driverCount}: the drivers each
      * parallel segment of {@code pipeline} runs. {@code frameScan}: the scan whose page frames hold the rows of the
-     * execution, or null.
+     * execution, or null. {@code shares}: what the programs of the pipeline share, null when none does. {@code analysis}:
+     * what the execution measures as EXPLAIN ANALYZE runs it, see {@link #analyze}, or null. {@code memory}: that of the
+     * native objects which stay from one cursor to the next.
      */
-    BatchExecution(BatchPipeline pipeline, int driverCount, @Nullable TableScan frameScan, ResultBatch.Output output, ExplainSampling explainSampling) {
+    public BatchExecution(BatchPipeline pipeline, int driverCount, @Nullable TableScan frameScan, ResultBatch.Output output, @Nullable ExplainSampling explainSampling,
+                   @Nullable ExpressionShares shares, @Nullable PlanAnalysis analysis, ExecutionMemory memory) {
+        this(pipeline, driverCount, frameScan, output, explainSampling, shares, analysis, memory, true);
+    }
+
+    public BatchExecution(BatchPipeline pipeline, int driverCount, @Nullable TableScan frameScan, ResultBatch.Output output, @Nullable ExplainSampling explainSampling,
+                   @Nullable ExpressionShares shares, @Nullable PlanAnalysis analysis, ExecutionMemory memory, boolean isSystemClock) {
         assert output.pipeline == pipeline;
         this.pipeline = pipeline;
         this.driverCount = driverCount;
+        this.isSystemClock = isSystemClock;
+        // one of the drivers is that of the query's own thread
+        this.context = new CursorContext(driverCount - 1, analysis);
         this.frameScan = frameScan;
         this.output = output;
         this.explainSampling = explainSampling;
-        if (pipeline.source instanceof DriverSegment segment) {
+        this.shares = shares;
+        this.memory = memory;
+        // a single frame that the consumer reads goes past the stages that an analysis measures
+        if (analysis == null && pipeline.source instanceof DriverSegment segment) {
             segment.allowSingleFrame(pipeline.operators);
         }
     }
@@ -109,7 +139,45 @@ public final class BatchExecution implements QuietCloseable {
         Throwable failure = Misc.freeBestEffort(null, output);
         failure = Misc.freeBestEffort(failure, pipeline);
         failure = Misc.freeBestEffort(failure, context);
+        failure = Misc.freeBestEffort(failure, memory);
         CairoException.rethrowCleanupFailure(releaseSnapshots(failure));
+    }
+
+    /**
+     * Runs the query for EXPLAIN ANALYZE, whose {@code analysis} the execution was built to fill in: reads its rows, of
+     * {@code metadata}, to their end as a client does, and drops them. A projection that computes the values of a row as
+     * a client reads it computes them here, and a value that fails fails the run, as it fails its reader. The caller
+     * waits in place for the whole run.
+     */
+    void analyze(
+            PlanAnalysis analysis,
+            RecordMetadata metadata,
+            SqlExecutionContext executionContext,
+            @Nullable MemoryTracker trackerOverride
+    ) throws SqlException {
+        final MemoryTracker activeTracker = trackerOverride != null ? trackerOverride : executionContext.getMemoryTracker();
+        analysis.setMemoryTracker(activeTracker);
+        final TaskWait.Sink sink = TaskWait.enter(null);
+        final long start = System.nanoTime();
+        // what no step below claims is work of the top one
+        final int caller = analysis.enter(0);
+        try {
+            try (RecordCursor rows = openCursor(executionContext, trackerOverride); ResultReader reader = new ResultReader(analysis, metadata, context.getMemoryTracker())) {
+                final RowView view = (RowView) rows;
+                view.resumeOpenInPlace();
+                analysis.sampleMemory();
+                while (view.advanceResult(reader, Long.MAX_VALUE)) {
+                    reader.read();
+                    analysis.sampleMemory();
+                }
+                analysis.sampleMemory();
+            }
+        } finally {
+            analysis.leave(caller);
+            TaskWait.enter(sink);
+        }
+        analysis.awaitStopped();
+        analysis.setTotalNanos(Math.max(0L, System.nanoTime() - start));
     }
 
     /**
@@ -120,12 +188,32 @@ public final class BatchExecution implements QuietCloseable {
         return driverCount;
     }
 
-    ExplainSampling getExplainSampling() {
+    /**
+     * Whether this execution lowered clock-reading expressions for the default system clock.
+     */
+    boolean isSystemClock() {
+        return isSystemClock;
+    }
+
+    public @Nullable ExplainSampling getExplainSampling() {
         return explainSampling;
+    }
+
+    @TestOnly
+    BatchOpen getReusableOpenForTesting() {
+        return reusableOpen;
     }
 
     BatchPipeline getPipeline() {
         return pipeline;
+    }
+
+    @TestOnly
+    public @Nullable DriverSegment getSegmentForTesting(int index) {
+        if (index >= 0 && index < segments.size()) {
+            return segments.getQuick(index);
+        }
+        return index == 0 && pipeline.source instanceof DriverSegment segment ? segment : null;
     }
 
     /**
@@ -146,12 +234,22 @@ public final class BatchExecution implements QuietCloseable {
     }
 
     /**
+     * Whether no consumer has the cursor or the frames of the execution open.
+     */
+    boolean isIdle() {
+        return (cursor == null || cursor.executionContext == null) && !frames.isOpen;
+    }
+
+    /**
      * Opens the execution for a cursor of the query whose tracker and circuit breaker {@code executionContext} holds,
      * under the execution's own context, see {@link #open}.
      */
     RecordCursor openCursor(SqlExecutionContext executionContext) throws SqlException {
-        checkIdle();
-        context.of(executionContext);
+        return openCursor(executionContext, null);
+    }
+
+    RecordCursor openCursor(SqlExecutionContext executionContext, @Nullable MemoryTracker trackerOverride) throws SqlException {
+        context.of(executionContext, trackerOverride);
         return open(context, new RowView());
     }
 
@@ -161,13 +259,25 @@ public final class BatchExecution implements QuietCloseable {
      */
     Frames openFrames(SqlExecutionContext executionContext) throws SqlException {
         assert frameScan != null;
-        checkIdle();
         context.of(executionContext);
         try {
-            frameScan.open(context);
+            frameScan.openFrames(context);
         } catch (Throwable th) {
-            final Throwable cleanup = releaseFrameScan(null);
+            if (DriverSegment.isDefect(th)) {
+                hasDefect = true;
+            }
+            if (th.getSuppressed().length > 0) {
+                hasCleanupFailure = true;
+            }
+            Throwable cleanup;
+            try {
+                cleanup = releaseFrameScan(null);
+            } catch (Throwable releaseTh) {
+                hasCleanupFailure = true;
+                cleanup = releaseTh;
+            }
             if (cleanup != null) {
+                hasCleanupFailure = true;
                 Misc.foldCleanupFailure(th, cleanup);
             }
             throw th;
@@ -182,9 +292,14 @@ public final class BatchExecution implements QuietCloseable {
      */
     @TestOnly
     void readExchangeEvidence(ExchangeEvidence sink) {
-        for (int i = 0, n = segments.size(); i < n; i++) {
-            final DriverSegment segment = segments.getQuick(i);
-            sink.addSegment(segment.getDriverCount());
+        if (segments.size() > 0) {
+            for (int i = 0, n = segments.size(); i < n; i++) {
+                final DriverSegment segment = segments.getQuick(i);
+                sink.addSegment(segment.getDriverCount(), segment.getOpenDriverCount());
+                segment.readSegmentEvidence(sink);
+            }
+        } else if (pipeline.source instanceof DriverSegment segment) {
+            sink.addSegment(segment.getDriverCount(), segment.getOpenDriverCount());
             segment.readSegmentEvidence(sink);
         }
         pipeline.readEvidence(sink);
@@ -195,7 +310,12 @@ public final class BatchExecution implements QuietCloseable {
      * folded in.
      */
     @Nullable Throwable releaseSnapshots(@Nullable Throwable failure) {
-        return Misc.freeObjListAndKeepObjectsBestEffort(failure, snapshots);
+        final Throwable cleanup = Misc.freeObjListAndKeepObjectsBestEffort(null, snapshots);
+        if (cleanup != null) {
+            hasCleanupFailure = true;
+            return Misc.foldCleanupFailure(failure, cleanup);
+        }
+        return failure;
     }
 
     /**
@@ -205,14 +325,15 @@ public final class BatchExecution implements QuietCloseable {
      */
     @Nullable Throwable returnToPlan(boolean isFailed, @Nullable Throwable cleanup) {
         context.clear();
-        return pool != null ? pool.release(this, isFailed, cleanup) : cleanup;
+        return pool != null ? pool.release(this, isFailed || hasDefect || hasCleanupFailure, cleanup) : cleanup;
     }
 
     void setPool(BatchExecutionPool<BatchExecution> pool) {
         this.pool = pool;
+        memory.setNext();
     }
 
-    void setWalTargets(ObjList<WaitWalFunction.Target> targets) {
+    public void setWalTargets(ObjList<WaitWalFunction.Target> targets) {
         walTargets = targets;
     }
 
@@ -220,7 +341,7 @@ public final class BatchExecution implements QuietCloseable {
      * Gives the scans of the tables that several scans of the execution read, or that a scan reads under a snapshot,
      * one snapshot per table.
      */
-    void shareTableSnapshots(ObjList<AbstractPartitionFrameCursorFactory> scans) {
+    public void shareTableSnapshots(ObjList<AbstractPartitionFrameCursorFactory> scans) {
         if (scans.size() > 1 || scans.size() == 1 && scans.getQuick(0).isSnapshotRequired()) {
             final IntObjHashMap<AbstractPartitionFrameCursorFactory.Snapshot> byTable = new IntObjHashMap<>();
             for (int i = 0; i < scans.size(); i++) {
@@ -248,14 +369,9 @@ public final class BatchExecution implements QuietCloseable {
         }
     }
 
-    /**
-     * A consumer holds the execution while its cursor or its frames are open; the pool of a prepared plan hands out
-     * only idle executions.
-     */
-    private void checkIdle() {
-        if (cursor != null && cursor.executionContext != null || frames.isOpen) {
-            throw new IllegalStateException("query cursor is already open");
-        }
+    private void beginOpen(BatchOpen open) throws SqlException {
+        pipeline.beginOpen(open);
+        open.then(finishOpenStep);
     }
 
     /**
@@ -274,49 +390,116 @@ public final class BatchExecution implements QuietCloseable {
         cursor = view;
         reportedFailure.clear();
         try {
+            memory.begin(executionContext.getMemoryTracker());
+            context.setExecutionMemory(memory);
             if (walTargets != null) {
                 for (int i = 0; i < walTargets.size(); i++) {
                     walTargets.getQuick(i).reset();
                 }
             }
-            final BatchOpen open = new BatchOpen(executionContext, segments);
+            final BatchOpen open = reusableOpen.reset(executionContext, segments);
             // only the waiting steps of the open suspend, under the open; the rest of it waits in place
-            final TaskWait.Sink caller = TaskWait.enter(null);
             try {
-                pipeline.beginOpen(open);
-                open.then(this::finishOpen);
+                open.begin(beginOpenStep);
             } catch (Throwable th) {
-                Misc.free(open, th);
+                final Throwable openCleanup = Misc.freeBestEffort(null, open);
+                if (openCleanup != null) {
+                    hasCleanupFailure = true;
+                    Misc.foldCleanupFailure(th, openCleanup);
+                }
                 throw th;
-            } finally {
-                TaskWait.enter(caller);
             }
-            pendingOpen = open.isPending() ? open : null;
+            if (open.isPending()) {
+                pendingOpen = open;
+            } else {
+                pendingOpen = null;
+                open.close();
+                context.setRewinding(false);
+            }
             view.of(executionContext);
             return view;
         } catch (Throwable th) {
-            release(th);
+            if (DriverSegment.isDefect(th)) {
+                hasDefect = true;
+            }
+            if (th.getSuppressed().length > 0) {
+                hasCleanupFailure = true;
+            }
+            Throwable cleanup;
+            try {
+                cleanup = release(true);
+            } catch (Throwable releaseTh) {
+                hasCleanupFailure = true;
+                cleanup = releaseTh;
+            }
+            if (cleanup != null) {
+                hasCleanupFailure = true;
+                Misc.foldCleanupFailure(th, cleanup);
+            }
             throw th;
         }
     }
 
-    private @Nullable Throwable release(@Nullable Throwable failure) {
+    @TestOnly
+    public boolean hasFailedForTesting() {
+        return hasFailed();
+    }
+
+    @TestOnly
+    public void markDefectForTesting() {
+        hasDefect = true;
+    }
+
+    /**
+     * Whether no other execution may go on with the objects of this one.
+     */
+    boolean hasFailed() {
+        return hasDefect || hasCleanupFailure || reportedFailure.hasError();
+    }
+
+    private @Nullable Throwable release(boolean isFailed) {
         final BatchOpen open = pendingOpen;
         pendingOpen = null;
-        final Throwable primary = output.release(Misc.freeBestEffort(failure, open));
+        context.setRewinding(false);
+        Throwable cleanup = output.release(Misc.freeBestEffort(null, open));
         cursor.endBatch();
+        // a segment opens before those that read it, whose drivers may run it, and those of one may run the stages of others:
+        // no driver runs once the first of them lets go of what it reads
+        for (int i = segments.size() - 1; i >= 0; i--) {
+            cleanup = segments.getQuick(i).stopAndWait(cleanup);
+            hasDefect |= segments.getQuick(i).hasDefect();
+        }
         segments.clear();
-        return releaseSnapshots(pipeline.release(primary));
+        cleanup = pipeline.release(cleanup);
+        cleanup = shares != null ? shares.release(cleanup) : cleanup;
+        context.setExecutionMemory(null);
+        if (cleanup != null) {
+            hasCleanupFailure = true;
+        }
+        cleanup = memory.end(isFailed || hasFailed(), cleanup);
+        cleanup = releaseSnapshots(cleanup);
+        if (cleanup != null) {
+            hasCleanupFailure = true;
+        }
+        return cleanup;
     }
 
     private @Nullable Throwable releaseFrameScan(@Nullable Throwable failure) {
         assert frameScan != null;
+        Throwable cleanup = null;
         try {
             frameScan.release();
         } catch (Throwable th) {
-            failure = Misc.foldCleanupFailure(failure, th);
+            cleanup = th;
         }
-        return releaseSnapshots(failure);
+        // the bounds of its intervals may read values that the execution shares
+        cleanup = shares != null ? shares.release(cleanup) : cleanup;
+        cleanup = releaseSnapshots(cleanup);
+        if (cleanup != null) {
+            hasCleanupFailure = true;
+            return Misc.foldCleanupFailure(failure, cleanup);
+        }
+        return failure;
     }
 
     /**
@@ -331,7 +514,14 @@ public final class BatchExecution implements QuietCloseable {
         public void close() {
             if (isOpen) {
                 isOpen = false;
-                CairoException.rethrowCleanupFailure(returnToPlan(false, releaseFrameScan(null)));
+                Throwable cleanup;
+                try {
+                    cleanup = releaseFrameScan(null);
+                } catch (Throwable th) {
+                    hasCleanupFailure = true;
+                    cleanup = th;
+                }
+                CairoException.rethrowCleanupFailure(returnToPlan(hasFailed(), cleanup));
             }
         }
 
@@ -341,6 +531,57 @@ public final class BatchExecution implements QuietCloseable {
         public PageFrameCursor getPageFrameCursor() {
             assert frameScan != null;
             return frameScan.getPageFrameCursor();
+        }
+    }
+
+    /**
+     * The client of {@link #analyze}: reads the batches of the result.
+     */
+    private static final class ResultReader implements Consumer<BatchView>, QuietCloseable {
+        private final PlanAnalysis analysis;
+        // the values of a batch whose projection computes them as they are read
+        private final BatchView computed;
+        private final BatchCopier copier;
+        private BatchView batch;
+
+        private ResultReader(PlanAnalysis analysis, RecordMetadata metadata, @Nullable MemoryTracker tracker) {
+            this.analysis = analysis;
+            this.copier = BatchCopier.forExecution(metadata);
+            this.computed = BatchView.ofBatches(metadata.getColumnCount());
+            computed.open(tracker);
+        }
+
+        @Override
+        public void accept(BatchView batch) {
+            this.batch = batch;
+        }
+
+        @Override
+        public void close() {
+            Misc.free(computed);
+        }
+
+        private void read() {
+            if (batch.deferredProjection != null) {
+                final int caller = analysis.enter(batch.deferredProjection);
+                try {
+                    copier.clear(computed);
+                    copier.append(batch, 0, batch.getRowCount(), computed);
+                } finally {
+                    analysis.leave(caller);
+                }
+                batch = computed;
+            }
+            if (batch.hasRowErrors()) {
+                for (int row = 0, n = batch.getRowCount(); row < n; row++) {
+                    for (int i = 0, k = batch.getColumnCount(); i < k; i++) {
+                        final long error = batch.getColumn(i).errorAddress(row);
+                        if (error != 0) {
+                            throw NativeExpressions.cellError(error);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -370,11 +611,12 @@ public final class BatchExecution implements QuietCloseable {
                 output.clearSymbolTables();
                 Throwable cleanup;
                 try {
-                    cleanup = release(null);
+                    cleanup = release(false);
                 } catch (Throwable th) {
+                    hasCleanupFailure = true;
                     cleanup = th;
                 }
-                CairoException.rethrowCleanupFailure(returnToPlan(reportedFailure.hasError(), cleanup));
+                CairoException.rethrowCleanupFailure(returnToPlan(hasFailed(), cleanup));
             }
         }
 
@@ -411,10 +653,7 @@ public final class BatchExecution implements QuietCloseable {
         @Override
         public boolean hasNext() {
             if (row < lastRow || pull()) {
-                row++;
-                if (output.hasRowFacade()) {
-                    output.at(row);
-                }
+                output.moveTo(++row);
                 return true;
             }
             return false;
@@ -443,8 +682,8 @@ public final class BatchExecution implements QuietCloseable {
         }
 
         @Override
-        public ResultBatch.Status pollResult(ResultBatch sink, @Nullable TaskWait.Sink waitSink) {
-            return poll(sink, waitSink, true);
+        public ResultBatch.Status pollResult(ResultBatch sink, long rows, @Nullable TaskWait.Sink waitSink) {
+            return poll(sink, rows, waitSink);
         }
 
         @Override
@@ -472,7 +711,7 @@ public final class BatchExecution implements QuietCloseable {
 
         @Override
         public ResultBatch.Status settleOpen(ResultBatch sink, @Nullable TaskWait.Sink waitSink) {
-            return poll(sink, waitSink, false);
+            return poll(sink, 0, waitSink);
         }
 
         @Override
@@ -484,15 +723,18 @@ public final class BatchExecution implements QuietCloseable {
 
         /**
          * Executes the query again: no operator rereads its input, so a second pass is a second execution, over a new
-         * snapshot of the tables.
+         * snapshot of the tables, which draws the random values of the first.
          */
         @Override
         public void toTop() {
             checkOpen();
             try {
-                CairoException.rethrowCleanupFailure(release(null));
+                CairoException.rethrowCleanupFailure(release(false));
+                context.rewindRandom();
+                context.setRewinding(true);
                 open(executionContext, this);
             } catch (Throwable th) {
+                context.setRewinding(false);
                 throw fail(th);
             }
         }
@@ -544,9 +786,10 @@ public final class BatchExecution implements QuietCloseable {
 
         /**
          * Resumes a pending open first, outside {@code waitSink}, so that only the open's waiting steps pass their
-         * waits to the consumer, then, {@code isAdvancing}, advances the execution under it.
+         * waits to the consumer, then advances the execution under it, for a consumer that still reads {@code rows} rows,
+         * see {@link #advanceResult}, or for 0 not at all.
          */
-        private ResultBatch.Status poll(ResultBatch sink, @Nullable TaskWait.Sink waitSink, boolean isAdvancing) {
+        private ResultBatch.Status poll(ResultBatch sink, long rows, @Nullable TaskWait.Sink waitSink) {
             checkOpen();
             isConsumerWaiting = false;
             if (reportedFailure.hasError()) {
@@ -554,16 +797,16 @@ public final class BatchExecution implements QuietCloseable {
             }
             try {
                 resumeOpen(waitSink);
-                if (!isAdvancing) {
+                if (rows == 0) {
                     return ResultBatch.Status.READY;
                 }
                 final boolean hasBatch;
                 if (waitSink == null) {
-                    hasBatch = advanceResult(sink, Long.MAX_VALUE);
+                    hasBatch = advanceResult(sink, rows);
                 } else {
                     final TaskWait.Sink previous = TaskWait.enter(waitSink);
                     try {
-                        hasBatch = advanceResult(sink, Long.MAX_VALUE);
+                        hasBatch = advanceResult(sink, rows);
                     } finally {
                         TaskWait.enter(previous);
                     }
@@ -628,15 +871,21 @@ public final class BatchExecution implements QuietCloseable {
                 } finally {
                     if (!open.isPending()) {
                         pendingOpen = null;
+                        open.close();
+                        context.setRewinding(false);
                     }
                 }
             }
         }
 
         /**
-         * Completes a pending open in place, for a reader of the cursor that cannot park on its waits.
+         * Completes a pending open in place, for a reader of the cursor that cannot park on its waits; fails as the
+         * cursor did when it did, since the execution has let go of what the reader asks for.
          */
         private void resumeOpenInPlace() {
+            if (reportedFailure.hasError()) {
+                reportedFailure.throwError();
+            }
             try {
                 resumeOpen(null);
             } catch (Throwable th) {
@@ -653,6 +902,7 @@ public final class BatchExecution implements QuietCloseable {
         void of(SqlExecutionContext executionContext) {
             this.executionContext = executionContext;
             circuitBreaker = executionContext.getCircuitBreaker();
+            isConsumerWaiting = false;
             endBatch();
         }
     }

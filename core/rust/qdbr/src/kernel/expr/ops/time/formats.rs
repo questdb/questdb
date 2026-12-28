@@ -284,13 +284,8 @@ where
     Ok(())
 }
 
-fn prepared(name: &'static str, prepare: PrepareFn, setup: SetupArgs) -> Option<Op> {
-    Some(Op::Prepared(Preparer {
-        name,
-        prepare,
-        setup,
-        can_fail: false,
-    }))
+fn prepared(prepare: PrepareFn, setup: SetupArgs) -> Option<Op> {
+    Some(Op::Prepared(Preparer::new(prepare, setup)))
 }
 
 fn resolve(
@@ -299,16 +294,15 @@ fn resolve(
     conversions: &mut AcVec<Option<Conversion>>,
 ) -> KernelResult<Option<Op>> {
     let count = raw.args.len();
-    let name = match raw.name {
-        "TO_STR" => "TO_STR",
-        "TO_DATE" => "TO_DATE",
-        "TO_TIMESTAMP" => "TO_TIMESTAMP",
-        "TO_PG_DATE" => "TO_PG_DATE",
-        _ => return Ok(None),
-    };
+    if !matches!(
+        raw.name,
+        "TO_DATE" | "TO_PG_DATE" | "TO_STR" | "TO_TIMESTAMP"
+    ) {
+        return Ok(None);
+    }
     let declared = SqlType::of(imm(raw.imms, 0)? as i32);
     let pattern = SetupArgs::at(1);
-    if name == "TO_STR" {
+    if raw.name == "TO_STR" {
         // the locale follows the types of the arguments
         if count != 2 || raw.imms.len() < 3 {
             return Ok(None);
@@ -321,7 +315,7 @@ fn resolve(
         } else {
             prepare_print::<Micros>
         };
-        return Ok(prepared(name, prepare, pattern));
+        return Ok(prepared(prepare, pattern));
     }
     let is_utf8 = declared.tag() == tag::VARCHAR;
     let source = if is_utf8 {
@@ -333,7 +327,7 @@ fn resolve(
         return Ok(None);
     }
     Ok(match count {
-        1 if name == "TO_PG_DATE" => {
+        1 if raw.name == "TO_PG_DATE" => {
             if raw.imms.len() < 3 {
                 return Ok(None);
             }
@@ -342,7 +336,7 @@ fn resolve(
             } else {
                 prepare_pg_date::<Utf16>
             };
-            prepared(name, prepare, SetupArgs::NONE)
+            prepared(prepare, SetupArgs::NONE)
         }
         1 => {
             let run: KernelFn = if is_utf8 {
@@ -350,7 +344,7 @@ fn resolve(
             } else {
                 parse_number::<Utf16>
             };
-            Some(Op::Kernel(Kernel::new(name, run, false)))
+            Some(Op::Kernel(Kernel::new(run, false)))
         }
         2 if raw.imms.len() >= 5 => {
             macro_rules! parse {
@@ -368,7 +362,7 @@ fn resolve(
                 SqlType::TIMESTAMP_NANO => parse!(Nanos),
                 _ => return Ok(None),
             };
-            prepared(name, prepare, pattern)
+            prepared(prepare, pattern)
         }
         _ => None,
     })

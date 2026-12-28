@@ -961,7 +961,8 @@ public class LateralEqualityChainCompileTest extends AbstractCairoTest {
 
     private void assertOuterTableScanCount(String sql, String tableName, int expectedScans) throws Exception {
         final String plan = getPlanSink(sql).getSink().toString();
-        final int scans = countOccurrences(plan, "Frame forward scan on: " + tableName);
+        final String scanMarker = isBatchEngine() ? "Table Scan table: " + tableName : "Frame forward scan on: " + tableName;
+        final int scans = countOccurrences(plan, scanMarker);
         Assert.assertEquals("Unexpected scan count for " + tableName + " in plan:\n" + plan, expectedScans, scans);
     }
 

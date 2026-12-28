@@ -117,8 +117,10 @@ fn last_digits(value: V<f64>) -> V<f64> {
     let whole = value.trunc();
     // a NaN has no digits, and the rounding of one ignores them
     if !whole.simd_ge(splat((1u64 << 52) as f64)).any() {
-        // the quotient truncates exactly, as in `ops::division`
-        whole - (whole / splat(100.0)).trunc() * splat(100.0)
+        // the double 0.01 is above 1/100, so no quotient truncates too low; and
+        // it is too close, with the rounding of a product below 2^46, to lift one
+        // by the 0.01 that a value lacks to the next multiple of 100
+        whole - (whole * splat(0.01)).trunc() * splat(100.0)
     } else {
         per_lane1(value, |value| (value as i64 % 100) as f64)
     }
@@ -221,23 +223,22 @@ kernel2!(slow ROUND_UP_DOUBLE: f64, i32 => f64, |a, b| round(a, b, POW10_MAX, a,
 
 /// The value Java's `ConstantExpression.getLongValue` holds for a constant
 /// of a fixed-width integral type, or None for another argument.
-fn constant_long(cx: &Context, raw: &RawInstr, index: usize) -> KernelResult<Option<i64>> {
-    let arg = cx.arg(raw, index)?;
-    let Op::Constant { offset } = arg.op else {
+pub(super) fn constant_long(
+    cx: &Context,
+    raw: &RawInstr,
+    index: usize,
+) -> KernelResult<Option<i64>> {
+    let Some(value) = cx.constant(raw, index)? else {
         return Ok(None);
     };
-    let at = offset as usize;
-    let read = |width: usize| cx.pool.get(at..at + width);
-    Ok(match arg.ty.tag() {
-        tag::BYTE => read(1).map(|b| b[0] as i8 as i64),
-        tag::SHORT => read(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as i64),
-        tag::CHAR => read(2).map(|b| u16::from_le_bytes([b[0], b[1]]) as i64),
-        tag::INT => read(4).map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as i64),
-        tag::LONG => read(8).map(|b| {
-            let mut bytes = [0u8; 8];
-            bytes.copy_from_slice(b);
-            i64::from_le_bytes(bytes)
-        }),
+    let [a, b, c, d, ..] = value;
+    Ok(match cx.arg_type(raw, index)?.tag() {
+        tag::BYTE => Some(a as i8 as i64),
+        tag::SHORT => Some(i16::from_le_bytes([a, b]) as i64),
+        // the number a digit reads as; another character fails at the row that reads it
+        tag::CHAR => (a.is_ascii_digit() && b == 0).then(|| (a - b'0') as i64),
+        tag::INT => Some(i32::from_le_bytes([a, b, c, d]) as i64),
+        tag::LONG => value.first_chunk().map(|&bytes| i64::from_le_bytes(bytes)),
         _ => None,
     })
 }
@@ -261,14 +262,13 @@ fn resolve(
     }
     let mut null = [0u8; 32];
     null[..8].copy_from_slice(&nulls::DOUBLE_BITS.to_le_bytes());
-    if cx.arg_type(raw, 1)?.tag() == tag::NULL && matches!(cx.arg(raw, 1)?.op, Op::Constant { .. })
-    {
-        return Ok(Some(Op::Fixed { value: null }));
+    if cx.arg_type(raw, 1)?.tag() == tag::NULL && cx.constant(raw, 1)?.is_some() {
+        return Ok(Some(cx.fixed(null)?));
     }
     let mut is_zero_scale = false;
     if let Some(places) = constant_long(cx, raw, 1)? {
         if places <= -(POW10_MAX as i64) || places >= max_scale_exclusive {
-            return Ok(Some(Op::Fixed { value: null }));
+            return Ok(Some(cx.fixed(null)?));
         }
         is_zero_scale = raw.name == "ROUND_DOUBLE" && places == 0;
     }
@@ -291,6 +291,28 @@ mod tests {
     use rand::{RngExt, SeedableRng};
 
     const SIGN_BIT: u64 = 1 << 63;
+
+    /// Next to the multiples of 100, where a quotient a little off truncates to
+    /// another one, up to the largest double with a fraction and past it.
+    #[test]
+    fn last_digits_are_those_of_the_integer() {
+        let mut rng = StdRng::seed_from_u64(7);
+        let end = 1i64 << 53;
+        for bits in 1..=53 {
+            for _ in 0..2_000 {
+                let near = rng.random_range(0..1i64 << bits) / 100 * 100;
+                let values: [i64; LANES] = std::array::from_fn(|lane| {
+                    (near + [-1, 0, 1, 49, 50, 51, 98, 99][lane]).clamp(0, end)
+                });
+                let digits = last_digits(V::from_array(values.map(|value| value as f64)));
+                assert_eq!(
+                    digits.to_array(),
+                    values.map(|value| (value % 100) as f64),
+                    "{values:?}"
+                );
+            }
+        }
+    }
 
     // The scalar ports of the `Numbers` methods, which specify the vector
     // code.

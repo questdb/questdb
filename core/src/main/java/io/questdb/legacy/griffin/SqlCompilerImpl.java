@@ -206,6 +206,15 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     private static final BatchCallback EMPTY_CALLBACK = new BatchCallback() {
         @Override
         public void postCompile(io.questdb.griffin.SqlCompiler compiler, CompiledQuery cq, CharSequence queryText) {
+            Throwable failure = null;
+            try {
+                cq.closeAllButSelect();
+            } catch (Throwable th) {
+                failure = th;
+            }
+            failure = Misc.freeBestEffort(failure, cq.getOperation());
+            failure = Misc.freeBestEffort(failure, cq.getRecordCursorFactory());
+            CairoException.rethrowCleanupFailure(failure);
         }
 
         @Override

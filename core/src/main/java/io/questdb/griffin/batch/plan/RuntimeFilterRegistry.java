@@ -1,0 +1,590 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+
+package io.questdb.griffin.batch.plan;
+
+import io.questdb.griffin.batch.Handle;
+import io.questdb.griffin.batch.expr.PhysicalDynamicFilter;
+import io.questdb.griffin.batch.join.RuntimeFilter;
+import io.questdb.griffin.batch.join.ScanRuntimeFilter;
+import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.griffin.optimiser.RuntimeFilterCatalog;
+import io.questdb.griffin.optimiser.RuntimeFilterCatalog.CompositeGroup;
+import io.questdb.griffin.optimiser.RuntimeFilterCatalog.Condition;
+import io.questdb.griffin.optimiser.RuntimeFilterCatalog.ConsumerTarget;
+import io.questdb.griffin.optimiser.RuntimeFilterCatalog.Placement;
+import io.questdb.griffin.optimiser.RuntimeFilterCatalog.RuntimeFilterPlan;
+import io.questdb.griffin.plan.logical.JoinInput;
+import io.questdb.griffin.plan.logical.JoinKey;
+import io.questdb.griffin.plan.logical.JoinPlan;
+import io.questdb.griffin.plan.logical.LogicalPlan;
+import io.questdb.griffin.plan.logical.OutputSchema;
+import io.questdb.std.IntHashSet;
+import io.questdb.std.IntList;
+import io.questdb.std.ObjHashSet;
+import io.questdb.std.ObjList;
+import io.questdb.std.ObjObjHashMap;
+import io.questdb.std.str.StringSink;
+import org.jetbrains.annotations.Nullable;
+
+/**
+ * Plan-generation registry mapping {@link RuntimeFilterCatalog} entries to immutable {@link RuntimeFilterSpec}s,
+ * scan-level {@link ScanRuntimeFilter} attachments, and {@link PhysicalDynamicFilter} operators.
+ * <p>
+ * Lives strictly within one {@link BatchPlanGenerator#generatePlan} call via {@link GenerationState} and is never
+ * retained by the generated {@link PhysicalPlan}.
+ */
+final class RuntimeFilterRegistry {
+    private final RuntimeFilterCatalog catalog;
+    private final ObjObjHashMap<CompositeGroup, RuntimeFilterSpec> compositeSpecs = new ObjObjHashMap<>();
+    private final ObjObjHashMap<RuntimeFilterPlan, RuntimeFilterSpec> singleSpecs = new ObjObjHashMap<>();
+    private final StringSink sink = new StringSink();
+
+    RuntimeFilterRegistry(RuntimeFilterCatalog catalog) {
+        this.catalog = catalog;
+    }
+
+    /**
+     * Builds a Level-4 {@link PhysicalDynamicFilter} for all {@link Placement#ABOVE_OPERATOR} targets attached to
+     * {@code targetPlan}, or returns {@code null} when none target it.
+     */
+    @Nullable PhysicalDynamicFilter buildLevel4Filter(LogicalPlan targetPlan, RecordMetadata metadata, boolean isInDriver) {
+        final ObjList<ConsumerTarget> targets = catalog.getTargetsFor(targetPlan);
+        if (targets == null) {
+            return null;
+        }
+        final OutputSchema schema = targetPlan.getOutput();
+        final ObjList<CompositeGroup> groups = catalog.getCompositeGroupsFor(targetPlan);
+        final ObjHashSet<ConsumerTarget> groupedTargets = new ObjHashSet<>();
+        final ObjList<PhysicalDynamicFilter.Binding> bindings = new ObjList<>();
+        sink.clear();
+
+        if (groups != null) {
+            for (int g = 0, ng = groups.size(); g < ng; g++) {
+                final CompositeGroup group = groups.getQuick(g);
+                if (group.getPlacement() != Placement.ABOVE_OPERATOR) {
+                    continue;
+                }
+                final ObjList<ConsumerTarget> members = group.getTargets();
+                final IntList keyCols = new IntList(members.size());
+                final IntList keyTypes = new IntList(members.size());
+                boolean isValid = true;
+                for (int m = 0, nm = members.size(); m < nm; m++) {
+                    final ConsumerTarget member = members.getQuick(m);
+                    final int colIdx = schema.getColumnIndexById(member.getTargetColumnId());
+                    if (colIdx < 0 || colIdx >= metadata.getColumnCount()) {
+                        isValid = false;
+                        break;
+                    }
+                    keyCols.add(colIdx);
+                    keyTypes.add(metadata.getColumnType(colIdx));
+                }
+                if (!isValid) {
+                    continue;
+                }
+                for (int m = 0, nm = members.size(); m < nm; m++) {
+                    groupedTargets.add(members.getQuick(m));
+                }
+                final RuntimeFilterSpec spec = specOf(group);
+                final Handle<RuntimeFilter.ConsumerStats> statsHandle = new Handle<>("rf stats " + spec.getLabel());
+                bindings.add(new PhysicalDynamicFilter.Binding(
+                        spec,
+                        statsHandle,
+                        keyCols,
+                        keyTypes
+                ));
+                if (sink.length() > 0) {
+                    sink.put(", ");
+                }
+                appendCompositeExplain(spec, keyCols, metadata);
+            }
+        }
+
+        for (int i = 0, n = targets.size(); i < n; i++) {
+            final ConsumerTarget target = targets.getQuick(i);
+            if (target.getPlacement() != Placement.ABOVE_OPERATOR || groupedTargets.contains(target)) {
+                continue;
+            }
+            final int colIdx = schema.getColumnIndexById(target.getTargetColumnId());
+            if (colIdx < 0 || colIdx >= metadata.getColumnCount()) {
+                continue;
+            }
+            final RuntimeFilterSpec spec = specOf(target.getFilter());
+            final IntList keyCols = new IntList(1);
+            final IntList keyTypes = new IntList(1);
+            keyCols.add(colIdx);
+            keyTypes.add(metadata.getColumnType(colIdx));
+            final Handle<RuntimeFilter.ConsumerStats> statsHandle = new Handle<>("rf stats " + spec.getLabel());
+            bindings.add(new PhysicalDynamicFilter.Binding(
+                    spec,
+                    statsHandle,
+                    keyCols,
+                    keyTypes
+            ));
+            if (sink.length() > 0) {
+                sink.put(", ");
+            }
+            appendSingleExplain(spec, metadata.getColumnName(colIdx), false, false, true);
+        }
+
+        if (bindings.size() == 0) {
+            return null;
+        }
+        return new PhysicalDynamicFilter(
+                metadata.getColumnCount(),
+                bindings,
+                null,
+                false,
+                null,
+                isInDriver,
+                true,
+                sink.toString(),
+                schema
+        );
+    }
+
+    /**
+     * Builds scan-level runtime filter attachments (Levels 1-2) and the optional Level-3
+     * {@link PhysicalDynamicFilter} for a leaf scan ({@code ScanPlan} or {@code BatchScanProvider}
+     * {@code FunctionSourcePlan}). Returns {@code null} when no {@link Placement#LEAF_SCAN} targets attach.
+     */
+    @Nullable LeafAttachment buildLeafAttachment(
+            LogicalPlan leaf,
+            RecordMetadata metadata,
+            @Nullable IntList sourceColumnIndexes,
+            boolean isParquetRead,
+            boolean isLateColumnsAllowed,
+            @Nullable IntHashSet consumedColumns
+    ) {
+        final ObjList<ConsumerTarget> targets = catalog.getTargetsFor(leaf);
+        if (targets == null) {
+            return null;
+        }
+        final OutputSchema schema = leaf.getOutput();
+        final ObjList<CompositeGroup> groups = catalog.getCompositeGroupsFor(leaf);
+        final ObjHashSet<ConsumerTarget> groupedForLate = new ObjHashSet<>();
+        final ObjList<ScanRuntimeFilter> scanFilters = new ObjList<>();
+        final ObjList<PhysicalDynamicFilter.Binding> lateBindings = new ObjList<>();
+        final IntHashSet lateKeyCols = new IntHashSet();
+        sink.clear();
+
+        // 1. Register every single-key LEAF_SCAN target for Level 1 & Level 2 pruning (and unified stats handle).
+        final ObjObjHashMap<ConsumerTarget, Handle<RuntimeFilter.ConsumerStats>> targetStats = new ObjObjHashMap<>();
+        for (int i = 0, n = targets.size(); i < n; i++) {
+            final ConsumerTarget target = targets.getQuick(i);
+            if (target.getPlacement() != Placement.LEAF_SCAN) {
+                continue;
+            }
+            final int scanColIdx = schema.getColumnIndexById(target.getTargetColumnId());
+            if (scanColIdx < 0 || scanColIdx >= metadata.getColumnCount()) {
+                continue;
+            }
+            final int tableColIdx = sourceColumnIndexes != null ? sourceColumnIndexes.getQuick(scanColIdx) : scanColIdx;
+            final RuntimeFilterSpec spec = specOf(target.getFilter());
+            final Handle<RuntimeFilter.ConsumerStats> statsHandle = new Handle<>("rf stats " + spec.getLabel());
+            targetStats.put(target, statsHandle);
+            scanFilters.add(new ScanRuntimeFilter(
+                    spec,
+                    statsHandle,
+                    tableColIdx,
+                    target.canPrunePartitions(),
+                    target.canPruneRowGroups(),
+                    target.isWidenedCast(),
+                    target.getNarrowedMinBound(),
+                    target.getNarrowedMaxBound()
+            ));
+        }
+
+        if (scanFilters.size() == 0) {
+            return null;
+        }
+
+        // 2. Register composite-key groups for Level 3 SIMD tuple Bloom probing.
+        if (groups != null) {
+            for (int g = 0, ng = groups.size(); g < ng; g++) {
+                final CompositeGroup group = groups.getQuick(g);
+                if (group.getPlacement() != Placement.LEAF_SCAN) {
+                    continue;
+                }
+                final ObjList<ConsumerTarget> members = group.getTargets();
+                final IntList keyCols = new IntList(members.size());
+                final IntList keyTypes = new IntList(members.size());
+                boolean isValid = true;
+                for (int m = 0, nm = members.size(); m < nm; m++) {
+                    final ConsumerTarget member = members.getQuick(m);
+                    final int colIdx = schema.getColumnIndexById(member.getTargetColumnId());
+                    if (!member.canLateFilter() || colIdx < 0 || colIdx >= metadata.getColumnCount()) {
+                        isValid = false;
+                        break;
+                    }
+                    keyCols.add(colIdx);
+                    keyTypes.add(metadata.getColumnType(colIdx));
+                }
+                if (!isValid) {
+                    continue;
+                }
+                for (int m = 0, nm = members.size(); m < nm; m++) {
+                    groupedForLate.add(members.getQuick(m));
+                    lateKeyCols.add(keyCols.getQuick(m));
+                }
+                final RuntimeFilterSpec compSpec = specOf(group);
+                final Handle<RuntimeFilter.ConsumerStats> compStatsHandle = new Handle<>("rf stats " + compSpec.getLabel());
+                // Also register composite stats on scan so EXPLAIN ANALYZE reports it on the Table Scan node.
+                scanFilters.add(new ScanRuntimeFilter(
+                        compSpec,
+                        compStatsHandle,
+                        sourceColumnIndexes != null ? sourceColumnIndexes.getQuick(keyCols.getQuick(0)) : keyCols.getQuick(0),
+                        false,
+                        false,
+                        false,
+                        Long.MIN_VALUE,
+                        Long.MAX_VALUE
+                ));
+                lateBindings.add(new PhysicalDynamicFilter.Binding(
+                        compSpec,
+                        compStatsHandle,
+                        keyCols,
+                        keyTypes
+                ));
+            }
+        }
+
+        // 3. Register ungrouped single-key targets for Level 3 SIMD probing & build EXPLAIN predicate text.
+        for (int i = 0, n = targets.size(); i < n; i++) {
+            final ConsumerTarget target = targets.getQuick(i);
+            if (target.getPlacement() != Placement.LEAF_SCAN) {
+                continue;
+            }
+            final Handle<RuntimeFilter.ConsumerStats> statsHandle = targetStats.get(target);
+            if (statsHandle == null) {
+                continue;
+            }
+            final int scanColIdx = schema.getColumnIndexById(target.getTargetColumnId());
+            final int colType = metadata.getColumnType(scanColIdx);
+            final RuntimeFilterSpec spec = specOf(target.getFilter());
+            final boolean isSingleLate = target.canLateFilter() && !groupedForLate.contains(target);
+            if (isSingleLate) {
+                final IntList keyCols = new IntList(1);
+                final IntList keyTypes = new IntList(1);
+                keyCols.add(scanColIdx);
+                keyTypes.add(colType);
+                lateKeyCols.add(scanColIdx);
+                lateBindings.add(new PhysicalDynamicFilter.Binding(
+                        spec,
+                        statsHandle,
+                        keyCols,
+                        keyTypes
+                ));
+            }
+            if (sink.length() > 0) {
+                sink.put(", ");
+            }
+            appendSingleExplain(
+                    spec,
+                    metadata.getColumnName(scanColIdx),
+                    target.canPrunePartitions(),
+                    target.canPruneRowGroups() && isParquetRead,
+                    isSingleLate || groupedForLate.contains(target)
+            );
+        }
+
+        // Append composite explain markers if any composite group was created.
+        for (int i = 0, n = lateBindings.size(); i < n; i++) {
+            final PhysicalDynamicFilter.Binding b = lateBindings.getQuick(i);
+            if (b.spec.isComposite()) {
+                if (sink.length() > 0) {
+                    sink.put(", ");
+                }
+                appendCompositeExplain(b.spec, b.keyColumns, metadata);
+            }
+        }
+
+        PhysicalDynamicFilter lateOperator = null;
+        if (lateBindings.size() > 0) {
+            final IntHashSet lateColumns = isLateColumnsAllowed && lateKeyCols.size() > 0 && lateKeyCols.size() < metadata.getColumnCount()
+                    ? lateKeyCols : null;
+            IntHashSet effectiveConsumed = consumedColumns;
+            if (effectiveConsumed != null) {
+                boolean hasComposite = false;
+                for (int i = 0, n = lateBindings.size(); i < n; i++) {
+                    if (lateBindings.getQuick(i).keyColumns.size() > 1) {
+                        hasComposite = true;
+                        break;
+                    }
+                }
+                if (hasComposite) {
+                    final IntHashSet withComposite = new IntHashSet(effectiveConsumed.size() + lateKeyCols.size());
+                    withComposite.addAll(effectiveConsumed);
+                    for (int i = 0, n = lateBindings.size(); i < n; i++) {
+                        final PhysicalDynamicFilter.Binding b = lateBindings.getQuick(i);
+                        if (b.keyColumns.size() > 1) {
+                            for (int k = 0, nk = b.keyColumns.size(); k < nk; k++) {
+                                withComposite.add(b.keyColumns.getQuick(k));
+                            }
+                        }
+                    }
+                    effectiveConsumed = withComposite.size() < metadata.getColumnCount() ? withComposite : null;
+                }
+            }
+            lateOperator = new PhysicalDynamicFilter(
+                    metadata.getColumnCount(),
+                    lateBindings,
+                    lateColumns,
+                    isParquetRead,
+                    effectiveConsumed,
+                    true,
+                    false,
+                    null,
+                    null
+            );
+        }
+        return new LeafAttachment(scanFilters, lateOperator, sink.toString());
+    }
+
+    /**
+     * Formats the {@code dynamic filter build} detail string for {@code produced}, or returns {@code null} when no
+     * runtime filters are produced.
+     */
+    @Nullable String formatBuildDetail(@Nullable ObjList<RuntimeFilterSpec> produced, boolean isConditional) {
+        if (produced == null || produced.size() == 0) {
+            return null;
+        }
+        sink.clear();
+        for (int i = 0, n = produced.size(); i < n; i++) {
+            if (i > 0) {
+                sink.put(", ");
+            }
+            produced.getQuick(i).formatBuildSummary(sink, isConditional);
+        }
+        if (isConditional) {
+            sink.put(" [conditional]");
+        }
+        return sink.toString();
+    }
+
+    /**
+     * Returns all {@link RuntimeFilterSpec}s (single-key and composite) produced by {@code step}, or {@code null}
+     * when {@code step} produces none.
+     */
+    @Nullable ObjList<RuntimeFilterSpec> getProducedSpecs(JoinInput step) {
+        final ObjList<RuntimeFilterPlan> plans = catalog.getProducerFilters(step);
+        if (plans == null || plans.size() == 0) {
+            return null;
+        }
+        final ObjList<RuntimeFilterSpec> specs = new ObjList<>(plans.size());
+        for (int i = 0, n = plans.size(); i < n; i++) {
+            specs.add(specOf(plans.getQuick(i)));
+        }
+        // Also attach any composite-key groups produced by this step.
+        final ObjList<CompositeGroup> allComposites = catalog.getCompositeGroups();
+        for (int i = 0, n = allComposites.size(); i < n; i++) {
+            final CompositeGroup group = allComposites.getQuick(i);
+            if (group.getProducerStep() == step) {
+                specs.add(specOf(group));
+            }
+        }
+        return specs;
+    }
+
+    boolean hasLevel4Targets(LogicalPlan plan) {
+        final ObjList<ConsumerTarget> targets = catalog.getTargetsFor(plan);
+        if (targets == null) {
+            return false;
+        }
+        for (int i = 0, n = targets.size(); i < n; i++) {
+            if (targets.getQuick(i).getPlacement() == Placement.ABOVE_OPERATOR) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    boolean hasProducedFilters(JoinPlan join) {
+        final ObjList<JoinInput> inputs = join.getOrderedInputs();
+        for (int i = 1, n = inputs.size(); i < n; i++) {
+            final ObjList<RuntimeFilterPlan> plans = catalog.getProducerFilters(inputs.getQuick(i));
+            if (plans != null && plans.size() > 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    boolean hasTargets(LogicalPlan plan) {
+        final ObjList<ConsumerTarget> targets = catalog.getTargetsFor(plan);
+        return targets != null && targets.size() > 0;
+    }
+
+    private void appendCompositeExplain(
+            RuntimeFilterSpec spec,
+            IntList keyCols,
+            RecordMetadata metadata
+    ) {
+        sink.put(spec.getLabel()).put(": (");
+        for (int i = 0, n = keyCols.size(); i < n; i++) {
+            if (i > 0) {
+                sink.put(", ");
+            }
+            sink.put(metadata.getColumnName(keyCols.getQuick(i)));
+        }
+        sink.put(") [bloom]");
+    }
+
+    private void appendSingleExplain(
+            RuntimeFilterSpec spec,
+            CharSequence colName,
+            boolean canPrunePartitions,
+            boolean canPruneRowGroups,
+            boolean canLateFilter
+    ) {
+        sink.put(spec.getLabel()).put(": ").put(colName).put(" [");
+        boolean hasItem = false;
+        if (canPrunePartitions) {
+            sink.put("partition");
+            hasItem = true;
+        }
+        if (canPruneRowGroups) {
+            if (hasItem) {
+                sink.put(", ");
+            }
+            sink.put("row group");
+            hasItem = true;
+        }
+        if (hasItem) {
+            sink.put(", ");
+        }
+        sink.put("min/max");
+        if (canLateFilter) {
+            sink.put(", bloom");
+        }
+        sink.put(']');
+    }
+
+    private static int compactKeyIndex(JoinInput step, int rawKeyIndex) {
+        final ObjList<JoinKey> keys = step.getKeys();
+        int compact = 0;
+        for (int i = 0; i < rawKeyIndex; i++) {
+            if (keys.getQuick(i).getLookupKeyIndex() == -1) {
+                compact++;
+            }
+        }
+        return compact;
+    }
+
+    private static String formatColumnLabel(JoinPlan join, JoinInput step, int stepPosition, boolean isMasterSide, int columnId) {
+        final OutputSchema schema = isMasterSide
+                ? join.getOrderedInputs().getQuick(stepPosition - 1).getOutput()
+                : step.getSourceOutput();
+        final int idx = schema.getColumnIndexById(columnId);
+        final CharSequence colName = idx >= 0 ? schema.getColumnName(idx) : "col#" + columnId;
+        final CharSequence alias = isMasterSide
+                ? (stepPosition == 1 ? join.getOrderedInputs().getQuick(0).getBindingAlias() : null)
+                : step.getBindingAlias();
+        return alias != null ? alias + "." + colName : colName.toString();
+    }
+
+    private RuntimeFilterSpec specOf(RuntimeFilterPlan plan) {
+        RuntimeFilterSpec spec = singleSpecs.get(plan);
+        if (spec != null) {
+            return spec;
+        }
+        final JoinPlan join = plan.getProducerJoin();
+        final JoinInput step = plan.getProducerStep();
+        final int compactIdx = compactKeyIndex(step, plan.getKeyIndex());
+        final IntList keyIndices = new IntList(1);
+        keyIndices.add(compactIdx);
+        final IntList buildTypes = new IntList(1);
+        buildTypes.add(plan.getBuildColumnType());
+        final IntList nullEqual = new IntList(1);
+        nullEqual.add(plan.isNullEqual() ? 1 : 0);
+
+        final boolean isMasterBuild = plan.getCondition() == Condition.IF_MASTER_BUILT
+                || (plan.getCondition() == Condition.ALWAYS
+                && step.getSourceOutput().getColumnIndexById(plan.getBuildColumnId()) < 0);
+        final String buildText = formatColumnLabel(join, step, plan.getProducerStepPosition(), isMasterBuild, plan.getBuildColumnId());
+        final String probeText = formatColumnLabel(join, step, plan.getProducerStepPosition(), !isMasterBuild, plan.getProbeColumnId());
+        spec = new RuntimeFilterSpec(
+                plan.getLabel(),
+                plan.getCondition(),
+                keyIndices,
+                buildTypes,
+                nullEqual,
+                buildText,
+                probeText
+        );
+        singleSpecs.put(plan, spec);
+        return spec;
+    }
+
+    private RuntimeFilterSpec specOf(CompositeGroup group) {
+        RuntimeFilterSpec spec = compositeSpecs.get(group);
+        if (spec != null) {
+            return spec;
+        }
+        final ObjList<RuntimeFilterPlan> members = group.getFilters();
+        final int n = members.size();
+        final IntList keyIndices = new IntList(n);
+        final IntList buildTypes = new IntList(n);
+        final IntList nullEqual = new IntList(n);
+        final StringSink labelSink = new StringSink();
+        final StringSink buildSink = new StringSink();
+        final StringSink probeSink = new StringSink();
+        buildSink.put('(');
+        probeSink.put('(');
+        for (int i = 0; i < n; i++) {
+            final RuntimeFilterSpec memberSpec = specOf(members.getQuick(i));
+            if (i > 0) {
+                labelSink.put('+');
+                buildSink.put(", ");
+                probeSink.put(", ");
+            }
+            labelSink.put(memberSpec.getLabel());
+            buildSink.put(memberSpec.getBuildKeyText());
+            probeSink.put(memberSpec.getProbeKeyText());
+            keyIndices.add(memberSpec.getJoinKeyIndex(0));
+            buildTypes.add(memberSpec.getBuildKeyType(0));
+            nullEqual.add(memberSpec.isNullEqual(0) ? 1 : 0);
+        }
+        buildSink.put(')');
+        probeSink.put(')');
+        spec = new RuntimeFilterSpec(
+                labelSink.toString(),
+                group.getCondition(),
+                keyIndices,
+                buildTypes,
+                nullEqual,
+                buildSink.toString(),
+                probeSink.toString()
+        );
+        compositeSpecs.put(group, spec);
+        return spec;
+    }
+
+    record LeafAttachment(
+            ObjList<ScanRuntimeFilter> scanFilters,
+            @Nullable PhysicalDynamicFilter lateOperator,
+            String explainText
+    ) {
+    }
+}

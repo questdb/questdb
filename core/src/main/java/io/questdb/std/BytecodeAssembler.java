@@ -922,9 +922,12 @@ public class BytecodeAssembler {
      * cached query plan, and keeps the JVM type profiles of its classes their own.
      */
     public static final class DefinedClasses {
-        private final ObjObjHashMap<ClassKey, Class<?>> classes = new ObjObjHashMap<>();
+        private @Nullable ObjObjHashMap<ClassKey, Class<?>> classes;
 
         private synchronized @Nullable Class<?> load(Class<?> host, byte[] code) {
+            if (classes == null) {
+                classes = new ObjObjHashMap<>();
+            }
             final ClassKey key = new ClassKey(host, code);
             final int index = classes.keyIndex(key);
             if (index < 0) {

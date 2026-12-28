@@ -1,0 +1,1468 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+
+package io.questdb.griffin.batch.scan;
+
+import io.questdb.griffin.batch.BatchOpen;
+import io.questdb.griffin.batch.BatchRuntime;
+import io.questdb.griffin.batch.BatchView;
+import io.questdb.griffin.batch.BufferOwner;
+import io.questdb.griffin.batch.ExchangeEvidence;
+import io.questdb.griffin.batch.PlanAnalysis;
+import io.questdb.griffin.batch.RetainedRows;
+import io.questdb.griffin.batch.RowRetention;
+import io.questdb.cairo.AbstractPartitionFrameCursorFactory;
+import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.ColumnTypeDriver;
+import io.questdb.cairo.FullPartitionFrameCursorFactory;
+import io.questdb.cairo.IntervalBwdPartitionFrameCursor;
+import io.questdb.cairo.IntervalFwdPartitionFrameCursor;
+import io.questdb.cairo.IntervalPartitionFrameCursorFactory;
+import io.questdb.cairo.ParquetMetaFileReader;
+import io.questdb.cairo.PartitionBy;
+import io.questdb.cairo.TableReader;
+import io.questdb.cairo.TableReaderSnapshot;
+import io.questdb.cairo.TableToken;
+import io.questdb.cairo.TimestampDriver;
+import io.questdb.cairo.idx.AbstractPostingIndexReader;
+import io.questdb.cairo.lv.LiveViewInstance;
+import io.questdb.cairo.sql.ColumnMapping;
+import io.questdb.cairo.sql.PageFrame;
+import io.questdb.cairo.sql.PageFrameCursor;
+import io.questdb.cairo.sql.PartitionFormat;
+import io.questdb.cairo.sql.PartitionFrameCursor;
+import io.questdb.cairo.sql.PartitionFrameCursorFactory;
+import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.cairo.sql.SymbolTable;
+import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.PlanSink;
+import io.questdb.griffin.QueryPendingException;
+import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.functions.table.ReadParquetPageFrameCursor;
+import io.questdb.griffin.engine.lv.LiveViewPageFrameCursor;
+import io.questdb.griffin.engine.lv.LiveViewRouting;
+import io.questdb.griffin.engine.table.BwdTableReaderPageFrameCursor;
+import io.questdb.griffin.engine.table.FwdTableReaderPageFrameCursor;
+import io.questdb.griffin.engine.table.TablePageFrameCursor;
+import io.questdb.griffin.engine.table.parquet.ParquetDecoder;
+import io.questdb.griffin.engine.table.parquet.ParquetFileDecoder;
+import io.questdb.griffin.engine.table.parquet.ParquetPartitionDecoder;
+import io.questdb.griffin.model.RuntimeIntrinsicIntervalModel;
+import io.questdb.std.IntHashSet;
+import io.questdb.std.IntList;
+import io.questdb.std.LongList;
+import io.questdb.std.Misc;
+import io.questdb.std.Numbers;
+import io.questdb.std.QuietCloseable;
+import io.questdb.std.Rows;
+import io.questdb.std.Unsafe;
+import org.jetbrains.annotations.Nullable;
+
+/**
+ * The table snapshot of one execution, or the frames of another source such as a Parquet file, handed out as morsels
+ * in scan order. Frames are read from the snapshot only as morsels are claimed, so partitions past the rows a query
+ * needs are never opened. A native frame is cut into morsels of at most {@link #MORSEL_ROW_LIMIT} rows; a Parquet
+ * frame is one morsel, because its rows are decoded together, and so is a frame that an index reads. Claims are
+ * serialized by the caller.
+ */
+public final class TableScan extends AbstractTableScan {
+    // the bits that turn the ids of RowIds.FRAME of a backward scan, which counts the frames from the last one on, into the
+    // order of the table
+    public static final long FLIPPED_FRAMES = Rows.toRowID(-1, 0);
+    // 122,880 rows, those of a row group of DuckDB, which its threads take one at a time
+    public static final int MORSEL_ROW_LIMIT = 60 * BatchRuntime.BATCH_ROW_COUNT;
+    // Minimum effective row limit required to engage sequential scan hints when a row limit is active.
+    private static final long SCAN_PROFILE_MIN_LIMIT_ROWS = (long) BatchRuntime.BATCH_ROW_COUNT * 256;
+    private final IntList columnSizeShifts;
+    private final RecordCursor.Counter counter = new RecordCursor.Counter();
+    private final @Nullable PageFrames frames;
+    private final @Nullable IndexScan index;
+    // the live view whose in-memory tier the frames are routed through, or null
+    private final @Nullable TableToken liveView;
+    private final boolean isUpdate;
+    // the runtime intervals of the frames or the keys of the index read can wait for WAL progress as the scan opens
+    private final boolean isOpenWaiting;
+    private final PartitionFrameCursorFactory partitionFrames;
+    private AbstractPostingIndexReader coveredReader;
+    private long analyzedBytesRead;
+    private int analyzedLastFrameSerial;
+    private int analyzedLastParquetPartition;
+    private int analyzedLastParquetRowGroup;
+    private long analyzedSkippedRowGroups;
+    private PageFrame frame;
+    private int frameRow;
+    private int frameRowHi;
+    // the frame's position in the scan, or in the pass over the frames of one key of a read in key order
+    private int frameSerial;
+    // the scan does not serve its tail, see #fixEnd
+    private boolean isEndFixed;
+    private boolean isFrameDecoded;
+    // a consumer reads the frames in place of drivers, see #openFrames
+    private boolean isFrameRead;
+    // the drivers share the rows of a frame, see #newReader
+    private boolean isFrameShared;
+    private PageFrameCursor openCursor;
+    private TablePageFrameCursor pageFrameCursor;
+    // first non-empty frame read ahead by peekFirstTimestamp(), consumed by the first nextFrame() call
+    private @Nullable PageFrame peekedFrame;
+    private long peekedTimestamp = Numbers.LONG_NULL;
+    private @Nullable TableReader profileReader;
+    private int scanProfileState = TableReader.SCAN_PROFILE_NONE;
+    private TablePageFrameCursor tailCursor;
+    // the row ids a consumer reads besides those of the retainer, see #rowIds
+    private RowIds requestedRowIds = RowIds.NONE;
+    // the consumer that keeps rows of the scan by frame row id, for which the scan records its frames, or null
+    private @Nullable ScanRows retainer;
+    private @Nullable DynamicIntervalCursor dynamicIntervalCursor;
+    private @Nullable DynamicIntervalModel dynamicIntervalModel;
+    private @Nullable SqlExecutionContext openContext;
+    private @Nullable PartitionFrameCursor origPartitionFrameCursor;
+    private boolean isIndexOpen;
+    private boolean isSamplingIndex;
+
+    /**
+     * The scan of the frames of a table that {@code readPath} keeps on them, see {@link ReadPathPolicy}. Owns
+     * {@code index}, the index read of the scan, or null for a scan of frames. {@code liveView} names the live view
+     * whose frames the scan routes through the view's in-memory tier, or is null. {@code isOpenWaiting}: see
+     * {@link #waitsAtOpen}. {@code isFrameSplitFixed}: see {@link PhysicalTableScan#fixFrames}.
+     */
+    public TableScan(ReadPathPolicy.ReadPath readPath, RecordMetadata metadata, PartitionFrameCursorFactory partitionFrames, IntList columnIndexes,
+              IntList columnSizeShifts, boolean isBackward, @Nullable IndexScan index, @Nullable TableToken liveView, boolean isUpdate,
+              boolean isOpenWaiting, boolean isFrameSplitFixed) {
+        super(metadata, columnIndexes, isBackward, isFrameSplitFixed);
+        readPath.onBuild(ReadPathPolicy.Path.MAPPED);
+        assert liveView == null || index == null;
+        this.isUpdate = isUpdate;
+        this.isOpenWaiting = isOpenWaiting;
+        assert !isUpdate || !isBackward;
+        this.liveView = liveView;
+        this.partitionFrames = partitionFrames;
+        if (partitionFrames instanceof AbstractPartitionFrameCursorFactory factory && !factory.getTableToken().isLiveView()) {
+            factory.setSnapshotColumns(columnIndexes, index == null && !isUpdate);
+        }
+        this.columnSizeShifts = columnSizeShifts;
+        this.index = index;
+        this.frames = null;
+    }
+
+    /**
+     * A forward scan of the {@code metadata} columns of the frames that {@code frames} opens, which the scan owns.
+     */
+    public TableScan(RecordMetadata metadata, PageFrames frames) {
+        this(metadata, frames, false, null);
+    }
+
+    public TableScan(RecordMetadata metadata, PageFrames frames, boolean isBackward, @Nullable IndexScan index) {
+        super(metadata, null, isBackward, false);
+        this.frames = frames;
+        this.partitionFrames = null;
+        this.columnSizeShifts = null;
+        this.isUpdate = false;
+        this.isOpenWaiting = false;
+        this.index = index;
+        this.liveView = null;
+    }
+
+    /**
+     * Whether the scan evaluates, as it opens, runtime intervals that can wait for WAL progress, or reads the keys of its
+     * index read from a sub-query whose open can, which the open then does in a step that can suspend, see
+     * {@link BatchOpen#await}: a wait leaves the scan unopened, to open again once it ends.
+     */
+    @Override
+    public boolean waitsAtOpen() {
+        return isOpenWaiting;
+    }
+
+    @Override
+    public long workBound() {
+        final long bound = index != null ? index.getWorkBound() : -1;
+        return bound < 0 ? reportedSize() : bound;
+    }
+
+    @Override
+    public void close() {
+        release();
+        dynamicIntervalCursor = Misc.free(dynamicIntervalCursor);
+        pageFrameCursor = Misc.free(pageFrameCursor);
+        Misc.free(partitionFrames);
+        Misc.free(frames);
+        Misc.free(index);
+        retainer = Misc.free(retainer);
+    }
+
+    @Override
+    public boolean applyRuntimeFilters() {
+        final TablePageFrameCursor tableCursor = openCursor instanceof TablePageFrameCursor tc ? tc : null;
+        final TableReader reader = tableCursor != null ? tableCursor.getTableReader() : null;
+        final LongList staticIntervals = tableCursor != null && tableCursor.hasIntervalFilter() ? tableCursor.getIntervals() : null;
+        final boolean isPartitionPruningAllowed = tableCursor != null && liveView == null && reader != null
+                && reader.getMetadata().getTimestampIndex() >= 0 && (index == null || !index.isLatest());
+        final int rc = runtimeFilters.applyLevel1(reader, staticIntervals, isPartitionPruningAllowed);
+        syncAnalyzedSkippedPartitions();
+        if (rc == ScanRuntimeFilters.LEVEL1_EMPTY) {
+            rowsLeft = 0;
+            return false;
+        }
+        if (rc == ScanRuntimeFilters.LEVEL1_DONE) {
+            return true;
+        }
+
+        boolean isRewindNeeded = false;
+        final boolean hasDynamicIntervals = runtimeFilters.hasDynamicIntervals();
+        if (hasDynamicIntervals) {
+            final int tsIdx = reader.getMetadata().getTimestampIndex();
+            final int tsType = reader.getMetadata().getColumnType(tsIdx);
+            final LongList dynamicIntervals = runtimeFilters.getDynamicIntervals();
+            if (dynamicIntervalModel == null) {
+                dynamicIntervalModel = new DynamicIntervalModel(dynamicIntervals, ColumnType.getTimestampDriver(tsType));
+            } else {
+                dynamicIntervalModel.of(dynamicIntervals, ColumnType.getTimestampDriver(tsType));
+            }
+            if (dynamicIntervalCursor == null) {
+                dynamicIntervalCursor = isBackward
+                        ? new DynamicIntervalBwdCursor(reader.getConfiguration(), dynamicIntervalModel, tsIdx)
+                        : new DynamicIntervalFwdCursor(reader.getConfiguration(), dynamicIntervalModel, tsIdx);
+            }
+            try {
+                dynamicIntervalCursor.bind(reader, openContext);
+            } catch (SqlException e) {
+                throw CairoException.nonCritical().put(e.getFlyweightMessage());
+            }
+            origPartitionFrameCursor = tableCursor.swapPartitionFrameCursor(dynamicIntervalCursor);
+            isRewindNeeded = true;
+        }
+
+        // Open deferred non-latest IndexScan (or recount an already-opened subquery IndexScan) on the pruned cursor.
+        if (index != null && !index.isLatest() && tableCursor != null && openContext != null) {
+            if (!isIndexOpen) {
+                tableCursor.toTop();
+                openDeferredIndex(tableCursor);
+                isRewindNeeded = true;
+            } else if (hasDynamicIntervals) {
+                tableCursor.toTop();
+                try {
+                    index.recount(tableCursor, openContext);
+                } catch (SqlException e) {
+                    throw CairoException.nonCritical().put(e.getFlyweightMessage());
+                }
+                isRewindNeeded = true;
+            }
+        }
+
+        // Level 2A Parquet row-group / inline Bloom pushdown + Level 2C Page Index RF pruning.
+        if (tableCursor != null && reader != null) {
+            if (!runtimeFilters.buildLevel2(reader.getMetadata(), reader.getMetadata())) {
+                rowsLeft = 0;
+                return false;
+            }
+            if (runtimeFilters.hasDynamicConditions()) {
+                tableCursor.setDynamicPushdownConditions(runtimeFilters.getDynamicConditions(), runtimeFilters);
+                isRewindNeeded = true;
+            }
+            if (runtimeFilters.hasDynamicPageFilters()) {
+                tableCursor.setDynamicPageFilters(
+                        runtimeFilters.getRfPageWriterIndexes(),
+                        runtimeFilters.getRfPageColumnTypes(),
+                        runtimeFilters.getRfPageHandles(),
+                        runtimeFilters
+                );
+                isRewindNeeded = true;
+            }
+        } else if (openCursor instanceof ReadParquetPageFrameCursor pqCursor) {
+            if (!runtimeFilters.buildLevel2(metadata, null)) {
+                rowsLeft = 0;
+                return false;
+            }
+            if (runtimeFilters.hasDynamicConditions()) {
+                pqCursor.setDynamicPushdownConditions(runtimeFilters.getDynamicConditions(), runtimeFilters);
+                isRewindNeeded = true;
+            }
+        }
+
+        if (isRewindNeeded) {
+            rewind();
+        }
+        return true;
+    }
+
+    @Override
+    public long getUpdateTxn() {
+        assert isUpdate;
+        return ((TablePageFrameCursor) pageFrameCursor).getTableReader().getTxn();
+    }
+
+    @Override
+    public boolean isUpdate() {
+        return isUpdate;
+    }
+
+    public int getColumnCount() {
+        return metadata.getColumnCount();
+    }
+
+    @Override
+    public @Nullable int[] getCoveringMapping() {
+        return index != null ? index.getCoveringMapping() : null;
+    }
+
+    @Override
+    public TableScan getFrameScan() {
+        return this;
+    }
+
+    @Override
+    public long getMaxTimestamp() {
+        // the rows of a live view, and frames that something else opens, may be later than those of the table
+        return frames != null || liveView != null ? Long.MAX_VALUE
+                : MorselScan.maxTimestamp(pageFrameCursor.getTableReader(), pageFrameCursor.hasIntervalFilter() ? pageFrameCursor.getIntervals() : null);
+    }
+
+    @Override
+    public boolean canClaimAtOnce(MorselSource target) {
+        return index == null && frameRow < frameRowHi && rowsLeft > 0 && (!isFrameDecoded || target.holdsFrame(frame, frameSerial));
+    }
+
+    @Override
+    public boolean hasMappedPages() {
+        return true;
+    }
+
+    /**
+     * The frames of the execution in scan order, valid until {@link #release()}.
+     */
+    public PageFrameCursor getPageFrameCursor() {
+        return openCursor;
+    }
+
+    @Override
+    public SymbolTableSource getScanSymbols() {
+        return openCursor;
+    }
+
+    @Override
+    public @Nullable BufferOwner getExternalPages() {
+        return openCursor instanceof ReadParquetPageFrameCursor pq ? pq.getMappedPages() : null;
+    }
+
+    @Override
+    public @Nullable TableReaderSnapshot getSnapshot() {
+        return liveView == null && !(openCursor instanceof LiveViewPageFrameCursor)
+                && openCursor instanceof TablePageFrameCursor table && table.getTableReader() != null
+                ? table.getTableReader().getSharedPartitions()
+                : null;
+    }
+
+    /**
+     * Serves rows {@code [lo, hi)} of a scan of frames, counted in scan order, until the next {@link #open}. Call it
+     * before the first claim. No LIMIT counts them from the tail, as {@link #calculateSize()} counts every such scan.
+     */
+    @Override
+    public void limitRows(long lo, long hi) {
+        assert 0 <= lo && lo <= hi && frameSerial == 0 && index == null && tailCursor == null;
+        rowLo = lo;
+        rowHi = hi;
+        rewind();
+    }
+
+    @Override
+    public SymbolTable newSymbolTable(int columnIndex) {
+        return openCursor.newSymbolTable(columnIndex);
+    }
+
+    @Override
+    public MorselReader newReader(CairoConfiguration configuration, int batchRowCount, @Nullable BatchLatestPredicate predicate, boolean isFirst) {
+        isFrameShared = batchRowCount != Integer.MAX_VALUE;
+        return new MorselSource(configuration, this, batchRowCount, predicate, isFirst);
+    }
+
+    @Override
+    public void open(SqlExecutionContext executionContext) throws SqlException {
+        isIndexOpen = false;
+        origPartitionFrameCursor = null;
+        openContext = runtimeFilters.hasFilters() ? executionContext : null;
+        runtimeFilters.resetForOpen(!isSamplingIndex);
+        if (frames != null) {
+            openCursor = frames.open(executionContext);
+            if (index != null) {
+                index.openBound(executionContext);
+                isIndexOpen = true;
+            }
+        } else {
+            if (pageFrameCursor == null) {
+                pageFrameCursor = newPageCursor(isBackward, executionContext);
+            }
+            pageFrameCursor.setDynamicPushdownConditions(null, null);
+            pageFrameCursor.setDynamicPageFilters(null, null, null, null);
+            final TablePageFrameCursor tableCursor = openTableCursor(executionContext);
+            openCursor = liveView != null ? routeLiveView(tableCursor, executionContext) : tableCursor;
+            if (index != null) {
+                if (hasRuntimeFilters() && !index.isLatest() && !isOpenWaiting && !isSamplingIndex) {
+                    isIndexOpen = false;
+                } else {
+                    try {
+                        index.open(tableCursor, executionContext);
+                        isIndexOpen = true;
+                    } catch (QueryPendingException e) {
+                        // the open of the key sub-query waits: the scan opens again once the wait ends
+                        releaseScan();
+                        throw e;
+                    }
+                }
+            }
+        }
+        if (retainer != null) {
+            retainer.bind(openCursor, metadata, executionContext);
+        }
+        final PlanAnalysis activeAnalysis = isSamplingIndex ? null : PlanAnalysis.of(executionContext);
+        if (activeAnalysis != null) {
+            analyzedBytesRead = 0;
+            analyzedSkippedRowGroups = 0;
+        }
+        final long skippedPartitions = activeAnalysis != null
+                && openCursor instanceof TablePageFrameCursor tableCursor && tableCursor.hasIntervalFilter()
+                ? MorselScan.countPrunedPartitions(tableCursor.getTableReader(), tableCursor.getIntervals())
+                : 0;
+        beginAnalysis(activeAnalysis, skippedPartitions);
+        resetBounds();
+        frameSerial = 0;
+        resetClaims();
+        refreshScanProfile();
+    }
+
+    /**
+     * Opens the scan for a consumer that reads its page frames itself. They are those that the legacy engine cuts.
+     */
+    public void openFrames(SqlExecutionContext executionContext) throws SqlException {
+        pageFrameCursor = Misc.free(pageFrameCursor);
+        isFrameRead = true;
+        open(executionContext);
+    }
+
+    @Override
+    public long peekFirstTimestamp() {
+        if (isPeekedEmpty) {
+            return Numbers.LONG_NULL;
+        }
+        if (peekedFrame != null) {
+            return peekedTimestamp;
+        }
+        if (hasRuntimeFilters() || isBackward || tailCursor != null || index != null || isUpdate || liveView != null || frames != null
+                || rowLo != 0 || rowHi <= 0 || frameSerial != 0
+                || openCursor == null || openCursor != pageFrameCursor
+                || openCursor.hasActivePushdownFilter() || pageFrameCursor.hasCustomFrames()) {
+            return Numbers.LONG_NULL;
+        }
+        final TableReader reader = pageFrameCursor.getTableReader();
+        if (reader == null || reader.hasAnyDelta() || reader.hasCatalogPartitions()) {
+            return Numbers.LONG_NULL;
+        }
+        final int tableTsIdx = reader.getMetadata().getTimestampIndex();
+        if (tableTsIdx < 0 || reader.size() <= 0) {
+            return Numbers.LONG_NULL;
+        }
+        final boolean hasIntervalFilter = pageFrameCursor.hasIntervalFilter();
+        final LongList intervals = hasIntervalFilter ? pageFrameCursor.getIntervals() : null;
+        final long tier1 = peekFirstTimestampTier1(reader, hasIntervalFilter, intervals);
+        if (tier1 != Numbers.LONG_NULL || isPeekedEmpty) {
+            return tier1;
+        }
+        // Tier 2: O(log N) first-frame peek for mid-table interval filters (or PARTITION BY NONE where minTimestamp is
+        // unset in _txn); stash the frame so morsel 0 reuses it with zero repeated work.
+        PageFrame next;
+        while ((next = openCursor.next()) != null) {
+            if (next.getPartitionHi() > next.getPartitionLo()) {
+                break;
+            }
+        }
+        if (next == null) {
+            isPeekedEmpty = true;
+            return Numbers.LONG_NULL;
+        }
+        peekedFrame = next;
+        if (next.getPartitionFrameState() == 0 && next.isExactRowCount() && !next.isSkipSkeleton()) {
+            if (next.getFormat() == PartitionFormat.NATIVE) {
+                final int tsCol = columnIndexes.indexOf(tableTsIdx, 0, columnIndexes.size());
+                if (tsCol >= 0) {
+                    final long addr = next.getPageAddress(tsCol);
+                    if (addr != 0 && next.getPageSize(tsCol) >= Long.BYTES) {
+                        peekedTimestamp = Unsafe.getLong(addr);
+                        return peekedTimestamp;
+                    }
+                }
+            } else if (next.getFormat() == PartitionFormat.PARQUET
+                    && next.getParquetRowGroupLo() == 0
+                    && next.getParquetRowGroupHi() > 0
+                    && next.getParquetDecoder() instanceof ParquetPartitionDecoder decoder) {
+                final int tsCol = decoder.metadata().getDesignatedTimestampColumnIndex();
+                final int rg = next.getParquetRowGroup();
+                if (tsCol >= 0 && rg >= 0 && rg < decoder.metadata().getRowGroupCount()
+                        && ColumnType.setDesignatedTimestampBit(decoder.metadata().getColumnType(tsCol), false)
+                        == reader.getMetadata().getColumnType(tableTsIdx)) {
+                    final long rgMin = decoder.rowGroupMinTimestamp(rg, tsCol);
+                    if (rgMin != Numbers.LONG_NULL
+                            && (!pageFrameCursor.hasIntervalFilter()
+                            || (intervals != null && MorselScan.intervalsContainMin(intervals, rgMin)))) {
+                        peekedTimestamp = rgMin;
+                        return peekedTimestamp;
+                    }
+                }
+            }
+        }
+        return Numbers.LONG_NULL;
+    }
+
+    @Override
+    public void readEvidence(ExchangeEvidence sink) {
+        if (index != null) {
+            index.readEvidence(sink);
+        }
+    }
+
+    @Override
+    public void release() {
+        final TablePageFrameCursor tail = tailCursor;
+        tailCursor = null;
+        if (analysis != null && tail != null) {
+            analyzedSkippedRowGroups += tail.getSkippedRowGroups();
+        }
+        try {
+            releaseScan();
+        } catch (Throwable th) {
+            Misc.free(tail, th);
+            throw th;
+        }
+        Misc.free(tail);
+        if (isFrameRead) {
+            isFrameRead = false;
+            pageFrameCursor = Misc.free(pageFrameCursor);
+        }
+    }
+
+    /**
+     * Gives the scan's rows the ids {@code rowIds}, which a consumer reads besides those of the retainer: the frame row
+     * ids by which a sort breaks ties and an aggregate orders first and last values, or the ordinals of a filtered live
+     * view, see {@link #rowIds()}.
+     */
+    public void requestRowIds(RowIds rowIds) {
+        assert !isUpdate && rowIds != RowIds.TABLE;
+        requestedRowIds = rowIds;
+    }
+
+    /**
+     * Has the scan refuse to serve its tail, see {@link #openTail}, as the order of its frame row ids is that of its own
+     * direction.
+     */
+    void fixEnd() {
+        isEndFixed = true;
+    }
+
+    /**
+     * Keeps the rows of the scan for a consumer that names them by frame row id and publishes the {@code columns} of
+     * them later, see {@link ScanRows#ScanRows}; the scan records its frames for it. A scan keeps the rows of one
+     * consumer, so a second consumer that asks fails: the planner shares the rows of one consumer or retains none.
+     */
+    @Override
+    public ScanRows retainRows(@Nullable IntList columns, @Nullable IntHashSet earlyColumns, Publishing publishing) {
+        return retain(new ScanRows(this, columns, earlyColumns, publishing, false));
+    }
+
+    /**
+     * The scan itself, whose rows a consumer retains by their frame row ids, see {@link #retainRows}, unless they are
+     * the rows of an UPDATE, which no consumer retains, or an index that covers the columns reads their values.
+     */
+    @Override
+    public @Nullable RowRetention rowRetention() {
+        return getCoveringMapping() == null && !isUpdate ? this : null;
+    }
+
+    /**
+     * Keeps the rows an index read defers over Parquet partitions for the fetch that reads them in key order, see
+     * {@link ScanRows#isIndexRowsDeferred()}. Fails as {@link #retainRows} does.
+     */
+    ScanRows retainIndexRows() {
+        assert index != null;
+        return retain(new ScanRows(this, null, null, Publishing.ANY_ORDER, true));
+    }
+
+    /**
+     * The ids the rows of the open scan carry, see {@link BatchView#getRowId}.
+     */
+    @Override
+    public RowIds rowIds() {
+        if (isUpdate) {
+            return RowIds.TABLE;
+        }
+        return retainer != null && retainer.isRecording() ? RowIds.FRAME : requestedRowIds;
+    }
+
+    /**
+     * The columns of a decoded frame the scan decodes first, see {@link ScanRows#getEarlyColumns()}, or null for every
+     * column.
+     */
+    @Override
+    public @Nullable IntHashSet earlyColumns() {
+        return retainer != null ? retainer.getEarlyColumns() : null;
+    }
+
+    /**
+     * Whether the open scan is an index read that publishes the frame row ids of the rows it selects in a decoded frame
+     * rather than their values, see {@link ScanRows#isIndexRowsDeferred()}.
+     */
+    @Override
+    public boolean isIndexRowsDeferred() {
+        return retainer != null && retainer.isIndexRowsDeferred();
+    }
+
+    private ScanRows retain(ScanRows rows) {
+        if (retainer != null) {
+            Misc.free(rows);
+            throw new IllegalStateException("table scan rows are retained already");
+        }
+        assert !isUpdate;
+        retainer = rows;
+        return rows;
+    }
+
+    private void releaseScan() {
+        if (analysis != null) {
+            final long skippedRgs = analyzedSkippedRowGroups + (openCursor != null ? openCursor.getSkippedRowGroups() : 0);
+            recordFrameAnalysis(analysis, "mmap", analyzedBytesRead, skippedRgs);
+            if (index != null && isIndexOpen) {
+                analysis.recordAdaptiveIndexReason(this, index.frameScanReason());
+            }
+            analysis = null;
+        }
+        releaseScanProfile();
+        if (retainer != null) {
+            retainer.unbind();
+        }
+        coveredReader = null;
+        frame = null;
+        clearPeeked();
+        if (index != null) {
+            index.release();
+        }
+        isIndexOpen = false;
+        Throwable failure = null;
+        if (origPartitionFrameCursor != null && pageFrameCursor != null) {
+            pageFrameCursor.swapPartitionFrameCursor(origPartitionFrameCursor);
+            origPartitionFrameCursor = null;
+        }
+        if (dynamicIntervalCursor != null) {
+            dynamicIntervalCursor.detach();
+        }
+        if (pageFrameCursor != null) {
+            pageFrameCursor.setDynamicPushdownConditions(null, null);
+            pageFrameCursor.setDynamicPageFilters(null, null, null, null);
+        }
+        if (openCursor instanceof ReadParquetPageFrameCursor pqCursor) {
+            pqCursor.setDynamicPushdownConditions(null, null);
+        }
+        runtimeFilters.clearApplied();
+        openContext = null;
+        if (openCursor != null) {
+            final PageFrameCursor cursor = openCursor;
+            openCursor = null;
+            try {
+                if (frames != null) {
+                    frames.release();
+                } else {
+                    cursor.close();
+                }
+            } catch (Throwable th) {
+                failure = th;
+            }
+        }
+        if (partitionFrames instanceof IntervalPartitionFrameCursorFactory intervalFrames && intervalFrames.getIntervalModel() != null) {
+            try {
+                intervalFrames.getIntervalModel().cursorClosed();
+            } catch (Throwable th) {
+                failure = Misc.foldCleanupFailure(failure, th);
+            }
+        }
+        CairoException.rethrowCleanupFailure(failure);
+    }
+
+    @Override
+    public long preDynamicFilterReportedSize() {
+        return openCursor.hasActivePushdownFilter() ? -1 : openCursor.size();
+    }
+
+    /**
+     * The rows of the scan when its snapshot tells them without counting, as legacy's cursor reports a size, or -1.
+     */
+    @Override
+    public long reportedSize() {
+        return hasRuntimeFilters() || openCursor.hasActivePushdownFilter() ? -1 : openCursor.size();
+    }
+
+    @Override
+    public long rowBound() {
+        final long bound = index != null ? index.getRowBound() : -1;
+        return bound < 0 ? preDynamicFilterReportedSize() : bound;
+    }
+
+    @Override
+    public long estimateRows() {
+        // with the rows that a filter may prune, as a scan of explicit reads has it
+        final long size = openCursor.size();
+        final long rows = index != null && size > 0 ? index.estimateRows(size) : size;
+        return rows < 0 ? -1 : limit(rows);
+    }
+
+    /**
+     * The rows of the scan, counted without reading them, as legacy's cursor calculates its size. Call it before the
+     * first claim.
+     */
+    @Override
+    public long calculateSize() {
+        assert frameSerial == 0;
+        if (hasRuntimeFilters()) {
+            return -1;
+        }
+        if (peekedFrame != null || isPeekedEmpty) {
+            openCursor.toTop();
+            clearPeeked();
+        }
+        if (openCursor.hasActivePushdownFilter()) {
+            return -1;
+        }
+        final long size = openCursor.size();
+        if (size > -1) {
+            return size;
+        }
+        counter.clear();
+        openCursor.calculateSize(counter);
+        openCursor.toTop();
+        return counter.get();
+    }
+
+    /**
+     * The keys whose latest rows the open scan reads from its index, which end the scan once each has one, or -1 for any other
+     * scan.
+     */
+    public long latestKeyCount() {
+        return index != null && index.isLatest() ? index.getKeyCount() : -1;
+    }
+
+    public long claimedScanRows() {
+        return rowHi - rowsLeft - skipLeft;
+    }
+
+    @Override
+    public ColumnMapping getColumnMapping() {
+        return openCursor.getColumnMapping();
+    }
+
+    @Override
+    public boolean isExternal() {
+        return openCursor.isExternal();
+    }
+
+    /**
+     * Whether an index selects the rows of the scan, whose count is then unknown.
+     */
+    @Override
+    public boolean isIndexed() {
+        return index != null;
+    }
+
+    public @Nullable String sampleIndex(SqlExecutionContext context) throws SqlException {
+        assert index != null;
+        isSamplingIndex = true;
+        try {
+            open(context);
+            return index.frameScanReason();
+        } finally {
+            isSamplingIndex = false;
+            release();
+        }
+    }
+
+    @Override
+    public boolean isUsingIndex() {
+        return index != null && index.isIndexRead();
+    }
+
+    @Override
+    public boolean supportsFilteredRewind() {
+        return partitionFrames != null && liveView == null && !isUpdate && (index == null || !index.isLatest());
+    }
+
+    /**
+     * Whether an index read delivers the rows of each key after all rows of the one before.
+     */
+    public boolean isKeyByKey() {
+        return index != null && index.isKeyOrder();
+    }
+
+    @Override
+    public long fallingRowIdBits() {
+        return isRowBackward() ? ~FLIPPED_FRAMES : 0L;
+    }
+
+    /**
+     * Whether a morsel delivers its rows from the last to the first: an index reads the rows of a frame in the
+     * direction of the index, whatever order the frames come in.
+     */
+    @Override
+    public boolean isRowBackward() {
+        return index != null ? index.isRowBackward() : isBackward;
+    }
+
+    /**
+     * Hands the next morsel, of {@code maxRows} rows at most, to {@code target}, reading the next frame from the snapshot
+     * when the current one is used up; false when the scan has no more rows. The frame stays valid while its morsels are
+     * claimed, because only a claim moves the snapshot to the next frame. A latest read ends once it has found every key.
+     */
+    @Override
+    public boolean nextMorsel(MorselSource target, int maxRows) {
+        if (index != null && !isIndexOpen && pageFrameCursor != null && openContext != null) {
+            openDeferredIndex(pageFrameCursor);
+        }
+        if (rowsLeft == 0 || index != null && index.isComplete()) {
+            return false;
+        }
+        while (frameRow == frameRowHi) {
+            if (!nextFrame()) {
+                return false;
+            }
+        }
+        final boolean isWholeFrame = target.isWholeFrameRequired() || index != null && index.isLatest()
+                || coveredReader == null && isFrameDecoded;
+        final long rowLimit = index == null ? maxRows : index.rowLimit(coveredReader == null ? maxRows : index.coveredRowLimit(maxRows, target.getBatchRows()));
+        final boolean isTail = isRowBackward() != (tailCursor != null);
+        final int lo;
+        final int hi;
+        if (isTail) {
+            lo = (int) Math.max(isWholeFrame ? frameRow : Math.max(frameRow, frameRowHi - rowLimit), frameRowHi - rowsLeft);
+            hi = frameRowHi;
+        } else {
+            lo = frameRow;
+            hi = (int) Math.min(isWholeFrame ? frameRowHi : Math.min(frameRowHi, (long) frameRow + rowLimit), frameRow + rowsLeft);
+        }
+        assert lo < hi;
+        target.claim(frame, frameSerial, isFrameDecoded, lo, hi, !isTail && requestedRowIds == RowIds.ORDINAL ? claimedScanRows() - lo : -1);
+        final boolean hasMoreKeyUnits = index != null
+                && index.claim(frame, target, coveredReader, rowIds() == RowIds.FRAME && (coveredReader != null || !isFrameDecoded));
+        if (analysis != null) {
+            if (index == null || !index.isLatest()) {
+                countAnalyzedMorselBytes(frame, isFrameDecoded, lo, hi);
+            } else if (frameSerial != analyzedLastFrameSerial) {
+                analyzedLastFrameSerial = frameSerial;
+                countAnalyzedMorselBytes(frame, isFrameDecoded, lo, hi);
+            }
+        }
+        if (hasMoreKeyUnits) {
+            // the next morsel reads the same rows
+            return true;
+        }
+        rowsLeft -= hi - lo;
+        if (isTail) {
+            frameRowHi = lo;
+        } else {
+            frameRow = hi;
+        }
+        return true;
+    }
+
+    /**
+     * See {@link IndexScan#trackListedKeys}.
+     */
+    public IntList trackListedKeys() {
+        assert index != null;
+        return index.trackListedKeys();
+    }
+
+    public boolean isListedLatestOrder() {
+        return index != null && index.isListedLatestOrder();
+    }
+
+    /**
+     * The original cursor keeps its symbol tables while this cursor visits the same snapshot's frames from the other end,
+     * and gives them their ids from there.
+     */
+    @Override
+    public boolean openTail(SqlExecutionContext context) throws SqlException {
+        if (hasRuntimeFilters() || !(partitionFrames instanceof AbstractPartitionFrameCursorFactory factory) || factory.getSnapshot() == null
+                || index != null || liveView != null || isUpdate || isEndFixed || requestedRowIds == RowIds.ORDINAL || rowLo != 0 || rowHi != Long.MAX_VALUE
+                || partitionFrames.isNonDeterministic() || openCursor.hasActivePushdownFilter()) {
+            return false;
+        }
+        assert frameSerial == 0 && tailCursor == null;
+        tailCursor = newPageCursor(!isBackward, context);
+        try {
+            tailCursor.of(context, partitionFrames.getCursor(context, columnIndexes,
+                    isBackward ? PartitionFrameCursorFactory.ORDER_ASC : PartitionFrameCursorFactory.ORDER_DESC));
+        } catch (Throwable th) {
+            Misc.free(tailCursor, th);
+            tailCursor = null;
+            throw th;
+        }
+        refreshScanProfile();
+        return true;
+    }
+
+    private TablePageFrameCursor newPageCursor(boolean backward, SqlExecutionContext context) {
+        // rows of equal keys go by frame row ids, so the frames are those that the legacy engine cuts for its workers
+        final int executionDrivers = BatchRuntime.executionDriverCount(context);
+        final boolean isRowIdOrderSensitive = requestedRowIds == RowIds.FRAME;
+        final int workerCount = isFrameSplitFixed ? 1
+                : isRowIdOrderSensitive ? Math.min(context.getSharedQueryWorkerCount(), executionDrivers) : executionDrivers;
+        // drivers that share the rows of a frame wait for each other where one opens the next. A row group is cut for them all
+        // the same, as each decodes its own pages
+        final int nativeWorkerCount = isFrameShared && !isFrameRead && !isRowIdOrderSensitive && index == null ? 1 : workerCount;
+        return backward
+                ? new BwdTableReaderPageFrameCursor(columnIndexes, columnSizeShifts, partitionFrames.getPushdownFilterConditions(), workerCount, nativeWorkerCount, isRowIdOrderSensitive)
+                : new FwdTableReaderPageFrameCursor(columnIndexes, columnSizeShifts, partitionFrames.getPushdownFilterConditions(), workerCount, nativeWorkerCount);
+    }
+
+    private void openDeferredIndex(TablePageFrameCursor tableCursor) {
+        try {
+            index.open(tableCursor, openContext);
+            isIndexOpen = true;
+            rowsLeft = index.isEmpty() ? 0 : rowHi - rowLo;
+        } catch (SqlException e) {
+            throw CairoException.nonCritical().put(e.getFlyweightMessage());
+        }
+    }
+
+    private TablePageFrameCursor openTableCursor(SqlExecutionContext executionContext) throws SqlException {
+        try {
+            return pageFrameCursor.of(executionContext, partitionFrames.getCursor(executionContext, columnIndexes,
+                    isBackward ? PartitionFrameCursorFactory.ORDER_DESC : PartitionFrameCursorFactory.ORDER_ASC));
+        } catch (Throwable th) {
+            Misc.free(pageFrameCursor, th);
+            throw th;
+        }
+    }
+
+    /**
+     * The frames of the live view: the table's frames and those of the view's pinned in-memory slot, or the table's
+     * alone when the slot cannot serve the read. A slot newer than the table snapshot opens the snapshot again, a
+     * bounded number of times.
+     */
+    private PageFrameCursor routeLiveView(TablePageFrameCursor tableCursor, SqlExecutionContext executionContext) throws SqlException {
+        if (partitionFrames instanceof AbstractPartitionFrameCursorFactory factory && factory.getSnapshot() instanceof LiveViewRouting.Snapshot snapshot) {
+            return snapshot.routeFrames(executionContext, tableCursor, isBackward, metadata);
+        }
+        final LiveViewInstance instance = executionContext.getCairoEngine().getLiveViewRegistry().getViewInstance(liveView.getTableName());
+        if (instance == null) {
+            return tableCursor;
+        }
+        for (int attempt = 0; ; attempt++) {
+            final PageFrameCursor routed = LiveViewRouting.routeFrames(executionContext, tableCursor, isBackward, instance, metadata,
+                    attempt >= LiveViewRouting.MAX_STALE_DISK_RETRIES);
+            if (routed != null) {
+                return routed;
+            }
+            tableCursor = openTableCursor(executionContext);
+        }
+    }
+
+    /**
+     * Borrows the only frame of a small table until the scan closes, or returns null where the table has several, such
+     * as those that a column top or a configured frame split makes, and leaves the frames to the drivers.
+     */
+    public @Nullable PageFrame trySingleFrame() {
+        assert frameSerial == 0;
+        if (peekedFrame != null || isPeekedEmpty) {
+            openCursor.toTop();
+            clearPeeked();
+        }
+        if (rowLo != 0 || rowHi != Long.MAX_VALUE) {
+            return null;
+        }
+        final long size = reportedSize();
+        if (size > 0 && size <= BatchRuntime.BATCH_ROW_COUNT && pageFrameCursor.getTableReader().getPartitionCount() == 1
+                && !pageFrameCursor.getTableReader().hasParquetPartitions()) {
+            final PageFrame next = openCursor.next();
+            if (next != null && next.getFormat() == PartitionFormat.NATIVE && next.getPartitionHi() - next.getPartitionLo() == size) {
+                if (retainer != null) {
+                    retainer.add(0, next);
+                }
+                return next;
+            }
+            openCursor.toTop();
+        }
+        return null;
+    }
+
+    public boolean canReadSingleFrame() {
+        return !hasRuntimeFilters() && partitionFrames instanceof FullPartitionFrameCursorFactory && !partitionFrames.isNonDeterministic()
+                && liveView == null && !isBackward && index == null && !isUpdate;
+    }
+
+    private void clearPeeked() {
+        peekedFrame = null;
+        isPeekedEmpty = false;
+        peekedTimestamp = Numbers.LONG_NULL;
+    }
+
+    private static long countScannedPartitions(TablePageFrameCursor tableCursor, TableReader reader, long countLimit) {
+        final int partitionCount = reader.getPartitionCount();
+        if (partitionCount == 0 || !PartitionBy.isPartitioned(reader.getPartitionedBy())) {
+            return partitionCount;
+        }
+        if (!tableCursor.hasIntervalFilter()) {
+            return partitionCount;
+        }
+        final LongList intervals = tableCursor.getIntervals();
+        if (intervals == null || intervals.size() == 0) {
+            return 0;
+        }
+        final long minTimestamp = reader.getMinTimestamp();
+        final long maxTimestamp = reader.getMaxTimestamp();
+        long count = 0;
+        int prevPartitionHi = -1;
+        for (int i = 0, n = intervals.size(); i < n; i += 2) {
+            final long intervalLo = Math.max(intervals.getQuick(i), minTimestamp);
+            final long intervalHi = Math.min(intervals.getQuick(i + 1), maxTimestamp);
+            if (intervalLo > intervalHi) {
+                continue;
+            }
+            int partitionLo = Math.max(0, reader.getPartitionIndexByTimestamp(intervalLo));
+            if (partitionLo < partitionCount && reader.getPartitionMaxTimestampFromMetadata(partitionLo) < intervalLo) {
+                partitionLo++;
+            }
+            partitionLo = Math.max(partitionLo, prevPartitionHi + 1);
+            final int partitionHi = Math.min(partitionCount - 1, reader.getPartitionIndexByTimestamp(intervalHi));
+            if (partitionLo <= partitionHi) {
+                count += partitionHi - partitionLo + 1;
+                prevPartitionHi = partitionHi;
+                if (count >= countLimit) {
+                    return count;
+                }
+            }
+        }
+        return count;
+    }
+
+    private int computeDesiredScanProfile(TablePageFrameCursor tableCursor, TableReader reader) {
+        final CairoConfiguration config = reader.getConfiguration();
+        if (!config.isBatchScanProfileEnabled() || config.getFilesFacade().getPosixMadvSequential() == -1) {
+            return TableReader.SCAN_PROFILE_NONE;
+        }
+        if (isUpdate || index != null || isBackward || frames != null || liveView != null || tailCursor != null) {
+            return TableReader.SCAN_PROFILE_VETO;
+        }
+        if (rowHi != Long.MAX_VALUE && rowHi - rowLo <= SCAN_PROFILE_MIN_LIMIT_ROWS) {
+            return TableReader.SCAN_PROFILE_VETO;
+        }
+        final long maxOpenPartitions = config.getInactiveReaderMaxOpenPartitions();
+        final long cachedThreshold = Math.max(4L, maxOpenPartitions);
+        final long evictMultiplier = config.getBatchScanProfileEvictPartitionMultiplier();
+        final long evictThreshold = maxOpenPartitions <= 0 ? 0L : evictMultiplier * maxOpenPartitions;
+        final long countLimit = Math.max(cachedThreshold, evictThreshold) + 1;
+        final long scannedPartitions = countScannedPartitions(tableCursor, reader, countLimit);
+        if (scannedPartitions <= cachedThreshold) {
+            return TableReader.SCAN_PROFILE_VETO;
+        }
+        return scannedPartitions > evictThreshold
+                ? TableReader.SCAN_PROFILE_EVICT
+                : TableReader.SCAN_PROFILE_CACHED;
+    }
+
+    private void refreshScanProfile() {
+        final TablePageFrameCursor tableCursor = pageFrameCursor;
+        if (tableCursor == null || tableCursor.isExternal()) {
+            releaseScanProfile();
+            return;
+        }
+        final TableReader reader = tableCursor.getTableReader();
+        if (reader == null) {
+            releaseScanProfile();
+            return;
+        }
+        if (profileReader != null && profileReader != reader) {
+            releaseScanProfile();
+        }
+        final int desired = computeDesiredScanProfile(tableCursor, reader);
+        if (desired == scanProfileState) {
+            return;
+        }
+        reader.updateScanProfileHolder(scanProfileState, desired);
+        scanProfileState = desired;
+        profileReader = desired == TableReader.SCAN_PROFILE_NONE ? null : reader;
+    }
+
+    private boolean nextFrame() {
+        while (true) {
+            final PageFrame next;
+            if (tailCursor != null) {
+                next = tailCursor.next();
+            } else if (isPeekedEmpty) {
+                return false;
+            } else if (peekedFrame != null) {
+                next = peekedFrame;
+                peekedFrame = null;
+                peekedTimestamp = Numbers.LONG_NULL;
+            } else {
+                next = skipLeft > 0 && !openCursor.hasActivePushdownFilter() ? openCursor.next(skipLeft) : openCursor.next();
+            }
+            if (next == null) {
+                if (index != null && index.nextKey()) {
+                    if (analysis != null) {
+                        analyzedSkippedRowGroups += openCursor.getSkippedRowGroups();
+                        analyzedLastParquetPartition = -1;
+                        analyzedLastParquetRowGroup = -1;
+                        analyzedLastFrameSerial = -1;
+                    }
+                    openCursor.toTop();
+                    frameSerial = 0;
+                    continue;
+                }
+                return false;
+            }
+            final long rowCount = next.getPartitionHi() - next.getPartitionLo();
+            if (skipLeft >= rowCount) {
+                skipLeft -= rowCount;
+                continue;
+            }
+            frame = next;
+            boolean hasRows = true;
+            if (index != null) {
+                hasRows = index.openFrame(next, openCursor instanceof TablePageFrameCursor table
+                        ? table.getTableReader().getPartitionRowCount(next.getPartitionIndex()) : rowCount);
+                coveredReader = index.coveringReader(next);
+            }
+            if (retainer != null) {
+                retainer.add(frameSerial, next);
+            }
+            frameSerial++;
+            if (!hasRows) {
+                continue;
+            }
+            isFrameDecoded = next.getFormat() == PartitionFormat.PARQUET;
+            if (analysis != null) {
+                if (isFrameDecoded) {
+                    hasAnalyzedParquet = true;
+                } else {
+                    hasAnalyzedNative = true;
+                }
+            }
+            // the skipped rows come first in scan order: the last rows of a frame read backward
+            frameRow = isBackward ? 0 : (int) skipLeft;
+            frameRowHi = (int) (isBackward ? rowCount - skipLeft : rowCount);
+            skipLeft = 0;
+            return true;
+        }
+    }
+
+    private void resetClaims() {
+        coveredReader = null;
+        frame = null;
+        clearPeeked();
+        frameRow = frameRowHi = 0;
+        resetCommonState(index != null && isIndexOpen && index.isEmpty() ? 0 : rowHi - rowLo);
+        analyzedLastParquetPartition = -1;
+        analyzedLastParquetRowGroup = -1;
+        analyzedLastFrameSerial = -1;
+    }
+
+    private void releaseScanProfile() {
+        if (scanProfileState != TableReader.SCAN_PROFILE_NONE) {
+            final int prev = scanProfileState;
+            final TableReader reader = profileReader;
+            scanProfileState = TableReader.SCAN_PROFILE_NONE;
+            profileReader = null;
+            if (reader != null) {
+                reader.updateScanProfileHolder(prev, TableReader.SCAN_PROFILE_NONE);
+            }
+        }
+    }
+
+    @Override
+    public void rewind() {
+        if (analysis != null && openCursor != null) {
+            analyzedSkippedRowGroups += openCursor.getSkippedRowGroups();
+        }
+        openCursor.toTop();
+        frameSerial = 0;
+        if (index != null && isIndexOpen) {
+            index.rewind();
+        }
+        resetClaims();
+        refreshScanProfile();
+    }
+
+    private static long prorateBytes(long totalBytes, long partRows, long totalRows) {
+        if (partRows >= totalRows) {
+            return totalBytes;
+        }
+        return (totalBytes / totalRows) * partRows
+                + (long) (((double) (totalBytes % totalRows) * partRows) / totalRows);
+    }
+
+    private void countAnalyzedMorselBytes(PageFrame frame, boolean isParquet, int lo, int hi) {
+        hasAnalyzedClaim = true;
+        if (isParquet) {
+            final int partitionIndex = frame.getPartitionIndex();
+            final int rowGroup = frame.getParquetRowGroup();
+            if (partitionIndex == analyzedLastParquetPartition && rowGroup == analyzedLastParquetRowGroup) {
+                return;
+            }
+            analyzedLastParquetPartition = partitionIndex;
+            analyzedLastParquetRowGroup = rowGroup;
+            final ParquetDecoder decoder = frame.getParquetDecoder();
+            if (decoder instanceof ParquetPartitionDecoder partDecoder) {
+                final ParquetMetaFileReader meta = partDecoder.metadata();
+                if (rowGroup >= 0 && rowGroup < meta.getRowGroupCount()) {
+                    final ColumnMapping mapping = openCursor.getColumnMapping();
+                    final int metaCols = meta.getColumnCount();
+                    for (int c = 0, n = mapping.getColumnCount(); c < n; c++) {
+                        final int writerIdx = mapping.getWriterIndex(c);
+                        final int origIdx = mapping.getOriginalWriterIndex(c);
+                        for (int f = 0; f < metaCols; f++) {
+                            final int colId = meta.getColumnId(f);
+                            if (colId == writerIdx || (origIdx >= 0 && colId == origIdx)) {
+                                analyzedBytesRead += meta.getChunkSize(rowGroup, f);
+                                break;
+                            }
+                        }
+                    }
+                }
+            } else if (decoder instanceof ParquetFileDecoder fileDecoder) {
+                if (rowGroup >= 0 && rowGroup < fileDecoder.metadata().getRowGroupCount()) {
+                    final long totalRows = fileDecoder.metadata().getRowCount();
+                    final long fileSize = fileDecoder.getFileSize();
+                    final long rgRows = fileDecoder.metadata().getRowGroupSize(rowGroup);
+                    if (totalRows > 0 && fileSize > 0 && rgRows > 0) {
+                        analyzedBytesRead += prorateBytes(fileSize, rgRows, totalRows);
+                    }
+                }
+            }
+            return;
+        }
+        final int rowCount = hi - lo;
+        if (rowCount <= 0) {
+            return;
+        }
+        final int colCount = metadata.getColumnCount();
+        if (frame.getPartitionFrameState() != 0) {
+            final long frameRows = frame.getPartitionHi() - frame.getPartitionLo();
+            if (frameRows > 0) {
+                long frameBytes = 0;
+                for (int c = 0; c < colCount; c++) {
+                    final long pageAddr = frame.getPageAddress(c);
+                    final long auxAddr = frame.getAuxPageAddress(c);
+                    if (pageAddr != 0 || auxAddr != 0) {
+                        final int type = metadata.getColumnType(c);
+                        if (ColumnType.isVarSize(type)) {
+                            final long auxSize = frame.getAuxPageSize(c);
+                            if (auxSize > 0) {
+                                frameBytes += auxSize;
+                            }
+                            if (pageAddr != 0) {
+                                long dataBytes = frame.getPageSize(c);
+                                if (auxAddr != 0 && auxSize > 0) {
+                                    dataBytes -= ColumnType.getDriver(type).getDataVectorOffset(auxAddr, 0);
+                                }
+                                if (dataBytes > 0) {
+                                    frameBytes += dataBytes;
+                                }
+                            }
+                        } else {
+                            final long pageSize = frame.getPageSize(c);
+                            final long auxSize = frame.getAuxPageSize(c);
+                            if (pageSize > 0) {
+                                frameBytes += pageSize;
+                            }
+                            if (auxSize > 0) {
+                                frameBytes += auxSize;
+                            }
+                        }
+                    }
+                }
+                analyzedBytesRead += prorateBytes(frameBytes, rowCount, frameRows);
+            }
+            return;
+        }
+        for (int c = 0; c < colCount; c++) {
+            final int type = metadata.getColumnType(c);
+            if (ColumnType.isVarSize(type)) {
+                final long auxAddr = frame.getAuxPageAddress(c);
+                if (auxAddr != 0) {
+                    final ColumnTypeDriver driver = ColumnType.getDriver(type);
+                    analyzedBytesRead += driver.getAuxVectorOffset(hi) - driver.getAuxVectorOffset(lo);
+                    if (frame.getPageAddress(c) != 0) {
+                        final long dataBytes = driver.getDataVectorSizeAt(auxAddr, hi - 1) - driver.getDataVectorOffset(auxAddr, lo);
+                        if (dataBytes > 0) {
+                            analyzedBytesRead += dataBytes;
+                        }
+                    }
+                }
+            } else if (frame.getPageAddress(c) != 0) {
+                final int size = ColumnType.sizeOf(type);
+                if (size > 0) {
+                    analyzedBytesRead += (long) rowCount * size;
+                }
+            }
+        }
+    }
+
+    /**
+     * The ids a scan gives the rows it publishes, see {@link #rowIds()}.
+     */
+    public enum RowIds {
+        NONE,
+        /**
+         * The frame row id of the row with the frame's position in the scan counted from one, which
+         * {@link RetainedRows#LOCATOR_OFFSET} turns into the frame row id of the scan's frames.
+         */
+        FRAME,
+        /**
+         * The position of the row among the rows the scan claims, see {@link #claimedScanRows()}.
+         */
+        ORDINAL,
+        /**
+         * The row id of the table, valid in the transaction of the scan's snapshot, which an UPDATE writes.
+         */
+        TABLE
+    }
+
+    /**
+     * The page frames of a scan of something other than a table.
+     */
+    public interface PageFrames extends QuietCloseable {
+
+        /**
+         * Opens the frames of one execution; they stay valid until {@link #release()}.
+         */
+        public PageFrameCursor open(SqlExecutionContext executionContext) throws SqlException;
+
+        void release();
+    }
+
+    /**
+     * Partition frame cursor adapter for dynamic Level 1 runtime-filter interval pruning that borrows the scan's
+     * {@link TableReader} without taking ownership of {@link TableReader#releaseFrameCursor()}.
+     */
+    private interface DynamicIntervalCursor extends PartitionFrameCursor {
+        void bind(TableReader reader, @Nullable SqlExecutionContext context) throws SqlException;
+
+        void detach();
+    }
+
+    private static final class DynamicIntervalBwdCursor extends IntervalBwdPartitionFrameCursor implements DynamicIntervalCursor {
+        DynamicIntervalBwdCursor(CairoConfiguration configuration, RuntimeIntrinsicIntervalModel intervalModel, int timestampIndex) {
+            super(configuration, intervalModel, timestampIndex);
+        }
+
+        @Override
+        public void bind(TableReader reader, @Nullable SqlExecutionContext context) throws SqlException {
+            of(reader, context);
+        }
+
+        @Override
+        public void close() {
+            reader = null;
+            super.close();
+        }
+
+        @Override
+        public void detach() {
+            detachResources();
+        }
+    }
+
+    private static final class DynamicIntervalFwdCursor extends IntervalFwdPartitionFrameCursor implements DynamicIntervalCursor {
+        DynamicIntervalFwdCursor(CairoConfiguration configuration, RuntimeIntrinsicIntervalModel intervalModel, int timestampIndex) {
+            super(configuration, intervalModel, timestampIndex);
+        }
+
+        @Override
+        public void bind(TableReader reader, @Nullable SqlExecutionContext context) throws SqlException {
+            of(reader, context);
+        }
+
+        @Override
+        public void close() {
+            reader = null;
+            super.close();
+        }
+
+        @Override
+        public void detach() {
+            detachResources();
+        }
+    }
+
+    /**
+     * Lightweight {@link RuntimeIntrinsicIntervalModel} exposing dynamically intersected runtime-filter timestamp
+     * intervals without touching legacy planning structures.
+     */
+    private static final class DynamicIntervalModel implements RuntimeIntrinsicIntervalModel {
+        private TimestampDriver driver;
+        private LongList intervals;
+
+        DynamicIntervalModel(LongList intervals, TimestampDriver driver) {
+            this.intervals = intervals;
+            this.driver = driver;
+        }
+
+        @Override
+        public boolean allIntervalsHitOnePartition() {
+            return false;
+        }
+
+        @Override
+        public LongList calculateIntervals(SqlExecutionContext sqlExecutionContext) {
+            return intervals;
+        }
+
+        @Override
+        public void close() {
+        }
+
+        @Override
+        public TimestampDriver getTimestampDriver() {
+            return driver;
+        }
+
+        @Override
+        public boolean isNonDeterministic() {
+            return false;
+        }
+
+        @Override
+        public boolean isStatic() {
+            return false;
+        }
+
+        void of(LongList intervals, TimestampDriver driver) {
+            this.intervals = intervals;
+            this.driver = driver;
+        }
+
+        @Override
+        public void toPlan(PlanSink sink) {
+            sink.val("dynamic-runtime-filter");
+        }
+    }
+}

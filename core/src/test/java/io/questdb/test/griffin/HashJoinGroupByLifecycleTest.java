@@ -46,11 +46,13 @@ import io.questdb.griffin.engine.table.AsyncHashJoinGroupByAtom;
 import io.questdb.mp.WorkerPoolMode;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cairo.Overrides;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
+import org.junit.Before;
 import org.junit.Ignore;
 import org.junit.Test;
 
@@ -93,6 +95,13 @@ public class HashJoinGroupByLifecycleTest extends AbstractCairoTest {
             "SELECT p.g, count() c, count(b.w) m FROM p LEFT JOIN b ON p.k = b.k GROUP BY p.g ORDER BY p.g",
             "SELECT p.g, count() c, count(b.w) m FROM p LEFT JOIN b ON p.s = b.s GROUP BY p.g ORDER BY p.g"
     };
+
+    @Before
+    @Override
+    public void setUp() {
+        super.setUp();
+        Overrides.assumeLegacyEngine("Tests legacy fused AsyncHashJoinGroupByRecordCursorFactory lifecycle and build-round internals");
+    }
 
     // The adaptive strategy, which the default factory picks for 4 workers once the stealing
     // threshold is 1, waits on the workers that took a round's tasks rather than stealing them.

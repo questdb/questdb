@@ -47,25 +47,29 @@ public final class Unsafe {
     public static final long LONG_OFFSET;
     public static final long LONG_SCALE;
     // The `{used, limit}` counters backing a MemoryTracker occupy the first 16
-    // bytes and must match `struct MemoryTracker` in `allocator.rs` (Rust reads
-    // `used` at offset 0, `limit` at offset 8). The block is allocated a full
-    // cache line wide with the counters at offset 0 so each pooled tracker owns
+    // bytes and must match `struct MemoryTracker` in `memory_tracker.rs` (Rust reads
+    // `used` at offset 0, `limit` at offset 8). The block is allocated in full
+    // cache lines with the counters at offset 0 so each pooled tracker owns
     // its own line: a query's workers updating `used` cannot invalidate an
     // unrelated concurrent query's counter (cross-query false sharing). The
     // first 16 bytes remain the stable OSS ABI; Resource Group-aware Java and
     // Rust code may use the versioned hierarchy tail in the same cache line.
-    public static final long MEMORY_TRACKER_BLOCK_SIZE = Misc.CACHE_LINE_SIZE;
+    // The second line holds what the counters are for, which only an error reads.
+    public static final long MEMORY_TRACKER_BLOCK_SIZE = 2 * Misc.CACHE_LINE_SIZE;
     public static final long MEMORY_TRACKER_LIMIT_OFFSET = 8;
+    public static final long MEMORY_TRACKER_QUERY_ID_OFFSET = 64;
     public static final long MEMORY_TRACKER_USED_OFFSET = 0;
+    public static final long MEMORY_TRACKER_WORKLOAD_OFFSET = 72;
     private static final LongAdder[] COUNTERS = new LongAdder[MemoryTag.SIZE];
     private static final long FREE_COUNT_ADDR;
     private static final long MALLOC_COUNT_ADDR;
     private static final long[] NATIVE_ALLOCATORS = new long[MemoryTag.SIZE - NATIVE_DEFAULT];
     private static final long[] NATIVE_MEM_COUNTER_ADDRS = new long[MemoryTag.SIZE];
     private static final long NON_RSS_MEM_USED_ADDR;
-    // Size of the native QdbAllocator block. Layout: {mem_tracking, memory_tracker, tagged_used, memory_tag}.
-    // Must match `struct QdbAllocator` (#[repr(C, packed)]) in `allocator.rs`.
-    private static final long QDB_ALLOCATOR_SIZE = 8 + 8 + 8 + 4;
+    // The native block of an allocator: a QdbAllocator, which is the address of its Accounts, and the Accounts behind it.
+    // Must match `allocator.rs`.
+    static final long QDB_ALLOCATOR_SIZE = 8 + 8 + 8 + 8 + 8 + 8;
+    private static final long QDB_ALLOCATOR_TRACKER_OFFSET = 16;
     private static final long REALLOC_COUNT_ADDR;
     private static final long RSS_MEM_LIMIT_ADDR;
     private static final long RSS_MEM_USED_ADDR;
@@ -680,18 +684,10 @@ public final class Unsafe {
     /**
      * Allocate a new native allocator object and return its pointer
      */
-    private static long constructNativeAllocator(long nativeMemCountersArray, int memoryTag, long memoryTrackerAddress) {
-        // See `allocator.rs` for the definition of `QdbAllocator`. Layout:
-        //   { mem_tracking: *const MemTracking, memory_tracker: *const MemoryTracker,
-        //     tagged_used: *const AtomicUsize, memory_tag: i32 }
+    private static long constructNativeAllocator(int memoryTag, long memoryTrackerAddress) {
         // We construct here via `Unsafe` to avoid having initialization order issues with `Os.java`.
-        // `memoryTrackerAddress == 0` means no per-workload tracker is attached.
         final long addr = UNSAFE.allocateMemory(QDB_ALLOCATOR_SIZE);
-        Vect.memset(addr, QDB_ALLOCATOR_SIZE, 0);
-        UNSAFE.putLong(addr, nativeMemCountersArray);
-        UNSAFE.putLong(addr + 8, memoryTrackerAddress);
-        UNSAFE.putLong(addr + 16, NATIVE_MEM_COUNTER_ADDRS[memoryTag]);
-        UNSAFE.putInt(addr + 24, memoryTag);
+        putNativeAllocator(addr, memoryTag, memoryTrackerAddress, 0);
         return addr;
     }
 
@@ -707,9 +703,7 @@ public final class Unsafe {
      */
     static long constructTrackerNativeAllocator(MemoryTracker tracker, int memoryTag) {
         assert memoryTag >= NATIVE_DEFAULT;
-        // The `MemTracking` struct starts at the same address as RSS_MEM_USED_ADDR;
-        // see the layout comment in the static initializer.
-        return constructNativeAllocator(RSS_MEM_USED_ADDR, memoryTag, tracker.nativeAddress());
+        return constructNativeAllocator(memoryTag, tracker.nativeAddress());
     }
 
     /**
@@ -719,6 +713,36 @@ public final class Unsafe {
         if (addr != 0) {
             UNSAFE.freeMemory(addr);
         }
+    }
+
+    /**
+     * Writes a {@code QdbAllocator} for native code to the {@link #QDB_ALLOCATOR_SIZE} bytes at {@code addr}. Every native
+     * list keeps the address of its accounts, so the block lasts as long as the counters: that of a tag until the process
+     * ends, that of a tracker until the tracker frees its own counters, see {@link MemoryTracker}, and that of kept memory
+     * until nothing is left of it, see {@link KeptMemory}. {@code memoryTrackerAddress} is 0 without a per-workload
+     * tracker, and {@code ownUsedAddress} is 0 or where the bytes of this allocator alone add up.
+     */
+    static void putNativeAllocator(long addr, int memoryTag, long memoryTrackerAddress, long ownUsedAddress) {
+        // See `allocator.rs` for the definition of `QdbAllocator` and its `Accounts`. Layout:
+        //   { accounts: *const Accounts }
+        //   { mem_tracking: *const MemTracking, memory_tracker: *const MemoryTracker,
+        //     tagged_used: *const AtomicUsize, memory_tag: i32, own_used: *const AtomicUsize }
+        // The `MemTracking` struct starts at the same address as RSS_MEM_USED_ADDR;
+        // see the layout comment in the static initializer.
+        UNSAFE.putLong(addr, addr + 8);
+        UNSAFE.putLong(addr + 8, RSS_MEM_USED_ADDR);
+        setNativeAllocatorTracker(addr, memoryTrackerAddress);
+        UNSAFE.putLong(addr + 24, NATIVE_MEM_COUNTER_ADDRS[memoryTag]);
+        UNSAFE.putLong(addr + 32, memoryTag);
+        UNSAFE.putLong(addr + 40, ownUsedAddress);
+    }
+
+    /**
+     * Has the allocator at {@code addr}, which no native call uses meanwhile, charge another per-workload tracker, or none
+     * for address 0.
+     */
+    static void setNativeAllocatorTracker(long addr, long memoryTrackerAddress) {
+        UNSAFE.putLongVolatile(null, addr + QDB_ALLOCATOR_TRACKER_OFFSET, memoryTrackerAddress);
     }
 
     interface AnonymousClassDefiner {
@@ -862,8 +886,7 @@ public final class Unsafe {
             ptr += 8;
         }
         for (int memoryTag = NATIVE_DEFAULT; memoryTag < MemoryTag.SIZE; ++memoryTag) {
-            NATIVE_ALLOCATORS[memoryTag - NATIVE_DEFAULT] = constructNativeAllocator(
-                    nativeMemCountersArray, memoryTag, 0L);
+            NATIVE_ALLOCATORS[memoryTag - NATIVE_DEFAULT] = constructNativeAllocator(memoryTag, 0);
         }
     }
 }

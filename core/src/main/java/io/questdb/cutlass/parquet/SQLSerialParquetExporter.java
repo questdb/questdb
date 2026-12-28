@@ -629,14 +629,14 @@ public class SQLSerialParquetExporter extends BaseParquetExporter implements Clo
         if (isPageFrameBacked) {
             exporter.setUp(streamBuffers.getAdjustedMetadata(), pfc, streamBuffers.getBaseColumnMap());
         } else if (mode == ParquetExportMode.BATCH_COLUMNS) {
-            streamBuffers.setUpBatch((BatchRecordCursorFactory) factory, ResultBatch.of(cursor), sqlExecutionContext.getMemoryTracker());
+            streamBuffers.setUpBatch((BatchRecordCursorFactory) factory, cursor, ResultBatch.of(cursor), sqlExecutionContext.getMemoryTracker());
             task.setDescending(factory.getScanDirection() == RecordCursorFactory.SCAN_DIRECTION_BACKWARD);
             exporter.setUpBatch(streamBuffers);
         } else {
             if (factory instanceof VirtualRecordCursorFactory vf) {
                 streamBuffers.setUpCursorBacked(vf, cursor);
             } else {
-                streamBuffers.setUp(factory.getMetadata(), cursor);
+                streamBuffers.setUp(factory, cursor);
             }
             // The writer marks the designated timestamp in the order of the plan it streams, which a recompile can
             // change since COPY queued the export.
@@ -701,8 +701,11 @@ public class SQLSerialParquetExporter extends BaseParquetExporter implements Clo
                     // Unwrap QueryProgress so that its register/unregister lifecycle
                     // does not null the circuit breaker's cancelledFlag when cursors close.
                     // The outer COPY command handles query registration and cancellation.
-                    final RecordCursorFactory factory = ParquetExportMode.unwrapFactory(task.getSelectFactory());
+                    // Verify wrapped views explicitly before opening the unwrapped factory.
+                    final RecordCursorFactory selectFactory = task.getSelectFactory();
+                    final RecordCursorFactory factory = ParquetExportMode.unwrapFactory(selectFactory);
                     try {
+                        ParquetExportMode.verifyViews(selectFactory);
                         // A snapshot with custom (Delta) frames has no zero-copy page frames, see openPageFrameCursor(),
                         // so a zero-copy mode streams the plan's cursor instead.
                         switch (mode) {
@@ -855,11 +858,18 @@ public class SQLSerialParquetExporter extends BaseParquetExporter implements Clo
         final RecordCursorFactory staleFactory = task.getSelectFactory();
         task.setSelectFactory(null);
         Misc.free(staleFactory);
+        final boolean wasPageFrameRead = sqlExecutionContext.isPageFrameRead();
+        final boolean wasFormatChangeTolerated = sqlExecutionContext.isPartitionFormatChangeTolerated();
+        sqlExecutionContext.setPageFrameRead(true);
+        sqlExecutionContext.setPartitionFormatChangeTolerated(true);
         try (SqlCompiler compiler = sqlExecutionContext.getCairoEngine().getSqlCompiler()) {
             final CompiledQuery compiledQuery = compiler.compile(task.getSelectText(), sqlExecutionContext);
             // COPY compiled the same text as a SELECT when it queued the export, and the text decides the statement kind
             assert compiledQuery.getType() == CompiledQuery.SELECT;
             task.setSelectFactory(compiledQuery.getRecordCursorFactory());
+        } finally {
+            sqlExecutionContext.setPartitionFormatChangeTolerated(wasFormatChangeTolerated);
+            sqlExecutionContext.setPageFrameRead(wasPageFrameRead);
         }
         final ParquetExportMode mode = ParquetExportMode.determineRecompiledExportMode(task.getSelectFactory(), sqlExecutionContext);
         if (mode == ParquetExportMode.TEMP_TABLE) {

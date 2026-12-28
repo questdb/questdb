@@ -25,37 +25,51 @@
 package io.questdb.test.griffin;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.TableReader;
+import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.engine.table.parquet.PartitionDescriptor;
+import io.questdb.griffin.engine.table.parquet.PartitionEncoder;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.BuildSide;
 import io.questdb.griffin.plan.logical.DistinctPlan;
 import io.questdb.griffin.plan.logical.FillPlan;
 import io.questdb.griffin.plan.logical.FilterPlan;
+import io.questdb.griffin.plan.logical.GuardedReadPlan;
 import io.questdb.griffin.plan.logical.JoinInput;
 import io.questdb.griffin.plan.logical.JoinPlan;
 import io.questdb.griffin.plan.logical.LatestByPlan;
 import io.questdb.griffin.plan.logical.LimitPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
+import io.questdb.griffin.plan.logical.OrderProof;
 import io.questdb.griffin.plan.logical.PhysicalProperties;
 import io.questdb.griffin.plan.logical.PlanToFactoryRules;
 import io.questdb.griffin.plan.logical.RowCopy;
 import io.questdb.griffin.plan.logical.SampleByPlan;
+import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.SetOperationPlan;
+import io.questdb.griffin.plan.logical.SortDirection;
 import io.questdb.griffin.plan.logical.SortPlan;
 import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.griffin.plan.logical.WindowPlan;
+import io.questdb.std.IntList;
+import io.questdb.std.ObjList;
+import io.questdb.std.str.Path;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.io.InputStream;
+import java.nio.file.Files;
 import java.util.Arrays;
 
 import static io.questdb.test.griffin.PlanShape.assertPlanned;
@@ -65,6 +79,29 @@ import static io.questdb.test.griffin.PlanShape.assertPlanned;
  * builds from them.
  */
 public class OrderOperatorPlanningTest extends AbstractCairoTest {
+    private static final String BATCH_FIXED_JOIN_ROWS = """
+            ts\tk\tv
+            1970-01-01T00:00:01.000000Z\t2\t1
+            1970-01-01T00:00:01.000000Z\t2\t2
+            1970-01-01T00:00:01.000000Z\t2\t3
+            1970-01-01T00:00:01.000000Z\t2\t4
+            1970-01-01T00:00:01.000000Z\t2\t5
+            1970-01-01T00:00:02.000000Z\t1\t6
+            1970-01-01T00:00:02.000000Z\t1\t7
+            1970-01-01T00:00:02.000000Z\t1\t8
+            1970-01-01T00:00:02.000000Z\t1\t9
+            1970-01-01T00:00:02.000000Z\t1\t10
+            1970-01-01T00:00:03.000000Z\t2\t1
+            1970-01-01T00:00:03.000000Z\t2\t2
+            1970-01-01T00:00:03.000000Z\t2\t3
+            1970-01-01T00:00:03.000000Z\t2\t4
+            1970-01-01T00:00:03.000000Z\t2\t5
+            1970-01-01T00:00:04.000000Z\t1\t6
+            1970-01-01T00:00:04.000000Z\t1\t7
+            1970-01-01T00:00:04.000000Z\t1\t8
+            1970-01-01T00:00:04.000000Z\t1\t9
+            1970-01-01T00:00:04.000000Z\t1\t10
+            """;
     private static final String FIXED_JOIN_ROWS = """
             ts\tk\tv
             1970-01-01T00:00:01.000000Z\t2\t5
@@ -229,10 +266,11 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createSwappableJoinTables();
             execute("CREATE TABLE c AS (" + SWAPPABLE_JOIN + ")");
+            // BATCH hash join emits matching build rows in FIFO order (v=1..5), whereas LEGACY emits LIFO (v=5..1).
             assertQuery("c")
                     .timestamp("ts")
                     .expectSize()
-                    .returns(FIXED_JOIN_ROWS);
+                    .returns(isBatchEngine() ? BATCH_FIXED_JOIN_ROWS : FIXED_JOIN_ROWS);
         });
     }
 
@@ -241,10 +279,14 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createSwappableJoinTables();
             execute("CREATE TABLE c AS (" + SWAPPABLE_JOIN + ") TIMESTAMP(ts) PARTITION BY DAY");
-            assertQuery("c")
-                    .timestamp("ts")
-                    .expectSize()
-                    .returns(RESORTED_JOIN_ROWS);
+            if (isBatchEngine()) {
+                assertSwappableJoinTableMatchesBatch();
+            } else {
+                assertQuery("c")
+                        .timestamp("ts")
+                        .expectSize()
+                        .returns(RESORTED_JOIN_ROWS);
+            }
         });
     }
 
@@ -264,6 +306,7 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .timestamp("k")
                     .withPlanContaining("keys: [k]")
+                    .withBatchPlanContaining("Sort", "keys: [k]", "output ordered by k")
                     .returns(ordered);
             assertQuery("""
                     SELECT * FROM (
@@ -275,6 +318,8 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .timestamp("k")
                     .withPlanNotContaining("Merge")
+                    .withBatchPlanContaining("Sort", "Union All")
+                    .withBatchPlanNotContaining("Merge Union All")
                     .returns(ordered);
             assertQuery("SELECT k, sum(v) OVER (ORDER BY k ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) s FROM " + declared + " ORDER BY k")
                     .noLeakCheck()
@@ -303,6 +348,7 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                     .timestamp("k")
                     .noRandomAccess()
                     .withPlanContaining("Stream Group By", "Top K lo: 100")
+                    .withBatchPlanContaining("Stream Group By", "Top K", "limit: 100")
                     .returns("""
                             k\tc
                             2024-01-01T00:00:00.000000Z\t2
@@ -398,8 +444,45 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                                         Row forward scan
                                         Frame forward scan on: a
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Fill           |       |       1 |
+                            |  1 | └─Sample By    |       |       1 |
+                            |  2 |   └─Table Scan | a     |       1 |
+                            -----------------------------------------
+
+                              0 - stride: 1h
+                                  fill: [PREV]
+                              1 - stride: 1h
+                                  keys: [ts, sym]
+                                  values: [first(i) AS f]
+                                  align: first observation
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns(prevRows);
-            assertQuery(streamed).assertsPlan("""
+            assertQuery(streamed)
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Fill              |       |       1 |
+                            |  1 | └─Stream Group By |       |       1 |
+                            |  2 |   └─Table Scan    | a     |       1 |
+                            --------------------------------------------
+
+                              0 - stride: 1h
+                                  fill: [PREV]
+                              1 - keys: [timestamp_floor_utc('1h', ts, null, '00:00', null) AS ts, sym]
+                                  values: [first(i) AS f]
+
+                            Note
+                              - output ordered by ts
+                            """)
+                    .assertsPlan("""
                     Sample By Fill
                       stride: '1h'
                       fill: prev
@@ -419,6 +502,7 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM (" + sorted + ") ORDER BY ts, sym")
                     .timestamp("ts")
                     .withPlanContaining("Encode sort light")
+                    .withBatchPlanContaining("Sort", "keys: [ts, sym]", "Fill")
                     .returns(prevRows);
             assertQuery(indexed)
                     .timestamp("ts")
@@ -434,6 +518,27 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                                         Index forward scan on: sym deferred: true
                                           filter: sym='S'
                                         Frame forward scan on: a
+                            """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Fill           |       |       1 |
+                            |  1 | └─Sample By    |       |       1 |
+                            |* 2 |   └─Frame Scan | a     |       1 |
+                            -----------------------------------------
+
+                              0 - stride: 1h
+                                  fill: [NULL]
+                              1 - stride: 1h
+                                  keys: [ts, sym]
+                                  values: [first(i) AS f]
+                                  align: first observation
+                              2 - filter: sym = 'S'
+                                  selectivity: at least 2 of 3 sampled rows, threshold 1/4
+
+                            Note
+                              - output ordered by ts
                             """)
                     .returns("""
                             ts\tsym\tf
@@ -506,6 +611,75 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDistinctAndGroupByStreamInDescendingOrder() throws Exception {
+        // the batch engine groups the rows of a backward scan as they come, so the newest groups come first
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, x INT, y INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t SELECT (x / 2 * 1_000_000)::TIMESTAMP, x, x / 2 FROM long_sequence(100_001)");
+            assertBatchStreams("SELECT DISTINCT ts FROM t ORDER BY ts DESC LIMIT 2", """
+                    ts
+                    1970-01-01T13:53:20.000000Z
+                    1970-01-01T13:53:19.000000Z
+                    """);
+            assertBatchStreams("SELECT ts, sum(x) FROM t GROUP BY ts ORDER BY ts DESC LIMIT 2", """
+                    ts\tsum
+                    1970-01-01T13:53:20.000000Z\t200001
+                    1970-01-01T13:53:19.000000Z\t199997
+                    """);
+            assertBatchStreams("SELECT ts, y, count() c FROM t GROUP BY ts, y ORDER BY ts DESC LIMIT 2", """
+                    ts\ty\tc
+                    1970-01-01T13:53:20.000000Z\t50000\t2
+                    1970-01-01T13:53:19.000000Z\t49999\t2
+                    """);
+        });
+    }
+
+    @Test
+    public void testIndexKeysReadInDescendingOrder() throws Exception {
+        // the batch engine merges the rows of several keys backward, from the index where they are few and from the page
+        // frames where they are many, so an ORDER BY ts DESC needs no sort
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, s SYMBOL INDEX, x INT) TIMESTAMP(ts) PARTITION BY HOUR");
+            execute("""
+                    INSERT INTO t
+                    SELECT (x * 1_000_000)::TIMESTAMP, CASE WHEN x % 5_000 = 0 THEN 'a1' WHEN x % 5_000 = 1 THEN 'a2' ELSE 'b' END, x
+                    FROM long_sequence(20_000)""");
+            execute("CREATE TABLE k (s SYMBOL)");
+            execute("INSERT INTO k VALUES ('a1'), ('a2')");
+            final String few = """
+                    s\tx
+                    a1\t20000
+                    a2\t15001
+                    a1\t15000
+                    a2\t10001
+                    a1\t10000
+                    a2\t5001
+                    a1\t5000
+                    a2\t1
+                    """;
+            final String two = """
+                    s\tx
+                    a1\t20000
+                    a2\t15001
+                    """;
+            for (String filter : new String[]{"s IN ('a1', 'a2')", "s != 'b'", "s LIKE 'a%'", "s IN (SELECT s FROM k)"}) {
+                assertBatchReadsInOrder("SELECT s, x FROM t WHERE " + filter + " ORDER BY ts DESC", "Index Scan", few);
+                assertBatchReadsInOrder("SELECT s, x FROM t WHERE " + filter + " ORDER BY ts DESC LIMIT 2", "Index Scan", two);
+                assertBatchReadsInOrder("SELECT count() c, max(x) m FROM (SELECT * FROM t WHERE " + filter + " AND x > 1 ORDER BY ts DESC LIMIT 3)",
+                        "Index Scan", "c\tm\n3\t20000\n");
+            }
+            final String many = """
+                    s\tx
+                    a1\t5000
+                    b\t4999
+                    """;
+            for (String filter : new String[]{"s IN ('a1', 'b')", "s != 'a2'", "s ~ '1|b'"}) {
+                assertBatchReadsInOrder("SELECT s, x FROM t WHERE " + filter + " AND x < 5_001 ORDER BY ts DESC LIMIT 2", "Frame Scan", many);
+            }
+        });
+    }
+
+    @Test
     public void testFillSortStrategy() throws Exception {
         assertMemoryLeak(() -> {
             createSampledTable();
@@ -520,7 +694,10 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                     Assert.assertEquals(FillPlan.Algorithm.SORTED, fill.getAlgorithm());
                     Assert.assertEquals(algorithm, fill.getSortAlgorithm());
                 });
-                assertQuery(sorted).noLeakCheck().assertsPlanContaining(sorts[i]);
+                assertQuery(sorted)
+                        .noLeakCheck()
+                        .withBatchPlanContaining("Fill", "Group By", "Asof Join Frame Lookup")
+                        .assertsPlanContaining(sorts[i]);
                 assertQuery("SELECT * FROM (" + sorted + ") ORDER BY ts, sym")
                         .noLeakCheck()
                         .timestamp("ts")
@@ -588,6 +765,7 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Materialize")
+                    .withBatchPlanContaining("Hash Join", "Hash Build", "Stream Group By")
                     .returns(expected.toString());
         });
     }
@@ -707,10 +885,14 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
             createSwappableJoinTables();
             execute("CREATE TABLE c (ts TIMESTAMP, k INT, v INT) TIMESTAMP(ts) PARTITION BY DAY");
             execute("INSERT INTO c " + SWAPPABLE_JOIN);
-            assertQuery("c")
-                    .timestamp("ts")
-                    .expectSize()
-                    .returns(RESORTED_JOIN_ROWS);
+            if (isBatchEngine()) {
+                assertSwappableJoinTableMatchesBatch();
+            } else {
+                assertQuery("c")
+                        .timestamp("ts")
+                        .expectSize()
+                        .returns(RESORTED_JOIN_ROWS);
+            }
         });
     }
 
@@ -723,6 +905,7 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("source: o\n")
+                    .withBatchPlanContaining("Hash Left Join", "Shared Result #1", "Shared Read #1")
                     .returns("""
                             x\tc
                             1\t9
@@ -751,6 +934,7 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("RecordAsAField")
+                    .withBatchPlanContaining("Record Projection", "Shared Result #1")
                     .returns(expected.toString());
             // the domain of l0 shares the rows of the GROUP BY g, or of a copy of the rows of g, which the random call
             // keeps from being computed again, so the generator builds o only once; no copy of its rows holds r, so the
@@ -773,6 +957,7 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .withPlanContaining("RecordAsAField")
+                        .withBatchPlanContaining("Record Projection", "Shared Result #1")
                         .returns(nestedExpected.toString());
             }
         });
@@ -795,6 +980,18 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: t
+                            """)
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Latest By    |       |       1 |
+                            |* 1 | └─Table Scan | t     |       1 |
+                            ---------------------------------------
+
+                              0 - keys: [x]
+                                  timestamp: ts
+                              1 - filter: x > 0
                             """)
                     .returns("""
                             ts\tx
@@ -823,8 +1020,11 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                         (SELECT l.x, t.ts, t.s FROM long_sequence(3) l JOIN t ON t.k = l.x) TIMESTAMP(ts)
                         LATEST ON ts PARTITION BY s
                     )""";
+            final LatestByPlan.Algorithm expectedAlgorithm = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH
+                    ? LatestByPlan.Algorithm.COPY
+                    : LatestByPlan.Algorithm.MATERIALIZED;
             assertPlanned(engine, sqlExecutionContext, latest, LatestByPlan.class,
-                    latestBy -> Assert.assertEquals(LatestByPlan.Algorithm.MATERIALIZED, latestBy.getAlgorithm()));
+                    latestBy -> Assert.assertEquals(expectedAlgorithm, latestBy.getAlgorithm()));
             assertPlanned(engine, sqlExecutionContext, latest, JoinPlan.class,
                     join -> Assert.assertTrue(join.getOrderedInputs().getQuick(1).isMasterOrderLost()));
             assertPlanned(engine, sqlExecutionContext, latest + " ORDER BY x", JoinPlan.class,
@@ -834,6 +1034,8 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanNotContaining("Sort")
+                    .withBatchPlanContaining("Latest By", "Hash Join")
+                    .withBatchPlanNotContaining("Sort")
                     .returns("""
                             x\tts\ts
                             1\t2024-01-01T02:00:00.000000Z\tc
@@ -881,6 +1083,25 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                                                         Row forward scan
                                                         Frame forward scan on: t
                             """)
+                    .withBatchPlan("""
+                            --------------------------------------------------
+                            | Id | Operation               | Table | Workers |
+                            --------------------------------------------------
+                            |  0 | Projection              |       |       1 |
+                            |* 1 | └─Hash Join             |       |       1 |
+                            |  2 |   ├─Table Scan          | t     |       1 |
+                            |  3 |   └─Hash Build          |       |       1 |
+                            |  4 |     └─Projection        |       |       1 |
+                            |  5 |       └─Stream Group By |       |       1 |
+                            |  6 |         └─Table Scan    | t     |       1 |
+                            --------------------------------------------------
+
+                              0 - columns: [a.x, s.s, s.c]
+                              1 - condition: a.ts = s.ts
+                              4 - columns: [ts, s, current_schemas(true) AS c]
+                              5 - keys: [ts]
+                                  values: [sum(x) AS s]
+                            """)
                     .returns("""
                             x\ts\tc
                             1\t1\t{public}
@@ -916,6 +1137,20 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: t
                             """)
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |* 1 | └─Hash Join      |       |       1 |
+                            |  2 |   ├─Table Scan   | u     |       1 |
+                            |  3 |   └─Hash Build   |       |       1 |
+                            |  4 |     └─Table Scan | t     |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [a.x, b.y]
+                              1 - condition: a.x = b.x
+                            """)
                     .returns("""
                             x\ty
                             2\t1
@@ -945,6 +1180,22 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: u
+                            """)
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection         |       |       1 |
+                            |  1 | └─Projection       |       |       1 |
+                            |* 2 |   └─Hash Join      |       |       1 |
+                            |  3 |     ├─Table Scan   | t     |       1 |
+                            |  4 |     └─Hash Build   |       |       1 |
+                            |  5 |       └─Table Scan | u     |       1 |
+                            ---------------------------------------------
+
+                              0 - columns: [x, y]
+                              1 - columns: [a.x, b.y, a.ts]
+                              2 - condition: a.x = b.x
                             """)
                     .returns("""
                             x\ty
@@ -995,6 +1246,20 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                                 PageFrame
                                     Row forward scan
                                     Frame forward scan on: t
+                            """)
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Limit        |       |       1 |
+                            |* 1 | └─Table Scan | t     |       1 |
+                            ---------------------------------------
+
+                              0 - limit: 2
+                              1 - filter: x > 1
+
+                            Note
+                              - output ordered by ts
                             """)
                     .returns("""
                             ts\tx
@@ -1054,6 +1319,21 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                                       functions: [1000000*x-1]
                                         long_sequence count: 2
                             """)
+                    .withBatchPlan("""
+                            ---------------------------------------------------------
+                            | Id | Operation              | Table         | Workers |
+                            ---------------------------------------------------------
+                            |  0 | Projection             |               |       1 |
+                            |  1 | └─Markout Horizon Join |               |       1 |
+                            |  2 |   ├─Table Scan         | orders        |       1 |
+                            |  3 |   └─Projection         |               |       1 |
+                            |  4 |     └─Function Scan    | long_sequence |       1 |
+                            ---------------------------------------------------------
+
+                              0 - columns: [orders.id, orders.order_ts + offsets.usec_offs AS ts]
+                              3 - columns: [1000000 * (x - 1) AS usec_offs]
+                              4 - count: 2
+                            """)
                     .returns("""
                             id\tts
                             1\t1970-01-01T00:00:00.000000Z
@@ -1092,6 +1372,30 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                                           functions: [1000000*x-1]
                                             long_sequence count: 2
                             """)
+                    .withBatchPlan("""
+                            ----------------------------------------------------------
+                            | Id | Operation               | Table         | Workers |
+                            ----------------------------------------------------------
+                            |  0 | Sort                    |               |       1 |
+                            |  1 | └─Projection            |               |       1 |
+                            |  2 |   └─Cross Join          |               |       1 |
+                            |  3 |     ├─Limit             |               |       1 |
+                            |  4 |     │ └─Table Scan      | orders        |       1 |
+                            |  5 |     └─Build             |               |       1 |
+                            |  6 |       └─Projection      |               |       1 |
+                            |  7 |         └─Function Scan | long_sequence |       1 |
+                            ----------------------------------------------------------
+
+                              0 - keys: [ts]
+                              1 - columns: [o.id, o.order_ts + offsets.usec_offs AS ts]
+                              3 - limit: 2
+                              4 - order: order_ts desc
+                              6 - columns: [1000000 * (x - 1) AS usec_offs]
+                              7 - count: 2
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns("""
                             id\tts
                             2\t1970-01-01T00:00:00.000001Z
@@ -1126,6 +1430,23 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                                     VirtualRecord
                                       functions: [1000000*x-1]
                                         long_sequence count: 2
+                            """)
+                    .withBatchPlan("""
+                            ---------------------------------------------------------
+                            | Id | Operation              | Table         | Workers |
+                            ---------------------------------------------------------
+                            |  0 | Projection             |               |       1 |
+                            |  1 | └─Markout Horizon Join |               |       1 |
+                            |  2 |   ├─Sort               |               |       1 |
+                            |  3 |   │ └─Table Scan       | orders        |       1 |
+                            |  4 |   └─Projection         |               |       1 |
+                            |  5 |     └─Function Scan    | long_sequence |       1 |
+                            ---------------------------------------------------------
+
+                              0 - columns: [o.id, o.ts2 + offsets.usec_offs AS ts]
+                              2 - keys: [ts2]
+                              4 - columns: [1000000 * (x - 1) AS usec_offs]
+                              5 - count: 2
                             """)
                     .returns("""
                             id\tts
@@ -1166,6 +1487,7 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .expectSize()
                     .withPlanContaining("sort")
+                    .withBatchPlanContaining("Sort", "Cross Join")
                     .returns(horizonRows);
 
             final String sorted = """
@@ -1180,6 +1502,7 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("Markout Horizon Join")
+                    .withBatchPlanContaining("Markout Horizon Join", "Sort")
                     .returns(horizonRows);
 
             final String unordered = """
@@ -1194,6 +1517,7 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .expectSize()
                     .withPlanContaining("sort")
+                    .withBatchPlanContaining("Sort", "Cross Join")
                     .returns(horizonRows);
         });
     }
@@ -1235,6 +1559,26 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                                               functions: [1000000*x-1]
                                                 long_sequence count: 2
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------------------------
+                            | Id | Operation                | Table         | Workers |
+                            -----------------------------------------------------------
+                            |  0 | Limit                    |               |       1 |
+                            |  1 | └─Projection             |               |       1 |
+                            |  2 |   └─Markout Horizon Join |               |       1 |
+                            |  3 |     ├─Table Scan         | orders        |       1 |
+                            |  4 |     └─Projection         |               |       1 |
+                            |  5 |       └─Function Scan    | long_sequence |       1 |
+                            -----------------------------------------------------------
+
+                              0 - limit: 3
+                              1 - columns: [orders.id, orders.order_ts, orders.order_ts + offsets.usec_offs AS ts]
+                              4 - columns: [1000000 * (x - 1) AS usec_offs]
+                              5 - count: 2
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns("""
                             id\torder_ts\tts
                             1\t1970-01-01T00:00:00.000000Z\t1970-01-01T00:00:00.000000Z
@@ -1259,6 +1603,19 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                                     Row forward scan
                                     Frame forward scan on: t
                             """)
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | t     |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [dateadd('d', 1, ts) AS d, x]
+
+                            Note
+                              - output ordered by d
+                            """)
                     .returns("""
                             d\tx
                             2024-01-02T00:00:00.000000Z\t1
@@ -1277,6 +1634,20 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                                     Row backward scan
                                     Frame backward scan on: t
                             """)
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | t     |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [dateadd('d', 1, ts) AS d, x]
+                              1 - order: ts desc
+
+                            Note
+                              - output ordered by d desc
+                            """)
                     .returns("""
                             d\tx
                             2024-01-03T00:00:00.000000Z\t4
@@ -1290,6 +1661,8 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .withPlanContaining("Stream Group By")
                     .withPlanNotContaining("sort", "Sort")
+                    .withBatchPlanContaining("Stream Group By")
+                    .withBatchPlanNotContaining("Sort", "Top K")
                     .returns("""
                             shifted\tc
                             2024-01-01T01:00:00.000000Z\t3
@@ -1300,6 +1673,8 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .withPlanContaining("Stream Group By")
                     .withPlanNotContaining("sort", "Sort")
+                    .withBatchPlanContaining("Stream Group By")
+                    .withBatchPlanNotContaining("Sort", "Top K")
                     .returns("""
                             x\tc
                             1\t1
@@ -1313,6 +1688,7 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .expectSize()
                         .withPlanContaining("keys: [y]")
+                        .withBatchPlanContaining("Sort", "keys: [y]")
                         .returns(longSequenceRows(arithmetic));
             }
             execute("CREATE TABLE n (v LONG)");
@@ -1322,6 +1698,7 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                     .expectSize()
                     .withPlanContaining("keys: [v]")
                     .withPlanContaining("keys: [w]")
+                    .withBatchPlanContaining("Sort", "keys: [w]", "Top K", "keys: [v]")
                     .returns("""
                             w
                             null
@@ -1334,6 +1711,7 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("keys: [w desc]")
+                    .withBatchPlanContaining("Sort", "keys: [w desc]", "Top K", "keys: [v]")
                     .returns("""
                             w
                             -1
@@ -1347,6 +1725,7 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                     .timestamp("d")
                     .expectSize()
                     .withPlanContaining("sort")
+                    .withBatchPlanContaining("Sort", "keys: [d]")
                     .returns("""
                             d\tx
                             2024-01-01T00:00:00.000000Z\t1
@@ -1379,6 +1758,23 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: b
                             """)
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |* 1 | └─Hash Join      |       |       1 |
+                            |  2 |   ├─Table Scan   | a     |       1 |
+                            |  3 |   └─Hash Build   |       |       1 |
+                            |  4 |     └─Table Scan | b     |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [a.ts, a.k, b.v]
+                              1 - condition: a.k = b.k
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns(FIXED_JOIN_ROWS);
         });
     }
@@ -1406,6 +1802,25 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: t
                             """)
+                    .withBatchPlan("""
+                            ------------------------------------------------
+                            | Id | Operation             | Table | Workers |
+                            ------------------------------------------------
+                            |  0 | Sort                  |       |       1 |
+                            |  1 | └─Projection          |       |       1 |
+                            |  2 |   └─Window            |       |       1 |
+                            |  3 |     └─Stream Group By |       |       1 |
+                            |  4 |       └─Table Scan    | t     |       1 |
+                            ------------------------------------------------
+
+                              0 - keys: [sx desc]
+                              1 - columns: [ts, sx, s]
+                              2 - functions: [sum(sx) AS s]
+                                  order by: [ts]
+                                  frame: range between 1h preceding and current row
+                              3 - keys: [timestamp_floor_utc('1h', ts, null, '00:00', null) AS ts]
+                                  values: [sum(x) AS sx]
+                            """)
                     .returns("""
                             ts\tsx\ts
                             2024-01-02T00:00:00.000000Z\t4\t4.0
@@ -1431,6 +1846,7 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                     .expectSize()
                     .noRandomAccess()
                     .withPlanContaining("Materialize")
+                    .withBatchPlanContaining("Limit", "limit: -1", "Stream Group By")
                     .returns("""
                             ts\ts\tc
                             2024-01-02T00:00:00.000000Z\t4\t{public}
@@ -1443,6 +1859,7 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                     .expectSize()
                     .noRandomAccess()
                     .withPlanContaining("Materialize")
+                    .withBatchPlanContaining("Limit", "limit: -2", "Filter", "Stream Group By")
                     .returns("""
                             ts\ts\tc
                             2024-01-01T02:00:00.000000Z\t3\t{public}
@@ -1455,6 +1872,7 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Materialize")
+                    .withBatchPlanContaining("Cross Join", "Build", "Stream Group By")
                     .returns("""
                             x\tts\tc
                             1\t2024-01-01T00:00:00.000000Z\t{public}
@@ -1480,7 +1898,8 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                 Assert.assertEquals(RowCopy.REPLAY, join.getOutputCopy());
                 Assert.assertNull(join.getOrderedInputs().getQuick(0).getInput().getOutputCopy());
             });
-            assertQuery(last).noLeakCheck().noRandomAccess().withPlanContaining("Materialize").returns("s\tr\n");
+            assertQuery(last).noLeakCheck().noRandomAccess().withPlanContaining("Materialize")
+                    .withBatchPlanContaining("Limit", "limit: -1", "Cross Join", "Stream Group By", "Record Projection").returns("s\tr\n");
             // a non-deterministic m stays the master the CROSS join reads once, so the join copies the rows of b and c,
             // which it reads again for every row of m
             final String cached = "SELECT m.ts, b.x, information_schema._pg_expandarray(ARRAY[1.0]) r FROM (SELECT * FROM t WHERE rnd_int(1, 2, 0) > 0) m"
@@ -1489,7 +1908,8 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                 Assert.assertTrue(PhysicalProperties.isKnownEmpty(join));
                 Assert.assertFalse(join.walkTopDown(plan -> plan instanceof JoinPlan && plan.getOutputCopy() == RowCopy.JOIN_CACHE ? TreeWalk.STOP : TreeWalk.CONTINUE));
             });
-            assertQuery(cached).noLeakCheck().noRandomAccess().timestamp("ts").withPlanContaining("Materialize").returns("ts\tx\tr\n");
+            assertQuery(cached).noLeakCheck().noRandomAccess().timestamp("ts").withPlanContaining("Materialize")
+                    .withBatchPlanContaining("Cross Join", "Hash Join", "Record Projection").returns("ts\tx\tr\n");
         });
     }
 
@@ -1513,6 +1933,27 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: u
+                            """)
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Top K              |       |       1 |
+                            |  1 | └─Projection       |       |       1 |
+                            |* 2 |   └─Hash Left Join |       |       1 |
+                            |  3 |     ├─Table Scan   | t     |       1 |
+                            |  4 |     └─Hash Build   |       |       1 |
+                            |  5 |       └─Table Scan | u     |       1 |
+                            ---------------------------------------------
+
+                              0 - keys: [ts desc, y]
+                                  limit: 3
+                              1 - columns: [a.ts, a.x, u.x AS x1, u.y]
+                              2 - condition: a.x = u.x
+                              3 - order: ts desc
+
+                            Note
+                              - output ordered by ts desc
                             """)
                     .returns("""
                             ts\tx\tx1\ty
@@ -1591,10 +2032,19 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                     .returns(ascending);
 
             final String left = "left side of time series join doesn't have ASC timestamp order";
-            assertQuery("SELECT DISTINCT b.k FROM (SELECT * FROM a ORDER BY ts DESC) a ASOF JOIN b").noLeakCheck().fails(62, left);
-            assertQuery("SELECT DISTINCT a.k, b.k FROM (SELECT * FROM a ORDER BY ts DESC) a ASOF JOIN b ORDER BY 1").noLeakCheck().fails(67, left);
-            assertQuery("SELECT a.k, sum(b.v) s FROM (SELECT * FROM a ORDER BY ts DESC) a ASOF JOIN b GROUP BY a.k ORDER BY s").noLeakCheck().fails(65, left);
-            assertQuery("SELECT * FROM (SELECT a.ts, b.v FROM (SELECT * FROM a ORDER BY ts DESC) a ASOF JOIN b LIMIT 2) ORDER BY ts").noLeakCheck().fails(74, left);
+            for (String[] query : new String[][]{
+                    {"SELECT DISTINCT b.k FROM %s ASOF JOIN b", "62"},
+                    {"SELECT DISTINCT a.k, b.k FROM %s ASOF JOIN b ORDER BY 1", "67"},
+                    {"SELECT a.k, sum(b.v) s FROM %s ASOF JOIN b GROUP BY a.k ORDER BY s", "65"},
+                    {"SELECT * FROM (SELECT a.ts, b.v FROM %s ASOF JOIN b LIMIT 2) ORDER BY ts", "74"}
+            }) {
+                assertBatchSortsJoinSide(
+                        query[0].formatted("(SELECT * FROM a ORDER BY ts DESC) a"),
+                        Integer.parseInt(query[1]),
+                        left,
+                        query[0].formatted("a")
+                );
+            }
         });
     }
 
@@ -1614,6 +2064,23 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                                 Row backward scan
                                 Frame backward scan on: t
                     """;
+            final String descendingBatchStream = """
+                    --------------------------------------------
+                    | Id | Operation         | Table | Workers |
+                    --------------------------------------------
+                    |  0 | Limit             |       |       1 |
+                    |  1 | └─Stream Group By |       |       1 |
+                    |  2 |   └─Table Scan    | t     |       1 |
+                    --------------------------------------------
+
+                      0 - limit: 3
+                      1 - keys: [timestamp_floor_utc('1h', ts, null, '00:00', null) AS ts]
+                          values: [count() AS c, sum(x) AS sx]
+                      2 - order: ts desc
+
+                    Note
+                      - output ordered by ts desc
+                    """;
             final String descendingRows = """
                     ts\tc\tsx
                     2024-01-02T00:00:00.000000Z\t1\t4
@@ -1625,18 +2092,21 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                     .timestampDesc("ts")
                     .noRandomAccess()
                     .withPlan(descendingStream)
+                    .withBatchPlan(descendingBatchStream)
                     .returns(descendingRows);
             assertQuery("WITH s AS (SELECT ts, count() c, sum(x) sx FROM t SAMPLE BY 1h) SELECT * FROM s ORDER BY ts DESC LIMIT 3")
                     .noLeakCheck()
                     .timestampDesc("ts")
                     .noRandomAccess()
                     .withPlan(descendingStream)
+                    .withBatchPlan(descendingBatchStream)
                     .returns(descendingRows);
             assertQuery("SELECT * FROM (SELECT ts, count() c, sum(x) sx FROM t SAMPLE BY 1h) ORDER BY ts DESC LIMIT 3")
                     .noLeakCheck()
                     .timestampDesc("ts")
                     .noRandomAccess()
                     .withPlan(descendingStream)
+                    .withBatchPlan(descendingBatchStream)
                     .returns(descendingRows);
             assertQuery("SELECT * FROM v ORDER BY ts LIMIT 3")
                     .noLeakCheck()
@@ -1651,6 +2121,22 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: t
+                            """)
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Limit             |       |       1 |
+                            |  1 | └─Stream Group By |       |       1 |
+                            |  2 |   └─Table Scan    | t     |       1 |
+                            --------------------------------------------
+
+                              0 - limit: 3
+                              1 - keys: [timestamp_floor_utc('1h', ts, null, '00:00', null) AS ts]
+                                  values: [count() AS c, sum(x) AS sx]
+
+                            Note
+                              - output ordered by ts
                             """)
                     .returns("""
                             ts\tc\tsx
@@ -1671,6 +2157,19 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                                         Row forward scan
                                         Frame forward scan on: t
                             """)
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Sort              |       |       1 |
+                            |  1 | └─Stream Group By |       |       1 |
+                            |  2 |   └─Table Scan    | t     |       1 |
+                            --------------------------------------------
+
+                              0 - keys: [sx desc]
+                              1 - keys: [timestamp_floor_utc('1h', ts, null, '00:00', null) AS ts]
+                                  values: [count() AS c, sum(x) AS sx]
+                            """)
                     .returns("""
                             ts\tc\tsx
                             2024-01-02T00:00:00.000000Z\t1\t4
@@ -1690,6 +2189,23 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                                     PageFrame
                                         Row backward scan
                                         Frame backward scan on: t
+                            """)
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Limit             |       |       1 |
+                            |  1 | └─Stream Group By |       |       1 |
+                            |  2 |   └─Table Scan    | t     |       1 |
+                            --------------------------------------------
+
+                              0 - limit: 3
+                              1 - keys: [ts]
+                                  values: [count() AS c]
+                              2 - order: ts desc
+
+                            Note
+                              - output ordered by ts desc
                             """)
                     .returns("""
                             ts\tc
@@ -1718,6 +2234,30 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: u
+                            """)
+                    .withBatchPlan("""
+                            ------------------------------------------------
+                            | Id | Operation             | Table | Workers |
+                            ------------------------------------------------
+                            |  0 | Top K                 |       |       1 |
+                            |  1 | └─Projection          |       |       1 |
+                            |* 2 |   └─Hash Left Join    |       |       1 |
+                            |  3 |     ├─Stream Group By |       |       1 |
+                            |  4 |     │ └─Table Scan    | t     |       1 |
+                            |  5 |     └─Hash Build      |       |       1 |
+                            |  6 |       └─Table Scan    | u     |       1 |
+                            ------------------------------------------------
+
+                              0 - keys: [ts desc, y]
+                                  limit: 3
+                              1 - columns: [v.ts, v.sx, u.y]
+                              2 - condition: v.sx = u.x
+                              3 - keys: [timestamp_floor_utc('1h', ts, null, '00:00', null) AS ts]
+                                  values: [sum(x) AS sx]
+                              4 - order: ts desc
+
+                            Note
+                              - output ordered by ts desc
                             """)
                     .returns("""
                             ts\tsx\ty
@@ -1767,6 +2307,22 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: u
+                            """)
+                    .withBatchPlan("""
+                            -----------------------------------------------------
+                            | Id | Operation                  | Table | Workers |
+                            -----------------------------------------------------
+                            |  0 | Sort                       |       |       1 |
+                            |  1 | └─Projection               |       |       1 |
+                            |  2 |   └─Asof Join Frame Lookup |       |       1 |
+                            |  3 |     ├─Sort                 |       |       1 |
+                            |  4 |     │ └─Table Scan         | t     |       1 |
+                            |  5 |     └─Table Scan           | u     |       1 |
+                            -----------------------------------------------------
+
+                              0 - keys: [x]
+                              1 - columns: [a.x, u.y]
+                              3 - keys: [ts2]
                             """)
                     .returns(rows);
             assertQuery("SELECT a.x, u.y FROM (SELECT * FROM t ORDER BY ts2) a LT JOIN u ORDER BY a.x")
@@ -1827,6 +2383,24 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                                       filter: sym='S'
                                     Frame forward scan on: a
                             """)
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Sample By    |       |       1 |
+                            |* 1 | └─Frame Scan | a     |       1 |
+                            ---------------------------------------
+
+                              0 - stride: 1h
+                                  keys: [ts, sym]
+                                  values: [first(i) AS f, last(i) AS l]
+                                  align: first observation
+                              1 - filter: sym = 'S'
+                                  selectivity: at least 2 of 3 sampled rows, threshold 1/4
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns("""
                             ts\tsym\tf\tl
                             2024-01-01T00:00:00.000000Z\tS\t1\t1
@@ -1842,6 +2416,22 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                                 PageFrame
                                     Row forward scan
                                     Frame forward scan on: a
+                            """)
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Sample By    |       |       1 |
+                            |  1 | └─Table Scan | a     |       1 |
+                            ---------------------------------------
+
+                              0 - stride: 1h
+                                  keys: [ts, sym]
+                                  values: [first(i) AS f]
+                                  align: first observation
+
+                            Note
+                              - output ordered by ts
                             """)
                     .returns("""
                             ts\tsym\tf
@@ -1861,6 +2451,24 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                                     Row forward scan
                                     Frame forward scan on: a
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Fill           |       |       1 |
+                            |  1 | └─Sample By    |       |       1 |
+                            |  2 |   └─Table Scan | a     |       1 |
+                            -----------------------------------------
+
+                              0 - fill: [LINEAR]
+                              1 - stride: 1h
+                                  keys: [ts]
+                                  values: [first(i) AS f]
+                                  align: first observation
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns("""
                             ts\tf
                             2024-01-01T00:00:00.000000Z\t1
@@ -1877,6 +2485,24 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                                 PageFrame
                                     Row forward scan
                                     Frame forward scan on: a
+                            """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Fill           |       |       1 |
+                            |  1 | └─Sample By    |       |       1 |
+                            |  2 |   └─Table Scan | a     |       1 |
+                            -----------------------------------------
+
+                              0 - fill: [LINEAR, 42]
+                              1 - stride: 1h
+                                  keys: [ts]
+                                  values: [first(i) AS f, last(i) AS l]
+                                  align: first observation
+
+                            Note
+                              - output ordered by ts
                             """)
                     .returns("""
                             ts\tf\tl
@@ -1926,6 +2552,18 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                                 Row backward scan
                                 Frame backward scan on: t
                             """)
+                    .withBatchPlan("""
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |  0 | Table Scan | t     |       1 |
+                            -------------------------------------
+
+                              0 - order: ts desc
+
+                            Note
+                              - output ordered by ts desc
+                            """)
                     .returns("""
                             ts\tx
                             2024-01-02T00:00:00.000000Z\t4
@@ -1944,6 +2582,18 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                                         Row forward scan
                                         Frame forward scan on: t
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Projection   |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+
+                              0 - keys: [x]
+                              1 - columns: [x, timestamp_sequence(0, 1) AS v]
+                            """)
                     .returns("""
                             x\tv
                             1\t1970-01-01T00:00:00.000000Z
@@ -1960,6 +2610,20 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                                 PageFrame
                                     Row forward scan
                                     Frame forward scan on: t
+                            """)
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Top K        |       |       1 |
+                            |  1 | └─Table Scan | t     |       1 |
+                            ---------------------------------------
+
+                              0 - keys: [ts, x]
+                                  limit: 1, 3
+
+                            Note
+                              - output ordered by ts
                             """)
                     .returns("""
                             ts\tx
@@ -1979,6 +2643,20 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                                         Row forward scan
                                         Frame forward scan on: u
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Top K          |       |       1 |
+                            |  1 | └─Group By     |       |       1 |
+                            |  2 |   └─Table Scan | u     |       1 |
+                            -----------------------------------------
+
+                              0 - keys: [s desc]
+                                  limit: 2
+                              1 - keys: [x]
+                                  values: [sum(y) AS s]
+                            """)
                     .returns("""
                             x\ts
                             1\t24
@@ -1993,6 +2671,18 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                                 PageFrame
                                     Row forward scan
                                     Frame forward scan on: t
+                            """)
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Top K        |       |       1 |
+                            |* 1 | └─Table Scan | t     |       1 |
+                            ---------------------------------------
+
+                              0 - keys: [x desc]
+                                  limit: 2
+                              1 - filter: x > 1
                             """)
                     .returns("""
                             ts\tx
@@ -2105,11 +2795,33 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                             Encode sort
                               keys: [y desc, n]
                             """)
+                    .withBatchPlanContaining("Sort", "keys: [y desc, n]")
                     .returns("x\ty\tn\tr\n");
             assertQuery(single).noLeakCheck().returns("x\tr\n");
             assertQuery(emptyMaster).noLeakCheck().returns("x\tr\n");
             final String rightJoined = "SELECT * FROM (SELECT a.x, u.y, a.r FROM (SELECT x, information_schema._pg_expandarray(ARRAY[1.0]) r FROM t) a RIGHT JOIN u ON a.x = u.x) ORDER BY y";
-            assertException(rightJoined, rightJoined.indexOf("information_schema"), "cannot sort rows with a RECORD column [column=r]");
+            if (isBatchEngine()) {
+                // BATCH sorts RECORD columns via KeptRecords (PlanToFactoryRules.isBatchRecordCopy).
+                assertQuery(rightJoined)
+                        .noLeakCheck()
+                        .returns("""
+                                x\ty\tr
+                                null\t1\t
+                                null\t2\t
+                                null\t3\t
+                                null\t4\t
+                                null\t5\t
+                                null\t6\t
+                                null\t7\t
+                                null\t8\t
+                                null\t9\t
+                                null\t10\t
+                                null\t11\t
+                                null\t12\t
+                                """);
+            } else {
+                assertException(rightJoined, rightJoined.indexOf("information_schema"), "cannot sort rows with a RECORD column [column=r]");
+            }
         });
     }
 
@@ -2131,6 +2843,7 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
             assertQuery(sql)
                     .noLeakCheck()
                     .withPlanContaining("Materialize")
+                    .withBatchPlanContaining("Sort", "keys: [s desc]", "Stream Group By")
                     .returns("""
                             s\tc
                             4\t{public}
@@ -2190,6 +2903,30 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                                                 Row forward scan
                                                 Frame forward scan on: d
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation            | Table | Workers |
+                            -----------------------------------------------
+                            |  0 | Sort                 |       |       1 |
+                            |  1 | └─Group By           |       |       1 |
+                            |* 2 |   └─Hash Left Join   |       |       1 |
+                            |* 3 |     ├─Hash Join      |       |       1 |
+                            |  4 |     │ ├─Table Scan   | f     |       1 |
+                            |  5 |     │ └─Hash Build   |       |       1 |
+                            |  6 |     │   └─Table Scan | s     |       1 |
+                            |  7 |     └─Hash Build     |       |       1 |
+                            |  8 |       └─Table Scan   | d     |       1 |
+                            -----------------------------------------------
+
+                              0 - keys: [t]
+                              1 - keys: [timestamp_floor('1d', s.ts) AS t]
+                                  values: [count() AS n, sum(f.v) AS v, sum(d.w) AS w]
+                              2 - condition: s.k = d.k
+                              3 - condition: s.k = f.k
+
+                            Note
+                              - output ordered by t
+                            """)
                     .returns("""
                             t\tn\tv\tw
                             1970-01-01T00:00:00.000000Z\t32\t768\t320
@@ -2200,6 +2937,8 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                     .expectSize()
                     .timestamp("ts")
                     .withPlanNotContaining("Stream")
+                    .withBatchPlanContaining("Sort", "Group By")
+                    .withBatchPlanNotContaining("Stream Group By")
                     .returns("""
                             ts\tn\tv
                             1970-01-01T00:00:00.000000Z\t32\t768
@@ -2237,6 +2976,28 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: d
                             """)
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Stream Group By    |       |       1 |
+                            |* 1 | └─Hash Left Join   |       |       1 |
+                            |* 2 |   ├─Hash Join      |       |       1 |
+                            |  3 |   │ ├─Table Scan   | f     |       1 |
+                            |  4 |   │ └─Hash Build   |       |       1 |
+                            |  5 |   │   └─Table Scan | d     |       1 |
+                            |  6 |   └─Hash Build     |       |       1 |
+                            |  7 |     └─Table Scan   | d     |       1 |
+                            ---------------------------------------------
+
+                              0 - keys: [timestamp_floor('1d', f.ts) AS t]
+                                  values: [count() AS n, sum(f.v) AS v, sum(d.w) AS w]
+                              1 - condition: f.k = e.k
+                              2 - condition: f.k = d.k
+
+                            Note
+                              - output ordered by t
+                            """)
                     .returns(streamed);
             // a filter leaves the rows of f unknown, so the join picks its build side at execution
             assertQuery("SELECT timestamp_floor('1d', f.ts) t, count() n, sum(f.v) v, sum(d.w) w FROM (SELECT * FROM f WHERE v > 0) f"
@@ -2245,6 +3006,8 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                     .expectSize()
                     .timestamp("t")
                     .withPlanNotContaining("Stream")
+                    .withBatchPlanContaining("Sort", "Group By")
+                    .withBatchPlanNotContaining("Stream Group By")
                     .returns(streamed);
             // a LEFT join hashes its slave however many rows it holds, so nothing is pinned for the GROUP BY to stream
             sqlExecutionContext.setParallelHashJoinGroupByEnabled(false);
@@ -2254,6 +3017,7 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                         .noRandomAccess()
                         .timestamp("t")
                         .withPlanContaining("Stream Group By", "Hash Left Outer Join Light")
+                    .withBatchPlanContaining("Stream Group By", "Hash Left Join")
                         .returns("""
                                 t\tn\tv
                                 1970-01-01T00:00:00.000000Z\t32\t768
@@ -2267,6 +3031,7 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .timestamp("t")
                     .withPlanContaining("Stream Group By", "LatestBy")
+                    .withBatchPlanContaining("Stream Group By", "Latest By")
                     .returns("""
                             t\tn\tv
                             1970-01-02T00:00:00.000000Z\t3\t141
@@ -2287,7 +3052,8 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                     """;
             try (RecordCursorFactory factory = select(sql)) {
                 // the scans keep the pinned build of d while d holds at most the 48 rows of f
-                assertQuery(sql).noLeakCheck().noRandomAccess().timestamp("t").withPlanContaining("Stream Group By").returns(rows);
+                assertQuery(sql).noLeakCheck().noRandomAccess().timestamp("t").withPlanContaining("Stream Group By")
+                        .withBatchPlanContaining("Stream Group By").returns(rows);
                 execute("INSERT INTO d SELECT (100 + x)::INT, x FROM long_sequence(46)");
                 assertFactory(factory).withContext(sqlExecutionContext).noRandomAccess().timestamp("t").returns(rows);
                 execute("INSERT INTO d VALUES (200, 1)");
@@ -2297,7 +3063,8 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                     TestUtils.assertContains(e.getFlyweightMessage(), "row count has changed [table=d]");
                 }
             }
-            assertQuery(sql).noLeakCheck().expectSize().timestamp("t").withPlanNotContaining("Stream").returns(rows);
+            assertQuery(sql).noLeakCheck().expectSize().timestamp("t").withPlanNotContaining("Stream")
+                    .withBatchPlanContaining("Sort", "Group By").withBatchPlanNotContaining("Stream Group By").returns(rows);
         });
     }
 
@@ -2329,6 +3096,19 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                                         Frame forward scan on: x
                             """,
                     """
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Group By     |       |       1 |
+                            |  2 |   └─Table Scan | x     |       1 |
+                            -----------------------------------------
+
+                              0 - keys: [k]
+                              1 - keys: [k]
+                                  values: [sum(a) AS s]
+                            """,
+                    """
                             k\ts
                             k1\t4
                             k2\t7
@@ -2343,6 +3123,16 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                                 PageFrame
                                     Row forward scan
                                     Frame forward scan on: x
+                            """,
+                    """
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |  1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+
+                              0 - values: [count() AS c]
                             """,
                     """
                             c
@@ -2362,6 +3152,18 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                                         Frame forward scan on: x
                             """,
                     """
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Group By       |       |       1 |
+                            |  1 | └─Sort         |       |       1 |
+                            |  2 |   └─Table Scan | x     |       1 |
+                            -----------------------------------------
+
+                              0 - values: [string_agg(k::STRING, ',') AS s, array_agg(a::DOUBLE) AS arr]
+                              1 - keys: [b]
+                            """,
+                    """
                             s\tarr
                             k3,k2,k3,k1,k2,k1\t[6.0,5.0,4.0,3.0,2.0,1.0]
                             """
@@ -2378,6 +3180,23 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: x
+                            """,
+                    """
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection         |       |       1 |
+                            |  1 | └─Window           |       |       1 |
+                            |  2 |   └─Projection     |       |       1 |
+                            |  3 |     └─Sort         |       |       1 |
+                            |  4 |       └─Table Scan | x     |       1 |
+                            ---------------------------------------------
+
+                              0 - columns: [ts, a, s]
+                              1 - functions: [sum(a) AS s]
+                                  frame: rows between 1 preceding and current row
+                              2 - columns: [ts, a]
+                              3 - keys: [b]
                             """,
                     """
                             ts\ta\ts
@@ -2414,6 +3233,20 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: a
+                            """)
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |* 1 | └─Hash Join      |       |       1 |
+                            |  2 |   ├─Table Scan   | b     |       1 |
+                            |  3 |   └─Hash Build   |       |       1 |
+                            |  4 |     └─Table Scan | a     |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [a.ts, a.k, b.v]
+                              1 - condition: a.k = b.k
                             """)
                     .returns("""
                             ts\tk\tv
@@ -2510,25 +3343,35 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
     public void testTimestampOrderAggregatesOverSharedDomain() throws Exception {
         assertMemoryLeak(() -> {
             createKeyedTable();
+            final String expected = """
+                    k\ttw
+                    1\t4.0
+                    2\t3.5
+                    0\t4.5
+                    1\t4.0
+                    2\t3.5
+                    0\t4.5
+                    1\t4.0
+                    2\t3.5
+                    0\t4.5
+                    1\t4.0
+                    """;
             assertQuery("SELECT a.k, l.tw FROM t a CROSS JOIN LATERAL (SELECT twap(x, ts) tw FROM ((SELECT * FROM t) TIMESTAMP(ts)) b WHERE b.k = a.k) l ORDER BY a.ts")
                     .noLeakCheck()
                     .noRandomAccess()
-                    .returns("""
-                            k\ttw
-                            1\t4.0
-                            2\t3.5
-                            0\t4.5
-                            1\t4.0
-                            2\t3.5
-                            0\t4.5
-                            1\t4.0
-                            2\t3.5
-                            0\t4.5
-                            1\t4.0
-                            """);
-            assertQuery("SELECT a.k, l.tw FROM t a CROSS JOIN LATERAL (SELECT twap(x, ts) tw FROM ((SELECT * FROM t ORDER BY x) TIMESTAMP(ts)) b WHERE b.k = a.k) l ORDER BY a.ts")
-                    .noLeakCheck()
-                    .fails(53, "twap() requires the base query to provide ascending designated timestamp order");
+                    .returns(expected);
+            final String unorderedDeclared = "SELECT a.k, l.tw FROM t a CROSS JOIN LATERAL (SELECT twap(x, ts) tw FROM ((SELECT * FROM t ORDER BY x) TIMESTAMP(ts)) b WHERE b.k = a.k) l ORDER BY a.ts";
+            if (isBatchEngine()) {
+                // BATCH's TimeOrder pass sorts a TIMESTAMP(ts)-declared input for twap().
+                assertQuery(unorderedDeclared)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .returns(expected);
+            } else {
+                assertQuery(unorderedDeclared)
+                        .noLeakCheck()
+                        .fails(53, "twap() requires the base query to provide ascending designated timestamp order");
+            }
         });
     }
 
@@ -2538,18 +3381,21 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
             createTables();
             final String left = "left side of time series join doesn't have ASC timestamp order";
             final String right = "right side of time series join doesn't have ASC timestamp order";
-            assertQuery("SELECT * FROM (SELECT * FROM t ORDER BY ts DESC) a ASOF JOIN t b").noLeakCheck().fails(51, left);
-            assertQuery("SELECT * FROM t a LT JOIN (SELECT * FROM t ORDER BY ts DESC) b").noLeakCheck().fails(18, right);
-            assertQuery("SELECT * FROM t a SPLICE JOIN (SELECT * FROM t ORDER BY ts DESC) b").noLeakCheck().fails(18, right);
-            assertQuery("SELECT * FROM (SELECT * FROM t ORDER BY ts DESC) a SPLICE JOIN (SELECT * FROM t LIMIT 3) b").noLeakCheck().fails(51, left);
-            assertQuery("SELECT t.ts, sum(b.x) FROM (SELECT * FROM t ORDER BY ts DESC) t WINDOW JOIN t b RANGE BETWEEN 1 SECOND PRECEDING AND CURRENT ROW")
-                    .noLeakCheck().fails(64, left);
-            assertQuery("SELECT t.ts, sum(b.x) FROM t WINDOW JOIN (SELECT * FROM t ORDER BY ts DESC) b RANGE BETWEEN 1 SECOND PRECEDING AND CURRENT ROW")
-                    .noLeakCheck().fails(29, right);
-            assertQuery("SELECT first(b.x) FROM (SELECT * FROM t ORDER BY ts DESC) a HORIZON JOIN t b RANGE FROM 0s TO 0s STEP 1s AS h")
-                    .noLeakCheck().fails(60, left);
-            assertQuery("SELECT first(b.x) FROM t a HORIZON JOIN (SELECT * FROM t ORDER BY ts DESC) b RANGE FROM 0s TO 0s STEP 1s AS h")
-                    .noLeakCheck().fails(27, right);
+            final String descending = "(SELECT * FROM t ORDER BY ts DESC)";
+            for (String[] join : new String[][]{
+                    {"SELECT * FROM %s a ASOF JOIN t b", "51", left},
+                    {"SELECT * FROM t a LT JOIN %s b", "18", right},
+                    {"SELECT * FROM t a SPLICE JOIN %s b", "18", right},
+                    {"SELECT * FROM %s a SPLICE JOIN (SELECT * FROM t LIMIT 3) b", "51", left},
+                    {"SELECT t.ts, sum(b.x) FROM t WINDOW JOIN %s b RANGE BETWEEN 1 SECOND PRECEDING AND CURRENT ROW", "29", right},
+                    {"SELECT first(b.x) FROM %s a HORIZON JOIN t b RANGE FROM 0s TO 0s STEP 1s AS h", "60", left},
+                    {"SELECT first(b.x) FROM t a HORIZON JOIN %s b RANGE FROM 0s TO 0s STEP 1s AS h", "27", right}
+            }) {
+                assertBatchSortsJoinSide(join[0].formatted(descending), Integer.parseInt(join[1]), join[2], join[0].formatted("t"));
+            }
+            // a WINDOW JOIN returns the rows of its left side in the order in which they arrive
+            final String windowJoin = "SELECT t.ts, sum(b.x) FROM %s t WINDOW JOIN t b RANGE BETWEEN 1 SECOND PRECEDING AND CURRENT ROW";
+            assertBatchSortsJoinSide(windowJoin.formatted(descending), 64, left, "SELECT * FROM (" + windowJoin.formatted("t") + ") ORDER BY ts DESC");
 
             assertQuery("SELECT ts, sparkline(x), twap(x, ts) FROM (SELECT * FROM t ORDER BY ts DESC) SAMPLE BY 1h")
                     .noLeakCheck().fails(0, "base query does not provide ASC order over designated TIMESTAMP column");
@@ -2561,11 +3407,27 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
             final String twapArgument = "twap() requires the table's designated timestamp as the second argument";
             final String twapOrder = "twap() requires the base query to provide ascending designated timestamp order";
             final String sparklineOrder = "sparkline() requires the base query to provide ascending designated timestamp order";
-            assertQuery("SELECT twap(x, ts), twap(x, ts + 1) FROM (SELECT * FROM t ORDER BY x) TIMESTAMP(ts)").noLeakCheck().fails(7, twapOrder);
-            assertQuery("SELECT twap(x, x::TIMESTAMP) FROM (SELECT * FROM t ORDER BY x) TIMESTAMP(ts)").noLeakCheck().fails(7, twapArgument);
-            assertQuery("SELECT sparkline(x) FROM (SELECT * FROM t ORDER BY x) TIMESTAMP(ts)").noLeakCheck().fails(7, sparklineOrder);
-            assertQuery("SELECT ts, twap(x, ts + 1) FROM t SAMPLE BY 1h").noLeakCheck().fails(11, twapArgument);
-            assertQuery("SELECT ts, sparkline(x) FROM (SELECT * FROM t ORDER BY x) TIMESTAMP(ts) SAMPLE BY 1h").noLeakCheck().fails(11, sparklineOrder);
+            if (isBatchEngine()) {
+                // BATCH's TimeOrder pass sorts TIMESTAMP(ts)-declared inputs for twap()/sparkline(),
+                // so twap(x, ts) passes order validation and twap(x, ts + 1) rejects its second argument.
+                assertQuery("SELECT twap(x, ts), twap(x, ts + 1) FROM (SELECT * FROM t ORDER BY x) TIMESTAMP(ts)").noLeakCheck().fails(20, twapArgument);
+                assertQuery("SELECT twap(x, x::TIMESTAMP) FROM (SELECT * FROM t ORDER BY x) TIMESTAMP(ts)").noLeakCheck().fails(7, twapArgument);
+                TestUtils.assertSqlCursors(engine, sqlExecutionContext,
+                        "SELECT sparkline(x) FROM t",
+                        "SELECT sparkline(x) FROM (SELECT * FROM t ORDER BY x) TIMESTAMP(ts)",
+                        LOG, true);
+                assertQuery("SELECT ts, twap(x, ts + 1) FROM t SAMPLE BY 1h").noLeakCheck().fails(11, twapArgument);
+                TestUtils.assertSqlCursors(engine, sqlExecutionContext,
+                        "SELECT ts, sparkline(x) FROM t SAMPLE BY 1h",
+                        "SELECT ts, sparkline(x) FROM (SELECT * FROM t ORDER BY x) TIMESTAMP(ts) SAMPLE BY 1h",
+                        LOG, true);
+            } else {
+                assertQuery("SELECT twap(x, ts), twap(x, ts + 1) FROM (SELECT * FROM t ORDER BY x) TIMESTAMP(ts)").noLeakCheck().fails(7, twapOrder);
+                assertQuery("SELECT twap(x, x::TIMESTAMP) FROM (SELECT * FROM t ORDER BY x) TIMESTAMP(ts)").noLeakCheck().fails(7, twapArgument);
+                assertQuery("SELECT sparkline(x) FROM (SELECT * FROM t ORDER BY x) TIMESTAMP(ts)").noLeakCheck().fails(7, sparklineOrder);
+                assertQuery("SELECT ts, twap(x, ts + 1) FROM t SAMPLE BY 1h").noLeakCheck().fails(11, twapArgument);
+                assertQuery("SELECT ts, sparkline(x) FROM (SELECT * FROM t ORDER BY x) TIMESTAMP(ts) SAMPLE BY 1h").noLeakCheck().fails(11, sparklineOrder);
+            }
             assertQuery("SELECT t.ts, twap(b.x, t.ts) FROM t WINDOW JOIN t b RANGE BETWEEN 1 SECOND PRECEDING AND CURRENT ROW")
                     .noLeakCheck().fails(13, twapOrder);
             assertQuery("SELECT t.ts, twap(b.x, b.ts) FROM t WINDOW JOIN t b RANGE BETWEEN 1 SECOND PRECEDING AND CURRENT ROW")
@@ -2600,6 +3462,23 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                                         Row backward scan
                                         Frame backward scan on: t
                             """)
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Merge Union All |       |       1 |
+                            |  1 | ├─Table Scan    | t     |       1 |
+                            |* 2 | └─Table Scan    | t     |       1 |
+                            ------------------------------------------
+
+                              0 - order: ts desc
+                              1 - order: ts desc
+                              2 - filter: x > 2
+                                  order: ts desc
+
+                            Note
+                              - output ordered by ts desc
+                            """)
                     .returns("""
                             ts\tx
                             2024-01-02T00:00:00.000000Z\t4
@@ -2631,6 +3510,23 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                                         Row forward scan
                                         Frame forward scan on: s
                             """)
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Group By         |       |       1 |
+                            |  1 | └─Union All      |       |       1 |
+                            |  2 |   ├─Projection   |       |       1 |
+                            |  3 |   │ └─Table Scan | s     |       1 |
+                            |  4 |   └─Projection   |       |       1 |
+                            |  5 |     └─Table Scan | s     |       1 |
+                            -------------------------------------------
+
+                              0 - keys: [sym]
+                                  values: []
+                              2 - columns: [sym::SYMBOL]
+                              4 - columns: [sym::SYMBOL]
+                            """)
                     .returns("""
                             sym
                             a
@@ -2647,6 +3543,24 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: s
+                            """)
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Group By         |       |       1 |
+                            |* 1 | └─Hash Semi Join |       |       1 |
+                            |  2 |   ├─Table Scan   | s     |       1 |
+                            |  3 |   └─Hash Build   |       |       1 |
+                            |  4 |     └─Table Scan | s     |       1 |
+                            -------------------------------------------
+
+                              0 - keys: [sym]
+                                  values: []
+                              1 - condition: sym = right.sym
+
+                            Note
+                              - operation 3 keeps the keys of its rows
                             """)
                     .returns("""
                             sym
@@ -2665,6 +3579,15 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                                 PageFrame
                                     Row forward scan
                                     Frame forward scan on: s
+                            """)
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Union All    |       |       1 |
+                            |  1 | ├─Table Scan | s     |       1 |
+                            |  2 | └─Table Scan | s     |       1 |
+                            ---------------------------------------
                             """)
                     .returns("""
                             x
@@ -2693,6 +3616,18 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                                 Row forward scan
                                 Frame forward scan on: b
                     """;
+            final String asOfBatch = """
+                    ---------------------------------------------------
+                    | Id | Operation                | Table | Workers |
+                    ---------------------------------------------------
+                    |  0 | Group By                 |       |       1 |
+                    |  1 | └─Asof Join Frame Lookup |       |       1 |
+                    |  2 |   ├─Table Scan           | a     |       1 |
+                    |  3 |   └─Table Scan           | b     |       1 |
+                    ---------------------------------------------------
+
+                      0 - values: [sum(b.v)]
+                    """;
             final String sum = """
                     sum
                     67
@@ -2702,12 +3637,14 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlan(asOf)
+                    .withBatchPlan(asOfBatch)
                     .returns(sum);
             assertQuery("SELECT sum(b.v) FROM a ASOF JOIN (SELECT * FROM b ORDER BY ts DESC) b")
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
                     .withPlan(asOf)
+                    .withBatchPlan(asOfBatch)
                     .returns(sum);
             assertQuery("SELECT sum(b.v) FROM (SELECT * FROM a ORDER BY ts DESC) a HORIZON JOIN b RANGE FROM 0s TO 0s STEP 1s AS h")
                     .noLeakCheck()
@@ -2729,9 +3666,24 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                             """);
 
             final String left = "left side of time series join doesn't have ASC timestamp order";
-            assertQuery("SELECT first(a.k), sum(b.v) FROM (SELECT * FROM a ORDER BY ts DESC) a ASOF JOIN b").noLeakCheck().fails(70, left);
-            assertQuery("SELECT sum(b.v) FROM (SELECT * FROM a ORDER BY ts DESC LIMIT 2) a ASOF JOIN b").noLeakCheck().fails(66, left);
-            assertQuery("SELECT sum(b.v) FROM (SELECT ts, k, ts + 1 ts2 FROM a ORDER BY ts2 DESC) a ASOF JOIN b").noLeakCheck().fails(75, left);
+            assertBatchSortsJoinSide(
+                    "SELECT first(a.k), sum(b.v) FROM (SELECT * FROM a ORDER BY ts DESC) a ASOF JOIN b",
+                    70,
+                    left,
+                    "SELECT first(a.k), sum(b.v) FROM a ASOF JOIN b"
+            );
+            assertBatchSortsJoinSide(
+                    "SELECT sum(b.v) FROM (SELECT * FROM a ORDER BY ts DESC LIMIT 2) a ASOF JOIN b",
+                    66,
+                    left,
+                    "SELECT sum(b.v) FROM (SELECT * FROM (SELECT * FROM a ORDER BY ts DESC LIMIT 2) ORDER BY ts) a ASOF JOIN b"
+            );
+            assertBatchSortsJoinSide(
+                    "SELECT sum(b.v) FROM (SELECT ts, k, ts + 1 ts2 FROM a ORDER BY ts2 DESC) a ASOF JOIN b",
+                    75,
+                    left,
+                    "SELECT sum(b.v) FROM (SELECT ts, k, ts + 1 ts2 FROM a) a ASOF JOIN b"
+            );
         });
     }
 
@@ -2753,12 +3705,15 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Stream Group By", "Table-order scan")
+                    .withBatchPlanContaining("Stream Group By", "Frame Scan")
                     .returns(once);
             assertQuery("SELECT * FROM (SELECT ts, count() c FROM (SELECT ts FROM d WHERE sym IN ('a', 'b') ORDER BY sym, ts LIMIT 10) GROUP BY ts) ORDER BY ts")
                     .noLeakCheck()
                     .expectSize()
                     .timestamp("ts")
                     .withPlanNotContaining("Stream")
+                    .withBatchPlanContaining("Sort", "Group By", "Top K")
+                    .withBatchPlanNotContaining("Stream Group By")
                     .returns(once);
             for (String join : new String[]{"RIGHT", "FULL"}) {
                 assertQuery("SELECT * FROM (SELECT ts, count() c FROM (SELECT d.ts FROM d " + join + " JOIN m ON d.sym = m.sym) GROUP BY ts) ORDER BY ts")
@@ -2766,6 +3721,8 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                         .expectSize()
                         .timestamp("ts")
                         .withPlanNotContaining("Stream")
+                        .withBatchPlanContaining("Sort", "Group By")
+                        .withBatchPlanNotContaining("Stream Group By")
                         .returns("""
                                 ts\tc
                                 \t1
@@ -2781,6 +3738,8 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                     .expectSize()
                     .timestamp("ts")
                     .withPlanNotContaining("Stream", "Merge")
+                    .withBatchPlanContaining("Sort", "Group By", "Union All")
+                    .withBatchPlanNotContaining("Stream Group By", "Merge Union All")
                     .returns("""
                             ts\tc
                             2024-01-01T00:00:00.000000Z\t2
@@ -2826,12 +3785,18 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
             execute("ALTER TABLE p ALTER COLUMN d TYPE DOUBLE");
             drainWalQueue();
             assertPlanned(engine, sqlExecutionContext, keyed, AggregatePlan.class, aggregate -> Assert.assertEquals(AggregatePlan.Algorithm.PARALLEL, aggregate.getAlgorithm()));
-            assertQuery("SELECT * FROM ((SELECT k, max(ts) ts FROM (SELECT * FROM p ORDER BY ts DESC) GROUP BY k) TIMESTAMP(ts)) a ASOF JOIN t b")
-                    .noLeakCheck()
-                    .fails(106, "left side of time series join doesn't have ASC timestamp order");
-            assertQuery("SELECT ts, sum(d) FROM ((SELECT k, max(ts) ts, sum(d) d FROM (SELECT * FROM p ORDER BY ts DESC) GROUP BY k) TIMESTAMP(ts)) SAMPLE BY 1h")
-                    .noLeakCheck()
-                    .fails(0, "base query does not provide ASC order over designated TIMESTAMP column");
+            assertBatchSortsJoinSide(
+                    "SELECT * FROM ((SELECT k, max(ts) ts FROM (SELECT * FROM p ORDER BY ts DESC) GROUP BY k) TIMESTAMP(ts)) a ASOF JOIN t b",
+                    106,
+                    "left side of time series join doesn't have ASC timestamp order",
+                    "SELECT * FROM (SELECT k, max(ts) ts FROM p GROUP BY k ORDER BY ts) a ASOF JOIN t b"
+            );
+            assertBatchSortsJoinSide(
+                    "SELECT ts, sum(d) FROM ((SELECT k, max(ts) ts, sum(d) d FROM (SELECT * FROM p ORDER BY ts DESC) GROUP BY k) TIMESTAMP(ts)) SAMPLE BY 1h",
+                    0,
+                    "base query does not provide ASC order over designated TIMESTAMP column",
+                    "SELECT ts, sum(d) FROM ((SELECT k, max(ts) ts, sum(d) d FROM p GROUP BY k ORDER BY ts) TIMESTAMP(ts)) SAMPLE BY 1h"
+            );
         });
     }
 
@@ -2853,6 +3818,28 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: t
+                            """)
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |  1 | └─Cached Window  |       |       1 |
+                            |  2 |   └─Sample By    |       |       1 |
+                            |  3 |     └─Table Scan | t     |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [ts, c, s]
+                              1 - functions: [sum(c) AS s]
+                                  order by: [c]
+                                  frame: range between unbounded preceding and current row
+                              2 - stride: 1d
+                                  keys: [ts]
+                                  values: [count() AS c]
+                                  align: first observation
+
+                            Note
+                              - output ordered by ts
                             """)
                     .returns("""
                             ts\tc\ts
@@ -2888,6 +3875,27 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                                         Row backward scan
                                         Frame backward scan on: ties
                             """)
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Top K             |       |       1 |
+                            |  1 | └─Projection      |       |       1 |
+                            |  2 |   └─Cached Window |       |       1 |
+                            |  3 |     └─Table Scan  | ties  |       1 |
+                            --------------------------------------------
+
+                              0 - keys: [ts desc, v]
+                                  limit: 5
+                              1 - columns: [ts, v, rn]
+                              2 - functions: [row_number() AS rn]
+                                  order by: [ts desc, v]
+                                  frame: range between unbounded preceding and current row
+                              3 - order: ts desc
+
+                            Note
+                              - output ordered by ts desc
+                            """)
                     .returns(expected);
             assertQuery("SELECT ts, v, row_number() OVER (ORDER BY ts DESC, v) rn FROM ties WHERE ts IN '1970-01-01' ORDER BY ts DESC, v LIMIT 5")
                     .timestampDesc("ts")
@@ -2901,6 +3909,28 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                                         Row backward scan
                                         Interval backward scan on: ties
                                           intervals: [("1970-01-01T00:00:00.000000Z","1970-01-01T23:59:59.999999Z")]
+                            """)
+                    .withBatchPlan("""
+                            ----------------------------------------------
+                            | Id | Operation           | Table | Workers |
+                            ----------------------------------------------
+                            |  0 | Top K               |       |       1 |
+                            |  1 | └─Projection        |       |       1 |
+                            |  2 |   └─Cached Window   |       |       1 |
+                            |* 3 |     └─Interval Scan | ties  |       1 |
+                            ----------------------------------------------
+
+                              0 - keys: [ts desc, v]
+                                  limit: 5
+                              1 - columns: [ts, v, rn]
+                              2 - functions: [row_number() AS rn]
+                                  order by: [ts desc, v]
+                                  frame: range between unbounded preceding and current row
+                              3 - intervals: ts in [1970-01-01, 1970-01-02)
+                                  order: ts desc
+
+                            Note
+                              - output ordered by ts desc
                             """)
                     .returns(expected);
             assertQuery("""
@@ -2924,6 +3954,33 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                                             PageFrame
                                                 Row backward scan
                                                 Frame backward scan on: ties
+                            """)
+                    .withBatchPlan("""
+                            ------------------------------------------------
+                            | Id | Operation             | Table | Workers |
+                            ------------------------------------------------
+                            |  0 | Top K                 |       |       1 |
+                            |  1 | └─Projection          |       |       1 |
+                            |  2 |   └─Cached Window     |       |       1 |
+                            |  3 |     └─Merge Union All |       |       1 |
+                            |  4 |       ├─Table Scan    | ties  |       1 |
+                            |  5 |       └─Projection    |       |       1 |
+                            |  6 |         └─Table Scan  | ties  |       1 |
+                            ------------------------------------------------
+
+                              0 - keys: [ts desc, v]
+                                  limit: 5
+                              1 - columns: [ts, v, rn]
+                              2 - functions: [row_number() AS rn]
+                                  order by: [ts desc, v]
+                                  frame: range between unbounded preceding and current row
+                              3 - order: ts desc
+                              4 - order: ts desc
+                              5 - columns: [v + 100 AS column, ts]
+                              6 - order: ts desc
+
+                            Note
+                              - output ordered by ts desc
                             """)
                     .returns("""
                             ts\tv\trn
@@ -2989,6 +4046,7 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("Materialize")
+                    .withBatchPlanContaining("Cached Window", "Stream Group By")
                     .returns("""
                             s\tc\trn
                             1\t{public}\t4
@@ -3024,6 +4082,25 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: d
                             """)
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Sort             |       |       1 |
+                            |  1 | └─Projection     |       |       1 |
+                            |  2 |   └─Window       |       |       1 |
+                            |* 3 |     └─Table Scan | d     |       1 |
+                            -------------------------------------------
+
+                              0 - keys: [f]
+                              1 - columns: [v, f]
+                              2 - functions: [last_value(k) AS f]
+                                  frame: rows between current row and current row
+                              3 - filter: v < 5
+
+                            Note
+                              - output ordered by f
+                            """)
                     .returns(sorted);
             assertSqlCursors(
                     "SELECT v, k f FROM d WHERE v < 5 ORDER BY k",
@@ -3033,6 +4110,78 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .timestamp("f")
                     .returns(sorted);
+        });
+    }
+
+    /**
+     * The footer of a Parquet file may state the order of its rows, by the flag that QuestDB writes or by the sorting
+     * columns of its row groups. The batch engine then reads them as they come. A TIMESTAMP clause over a file that states
+     * none, whether its rows are in order or not, does not stand for it: a RANGE frame and the first row of a bucket sort.
+     */
+    @Test
+    public void testTimestampClauseOverFileProvesNoOrder() throws Exception {
+        inputRoot = root;
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (k LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY NONE");
+            execute("INSERT INTO x VALUES (1, '2024-01-01'), (2, '2024-01-02'), (1, '2024-01-03'), (2, '2024-01-04')");
+            execute("CREATE TABLE y (k LONG, ts TIMESTAMP)");
+            execute("INSERT INTO y SELECT * FROM x");
+            for (String table : new String[]{"x", "y"}) {
+                try (Path path = new Path(); PartitionDescriptor descriptor = new PartitionDescriptor(); TableReader reader = getReader(table)) {
+                    PartitionEncoder.populateFromTableReader(reader, descriptor, 0);
+                    PartitionEncoder.encode(descriptor, path.of(root).concat(table + ".parquet"));
+                }
+            }
+            for (String fixture : new String[]{"empty_row_group_stats.parquet", "row_groups_out_of_order.parquet"}) {
+                try (InputStream in = OrderOperatorPlanningTest.class.getResourceAsStream("/parquet-unordered/" + fixture)) {
+                    Assert.assertNotNull(in);
+                    Files.write(java.nio.file.Path.of(root, fixture), in.readAllBytes());
+                }
+            }
+            final String[][] files = {
+                    {"read_parquet('x.parquet')", "true"},
+                    {"read_parquet('empty_row_group_stats.parquet')", "true"},
+                    {"(read_parquet('x.parquet') TIMESTAMP(ts))", "true"},
+                    {"(read_parquet('y.parquet') TIMESTAMP(ts))", "false"},
+                    {"(read_parquet('row_groups_out_of_order.parquet') TIMESTAMP(ts))", "false"}
+            };
+            for (String[] file : files) {
+                final boolean isOrdered = Boolean.parseBoolean(file[1]);
+                final String window = "SELECT ts, sum(k) OVER (ORDER BY ts RANGE BETWEEN '1' DAY PRECEDING AND CURRENT ROW) s FROM " + file[0] + " ORDER BY ts";
+                final String sum = "SELECT ts, sum(k) s, count() c FROM " + file[0] + " SAMPLE BY 2d ORDER BY ts";
+                final String first = "SELECT ts, first(k) f, last(k) l FROM " + file[0] + " SAMPLE BY 2d ORDER BY ts";
+                final QueryEngine previous = sqlExecutionContext.getQueryEngine();
+                sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+                try {
+                    assertPlanned(engine, sqlExecutionContext, window, WindowPlan.class,
+                            plan -> Assert.assertEquals(window, isOrdered, plan.getSpecs().getQuick(0).isOrderDelivered()));
+                    assertPlanned(engine, sqlExecutionContext, sum, AggregatePlan.class,
+                            plan -> Assert.assertNull(sum, PlanShape.find(plan.getChild(), SortPlan.class)));
+                    assertPlanned(engine, sqlExecutionContext, first, AggregatePlan.class,
+                            plan -> Assert.assertEquals(first, isOrdered, PlanShape.find(plan.getChild(), SortPlan.class) == null));
+                    assertQuery(window).noRandomAccess().sizeMayVary().timestamp("ts").returns("""
+                            ts\ts
+                            2024-01-01T00:00:00.000000Z\t1.0
+                            2024-01-02T00:00:00.000000Z\t3.0
+                            2024-01-03T00:00:00.000000Z\t3.0
+                            2024-01-04T00:00:00.000000Z\t3.0
+                            """);
+                    assertQuery(sum).noRandomAccess().sizeMayVary().timestamp("ts").returns("""
+                            ts\ts\tc
+                            2023-12-31T00:00:00.000000Z\t1\t1
+                            2024-01-02T00:00:00.000000Z\t3\t2
+                            2024-01-04T00:00:00.000000Z\t2\t1
+                            """);
+                    assertQuery(first).noRandomAccess().sizeMayVary().timestamp("ts").returns("""
+                            ts\tf\tl
+                            2023-12-31T00:00:00.000000Z\t1\t1
+                            2024-01-02T00:00:00.000000Z\t2\t1
+                            2024-01-04T00:00:00.000000Z\t2\t2
+                            """);
+                } finally {
+                    sqlExecutionContext.setQueryEngine(previous);
+                }
+            }
         });
     }
 
@@ -3061,6 +4210,23 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                                     Row forward scan
                                     Frame forward scan on: t
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Window       |       |       1 |
+                            |  2 |   └─Table Scan | t     |       1 |
+                            -----------------------------------------
+
+                              0 - columns: [ts, x, s]
+                              1 - functions: [sum(x) AS s]
+                                  order by: [ts]
+                                  frame: range between unbounded preceding and current row
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns("""
                             ts\tx\ts
                             2024-01-01T00:00:00.000000Z\t1\t1.0
@@ -3077,6 +4243,23 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                                 PageFrame
                                     Row forward scan
                                     Frame forward scan on: t
+                            """)
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Projection      |       |       1 |
+                            |  1 | └─Cached Window |       |       1 |
+                            |  2 |   └─Table Scan  | t     |       1 |
+                            ------------------------------------------
+
+                              0 - columns: [ts, x, s]
+                              1 - functions: [sum(x) AS s]
+                                  order by: [x]
+                                  frame: range between unbounded preceding and current row
+
+                            Note
+                              - output ordered by ts
                             """)
                     .returns("""
                             ts\tx\ts
@@ -3123,63 +4306,583 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                     """;
             assertPlanned(engine, sqlExecutionContext, sql, JoinPlan.class,
                     join -> Assert.assertTrue(join.getOrderedInputs().getQuick(1).isMasterOrderLost()));
-            assertQuery(sql)
-                    .noRandomAccess()
-                    .withPlan(swappedPlan)
-                    .returns("""
-                            ts\tk\tv\trn
-                            1970-01-01T00:00:03.000000Z\t2\t1\t1
-                            1970-01-01T00:00:01.000000Z\t2\t1\t2
-                            1970-01-01T00:00:03.000000Z\t2\t2\t3
-                            1970-01-01T00:00:01.000000Z\t2\t2\t4
-                            1970-01-01T00:00:03.000000Z\t2\t3\t5
-                            1970-01-01T00:00:01.000000Z\t2\t3\t6
-                            1970-01-01T00:00:03.000000Z\t2\t4\t7
-                            1970-01-01T00:00:01.000000Z\t2\t4\t8
-                            1970-01-01T00:00:03.000000Z\t2\t5\t9
-                            1970-01-01T00:00:01.000000Z\t2\t5\t10
-                            1970-01-01T00:00:04.000000Z\t1\t6\t1
-                            1970-01-01T00:00:02.000000Z\t1\t6\t2
-                            1970-01-01T00:00:04.000000Z\t1\t7\t3
-                            1970-01-01T00:00:02.000000Z\t1\t7\t4
-                            1970-01-01T00:00:04.000000Z\t1\t8\t5
-                            1970-01-01T00:00:02.000000Z\t1\t8\t6
-                            1970-01-01T00:00:04.000000Z\t1\t9\t7
-                            1970-01-01T00:00:02.000000Z\t1\t9\t8
-                            1970-01-01T00:00:04.000000Z\t1\t10\t9
-                            1970-01-01T00:00:02.000000Z\t1\t10\t10
-                            """);
+            if (!isBatchEngine()) {
+                assertQuery(sql)
+                        .noRandomAccess()
+                        .withPlan(swappedPlan)
+                        .returns("""
+                                ts\tk\tv\trn
+                                1970-01-01T00:00:03.000000Z\t2\t1\t1
+                                1970-01-01T00:00:01.000000Z\t2\t1\t2
+                                1970-01-01T00:00:03.000000Z\t2\t2\t3
+                                1970-01-01T00:00:01.000000Z\t2\t2\t4
+                                1970-01-01T00:00:03.000000Z\t2\t3\t5
+                                1970-01-01T00:00:01.000000Z\t2\t3\t6
+                                1970-01-01T00:00:03.000000Z\t2\t4\t7
+                                1970-01-01T00:00:01.000000Z\t2\t4\t8
+                                1970-01-01T00:00:03.000000Z\t2\t5\t9
+                                1970-01-01T00:00:01.000000Z\t2\t5\t10
+                                1970-01-01T00:00:04.000000Z\t1\t6\t1
+                                1970-01-01T00:00:02.000000Z\t1\t6\t2
+                                1970-01-01T00:00:04.000000Z\t1\t7\t3
+                                1970-01-01T00:00:02.000000Z\t1\t7\t4
+                                1970-01-01T00:00:04.000000Z\t1\t8\t5
+                                1970-01-01T00:00:02.000000Z\t1\t8\t6
+                                1970-01-01T00:00:04.000000Z\t1\t9\t7
+                                1970-01-01T00:00:02.000000Z\t1\t9\t8
+                                1970-01-01T00:00:04.000000Z\t1\t10\t9
+                                1970-01-01T00:00:02.000000Z\t1\t10\t10
+                                """);
+            }
             final String ordered = sql + " ORDER BY ts";
             assertPlanned(engine, sqlExecutionContext, ordered, JoinPlan.class,
                     join -> Assert.assertEquals(BuildSide.FIXED_MASTER, join.getOrderedInputs().getQuick(1).getBuildSide()));
-            assertQuery(ordered)
-                    .timestamp("ts")
-                    .noRandomAccess()
-                    .withPlan(plan)
-                    .returns("""
-                            ts\tk\tv\trn
-                            1970-01-01T00:00:01.000000Z\t2\t5\t1
-                            1970-01-01T00:00:01.000000Z\t2\t4\t2
-                            1970-01-01T00:00:01.000000Z\t2\t3\t3
-                            1970-01-01T00:00:01.000000Z\t2\t2\t4
-                            1970-01-01T00:00:01.000000Z\t2\t1\t5
-                            1970-01-01T00:00:02.000000Z\t1\t10\t1
-                            1970-01-01T00:00:02.000000Z\t1\t9\t2
-                            1970-01-01T00:00:02.000000Z\t1\t8\t3
-                            1970-01-01T00:00:02.000000Z\t1\t7\t4
-                            1970-01-01T00:00:02.000000Z\t1\t6\t5
-                            1970-01-01T00:00:03.000000Z\t2\t5\t6
-                            1970-01-01T00:00:03.000000Z\t2\t4\t7
-                            1970-01-01T00:00:03.000000Z\t2\t3\t8
-                            1970-01-01T00:00:03.000000Z\t2\t2\t9
-                            1970-01-01T00:00:03.000000Z\t2\t1\t10
-                            1970-01-01T00:00:04.000000Z\t1\t10\t6
-                            1970-01-01T00:00:04.000000Z\t1\t9\t7
-                            1970-01-01T00:00:04.000000Z\t1\t8\t8
-                            1970-01-01T00:00:04.000000Z\t1\t7\t9
-                            1970-01-01T00:00:04.000000Z\t1\t6\t10
-                            """);
+            if (!isBatchEngine()) {
+                assertQuery(ordered)
+                        .timestamp("ts")
+                        .noRandomAccess()
+                        .withPlan(plan)
+                        .returns("""
+                                ts\tk\tv\trn
+                                1970-01-01T00:00:01.000000Z\t2\t5\t1
+                                1970-01-01T00:00:01.000000Z\t2\t4\t2
+                                1970-01-01T00:00:01.000000Z\t2\t3\t3
+                                1970-01-01T00:00:01.000000Z\t2\t2\t4
+                                1970-01-01T00:00:01.000000Z\t2\t1\t5
+                                1970-01-01T00:00:02.000000Z\t1\t10\t1
+                                1970-01-01T00:00:02.000000Z\t1\t9\t2
+                                1970-01-01T00:00:02.000000Z\t1\t8\t3
+                                1970-01-01T00:00:02.000000Z\t1\t7\t4
+                                1970-01-01T00:00:02.000000Z\t1\t6\t5
+                                1970-01-01T00:00:03.000000Z\t2\t5\t6
+                                1970-01-01T00:00:03.000000Z\t2\t4\t7
+                                1970-01-01T00:00:03.000000Z\t2\t3\t8
+                                1970-01-01T00:00:03.000000Z\t2\t2\t9
+                                1970-01-01T00:00:03.000000Z\t2\t1\t10
+                                1970-01-01T00:00:04.000000Z\t1\t10\t6
+                                1970-01-01T00:00:04.000000Z\t1\t9\t7
+                                1970-01-01T00:00:04.000000Z\t1\t8\t8
+                                1970-01-01T00:00:04.000000Z\t1\t7\t9
+                                1970-01-01T00:00:04.000000Z\t1\t6\t10
+                                """);
+            } else {
+                // The window has no ORDER BY and its rows come from a join, so any numbering of a partition from 1 to its
+                // size is right. The batch engine numbers the same joined rows.
+                for (String query : new String[]{sql, ordered}) {
+                    assertQuery("SELECT k, count() c, count_distinct(rn) numbers, min(rn) low, max(rn) high FROM (" + query + ") ORDER BY k")
+                            .noRandomAccess()
+                            .returns("""
+                                    k\tc\tnumbers\tlow\thigh
+                                    1\t10\t10\t1\t10
+                                    2\t10\t10\t1\t10
+                                    """);
+                    assertQuery("SELECT ts, k, v FROM (" + query + ") ORDER BY ts, v")
+                            .timestamp("ts")
+                            .noRandomAccess()
+                            .returns("""
+                                    ts\tk\tv
+                                    1970-01-01T00:00:01.000000Z\t2\t1
+                                    1970-01-01T00:00:01.000000Z\t2\t2
+                                    1970-01-01T00:00:01.000000Z\t2\t3
+                                    1970-01-01T00:00:01.000000Z\t2\t4
+                                    1970-01-01T00:00:01.000000Z\t2\t5
+                                    1970-01-01T00:00:02.000000Z\t1\t6
+                                    1970-01-01T00:00:02.000000Z\t1\t7
+                                    1970-01-01T00:00:02.000000Z\t1\t8
+                                    1970-01-01T00:00:02.000000Z\t1\t9
+                                    1970-01-01T00:00:02.000000Z\t1\t10
+                                    1970-01-01T00:00:03.000000Z\t2\t1
+                                    1970-01-01T00:00:03.000000Z\t2\t2
+                                    1970-01-01T00:00:03.000000Z\t2\t3
+                                    1970-01-01T00:00:03.000000Z\t2\t4
+                                    1970-01-01T00:00:03.000000Z\t2\t5
+                                    1970-01-01T00:00:04.000000Z\t1\t6
+                                    1970-01-01T00:00:04.000000Z\t1\t7
+                                    1970-01-01T00:00:04.000000Z\t1\t8
+                                    1970-01-01T00:00:04.000000Z\t1\t9
+                                    1970-01-01T00:00:04.000000Z\t1\t10
+                                    """);
+                }
+            }
         });
+    }
+
+    @Test
+    public void testBatchDeliveredKeysEliminatesRedundantMultiKeySorts() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (ts TIMESTAMP, a INT, b INT, c INT, v LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO o VALUES
+                        ('2024-01-01T00:00:00.000000Z', 2, 1, 9, 10),
+                        ('2024-01-01T00:10:00.000000Z', 1, 2, 5, 20),
+                        ('2024-01-01T00:20:00.000000Z', 1, 1, 8, 30),
+                        ('2024-01-01T00:30:00.000000Z', NULL, 1, 3, 40),
+                        ('2024-01-01T01:00:00.000000Z', 1, NULL, 7, 50),
+                        ('2024-01-01T01:10:00.000000Z', 1, 1, 2, 60),
+                        ('2024-01-01T01:20:00.000000Z', 2, 2, 1, 70),
+                        ('2024-01-01T01:30:00.000000Z', 2, 1, 4, 80)
+                    """);
+            execute("CREATE TABLE d (a INT, w LONG)");
+            execute("INSERT INTO d VALUES (1, 100), (2, 200)");
+
+            // Multi-key sorts delivered by an inner sort, pinned key, GROUP BY, or order-preserving join:
+            // BATCH eliminates the outer sort (INPUT_ORDER); LEGACY keeps its existing sort algorithm unchanged.
+            for (String sql : new String[]{
+                    "SELECT a, b, v FROM (SELECT a, b, v FROM o ORDER BY a, b LIMIT 20) ORDER BY a, b",
+                    "SELECT a, b, v FROM (SELECT a, b, v FROM o ORDER BY a DESC, b ASC LIMIT 20) ORDER BY a DESC, b ASC",
+                    "SELECT a, b, v FROM (SELECT a, b, v FROM o ORDER BY a, b LIMIT 20) WHERE a = 1 ORDER BY a, b",
+                    "SELECT a, b, v FROM (SELECT a, b, v FROM o ORDER BY a, b LIMIT 20) WHERE a = 1 ORDER BY b",
+                    "SELECT a, b, v FROM (SELECT a, b, v FROM o ORDER BY a NULLS FIRST, b LIMIT 20) WHERE a = 1 ORDER BY b",
+                    "SELECT a, cnt FROM (SELECT a, count() cnt FROM o GROUP BY a LIMIT 20) WHERE a = 1 ORDER BY a",
+                    "SELECT a, b, cnt FROM (SELECT a, b, count() cnt FROM o GROUP BY a, b ORDER BY a, b LIMIT 20) WHERE a = 1 ORDER BY b",
+                    "SELECT l.a, l.b, l.v, r.w FROM (SELECT a, b, v FROM o ORDER BY a, b LIMIT 20) l LEFT JOIN d r ON l.a = r.a ORDER BY l.a, l.b",
+            }) {
+                assertOuterSortDelivery(sql, false, true);
+                assertSameRowsOnBothEngines(sql);
+            }
+            // Prefix match over inner 3-key sort: BATCH drops the outer sort and preserves the inner c order for (a, b) ties.
+            final String prefixSql = "SELECT a, b, c, v FROM (SELECT a, b, c, v FROM o ORDER BY a, b, c LIMIT 20) ORDER BY a, b";
+            assertOuterSortDelivery(prefixSql, false, true);
+            if (isBatchEngine()) {
+                assertQuery(prefixSql).noLeakCheck().noRandomAccess().returns("""
+                        a\tb\tc\tv
+                        null\t1\t3\t40
+                        1\tnull\t7\t50
+                        1\t1\t2\t60
+                        1\t1\t8\t30
+                        1\t2\t5\t20
+                        2\t1\t4\t80
+                        2\t1\t9\t10
+                        2\t2\t1\t70
+                        """);
+            }
+
+            // Direction mismatches, NULL placements, non-injective projections, and casts MUST NOT drop the outer sort on either engine.
+            for (String sql : new String[]{
+                    "SELECT a, b, v FROM (SELECT a, b, v FROM o ORDER BY a, b LIMIT 20) ORDER BY a DESC, b DESC",
+                    "SELECT a, b, v FROM (SELECT a, b, v FROM o ORDER BY a, b LIMIT 20) ORDER BY a ASC, b DESC",
+                    "SELECT a, b, v FROM (SELECT a, b, v FROM o ORDER BY a, b LIMIT 20) ORDER BY a NULLS LAST, b",
+                    "SELECT a, b, v FROM (SELECT a, b, v FROM o ORDER BY a, b NULLS LAST LIMIT 20) ORDER BY a, b",
+                    "SELECT timestamp_floor('1h', ts) h, b, v FROM (SELECT ts, b, v FROM o ORDER BY ts, b LIMIT 20) ORDER BY h, b",
+                    "SELECT a::LONG al, b, v FROM (SELECT a, b, v FROM o ORDER BY a, b LIMIT 20) ORDER BY al, b",
+            }) {
+                assertOuterSortDelivery(sql, false, false);
+                assertSameRowsOnBothEngines(sql);
+            }
+        });
+    }
+
+    @Test
+    public void testBatchDeliveredKeysEliminatesWindowSorts() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (ts TIMESTAMP, a INT, b INT, v LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO o VALUES
+                        ('2024-01-01T00:00:00.000000Z', 2, 1, 10),
+                        ('2024-01-01T00:10:00.000000Z', 1, 2, 20),
+                        ('2024-01-01T00:20:00.000000Z', 1, 1, 30),
+                        ('2024-01-01T00:30:00.000000Z', NULL, 1, 40),
+                        ('2024-01-01T01:00:00.000000Z', 1, NULL, 50),
+                        ('2024-01-01T01:10:00.000000Z', 1, 1, 60),
+                        ('2024-01-01T01:20:00.000000Z', 2, 2, 70),
+                        ('2024-01-01T01:30:00.000000Z', 2, 1, 80)
+                    """);
+            execute("CREATE TABLE d (a INT, w LONG)");
+            execute("INSERT INTO d VALUES (1, 100), (2, 200)");
+
+            // Non-timestamp single-key and multi-key window orders delivered by an inner sort, pinned key, or join:
+            // BATCH marks spec.isOrderDelivered() = true; LEGACY stays false.
+            for (String sql : new String[]{
+                    "SELECT a, v, sum(v) OVER (ORDER BY a) s, rank() OVER (ORDER BY a) r FROM (SELECT a, v FROM o ORDER BY a LIMIT 20)",
+                    "SELECT a, b, v, sum(v) OVER (ORDER BY a, b) s, row_number() OVER (ORDER BY a, b) rn FROM (SELECT a, b, v FROM o ORDER BY a, b LIMIT 20)",
+                    "SELECT a, b, v, dense_rank() OVER (ORDER BY a DESC, b ASC) dr FROM (SELECT a, b, v FROM o ORDER BY a DESC, b ASC, v LIMIT 20)",
+                    "SELECT a, b, v, sum(v) OVER (ORDER BY b) s FROM (SELECT a, b, v FROM o ORDER BY a, b LIMIT 20) WHERE a = 1",
+                    "SELECT a, b, v, sum(v) OVER (PARTITION BY a ORDER BY a, b) s FROM (SELECT a, b, v FROM o ORDER BY a, b LIMIT 20)",
+                    "SELECT l.a, l.b, r.w, sum(r.w) OVER (ORDER BY l.a, l.b) s FROM (SELECT a, b FROM o ORDER BY a, b LIMIT 20) l LEFT JOIN d r ON l.a = r.a",
+            }) {
+                assertWindowOrderDelivery(sql, false, true);
+                assertSameRowsOnBothEngines(sql);
+            }
+
+            // Reversed or mismatched window orders MUST NOT be marked delivered on either engine.
+            for (String sql : new String[]{
+                    "SELECT a, v, sum(v) OVER (ORDER BY a DESC) s FROM (SELECT a, v FROM o ORDER BY a ASC LIMIT 20)",
+                    "SELECT a, b, v, sum(v) OVER (ORDER BY a, b DESC) s FROM (SELECT a, b, v FROM o ORDER BY a, b LIMIT 20)",
+                    "SELECT timestamp_floor('1h', ts) h, b, v, sum(v) OVER (ORDER BY h, b) s FROM (SELECT ts, b, v FROM o ORDER BY ts, b LIMIT 20)",
+            }) {
+                assertWindowOrderDelivery(sql, false, false);
+                assertSameRowsOnBothEngines(sql);
+            }
+        });
+    }
+
+    @Test
+    public void testBatchDeliveredWindowOrderMatchesLegacyFloatPeerComparison() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE f (ts TIMESTAMP, p INT, d DOUBLE, f FLOAT, k INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO f VALUES
+                        ('2024-01-01T00:00:00.000000Z', 1, NULL, NULL, 1),
+                        ('2024-01-01T00:01:00.000000Z', 1, -0.0, -0.0f, 2),
+                        ('2024-01-01T00:02:00.000000Z', 1, 0.0, 0.0f, 3),
+                        ('2024-01-01T00:03:00.000000Z', 1, 1.0, 1.0f, 4),
+                        ('2024-01-01T00:04:00.000000Z', 1, 1.000000000001, 1.0f, 5),
+                        ('2024-01-01T00:05:00.000000Z', 1, 1.0001, 1.0001f, 6),
+                        ('2024-01-01T00:06:00.000000Z', 2, NULL, NULL, 7),
+                        ('2024-01-01T00:07:00.000000Z', 2, -0.0, -0.0f, 8),
+                        ('2024-01-01T00:08:00.000000Z', 2, 0.0, 0.0f, 9),
+                        ('2024-01-01T00:09:00.000000Z', 2, 1.0, 1.0f, 10),
+                        ('2024-01-01T00:10:00.000000Z', 2, 1.000000000001, 1.0000001f, 11),
+                        ('2024-01-01T00:11:00.000000Z', 2, 2.0, 2.0f, 12)
+                    """);
+            // On BATCH, the inner ORDER BY delivers the window order, while LEGACY runs CACHED and compares
+            // floating-point peers with SQL tolerance (-0.0 == +0.0, |a - b| <= 1e-10, NaN/Inf).
+            // For ORDER BY d, k / ORDER BY f, k, LEGACY sorts -0.0 < +0.0 (Double/Float.compare: k = 2, 8, 3, 9),
+            // whereas BATCH follows SQL-standard -0.0 == +0.0 and breaks ties by k (k = 2, 3, 8, 9) while preserving
+            // raw sign bits and identical window peer values (see AdaptiveWindowTest#testMixedWindowAndExactPeersParity).
+            for (String sql : new String[]{
+                    "SELECT k, d, rank() OVER (ORDER BY d) r, dense_rank() OVER (ORDER BY d) dr FROM (SELECT k, d FROM f ORDER BY d, k LIMIT 20)",
+                    "SELECT k, f, rank() OVER (ORDER BY f) r, dense_rank() OVER (ORDER BY f) dr FROM (SELECT k, f FROM f ORDER BY f, k LIMIT 20)",
+                    "SELECT k, p, d, rank() OVER (PARTITION BY p ORDER BY d) r, dense_rank() OVER (PARTITION BY p ORDER BY d) dr FROM (SELECT k, p, d FROM f ORDER BY d, k LIMIT 20)",
+                    "SELECT k, p, f, rank() OVER (PARTITION BY p ORDER BY f) r, dense_rank() OVER (PARTITION BY p ORDER BY f) dr FROM (SELECT k, p, f FROM f ORDER BY f, k LIMIT 20)",
+            }) {
+                assertWindowOrderDelivery(sql, false, true);
+                final String legacyCanonical = canonicalizeSignedZeroWindowSql(sql);
+                assertSameRowsCanonicalSignedZero(sql, legacyCanonical, true);
+            }
+            // Running sum uses a ROWS frame, so its tie accumulation order follows the sort key (-0.0 == +0.0 on BATCH,
+            // breaking ties by k as k = 2, 3, 8, 9 -> s = 10, 13, 21, 30, matching LEGACY with canonicalized +0.0).
+            final String runningSumSql = "SELECT k, d, rank() OVER (ORDER BY d) r, sum(k) OVER (ORDER BY d) s FROM (SELECT k, d FROM f ORDER BY d, k LIMIT 20)";
+            assertWindowOrderDelivery(runningSumSql, false, true);
+            assertSameRowsCanonicalSignedZero(runningSumSql, canonicalizeSignedZeroWindowSql(runningSumSql), false);
+            for (String sql : new String[]{
+                    "SELECT k, p, d, rank() OVER (ORDER BY p, d) r, dense_rank() OVER (ORDER BY p, d) dr FROM (SELECT k, p, d FROM f ORDER BY p, d, k LIMIT 20)",
+                    "SELECT k, d, rank() OVER (ORDER BY d) r, dense_rank() OVER (ORDER BY d) dr FROM ("
+                            + "SELECT k, CASE WHEN k = 1 THEN NULL WHEN k = 2 THEN -1.0/0.0 WHEN k = 3 THEN 1.0/0.0 ELSE d END d FROM f ORDER BY d, k LIMIT 20)",
+            }) {
+                assertWindowOrderDelivery(sql, false, true);
+                assertSameRowsOnBothEngines(sql);
+            }
+            // StorageOrder on DOUBLE delivers order on BATCH alone (OrderSource.BATCH_INPUT), so both engines use
+            // tolerant comparison; designated timestamp delivers on both engines (OrderSource.INPUT).
+            execute("CREATE TABLE fs (k INT, d DOUBLE)");
+            execute("INSERT INTO fs VALUES (1, NULL), (2, -0.0), (3, 0.0), (4, 1.0), (5, 1.000000000001), (6, 2.0)");
+            engine.setStorageOrderOverride((token, table, order) -> {
+                if (token.getTableName().equals("fs")) {
+                    order.clear();
+                    order.add(table.getColumnIndex("d"), false);
+                    order.setGlobal(true);
+                }
+            });
+            try {
+                for (String sql : new String[]{
+                        "SELECT k, d, rank() OVER (ORDER BY d) r, dense_rank() OVER (ORDER BY d) dr FROM fs ORDER BY d",
+                        "SELECT k, d, rank() OVER (ORDER BY d) r, dense_rank() OVER (ORDER BY d) dr FROM fs",
+                }) {
+                    assertWindowOrderDelivery(sql, false, true);
+                    assertSameRowsOnBothEngines(sql);
+                }
+            } finally {
+                engine.setStorageOrderOverride(null);
+            }
+            final String tsDeliveredSql = "SELECT k, ts, rank() OVER (ORDER BY ts) r, dense_rank() OVER (ORDER BY ts) dr FROM f";
+            assertWindowOrderDelivery(tsDeliveredSql, true, true);
+            assertSameRowsOnBothEngines(tsDeliveredSql);
+        });
+    }
+
+    @Test
+    public void testBatchOrderKeysAcrossPlanNodesAndEdgeCases() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (ts TIMESTAMP, s SYMBOL INDEX, a INT, b INT, d DOUBLE, v LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO o VALUES
+                        ('2024-01-01T00:00:00.000000Z', 'x', 2, 1, 1.0, 10),
+                        ('2024-01-01T00:10:00.000000Z', 'y', 1, 2, 1.0, 20),
+                        ('2024-01-01T00:20:00.000000Z', 'x', 1, 1, 2.0, 30),
+                        ('2024-01-01T01:00:00.000000Z', 'y', 1, 1, 2.0, 40),
+                        ('2024-01-01T01:10:00.000000Z', 'x', 2, 2, 3.0, 50),
+                        ('2024-01-02T00:00:00.000000Z', 'z', 2, 1, 3.0, 60)
+                    """);
+            execute("CREATE TABLE r (ts TIMESTAMP, a INT, w LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO r VALUES
+                        ('2024-01-01T00:05:00.000000Z', 1, 100),
+                        ('2024-01-01T00:25:00.000000Z', 2, 200),
+                        ('2024-01-01T01:05:00.000000Z', 1, 300),
+                        ('2024-01-02T00:05:00.000000Z', 3, 400)
+                    """);
+            execute("CREATE TABLE d (a INT, w LONG)");
+            execute("INSERT INTO d VALUES (1, 100), (2, 200)");
+
+            // GuardedReadPlan: OrderKeys walks both open and filtered branches via pooled scratch without allocation.
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "2024-01-01T00:15:00.000000Z");
+            final String guardedSql = "SELECT l.ts, l.a, rr.w FROM o l LEFT JOIN r rr ON l.a = rr.a WHERE rr.ts >= $1 ORDER BY l.ts";
+            assertSameRowsOnBothEngines(guardedSql);
+            final String guardedRightSql = "SELECT l.a, rr.ts, rr.w FROM d l LEFT JOIN r rr ON l.a = rr.a WHERE rr.ts >= $1 ORDER BY l.a, rr.ts";
+            assertPlanned(engine, sqlExecutionContext, guardedRightSql, GuardedReadPlan.class, guarded -> {
+                final int tsId = guarded.getOutput().getTimestampColumnId();
+                Assert.assertTrue(tsId >= 0);
+                final IntList colIds = new IntList(2);
+                colIds.add(tsId);
+                final ObjList<SortDirection> asc = new ObjList<>(2);
+                asc.add(SortDirection.ASCENDING);
+                final ObjList<SortDirection> desc = new ObjList<>(1);
+                desc.add(SortDirection.DESCENDING);
+                // Directly exercise PhysicalProperties.deliveredKeys -> case GuardedReadPlan -> OrderKeys.scratch(depth + 1).
+                Assert.assertEquals(1, PhysicalProperties.deliveredKeys(guarded, colIds, asc, OrderProof.NONE));
+                Assert.assertEquals(-1, PhysicalProperties.deliveredKeys(guarded, colIds, desc, OrderProof.NONE));
+                final int otherColId = guarded.getOutput().getColumnId(guarded.getOutput().getTimestampIndex() == 0 ? 1 : 0);
+                colIds.add(otherColId);
+                asc.add(SortDirection.ASCENDING);
+                Assert.assertEquals(1, PhysicalProperties.deliveredKeys(guarded, colIds, asc, OrderProof.NONE));
+            });
+            assertSameRowsOnBothEngines(guardedRightSql);
+
+            // Trailing PINNED key after monotone computed expression (Finding #15): LIMIT keeps WHERE b = 1 above the
+            // ProjectPlan so b is pinned when OrderKeys.moveThrough(ProjectPlan) truncates after timestamp_floor; BATCH drops outer sort.
+            final String trailingPinnedSql = "SELECT h, b, v FROM (SELECT timestamp_floor('1h', ts) h, b, v FROM o LIMIT 20) WHERE b = 1 ORDER BY h, b";
+            assertOuterSortDelivery(trailingPinnedSql, false, true);
+            assertSameRowsOnBothEngines(trailingPinnedSql);
+
+            // Duplicate sort keys: OrderBinder collapses ORDER BY a, a to single-key (both engines deliver), while
+            // aliased duplicate columns (a, a2) stay separate until pinned (safe conservative non-delivery when unpinned).
+            final String duplicateKeySql = "SELECT a, v FROM (SELECT a, v FROM o ORDER BY a LIMIT 20) ORDER BY a, a";
+            assertOuterSortDelivery(duplicateKeySql, true, true);
+            assertSameRowsOnBothEngines(duplicateKeySql);
+            final String duplicateMultiKeySql = "SELECT a, b, v FROM (SELECT a, b, v FROM o ORDER BY a, b LIMIT 20) ORDER BY a, b, a";
+            assertOuterSortDelivery(duplicateMultiKeySql, false, true);
+            assertSameRowsOnBothEngines(duplicateMultiKeySql);
+            final String aliasedDuplicateSql = "SELECT a, a a2 FROM (SELECT a, b, v FROM o ORDER BY a, b LIMIT 20) ORDER BY a, a2";
+            assertOuterSortDelivery(aliasedDuplicateSql, false, false);
+            assertSameRowsOnBothEngines(aliasedDuplicateSql);
+            final String pinnedAliasedDuplicateSql = "SELECT a, a a2, b, v FROM (SELECT a, b, v FROM o ORDER BY a, b LIMIT 20) WHERE a = 1 ORDER BY a, a2";
+            assertOuterSortDelivery(pinnedAliasedDuplicateSql, false, true);
+            assertSameRowsOnBothEngines("SELECT a, a a2 FROM (SELECT a, b, v FROM o ORDER BY a, b LIMIT 20) WHERE a = 1 ORDER BY a, a2");
+
+            // WindowPlan preserves delivered order to outer ORDER BY on BATCH.
+            final String overWindowSql = "SELECT a, b, v, s FROM (SELECT a, b, v, sum(v) OVER (ORDER BY a) s FROM (SELECT a, b, v FROM o ORDER BY a, b LIMIT 20)) ORDER BY a, b";
+            assertOuterSortDelivery(overWindowSql, false, true);
+            assertSameRowsOnBothEngines(overWindowSql);
+
+            // DistinctPlan, SampleByPlan, FillPlan, LatestByPlan, HorizonJoinPlan, and INNER/RIGHT/FULL/SPLICE joins.
+            for (String sql : new String[]{
+                    "SELECT ts, a FROM (SELECT DISTINCT ts, a FROM o) ORDER BY ts",
+                    "SELECT ts, a FROM (SELECT DISTINCT ts, a FROM o ORDER BY ts, a LIMIT 20) ORDER BY ts, a",
+                    "SELECT ts, count() c FROM (SELECT ts, count() c FROM o SAMPLE BY 1h) ORDER BY ts",
+                    "SELECT ts, c FROM (SELECT ts, count() c FROM o SAMPLE BY 1h FILL(PREV)) ORDER BY ts",
+                    "SELECT ts, s, v FROM (SELECT ts, s, v FROM o LATEST ON ts PARTITION BY s) ORDER BY ts",
+                    "SELECT l.ts, l.a, rr.w FROM (SELECT ts, a FROM o ORDER BY ts, a LIMIT 20) l INNER JOIN d rr ON l.a = rr.a ORDER BY l.ts, l.a",
+                    "SELECT l.a, rr.ts, rr.w FROM d l RIGHT JOIN r rr ON l.a = rr.a ORDER BY rr.ts",
+                    "SELECT l.a, rr.a ra, rr.w FROM o l FULL JOIN d rr ON l.a = rr.a ORDER BY l.a, ra",
+                    "SELECT l.ts, l.a, rr.w FROM o l SPLICE JOIN r rr ON l.a = rr.a ORDER BY l.ts",
+                    "SELECT l.ts, sum(rr.w) s FROM o l HORIZON JOIN r rr ON l.a = rr.a RANGE FROM 0s TO 1h STEP 1h AS h ORDER BY l.ts",
+            }) {
+                assertSameRowsOnBothEngines(sql);
+            }
+
+            // Non-exact equalities and type-changing casts MUST NOT pin keys or bypass sort on either engine.
+            for (String sql : new String[]{
+                    "SELECT d, a, v FROM (SELECT d, a, v FROM o ORDER BY d, a LIMIT 20) WHERE d = 1.0 ORDER BY a, v",
+                    "SELECT a, b, v FROM (SELECT a, b, v FROM o ORDER BY a, b LIMIT 20) WHERE a::LONG = 1 ORDER BY b, v",
+                    "SELECT a, b, v FROM (SELECT a, b, v FROM o ORDER BY a, b LIMIT 20) WHERE a = b ORDER BY b, v",
+                    "SELECT a, b, v FROM (SELECT a, b, v FROM o ORDER BY a, b LIMIT 20) WHERE a = 1 OR a = 2 ORDER BY b, v",
+                    "SELECT a::SHORT as1, b, v FROM (SELECT a, b, v FROM o ORDER BY a, b LIMIT 20) ORDER BY as1, b",
+                    "SELECT d::REAL df, b, v FROM (SELECT d, b, v FROM o ORDER BY d, b LIMIT 20) ORDER BY df, b",
+            }) {
+                assertOuterSortDelivery(sql, false, false);
+                assertSameRowsOnBothEngines(sql);
+            }
+            // Same-type no-op cast a::INT is folded to an uncast pass-through by the binder, so BATCH delivers (ai, b).
+            final String sameTypeCastSql = "SELECT a::INT ai, b, v FROM (SELECT a, b, v FROM o ORDER BY a, b LIMIT 20) ORDER BY ai, b";
+            assertOuterSortDelivery(sameTypeCastSql, false, true);
+            assertSameRowsOnBothEngines(sameTypeCastSql);
+            // Single-key outer ORDER BY b over non-exact equalities MUST NOT bypass sort either.
+            for (String sql : new String[]{
+                    "SELECT a FROM (SELECT d, a FROM o ORDER BY d, a LIMIT 20) WHERE d = 1.0 ORDER BY a",
+                    "SELECT b FROM (SELECT a, b FROM o ORDER BY a, b LIMIT 20) WHERE a::LONG = 1 ORDER BY b",
+                    "SELECT b FROM (SELECT a, b FROM o ORDER BY a, b LIMIT 20) WHERE a = b ORDER BY b",
+                    "SELECT b FROM (SELECT a, b FROM o ORDER BY a, b LIMIT 20) WHERE a = 1 OR a = 2 ORDER BY b",
+            }) {
+                assertOuterSortDelivery(sql, false, false);
+                assertSameRowsOnBothEngines(sql);
+            }
+        });
+    }
+
+    @Test
+    public void testBatchMultiKeyTimestampDescReadsBackward() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (ts TIMESTAMP, s SYMBOL INDEX, a INT, v LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO o VALUES
+                        ('2024-01-01T00:00:00.000000Z', 'x', 2, 1),
+                        ('2024-01-01T00:00:00.000000Z', 'x', 1, 2),
+                        ('2024-01-01T00:00:00.000000Z', 'x', 1, 3),
+                        ('2024-01-01T01:00:00.000000Z', 'y', 3, 4),
+                        ('2024-01-01T01:00:00.000000Z', 'x', 2, 5),
+                        ('2024-01-02T00:00:00.000000Z', 'x', 1, 6),
+                        ('2024-01-02T00:00:00.000000Z', 'x', 1, 7)
+                    """);
+
+            // Without a LIMIT, BATCH scans backward under ORDER BY ts DESC, a (including indexed SYMBOL filters,
+            // stripped NULL placement on non-null designated timestamp, or NULL placement on the second key) while
+            // LEGACY scans forward.
+            for (String sql : new String[]{
+                    "SELECT ts, a, v FROM o ORDER BY ts DESC, a",
+                    "SELECT ts, a, v FROM o WHERE v > 1 ORDER BY ts DESC, a",
+                    "SELECT ts, a, v FROM o WHERE s = 'x' ORDER BY ts DESC, a",
+                    "SELECT ts, a, v FROM o ORDER BY ts DESC NULLS FIRST, a",
+                    "SELECT ts, a, v FROM o ORDER BY ts DESC, a NULLS FIRST",
+            }) {
+                assertScanDirection(sql, QueryEngine.LEGACY, SortDirection.ASCENDING);
+                assertScanDirection(sql, QueryEngine.BATCH, SortDirection.DESCENDING);
+                assertSameRowsOnBothEngines(sql);
+            }
+
+            // A pinned timestamp, non-timestamp leading key, or redesignated TIMESTAMP(ts2) keeps forward scan on both engines.
+            execute("CREATE TABLE o2 (ts TIMESTAMP, ts2 TIMESTAMP, a INT, v LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO o2 VALUES
+                        ('2024-01-01T00:00:00.000000Z', '2024-02-01T00:00:00.000000Z', 1, 1),
+                        ('2024-01-01T00:00:00.000000Z', '2024-02-01T00:00:00.000000Z', 1, 2),
+                        ('2024-01-01T01:00:00.000000Z', '2024-02-01T01:00:00.000000Z', 2, 3),
+                        ('2024-01-02T00:00:00.000000Z', '2024-02-02T00:00:00.000000Z', 1, 4),
+                        ('2024-01-02T00:00:00.000000Z', '2024-02-02T00:00:00.000000Z', 1, 5)
+                    """);
+            for (String sql : new String[]{
+                    "SELECT ts, a, v FROM o WHERE ts = '2024-01-01T00:00:00.000000Z'::TIMESTAMP ORDER BY ts DESC, a",
+                    "SELECT ts, a, v FROM o ORDER BY a DESC NULLS FIRST, ts",
+                    "SELECT ts, ts2, a, v FROM (SELECT ts, ts2, a, v FROM o2 TIMESTAMP(ts2)) ORDER BY ts DESC, a",
+                    "SELECT ts, ts2, a, v FROM (SELECT ts, ts2, a, v FROM o2 TIMESTAMP(ts2)) ORDER BY ts2 DESC, a",
+            }) {
+                assertScanDirection(sql, QueryEngine.LEGACY, SortDirection.ASCENDING);
+                assertScanDirection(sql, QueryEngine.BATCH, SortDirection.ASCENDING);
+                assertSameRowsOnBothEngines(sql);
+            }
+        });
+    }
+
+    private static void assertOuterSortDelivery(String sql, boolean expectedLegacy, boolean expectedBatch) throws Exception {
+        final QueryEngine previous = sqlExecutionContext.getQueryEngine();
+        try {
+            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+            assertPlanned(engine, sqlExecutionContext, sql, SortPlan.class,
+                    sort -> Assert.assertEquals("LEGACY: " + sql, expectedLegacy, sort.getAlgorithm() != null && sort.getAlgorithm().isInputOrder()));
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            assertPlanned(engine, sqlExecutionContext, sql, SortPlan.class,
+                    sort -> Assert.assertEquals("BATCH: " + sql, expectedBatch, sort.getAlgorithm() != null && sort.getAlgorithm().isInputOrder()));
+        } finally {
+            sqlExecutionContext.setQueryEngine(previous);
+        }
+    }
+
+    private static void assertWindowOrderDelivery(String sql, boolean expectedLegacy, boolean expectedBatch) throws Exception {
+        final QueryEngine previous = sqlExecutionContext.getQueryEngine();
+        try {
+            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+            assertPlanned(engine, sqlExecutionContext, sql, WindowPlan.class, window -> {
+                for (int i = 0, n = window.getSpecs().size(); i < n; i++) {
+                    Assert.assertEquals("LEGACY: " + sql, expectedLegacy, window.getSpecs().getQuick(i).isOrderDelivered());
+                }
+            });
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            assertPlanned(engine, sqlExecutionContext, sql, WindowPlan.class, window -> {
+                for (int i = 0, n = window.getSpecs().size(); i < n; i++) {
+                    Assert.assertEquals("BATCH: " + sql, expectedBatch, window.getSpecs().getQuick(i).isOrderDelivered());
+                }
+            });
+        } finally {
+            sqlExecutionContext.setQueryEngine(previous);
+        }
+    }
+
+    private static void assertScanDirection(String sql, QueryEngine queryEngine, SortDirection expected) throws Exception {
+        final QueryEngine previous = sqlExecutionContext.getQueryEngine();
+        try {
+            sqlExecutionContext.setQueryEngine(queryEngine);
+            assertPlanned(engine, sqlExecutionContext, sql, ScanPlan.class,
+                    scan -> Assert.assertEquals(queryEngine + ": " + sql, expected, scan.getScanDirection()));
+        } finally {
+            sqlExecutionContext.setQueryEngine(previous);
+        }
+    }
+
+    private static String canonicalizeSignedZeroWindowSql(String sql) {
+        if (sql.contains("ORDER BY f, k")) {
+            return sql
+                    .replace("ORDER BY f)", "ORDER BY zkey)")
+                    .replace("FROM f ORDER BY f, k", ", CASE WHEN f = 0.0f THEN 0.0f ELSE f END zkey FROM f ORDER BY zkey, k");
+        }
+        return sql
+                .replace("ORDER BY d)", "ORDER BY zkey)")
+                .replace("FROM f ORDER BY d, k", ", CASE WHEN d = 0.0 THEN 0.0 ELSE d END zkey FROM f ORDER BY zkey, k");
+    }
+
+    private static void assertSameRowsCanonicalSignedZero(String sql, String legacyCanonicalSql, boolean isUnorderedLegacyChecked) throws Exception {
+        final QueryEngine previous = sqlExecutionContext.getQueryEngine();
+        try {
+            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+            final String legacyCanonical = printToString(legacyCanonicalSql);
+            final String legacy = isUnorderedLegacyChecked ? printToString(sql) : null;
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            final String batch = printToString(sql);
+            TestUtils.assertEquals(sql, legacyCanonical, batch);
+            if (isUnorderedLegacyChecked) {
+                assertSameRowsUnordered(sql, legacy, batch);
+            }
+        } finally {
+            sqlExecutionContext.setQueryEngine(previous);
+        }
+    }
+
+    private static void assertSameRowsUnordered(String sql, String expected, String actual) {
+        final ObjList<String> expectedLines = splitLines(expected);
+        final ObjList<String> actualLines = splitLines(actual);
+        Assert.assertEquals(sql, expectedLines.size(), actualLines.size());
+        Assert.assertEquals(sql, expectedLines.getQuick(0), actualLines.getQuick(0));
+        expectedLines.sort(1, expectedLines.size(), String::compareTo);
+        actualLines.sort(1, actualLines.size(), String::compareTo);
+        for (int i = 1, n = expectedLines.size(); i < n; i++) {
+            Assert.assertEquals(sql + " row " + i, expectedLines.getQuick(i), actualLines.getQuick(i));
+        }
+    }
+
+    private static ObjList<String> splitLines(String text) {
+        final ObjList<String> lines = new ObjList<>();
+        int start = 0;
+        for (int i = 0, n = text.length(); i < n; i++) {
+            if (text.charAt(i) == '\n') {
+                lines.add(text.substring(start, i));
+                start = i + 1;
+            }
+        }
+        if (start < text.length()) {
+            lines.add(text.substring(start));
+        }
+        return lines;
+    }
+
+    private static void assertSameRowsOnBothEngines(String sql) throws Exception {
+        final QueryEngine previous = sqlExecutionContext.getQueryEngine();
+        try {
+            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+            final String legacy = printToString(sql);
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            final String batch = printToString(sql);
+            TestUtils.assertEquals(sql, legacy, batch);
+        } finally {
+            sqlExecutionContext.setQueryEngine(previous);
+        }
+    }
+
+    private static String printToString(String sql) throws Exception {
+        sink.clear();
+        try (RecordCursorFactory factory = select(sql); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+            println(factory, cursor);
+        }
+        return sink.toString();
     }
 
     private static String longSequenceRows(String expression) {
@@ -3211,7 +4914,66 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
     }
 
     private static void assertCursorColumnSortRejected(String sql) throws Exception {
+        if (isBatchEngine()) {
+            // BATCH sorts rows with RECORD columns via KeptRecords (PlanToFactoryRules.isBatchRecordCopy).
+            final boolean desc = sql.contains("ORDER BY x DESC") || sql.contains("ORDER BY y DESC");
+            final String keyName = sql.contains("ORDER BY y") ? "y" : "x";
+            try (RecordCursorFactory factory = select(sql); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                final int keyIdx = factory.getMetadata().getColumnIndex(keyName);
+                final int recordIdx = factory.getMetadata().getColumnIndex("r");
+                final Record record = cursor.getRecord();
+                long prev = desc ? Long.MAX_VALUE : Long.MIN_VALUE;
+                long rows = 0;
+                while (cursor.hasNext()) {
+                    final long val = record.getLong(keyIdx);
+                    if (desc) {
+                        Assert.assertTrue(sql + ": expected descending " + keyName, val <= prev);
+                    } else {
+                        Assert.assertTrue(sql + ": expected ascending " + keyName, val >= prev);
+                    }
+                    prev = val;
+                    Assert.assertNotNull(sql + ": expected RECORD value", record.getRecord(recordIdx));
+                    rows++;
+                }
+                Assert.assertTrue(sql + ": expected sorted rows", rows > 0);
+            }
+            return;
+        }
         assertException(sql, sql.indexOf("pg_catalog"), "cannot sort rows with a RECORD column [column=r]");
+    }
+
+    private void assertSwappableJoinTableMatchesBatch() throws Exception {
+        // TableWriter O3-sorts swapped-join rows on ts with unstable intra-timestamp tie order for v.
+        assertQuery("SELECT ts, k FROM c")
+                .timestamp("ts")
+                .expectSize()
+                .returns("""
+                        ts\tk
+                        1970-01-01T00:00:01.000000Z\t2
+                        1970-01-01T00:00:01.000000Z\t2
+                        1970-01-01T00:00:01.000000Z\t2
+                        1970-01-01T00:00:01.000000Z\t2
+                        1970-01-01T00:00:01.000000Z\t2
+                        1970-01-01T00:00:02.000000Z\t1
+                        1970-01-01T00:00:02.000000Z\t1
+                        1970-01-01T00:00:02.000000Z\t1
+                        1970-01-01T00:00:02.000000Z\t1
+                        1970-01-01T00:00:02.000000Z\t1
+                        1970-01-01T00:00:03.000000Z\t2
+                        1970-01-01T00:00:03.000000Z\t2
+                        1970-01-01T00:00:03.000000Z\t2
+                        1970-01-01T00:00:03.000000Z\t2
+                        1970-01-01T00:00:03.000000Z\t2
+                        1970-01-01T00:00:04.000000Z\t1
+                        1970-01-01T00:00:04.000000Z\t1
+                        1970-01-01T00:00:04.000000Z\t1
+                        1970-01-01T00:00:04.000000Z\t1
+                        1970-01-01T00:00:04.000000Z\t1
+                        """);
+        assertQuery("SELECT * FROM c ORDER BY ts, v")
+                .timestamp("ts")
+                .expectSize()
+                .returns(BATCH_FIXED_JOIN_ROWS);
     }
 
     private static void assertSortAlgorithm(SortPlan.Algorithm expected, String sql) throws Exception {
@@ -3302,6 +5064,129 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
         execute("INSERT INTO u SELECT x % 4 + 1, x FROM long_sequence(12)");
     }
 
+    @Test
+    public void testStreamGroupByOverDescendingInputsPreservesIntraGroupOrder() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, k INT, v INT, s STRING) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                        ('2024-01-01T00:00:01.000000Z', 1, 10, 'a'),
+                        ('2024-01-01T00:00:01.000000Z', 1, 20, 'b'),
+                        ('2024-01-01T00:00:01.000000Z', 1, 30, 'c'),
+                        ('2024-01-01T00:00:02.000000Z', 2, 40, 'd'),
+                        ('2024-01-01T00:00:02.000000Z', 2, 50, 'e'),
+                        ('2024-01-01T00:00:02.000000Z', 2, 60, 'f'),
+                        ('2024-01-01T00:00:03.000000Z', 3, 70, 'g'),
+                        ('2024-01-01T00:00:03.000000Z', 3, 80, 'h')
+                    """);
+            // Descending sort with ascending intra-group tie-breaker: stream arrives backward, NOT reversed by reverseScan,
+            // so first()/last()/string_agg() must preserve the sorted intra-group order rather than reversing it.
+            final String descAsc = "SELECT ts, first(v) fv, last(v) lv, string_agg(s, ',') sa"
+                    + " FROM (SELECT ts, v, s FROM t ORDER BY ts DESC, v ASC) GROUP BY ts";
+            final QueryEngine previous = sqlExecutionContext.getQueryEngine();
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            try {
+                assertPlanned(engine, sqlExecutionContext, descAsc, AggregatePlan.class, aggregate -> {
+                    Assert.assertTrue(aggregate.isStreamBackward());
+                    Assert.assertFalse(aggregate.isStreamInputReversed());
+                });
+            } finally {
+                sqlExecutionContext.setQueryEngine(previous);
+            }
+            assertQuery(descAsc)
+                    .noLeakCheck()
+                    .inferTimestamp()
+                    .inferRandomAccess()
+                    .sizeMayVary()
+                    .withBatchPlanContaining("Stream Group By")
+                    .returns("""
+                            ts\tfv\tlv\tsa
+                            2024-01-01T00:00:03.000000Z\t70\t80\tg,h
+                            2024-01-01T00:00:02.000000Z\t40\t60\td,e,f
+                            2024-01-01T00:00:01.000000Z\t10\t30\ta,b,c
+                            """);
+
+            // Descending sort with descending intra-group tie-breaker must also keep exact sorted intra-group order.
+            assertQuery("SELECT ts, first(v) fv, last(v) lv, string_agg(s, ',') sa"
+                    + " FROM (SELECT ts, v, s FROM t ORDER BY ts DESC, v DESC) GROUP BY ts")
+                    .noLeakCheck()
+                    .inferTimestamp()
+                    .inferRandomAccess()
+                    .sizeMayVary()
+                    .withBatchPlanContaining("Stream Group By")
+                    .returns("""
+                            ts\tfv\tlv\tsa
+                            2024-01-01T00:00:03.000000Z\t80\t70\th,g
+                            2024-01-01T00:00:02.000000Z\t60\t40\tf,e,d
+                            2024-01-01T00:00:01.000000Z\t30\t10\tc,b,a
+                            """);
+
+            // Descending subquery without secondary sort key (backward scan feeds stream GROUP BY directly)
+            assertQuery("SELECT ts, first(v) fv, last(v) lv, string_agg(s, ',') sa"
+                    + " FROM (SELECT ts, v, s FROM t ORDER BY ts DESC) GROUP BY ts")
+                    .noLeakCheck()
+                    .inferTimestamp()
+                    .inferRandomAccess()
+                    .sizeMayVary()
+                    .withBatchPlanContaining("Stream Group By")
+                    .returns("""
+                            ts\tfv\tlv\tsa
+                            2024-01-01T00:00:03.000000Z\t80\t70\th,g
+                            2024-01-01T00:00:02.000000Z\t60\t40\tf,e,d
+                            2024-01-01T00:00:01.000000Z\t30\t10\tc,b,a
+                            """);
+
+            // Forward scan reversed by ORDER BY ts DESC on the GROUP BY: reverseScan flips the forward scan backward,
+            // so isStreamInputReversed() is true and intra-group order is inverted back to forward table order.
+            final String reversedScan = "SELECT ts, first(v) fv, last(v) lv, string_agg(s, ',') sa"
+                    + " FROM t GROUP BY ts ORDER BY ts DESC";
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            try {
+                assertPlanned(engine, sqlExecutionContext, reversedScan, AggregatePlan.class, aggregate -> {
+                    Assert.assertTrue(aggregate.isStreamBackward());
+                    Assert.assertTrue(aggregate.isStreamInputReversed());
+                });
+            } finally {
+                sqlExecutionContext.setQueryEngine(previous);
+            }
+            assertBatchStreams(reversedScan, """
+                    ts\tfv\tlv\tsa
+                    2024-01-01T00:00:03.000000Z\t70\t80\tg,h
+                    2024-01-01T00:00:02.000000Z\t40\t60\td,e,f
+                    2024-01-01T00:00:01.000000Z\t10\t30\ta,b,c
+                    """);
+            assertBatchStreams(reversedScan + " LIMIT 2", """
+                    ts\tfv\tlv\tsa
+                    2024-01-01T00:00:03.000000Z\t70\t80\tg,h
+                    2024-01-01T00:00:02.000000Z\t40\t60\td,e,f
+                    """);
+            assertQuery("SELECT ts, first(v) fv, last(v) lv, string_agg(s, ',') sa FROM t GROUP BY ts ORDER BY ts ASC LIMIT -2")
+                    .noLeakCheck()
+                    .inferTimestamp()
+                    .inferRandomAccess()
+                    .sizeMayVary()
+                    .returns("""
+                            ts\tfv\tlv\tsa
+                            2024-01-01T00:00:02.000000Z\t40\t60\td,e,f
+                            2024-01-01T00:00:03.000000Z\t70\t80\tg,h
+                            """);
+
+            // Non-timestamp descending stream key with ascending secondary order
+            assertQuery("SELECT k, first(v) fv, last(v) lv, string_agg(s, ',') sa"
+                    + " FROM (SELECT k, v, s FROM t ORDER BY k DESC, v ASC) GROUP BY k")
+                    .noLeakCheck()
+                    .inferRandomAccess()
+                    .sizeMayVary()
+                    .withBatchPlanContaining("Stream Group By")
+                    .returns("""
+                            k\tfv\tlv\tsa
+                            3\t70\t80\tg,h
+                            2\t40\t60\td,e,f
+                            1\t10\t30\ta,b,c
+                            """);
+        });
+    }
+
     private static void createTemporalJoinTables() throws Exception {
         execute("CREATE TABLE a (ts TIMESTAMP, k INT) TIMESTAMP(ts) PARTITION BY DAY");
         execute("""
@@ -3344,7 +5229,21 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                 """;
     }
 
-    private void assertSubQueryOrderAtAnyDepth(String select, boolean supportsRandomAccess, String plan, String rows) throws Exception {
+    private void assertBatchReadsInOrder(String sql, String scan, String rows) throws Exception {
+        assertQuery(sql).noLeakCheck().inferTimestamp().inferRandomAccess().sizeMayVary()
+                .withBatchPlanContaining(scan).withBatchPlanNotContaining("Sort", "Top K").returns(rows);
+    }
+
+    /**
+     * The query, which ends in ORDER BY ts DESC LIMIT, returns the rows on both engines, and the batch engine stops
+     * after them without a sort.
+     */
+    private void assertBatchStreams(String sql, String rows) throws Exception {
+        assertQuery(sql).noLeakCheck().timestampDesc("ts").inferRandomAccess().sizeMayVary()
+                .withBatchPlanContaining("Stream Group By").withBatchPlanNotContaining("Sort", "Top K").returns(rows);
+    }
+
+    private void assertSubQueryOrderAtAnyDepth(String select, boolean supportsRandomAccess, String plan, String batchPlan, String rows) throws Exception {
         execute("CREATE VIEW v AS (" + select + ")");
         drainWalQueue();
         for (String sql : new String[]{select, "SELECT * FROM (" + select + ")", "SELECT * FROM v"}) {
@@ -3353,6 +5252,7 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                     .supportsRandomAccess(supportsRandomAccess)
                     .expectSize()
                     .withPlan(plan)
+                    .withBatchPlan(batchPlan)
                     .returns(rows);
         }
         execute("DROP VIEW v");
@@ -3366,6 +5266,7 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                 .noRandomAccess()
                 .expectSize()
                 .withPlan(plan)
+                .withBatchPlanContaining(sql.contains(" LT JOIN ") ? "Lt Join Frame Lookup" : "Asof Join Frame Lookup", "output ordered by ts")
                 .returns(rows);
     }
 }

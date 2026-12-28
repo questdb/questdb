@@ -253,6 +253,8 @@ public class LateralFullJoinCoalescedTagTest extends AbstractCairoTest {
                     .expectSize()
                     .withPlanContaining("Hash Full Outer Join", "Hash Join")
                     .withPlanNotContaining("Cross Join", "Nested Loop Full Join")
+                    .withBatchPlanContaining("Hash Full Join", "Hash Join")
+                    .withBatchPlanNotContaining("Cross Join", "Nested Loop Full Join")
                     .returns("""
                             count
                             1334
@@ -273,6 +275,8 @@ public class LateralFullJoinCoalescedTagTest extends AbstractCairoTest {
                     .expectSize()
                     .withPlanContaining("Hash Full Outer Join", "Hash Left Outer Join")
                     .withPlanNotContaining("Cross Join", "Nested Loop Full Join")
+                    .withBatchPlanContaining("Hash Full Join", "Hash Left Join")
+                    .withBatchPlanNotContaining("Cross Join", "Nested Loop Full Join")
                     .returns("""
                             count
                             1334
@@ -327,6 +331,8 @@ public class LateralFullJoinCoalescedTagTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .withPlanContaining("Hash Full Outer Join")
                     .withPlanNotContaining("Nested Loop Full Join")
+                    .withBatchPlanContaining("Hash Full Join")
+                    .withBatchPlanNotContaining("Nested Loop Full Join")
                     .expectSize()
                     .returns("""
                             id\tav\tbv\tcv
@@ -387,6 +393,8 @@ public class LateralFullJoinCoalescedTagTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .withPlanContaining("Hash Full Outer Join", "Hash Join")
                     .withPlanNotContaining("Cross Join", "Nested Loop Full Join")
+                    .withBatchPlanContaining("Hash Full Join", "Hash Join")
+                    .withBatchPlanNotContaining("Cross Join", "Nested Loop Full Join")
                     .expectSize()
                     .returns("""
                             id\tv0\tv1\tv2\tv3\tv4\tv5
@@ -511,6 +519,7 @@ public class LateralFullJoinCoalescedTagTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("Hash Full Outer Join")
+                    .withBatchPlanContaining("Hash Full Join")
                     .returns("""
                             id\tak\tav\tbk\tbv
                             1\tnull\tnull\t3\t300
@@ -782,6 +791,8 @@ public class LateralFullJoinCoalescedTagTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .withPlanContaining("Hash Full Outer Join")
                     .withPlanNotContaining("Nested Loop Full Join")
+                    .withBatchPlanContaining("Hash Full Join")
+                    .withBatchPlanNotContaining("Nested Loop Full Join")
                     .expectSize()
                     .returns("""
                             id\tav\tbv\tcv\tdv
@@ -1118,6 +1129,8 @@ public class LateralFullJoinCoalescedTagTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .withPlanContaining("Hash Full Outer Join", "Hash Join")
                     .withPlanNotContaining("Nested Loop Full Join")
+                    .withBatchPlanContaining("Hash Full Join", "Hash Join")
+                    .withBatchPlanNotContaining("Nested Loop Full Join")
                     .expectSize()
                     .returns("""
                             id\tv0\tv1\tv2
@@ -1277,6 +1290,7 @@ public class LateralFullJoinCoalescedTagTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("Hash Full Outer Join")
+                    .withBatchPlanContaining("Hash Full Join")
                     .returns("""
                             id\tav\tbv
                             1\tnull\t300
@@ -1303,6 +1317,7 @@ public class LateralFullJoinCoalescedTagTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("Hash Left Outer Join")
+                    .withBatchPlanContaining("Hash Left Join")
                     .returns("""
                             id\tav\tbv
                             1\t10\t300
@@ -1333,6 +1348,7 @@ public class LateralFullJoinCoalescedTagTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .fullFatJoins()
                     .withPlanContaining("Hash Full Outer Join")
+                    .withBatchPlanContaining("Hash Full Join")
                     .expectSize()
                     .returns(hashFullExpected);
 
@@ -1349,12 +1365,14 @@ public class LateralFullJoinCoalescedTagTest extends AbstractCairoTest {
             assertQuery(hashFullFiltered)
                     .noLeakCheck()
                     .withPlanContaining("Hash Full Outer Join")
+                    .withBatchPlanContaining("Hash Full Join")
                     .expectSize()
                     .returns(hashFullExpected);
             assertQuery(hashFullFiltered)
                     .noLeakCheck()
                     .fullFatJoins()
                     .withPlanContaining("Hash Full Outer Join")
+                    .withBatchPlanContaining("Hash Full Join")
                     .expectSize()
                     .returns(hashFullExpected);
 
@@ -4327,6 +4345,7 @@ public class LateralFullJoinCoalescedTagTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("Hash Left Outer Join Light")
+                    .withBatchPlanContaining("Hash Left Join")
                     .returns("""
                             id\taid\tbid\ttag_k
                             1\t10\t10\t1

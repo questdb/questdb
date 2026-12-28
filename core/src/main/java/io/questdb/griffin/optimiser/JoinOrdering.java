@@ -25,6 +25,7 @@
 package io.questdb.griffin.optimiser;
 
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionRequirements;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
@@ -44,6 +45,7 @@ import io.questdb.griffin.plan.logical.SortPlan;
 import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.griffin.plan.logical.WindowPlan;
 import io.questdb.std.IntHashSet;
+import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectPool;
 
@@ -74,6 +76,7 @@ final class JoinOrdering implements OptimiserPass {
     private final ColumnReads columnReads;
     private final OptimiserContext context;
     private final ObjectPool<FilterPlan> filters;
+    private final IntList observedStepBarriers = new IntList();
     private final ObjList<BoundExpression> placed;
     private final IntHashSet readColumnIds = new IntHashSet();
     private final JoinOrderSolver solver;
@@ -117,6 +120,7 @@ final class JoinOrdering implements OptimiserPass {
     public void clear() {
         solver.clear();
         columnReads.clear();
+        observedStepBarriers.clear();
         readColumnIds.clear();
         readJoin = null;
         dependentDepth = 0;
@@ -346,18 +350,57 @@ final class JoinOrdering implements OptimiserPass {
         final ObjList<JoinInput> ordered = join.getOrderedInputs();
         final int last = ordered.size() - 1;
         final boolean hasBarriers = LogicalPlans.hasBarrierInput(join);
+        final boolean isBatch = context.isBatch();
+        int lastStepBarrier = -1;
+        if (isBatch) {
+            observedStepBarriers.clear();
+            int runningBarrier = -1;
+            for (int k = 0; k <= last; k++) {
+                final JoinInput step = ordered.getQuick(k);
+                final boolean isOnObserved = step.getOnResidual() != null && SqlExecutionRequirements.isObserved(step.getOnResidual());
+                observedStepBarriers.add(isOnObserved ? k : runningBarrier);
+                if (isOnObserved || step.getPostJoinFilter() != null && SqlExecutionRequirements.isObserved(step.getPostJoinFilter())) {
+                    runningBarrier = k;
+                }
+            }
+            lastStepBarrier = runningBarrier;
+        }
         placed.clear();
         placed.setPos(ordered.size());
+        int maxObservedOnTarget = -1;
+        int maxObservedWhereTarget = -1;
         final ObjList<BoundExpression> residuals = graph.getResiduals();
         for (int i = 0, n = residuals.size(); i < n; i++) {
             final BoundExpression residual = residuals.getQuick(i);
-            final int target = residualTarget(join, graph, i, hasBarriers);
+            int target = residualTarget(join, graph, i, hasBarriers);
+            if (isBatch) {
+                final int origin = originPosition(graph, i, join);
+                final int stepBarrier = origin < 0 ? lastStepBarrier : observedStepBarriers.getQuick(origin);
+                final int priorObserved = origin < 0 ? Math.max(maxObservedOnTarget, maxObservedWhereTarget) : maxObservedOnTarget;
+                if (SqlExecutionRequirements.isObserved(residual)) {
+                    target = origin < 0 ? last : Math.max(target, Math.max(origin, Math.min(1, last)));
+                    target = Math.max(target, Math.max(stepBarrier, priorObserved));
+                    if (origin < 0) {
+                        maxObservedWhereTarget = Math.max(maxObservedWhereTarget, target);
+                    } else {
+                        maxObservedOnTarget = Math.max(maxObservedOnTarget, target);
+                    }
+                } else {
+                    target = Math.max(target, Math.max(stepBarrier, priorObserved));
+                }
+            }
             placed.setQuick(target, context.getRewriter().combineConjunction(placed.getQuick(target), residual, residual.getPosition()));
         }
         final ObjList<BoundExpression> constantFilters = graph.getConstantFilters();
         for (int i = 0, n = constantFilters.size(); i < n; i++) {
             final BoundExpression constantFilter = constantFilters.getQuick(i);
-            final int target = constantFilterTarget(ordered, hasBarriers, orderedPosition(join, graph.getConstantFilterOrigin(i)), last, constantFilter);
+            final int origin = orderedPosition(join, graph.getConstantFilterOrigin(i));
+            int target = constantFilterTarget(ordered, hasBarriers, origin, last, constantFilter);
+            if (isBatch) {
+                final int stepBarrier = origin < 0 ? lastStepBarrier : observedStepBarriers.getQuick(origin);
+                final int priorObserved = origin < 0 ? Math.max(maxObservedOnTarget, maxObservedWhereTarget) : maxObservedOnTarget;
+                target = Math.max(target, Math.max(stepBarrier, priorObserved));
+            }
             placed.setQuick(target, context.getRewriter().combineConstantFilter(placed.getQuick(target), constantFilter, constantFilter.getPosition()));
         }
         for (int i = 0; i <= last; i++) {
@@ -368,7 +411,8 @@ final class JoinOrdering implements OptimiserPass {
                     final FilterPlan filter = filters.next().of(input.getInput(), predicate, predicate.getPosition());
                     input.setInput(filter);
                 } else {
-                    input.setPostJoinFilter(predicate);
+                    input.setPostJoinFilter(input.getPostJoinFilter() == null ? predicate
+                            : context.getRewriter().combineConjunction(input.getPostJoinFilter(), predicate, predicate.getPosition()));
                 }
             }
         }

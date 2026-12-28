@@ -36,10 +36,10 @@ import io.questdb.cairo.sql.async.WorkStealingStrategy;
 import io.questdb.cairo.sql.async.WorkStealingStrategyFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.Plannable;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.TextPlanSink;
-import io.questdb.griffin.engine.join.UnnestRecordCursorFactory;
 import io.questdb.griffin.engine.table.AbstractAsyncFilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncFilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncHorizonJoinProjectionRecordCursorFactory;
@@ -48,6 +48,7 @@ import io.questdb.jit.JitUtil;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
+import org.junit.After;
 import org.junit.Assert;
 import org.junit.Assume;
 import org.junit.Before;
@@ -71,6 +72,7 @@ import java.util.function.IntSupplier;
  */
 public class LimitedReadDispatchTest extends AbstractCairoTest {
     private static final int INITIAL_LIMIT = 4;
+    private QueryEngine previousQueryEngine;
     // The reduce task counter of the last page frame sequence that a cursor opened.
     private static volatile AtomicInteger reducedFrameCount;
 
@@ -85,6 +87,8 @@ public class LimitedReadDispatchTest extends AbstractCairoTest {
     @Override
     @Before
     public void setUp() {
+        previousQueryEngine = sqlExecutionContext != null ? sqlExecutionContext.getQueryEngine() : null;
+        setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, "legacy");
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 1_000);
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 1_000);
         setProperty(PropertyKey.CAIRO_SQL_PARALLEL_FILTER_ENABLED, "true");
@@ -120,6 +124,21 @@ public class LimitedReadDispatchTest extends AbstractCairoTest {
             }
         };
         super.setUp();
+        // White-box unit test of LEGACY AbstractAsyncFilteredRecordCursorFactory adaptive dispatch.
+        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+    }
+
+    @Override
+    @After
+    public void tearDown() throws Exception {
+        try {
+            super.tearDown();
+        } finally {
+            if (previousQueryEngine != null) {
+                sqlExecutionContext.setQueryEngine(previousQueryEngine);
+                previousQueryEngine = null;
+            }
+        }
     }
 
     @Test
@@ -330,6 +349,7 @@ public class LimitedReadDispatchTest extends AbstractCairoTest {
             execute("INSERT INTO pq_w VALUES (1), (2)");
 
             try (SqlExecutionContextImpl multiWorkerCtx = new SqlExecutionContextImpl(engine, INITIAL_LIMIT)) {
+                multiWorkerCtx.setQueryEngine(QueryEngine.LEGACY);
                 multiWorkerCtx.with(
                         configuration.getFactoryProvider().getSecurityContextFactory().getRootContext(),
                         bindVariableService,
@@ -435,6 +455,7 @@ public class LimitedReadDispatchTest extends AbstractCairoTest {
             final String sql = "SELECT t.id, w.k FROM ramped_t t RIGHT JOIN ramped_w w ON t.k = w.k WHERE t.x > 40_000 LIMIT 5";
             final int[] expectedIds = {40_001, 40_002, 40_006, 40_007, 40_011};
             try (SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 32)) {
+                ctx.setQueryEngine(QueryEngine.LEGACY);
                 ctx.with(
                         configuration.getFactoryProvider().getSecurityContextFactory().getRootContext(),
                         bindVariableService,
@@ -527,6 +548,7 @@ public class LimitedReadDispatchTest extends AbstractCairoTest {
             execute("CREATE TABLE s AS (SELECT x, x y FROM long_sequence(10))");
 
             try (SqlExecutionContextImpl multiWorkerCtx = new SqlExecutionContextImpl(engine, INITIAL_LIMIT)) {
+                multiWorkerCtx.setQueryEngine(QueryEngine.LEGACY);
                 multiWorkerCtx.with(
                         configuration.getFactoryProvider().getSecurityContextFactory().getRootContext(),
                         bindVariableService,

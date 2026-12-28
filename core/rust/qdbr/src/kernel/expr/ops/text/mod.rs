@@ -39,7 +39,7 @@
 
 pub(super) mod compare;
 pub(super) mod concat;
-pub(super) mod convert;
+pub(in crate::kernel) mod convert;
 pub(super) mod length;
 pub(super) mod number;
 pub(super) mod pad;
@@ -50,11 +50,11 @@ pub(super) mod slice;
 pub(super) mod split;
 pub(super) mod transform;
 
-pub(super) mod format;
+pub(crate) mod format;
 pub(super) mod kernels;
 pub(super) mod parse;
 pub(super) mod units;
-pub(super) mod utf;
+pub(crate) mod utf;
 
 mod find;
 mod unicode;
@@ -64,7 +64,7 @@ use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::errors::{ErrorKind, Fault, RowError};
 use crate::kernel::expr::ops::convert_arg;
 use crate::kernel::expr::program::{Context, RawInstr};
-use crate::kernel::expr::registry::{Conversion, Mode, Op};
+use crate::kernel::expr::registry::{Conversion, Mode};
 use crate::kernel::expr::types::{null_bytes, tag, SqlType};
 use crate::kernel::expr::view::View;
 
@@ -93,50 +93,33 @@ pub(super) fn text_arg(
 /// Whether argument `index` is a constant that reads as a NULL text: the bare
 /// NULL, a NULL text, or the CHAR 0.
 pub(super) fn is_null_constant(raw: &RawInstr, cx: &Context, index: usize) -> KernelResult<bool> {
-    let arg = cx.arg(raw, index)?;
-    if arg.ty.tag() == tag::NULL {
-        return is_constant(raw, cx, index);
-    }
-    let Some(null) = null_bytes(arg.ty) else {
+    let ty = cx.arg_type(raw, index)?;
+    let Some(value) = cx.constant(raw, index)? else {
         return Ok(false);
     };
-    Ok(match arg.op {
-        Op::Constant { offset } => {
-            let width = arg.ty.vector_width().unwrap_or(0);
-            let at = offset as usize;
-            cx.pool().get(at..at + width) == null.get(..width)
-        }
-        Op::Fixed { value } => is_constant(raw, cx, index)? && value == null,
-        _ => false,
-    })
+    let width = ty.vector_width().unwrap_or(0);
+    Ok(ty.tag() == tag::NULL
+        || null_bytes(ty).is_some_and(|null| value.get(..width) == null.get(..width)))
 }
 
 /// Whether argument `index` is a constant of the program, Java's
 /// `ConstantExpression`.
 pub(super) fn is_constant(raw: &RawInstr, cx: &Context, index: usize) -> KernelResult<bool> {
-    let arg = cx.arg(raw, index)?;
-    Ok(match arg.op {
-        Op::Constant { .. } => true,
-        // a call may compute a fixed value too
-        Op::Fixed { .. } => arg.is_leaf(),
-        _ => false,
-    })
+    Ok(cx.constant(raw, index)?.is_some())
 }
 
 /// The units of argument `index` when it is a constant text.
 fn constant_length(raw: &RawInstr, cx: &Context, index: usize) -> KernelResult<Option<usize>> {
-    let arg = cx.arg(raw, index)?;
-    Ok(match arg.op {
-        // the text of a CHAR, which is not NULL
-        Op::Constant { .. } if arg.ty.tag() == tag::CHAR && !is_null_constant(raw, cx, index)? => {
-            Some(1)
-        }
-        Op::Fixed { value } if arg.is_leaf() && arg.ty.is_text() => {
-            let text = View::of_value_bytes(&value);
-            (!text.is_null()).then_some(text.len())
-        }
+    if is_null_constant(raw, cx, index)? {
+        return Ok(None);
+    }
+    let ty = cx.arg_type(raw, index)?;
+    Ok(cx.constant(raw, index)?.and_then(|value| match ty.tag() {
+        // the text of a CHAR
+        tag::CHAR => Some(1),
+        _ if ty.is_text() => Some(View::of_value_bytes(&value).len()),
         _ => None,
-    })
+    }))
 }
 
 /// The functions whose result has a limit, by the number Java knows the

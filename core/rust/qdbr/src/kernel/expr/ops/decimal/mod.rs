@@ -23,26 +23,30 @@
  ******************************************************************************/
 //! The operations over decimals of any width.
 //!
-//! A kernel reads each operand in the storage of the operand's type, BYTE to
-//! LONG included, and rescales it itself: no conversion copies an operand to
+//! A kernel takes each operand in the storage of the operand's type, BYTE to
+//! LONG included, and at its own scale: no instruction converts an operand to
 //! a common type first. The types of the operands and of the result tell the
 //! most digits a row can need, which picks the integer the kernel computes
-//! in, see [`operand`], and whether a row can fail at all.
+//! in, see [`operand`], and whether a row can fail at all, and [`digits`] gives
+//! the results of a program the types of the digits they need. The formula of
+//! a kernel runs in the loops of [`strips`], which convert the storages.
 //!
 //! Every submodule with a `FAMILY` is a family of its own; [`operand`],
-//! [`vectors`], [`wide`] and [`float`] hold what they share.
+//! [`strips`], [`vectors`], [`wide`] and [`float`] hold what they share.
 
 pub(super) mod arith;
 pub(super) mod cast;
 pub(super) mod choice;
 pub(super) mod compare;
+pub(crate) mod digits;
 pub(super) mod round;
 pub(super) mod text;
 
 mod float;
-mod operand;
+pub(super) mod operand;
+mod strips;
 mod vectors;
-mod wide;
+pub(crate) mod wide;
 
 use crate::allocator::AcVec;
 use crate::kernel::error::{KernelError, KernelResult};
@@ -72,8 +76,29 @@ fn decimal_arg(
     Ok(operand::digits_of(ty))
 }
 
+/// `kernel` with its work: where it cannot fail and the widest of its operands and its
+/// result has 64 bits, it is light, and one of 128 bits takes four times as long.
+fn weighed(kernel: Kernel, widest: Option<usize>) -> Kernel {
+    match widest {
+        Some(..=8) if !kernel.can_fail => kernel.light(),
+        Some(16) if !kernel.can_fail => kernel.of_work(4),
+        _ => kernel,
+    }
+}
+
+/// The bytes of the widest of the operands and the result of `raw`.
+fn widest(raw: &RawInstr, cx: &Context) -> KernelResult<Option<usize>> {
+    let mut widest = raw.ty.fixed_width();
+    for index in 0..raw.args.len() {
+        widest = widest.max(cx.arg(raw, index)?.ty.fixed_width());
+    }
+    Ok(widest)
+}
+
 /// The operation of `kernel`, which is NULL, or false, where its first operand
-/// of type `ty` is NULL: Java leaves the other operands of such a row unread.
+/// of type `ty` is NULL. The other operands of such a row stay unread, as Java
+/// leaves them but for the bounds of a BETWEEN: it reads those, and fails where
+/// one does.
 fn guarded(kernel: Kernel, ty: SqlType) -> KernelResult<Op> {
     let guard: GuardFn = match (ty.tag(), ty.fixed_width()) {
         // these have no NULL

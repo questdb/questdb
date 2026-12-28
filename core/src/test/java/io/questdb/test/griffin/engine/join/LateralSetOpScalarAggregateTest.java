@@ -1606,6 +1606,7 @@ public class LateralSetOpScalarAggregateTest extends AbstractCairoTest {
                     ORDER BY 1, 2
                     """)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Shared Result #1", "Shared Read #1", "rows: stored for 2 readers")
                     .assertsPlanContaining("(Shared)");
         });
     }
@@ -1875,7 +1876,12 @@ public class LateralSetOpScalarAggregateTest extends AbstractCairoTest {
                     + "UNION ALL SELECT 7L FROM t WHERE t.k = o.k) l ORDER BY 1, 2";
             bindVariableService.setLong(0, 0L);
             printSql("EXPLAIN " + sql);
-            TestUtils.assertContains(sink, "vectorized: true");
+            if (isBatchEngine()) {
+                // BATCH decorrelates LIMIT $1 over the scalar aggregate into a __lateral_limit filter and uses no Rosti memory.
+                TestUtils.assertContains(sink, "__lateral_limit($1");
+            } else {
+                TestUtils.assertContains(sink, "vectorized: true");
+            }
             tables.clear();
 
             final long rostiBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_ROSTI);

@@ -40,12 +40,12 @@ import org.jetbrains.annotations.Nullable;
  * reads either in place, and only a reader that raises the error of a cell makes an exception of it. Each row added
  * follows the rows before it.
  */
-final class CellErrors implements QuietCloseable {
+public final class CellErrors implements QuietCloseable {
     // the Rust errors, 0 until a cell fails, and again once closed; they begin with the description of their records
     private long address;
     private @Nullable MemoryTracker tracker;
 
-    CellErrors(@Nullable MemoryTracker tracker) {
+    public CellErrors(@Nullable MemoryTracker tracker) {
         this.tracker = tracker;
     }
 
@@ -71,13 +71,13 @@ final class CellErrors implements QuietCloseable {
         add(row, NativeExpressions.MESSAGE_CAIRO, position, message);
     }
 
-    /** Adds the error of a cell that {@link ServerColumns} failed to compute, and whose exception they hold. */
-    void addServerFailure(int row) {
+    /** Adds the error of a cell that the server failed to compute, and whose exception the caller holds. */
+    public void addServerFailure(int row) {
         NativeExpressions.addError(getErrors(), row, NativeExpressions.ERROR_SERVER, 0, 0, 0);
     }
 
     /** Forgets the errors of the rows from {@code row} on, and keeps the memory. */
-    void clear(int row) {
+    public void clear(int row) {
         if (getCount() > 0) {
             NativeExpressions.truncateErrors(address, row);
         }
@@ -100,17 +100,17 @@ final class CellErrors implements QuietCloseable {
         }
     }
 
-    int getCount() {
+    public int getCount() {
         return address != 0 ? (int) Unsafe.getLong(address + NativeExpressions.CELL_ERRORS_DESC_COUNT_OFFSET) : 0;
     }
 
     /** The address of the records, which another error may move. */
-    long getRecords() {
+    public long getRecords() {
         return address != 0 ? Unsafe.getLong(address + NativeExpressions.CELL_ERRORS_DESC_RECORDS_OFFSET) : 0;
     }
 
     /** Charges the memory to {@code tracker}: only errors without memory change theirs. */
-    void setMemoryTracker(@Nullable MemoryTracker tracker) {
+    public void setMemoryTracker(@Nullable MemoryTracker tracker) {
         assert address == 0 || this.tracker == tracker;
         this.tracker = tracker;
     }

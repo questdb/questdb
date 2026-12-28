@@ -117,26 +117,6 @@ final class SumNormalisation implements OptimiserPass {
         return grouping.getAggregates().size() - 1;
     }
 
-    /**
-     * Binds the aggregate {@code name} over the column {@code argument}, or over no argument when it is null.
-     */
-    private FunctionExpression bindAggregate(CharSequence name, int position, ColumnExpression argument, OutputSchema input) throws SqlException {
-        final ObjList<BoundExpression> arguments = context.getCallArguments();
-        final int base = arguments.size();
-        try {
-            if (argument != null) {
-                arguments.add(argument);
-            }
-            if (context.bindCall(name, position, base, input) instanceof FunctionExpression function && function.isAggregate()) {
-                return function;
-            }
-            throw new IllegalStateException("aggregate expected");
-        } finally {
-            arguments.set(base, arguments.size(), null);
-            arguments.setPos(base);
-        }
-    }
-
     private TreeWalk collectNestedRead(BoundExpression expression) {
         if (expression instanceof ColumnExpression column) {
             nestedReads.add(column.getColumnId());
@@ -249,7 +229,7 @@ final class SumNormalisation implements OptimiserPass {
             if (!canBindNormalisedSum(operation, column, literal, context.columnAt(output, keyCount + i, position), isColumnOnLeft)) {
                 continue;
             }
-            final FunctionExpression columnSum = bindAggregate("sum", position, context.columnAt(input, columnIndex, column.getPosition()), input);
+            final FunctionExpression columnSum = context.bindAggregate("sum", position, context.columnAt(input, columnIndex, column.getPosition()), input);
             int sumIndex = findAggregate(grouping, columnSum);
             if (sumIndex < 0) {
                 if (isKept) {
@@ -268,7 +248,7 @@ final class SumNormalisation implements OptimiserPass {
             if (ArithmeticFunctionFactory.operationOf(operation) != ArithmeticFunctionFactory.Operation.MULTIPLY) {
                 final int type = input.getColumnType(columnIndex);
                 final boolean isNullable = type == ColumnType.INT || type == ColumnType.LONG;
-                final FunctionExpression count = bindAggregate("count", position, isNullable ? context.columnAt(input, columnIndex, column.getPosition()) : null, input);
+                final FunctionExpression count = context.bindAggregate("count", position, isNullable ? context.columnAt(input, columnIndex, column.getPosition()) : null, input);
                 countIndex = findAggregate(grouping, count);
                 if (countIndex < 0) {
                     countIndex = addAggregate(grouping, count, "COUNT");

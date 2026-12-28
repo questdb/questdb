@@ -29,6 +29,7 @@ import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.Record;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
@@ -172,7 +173,24 @@ public class PGVarcharArrayBindVariablesTest extends AbstractBootstrapTest {
                         stmt.setArray(1, array);
                         try (final ResultSet resultSet = stmt.executeQuery()) {
                             assertResultSet(
-                                    """
+                                    serverMain.getEngine().getConfiguration().getSqlQueryEngine() == QueryEngine.BATCH
+                                            ? """
+                                            QUERY PLAN[VARCHAR]
+                                            -----------------------------------------------
+                                            | Id | Seg | Operation      | Table | Workers |
+                                            -----------------------------------------------
+                                            |  0 | S0  | Ordered Gather |       |       1 |
+                                            -----------------------------------------------
+                                            |* 1 | S1  | └─Table Scan   | tab   |       2 |
+                                            -----------------------------------------------
+
+                                              1 - filter: str_col IN ($1)
+
+                                            Note
+                                              - operation 0 restores scan order for the result
+                                              - output ordered by ts
+                                            """
+                                            : """
                                             QUERY PLAN[VARCHAR]
                                             Async Filter workers: 2
                                               filter: str_col in $0::varchar[]
@@ -276,7 +294,24 @@ public class PGVarcharArrayBindVariablesTest extends AbstractBootstrapTest {
                         stmt.setArray(1, array);
                         try (final ResultSet resultSet = stmt.executeQuery()) {
                             assertResultSet(
-                                    """
+                                    serverMain.getEngine().getConfiguration().getSqlQueryEngine() == QueryEngine.BATCH
+                                            ? """
+                                            QUERY PLAN[VARCHAR]
+                                            -----------------------------------------------
+                                            | Id | Seg | Operation      | Table | Workers |
+                                            -----------------------------------------------
+                                            |  0 | S0  | Ordered Gather |       |       1 |
+                                            -----------------------------------------------
+                                            |* 1 | S1  | └─Table Scan   | tab   |       2 |
+                                            -----------------------------------------------
+
+                                              1 - filter: sym_col IN ($1)
+
+                                            Note
+                                              - operation 0 restores scan order for the result
+                                              - output ordered by ts
+                                            """
+                                            : """
                                             QUERY PLAN[VARCHAR]
                                             Async Filter workers: 2
                                               filter: sym_col in $0::varchar[]
@@ -612,7 +647,24 @@ public class PGVarcharArrayBindVariablesTest extends AbstractBootstrapTest {
                         stmt.setArray(1, array);
                         try (final ResultSet resultSet = stmt.executeQuery()) {
                             assertResultSet(
-                                    """
+                                    serverMain.getEngine().getConfiguration().getSqlQueryEngine() == QueryEngine.BATCH
+                                            ? """
+                                            QUERY PLAN[VARCHAR]
+                                            -----------------------------------------------
+                                            | Id | Seg | Operation      | Table | Workers |
+                                            -----------------------------------------------
+                                            |  0 | S0  | Ordered Gather |       |       1 |
+                                            -----------------------------------------------
+                                            |* 1 | S1  | └─Table Scan   | tab   |       2 |
+                                            -----------------------------------------------
+
+                                              1 - filter: varchar_col IN ($1)
+
+                                            Note
+                                              - operation 0 restores scan order for the result
+                                              - output ordered by ts
+                                            """
+                                            : """
                                             QUERY PLAN[VARCHAR]
                                             Async Filter workers: 2
                                               filter: varchar_col in $0::varchar[]

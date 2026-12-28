@@ -104,6 +104,9 @@ public class CairoException extends RuntimeException implements Sinkable, Flywei
     // everything intact rather than resetting.
     public static final int LV_CHECKPOINT_FORMAT_BLOCKED = CV_TORN - 1;
     public static final int DELTA_BLOCK_REPLAY_REQUIRED = LV_CHECKPOINT_FORMAT_BLOCKED - 1;
+    // A native kernel panicked or met a call that breaks its contract. The error belongs to no row, and the native
+    // objects of the call may be half changed.
+    public static final int KERNEL_DEFECT = DELTA_BLOCK_REPLAY_REQUIRED - 1;
     public static final int NON_CRITICAL = -1;
     // Single source of truth for the write-refusal message a read-only node emits. Both a static
     // read-only OSS instance and an enterprise node acting as a read-only replica reach this
@@ -571,6 +574,10 @@ public class CairoException extends RuntimeException implements Sinkable, Flywei
 
     public boolean isInterruption() {
         return (flags & FLAG_INTERRUPTION) != 0;
+    }
+
+    public boolean isKernelDefect() {
+        return errno == KERNEL_DEFECT;
     }
 
     /**

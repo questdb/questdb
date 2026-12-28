@@ -136,6 +136,7 @@ public class QueryProgressTimingTest extends AbstractCairoTest {
             setProperty(PropertyKey.DEV_MODE_ENABLED, "true");
             execute("CREATE TABLE tab_fail AS (SELECT x FROM long_sequence(5_000))");
             final ConcurrentQueue<QueryTrace> queue = engine.getMessageBus().getQueryTraceQueue();
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             try (RecordCursorFactory factory = select("SELECT x FROM tab_fail WHERE test_fault()")) {
                 Assert.assertTrue(factory.supportsConcurrentExecutions());
@@ -187,7 +188,7 @@ public class QueryProgressTimingTest extends AbstractCairoTest {
                     Assert.assertEquals(5_000, count);
                 }
             } finally {
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
         });
     }
@@ -216,7 +217,8 @@ public class QueryProgressTimingTest extends AbstractCairoTest {
     public void testPageFrameNextCleansUpWhenPartitionOpenThrows() throws Exception {
         // Mutation caught: removing the catch/close0(th)/rethrow path from
         // QueryProgress.RegisteredPageFrameCursor.next(long) leaves this query registered.
-        assertMemoryLeak(() -> {
+        // PageFrameCursor is a legacy-only scan interface.
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             execute("CREATE TABLE tab_page_frame_error AS (SELECT x, timestamp_sequence(0, 1) ts FROM long_sequence(1)) TIMESTAMP(ts) PARTITION BY DAY");
             engine.releaseAllWriters();
             final QueryRegistry registry = engine.getQueryRegistry();
@@ -251,14 +253,15 @@ public class QueryProgressTimingTest extends AbstractCairoTest {
             } finally {
                 registry.setListener(null);
             }
-        });
+        }));
     }
 
     @Test
     public void testPageFrameNextStampsFirstRow() throws Exception {
         // Mutation caught: removing the first non-null frame stamp from
         // QueryProgress.RegisteredPageFrameCursor.next(long) leaves ttfr at -1.
-        assertMemoryLeak(() -> {
+        // PageFrameCursor is a legacy-only scan interface.
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             execute("CREATE TABLE tab_page_frame AS (SELECT x FROM long_sequence(1))");
             final ConcurrentQueue<QueryTrace> queue = engine.getMessageBus().getQueryTraceQueue();
             drain(queue);
@@ -276,12 +279,13 @@ public class QueryProgressTimingTest extends AbstractCairoTest {
             Assert.assertTrue(queue.tryDequeue(trace));
             Assert.assertEquals(1_000_000L, trace.executionNanos);
             Assert.assertEquals(500_000L, trace.firstRowNanos);
-        });
+        }));
     }
 
     @Test
     public void testPageFrameOpenRejectedWhileRecordCursorIsOpen() throws Exception {
-        assertMemoryLeak(() -> {
+        // PageFrameCursor mutual-exclusion checks apply only to legacy QueryProgress factories.
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             execute("CREATE TABLE tab_record_first AS (SELECT x FROM long_sequence(1))");
             final QueryRegistry registry = engine.getQueryRegistry();
             final AtomicInteger registrationCount = new AtomicInteger();
@@ -333,12 +337,13 @@ public class QueryProgressTimingTest extends AbstractCairoTest {
             Assert.assertEquals(busyReadersBeforeSecondOpen, busyReadersAfterSecondOpen);
             Assert.assertTrue("record query must unregister on close", isFirstQueryUnregistered);
             Assert.assertEquals(0, engine.getBusyReaderCount());
-        });
+        }));
     }
 
     @Test
     public void testRecordOpenRejectedWhilePageFrameCursorIsOpen() throws Exception {
-        assertMemoryLeak(() -> {
+        // PageFrameCursor mutual-exclusion checks apply only to legacy QueryProgress factories.
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             execute("CREATE TABLE tab_page_frame_first AS (SELECT x FROM long_sequence(1))");
             final QueryRegistry registry = engine.getQueryRegistry();
             final AtomicInteger registrationCount = new AtomicInteger();
@@ -393,7 +398,7 @@ public class QueryProgressTimingTest extends AbstractCairoTest {
             Assert.assertEquals(busyReadersBeforeSecondOpen, busyReadersAfterSecondOpen);
             Assert.assertTrue("page-frame query must unregister on close", isFirstQueryUnregistered);
             Assert.assertEquals(0, engine.getBusyReaderCount());
-        });
+        }));
     }
 
     @Test

@@ -24,6 +24,7 @@
 
 package io.questdb.test.griffin;
 
+import io.questdb.griffin.QueryEngine;
 import io.questdb.std.Rnd;
 import io.questdb.test.AbstractCairoTest;
 import org.junit.Before;
@@ -715,6 +716,95 @@ public class ProjectionReferenceTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSelectInLateralSubQueryThatLeavesAValueOut() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (id INT, k INT)");
+            execute("CREATE TABLE u (k INT, a INT, b INT)");
+            execute("INSERT INTO t VALUES (1, 1), (2, 2), (3, 3)");
+            execute("INSERT INTO u VALUES (1, 10, 5), (2, 20, 7), (3, NULL, 6)");
+            final String sql = "SELECT t.id, q.xx, q.yy FROM t JOIN LATERAL (SELECT x xx, y yy FROM (SELECT a + 1 x, x * 2 y, b + 5 z FROM u WHERE k = t.k)) q";
+            assertQuery(sql).noLeakCheck().noRandomAccess().returns("""
+                    id\txx\tyy
+                    1\t11\t22
+                    2\t21\t42
+                    3\tnull\tnull
+                    """);
+            // the page frame engine computes y, which reads x, in the sub-query of the sub-query, as z is not selected
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection         |       |       1 |
+                            |* 1 | └─Hash Join        |       |       1 |
+                            |  2 |   ├─Table Scan     | t     |       1 |
+                            |  3 |   └─Hash Build     |       |       1 |
+                            |  4 |     └─Projection   |       |       1 |
+                            |  5 |       └─Table Scan | u     |       1 |
+                            ---------------------------------------------
+
+                              0 - columns: [t.id, q.xx, q.yy]
+                              1 - condition: t.k = q.__qdb_outer_ref__0_k
+                              4 - columns: [a + 1 AS xx, q.xx * 2 AS yy, k AS __qdb_outer_ref__0_k]
+                            """)
+                    .assertsPlanContaining("""
+                    Hash
+                                SelectedRecord
+                                    VirtualRecord
+                    """);
+        });
+    }
+
+    @Test
+    public void testSelectOfSubQueryThatReadsItsOwnColumns() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (n INT)");
+            execute("INSERT INTO t VALUES (1), (NULL), (3)");
+            // the query computes the values of the sub-query itself, f of its own column v
+            assertSubQueryProjection("SELECT v, f FROM (SELECT n, n * 2 v, v + 1 f FROM t)", """
+                    v\tf
+                    2\t3
+                    null\tnull
+                    6\t7
+                    """, "[n * 2 AS v, v + 1 AS f]");
+            assertSubQueryProjection("SELECT n + 1 m, v x, f, g FROM (SELECT n, n * 2 v, v + 1 f, f * v g FROM t)", """
+                    m\tx\tf\tg
+                    2\t2\t3\t6
+                    null\tnull\tnull\tnull
+                    4\t6\t7\t42
+                    """, "[n + 1 AS m, n * 2 AS x, x + 1 AS f, f * x AS g]");
+            // a column of the table under another name, selected again after the value that reads it
+            assertSubQueryProjection("SELECT b, f, b c FROM (SELECT n b, b + 1 f FROM t)", """
+                    b\tf\tc
+                    1\t2\t1
+                    null\tnull\tnull
+                    3\t4\t3
+                    """, "[n AS b, n + 1 AS f, n AS c]");
+            // the values come from the sub-query when the query selects v after f, or not at all
+            assertSubQueryProjection("SELECT f, v FROM (SELECT n * 2 v, v + 1 f FROM t)", """
+                    f\tv
+                    3\t2
+                    null\tnull
+                    7\t6
+                    """, "[f, v]", "[n * 2 AS v, v + 1 AS f]");
+            assertSubQueryProjection("SELECT v, g FROM (SELECT n * 2 v, v + 1 f, f * v g FROM t)", """
+                    v\tg
+                    2\t6
+                    null\tnull
+                    6\t42
+                    """, "[v, g]", "[n * 2 AS v, v + 1 AS f, f * v AS g]");
+            // and when it converts v, which f reads unconverted
+            assertSubQueryProjection("SELECT v::LONG w, f FROM (SELECT n * 2 v, v + 1 f FROM t)", """
+                    w\tf
+                    2\t3
+                    null\tnull
+                    6\t7
+                    """, "[v::LONG AS w, f]", "[n * 2 AS v, v + 1 AS f]");
+        });
+    }
+
+    @Test
     public void testTopDownProjectionWithFunction() throws Exception {
         execute("CREATE TABLE data (x INT)");
         execute("INSERT INTO data VALUES (4), (9), (16)");
@@ -945,6 +1035,22 @@ public class ProjectionReferenceTest extends AbstractCairoTest {
                         """);
     }
 
+    /**
+     * The query returns the rows on the active query engine, and on the batch engine through these projections, top down, alone.
+     */
+    private void assertSubQueryProjection(String sql, String expected, String... batchProjections) throws Exception {
+        final StringBuilder details = new StringBuilder("\n");
+        for (int i = 0; i < batchProjections.length; i++) {
+            details.append("  ").append(i).append(" - columns: ").append(batchProjections[i]).append('\n');
+        }
+        assertQuery(sql)
+                .noLeakCheck()
+                .expectSize()
+                .withBatchPlanContaining(details)
+                .withBatchPlanNotContaining(batchProjections.length + " - columns")
+                .returns(expected);
+    }
+
     private void testJsonProjectionInOrderByWith0(String expectedResult, String expectedPlan, String typeToExtract) throws Exception {
         execute("create table items (name string, value varchar)");
         for (int i = 0; i < 10; i++) {
@@ -960,11 +1066,32 @@ public class ProjectionReferenceTest extends AbstractCairoTest {
                 .expectSize()
                 .returns(expectedResult);
 
+        final String batchExtract = switch (typeToExtract) {
+            case "byte" -> "json_extract(value, '.value')::BYTE";
+            case "short" -> "json_extract(value, '.value', 3)";
+            case "int" -> "json_extract(value, '.value', 5)";
+            case "long" -> "json_extract(value, '.value', 6)";
+            case "float", "double" -> "json_extract(value, '.value', 10)";
+            default -> throw new IllegalArgumentException(typeToExtract);
+        };
+        final String batchPlan = """
+                -----------------------------------------
+                | Id | Operation      | Table | Workers |
+                -----------------------------------------
+                |  0 | Sort           |       |       1 |
+                |  1 | └─Projection   |       |       1 |
+                |  2 |   └─Table Scan | items |       1 |
+                -----------------------------------------
+
+                  0 - keys: [doubled]
+                  1 - columns: [name, %s AS val, val * 2 AS doubled]
+                """.formatted(batchExtract);
         assertQuery("EXPLAIN " + query)
                 .noLeakCheck()
                 .noRandomAccess()
                 .expectSize()
-                .returns(expectedPlan);
+                .withBatchPlan(batchPlan)
+                .returns(sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH ? "QUERY PLAN\n" + batchPlan : expectedPlan);
     }
 
     private void testJsonProjectionInOrderByWithF(String type) throws Exception {

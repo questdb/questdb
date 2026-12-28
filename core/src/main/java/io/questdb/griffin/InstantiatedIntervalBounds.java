@@ -108,7 +108,11 @@ public final class InstantiatedIntervalBounds implements IntervalBoundSource {
         if (isSuspendable && BatchOpen.canSuspend(cursor, null)) {
             hasWaitingBound = true;
         }
-        final Function function = instantiator.instantiateSubquery(cursor, input, executionContext);
+        Function function = instantiator.instantiateSharedTimestamp(cursor, input, executionContext);
+        if (function != null) {
+            return record(function, isRecording ? new IntervalModelTemplate.TimestampCursor(cursor, input) : null);
+        }
+        function = instantiator.instantiateSubquery(cursor, input, executionContext);
         try {
             return record(ColumnType.isTimestamp(cursor.getDataType())
                     ? new ScalarSubQueryTimestampFunction(function, cursor.getPosition(), cursor.getDataType())
@@ -239,7 +243,7 @@ public final class InstantiatedIntervalBounds implements IntervalBoundSource {
      */
     @Override
     public void publishScalarBound(BoundExpression bound, OutputSchema input, Function function) {
-        if (bound instanceof CursorExpression cursor && function instanceof ScalarSubQueryTimestampFunction owner) {
+        if (bound instanceof CursorExpression cursor && function instanceof ScalarTimestampBoundHolder.Owner owner) {
             final ScalarTimestampBoundHolder holder = new ScalarTimestampBoundHolder(owner.getType());
             owner.setPublishHolder(holder);
             instantiator.shareScalarBound(cursor, input, holder);

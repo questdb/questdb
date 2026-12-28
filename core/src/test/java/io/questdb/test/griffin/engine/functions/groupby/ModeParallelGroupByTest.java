@@ -87,7 +87,8 @@ public class ModeParallelGroupByTest extends AbstractCairoTest {
                         ctx,
                         "SELECT " + ALL_MODES + " FROM tab WHERE k = $1",
                         ALL_MODES_HEADER + rowOf(key),
-                        "Group By workers: 4"
+                        "Group By workers: 4",
+                        "Group By"
                 );
             }
         });
@@ -120,7 +121,8 @@ public class ModeParallelGroupByTest extends AbstractCairoTest {
                             nulls\t\t\t\tnull
                             vals\tva\tsa\tya\t7
                             """,
-                    "Group By workers: 4"
+                    "Group By workers: 4",
+                    "Group By"
             );
         });
     }
@@ -141,7 +143,8 @@ public class ModeParallelGroupByTest extends AbstractCairoTest {
                     ctx,
                     "SELECT k, mode(NULL::VARCHAR) v, mode(NULL::STRING) s, mode(NULL::SYMBOL) sym, mode(NULL::LONG) l FROM tab ORDER BY k",
                     expected,
-                    "Group By workers: 4"
+                    "Group By workers: 4",
+                    "Group By"
             );
             ctx.getBindVariableService().clear();
             ctx.getBindVariableService().setVarchar(0, null);
@@ -152,7 +155,8 @@ public class ModeParallelGroupByTest extends AbstractCairoTest {
                     ctx,
                     "SELECT k, mode($1::VARCHAR) v, mode($2::STRING) s, mode(NULL::SYMBOL) sym, mode($3::LONG) l FROM tab ORDER BY k",
                     expected,
-                    "Group By workers: 4"
+                    "Group By workers: 4",
+                    "Group By"
             );
         });
     }
@@ -166,7 +170,8 @@ public class ModeParallelGroupByTest extends AbstractCairoTest {
                     ctx,
                     "WITH m AS (SELECT k, " + ALL_MODES + " FROM tab) SELECT * FROM m ORDER BY k",
                     KEYED_ALL_MODES,
-                    "Group By workers: 4"
+                    "Group By workers: 4",
+                    "Group By"
             );
         });
     }
@@ -186,7 +191,8 @@ public class ModeParallelGroupByTest extends AbstractCairoTest {
                             sa\tya\t1
                             sc\tyc\t1
                             """,
-                    "Group By workers: 4"
+                    "Group By workers: 4",
+                    "Group By"
             );
         });
     }
@@ -203,7 +209,8 @@ public class ModeParallelGroupByTest extends AbstractCairoTest {
                     ctx,
                     "SELECT t.k, " + prefixed("p") + " FROM t HORIZON JOIN tab p ON (k) LIST (0s) AS h ORDER BY t.k",
                     KEYED_ALL_MODES,
-                    "Async Horizon Join workers: 4"
+                    "Async Horizon Join workers: 4",
+                    "Horizon Join"
             );
         });
     }
@@ -229,7 +236,8 @@ public class ModeParallelGroupByTest extends AbstractCairoTest {
                             some\tvc\uD83D\uDE00\tyc\tsc\t0
                             vals\tva\u0105\tya\tsa\t-9223372036854775807
                             """,
-                    "Async Multi Horizon Join"
+                    "Async Multi Horizon Join",
+                    "Horizon Join"
             );
         });
     }
@@ -247,7 +255,8 @@ public class ModeParallelGroupByTest extends AbstractCairoTest {
                             ctx,
                             "SELECT " + prefixed("p") + " FROM t HORIZON JOIN tab p ON (k) LIST (0s) AS h WHERE t.k = '" + key + "'",
                             ALL_MODES_HEADER + rowOf(key),
-                            "Horizon Join workers: 4"
+                            "Horizon Join workers: 4",
+                            "Horizon Join"
                     );
                 }
             }
@@ -265,7 +274,8 @@ public class ModeParallelGroupByTest extends AbstractCairoTest {
                     ctx,
                     "SELECT k, " + ALL_MODES + " FROM tab WHERE k IN ('nulls', 'vals') ORDER BY k",
                     "k\t" + ALL_MODES_HEADER + "nulls\t" + NULLS_ROW + "vals\t" + VALS_ROW,
-                    "FilterOnValues"
+                    "FilterOnValues",
+                    "Frame Scan"
             );
         });
     }
@@ -288,7 +298,8 @@ public class ModeParallelGroupByTest extends AbstractCairoTest {
                             some\tsc\tyc
                             vals\tsa\tya
                             """,
-                    "Group By workers: 4"
+                    "Group By workers: 4",
+                    "Hash Join"
             );
         });
     }
@@ -298,10 +309,10 @@ public class ModeParallelGroupByTest extends AbstractCairoTest {
         runWithPool((engine, ctx) -> {
             createTab(engine, ctx);
             final String sql = "SELECT k, " + ALL_MODES + " FROM tab ORDER BY k";
-            assertModeQuery(engine, ctx, sql, KEYED_ALL_MODES, "Group By workers: 4");
+            assertModeQuery(engine, ctx, sql, KEYED_ALL_MODES, "Group By workers: 4", "Group By");
             // The serial plan never merges and must agree.
             ctx.setParallelGroupByEnabled(false);
-            assertModeQuery(engine, ctx, sql, KEYED_ALL_MODES, "GroupBy");
+            assertModeQuery(engine, ctx, sql, KEYED_ALL_MODES, "GroupBy", "Group By");
         });
     }
 
@@ -311,7 +322,7 @@ public class ModeParallelGroupByTest extends AbstractCairoTest {
         setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_SHARDING_THRESHOLD, 1);
         runWithPool((engine, ctx) -> {
             createTab(engine, ctx);
-            assertModeQuery(engine, ctx, "SELECT k, " + ALL_MODES + " FROM tab ORDER BY k", KEYED_ALL_MODES, "Group By workers: 4");
+            assertModeQuery(engine, ctx, "SELECT k, " + ALL_MODES + " FROM tab ORDER BY k", KEYED_ALL_MODES, "Group By workers: 4", "Group By");
         });
     }
 
@@ -324,14 +335,16 @@ public class ModeParallelGroupByTest extends AbstractCairoTest {
                     ctx,
                     "SELECT k, " + ALL_MODES + " FROM tab ORDER BY k LIMIT 2",
                     "k\t" + ALL_MODES_HEADER + "nulls\t" + NULLS_ROW + "some\t" + SOME_ROW,
-                    "Group By workers: 4"
+                    "Group By workers: 4",
+                    "Top K"
             );
             assertModeQuery(
                     engine,
                     ctx,
                     "SELECT k, " + ALL_MODES + " FROM tab ORDER BY k LIMIT -1",
                     "k\t" + ALL_MODES_HEADER + "vals\t" + VALS_ROW,
-                    "Group By workers: 4"
+                    "Group By workers: 4",
+                    "Top K"
             );
         });
     }
@@ -362,6 +375,7 @@ public class ModeParallelGroupByTest extends AbstractCairoTest {
                             + bucket.replace("#ts", "1970-01-11T00:00:00.000000Z")
                             + bucket.replace("#ts", "1970-01-21T00:00:00.000000Z")
                             + bucket.replace("#ts", "1970-01-31T00:00:00.000000Z"),
+                    "mv",
                     "mv"
             );
         });
@@ -379,7 +393,8 @@ public class ModeParallelGroupByTest extends AbstractCairoTest {
                             ctx,
                             "SELECT " + ALL_MODES + " FROM tab WHERE k = '" + key + "'",
                             ALL_MODES_HEADER + rowOf(key),
-                            "Group By workers: 4"
+                            "Group By workers: 4",
+                            "Group By"
                     );
                 }
             }
@@ -413,7 +428,8 @@ public class ModeParallelGroupByTest extends AbstractCairoTest {
                             + nullBucket.replace("#ts", "1970-01-11T00:00:00.000000Z")
                             + bucket.replace("#ts", "1970-01-21T00:00:00.000000Z")
                             + bucket.replace("#ts", "1970-01-31T00:00:00.000000Z"),
-                    "Group By workers: 4"
+                    "Group By workers: 4",
+                    "Stream Group By"
             );
             assertModeQuery(
                     engine,
@@ -424,7 +440,8 @@ public class ModeParallelGroupByTest extends AbstractCairoTest {
                             + bucket.replace("#ts", "1970-01-11T00:00:00.000000Z")
                             + bucket.replace("#ts", "1970-01-21T00:00:00.000000Z")
                             + bucket.replace("#ts", "1970-01-31T00:00:00.000000Z"),
-                    "Group By workers: 4"
+                    "Group By workers: 4",
+                    "Stream Group By"
             );
         });
     }
@@ -438,7 +455,8 @@ public class ModeParallelGroupByTest extends AbstractCairoTest {
                     ctx,
                     "SELECT * FROM (SELECT k, " + ALL_MODES + " FROM tab) WHERE k <> 'none' ORDER BY k",
                     KEYED_ALL_MODES,
-                    "Group By workers: 4"
+                    "Group By workers: 4",
+                    "Group By"
             );
         });
     }
@@ -453,7 +471,8 @@ public class ModeParallelGroupByTest extends AbstractCairoTest {
                     "SELECT * FROM (SELECT k, " + ALL_MODES + " FROM tab WHERE k = 'nulls' "
                             + "UNION ALL SELECT k, " + ALL_MODES + " FROM tab WHERE k = 'vals') ORDER BY k",
                     "k\t" + ALL_MODES_HEADER + "nulls\t" + NULLS_ROW + "vals\t" + VALS_ROW,
-                    "Group By workers: 4"
+                    "Group By workers: 4",
+                    "Union All"
             );
         });
     }
@@ -472,7 +491,8 @@ public class ModeParallelGroupByTest extends AbstractCairoTest {
                             some\tyc\t2
                             vals\tya\t3
                             """,
-                    "Group By workers: 4"
+                    "Group By workers: 4",
+                    "Cached Window"
             );
         });
     }
@@ -482,12 +502,14 @@ public class ModeParallelGroupByTest extends AbstractCairoTest {
             SqlExecutionContext ctx,
             String sql,
             String expected,
-            String planFragment
+            String planFragment,
+            String batchPlanFragment
     ) throws Exception {
         new QueryAssertion(engine, ctx, () -> {
         }, sql)
                 .noLeakCheck()
                 .withPlanContaining(planFragment)
+                .withBatchPlanContaining(batchPlanFragment)
                 .sizeMayVary()
                 .inferRandomAccess()
                 .inferTimestamp()

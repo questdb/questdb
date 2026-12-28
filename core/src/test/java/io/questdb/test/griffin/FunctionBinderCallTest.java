@@ -40,7 +40,6 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.IntFunction;
 import io.questdb.griffin.engine.functions.constants.IntConstant;
-import io.questdb.griffin.engine.functions.constants.NullConstant;
 import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.BoundExpressionRewriter;
@@ -54,6 +53,7 @@ import io.questdb.std.IntList;
 import io.questdb.std.LowerCaseCharSequenceObjHashMap;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.StringSink;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -265,8 +265,11 @@ public class FunctionBinderCallTest extends AbstractCairoTest {
         setProperty(PropertyKey.DEV_MODE_ENABLED, "true");
         assertMemoryLeak(() -> {
             execute("CREATE TABLE tab (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
-            final FunctionConstnessAudit.Result result = FunctionConstnessAudit.audit(engine.getFunctionFactoryCache(), configuration,
-                    sqlExecutionContext, FunctionConstnessAudit.UNBUILDABLE);
+            // Sample cursor arguments for touch(C) require a legacy PageFrameCursor factory
+            final FunctionConstnessAudit.Result[] resultHolder = new FunctionConstnessAudit.Result[1];
+            withQueryEngine(QueryEngine.LEGACY, () -> resultHolder[0] = FunctionConstnessAudit.audit(
+                    engine.getFunctionFactoryCache(), configuration, sqlExecutionContext, FunctionConstnessAudit.UNBUILDABLE));
+            final FunctionConstnessAudit.Result result = resultHolder[0];
             TestUtils.assertEquals("", result.failures);
             Assert.assertTrue(result.constantCount > 800);
             Assert.assertTrue(result.runtimeConstantCount > 500);
@@ -487,6 +490,41 @@ public class FunctionBinderCallTest extends AbstractCairoTest {
                             + "pg_get_partkeydef(I)]",
                     ignoring.toString()
             );
+        });
+    }
+
+    @Test
+    public void testSymbolsAloneLeaveACallParallelInBatch() throws Exception {
+        // legacy's function of a SYMBOL has a dictionary of its own, which keeps it and what reads it on one thread; the
+        // drivers of the batch engine share the dictionary, so that only what an aggregate itself asks for keeps it there
+        assertMemoryLeak(() -> {
+            final OutputSchema input = new OutputSchema()
+                    .add(20, "s", ColumnType.STRING, true)
+                    .add(21, "d", ColumnType.DOUBLE, true);
+            final int symbol = BoundExpression.NO_PARALLELISM;
+            final int serial = symbol | BoundExpression.SERIAL;
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+                 FunctionBindingHarness binder = new FunctionBindingHarness(engine, new FunctionParser(configuration, engine.getFunctionFactoryCache()))) {
+                final Object[][] calls = {
+                        {"upper(s)", 0}, {"s::SYMBOL", symbol}, {"s::SYMBOL::INT", symbol}, {"length(s::SYMBOL) + 1", symbol},
+                        {"CASE WHEN s::SYMBOL = 'a' THEN 1 ELSE 2 END", symbol}
+                };
+                for (Object[] call : calls) {
+                    final String text = (String) call[0];
+                    Assert.assertEquals(text, call[1], binder.bind(compiler.parseExpression(text), input, null, sqlExecutionContext).getFunctionFlags() & serial);
+                    binder.clear();
+                }
+                final Object[][] aggregates = {
+                        {"sum(d)", 0}, {"sum(s::SYMBOL::DOUBLE)", symbol}, {"count_distinct(s::SYMBOL)", symbol}, {"count(s::SYMBOL)", symbol},
+                        {"string_agg(s, ',')", serial}, {"string_agg(s::SYMBOL::STRING, ',')", serial}
+                };
+                for (Object[] aggregate : aggregates) {
+                    final String text = (String) aggregate[0];
+                    Assert.assertEquals(text, aggregate[1],
+                            binder.bindAggregate(compiler.parseExpression(text), input, null, sqlExecutionContext).getFunctionFlags() & serial);
+                    binder.clear();
+                }
+            }
         });
     }
 

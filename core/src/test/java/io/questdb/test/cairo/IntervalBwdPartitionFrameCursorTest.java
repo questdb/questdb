@@ -53,7 +53,6 @@ import io.questdb.std.DirectIntList;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
-import io.questdb.std.Misc;
 import io.questdb.std.Rnd;
 import io.questdb.std.Unsafe;
 import io.questdb.test.AbstractCairoTest;
@@ -473,6 +472,7 @@ public class IntervalBwdPartitionFrameCursorTest extends AbstractCairoTest {
             assertQuery("SELECT v FROM x WHERE timestamp IN '2020-01-01T20:00;9h' ORDER BY timestamp DESC")
                     .noLeakCheck()
                     .withPlanContaining("Interval backward scan")
+                    .withBatchPlanContaining("Interval Scan", "order: timestamp desc")
                     .returns("v\n1\n");
         });
     }

@@ -37,6 +37,7 @@
 //!            name u16      index of the instruction's operation in names
 //!            flags u16     the expression's function flags, and NEGATED
 //!            type i32      the type code of the result
+//!            position i32  where the expression starts in the statement
 //!            arg count u16, immediate count u16
 //!            args u16[]    indexes of earlier instructions
 //!            imms i64[]    the operation's parameters
@@ -60,18 +61,28 @@
 
 use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::error::{KernelError, KernelResult};
+use crate::kernel::expr::arena::Texts;
+use crate::kernel::expr::errors::Failures;
 use crate::kernel::expr::eval::{Batch, Evaluator, Memory};
-use crate::kernel::expr::keyed::{self, Site};
+use crate::kernel::expr::filter::{self, Conjunct};
+use crate::kernel::expr::keyed::{self, DictSites, Site};
 use crate::kernel::expr::ops;
+use crate::kernel::expr::ops::decimal::digits;
 use crate::kernel::expr::order::Order;
+use crate::kernel::expr::output::{self, Root};
+use crate::kernel::expr::pieces::Scratch;
 use crate::kernel::expr::prepared::{prepare, Preparation};
-use crate::kernel::expr::registry::{self, Conversion, Op, Scope};
+use crate::kernel::expr::registers::{self, Layout, Room};
+use crate::kernel::expr::registry::{self, Args, Conversion, Cx, Mode, Op, Role, Scope};
 use crate::kernel::expr::services::Services;
-use crate::kernel::expr::slots::{SlotType, Slots};
-use crate::kernel::expr::types::SqlType;
+use crate::kernel::expr::slots::Slots;
+use crate::kernel::expr::types::{tag, SqlType};
+use crate::kernel::expr::vector::{Sel, Vector, MAX_WIDTH};
 use crate::kernel::simd::Tier;
 use alloc_checked::claim::Claim;
-use std::ops::Range;
+use std::cell::RefCell;
+use std::mem::size_of;
+use std::sync::OnceLock;
 
 pub const MAGIC: u32 = u32::from_le_bytes(*b"QXP1");
 pub const VERSION: u16 = 1;
@@ -86,6 +97,12 @@ pub mod flags {
     pub const RANDOM: u16 = 16;
     /// The overload is the negation of its operation, as `!=` is of `=`.
     pub const NEGATED: u16 = 1 << 8;
+    /// Java looks the keys up for which a BOOLEAN of one SYMBOL column holds, those
+    /// for which it does not with [`NEGATED`]. The last immediate names the lookup,
+    /// see [`Symbols::looked_up`](crate::kernel::expr::symbols::Symbols::looked_up).
+    pub const LOOKED_UP: u16 = 1 << 9;
+    /// Every reader of this root takes compact 64-bit decimals, see [`layout::COMPACT`](crate::kernel::expr::input::layout::COMPACT).
+    pub const COMPACT: u16 = 1 << 10;
 }
 
 /// The most instructions a program holds, so that an index fits in a u16.
@@ -101,12 +118,20 @@ pub const HEAVY: u16 = u16::MAX;
 #[derive(Clone)]
 pub struct Instr {
     pub op: Op,
+    /// The type of the values, a decimal in the digits they need, see
+    /// [`crate::kernel::expr::ops::decimal::digits`].
     pub ty: SqlType,
+    /// The type SQL gives the expression, which errors show.
+    pub declared: SqlType,
     pub flags: u16,
     /// Where the query has the expression, which some errors show.
     pub position: i32,
-    args: Range<u32>,
-    imms: Range<u32>,
+    /// Where its arguments and its immediates start among those of the program, and how
+    /// many it has.
+    first_arg: u32,
+    first_imm: u32,
+    arg_count: u16,
+    imm_count: u16,
     /// Whether this instruction or any instruction of its subtree can fail
     /// on a row, so that evaluating it on a row no reader needs could raise
     /// an error the row should not raise. A column that holds errors makes
@@ -114,10 +139,10 @@ pub struct Instr {
     /// `State::mark_fallible`. What only a preparation evaluates does not
     /// count.
     pub can_fail: bool,
-    /// How many light kernels compute the value, [`HEAVY`] when another
-    /// operation does too. Where that is little, an operation that chooses
-    /// between values computes them at every row rather than choose the rows
-    /// first.
+    /// How many light kernels take as long as the value of a row does, [`HEAVY`]
+    /// when none tells, and 0 for a value that holds for the execution. Where that is
+    /// little, an operation that chooses between values computes them at every row
+    /// rather than choose the rows first.
     pub work: u16,
     /// How long the value holds.
     pub scope: Scope,
@@ -129,25 +154,42 @@ pub struct Instr {
     /// holds errors, and none is a site or prepares a kernel. A tree of more
     /// than [`MAX_LEVELS`] is not straight.
     pub levels: u8,
-    /// Whether the value depends on constants alone, cannot fail and points at
-    /// nothing a batch writes, so that a vector that holds it keeps it.
-    pub is_lasting: bool,
+    /// Whether an execution computes the value once, before its first batch, see
+    /// [`registers::held`].
+    pub is_held: bool,
+    /// Whether the instruction writes the memory of an output of a fixed width, and no other.
+    pub is_output: bool,
+    /// Whether the values are decimals of more than 64 bits that every reader takes compact,
+    /// see [`Vector::try_compact`].
+    pub is_compactable: bool,
+    /// The arena of the texts it computes, see [`Texts`].
+    pub arena: u16,
+    pub room: Room,
 }
 
 impl Instr {
     /// Whether the instruction reads no other.
     pub fn is_leaf(&self) -> bool {
-        self.args.is_empty()
+        self.arg_count == 0
     }
 }
 
 impl Claim for Instr {}
 
-/// The values of `values` in the memory they take: a query's factory holds its
+// a factory holds the instructions of its programs from the plan on
+const _: () = assert!(size_of::<Instr>() <= 80 && size_of::<Op>() <= 32);
+
+/// The memory that a list of a program may have to spare. Less is not worth a copy.
+const SPARE_BYTES: usize = 512;
+
+/// The values of `values` in about the memory they take: a query's factory holds its
 /// programs from the plan on.
-fn fitted<T: Claim>(values: &AcVec<T>) -> KernelResult<AcVec<T>> {
+fn fitted<T: Claim>(values: AcVec<T>) -> KernelResult<AcVec<T>> {
+    if (values.capacity() - values.len()) * size_of::<T>() <= SPARE_BYTES {
+        return Ok(values);
+    }
     let mut fitted = AcVec::with_capacity_in(values.len(), values.allocator().clone())?;
-    fitted.extend_from_slice(values)?;
+    fitted.extend_from_slice(&values)?;
     Ok(fitted)
 }
 
@@ -158,16 +200,32 @@ pub struct Program {
     args: AcVec<u16>,
     imms: AcVec<i64>,
     roots: AcVec<u16>,
-    /// The values of the constants, which views point into: nothing moves or
+    /// The type Java gave each root. A decimal the instruction computes can have fewer digits.
+    root_types: AcVec<SqlType>,
+    /// The texts of the constants, which views point into: nothing moves or
     /// changes them.
     pool: AcVec<u8>,
+    /// The values of the constants, which the vectors of every state read in place.
+    constants: AcVec<Constant>,
     column_count: u32,
-    slots: AcVec<Option<SlotType>>,
     /// The prepared kernels, in the order of their instructions.
     preparations: AcVec<Preparation>,
     sites: AcVec<Site>,
+    /// There once a batch has a column with a dictionary, see [`Program::dict_sites`].
+    dict_sites: OnceLock<DictSites>,
     order: Order,
+    outputs: AcVec<Root>,
+    /// The conjuncts of the root of a filter, none for any other program.
+    conjuncts: AcVec<Conjunct>,
+    layout: Layout,
+    scratch: Scratch,
+    /// Whether a row of a root can fail on a value, excluding pure symbol
+    /// dictionary interning.
+    can_fail_row: bool,
 }
+
+/// A value of up to [`MAX_WIDTH`] bytes, aligned for any type.
+pub type Constant = [u64; MAX_WIDTH / size_of::<u64>()];
 
 // The drivers of a query share its program, prepared kernels included.
 const _: fn() = || {
@@ -184,6 +242,99 @@ impl Program {
         Ok(program)
     }
 
+    /// Finds out how the instructions evaluate best: which of them values by symbol key,
+    /// which once for an execution, in which order, and where each writes its values. Each
+    /// step reads what the ones before it found.
+    fn plan(&mut self, allocator: &QdbAllocator) -> KernelResult<()> {
+        self.sites = keyed::sites(self, allocator)?;
+        for (site, &Site { instr, .. }) in self.sites.iter().enumerate() {
+            self.instrs[instr as usize].site = Some(site as u16);
+        }
+        registers::mark_held(&mut self.instrs, &self.args);
+        for at in 0..self.instrs.len() {
+            self.instrs[at].levels = self.levels(&self.instrs[at]);
+        }
+        self.mark_compactable();
+        self.order = Order::of(self, allocator)?;
+        self.conjuncts = filter::conjuncts(self, allocator)?;
+        self.outputs = output::roots(self, allocator)?;
+        self.assign_arenas(allocator)?;
+        output::mark_writers(self)?;
+        let (layout, rooms) = registers::assign(self, allocator)?;
+        self.layout = layout;
+        for (instr, &room) in self.instrs.iter_mut().zip(rooms.iter()) {
+            instr.room = room;
+        }
+        self.scratch = Scratch::of(self);
+        Ok(())
+    }
+
+    /// Finds the decimals of 128 and 256 bits all of whose readers take compact values.
+    fn mark_compactable(&mut self) {
+        let Self { instrs, args, roots, .. } = self;
+        for instr in instrs.iter_mut() {
+            let is_wide = matches!(instr.ty.tag(), tag::DECIMAL128 | tag::DECIMAL256);
+            instr.is_compactable = is_wide && !instr.is_held && instr.site.is_none();
+        }
+        for &root in roots.iter() {
+            if instrs[root as usize].flags & flags::COMPACT == 0 {
+                instrs[root as usize].is_compactable = false;
+            }
+        }
+        // the readers of a value come after it
+        for at in (0..instrs.len()).rev() {
+            let (op, is_compactable) = (instrs[at].op, instrs[at].is_compactable);
+            for (index, &arg) in args_of(args, &instrs[at]).iter().enumerate() {
+                instrs[arg as usize].is_compactable &= match op {
+                    Op::Kernel(kernel) | Op::Guarded { kernel, .. } => kernel.takes_compact,
+                    // its value is that of the argument
+                    Op::Ref => is_compactable,
+                    // the first argument is the value that every REF names
+                    Op::Let => index == 0 || is_compactable,
+                    _ => false,
+                };
+            }
+        }
+    }
+
+    /// Gives the texts that hold for an execution, and those of each VARCHAR output, an
+    /// arena of their own.
+    fn assign_arenas(&mut self, allocator: &QdbAllocator) -> KernelResult<()> {
+        let Self { instrs, args, outputs, .. } = self;
+        if !instrs.iter().any(|instr| instr.ty.is_variable()) {
+            return Ok(());
+        }
+        let mut open = AcVec::new_in(allocator.clone());
+        for (at, instr) in instrs.iter().enumerate() {
+            if instr.is_held {
+                open.push((at as u16, Texts::HELD))?;
+            }
+        }
+        for root in outputs.iter().filter(|root| root.ty == SqlType::VARCHAR) {
+            open.push((root.instr, root.arena))?;
+        }
+        while let Some(&(at, arena)) = open.as_slice().last() {
+            open.truncate(open.len() - 1);
+            let instr = &mut instrs[at as usize];
+            if instr.arena == arena
+                || instr.arena == Texts::HELD
+                || (instr.is_held && arena != Texts::HELD)
+            {
+                continue;
+            }
+            instr.arena = arena;
+            let args = args_of(args, instr);
+            for (index, &arg) in args.iter().enumerate() {
+                // the text of an output is one that a kernel computed, or that of the
+                // operand which it chooses
+                if arena == Texts::HELD || instr.op.is_choice(index, args.len()) {
+                    open.push((arg, arena))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Prepares the kernels whose setup is constant. One whose setup has an
     /// invalid value stays unprepared, with those that follow it, which may
     /// depend on it: the states report the error when they open.
@@ -197,8 +348,8 @@ impl Program {
         }
         let allocator = self.allocator().clone();
         let tier = Tier::detect();
-        let slots = Slots::new(self, tier, &allocator)?;
         let mut memory = Memory::new(self, &allocator)?;
+        memory.registers.begin_ahead(self)?;
         let mut evaluator = Evaluator::new(allocator.clone(), tier);
         for at in 0..self.preparations.len() {
             let Preparation { instr, scope, .. } = self.preparations[at];
@@ -207,16 +358,16 @@ impl Program {
             }
             let batch = Batch {
                 program: self,
-                slots: &slots,
+                slots: Slots::NONE,
                 columns: &[],
                 rows: 1,
-                fallible: &[],
-                has_input_errors: false,
+                fallible: None,
                 keyed: None,
+                dict_keyed: None,
                 services: Services::NONE,
                 is_drawn: false,
             };
-            memory.begin();
+            memory.clear(self);
             let kernel = prepare(instr, &batch, &mut evaluator, &mut memory, &allocator)?;
             if kernel.is_none() {
                 break;
@@ -230,6 +381,12 @@ impl Program {
         &self.instrs
     }
 
+    pub fn instr_mut(&mut self, index: usize) -> KernelResult<&mut Instr> {
+        self.instrs
+            .get_mut(index)
+            .ok_or_else(|| KernelError::invalid(format!("no instruction {index}")))
+    }
+
     pub fn instr(&self, index: usize) -> KernelResult<&Instr> {
         self.instrs
             .get(index)
@@ -239,14 +396,9 @@ impl Program {
     /// The [`Instr::levels`] of `instr`, whose operands know theirs.
     fn levels(&self, instr: &Instr) -> u8 {
         match instr.op {
+            _ if instr.is_held => 1,
             _ if instr.site.is_some() => 0,
-            Op::Column { .. }
-            | Op::Constant { .. }
-            | Op::ConstantList { .. }
-            | Op::Bind { .. }
-            | Op::BindList { .. }
-            | Op::Fixed { .. }
-            | Op::Ref => 1,
+            Op::Column { .. } | Op::Ref => 1,
             Op::Kernel(_) | Op::Reversed(_) | Op::Guarded { .. } => {
                 let mut below = self.args(instr).iter().enumerate().map(|(at, &arg)| {
                     let arg = self.instrs.get(arg as usize)?;
@@ -267,19 +419,53 @@ impl Program {
     }
 
     pub fn args(&self, instr: &Instr) -> &[u16] {
-        self.args
-            .get(instr.args.start as usize..instr.args.end as usize)
-            .unwrap_or(&[])
+        args_of(&self.args, instr)
     }
 
     pub fn imms(&self, instr: &Instr) -> &[i64] {
-        self.imms
-            .get(instr.imms.start as usize..instr.imms.end as usize)
-            .unwrap_or(&[])
+        range_of(&self.imms, instr.first_imm, instr.imm_count)
     }
 
     pub fn roots(&self) -> &[u16] {
         &self.roots
+    }
+
+    /// The type of the values of each root for its reader.
+    pub fn root_types(&self) -> &[SqlType] {
+        &self.root_types
+    }
+
+    /// How many roots are a VARCHAR.
+    pub fn text_outputs(&self) -> usize {
+        let is_text = |ty: &&SqlType| **ty == SqlType::VARCHAR;
+        self.root_types.iter().filter(is_text).count()
+    }
+
+    /// Whether a kernel may [cut](crate::kernel::error::KernelError::cut) a piece.
+    pub fn may_cut(&self) -> bool {
+        self.instrs
+            .iter()
+            .any(|instr| matches!(instr.op, Op::Prepared(preparer) if preparer.may_cut))
+    }
+
+    /// The output of each root.
+    pub fn outputs(&self) -> &[Root] {
+        &self.outputs
+    }
+
+    /// The conjuncts of a filter, in the order of the query, or none when the program
+    /// computes anything else.
+    pub fn conjuncts(&self) -> &[Conjunct] {
+        &self.conjuncts
+    }
+
+    pub fn layout(&self) -> &Layout {
+        &self.layout
+    }
+
+    /// What the values between the columns and the outputs take.
+    pub fn scratch(&self) -> &Scratch {
+        &self.scratch
     }
 
     /// Whether a row of a root can fail, see [`Instr::can_fail`]. A constant
@@ -291,8 +477,21 @@ impl Program {
             .any(|root| root.can_fail && root.scope != Scope::Program)
     }
 
+    /// Whether a row of a root can fail on a value, excluding pure symbol
+    /// dictionary interning. A constant root reads no row.
+    pub fn can_fail_row(&self) -> bool {
+        self.can_fail_row
+    }
+
     pub fn pool(&self) -> &[u8] {
         &self.pool
+    }
+
+    /// The value of an [`Op::Constant`].
+    pub fn constant(&self, at: u32) -> KernelResult<&Constant> {
+        self.constants
+            .get(at as usize)
+            .ok_or_else(|| KernelError::invalid(format!("no constant {at}")))
     }
 
     /// The allocator of the program, and of what a state keeps for as long as it
@@ -306,12 +505,6 @@ impl Program {
         self.column_count
     }
 
-    /// What the instructions expect in each slot, or `None` for a slot that
-    /// none reads.
-    pub fn slots(&self) -> &[Option<SlotType>] {
-        &self.slots
-    }
-
     /// The instructions that depend on one SYMBOL column alone, see
     /// [`crate::kernel::expr::keyed`].
     pub fn sites(&self) -> &[Site] {
@@ -322,6 +515,25 @@ impl Program {
         self.sites
             .get(index as usize)
             .ok_or_else(|| KernelError::invalid(format!("no site {index}")))
+    }
+
+    /// The instructions that depend on one `layout::DICT`-eligible column alone. The first call,
+    /// for a batch with such a column, finds them.
+    pub fn dict_sites(&self) -> KernelResult<&DictSites> {
+        match self.dict_sites.get() {
+            Some(sites) => Ok(sites),
+            None => {
+                // the one of a driver that was faster stays
+                let sites = DictSites::of(self, self.allocator())?;
+                Ok(self.dict_sites.get_or_init(|| sites))
+            }
+        }
+    }
+
+    /// The [sites](Program::dict_sites) that a batch before found, if any did.
+    #[inline(always)]
+    pub fn found_dict_sites(&self) -> Option<&DictSites> {
+        self.dict_sites.get()
     }
 
     /// The calls whose rows evaluate in an order of their own.
@@ -343,15 +555,47 @@ impl Program {
     }
 }
 
+/// The text whose symbol instruction `at` computes, if it does.
+fn interned(instrs: &[Instr], args: &[u16], at: u16) -> Option<u16> {
+    let instr = instrs.get(at as usize)?;
+    let text = args_of(args, instr).first().copied();
+    text.filter(|_| ops::interns(&instr.op))
+}
+
+/// The VARCHAR whose STRING or SYMBOL instruction `at` computes, if it does.
+fn decoded(instrs: &[Instr], args: &[u16], at: u16) -> Option<u16> {
+    let instr = instrs.get(interned(instrs, args, at).unwrap_or(at) as usize)?;
+    let is_decoding = matches!(instr.op, Op::Kernel(kernel) if kernel.role == Role::Decoding);
+    let text = args_of(args, instr).first().copied();
+    text.filter(|_| is_decoding)
+}
+
+pub(super) fn args_of<'a>(args: &'a [u16], instr: &Instr) -> &'a [u16] {
+    range_of(args, instr.first_arg, instr.arg_count)
+}
+
+fn range_of<T>(values: &[T], first: u32, count: u16) -> &[T] {
+    let first = first as usize;
+    values
+        .get(first..first + count as usize)
+        .unwrap_or_default()
+}
+
 /// An instruction as Java wrote it, before its operation resolves.
 pub struct RawInstr<'a> {
     pub name: &'a str,
     pub flags: u16,
+    /// The type of the values, see [`Instr::ty`].
     pub ty: SqlType,
+    /// The type SQL gives the expression.
+    pub declared: SqlType,
     pub position: i32,
     /// The final indexes of the arguments, after the conversions the
     /// arguments' own resolutions inserted.
     pub args: &'a [u16],
+    /// The SQL source positions of the raw arguments as Java wrote them, before `Op::Forward`
+    /// collapses a no-op cast onto its operand.
+    pub arg_positions: &'a [i32],
     pub imms: &'a [i64],
 }
 
@@ -359,7 +603,9 @@ pub struct RawInstr<'a> {
 /// and the scopes of the arguments, and the constant pool.
 pub struct Context<'a> {
     pub(crate) instrs: &'a [Instr],
+    pub(crate) args: &'a [u16],
     pub(crate) pool: &'a [u8],
+    pub(crate) constants: &'a RefCell<AcVec<Constant>>,
 }
 
 impl Context<'_> {
@@ -380,7 +626,79 @@ impl Context<'_> {
     pub fn pool(&self) -> &[u8] {
         self.pool
     }
+
+    /// Whether argument `index` is a STRING or a SYMBOL that decodes a VARCHAR, see
+    /// [`Mode::Encoded`].
+    pub fn is_decoded(&self, raw: &RawInstr, index: usize) -> bool {
+        let arg = raw.args.get(index);
+        arg.is_some_and(|&arg| decoded(self.instrs, self.args, arg).is_some())
+    }
+
+    /// The bytes of argument `index` when it is a constant of the query, a
+    /// [`View`](crate::kernel::expr::view::View) for one whose size varies.
+    pub fn constant(&self, raw: &RawInstr, index: usize) -> KernelResult<Option<[u8; MAX_WIDTH]>> {
+        let arg = self.arg(raw, index)?;
+        let Op::Constant { at } = arg.op else {
+            return Ok(None);
+        };
+        // an operation with arguments may have a fixed value too
+        let constant = self.constants.borrow().get(at as usize).copied();
+        Ok(constant.filter(|_| arg.is_leaf()).map(|constant| {
+            let mut bytes = [0; MAX_WIDTH];
+            for (bytes, word) in bytes.as_chunks_mut().0.iter_mut().zip(constant) {
+                *bytes = word.to_le_bytes();
+            }
+            bytes
+        }))
+    }
+
+    /// The operation whose value is `value` at every row.
+    pub fn fixed(&self, value: [u8; MAX_WIDTH]) -> KernelResult<Op> {
+        add_constant(self.constants, value)
+    }
 }
+
+/// Adds `value` to `constants`, and returns the operation that has it.
+fn add_constant(constants: &RefCell<AcVec<Constant>>, value: [u8; MAX_WIDTH]) -> KernelResult<Op> {
+    let mut constant = Constant::default();
+    for (word, &bytes) in constant.iter_mut().zip(value.as_chunks().0) {
+        *word = u64::from_le_bytes(bytes);
+    }
+    let mut constants = constants.borrow_mut();
+    constants.push(constant)?;
+    Ok(Op::Constant { at: constants.len() as u32 - 1 })
+}
+
+/// What a parse keeps of an instruction as Java wrote it.
+#[derive(Copy, Clone)]
+struct Written {
+    /// Its final index.
+    at: u16,
+    position: i32,
+    ty: SqlType,
+    is_root: bool,
+    /// Whether an instruction read it.
+    is_read: bool,
+    /// The first instruction of its tree, and the size of the tree.
+    tree: (usize, usize),
+    /// The last REF that names it, or 0.
+    last_ref: usize,
+}
+
+impl Written {
+    /// One that the parse has not reached.
+    const NEW: Self = Self {
+        at: 0,
+        position: 0,
+        ty: SqlType::UNDEFINED,
+        is_root: false,
+        is_read: false,
+        tree: (0, 0),
+        last_ref: 0,
+    };
+}
+
+impl Claim for Written {}
 
 struct Builder {
     allocator: QdbAllocator,
@@ -390,10 +708,13 @@ struct Builder {
     /// The final indexes of the current instruction's arguments.
     converted: AcVec<u16>,
     instrs: AcVec<Instr>,
+    /// Per-instruction `can_fail_row` flags kept transiently while building,
+    /// parallel to `instrs` so [`Instr`] keeps its compact 80-byte size.
+    can_fail_rows: AcVec<bool>,
     args: AcVec<u16>,
     imms: AcVec<i64>,
+    constants: RefCell<AcVec<Constant>>,
     column_count: u32,
-    slots: AcVec<Option<SlotType>>,
     preparations: AcVec<Preparation>,
 }
 
@@ -403,10 +724,11 @@ impl Builder {
             conversions: AcVec::new_in(allocator.clone()),
             converted: AcVec::new_in(allocator.clone()),
             instrs: AcVec::new_in(allocator.clone()),
+            can_fail_rows: AcVec::new_in(allocator.clone()),
             args: AcVec::new_in(allocator.clone()),
             imms: AcVec::new_in(allocator.clone()),
+            constants: RefCell::new(AcVec::new_in(allocator.clone())),
             column_count: 0,
-            slots: AcVec::new_in(allocator.clone()),
             preparations: AcVec::new_in(allocator.clone()),
             allocator,
         }
@@ -443,15 +765,22 @@ impl Builder {
         // to find it: once to skip, then to build, so a constant's resolution
         // can read its value.
         let instructions_at = reader.at;
+        let (mut args, mut most_args, mut imms, mut most_imms) = (0, 0, 0, 0);
         for _ in 0..instr_count {
             reader.skip(12)?;
             let arg_count = reader.u16()? as usize;
             let imm_count = reader.u16()? as usize;
             reader.skip(arg_count * 2 + imm_count * 8)?;
+            (args, most_args) = (args + arg_count, most_args.max(arg_count));
+            (imms, most_imms) = (imms + imm_count, most_imms.max(imm_count));
         }
-        let mut raw_roots = AcVec::with_capacity_in(root_count, self.allocator.clone())?;
+        let mut written = AcVec::with_capacity_in(instr_count, self.allocator.clone())?;
+        written.resize(instr_count, Written::NEW)?;
+        let roots_at = reader.at;
         for _ in 0..root_count {
-            raw_roots.push(reader.u16()?)?;
+            if let Some(root) = written.get_mut(reader.u16()? as usize) {
+                root.is_root = true;
+            }
         }
         let mut pool = AcVec::with_capacity_in(pool_size, self.allocator.clone())?;
         pool.extend_from_slice(reader.bytes(pool_size)?)?;
@@ -462,16 +791,16 @@ impl Builder {
             )));
         }
 
-        // The final index of each instruction Java wrote, and whether a
-        // reader read it.
-        let mut final_index = AcVec::with_capacity_in(instr_count, self.allocator.clone())?;
-        let mut is_read = AcVec::with_capacity_in(instr_count, self.allocator.clone())?;
-        // The first instruction of the tree of each, and the size of the tree.
-        let mut trees = AcVec::with_capacity_in(instr_count, self.allocator.clone())?;
-        // The last REF that names each, or 0.
-        let mut last_ref = AcVec::with_capacity_in(instr_count, self.allocator.clone())?;
-        let mut raw_args = AcVec::new_in(self.allocator.clone());
-        let mut raw_imms = AcVec::new_in(self.allocator.clone());
+        // the conversions of arguments come on top
+        self.instrs = AcVec::with_capacity_in(instr_count, self.allocator.clone())?;
+        self.can_fail_rows = AcVec::with_capacity_in(instr_count, self.allocator.clone())?;
+        self.args = AcVec::with_capacity_in(args, self.allocator.clone())?;
+        self.imms = AcVec::with_capacity_in(imms, self.allocator.clone())?;
+        self.conversions = AcVec::with_capacity_in(most_args, self.allocator.clone())?;
+        self.converted = AcVec::with_capacity_in(most_args, self.allocator.clone())?;
+        let mut raw_args = AcVec::with_capacity_in(most_args, self.allocator.clone())?;
+        let mut raw_arg_positions = AcVec::with_capacity_in(most_args, self.allocator.clone())?;
+        let mut raw_imms = AcVec::with_capacity_in(most_imms, self.allocator.clone())?;
         reader.at = instructions_at;
         for index in 0..instr_count {
             let name = reader.u16()? as usize;
@@ -487,6 +816,7 @@ impl Builder {
             })?;
             let (mut first, mut size, mut previous) = (index, 1, 0);
             raw_args.clear();
+            raw_arg_positions.clear();
             for at in 0..arg_count {
                 let arg = reader.u16()? as usize;
                 if arg >= index {
@@ -494,28 +824,30 @@ impl Builder {
                         "instruction {index} reads instruction {arg}, which does not precede it"
                     )));
                 }
-                let read: &mut bool = &mut is_read[arg];
-                if *read {
+                let read: &mut Written = &mut written[arg];
+                if read.is_read {
                     return Err(KernelError::invalid(format!(
                         "instruction {arg} has more than one reader"
                     )));
                 }
-                raw_args.push(final_index[arg])?;
+                raw_args.push(read.at)?;
+                raw_arg_positions.push(read.position)?;
                 if name == "REF" {
-                    last_ref[arg] = index;
+                    read.last_ref = index;
                     continue;
                 }
-                *read = true;
-                if last_ref[arg] > 0 && !(name == "LET" && at == 0) {
+                read.is_read = true;
+                if read.last_ref > 0 && !(name == "LET" && at == 0) {
                     return Err(KernelError::invalid(format!(
                         "instruction {} names instruction {arg} outside of a LET of its value",
-                        last_ref[arg]
+                        read.last_ref
                     )));
                 }
-                let (tree, count): (usize, usize) = trees[arg];
+                let (tree, count) = read.tree;
                 if name == "LET"
                     && at == 1
-                    && ((tree, count + previous) != (previous + 1, arg) || last_ref[previous] > arg)
+                    && ((tree, count + previous) != (previous + 1, arg)
+                        || written[previous].last_ref > arg)
                 {
                     return Err(KernelError::invalid(format!(
                         "the body of LET {index} does not follow its value"
@@ -533,81 +865,109 @@ impl Builder {
                 name,
                 flags,
                 ty,
+                declared: ty,
                 position,
                 args: &raw_args,
+                arg_positions: &raw_arg_positions,
                 imms: &raw_imms,
             };
-            let at = self.add(&raw, &pool)?;
-            final_index.push(at)?;
-            is_read.push(false)?;
-            trees.push((first, size))?;
-            last_ref.push(0)?;
+            let mut at = self.add(raw, &pool)?;
+            let is_root = written[index].is_root;
+            if is_root {
+                at = self.read_as(at, ty, position)?;
+                if flags & flags::COMPACT != 0 {
+                    self.instrs[at as usize].flags |= flags::COMPACT;
+                }
+            }
+            let tree = (first, size);
+            written[index] = Written { at, position, ty, is_root, tree, ..Written::NEW };
         }
         let mut roots = AcVec::with_capacity_in(root_count, self.allocator.clone())?;
-        for &root in raw_roots.iter() {
-            let root = root as usize;
-            if root >= instr_count {
+        let mut root_types = AcVec::with_capacity_in(root_count, self.allocator.clone())?;
+        reader.at = roots_at;
+        for _ in 0..root_count {
+            let root = reader.u16()? as usize;
+            let Some(instr) = written.get_mut(root) else {
                 return Err(KernelError::invalid(format!(
                     "root {root} is no instruction"
                 )));
-            }
-            if is_read[root] {
+            };
+            if instr.is_read {
                 return Err(KernelError::invalid(format!(
                     "root {root} is also the argument of an instruction"
                 )));
             }
-            if last_ref[root] > 0 {
+            if instr.last_ref > 0 {
                 return Err(KernelError::invalid(format!(
                     "instruction {} names root {root}",
-                    last_ref[root]
+                    instr.last_ref
                 )));
             }
-            is_read[root] = true;
-            roots.push(final_index[root])?;
+            instr.is_read = true;
+            roots.push(instr.at)?;
+            root_types.push(instr.ty)?;
         }
-        if let Some(unread) = is_read.iter().position(|&read| !read) {
+        if let Some(unread) = written.iter().position(|instr| !instr.is_read) {
             return Err(KernelError::invalid(format!(
                 "instruction {unread} is neither a root nor read by an instruction"
             )));
         }
+        let can_fail_row = roots.iter().any(|&root| {
+            let at = root as usize;
+            self.can_fail_rows.get(at).copied().unwrap_or(false)
+                && self
+                    .instrs
+                    .get(at)
+                    .is_some_and(|instr| instr.scope != Scope::Program)
+        });
         let mut program = Program {
-            instrs: fitted(&self.instrs)?,
-            args: fitted(&self.args)?,
-            imms: fitted(&self.imms)?,
+            instrs: fitted(self.instrs)?,
+            args: fitted(self.args)?,
+            imms: fitted(self.imms)?,
             roots,
+            root_types,
             pool,
+            constants: fitted(self.constants.into_inner())?,
             column_count: self.column_count,
-            slots: self.slots,
             preparations: self.preparations,
             sites: AcVec::new_in(self.allocator.clone()),
+            dict_sites: OnceLock::new(),
             order: Order::new(self.allocator.clone()),
+            outputs: AcVec::new_in(self.allocator.clone()),
+            conjuncts: AcVec::new_in(self.allocator.clone()),
+            layout: Layout::new(self.allocator.clone()),
+            scratch: Scratch::default(),
+            can_fail_row,
         };
-        program.sites = keyed::sites(&program, &self.allocator)?;
-        program.order = Order::of(&program, &self.allocator)?;
-        for (site, &Site { instr, .. }) in program.sites.iter().enumerate() {
-            program.instrs[instr as usize].site = Some(site as u16);
-        }
-        for at in 0..program.instrs.len() {
-            let levels = program.levels(&program.instrs[at]);
-            let instr = &mut program.instrs[at];
-            instr.levels = levels;
-            // the texts a kernel makes lie in an arena, which the next batch clears
-            instr.is_lasting = instr.scope == Scope::Program
-                && !instr.can_fail
-                && (instr.is_leaf() || !instr.ty.is_variable());
-        }
+        program.plan(&self.allocator)?;
         Ok(program)
     }
 
     /// Resolves an instruction, inserts the conversions of its arguments its
     /// operation asks for, and appends it. Returns its final index.
-    fn add(&mut self, raw: &RawInstr, pool: &[u8]) -> KernelResult<u16> {
+    fn add(&mut self, mut raw: RawInstr, pool: &[u8]) -> KernelResult<u16> {
+        for (index, &arg) in raw.args.iter().enumerate() {
+            let cx = Context {
+                instrs: &self.instrs,
+                args: &self.args,
+                pool,
+                constants: &self.constants,
+            };
+            if let Some(ty) = digits::constant_type(&raw, &cx, index)? {
+                // this instruction is the only reader of the constant
+                self.instrs[arg as usize].ty = ty;
+            }
+        }
+        let cx = Context {
+            instrs: &self.instrs,
+            args: &self.args,
+            pool,
+            constants: &self.constants,
+        };
+        raw.ty = digits::computed_type(&raw, &cx)?;
+        let raw = &raw;
         self.conversions.clear();
-        let op = registry::resolve(
-            raw,
-            &Context { instrs: &self.instrs, pool },
-            &mut self.conversions,
-        )?;
+        let mut op = registry::resolve(raw, &cx, &mut self.conversions)?;
         self.converted.clear();
         for (index, &arg) in raw.args.iter().enumerate() {
             let final_arg = match self.conversions.get(index).copied().flatten() {
@@ -617,7 +977,10 @@ impl Builder {
                     let position = if raw.name == "CAST" {
                         raw.position
                     } else {
-                        self.source(arg)?.position
+                        raw.arg_positions
+                            .get(index)
+                            .copied()
+                            .unwrap_or(self.source(arg)?.position)
                     };
                     self.convert(arg, conversion, position)?
                 }
@@ -625,14 +988,20 @@ impl Builder {
             };
             self.converted.push(final_arg)?;
         }
+        if let Op::Prepared(preparer) = &mut op {
+            // any other argument than a column evaluates
+            preparer.column = preparer.column.filter(|&index| {
+                let arg = self.converted.get(index as usize);
+                let arg = arg.and_then(|&arg| self.instrs.get(arg as usize));
+                arg.is_some_and(|arg| matches!(arg.op, Op::Column { .. }))
+            });
+        }
         if matches!(op, Op::Forward) {
-            return match self.converted.first() {
-                Some(&arg)
-                    if self
-                        .instrs
-                        .get(arg as usize)
-                        .is_some_and(|a| a.ty == raw.ty) =>
-                {
+            let arg = self.converted.first().copied();
+            let value = arg.and_then(|arg| self.instrs.get_mut(arg as usize));
+            return match (arg, value) {
+                (Some(arg), Some(value)) if value.ty.is_stored_as(raw.ty) => {
+                    value.declared = raw.declared;
                     Ok(arg)
                 }
                 _ => Err(KernelError::invalid(format!(
@@ -641,19 +1010,22 @@ impl Builder {
                 ))),
             };
         }
-        let args_start = self.args.len();
+        if matches!(op, Op::Constant { .. }) {
+            // an operation of a fixed value reads none of its arguments
+            self.converted.clear();
+        }
+        let first_arg = self.args.len() as u32;
         self.args.extend_from_slice(&self.converted)?;
-        let imms_start = self.imms.len();
-        self.imms.extend_from_slice(raw.imms)?;
-        match op {
-            Op::Column { index } => self.column_count = self.column_count.max(index + 1),
-            Op::Bind { slot } => self.declare(slot, SlotType { ty: raw.ty, is_list: false })?,
-            Op::BindList { slot } => self.declare(slot, SlotType { ty: raw.ty, is_list: true })?,
-            _ => {}
+        let imms = if op.reads_imms() { raw.imms } else { &[] };
+        let first_imm = self.add_imms(imms)?;
+        if let Op::Column { index } = op {
+            self.column_count = self.column_count.max(index + 1);
         }
         let mut can_fail = op.can_fail();
+        let mut can_fail_row = op.can_fail_row();
         let mut work = op.work(self.converted.len());
         let mut scope = match op {
+            Op::Constant { .. } => Scope::Program,
             Op::Column { .. } | Op::Ordered(_) => Scope::Row,
             Op::Bind { .. } | Op::BindList { .. } => Scope::Execution,
             // the value holds in the LET that reads it, where no kernel prepares
@@ -661,16 +1033,17 @@ impl Builder {
             _ => volatility(raw.flags),
         };
         let mut setup_scope = Scope::Program;
-        for (index, &arg) in self.converted.iter().enumerate() {
+        for (index, &arg_index) in self.converted.iter().enumerate() {
             let arg = self
                 .instrs
-                .get(arg as usize)
-                .ok_or_else(|| KernelError::invalid(format!("no instruction {arg}")))?;
+                .get(arg_index as usize)
+                .ok_or_else(|| KernelError::invalid(format!("no instruction {arg_index}")))?;
             scope = scope.max(arg.scope);
             if op.is_setup(index) {
                 setup_scope = setup_scope.max(arg.scope);
             } else if !matches!(op, Op::Ref) {
                 can_fail |= arg.can_fail;
+                can_fail_row |= self.can_fail_rows[arg_index as usize];
                 work = work.saturating_add(arg.work);
                 if arg.op.is_list() {
                     return Err(KernelError::invalid(format!(
@@ -680,34 +1053,50 @@ impl Builder {
                 }
             }
         }
-        let instr = self.push(Instr {
-            op,
-            ty: raw.ty,
-            flags: raw.flags,
-            position: raw.position,
-            args: args_start as u32..self.args.len() as u32,
-            imms: imms_start as u32..self.imms.len() as u32,
-            can_fail,
-            work,
-            scope,
-            site: None,
-            levels: 0,
-            is_lasting: false,
-        })?;
-        self.prepare(op, instr, setup_scope)?;
+        if scope < Scope::Row {
+            work = 0;
+        } else if raw.flags & flags::LOOKED_UP != 0 {
+            // a comparison of keys
+            work = 1;
+        }
+        let instr = self.push(
+            Instr {
+                op,
+                ty: raw.ty,
+                declared: raw.declared,
+                flags: raw.flags,
+                position: raw.position,
+                first_arg,
+                first_imm,
+                arg_count: self.converted.len() as u16,
+                imm_count: imms.len() as u16,
+                can_fail,
+                work,
+                scope,
+                site: None,
+                levels: 0,
+                is_held: false,
+                is_output: false,
+                is_compactable: false,
+                arena: Texts::SCRATCH,
+                room: Room::None,
+            },
+            can_fail_row,
+        )?;
+        self.prepare(op, instr, setup_scope, raw.name)?;
         Ok(instr)
     }
 
-    /// Records the kernel that instruction `instr` prepares, if it does, from
-    /// values of `scope`.
-    fn prepare(&mut self, op: Op, instr: u16, scope: Scope) -> KernelResult<()> {
-        let Some(preparer) = op.preparer() else {
+    /// Records the kernel that instruction `instr`, a call of `name`, prepares, if it does,
+    /// from values of `scope`.
+    fn prepare(&mut self, op: Op, instr: u16, scope: Scope, name: &str) -> KernelResult<()> {
+        if op.preparer().is_none() {
             return Ok(());
-        };
+        }
         if scope == Scope::Row {
             return Err(KernelError::invalid(format!(
                 "{} prepares from a value that changes from row to row",
-                preparer.name
+                name
             )));
         }
         self.preparations
@@ -715,38 +1104,25 @@ impl Builder {
         Ok(())
     }
 
-    /// Records what an instruction expects in `slot`.
-    fn declare(&mut self, slot: u32, declared: SlotType) -> KernelResult<()> {
-        let at = slot as usize;
-        if self.slots.len() <= at {
-            self.slots.resize_with(at + 1, || None)?;
-        }
-        match self.slots[at].replace(declared) {
-            Some(other) if other != declared => Err(KernelError::invalid(format!(
-                "slot {slot} holds both a {}{} and a {}{}",
-                other.ty,
-                if other.is_list { " list" } else { "" },
-                declared.ty,
-                if declared.is_list { " list" } else { "" },
-            ))),
-            _ => Ok(()),
-        }
-    }
-
     /// Appends the conversion of instruction `arg`, step by step, whose errors
     /// are at `position`, and returns the index of the last instruction.
     fn convert(&mut self, arg: u16, conversion: Conversion, position: i32) -> KernelResult<u16> {
-        let source = self.source(arg)?.ty;
+        let source = self.source(arg)?.declared;
         let mut arg = arg;
-        if conversion.target != SqlType::SYMBOL && ops::interns(&self.source(arg)?.op) {
+        if self.stores(arg, conversion.target)? {
+            return Ok(arg);
+        }
+        if conversion.mode == Mode::Encoded {
+            return decoded(&self.instrs, &self.args, arg)
+                .ok_or_else(|| KernelError::invalid("a text of no VARCHAR"));
+        }
+        if conversion.target != SqlType::SYMBOL {
             // the text of a computed symbol is the text it interns
-            arg = self
-                .args
-                .get(self.source(arg)?.args.start as usize)
-                .copied()
-                .ok_or_else(|| KernelError::invalid("a symbol of no text"))?;
-            if self.source(arg)?.ty == conversion.target {
-                return Ok(arg);
+            if let Some(text) = interned(&self.instrs, &self.args, arg) {
+                arg = text;
+                if self.source(arg)?.ty == conversion.target {
+                    return Ok(arg);
+                }
             }
         }
         loop {
@@ -772,6 +1148,40 @@ impl Builder {
         }
     }
 
+    /// The instruction whose value is that of `arg`, stored as the reader of a
+    /// root reads the type `ty`: the narrower type of a decimal converts.
+    fn read_as(&mut self, arg: u16, ty: SqlType, position: i32) -> KernelResult<u16> {
+        let source = self.source(arg)?;
+        if source.ty.is_stored_as(ty) {
+            return Ok(arg);
+        }
+        self.convert(
+            arg,
+            Conversion { target: ty, mode: Mode::Implicit },
+            position,
+        )
+    }
+
+    /// Whether `arg` computes values that are those of `target` as they are, or
+    /// that its kernel stores so just as well. It has that type from now on.
+    fn stores(&mut self, arg: u16, target: SqlType) -> KernelResult<bool> {
+        let source = self.source(arg)?;
+        let is_stored = match source.op {
+            // the caller of the program checks the types of its inputs
+            Op::Column { .. } | Op::Bind { .. } | Op::BindList { .. } => false,
+            Op::Kernel(kernel) | Op::Guarded { kernel, .. } if kernel.role == Role::AnyStorage => {
+                target.is_decimal()
+                    && target.decimal_scale() == source.ty.decimal_scale()
+                    && target.decimal_precision() >= source.ty.decimal_precision()
+            }
+            _ => source.ty.is_stored_as(target),
+        };
+        if is_stored {
+            self.instrs[arg as usize].ty = target;
+        }
+        Ok(is_stored)
+    }
+
     fn source(&self, arg: u16) -> KernelResult<&Instr> {
         self.instrs
             .get(arg as usize)
@@ -788,48 +1198,165 @@ impl Builder {
         op: Op,
         position: i32,
     ) -> KernelResult<u16> {
-        let from = self.source(arg)?;
-        let can_fail = op.can_fail() || from.can_fail && !op.is_setup(0);
-        let work = op.work(1).saturating_add(from.work);
-        let flags = from.flags & (flags::CONSTANT | flags::RUNTIME_CONSTANT);
-        let scope = from.scope;
-        let args_start = self.args.len();
-        self.args.push(arg)?;
         // a conversion reads the type it converts from and its mode
-        let imms_start = self.imms.len();
-        self.imms.push(source.code() as i64)?;
-        self.imms.push(conversion.mode as i64)?;
-        let instr = self.push(Instr {
-            op,
-            ty: conversion.target,
-            flags,
-            position,
-            args: args_start as u32..self.args.len() as u32,
-            imms: imms_start as u32..self.imms.len() as u32,
+        let imms = [source.code() as i64, conversion.mode as i64];
+        let op = self.folded(arg, conversion.target, &imms, op)?;
+        let from = self.source(arg)?;
+        let from_can_fail_row = self.can_fail_rows[arg as usize];
+        let from_flags = from.flags;
+        let (
+            first_arg,
+            first_imm,
+            arg_count,
+            imm_count,
             can_fail,
+            can_fail_row,
             work,
             scope,
-            site: None,
-            levels: 0,
-            is_lasting: false,
-        })?;
+            flags,
+        ) = if matches!(op, Op::Constant { .. }) {
+            (
+                self.args.len() as u32,
+                self.imms.len() as u32,
+                0,
+                0,
+                false,
+                false,
+                0,
+                Scope::Program,
+                from_flags & (flags::CONSTANT | flags::RUNTIME_CONSTANT),
+            )
+        } else {
+            let can_fail = op.can_fail() || from.can_fail && !op.is_setup(0);
+            let can_fail_row = op.can_fail_row() || from_can_fail_row && !op.is_setup(0);
+            let scope = from.scope;
+            let work = if scope < Scope::Row {
+                0
+            } else {
+                op.work(1).saturating_add(from.work)
+            };
+            let first_arg = self.args.len() as u32;
+            self.args.push(arg)?;
+            let first_imm = self.add_imms(&imms)?;
+            (
+                first_arg,
+                first_imm,
+                1,
+                imms.len() as u16,
+                can_fail,
+                can_fail_row,
+                work,
+                scope,
+                from_flags
+                    & (flags::CONSTANT
+                        | flags::RUNTIME_CONSTANT
+                        | flags::NON_DETERMINISTIC
+                        | flags::STABLE_WITHIN_EXECUTION
+                        | flags::RANDOM),
+            )
+        };
+        let instr = self.push(
+            Instr {
+                op,
+                ty: conversion.target,
+                declared: conversion.target,
+                flags,
+                position,
+                first_arg,
+                first_imm,
+                arg_count,
+                imm_count,
+                can_fail,
+                work,
+                scope,
+                site: None,
+                levels: 0,
+                is_held: false,
+                is_output: false,
+                is_compactable: false,
+                arena: Texts::SCRATCH,
+                room: Room::None,
+            },
+            can_fail_row,
+        )?;
         // a conversion prepares from its argument, or from its type and mode alone
         let setup_scope = if op.is_setup(0) {
             scope
         } else {
             Scope::Program
         };
-        self.prepare(op, instr, setup_scope)?;
+        self.prepare(op, instr, setup_scope, "a conversion")?;
         Ok(instr)
     }
 
-    fn push(&mut self, instr: Instr) -> KernelResult<u16> {
+    /// The constant that `op`, which converts instruction `arg` to `ty`, computes of another
+    /// one, or `op` where a row may fail or a value is a text.
+    fn folded(&mut self, arg: u16, ty: SqlType, imms: &[i64], op: Op) -> KernelResult<Op> {
+        let from = self.source(arg)?;
+        let (Op::Constant { at }, Op::Kernel(kernel)) = (from.op, op) else {
+            return Ok(op);
+        };
+        if !from.is_leaf() {
+            return Ok(op);
+        }
+        let widths = (from.ty.vector_width(), ty.vector_width());
+        let (Some(from_width), Some(width)) = widths else {
+            return Ok(op);
+        };
+        if kernel.can_fail
+            || from.ty.is_variable()
+            || ty.is_variable()
+            || from.ty == SqlType::SYMBOL
+            || ty == SqlType::SYMBOL
+        {
+            return Ok(op);
+        }
+        let source = self.constants.borrow().get(at as usize).copied();
+        let source = source.ok_or_else(|| KernelError::invalid(format!("no constant {at}")))?;
+        let mut arg = Vector::new(from_width);
+        let mut room = Constant::default();
+        let mut out = Vector::new(width);
+        // SAFETY: both constants stay where they are until the vectors are gone.
+        unsafe {
+            arg.borrow(source.as_ptr() as *const u8, 1, true);
+            out.lend(room.as_mut_ptr() as *mut u8, 1);
+        }
+        let mut cx = Cx {
+            tier: Tier::detect(),
+            rows: 1,
+            sel: Sel::All(1),
+            failures: &mut Failures::new(self.allocator.clone()),
+            ty,
+            imms,
+            services: Services::NONE,
+            texts: None,
+        };
+        (kernel.run)(&mut cx, &Args::one(&arg, from), &mut out)?;
+        let mut value = [0; MAX_WIDTH];
+        value
+            .iter_mut()
+            .zip(out.bytes())
+            .for_each(|(to, &from)| *to = from);
+        add_constant(&self.constants, value)
+    }
+
+    /// Adds the immediates of an instruction, unless they are the last ones already, as for
+    /// a chain of one operation, and returns where they start.
+    fn add_imms(&mut self, imms: &[i64]) -> KernelResult<u32> {
+        if !self.imms.ends_with(imms) {
+            self.imms.extend_from_slice(imms)?;
+        }
+        Ok((self.imms.len() - imms.len()) as u32)
+    }
+
+    fn push(&mut self, instr: Instr, can_fail_row: bool) -> KernelResult<u16> {
         let index = self.instrs.len();
         if index >= MAX_INSTRUCTIONS {
             return Err(KernelError::invalid(format!(
                 "expression program exceeds {MAX_INSTRUCTIONS} instructions"
             )));
         }
+        self.can_fail_rows.push(can_fail_row)?;
         self.instrs.push(instr)?;
         Ok(index as u16)
     }

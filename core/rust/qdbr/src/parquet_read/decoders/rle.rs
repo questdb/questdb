@@ -7,6 +7,7 @@
 
 use crate::parquet::error::{fmt_err, ParquetError, ParquetResult};
 use crate::parquet_read::column_sink::Pushable;
+use crate::parquet_read::decode::make_room;
 use crate::parquet_read::decoders::plain::BOOLEAN_BITMAP_LUT;
 use crate::parquet_read::ColumnChunkBuffers;
 use parquet2::encoding::bitpacked;
@@ -356,7 +357,7 @@ impl Pushable for RleBooleanDecoder<'_> {
         let needed = self.buffers_offset + count;
         if self.buffers.data_vec.len() < needed {
             let additional = needed - self.buffers.data_vec.len();
-            self.buffers.data_vec.reserve(additional)?;
+            make_room(&mut self.buffers.data_vec, additional, 1)?;
             unsafe {
                 self.buffers.data_vec.set_len(needed);
             }

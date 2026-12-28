@@ -215,18 +215,34 @@ JNIEXPORT jlong JNICALL Java_io_questdb_std_Files_read
         return -1;
     }
 
-    DWORD count;
     HANDLE handle = FD_TO_HANDLE(fd);
+    // Cap each ReadFile call at a 4 KiB-aligned length < 2 GiB so (DWORD) len never
+    // truncates reads >= 4 GiB and preserves FILE_FLAG_NO_BUFFERING sector alignment.
+    const jlong maxRead = 0x7FFFF000LL;
+    jlong totalRead = 0;
 
-    // Create OVERLAPPED structure with the specified offset
-    OVERLAPPED overlapped = {0};
-    overlapped.Offset = (DWORD)(offset & 0xFFFFFFFF);
-    overlapped.OffsetHigh = (DWORD)(offset >> 32);
+    while (len > 0) {
+        DWORD toRead = (DWORD)(len > maxRead ? maxRead : len);
+        DWORD count = 0;
+        OVERLAPPED overlapped = {0};
+        jlong curOffset = offset + totalRead;
+        overlapped.Offset = (DWORD)(curOffset & 0xFFFFFFFF);
+        overlapped.OffsetHigh = (DWORD)((unsigned long long) curOffset >> 32);
 
-    if (!ReadFile(handle, (LPVOID) address, (DWORD) len, &count, &overlapped)) {
-        SaveLastError();
+        if (!ReadFile(handle, (LPVOID)(address + totalRead), toRead, &count, &overlapped)) {
+            if (GetLastError() == ERROR_HANDLE_EOF) {
+                break;
+            }
+            SaveLastError();
+            return totalRead > 0 ? totalRead : -1;
+        }
+        totalRead += count;
+        if (count < toRead) {
+            break;
+        }
+        len -= count;
     }
-    return count;
+    return totalRead;
 }
 
 JNIEXPORT jbyte JNICALL Java_io_questdb_std_Files_readNonNegativeByte

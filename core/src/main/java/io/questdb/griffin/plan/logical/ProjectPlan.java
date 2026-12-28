@@ -39,6 +39,7 @@ public final class ProjectPlan extends UnaryPlan {
     private int distinctColumnCount = -1;
     private int distinctWindowColumnCount = -1;
     private boolean hasTimestampDeclaration;
+    private boolean isCse;
     private boolean isImplied;
     private boolean isInputTimestampKept;
     private int requestedOrderColumnId = -1;
@@ -53,6 +54,7 @@ public final class ProjectPlan extends UnaryPlan {
         distinctColumnCount = -1;
         distinctWindowColumnCount = -1;
         hasTimestampDeclaration = false;
+        isCse = false;
         isImplied = false;
         isInputTimestampKept = false;
         requestedOrderColumnId = -1;
@@ -142,6 +144,18 @@ public final class ProjectPlan extends UnaryPlan {
     }
 
     /**
+     * Whether {@code CommonSubexpressionElimination} inserted this projection to hold shared subtrees.
+     */
+    public boolean isCse() {
+        return isCse;
+    }
+
+    public ProjectPlan markCse() {
+        this.isCse = true;
+        return this;
+    }
+
+    /**
      * True when the query text names none of the projection's columns: it stands for a bare table name, which SQL
      * reads as the table rather than as {@code SELECT *}, or the binder adds it over its input.
      */
@@ -201,6 +215,7 @@ public final class ProjectPlan extends UnaryPlan {
         visitor.fact("distinctColumnCount", distinctColumnCount);
         visitor.fact("distinctWindowColumnCount", distinctWindowColumnCount);
         visitor.fact("hasTimestampDeclaration", hasTimestampDeclaration);
+        visitor.fact("isCse", isCse);
         visitor.fact("isImplied", isImplied);
         visitor.fact("isInputTimestampKept", isInputTimestampKept);
         visitor.columnId("requestedOrderColumnId", requestedOrderColumnId);

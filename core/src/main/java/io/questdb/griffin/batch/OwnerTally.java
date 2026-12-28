@@ -25,123 +25,226 @@
 package io.questdb.griffin.batch;
 
 import io.questdb.std.IntList;
+import io.questdb.std.LongIntHashMap;
 import io.questdb.std.LongList;
 import io.questdb.std.ObjIntHashMap;
+import io.questdb.std.ObjList;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * The distinct owners of the storage that a holder of batches reads, each counted once however many of its references
- * read it: an owner's references, the capacity it had when the first of them came, which the tally counts until the
- * last leaves, and a tag its holder gives it then. An owner keeps its entry while the tally lives, so an entry stays
- * valid when its last reference leaves and a later first reference reuses it.
+ * read it, and the {@link BufferOwner#getSharedPages pages} that owners share, each counted once however many of them keep
+ * it. An owner or a page has an entry: its references, the capacity it had when the first of them came, which the tally
+ * counts until the last leaves, and a tag its holder gives it then. A page may outlive the owner that brought its tag.
+ * <p>
+ * An owner that a driver {@link BufferOwner#isHeldByDriver holds} until its morsel ends counts apart, under the complement
+ * of the tag, as the references alone keep it only from then on.
  */
-final class OwnerTally {
+public final class OwnerTally {
     private final LongList capacities = new LongList();
     private final IntList counts = new IntList();
+    // see remove
+    private final LongList freed = new LongList();
+    // the entry of an owner stays while the tally lives, as owners come again
     private final ObjIntHashMap<BufferOwner> entries = new ObjIntHashMap<>();
+    // the entries of pages that no owner keeps any more, for other pages
+    private final IntList freeEntries = new IntList();
+    // by the address of a page
+    private final LongIntHashMap pageEntries = new LongIntHashMap();
     private final IntList tags = new IntList();
-    // the capacity of the owners that references read
+    // the capacity of the owners that references read, and of their pages
     private long capacity;
+    // the capacity of the owners that count apart
+    private long heldCapacity;
 
     /**
-     * Counts a reference to {@code owner}. The first reference records the owner's capacity and {@code tag}, and
-     * returns the owner's entry; any other returns -1.
+     * Counts a reference to {@code owner}, with {@code tag} when it is the first, and returns the bytes that nothing counted
+     * before, 0 for an owner that counts apart.
      */
-    int add(BufferOwner owner, int tag) {
+    public long add(BufferOwner owner, int tag) {
+        assert tag >= 0;
         final int keyIndex = entries.keyIndex(owner);
         final int entry;
         if (keyIndex >= 0) {
-            entry = counts.size();
+            entry = newEntry();
             entries.putAt(keyIndex, owner, entry);
-            counts.add(0);
-            capacities.add(0);
-            tags.add(0);
         } else {
             entry = entries.valueAt(keyIndex);
         }
         final int count = counts.getQuick(entry);
         counts.setQuick(entry, count + 1);
         if (count > 0) {
-            return -1;
+            return 0;
         }
-        final long bytes = owner.getCapacity();
-        capacities.setQuick(entry, bytes);
-        tags.setQuick(entry, tag);
+        long own = owner.getCapacity();
+        if (owner.isHeldByDriver()) {
+            final LongList sharedPages = owner.getSharedPages();
+            assert sharedPages == null || sharedPages.size() == 0;
+            begin(entry, own, ~tag);
+            heldCapacity += own;
+            return 0;
+        }
+        long bytes = 0;
+        final LongList pages = owner.getSharedPages();
+        for (int i = 0, n = pages != null ? pages.size() : 0; i < n; i += 2) {
+            final long pageCapacity = pages.getQuick(i + 1);
+            own -= pageCapacity;
+            bytes += addPage(pages.getQuick(i), pageCapacity, tag);
+        }
+        begin(entry, own, tag);
+        bytes += own;
         capacity += bytes;
-        return entry;
-    }
-
-    int add(BufferOwner owner) {
-        return add(owner, 0);
+        return bytes;
     }
 
     /**
-     * The capacity of the owners that references read.
+     * Counts a reference to each of {@code owners}, see {@link #add(BufferOwner, int)}.
      */
-    long capacity() {
+    public long add(ObjList<BufferOwner> owners, int tag) {
+        long bytes = 0;
+        for (int i = 0, n = owners.size(); i < n; i++) {
+            bytes += add(owners.getQuick(i), tag);
+        }
+        return bytes;
+    }
+
+    public void clear() {
+        entries.clear();
+        pageEntries.clear();
+        freeEntries.clear();
+        counts.clear();
+        capacities.clear();
+        tags.clear();
+        capacity = heldCapacity = 0;
+    }
+
+    /**
+     * The capacity of the owners that references read, and of their pages, but for the owners that count apart.
+     */
+    public long getCapacity() {
         return capacity;
     }
 
     /**
-     * The capacity an entry had when its owner's first reference came.
+     * The bytes of the owners that count apart under the complement of {@code tag}.
      */
-    long capacityOf(int entry) {
-        return capacities.getQuick(entry);
+    public long getHeldBytes(int tag) {
+        return moveTag(~tag, ~tag);
     }
 
     /**
-     * The entries the tally made, counted or not, numbered from 0.
+     * The capacity of all owners that references read, and of their pages.
      */
-    int entryCount() {
-        return counts.size();
+    public long getTotalCapacity() {
+        return capacity + heldCapacity;
     }
 
-    /**
-     * The entry of {@code owner}, which the tally counts.
-     */
-    int entryOf(BufferOwner owner) {
-        final int entry = entries.get(owner);
-        assert entry >= 0 && counts.getQuick(entry) > 0 : "owner is not counted";
-        return entry;
-    }
-
-    void clear() {
-        entries.clear();
-        counts.clear();
-        capacities.clear();
-        tags.clear();
-        capacity = 0;
-    }
-
-    boolean isCounted(BufferOwner owner) {
+    public boolean isCounted(BufferOwner owner) {
         final int entry = entries.get(owner);
         return entry >= 0 && counts.getQuick(entry) > 0;
     }
 
-    boolean isCounted(int entry) {
-        return counts.getQuick(entry) > 0;
+    /**
+     * Gives the owners and the pages with tag {@code from} the tag {@code to}, and returns their bytes. Owners that counted
+     * apart count with the others from then on when {@code to} is no complement.
+     */
+    public long moveTag(int from, int to) {
+        assert from < 0 || to >= 0;
+        if (from < 0 ? heldCapacity == 0 : capacity == 0) {
+            return 0;
+        }
+        long bytes = 0;
+        for (int entry = 0, n = counts.size(); entry < n; entry++) {
+            if (counts.getQuick(entry) > 0 && tags.getQuick(entry) == from) {
+                tags.setQuick(entry, to);
+                bytes += capacities.getQuick(entry);
+            }
+        }
+        if (from < 0 && to >= 0) {
+            heldCapacity -= bytes;
+            capacity += bytes;
+        }
+        return bytes;
     }
 
     /**
-     * Counts one reference fewer to {@code owner}, which the tally counts. The last reference takes the owner's capacity
-     * off the tally and returns the owner's entry; any other returns -1.
+     * Counts one reference fewer to each of {@code owners}, which the tally counts. Returns the tag and the bytes of each
+     * owner and page that nothing counts any more, one after the other, in a list that the next call changes. The tag of an
+     * owner that counted apart is a complement, which is negative.
      */
-    int remove(BufferOwner owner) {
-        final int entry = entries.get(owner);
-        assert entry >= 0 && counts.getQuick(entry) > 0 : "owner is not counted";
-        final int count = counts.getQuick(entry) - 1;
-        counts.setQuick(entry, count);
-        if (count > 0) {
-            return -1;
+    public LongList remove(ObjList<BufferOwner> owners) {
+        freed.clear();
+        for (int i = 0, n = owners.size(); i < n; i++) {
+            final BufferOwner owner = owners.getQuick(i);
+            final int entry = entries.get(owner);
+            assert entry >= 0 && counts.getQuick(entry) > 0 : "owner is not counted";
+            if (release(entry)) {
+                removePages(owner.getSharedPages());
+            }
         }
-        capacity -= capacities.getQuick(entry);
-        return entry;
+        return freed;
     }
 
-    void setTag(int entry, int tag) {
+    private long addPage(long address, long bytes, int tag) {
+        final int keyIndex = pageEntries.keyIndex(address);
+        if (keyIndex < 0) {
+            counts.increment(pageEntries.valueAt(keyIndex));
+            return 0;
+        }
+        final int freeCount = freeEntries.size();
+        final int entry;
+        if (freeCount > 0) {
+            entry = freeEntries.getQuick(freeCount - 1);
+            freeEntries.setPos(freeCount - 1);
+        } else {
+            entry = newEntry();
+        }
+        pageEntries.putAt(keyIndex, address, entry);
+        counts.setQuick(entry, 1);
+        begin(entry, bytes, tag);
+        return bytes;
+    }
+
+    private void begin(int entry, long bytes, int tag) {
+        capacities.setQuick(entry, bytes);
         tags.setQuick(entry, tag);
     }
 
-    int tagOf(int entry) {
-        return tags.getQuick(entry);
+    private int newEntry() {
+        counts.add(0);
+        capacities.add(0);
+        tags.add(0);
+        return counts.size() - 1;
+    }
+
+    /**
+     * Counts one reference fewer to {@code entry}, and returns whether it was the last.
+     */
+    private boolean release(int entry) {
+        final int count = counts.getQuick(entry) - 1;
+        counts.setQuick(entry, count);
+        if (count > 0) {
+            return false;
+        }
+        final long bytes = capacities.getQuick(entry);
+        // an int would be the index to insert at
+        freed.add((long) tags.getQuick(entry), bytes);
+        if (tags.getQuick(entry) < 0) {
+            heldCapacity -= bytes;
+        } else {
+            capacity -= bytes;
+        }
+        return true;
+    }
+
+    private void removePages(@Nullable LongList pages) {
+        for (int i = 0, n = pages != null ? pages.size() : 0; i < n; i += 2) {
+            final int keyIndex = pageEntries.keyIndex(pages.getQuick(i));
+            final int entry = pageEntries.valueAt(keyIndex);
+            if (release(entry)) {
+                pageEntries.removeAt(keyIndex);
+                freeEntries.add(entry);
+            }
+        }
     }
 }

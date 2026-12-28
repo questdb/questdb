@@ -45,27 +45,23 @@ public class BatchReadyGatherTest extends AbstractCairoTest {
                     + "timestamp_sequence('2024-01-01', 1000000) FROM long_sequence(60000)", context);
             context.changePageFrameSizes(32, 128);
             context.setQueryEngine(QueryEngine.BATCH);
-            final String sql = "SELECT min(v), max(v), count(v), sum(v) FROM rg WHERE s = 'a'";
-            final StringSink plan = new StringSink();
-            TestUtils.printSql(compiler, context, "EXPLAIN " + sql, plan);
-            TestUtils.assertContains(plan, "Index Scan");
-            TestUtils.assertContains(plan, "└─Gather");
-            TestUtils.assertNotContains(plan, "Ordered Gather");
             // the owner evaluates the rest of the filter, which draws random values, over the rows in the order they reach
-            // it, which can fail for a cast of a LONG to a DECIMAL(3, 0)
-            for (String[] filtered : new String[][]{
-                    {"v + rnd_long() > 9", "delivers ready batches to Group By, which reads no order"},
-                    {"(v + rnd_long())::DECIMAL(3, 0) > 9", "restores scan order for Group By, which raises errors in serial order"}
-            }) {
+            // it, whether or not it can fail, as a cast of a LONG to a DECIMAL(3, 0) does; that of sql keeps every row
+            final String sql = "SELECT min(v), max(v), count(v), sum(v) FROM rg WHERE s = 'a' AND v + rnd_long(0, 1, 0) > 0";
+            final StringSink plan = new StringSink();
+            for (String filter : new String[]{"v + rnd_long(0, 1, 0) > 0", "v + rnd_long() > 9", "(v + rnd_long())::DECIMAL(3, 0) > 9"}) {
                 plan.clear();
-                TestUtils.printSql(compiler, context, "EXPLAIN SELECT min(v), max(v), count(v), sum(v) FROM rg WHERE s = 'a' AND " + filtered[0], plan);
+                TestUtils.printSql(compiler, context, "EXPLAIN SELECT min(v), max(v), count(v), sum(v) FROM rg WHERE s = 'a' AND " + filter, plan);
                 TestUtils.assertContains(plan, "Index Scan");
-                TestUtils.assertContains(plan, filtered[1]);
+                TestUtils.assertContains(plan, "└─Gather");
+                TestUtils.assertContains(plan, "delivers ready batches to Group By, which reads no order");
             }
             plan.clear();
             final String ordered = "SELECT first(v), last(v) FROM rg WHERE s = 'a'";
+            // the drivers keep the first and the last value of the rows they read with their places in the table
             TestUtils.printSql(compiler, context, "EXPLAIN " + ordered, plan);
-            TestUtils.assertContains(plan, "Ordered Gather");
+            TestUtils.assertContains(plan, "Partial Group By");
+            TestUtils.assertNotContains(plan, "Gather");
             plan.clear();
             TestUtils.printSql(compiler, context, ordered, plan);
             TestUtils.assertEquals("first\tlast\n7\t59997\n", plan);

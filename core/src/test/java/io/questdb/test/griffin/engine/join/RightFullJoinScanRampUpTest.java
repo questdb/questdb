@@ -67,6 +67,7 @@ import io.questdb.std.Numbers;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cairo.Overrides;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
@@ -154,6 +155,7 @@ public class RightFullJoinScanRampUpTest extends AbstractCairoTest {
             }
         };
         super.setUp();
+        Overrides.assumeLegacyEngine("Tests legacy AsyncFilteredRecordCursorFactory local frame ramp-up via WorkStealingStrategy");
     }
 
     @Test

@@ -37,7 +37,9 @@ import io.questdb.std.MemoryTracker;
 import io.questdb.std.MemoryTrackerProvider;
 import io.questdb.std.MemoryTrackerWorkload;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cairo.Overrides;
 import org.junit.Assert;
+import org.junit.Before;
 import org.junit.Test;
 
 /**
@@ -47,6 +49,13 @@ import org.junit.Test;
  * that workers read, and must clear when the workload ends.
  */
 public class AsyncTrackerPropagationTest extends AbstractCairoTest {
+
+    @Before
+    @Override
+    public void setUp() {
+        super.setUp();
+        Overrides.assumeLegacyEngine("Tests legacy AsyncFilteredRecordCursorFactory PageFrameSequence tracker propagation");
+    }
 
     @Test
     public void testFilterFrameSequenceAndAtomCaptureTracker() throws Exception {

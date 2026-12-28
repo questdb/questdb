@@ -31,6 +31,7 @@ import io.questdb.griffin.engine.table.parquet.RowGroupBuffers;
 import io.questdb.std.DirectIntList;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.IntHashSet;
+import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
@@ -52,6 +53,8 @@ public class ParquetFrameBuffers implements QuietCloseable {
     // lazy fixed->var conversion surface NULL for column-top rows (decoded as an in-band 0).
     private final DirectLongList columnTopRows;
     private final DirectLongList decodeResources;
+    // Per query column, non-zero dictionary ID when decoded as LAYOUT_DICT, or 0 otherwise.
+    private final DirectLongList dictIds;
     private final DirectLongList pageAddresses;
     private final DirectLongList pageSizes;
     private final ParquetColumnResolver resolver;
@@ -73,6 +76,7 @@ public class ParquetFrameBuffers implements QuietCloseable {
         DirectLongList auxPageAddresses = null;
         DirectLongList auxPageSizes = null;
         DirectLongList columnTopRows = null;
+        DirectLongList dictIds = null;
         DirectLongList pageAddresses = null;
         DirectLongList decodeResources = null;
         DirectLongList pageSizes = null;
@@ -81,6 +85,7 @@ public class ParquetFrameBuffers implements QuietCloseable {
             auxPageAddresses = new DirectLongList(16, MemoryTag.NATIVE_DEFAULT);
             auxPageSizes = new DirectLongList(16, MemoryTag.NATIVE_DEFAULT);
             columnTopRows = new DirectLongList(16, MemoryTag.NATIVE_DEFAULT);
+            dictIds = new DirectLongList(16, MemoryTag.NATIVE_DEFAULT);
             pageAddresses = new DirectLongList(16, MemoryTag.NATIVE_DEFAULT);
             pageSizes = new DirectLongList(16, MemoryTag.NATIVE_DEFAULT);
             // keepClosed: defer the native buffer allocation to the first
@@ -93,6 +98,7 @@ public class ParquetFrameBuffers implements QuietCloseable {
             Misc.free(auxPageAddresses);
             Misc.free(auxPageSizes);
             Misc.free(columnTopRows);
+            Misc.free(dictIds);
             Misc.free(pageAddresses);
             Misc.free(decodeResources);
             Misc.free(pageSizes);
@@ -101,6 +107,7 @@ public class ParquetFrameBuffers implements QuietCloseable {
         this.auxPageAddresses = auxPageAddresses;
         this.auxPageSizes = auxPageSizes;
         this.columnTopRows = columnTopRows;
+        this.dictIds = dictIds;
         this.pageAddresses = pageAddresses;
         this.pageSizes = pageSizes;
         this.rowGroupBuffers = rowGroupBuffers;
@@ -117,6 +124,7 @@ public class ParquetFrameBuffers implements QuietCloseable {
         Misc.free(auxPageAddresses);
         Misc.free(auxPageSizes);
         Misc.free(columnTopRows);
+        Misc.free(dictIds);
         Misc.free(rowGroupBuffers);
         forgetDecode();
     }
@@ -127,21 +135,43 @@ public class ParquetFrameBuffers implements QuietCloseable {
      * {@code rowLo}. With a {@code progress}, the decode resumes the pages of the windows decoded through it before.
      */
     public void decode(int rowGroup, int rowLo, int rowHi, int frameRowLo, @Nullable ParquetDecodeProgress progress) {
+        decode(rowGroup, rowLo, rowHi, frameRowLo, progress, false);
+    }
+
+    /**
+     * Decodes rows {@code [rowLo, rowHi)} like {@link #decode(int, int, int, int, ParquetDecodeProgress)}, optionally
+     * allowing zero-copy borrows of uncompressed fixed-width PLAIN pages when {@code allowBorrowedData} is true and the
+     * caller pins the backing storage for the lifetime of these buffers.
+     */
+    public void decode(int rowGroup, int rowLo, int rowHi, int frameRowLo, @Nullable ParquetDecodeProgress progress, boolean allowBorrowedData) {
         // This buffer is being repurposed for a new frame; drop the prior frame's pins.
         releaseDecodeResources();
         clearAddresses();
         final DirectIntList parquetColumns = resolver.getParquetColumns();
         if (parquetColumns.size() > 0) {
             final ParquetDecoder decoder = resolver.getActiveDecoder();
-            if (progress != null) {
-                decoder.decodeRowGroup(rowGroupBuffers, parquetColumns, rowGroup, rowLo, rowHi, progress);
-            } else {
-                decoder.decodeRowGroup(rowGroupBuffers, parquetColumns, rowGroup, rowLo, rowHi);
+            final DirectLongList dictWords = resolver.getDictColumnWords();
+            if (dictWords != null) {
+                decoder.setDictColumns(dictWords);
+            }
+            try {
+                if (allowBorrowedData) {
+                    decoder.decodeRowGroup(rowGroupBuffers, parquetColumns, rowGroup, rowLo, rowHi, progress, true);
+                } else if (progress != null) {
+                    decoder.decodeRowGroup(rowGroupBuffers, parquetColumns, rowGroup, rowLo, rowHi, progress);
+                } else {
+                    decoder.decodeRowGroup(rowGroupBuffers, parquetColumns, rowGroup, rowLo, rowHi);
+                }
+            } finally {
+                if (dictWords != null) {
+                    decoder.setDictColumns(null);
+                }
             }
             retainDecodeResource(decoder);
             slotCount = (int) (parquetColumns.size() / 2);
             decodedBytes = isAccounting() ? rowGroupBuffers.sumChunkBytes(0, slotCount) : 0;
         } else {
+            rowGroupBuffers.reset();
             slotCount = 0;
             decodedBytes = 0;
         }
@@ -152,17 +182,32 @@ public class ParquetFrameBuffers implements QuietCloseable {
     }
 
     /**
-     * Decodes rows {@code sortedRows} of row group {@code rowGroup}, which spans rows {@code [rowLo, rowHi)} of the
-     * file, packed: row i of the buffers is the i-th of the rows. With {@code isCopyingVarchars} the buffers hold their
-     * VARCHAR values themselves, not the pages they came from.
+     * Decodes the {@code sortedRowCount} rows at {@code sortedRowsAddr} of row group {@code rowGroup}, which spans rows
+     * {@code [rowLo, rowHi)} of the file, packed: row i of the buffers is the i-th of the rows. With
+     * {@code isCopyingVarchars} the buffers hold their VARCHAR values themselves, not the pages they came from, or codes of
+     * a dictionary when the rows are as many as its entries.
      */
     public void decodePacked(
             int rowGroup,
             int rowLo,
             int rowHi,
-            DirectLongList sortedRows,
+            long sortedRowsAddr,
+            long sortedRowCount,
             boolean isCopyingVarchars,
             @Nullable ParquetDecodeProgress progress
+    ) {
+        decodePacked(rowGroup, rowLo, rowHi, sortedRowsAddr, sortedRowCount, isCopyingVarchars, progress, false);
+    }
+
+    public void decodePacked(
+            int rowGroup,
+            int rowLo,
+            int rowHi,
+            long sortedRowsAddr,
+            long sortedRowCount,
+            boolean isCopyingVarchars,
+            @Nullable ParquetDecodeProgress progress,
+            boolean allowBorrowedData
     ) {
         // This buffer is being repurposed for a new frame; drop the prior frame's pins.
         releaseDecodeResources();
@@ -170,11 +215,23 @@ public class ParquetFrameBuffers implements QuietCloseable {
         final DirectIntList parquetColumns = resolver.getParquetColumns();
         if (parquetColumns.size() > 0) {
             final ParquetDecoder decoder = resolver.getActiveDecoder();
-            decoder.decodeRowGroupPacked(rowGroupBuffers, 0, parquetColumns, rowGroup, rowLo, rowHi, sortedRows, isCopyingVarchars, progress);
+            final DirectLongList dictWords = resolver.getDictColumnWords();
+            if (dictWords != null) {
+                decoder.setDictColumns(dictWords);
+            }
+            try {
+                decoder.decodeRowGroupPacked(rowGroupBuffers, 0, parquetColumns, rowGroup, rowLo, rowHi, sortedRowsAddr, sortedRowCount,
+                        isCopyingVarchars, progress, allowBorrowedData);
+            } finally {
+                if (dictWords != null) {
+                    decoder.setDictColumns(null);
+                }
+            }
             retainDecodeResource(decoder);
             slotCount = (int) (parquetColumns.size() / 2);
             decodedBytes = isAccounting() ? rowGroupBuffers.sumChunkBytes(0, slotCount) : 0;
         } else {
+            rowGroupBuffers.reset();
             slotCount = 0;
             decodedBytes = 0;
         }
@@ -197,16 +254,40 @@ public class ParquetFrameBuffers implements QuietCloseable {
             DirectLongList filteredRows,
             boolean fillWithNulls
     ) {
+        decodeRemainingColumns(filterColumnIndexes, rowGroup, rowLo, rowHi, filteredRows, fillWithNulls, false);
+    }
+
+    public void decodeRemainingColumns(
+            IntHashSet filterColumnIndexes,
+            int rowGroup,
+            int rowLo,
+            int rowHi,
+            DirectLongList filteredRows,
+            boolean fillWithNulls,
+            boolean allowBorrowedData
+    ) {
         final DirectIntList parquetColumns = resolver.getParquetColumns();
         if (parquetColumns.size() == 0) {
             return;
         }
         final ParquetDecoder decoder = resolver.getActiveDecoder();
         final int columnOffset = slotCount;
-        if (fillWithNulls) {
-            decoder.decodeRowGroupWithRowFilterFillNulls(rowGroupBuffers, columnOffset, parquetColumns, rowGroup, rowLo, rowHi, filteredRows);
-        } else {
-            decoder.decodeRowGroupWithRowFilter(rowGroupBuffers, columnOffset, parquetColumns, rowGroup, rowLo, rowHi, filteredRows);
+        final DirectLongList dictWords = resolver.getDictColumnWords();
+        if (dictWords != null) {
+            decoder.setDictColumns(dictWords);
+        }
+        try {
+            if (fillWithNulls) {
+                decoder.decodeRowGroupWithRowFilterFillNulls(rowGroupBuffers, columnOffset, parquetColumns, rowGroup, rowLo, rowHi,
+                        filteredRows.getAddress(), filteredRows.size(), allowBorrowedData);
+            } else {
+                decoder.decodeRowGroupWithRowFilter(rowGroupBuffers, columnOffset, parquetColumns, rowGroup, rowLo, rowHi,
+                        filteredRows.getAddress(), filteredRows.size(), allowBorrowedData);
+            }
+        } finally {
+            if (dictWords != null) {
+                decoder.setDictColumns(null);
+            }
         }
         final int extraSlots = (int) (parquetColumns.size() / 2);
         if (isAccounting()) {
@@ -230,17 +311,40 @@ public class ParquetFrameBuffers implements QuietCloseable {
             long localRowsAddr,
             long localRowCount
     ) {
+        decodeRowFiltered(rowGroup, rowLo, rowHi, localRowsAddr, localRowCount, false);
+    }
+
+    public void decodeRowFiltered(
+            int rowGroup,
+            int rowLo,
+            int rowHi,
+            long localRowsAddr,
+            long localRowCount,
+            boolean allowBorrowedData
+    ) {
         // This buffer is being repurposed for a new frame; drop the prior frame's pins.
         releaseDecodeResources();
         clearAddresses();
         final DirectIntList parquetColumns = resolver.getParquetColumns();
         if (parquetColumns.size() > 0) {
             final ParquetDecoder decoder = resolver.getActiveDecoder();
-            decoder.decodeRowGroupWithRowFilterFillNulls(rowGroupBuffers, 0, parquetColumns, rowGroup, rowLo, rowHi, localRowsAddr, localRowCount);
+            final DirectLongList dictWords = resolver.getDictColumnWords();
+            if (dictWords != null) {
+                decoder.setDictColumns(dictWords);
+            }
+            try {
+                decoder.decodeRowGroupWithRowFilterFillNulls(rowGroupBuffers, 0, parquetColumns, rowGroup, rowLo, rowHi,
+                        localRowsAddr, localRowCount, allowBorrowedData);
+            } finally {
+                if (dictWords != null) {
+                    decoder.setDictColumns(null);
+                }
+            }
             retainDecodeResource(decoder);
             slotCount = (int) (parquetColumns.size() / 2);
             decodedBytes = isAccounting() ? rowGroupBuffers.sumChunkBytes(0, slotCount) : 0;
         } else {
+            rowGroupBuffers.reset();
             slotCount = 0;
             decodedBytes = 0;
         }
@@ -266,6 +370,10 @@ public class ParquetFrameBuffers implements QuietCloseable {
         return columnTopRows;
     }
 
+    public long getDictId(int columnIndex) {
+        return dictIds.size() > columnIndex ? dictIds.get(columnIndex) : 0;
+    }
+
     public DirectLongList getPageAddresses() {
         return pageAddresses;
     }
@@ -289,6 +397,20 @@ public class ParquetFrameBuffers implements QuietCloseable {
     }
 
     /**
+     * Whether any column chunk in the last decode borrowed a zero-copy pointer directly from the backing file or extents.
+     */
+    public boolean isMmapReferenced() {
+        return rowGroupBuffers.isMmapReferenced();
+    }
+
+    /**
+     * See {@link RowGroupBuffers#listSharedPages(LongList)}.
+     */
+    public void listSharedPages(LongList pages) {
+        rowGroupBuffers.listSharedPages(pages);
+    }
+
+    /**
      * Forgets the frame like {@link #close()}, keeping the native memory of the buffers for the next frame.
      */
     public void park() {
@@ -308,6 +430,7 @@ public class ParquetFrameBuffers implements QuietCloseable {
         auxPageAddresses.reopen();
         auxPageSizes.reopen();
         columnTopRows.reopen();
+        dictIds.reopen();
         // Bind the per-query tracker before the lazy create() inside
         // reopen() captures the native allocator into the Rust struct.
         rowGroupBuffers.setMemoryTracker(memoryTracker);
@@ -365,7 +488,7 @@ public class ParquetFrameBuffers implements QuietCloseable {
     /**
      * Whether the decode holds chosen rows of the row group, packed or among NULLs, rather than a window of its rows.
      */
-    boolean isRowFiltered() {
+    public boolean isRowFiltered() {
         return isRowFiltered;
     }
 
@@ -375,6 +498,7 @@ public class ParquetFrameBuffers implements QuietCloseable {
         auxPageAddresses.clear();
         auxPageSizes.clear();
         columnTopRows.clear();
+        dictIds.clear();
     }
 
     private void ensureCapacityAndZero(DirectLongList list, int size) {
@@ -420,6 +544,7 @@ public class ParquetFrameBuffers implements QuietCloseable {
         ensureCapacityAndZero(auxPageAddresses, columnCount);
         ensureCapacityAndZero(auxPageSizes, columnCount);
         ensureCapacityAndZero(columnTopRows, PageFrameMemory.COLUMN_TOP_ROWS_STRIDE * columnCount);
+        ensureCapacityAndZero(dictIds, columnCount);
 
         final DirectIntList parquetColumns = resolver.getParquetColumns();
         if (parquetColumns.size() == 0) {
@@ -449,8 +574,20 @@ public class ParquetFrameBuffers implements QuietCloseable {
             final int decodeType = parquetColumns.get(2L * slot + 1);
             long dataAddr = rowGroupBuffers.getChunkDataPtr(slot);
             long dataSize = rowGroupBuffers.getChunkDataSize(slot);
+            final long dictId = rowGroupBuffers.getChunkDictId(slot);
+            dictIds.set(q, dictId);
             setColumnTopRows(q, slot, frameRowLo);
-            if (ColumnType.isVarSize(decodeType)) {
+            if (dictId != 0) {
+                // LAYOUT_DICT: data holds i32 codes per row (shift by frameRowLo * 4);
+                // aux holds dict_aux entries indexed by code (must NOT be shifted by frameRowLo).
+                if (frameRowLo > 0 && dataAddr != 0) {
+                    final long dataShift = (long) frameRowLo << 2;
+                    dataAddr -= dataShift;
+                    dataSize += dataShift;
+                }
+                auxPageAddresses.set(q, rowGroupBuffers.getChunkAuxPtr(slot));
+                auxPageSizes.set(q, rowGroupBuffers.getChunkAuxSize(slot));
+            } else if (ColumnType.isVarSize(decodeType)) {
                 long auxAddr = rowGroupBuffers.getChunkAuxPtr(slot);
                 long auxSize = rowGroupBuffers.getChunkAuxSize(slot);
                 if (frameRowLo > 0 && auxAddr != 0) {
@@ -486,11 +623,13 @@ public class ParquetFrameBuffers implements QuietCloseable {
                 continue; // Excluded from this decode pass; the previous decode set its address.
             }
             final int decodeType = parquetColumns.get(2L * slot + 1);
+            final long dictId = rowGroupBuffers.getChunkDictId(columnOffset + slot);
+            dictIds.set(q, dictId);
             pageAddresses.set(q, rowGroupBuffers.getChunkDataPtr(columnOffset + slot));
             pageSizes.set(q, rowGroupBuffers.getChunkDataSize(columnOffset + slot));
             // A compacted column is read at the index of the filtered row, the row of its buffer.
             setColumnTopRows(q, columnOffset + slot, 0);
-            if (ColumnType.isVarSize(decodeType)) {
+            if (dictId != 0 || ColumnType.isVarSize(decodeType)) {
                 auxPageAddresses.set(q, rowGroupBuffers.getChunkAuxPtr(columnOffset + slot));
                 auxPageSizes.set(q, rowGroupBuffers.getChunkAuxSize(columnOffset + slot));
             }

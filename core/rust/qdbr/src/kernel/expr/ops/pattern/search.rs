@@ -25,8 +25,8 @@
 //! The search for a literal in a text, over units of either encoding, exact or
 //! without regard to the case of ASCII letters.
 //!
-//! The search compares two units of the literal, chosen to be rare, with
-//! [`BLOCK`] places of the text at once, and compares the whole literal only
+//! The search compares two units of the literal, chosen to be rare, with many
+//! places of the text at once, and compares the whole literal only
 //! where both match. A text on which that goes wrong too often, such as a long
 //! run of one letter, continues with the algorithm of Knuth, Morris and Pratt,
 //! so no text and literal cost more than a small multiple of their lengths.
@@ -39,14 +39,12 @@
 use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::error::KernelResult;
 use crate::kernel::expr::view::{Encoding, Utf16, Utf8};
+use crate::kernel::simd::has_any;
 use std::simd::cmp::SimdPartialEq;
 use std::simd::Simd;
 
-/// The most places of a text a step looks at.
-const BLOCK: usize = 32;
-
 /// The longest literal whose comparison costs a constant.
-const SHORT: usize = 32;
+pub(crate) const SHORT: usize = 32;
 
 /// What folding sets in a byte of the text that should be `byte`, a byte in
 /// lower case.
@@ -59,11 +57,80 @@ pub fn fold_of(byte: u8) -> u8 {
     }
 }
 
+/// The two units of a literal that a search looks for first, each with what folding sets
+/// in it.
+#[derive(Copy, Clone)]
+pub struct Probes<U> {
+    units: [U; 2],
+    folds: [U; 2],
+}
+
 /// An encoding whose texts the search reads.
-pub trait SearchEncoding: Encoding {
+pub trait SearchEncoding: Encoding + Sized {
+    /// The places that [`SearchEncoding::has_place`] tests, four times those of the widest
+    /// step.
+    const PLACES: usize;
+
+    /// Whether any of [`SearchEncoding::PLACES`] places has both units of `probes`: the first
+    /// from `texts[0]` on, and the second from `texts[1]` on, or the first alone without
+    /// `IS_PAIR`.
+    ///
+    /// # Safety
+    /// As many units can be read from either address on.
+    unsafe fn has_place<const HAS_FOLD: bool, const IS_PAIR: bool>(
+        texts: [*const Self::Unit; 2],
+        probes: Probes<Self::Unit>,
+    ) -> bool;
+
     /// Whether each of `N` units equals `unit` after folding with `fold`, as
     /// bits. `units` holds `N` units.
-    fn equal<const N: usize>(units: &[Self::Unit; N], unit: Self::Unit, fold: Self::Unit) -> u64;
+    fn equal<const N: usize, const HAS_FOLD: bool>(
+        units: &[Self::Unit; N],
+        unit: Self::Unit,
+        fold: Self::Unit,
+    ) -> u64;
+
+    /// Bitmask of positions in `0..N` where both `a[i]` matches `(unit_a, fold_a)`
+    /// and `b[i]` matches `(unit_b, fold_b)`, computing the SIMD AND before testing
+    /// `.any()` so non-matching blocks avoid bitmask extraction.
+    fn equal_pair<const N: usize, const HAS_FOLD: bool>(
+        a: &[Self::Unit; N],
+        unit_a: Self::Unit,
+        fold_a: Self::Unit,
+        b: &[Self::Unit; N],
+        unit_b: Self::Unit,
+        fold_b: Self::Unit,
+    ) -> u64;
+
+    /// Dispatches `Needle::find` across the encoding's natural SIMD block widths.
+    fn find_simd(
+        needle: &Needle<Self>,
+        text: &[Self::Unit],
+        from: usize,
+        last: usize,
+        room: usize,
+    ) -> Option<usize>;
+
+    /// Dispatches contiguous batch-buffer search using the encoding's single wide SIMD width.
+    fn find_buffer_simd<const HAS_FOLD: bool>(
+        needle: &Needle<Self>,
+        text: &[Self::Unit],
+        from: usize,
+        last: usize,
+        room: usize,
+    ) -> Option<usize>;
+
+    /// Downcasts a needle to `Needle<Utf8>` when `Self` is `Utf8`.
+    #[inline(always)]
+    fn as_utf8(_needle: &Needle<Self>) -> Option<&Needle<Utf8>> {
+        None
+    }
+
+    /// Downcasts a needle to `Needle<Utf16>` when `Self` is `Utf16`.
+    #[inline(always)]
+    fn as_utf16(_needle: &Needle<Self>) -> Option<&Needle<Utf16>> {
+        None
+    }
 
     /// The unit that folds nothing.
     const NO_FOLD: Self::Unit;
@@ -88,15 +155,128 @@ pub trait SearchEncoding: Encoding {
 }
 
 impl SearchEncoding for Utf8 {
+    const PLACES: usize = 128;
     const NO_FOLD: u8 = 0;
 
     #[inline(always)]
-    fn equal<const N: usize>(units: &[u8; N], unit: u8, fold: u8) -> u64 {
-        let equal = (Simd::from_array(*units) | Simd::splat(fold)).simd_eq(Simd::splat(unit));
+    unsafe fn has_place<const HAS_FOLD: bool, const IS_PAIR: bool>(
+        texts: [*const u8; 2],
+        Probes { units, folds }: Probes<u8>,
+    ) -> bool {
+        type Block = Simd<u8, 64>;
+        const { assert!(Self::PLACES == 2 * Block::LEN) };
+        let [first, second] = [0, Block::LEN].map(
+            #[inline(always)]
+            |from| {
+                let [a, b] = [0, 1].map(
+                    #[inline(always)]
+                    |probe| {
+                        // SAFETY: forwarded to the caller.
+                        let block =
+                            unsafe { texts[probe].add(from).cast::<Block>().read_unaligned() };
+                        let block = if HAS_FOLD {
+                            block | Block::splat(folds[probe])
+                        } else {
+                            block
+                        };
+                        block.simd_eq(Block::splat(units[probe]))
+                    },
+                );
+                if IS_PAIR {
+                    a & b
+                } else {
+                    a
+                }
+            },
+        );
+        has_any(first | second)
+    }
+
+    #[inline(always)]
+    fn as_utf8(needle: &Needle<Self>) -> Option<&Needle<Utf8>> {
+        Some(needle)
+    }
+
+    #[inline]
+    fn find_simd(
+        needle: &Needle<Self>,
+        text: &[u8],
+        from: usize,
+        last: usize,
+        room: usize,
+    ) -> Option<usize> {
+        if needle.has_fold {
+            if room >= 32 {
+                needle.scan::<32, true>(text, from, last)
+            } else if room >= 16 {
+                needle.scan::<16, true>(text, from, last)
+            } else if room >= 8 {
+                needle.scan::<8, true>(text, from, last)
+            } else {
+                needle.find_scalar(text, from, last)
+            }
+        } else if room >= 32 {
+            needle.scan::<32, false>(text, from, last)
+        } else if room >= 16 {
+            needle.scan::<16, false>(text, from, last)
+        } else if room >= 8 {
+            needle.scan::<8, false>(text, from, last)
+        } else {
+            needle.find_scalar(text, from, last)
+        }
+    }
+
+    #[inline(always)]
+    fn find_buffer_simd<const HAS_FOLD: bool>(
+        needle: &Needle<Self>,
+        text: &[u8],
+        from: usize,
+        last: usize,
+        room: usize,
+    ) -> Option<usize> {
+        if room >= 32 {
+            needle.scan::<32, HAS_FOLD>(text, from, last)
+        } else {
+            needle.find_scalar(text, from, last)
+        }
+    }
+
+    #[inline(always)]
+    fn equal<const N: usize, const HAS_FOLD: bool>(units: &[u8; N], unit: u8, fold: u8) -> u64 {
+        let v = Simd::from_array(*units);
+        let equal = if HAS_FOLD {
+            (v | Simd::splat(fold)).simd_eq(Simd::splat(unit))
+        } else {
+            v.simd_eq(Simd::splat(unit))
+        };
         // most blocks hold no place, and that is cheaper to tell than the
         // places are to number
         if equal.any() {
             equal.to_bitmask()
+        } else {
+            0
+        }
+    }
+
+    #[inline(always)]
+    fn equal_pair<const N: usize, const HAS_FOLD: bool>(
+        a: &[u8; N],
+        unit_a: u8,
+        fold_a: u8,
+        b: &[u8; N],
+        unit_b: u8,
+        fold_b: u8,
+    ) -> u64 {
+        let va = Simd::from_array(*a);
+        let vb = Simd::from_array(*b);
+        let eq = if HAS_FOLD {
+            (va | Simd::splat(fold_a)).simd_eq(Simd::splat(unit_a))
+                & (vb | Simd::splat(fold_b)).simd_eq(Simd::splat(unit_b))
+        } else {
+            va.simd_eq(Simd::splat(unit_a)) & vb.simd_eq(Simd::splat(unit_b))
+        };
+        if eq.any() {
+            eq.to_bitmask()
         } else {
             0
         }
@@ -130,18 +310,142 @@ impl SearchEncoding for Utf8 {
 }
 
 impl SearchEncoding for Utf16 {
+    const PLACES: usize = 64;
     const NO_FOLD: [u8; 2] = [0; 2];
 
     #[inline(always)]
-    fn equal<const N: usize>(units: &[[u8; 2]; N], unit: [u8; 2], fold: [u8; 2]) -> u64 {
+    unsafe fn has_place<const HAS_FOLD: bool, const IS_PAIR: bool>(
+        texts: [*const [u8; 2]; 2],
+        Probes { units, folds }: Probes<[u8; 2]>,
+    ) -> bool {
+        type Block = Simd<u16, 32>;
+        const { assert!(Self::PLACES == 2 * Block::LEN) };
+        let [first, second] = [0, Block::LEN].map(
+            #[inline(always)]
+            |from| {
+                let [a, b] = [0, 1].map(
+                    #[inline(always)]
+                    |probe| {
+                        // SAFETY: forwarded to the caller.
+                        let block =
+                            unsafe { texts[probe].add(from).cast::<Block>().read_unaligned() };
+                        let block = if HAS_FOLD {
+                            block | Block::splat(u16::from_le_bytes(folds[probe]))
+                        } else {
+                            block
+                        };
+                        block.simd_eq(Block::splat(u16::from_le_bytes(units[probe])))
+                    },
+                );
+                if IS_PAIR {
+                    a & b
+                } else {
+                    a
+                }
+            },
+        );
+        has_any(first | second)
+    }
+
+    #[inline(always)]
+    fn as_utf16(needle: &Needle<Self>) -> Option<&Needle<Utf16>> {
+        Some(needle)
+    }
+
+    #[inline]
+    fn find_simd(
+        needle: &Needle<Self>,
+        text: &[[u8; 2]],
+        from: usize,
+        last: usize,
+        room: usize,
+    ) -> Option<usize> {
+        if needle.has_fold {
+            if room >= 16 {
+                needle.scan::<16, true>(text, from, last)
+            } else if room >= 8 {
+                needle.scan::<8, true>(text, from, last)
+            } else {
+                needle.find_scalar(text, from, last)
+            }
+        } else if room >= 16 {
+            needle.scan::<16, false>(text, from, last)
+        } else if room >= 8 {
+            needle.scan::<8, false>(text, from, last)
+        } else {
+            needle.find_scalar(text, from, last)
+        }
+    }
+
+    #[inline(always)]
+    fn find_buffer_simd<const HAS_FOLD: bool>(
+        needle: &Needle<Self>,
+        text: &[[u8; 2]],
+        from: usize,
+        last: usize,
+        room: usize,
+    ) -> Option<usize> {
+        if room >= 16 {
+            needle.scan::<16, HAS_FOLD>(text, from, last)
+        } else {
+            needle.find_scalar(text, from, last)
+        }
+    }
+
+    #[inline(always)]
+    fn equal<const N: usize, const HAS_FOLD: bool>(
+        units: &[[u8; 2]; N],
+        unit: [u8; 2],
+        fold: [u8; 2],
+    ) -> u64 {
         let mut lanes = [0u16; N];
         for (lane, unit) in lanes.iter_mut().zip(units) {
             *lane = u16::from_le_bytes(*unit);
         }
-        let equal = (Simd::from_array(lanes) | Simd::splat(u16::from_le_bytes(fold)))
-            .simd_eq(Simd::splat(u16::from_le_bytes(unit)));
+        let v = Simd::from_array(lanes);
+        let equal = if HAS_FOLD {
+            (v | Simd::splat(u16::from_le_bytes(fold)))
+                .simd_eq(Simd::splat(u16::from_le_bytes(unit)))
+        } else {
+            v.simd_eq(Simd::splat(u16::from_le_bytes(unit)))
+        };
         if equal.any() {
             equal.to_bitmask()
+        } else {
+            0
+        }
+    }
+
+    #[inline(always)]
+    fn equal_pair<const N: usize, const HAS_FOLD: bool>(
+        a: &[[u8; 2]; N],
+        unit_a: [u8; 2],
+        fold_a: [u8; 2],
+        b: &[[u8; 2]; N],
+        unit_b: [u8; 2],
+        fold_b: [u8; 2],
+    ) -> u64 {
+        let mut la = [0u16; N];
+        let mut lb = [0u16; N];
+        for (lane, unit) in la.iter_mut().zip(a) {
+            *lane = u16::from_le_bytes(*unit);
+        }
+        for (lane, unit) in lb.iter_mut().zip(b) {
+            *lane = u16::from_le_bytes(*unit);
+        }
+        let va = Simd::from_array(la);
+        let vb = Simd::from_array(lb);
+        let eq = if HAS_FOLD {
+            (va | Simd::splat(u16::from_le_bytes(fold_a)))
+                .simd_eq(Simd::splat(u16::from_le_bytes(unit_a)))
+                & (vb | Simd::splat(u16::from_le_bytes(fold_b)))
+                    .simd_eq(Simd::splat(u16::from_le_bytes(unit_b)))
+        } else {
+            va.simd_eq(Simd::splat(u16::from_le_bytes(unit_a)))
+                & vb.simd_eq(Simd::splat(u16::from_le_bytes(unit_b)))
+        };
+        if eq.any() {
+            eq.to_bitmask()
         } else {
             0
         }
@@ -214,6 +518,8 @@ pub struct Needle<E: Encoding> {
     folds: AcVec<E::Unit>,
     /// The places of the two units the search looks for first.
     probes: [usize; 2],
+    /// Whether any unit in `folds` is non-zero.
+    has_fold: bool,
     /// For each length of a matched start, the longest shorter start that
     /// ends it: the table of the linear search. Empty for a short literal.
     borders: AcVec<u32>,
@@ -226,23 +532,38 @@ impl<E: SearchEncoding> Needle<E> {
         units: &[E::Unit],
         allocator: &QdbAllocator,
     ) -> KernelResult<Self> {
-        let mut own = AcVec::with_capacity_in(units.len(), allocator.clone())?;
-        own.extend(units.iter().copied())?;
         let mut folds = AcVec::with_capacity_in(units.len(), allocator.clone())?;
         folds.extend(
             units
                 .iter()
                 .map(|&unit| if FOLDS { E::fold(unit) } else { E::NO_FOLD }),
         )?;
+        Self::from_units_and_folds(units, folds, allocator)
+    }
+
+    /// Builds a needle from pre-computed `units` and per-unit `folds` of equal length.
+    pub fn from_units_and_folds(
+        units: &[E::Unit],
+        folds: AcVec<E::Unit>,
+        allocator: &QdbAllocator,
+    ) -> KernelResult<Self> {
+        let mut own = AcVec::with_capacity_in(units.len(), allocator.clone())?;
+        own.extend(units.iter().copied())?;
+        let has_fold = folds.iter().any(|&fold| fold != E::NO_FOLD);
+        let uniform_folds = !has_fold
+            || units
+                .iter()
+                .zip(folds.iter())
+                .all(|(&unit, &fold)| fold == E::fold(unit));
         let mut borders = AcVec::new_in(allocator.clone());
-        if units.len() > SHORT {
+        if units.len() > SHORT && uniform_folds {
             borders.resize(units.len() + 1, 0)?;
             let mut border = 0;
             for at in 1..units.len() {
-                while border > 0 && units[at] != units[border] {
+                while border > 0 && (units[at] != units[border] || folds[at] != folds[border]) {
                     border = borders[border] as usize;
                 }
-                border += (units[at] == units[border]) as usize;
+                border += (units[at] == units[border] && folds[at] == folds[border]) as usize;
                 borders[at + 1] = border as u32;
             }
         }
@@ -250,8 +571,22 @@ impl<E: SearchEncoding> Needle<E> {
             probes: probes::<E>(units),
             units: own,
             folds,
+            has_fold,
             borders,
         })
+    }
+
+    #[inline(always)]
+    pub fn has_fold(&self) -> bool {
+        self.has_fold
+    }
+
+    /// Frequency score of the rarest probe unit (lower is rarer).
+    #[inline(always)]
+    pub fn rarest_frequency(&self) -> u8 {
+        self.units
+            .get(self.probes[0])
+            .map_or(u8::MAX, |&unit| E::frequency(unit))
     }
 
     #[inline(always)]
@@ -282,6 +617,19 @@ impl<E: SearchEncoding> Needle<E> {
         (first(&self.units), first(&self.folds))
     }
 
+    /// The first bytes of the literal, up to 6 and zero-padded, and what
+    /// folding sets in them.
+    pub fn prefix6(&self) -> (u64, u64) {
+        let first = |units: &[E::Unit]| {
+            let mut out = [0; 8];
+            for (out, &byte) in out.iter_mut().zip(E::bytes(units)).take(6) {
+                *out = byte;
+            }
+            u64::from_le_bytes(out)
+        };
+        (first(&self.units), first(&self.folds))
+    }
+
     /// Whether `text` holds the literal at `at`.
     #[inline(always)]
     pub fn is_at(&self, text: &[E::Unit], at: usize) -> bool {
@@ -296,8 +644,15 @@ impl<E: SearchEncoding> Needle<E> {
         equals_folded(E::bytes(text), E::bytes(&self.units), E::bytes(&self.folds))
     }
 
+    /// Out-of-line full verification for needles longer than 2 units so the hot
+    /// SIMD scan loop keeps minimal register pressure.
+    #[inline(never)]
+    fn verify_at(&self, text: &[E::Unit], at: usize) -> bool {
+        self.is_at(text, at)
+    }
+
     /// The first place from `from` on where `text` holds the literal.
-    #[inline(always)]
+    #[inline]
     pub fn find(&self, text: &[E::Unit], from: usize) -> Option<usize> {
         let last = text.len().checked_sub(self.len())?;
         if from > last {
@@ -308,62 +663,110 @@ impl<E: SearchEncoding> Needle<E> {
         }
         // the places a step of `N` reads, from the second probe on
         let room = text.len() - from - self.probes[1];
-        if room >= BLOCK {
-            self.scan::<BLOCK>(text, from, last)
-        } else if room >= 16 {
-            self.scan::<16>(text, from, last)
-        } else if room >= 8 {
-            self.scan::<8>(text, from, last)
-        } else {
-            // a loop, as a closure of an iterator compiles for the least CPU
-            for at in from..=last {
-                if self.is_at(text, at) {
-                    return Some(at);
-                }
-            }
-            None
+        E::find_simd(self, text, from, last, room)
+    }
+
+    /// The first place from `from` on where contiguous batch buffer `text` holds the literal,
+    /// using the encoding's single wide SIMD scan specialized for `HAS_FOLD`.
+    #[inline(always)]
+    pub fn find_in_buffer<const HAS_FOLD: bool>(
+        &self,
+        text: &[E::Unit],
+        from: usize,
+    ) -> Option<usize> {
+        let last = text.len().checked_sub(self.len())?;
+        if from > last {
+            return None;
         }
+        if self.units.is_empty() {
+            return Some(from);
+        }
+        let room = text.len() - from - self.probes[1];
+        E::find_buffer_simd::<HAS_FOLD>(self, text, from, last, room)
+    }
+
+    #[inline(never)]
+    #[allow(clippy::manual_find)]
+    fn find_scalar(&self, text: &[E::Unit], from: usize, last: usize) -> Option<usize> {
+        // a loop, as a closure of an iterator compiles for the least CPU
+        for at in from..=last {
+            if self.is_at(text, at) {
+                return Some(at);
+            }
+        }
+        None
     }
 
     /// [`Needle::find`] by steps of `N` places up to the place `last`. The
     /// text holds `N` units from the second probe of place `from` on.
     #[inline(always)]
-    fn scan<const N: usize>(&self, text: &[E::Unit], from: usize, last: usize) -> Option<usize> {
+    fn scan<const N: usize, const HAS_FOLD: bool>(
+        &self,
+        text: &[E::Unit],
+        from: usize,
+        last: usize,
+    ) -> Option<usize> {
         let [first, second] = self.probes;
-        let ends = [
-            (first, *self.units.get(first)?, *self.folds.get(first)?),
-            (second, *self.units.get(second)?, *self.folds.get(second)?),
-        ];
+        let probe = |at: usize| Some((*self.units.get(at)?, *self.folds.get(at)?));
+        let ((unit0, fold0), (unit1, fold1)) = (probe(first)?, probe(second)?);
+        let probes = Probes { units: [unit0, unit1], folds: [fold0, fold1] };
+        let len = self.units.len();
+        let is_pair = len > 1;
         // the last step that stays inside the text
         let last_step = text.len() - second - N;
-        let mut at = from;
         // the units compared in vain, past the first of each place
         let mut wasted = 0;
+        let mut at = from;
         while at <= last {
-            // the last step repeats places of the one before
-            let step = at.min(last_step);
-            let mut places = u64::MAX >> (64 - N) & u64::MAX << (at - step);
-            for (probe, unit, fold) in ends {
-                let units = text.get(step + probe..)?.first_chunk::<N>()?;
-                places &= E::equal(units, unit, fold);
-                if places == 0 {
-                    break;
+            let mut end = last;
+            if 4 * N == E::PLACES {
+                let count = (last + 1 - at) / E::PLACES;
+                // SAFETY: the text has both probes of each place up to `last`.
+                let free = unsafe {
+                    let texts = [first, second].map(|probe| text.as_ptr().add(at + probe));
+                    if is_pair {
+                        skip::<E, HAS_FOLD, true>(texts, probes, count)
+                    } else {
+                        skip::<E, HAS_FOLD, false>(texts, probes, count)
+                    }
+                };
+                at += free * E::PLACES;
+                if free < count {
+                    end = at + E::PLACES - 1;
                 }
             }
-            while places != 0 {
-                let place = step + places.trailing_zeros() as usize;
-                places &= places - 1;
-                if place > last {
-                    return None;
+            while at <= end {
+                // the last step repeats places of the one before
+                let step = at.min(last_step);
+                // SAFETY: the text has `N` units from the second probe of the last step on, and
+                // the first probe is no later.
+                let [a, b] = [first, second].map(|probe| unsafe {
+                    &*text.as_ptr().add(step + probe).cast::<[E::Unit; N]>()
+                });
+                let mut places = if is_pair {
+                    E::equal_pair::<N, HAS_FOLD>(a, unit0, fold0, b, unit1, fold1)
+                } else {
+                    E::equal::<N, HAS_FOLD>(a, unit0, fold0)
+                };
+                if places != 0 {
+                    places &= u64::MAX << (at - step);
+                    while places != 0 {
+                        let place = step + places.trailing_zeros() as usize;
+                        places &= places - 1;
+                        if place > last {
+                            return None;
+                        }
+                        // the probes are all units of a short literal
+                        if len <= 2 || self.verify_at(text, place) {
+                            return Some(place);
+                        }
+                        wasted += len;
+                    }
+                    if wasted > 8 * (step + N - from) && !self.borders.is_empty() {
+                        return self.find_linear(text, step + N);
+                    }
                 }
-                if self.is_at(text, place) {
-                    return Some(place);
-                }
-                wasted += self.len();
-            }
-            at = step + N;
-            if wasted > 8 * (at - from) && !self.borders.is_empty() {
-                return self.find_linear(text, at);
+                at = step + N;
             }
         }
         None
@@ -424,9 +827,83 @@ impl<E: SearchEncoding> Needle<E> {
     }
 }
 
+impl Needle<Utf8> {
+    /// Searches an inlined 16-byte native VARCHAR aux entry `[low, high]` whose
+    /// `size` bytes (`<= 15`, typically `<= 9`) sit in `bytes[1..1 + size]`.
+    #[inline(always)]
+    pub fn find_inlined_varchar(&self, low: u64, high: u64, size: usize) -> bool {
+        let len = self.units.len();
+        if len == 0 {
+            return true;
+        }
+        if size < len {
+            return false;
+        }
+        let mut bytes = [0u8; 16];
+        bytes[..8].copy_from_slice(&low.to_le_bytes());
+        bytes[8..].copy_from_slice(&high.to_le_bytes());
+        let v = Simd::<u8, 16>::from_array(bytes);
+        let [p0, p1] = self.probes;
+        let (u0, f0) = (self.units[p0], self.folds[p0]);
+        let m0 = if self.has_fold {
+            (v | Simd::splat(f0)).simd_eq(Simd::splat(u0)).to_bitmask()
+        } else {
+            v.simd_eq(Simd::splat(u0)).to_bitmask()
+        };
+        let valid = ((1u64 << (size + 1 - len)) - 1) << 1;
+        let mut hits = (m0 >> p0) & valid;
+        if len == 1 || hits == 0 {
+            return hits != 0;
+        }
+        let (u1, f1) = (self.units[p1], self.folds[p1]);
+        let m1 = if self.has_fold {
+            (v | Simd::splat(f1)).simd_eq(Simd::splat(u1)).to_bitmask()
+        } else {
+            v.simd_eq(Simd::splat(u1)).to_bitmask()
+        };
+        hits &= m1 >> p1;
+        if len == 2 || hits == 0 {
+            return hits != 0;
+        }
+        let text = &bytes[1..1 + size];
+        while hits != 0 {
+            let pos = hits.trailing_zeros() as usize;
+            hits &= hits - 1;
+            if self.verify_at(text, pos - 1) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// How many of `count` times [`SearchEncoding::PLACES`] come before one that has a place,
+/// as [`SearchEncoding::has_place`] tells: most have none.
+///
+/// # Safety
+/// As many units can be read from either address on.
+#[inline(always)]
+unsafe fn skip<E: SearchEncoding, const HAS_FOLD: bool, const IS_PAIR: bool>(
+    texts: [*const E::Unit; 2],
+    probes: Probes<E::Unit>,
+    count: usize,
+) -> usize {
+    for at in 0..count {
+        // SAFETY: forwarded to the caller.
+        let has_place = unsafe {
+            let texts = texts.map(|text| text.add(at * E::PLACES));
+            E::has_place::<HAS_FOLD, IS_PAIR>(texts, probes)
+        };
+        if has_place {
+            return at;
+        }
+    }
+    count
+}
+
 /// Whether `text`, with the bits of `folds` set, is `literal`. The three are
 /// of one length.
-#[inline(always)]
+#[inline]
 pub fn equals_folded(text: &[u8], literal: &[u8], folds: &[u8]) -> bool {
     /// Whether the first and the last `N` bytes, which cover the text, match.
     #[inline(always)]
@@ -486,6 +963,7 @@ fn probes<E: SearchEncoding>(units: &[E::Unit]) -> [usize; 2] {
 mod tests {
     use super::*;
     use crate::allocator::TestAllocatorState;
+    use crate::kernel::expr::view::units_of;
 
     trait Ascii: SearchEncoding {
         fn unit(byte: u8) -> Self::Unit;
@@ -560,6 +1038,72 @@ mod tests {
             };
             check::<Utf8>(&haystack, &literal);
             check::<Utf16>(&haystack, &literal);
+        }
+    }
+
+    /// A literal at each kind of place of texts around the sizes of the steps, behind places
+    /// that have some of its units.
+    #[cfg(unix)]
+    #[test]
+    fn finds_a_literal_wherever_a_long_text_has_it() {
+        use crate::kernel::fixtures::Guarded;
+        use rand::{rngs::StdRng, RngExt, SeedableRng};
+
+        fn check<E: Ascii>(text: &[u8], literal: &[u8], from: usize, page: &mut Guarded) {
+            let tas = TestAllocatorState::new();
+            let expected = (from..=text.len()).find(|&at| text[at..].starts_with(literal));
+            let (own, literal) = (units::<E>(text), units::<E>(literal));
+            let exact = Needle::<E>::new::<false>(&literal, &tas.allocator()).unwrap();
+            let folded = Needle::<E>::new::<true>(&literal, &tas.allocator()).unwrap();
+            for bytes in page.copies(E::bytes(&own)) {
+                let text = units_of::<E>(bytes);
+                assert_eq!(exact.find(text, from), expected);
+                assert_eq!(exact.find_in_buffer::<false>(text, from), expected);
+            }
+            let upper = units::<E>(&text.to_ascii_uppercase());
+            for bytes in page.copies(E::bytes(&upper)) {
+                let text = units_of::<E>(bytes);
+                assert_eq!(folded.find(text, from), expected);
+                assert_eq!(folded.find_in_buffer::<true>(text, from), expected);
+            }
+        }
+        let mut page = Guarded::new();
+        let mut random = StdRng::seed_from_u64(crate::kernel::test_seed());
+        for len in (1..40)
+            .chain(60..70)
+            .chain(120..170)
+            .chain(250..270)
+            .chain(380..400)
+        {
+            for literal in [
+                &b"q"[..],
+                b"qz",
+                b"qez",
+                b"zeeeeeq",
+                &[&[b'q'; 40][..], b"z"].concat(),
+            ] {
+                for has_literal in [true, true, false] {
+                    let mut text = vec![b'e'; len];
+                    // the rare units, which are no match
+                    for _ in 0..random.random_range(0..3) {
+                        let at = random.random_range(0..len);
+                        text[at] = b"qz"[random.random_range(0..2)];
+                        if let Some(other) = text.get_mut(at + literal.len() - 1) {
+                            *other = b"qz"[random.random_range(0..2)];
+                        }
+                    }
+                    if let Some(last) = len.checked_sub(literal.len()).filter(|_| has_literal) {
+                        let at =
+                            [0, last, random.random_range(0..=last)][random.random_range(0..3)];
+                        text[at..at + literal.len()].copy_from_slice(literal);
+                    }
+                    let from = random.random_range(0..=len);
+                    for from in [0, from] {
+                        check::<Utf8>(&text, literal, from, &mut page);
+                        check::<Utf16>(&text, literal, from, &mut page);
+                    }
+                }
+            }
         }
     }
 

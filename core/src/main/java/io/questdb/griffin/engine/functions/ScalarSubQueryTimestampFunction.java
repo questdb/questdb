@@ -39,7 +39,7 @@ import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import org.jetbrains.annotations.Nullable;
 
-public final class ScalarSubQueryTimestampFunction extends TimestampFunction {
+public final class ScalarSubQueryTimestampFunction extends TimestampFunction implements ScalarTimestampBoundHolder.Owner {
 
     // Not final: releaseCursorFunction() hands the compiled sub-query to a declined bound's residual
     // filter so it does not have to be generated twice.
@@ -51,6 +51,7 @@ public final class ScalarSubQueryTimestampFunction extends TimestampFunction {
     private ScalarTimestampBoundHolder publishHolder;
     // the batch open whose waiting step read the value, which keeps it for the step that runs again after a wait
     private @Nullable BatchOpen readOpen;
+    private long readOpenGeneration;
     private long value = Numbers.LONG_NULL;
 
     public ScalarSubQueryTimestampFunction(Function cursorFunction, int position) {
@@ -82,6 +83,7 @@ public final class ScalarSubQueryTimestampFunction extends TimestampFunction {
 
     @Override
     public void cursorClosed() {
+        readOpen = null;
         if (cursorFunction != null) {
             cursorFunction.cursorClosed();
         }
@@ -114,7 +116,7 @@ public final class ScalarSubQueryTimestampFunction extends TimestampFunction {
     @Override
     public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
         final BatchOpen open = BatchOpen.current();
-        if (isStateInherited || open != null && open == readOpen) {
+        if (isStateInherited || open != null && open == readOpen && open.getGeneration() == readOpenGeneration) {
             return;
         }
         // Disarm before re-opening the sub-query, so the residual-side assertion is live on every
@@ -133,6 +135,7 @@ public final class ScalarSubQueryTimestampFunction extends TimestampFunction {
             publishHolder.publish(value);
         }
         readOpen = open;
+        readOpenGeneration = open != null ? open.getGeneration() : 0;
     }
 
     @Override
@@ -159,6 +162,7 @@ public final class ScalarSubQueryTimestampFunction extends TimestampFunction {
         }
     }
 
+    @Override
     public void setPublishHolder(ScalarTimestampBoundHolder publishHolder) {
         this.publishHolder = publishHolder;
     }

@@ -44,6 +44,7 @@ import io.questdb.std.MemoryTracker;
 import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cairo.Overrides;
 import io.questdb.test.tools.TestUtils;
 import org.junit.After;
 import org.junit.Assert;
@@ -62,6 +63,7 @@ public class LatestByJitTest extends AbstractCairoTest {
         LatestByCompiledFilter.setBatchObserverForTesting(batchCounter);
         batchCounter.reset();
         super.setUp();
+        Overrides.assumeLegacyEngine("Tests legacy LatestByCompiledFilter JIT filter internals");
     }
 
     @Override

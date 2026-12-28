@@ -310,6 +310,44 @@ impl<E: SearchEncoding> Segments<E> {
         }
     }
 
+    /// Best non-empty literal that every matching text must contain, for
+    /// batch-buffer pre-filtering of `Shape::Contains` and `Shape::General`.
+    pub fn required_literal(&self) -> Option<&Needle<E>> {
+        match self.shape {
+            Shape::Never | Shape::Always => None,
+            Shape::Contains => {
+                let lit = self.literal();
+                (!lit.is_empty()).then_some(lit)
+            }
+            _ => {
+                let mut best: Option<&Needle<E>> = None;
+                let mut best_score = (0usize, 0u8, 0usize);
+                let all_segments = std::iter::once(&self.first)
+                    .chain(self.middle.iter())
+                    .chain(self.last.iter());
+                for segment in all_segments {
+                    for piece in segment.pieces.iter() {
+                        if let Piece::Literal { needle, .. } = piece {
+                            if needle.is_empty() {
+                                continue;
+                            }
+                            let score = (
+                                needle.len().min(4),
+                                u8::MAX - needle.rarest_frequency(),
+                                needle.len(),
+                            );
+                            if best.is_none() || score > best_score {
+                                best = Some(needle);
+                                best_score = score;
+                            }
+                        }
+                    }
+                }
+                best
+            }
+        }
+    }
+
     /// Whether `text` matches the pattern.
     #[inline(always)]
     pub fn is_match<S: Steps<E>>(&self, text: &[E::Unit]) -> bool {

@@ -30,7 +30,6 @@ import io.questdb.cairo.IndexType;
 import io.questdb.cairo.SampleBySortStrategy;
 import io.questdb.cairo.sql.TableAccessInfo;
 import io.questdb.griffin.FunctionFactory;
-import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.orderby.SortKeyEncoder;
@@ -68,6 +67,7 @@ import io.questdb.griffin.plan.logical.RowCopy;
 import io.questdb.griffin.plan.logical.SampleByPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.SetOperationPlan;
+import io.questdb.griffin.plan.logical.SharedReadPlan;
 import io.questdb.griffin.plan.logical.SortDirection;
 import io.questdb.griffin.plan.logical.SortKeys;
 import io.questdb.griffin.plan.logical.SortPlan;
@@ -205,7 +205,7 @@ final class OperatorPlanning implements Mutable {
                 }
                 case AggregatePlan _, DistinctPlan _, DomainReadPlan _, FillPlan _, FunctionSourcePlan _,
                      GuardedReadPlan _, HorizonJoinPlan _, JoinPlan _, LatestByPlan _, LimitPlan _, ProjectPlan _,
-                     SampleByPlan _, SetOperationPlan _, SortPlan _, SourceReadPlan _, WindowPlan _ -> {
+                     SampleByPlan _, SetOperationPlan _, SharedReadPlan _, SortPlan _, SourceReadPlan _, WindowPlan _ -> {
                     return false;
                 }
             }
@@ -607,7 +607,8 @@ final class OperatorPlanning implements Mutable {
      * True when the window function evaluates in one pass over rows its input delivers in the window's order.
      */
     static boolean isStreamedWindow(WindowSpec spec, FunctionExpression function) {
-        return (spec.getOrderByColumnIds().size() == 0 || spec.isOrderDelivered()) && (function.getFunctionFlags() & BoundExpression.MULTI_PASS) == 0;
+        return !function.isAggregate() && (spec.getOrderByColumnIds().size() == 0 || spec.isOrderDelivered())
+                && (function.getFunctionFlags() & BoundExpression.MULTI_PASS) == 0;
     }
 
     /**
@@ -749,7 +750,7 @@ final class OperatorPlanning implements Mutable {
      * {@link #isRowIdSortRequired}. Adds to {@code proof}, when it returns an algorithm, the steps the answer relies on.
      */
     private SortPlan.Algorithm deliveredSortAlgorithm(SortPlan sort, boolean isTimestampRequired, OrderProof proof) {
-        return isRowIdSortRequired(sort) ? null : PhysicalProperties.deliveredSortAlgorithm(sort, isTimestampRequired, proof);
+        return isRowIdSortRequired(sort) ? null : PhysicalProperties.deliveredSortAlgorithm(sort, isTimestampRequired, context.isBatch(), proof);
     }
 
     /**
@@ -772,7 +773,7 @@ final class OperatorPlanning implements Mutable {
      * column of the base holds a value no copy holds, see {@link PlanToFactoryRules#copyRejectedColumn}.
      */
     private boolean isLatestByCopied(LogicalPlan base) {
-        return (context.getExecutionContext().getQueryEngine() == QueryEngine.BATCH || !LogicalPlans.isRewindStable(base))
+        return (context.isBatch() || !LogicalPlans.isRewindStable(base))
                 && PlanToFactoryRules.copyRejectedColumn(base) < 0;
     }
 
@@ -877,8 +878,8 @@ final class OperatorPlanning implements Mutable {
                     joinPlanning.isParallelHorizon((HorizonJoinPlan) aggregate.getChild(), hasParallelFunctions(aggregate), false);
             case null -> false;
             case DistinctPlan _, DomainReadPlan _, FillPlan _, FunctionSourcePlan _, GuardedReadPlan _, JoinPlan _,
-                 LatestByPlan _, LimitPlan _, ProjectPlan _, SampleByPlan _, ScanPlan _, SetOperationPlan _, SortPlan _,
-                 SourceReadPlan _, WindowJoinPlan _, WindowPlan _ -> false;
+                 LatestByPlan _, LimitPlan _, ProjectPlan _, SampleByPlan _, ScanPlan _, SetOperationPlan _,
+                 SharedReadPlan _, SortPlan _, SourceReadPlan _, WindowJoinPlan _, WindowPlan _ -> false;
         };
     }
 
@@ -887,19 +888,19 @@ final class OperatorPlanning implements Mutable {
      * the random access the sort gives them, and no frame reader above takes their page frames in parallel instead, see
      * {@link #isParallelFrameReader}: the sort runs even when the rows already arrive in its order. Rows that lack random
      * access because a stream GROUP BY's do need no sort either: the consumer reads a copy of them, see
-     * {@link RowCopyPlanning#copyRows}.
+     * {@link RowCopyPlanning#copyRows}. No operator of the batch engine reads the rows of its input again.
      */
     private boolean isRowIdSortRequired(SortPlan sort) {
         final LogicalPlan input = sort.getChild();
-        return sort.isRowIdRead() && !RowCopyPlanning.isRandomAccess(input)
+        return !context.isBatch() && sort.isRowIdRead() && !RowCopyPlanning.isRandomAccess(input)
                 && PhysicalProperties.isRandomAccessLostToStream(input) != PhysicalProperties.Capability.YES
                 && !(isPageFrameSource(input) && isParallelFrameReader(sort.getRowIdFrameReader()));
     }
 
     /**
      * True when a stream GROUP BY may aggregate the rows of the grouping: stream GROUP BY is enabled, the input yields
-     * the same rows on every evaluation, every aggregate keeps its whole state in its map value, see
-     * {@link BoundExpression#SELF_CONTAINED_STATE}, and every expression is stable within the execution.
+     * the same rows on every evaluation, every expression is stable within the execution, and every aggregate keeps its
+     * whole state in its map value, see {@link BoundExpression#SELF_CONTAINED_STATE}; the batch engine streams any state.
      */
     private boolean isStreamable(GroupingPlan grouping, LogicalPlan base) {
         final SqlExecutionContext executionContext = context.getExecutionContext();
@@ -911,7 +912,7 @@ final class OperatorPlanning implements Mutable {
         }
         for (int i = 0, n = aggregates.size(); i < n; i++) {
             final int flags = aggregates.getQuick(i).getFunctionFlags();
-            if ((flags & BoundExpression.SELF_CONTAINED_STATE) == 0 || (flags & BoundExpression.STABLE_WITHIN_EXECUTION) == 0) {
+            if ((flags & BoundExpression.STABLE_WITHIN_EXECUTION) == 0 || (flags & BoundExpression.SELF_CONTAINED_STATE) == 0 && !context.isBatch()) {
                 return false;
             }
         }
@@ -1040,13 +1041,13 @@ final class OperatorPlanning implements Mutable {
 
     /**
      * Decides how the generator removes the duplicates of the DISTINCT, see {@link DistinctPlan.Algorithm}: by time
-     * series over an input with random access that keeps the rows of each designated timestamp together, see
-     * {@link PhysicalProperties#isTimeSeriesInput}, pinning the steps that order relies on, see {@link OrderProof#pin}; by
-     * hash otherwise.
+     * series over an input that keeps the rows of each designated timestamp together, see
+     * {@link PhysicalProperties#isTimeSeriesInput}, and has random access, which the batch engine does without, pinning
+     * the steps that order relies on, see {@link OrderProof#pin}; by hash otherwise.
      */
     private void planDistinct(DistinctPlan distinct) {
         final OrderProof proof = this.proof.open();
-        final boolean isTimeSeries = proof.pinIf(isKnownYes(PhysicalProperties.supportsRandomAccess(distinct.getChild()))
+        final boolean isTimeSeries = proof.pinIf((context.isBatch() || isKnownYes(PhysicalProperties.supportsRandomAccess(distinct.getChild())))
                 && PhysicalProperties.isTimeSeriesInput(distinct, proof));
         distinct.setAlgorithm(isTimeSeries ? DistinctPlan.Algorithm.TIME_SERIES : DistinctPlan.Algorithm.HASH);
     }
@@ -1312,7 +1313,7 @@ final class OperatorPlanning implements Mutable {
     private void planSourceRead(SourceReadPlan read) throws SqlException {
         final JoinInput source = read.getSource();
         final LogicalPlan input = source.getInput();
-        assert isGenerated(source) : "source read precedes its source";
+        assert context.isBatch() || isGenerated(source) : "source read precedes its source";
         final SourceReadPlan.Shape shape = read.getShape();
         assert shape != null : "source read outside the counted query level";
         if (PhysicalProperties.supportsSharedCursors(input) == PhysicalProperties.Capability.YES) {
@@ -1389,13 +1390,14 @@ final class OperatorPlanning implements Mutable {
     /**
      * Decides whether the GROUP BY streams, see {@link AggregatePlan#getStreamKeyIndex()}, and records it. A GROUP BY
      * keeps its map when its consumer bounds a sort by one LONG column, or a TIMESTAMP column other than the stream
-     * key, by a top-K count: the long top-K of the map scans the map in place. It keeps its map too when the order of its
-     * key relies on a hash join that would hash its master, or choose at execution, if no consumer read that order, see
-     * {@link JoinOperatorPlanning#isBuildSideKept}: hashing the larger input costs more than streaming saves. A stream
-     * GROUP BY scans its input backward for a consumer that requests the key descending, which only the parallel one can,
-     * and pins the steps the order of its key relies on, see {@link OrderProof#pin}, for as long as the row counts of
-     * their tables keep the choice, see {@link JoinOperatorPlanning#keepBuildSides}. A consumer that reads its rows again
-     * or by row id reads a copy of them, see {@link RowCopyPlanning#copyRows}.
+     * key, by a top-K count: the long top-K of the map, which the batch engine lacks, scans the map in place. It keeps
+     * its map too when the order of its key relies on a hash join that would hash its master, or choose at execution,
+     * if no consumer read that order, see {@link JoinOperatorPlanning#isBuildSideKept}: hashing the larger input costs
+     * more than streaming saves. A stream GROUP BY scans its input backward for a consumer that requests the key
+     * descending, which only the parallel one and that of the batch engine can, and the latter also wherever its input
+     * arrives so. It pins the steps the order of its key relies on, see {@link OrderProof#pin}, for as long as the row
+     * counts of their tables keep the choice, see {@link JoinOperatorPlanning#keepBuildSides}. A consumer that reads its
+     * rows again or by row id reads a copy of them, see {@link RowCopyPlanning#copyRows}.
      */
     private void planStream(AggregatePlan aggregate, LogicalPlan base) throws SqlException {
         final OrderProof proof = this.proof.open();
@@ -1404,17 +1406,30 @@ final class OperatorPlanning implements Mutable {
         final int requestedColumnId = aggregate.getRequestedOrderColumnId();
         final int topKColumnId = aggregate.getRequestedTopKColumnId();
         final LimitPlan topK = aggregate.getRequestedTopK();
-        if (keyIndex < 0 || topK != null && isTopKCount(topK.getLo(), topK.getHi()) && isLongTopKColumn(aggregate.getOutput(), topKColumnId)
+        if (keyIndex < 0 || !context.isBatch() && topK != null && isTopKCount(topK.getLo(), topK.getHi()) && isLongTopKColumn(aggregate.getOutput(), topKColumnId)
                 && (topKColumnId != keyColumnId || aggregate.getOutput().getColumnType(keyIndex) == ColumnType.LONG)
                 || !joinPlanning.isBuildSideKept(proof, false)) {
             proof.drop();
             aggregate.setStreaming(-1, false);
             return;
         }
-        final AggregatePlan.Algorithm algorithm = aggregate.getAlgorithm();
-        final boolean isBackward = requestedColumnId == keyColumnId && aggregate.getRequestedDirection() == SortDirection.DESCENDING
-                && algorithm.isParallel();
-        aggregate.setStreaming(keyIndex, isBackward);
+        final boolean isBackward;
+        final boolean isInputReversed;
+        if (context.isBatch() && PhysicalProperties.keyOrder(aggregate.getChild(), aggregate.getGroupingExpressions().getQuick(keyIndex), OrderProof.NONE)
+                == PhysicalProperties.ScanDirection.BACKWARD) {
+            isBackward = true;
+            isInputReversed = false;
+        } else {
+            final boolean isRequestedDescending = requestedColumnId == keyColumnId && aggregate.getRequestedDirection() == SortDirection.DESCENDING;
+            if (context.isBatch()) {
+                isInputReversed = isRequestedDescending && reverseScan(aggregate);
+                isBackward = isInputReversed;
+            } else {
+                isInputReversed = false;
+                isBackward = isRequestedDescending && aggregate.getAlgorithm().isParallel();
+            }
+        }
+        aggregate.setStreaming(keyIndex, isBackward, isInputReversed);
         joinPlanning.keepBuildSides(proof, false);
         proof.pin();
     }
@@ -1423,7 +1438,8 @@ final class OperatorPlanning implements Mutable {
      * Decides which windows read their order from the input and the window factory: a window whose order the input
      * delivers by the order advice of its scans, see {@link PhysicalProperties#isOrderAdviceDelivered}, or by its
      * designated timestamp, see {@link PhysicalProperties#isTimestampKeyOrdered}, as a window that orders by a single
-     * key or reads its input in order does, pins the steps that order relies on, see {@link OrderProof#pin}. A cached
+     * key or reads its input in order does, pins the steps that order relies on, see {@link OrderProof#pin}. The batch
+     * engine reads any order that the input delivers, see {@link PhysicalProperties#isWindowOrdered}. A cached
      * window sorts the rows of each window it orders itself by encoded keys where they encode, see
      * {@link WindowSpec#isEncoded}. The light cached window reads its input by row id, from a copy where one gives it
      * random access, see {@link RowCopyPlanning#copyInput}.
@@ -1439,7 +1455,12 @@ final class OperatorPlanning implements Mutable {
             final WindowSpec spec = window.getSpecs().getQuick(i);
             final boolean isAdviceOrder = isAdviceDelivered && spec.isOrderedByQueryOrder(queryOrder);
             final boolean isTimestampKeyRead = queryOrder.size() < 2 || (window.getFunctions().getQuick(i).getFunctionFlags() & BoundExpression.ORDERED_INPUT) != 0;
-            spec.setOrderDelivered(isAdviceOrder || isTimestampKeyRead && PhysicalProperties.isTimestampKeyOrdered(input, spec, proof));
+            final boolean isLegacyOrder = isAdviceOrder
+                    || isTimestampKeyRead && PhysicalProperties.isTimestampKeyOrdered(input, spec, context.isBatch(), proof);
+            final boolean isBatchOrder = !isLegacyOrder && context.isBatch()
+                    && PhysicalProperties.isWindowOrdered(input, spec, proof);
+            spec.setOrderSource(isLegacyOrder ? WindowSpec.OrderSource.INPUT
+                    : isBatchOrder ? WindowSpec.OrderSource.BATCH_INPUT : WindowSpec.OrderSource.WINDOW);
             isAdviceRead |= isAdviceOrder;
         }
         if (isAdviceRead) {
@@ -1461,7 +1482,8 @@ final class OperatorPlanning implements Mutable {
      * {@link SampleByPlan#getPreAggregation()}; null when the interpolating factory aggregates the rows itself. The
      * SAMPLE BY binds a bucket, see {@link SampleByPlan#getBucket()}, that never decreases along the rows of the base
      * read forward, see {@link PhysicalProperties#isAscendingKey}, and may stream, see {@link #isStreamable}, with aggregates whose
-     * fixed-size states the interpolation copies, see {@link BoundExpression#SCALAR_STATE}. It runs in parallel where a
+     * fixed-size states the interpolation copies whole, see {@link BoundExpression#SCALAR_STATE} and
+     * {@link BoundExpression#SELF_CONTAINED_STATE}. It runs in parallel where a
      * GROUP BY over the base would. Adds to {@code proof} the steps the order of the bucket relies on.
      */
     private AggregatePlan.Algorithm preAggregation(SampleByPlan sample, LogicalPlan base, OrderProof proof) throws SqlException {
@@ -1470,9 +1492,10 @@ final class OperatorPlanning implements Mutable {
                 || !PhysicalProperties.isAscendingKey(sample, bucket, false, proof)) {
             return null;
         }
+        final int required = BoundExpression.SCALAR_STATE | BoundExpression.SELF_CONTAINED_STATE;
         final ObjList<FunctionExpression> aggregates = sample.getAggregates();
         for (int i = 0, n = aggregates.size(); i < n; i++) {
-            if ((aggregates.getQuick(i).getFunctionFlags() & BoundExpression.SCALAR_STATE) == 0) {
+            if ((aggregates.getQuick(i).getFunctionFlags() & required) != required) {
                 return null;
             }
         }
@@ -1511,7 +1534,7 @@ final class OperatorPlanning implements Mutable {
         if (RowCopyPlanning.isRandomAccess(input)) {
             return SortPlan.Algorithm.LIGHT;
         }
-        if (context.getExecutionContext().getQueryEngine() == QueryEngine.BATCH && PlanToFactoryRules.isBatchRecordCopy(input)) {
+        if (context.isBatch() && PlanToFactoryRules.isBatchRecordCopy(input)) {
             return SortPlan.Algorithm.MATERIALIZED;
         }
         return RowCopyPlanning.copyFallback(input, SortPlan.Algorithm.MATERIALIZED, SortPlan.Algorithm.LIGHT, "sort");
@@ -1535,6 +1558,20 @@ final class OperatorPlanning implements Mutable {
     }
 
     /**
+     * Has the scan under {@code aggregate} read its table from the last row to the first, and returns whether it does: the
+     * batch engine reads the rows of a stage in the order that the plan states, where the page frames of any other GROUP BY
+     * come in the order that it asks for. The rows of a join or of an index have one order only.
+     */
+    private static boolean reverseScan(AggregatePlan aggregate) {
+        if (LogicalPlans.skipProjectsAndFilters(aggregate.getChild()) instanceof ScanPlan scan
+                && scan.getAccessPath() == ScanPlan.AccessPath.PAGE_FRAMES && scan.getScanDirection() == SortDirection.ASCENDING) {
+            scan.setScanDirection(SortDirection.DESCENDING);
+            return true;
+        }
+        return false;
+    }
+
+    /**
      * The index of the grouping expression a stream GROUP BY can finish its groups by, -1 for none: one that never
      * decreases along the input rows, see {@link PhysicalProperties#isAscendingKey}, of a serial or parallel GROUP BY
      * without grouping sets or shared consumers that may stream at all, see {@link #isStreamable}. Adds to {@code proof}
@@ -1549,7 +1586,7 @@ final class OperatorPlanning implements Mutable {
         }
         final ObjList<BoundExpression> keys = aggregate.getGroupingExpressions();
         for (int i = 0, n = keys.size(); i < n; i++) {
-            if (PhysicalProperties.isAscendingKey(aggregate, keys.getQuick(i), isParallel, proof)) {
+            if (PhysicalProperties.isAscendingKey(aggregate, keys.getQuick(i), isParallel || context.isBatch(), proof)) {
                 return i;
             }
         }
@@ -1655,6 +1692,7 @@ final class OperatorPlanning implements Mutable {
             case HorizonJoinPlan horizon -> joinPlanning.planHorizon(horizon);
             case AggregatePlan aggregate -> planAggregate(aggregate);
             case DomainReadPlan read -> planDomainRead(read);
+            case SharedReadPlan read -> read.setAlgorithm(ReadPlan.Algorithm.SHARED);
             case SourceReadPlan read -> planSourceRead(read);
             case SampleByPlan sample -> planSampleBy(sample);
             case FillPlan fill -> planFill(fill);

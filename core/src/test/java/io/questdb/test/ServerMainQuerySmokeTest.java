@@ -26,6 +26,7 @@ package io.questdb.test;
 
 import io.questdb.PropertyKey;
 import io.questdb.ServerMain;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.mp.SOCountDownLatch;
 import io.questdb.std.Numbers;
 import io.questdb.std.Os;
@@ -412,6 +413,24 @@ public class ServerMainQuerySmokeTest extends AbstractBootstrapTest {
                                 Frame forward scan on: tab
                         """,
                 """
+                        QUERY PLAN[VARCHAR]
+                        -------------------------------------------------
+                        | Id | Seg | Operation        | Table | Workers |
+                        -------------------------------------------------
+                        |  0 | S0  | Limit            |       |       1 |
+                        |  1 | S0  | └─Ordered Gather |       |       1 |
+                        -------------------------------------------------
+                        |* 2 | S1  |   └─Table Scan   | tab   |       4 |
+                        -------------------------------------------------
+
+                          0 - limit: 10
+                          2 - filter: key = 'k3'
+
+                        Note
+                          - operation 1 restores scan order for Limit
+                          - output ordered by ts
+                        """,
+                """
                         ts[TIMESTAMP],key[VARCHAR],price[DOUBLE],quantity[BIGINT]
                         1970-01-01 00:43:12.0,k3,3.0,3
                         1970-01-01 01:55:12.0,k3,8.0,8
@@ -521,6 +540,30 @@ public class ServerMainQuerySmokeTest extends AbstractBootstrapTest {
                                     Frame forward scan on: tab
                         """,
                 """
+                        QUERY PLAN[VARCHAR]
+                        ---------------------------------------------------------
+                        | Id | Seg | Operation                | Table | Workers |
+                        ---------------------------------------------------------
+                        |  0 | S0  | Ordered Gather           |       |       1 |
+                        ---------------------------------------------------------
+                        |  1 | S1  | └─Sort                   |       |       4 |
+                        ---------------------------------------------------------
+                        |  2 | S2  |   └─Partial Sort         |       |       4 |
+                        |  3 | S2  |     └─Group By           |       |       4 |
+                        ---------------------------------------------------------
+                        |  4 | S3  |       └─Partial Group By |       |       4 |
+                        |  5 | S3  |         └─Table Scan     | tab   |       4 |
+                        ---------------------------------------------------------
+
+                          1 - keys: [key desc]
+                          3 - keys: [key]
+                              values: [min(quantity) AS min(quantity), max(quantity) AS max(quantity)]
+
+                        Note
+                          - operation 0 restores sort order for the result
+                          - operation 3 merges partial groups
+                        """,
+                """
                         key[VARCHAR],min(quantity)[BIGINT],max(quantity)[BIGINT]
                         k4,4,9999
                         k3,3,9998
@@ -550,6 +593,22 @@ public class ServerMainQuerySmokeTest extends AbstractBootstrapTest {
                                 Frame forward scan on: tab
                         """,
                 """
+                        QUERY PLAN[VARCHAR]
+                        ---------------------------------------------------
+                        | Id | Seg | Operation          | Table | Workers |
+                        ---------------------------------------------------
+                        |  0 | S0  | Group By           |       |       1 |
+                        ---------------------------------------------------
+                        |  1 | S1  | └─Partial Group By |       |       4 |
+                        |  2 | S1  |   └─Table Scan     | tab   |       4 |
+                        ---------------------------------------------------
+
+                          0 - values: [min(quantity) AS min(quantity), max(quantity) AS max(quantity)]
+
+                        Note
+                          - operation 0 merges partial groups
+                        """,
+                """
                         min(quantity)[BIGINT],max(quantity)[BIGINT]
                         1,10000
                         """
@@ -576,6 +635,28 @@ public class ServerMainQuerySmokeTest extends AbstractBootstrapTest {
                                 PageFrame
                                     Row forward scan
                                     Frame forward scan on: tab
+                        """,
+                """
+                        QUERY PLAN[VARCHAR]
+                        -------------------------------------------------------
+                        | Id | Seg | Operation              | Table | Workers |
+                        -------------------------------------------------------
+                        |  0 | S0  | Top K                  |       |       1 |
+                        -------------------------------------------------------
+                        |  1 | S1  | └─Partial Top K        |       |       4 |
+                        |  2 | S1  |   └─Group By           |       |       4 |
+                        -------------------------------------------------------
+                        |  3 | S2  |     └─Partial Group By |       |       4 |
+                        |  4 | S2  |       └─Table Scan     | tab   |       4 |
+                        -------------------------------------------------------
+
+                          0 - keys: [day, key]
+                              limit: 10
+                          2 - keys: [day_of_week(ts) AS day, key]
+                              values: [vwap(price, quantity) AS vwap(price, quantity)]
+
+                        Note
+                          - operation 2 merges partial groups
                         """,
                 """
                         day[INTEGER],key[VARCHAR],vwap(price, quantity)[DOUBLE]
@@ -612,6 +693,28 @@ public class ServerMainQuerySmokeTest extends AbstractBootstrapTest {
                                 PageFrame
                                     Row forward scan
                                     Frame forward scan on: tab
+                        """,
+                """
+                        QUERY PLAN[VARCHAR]
+                        -------------------------------------------------------
+                        | Id | Seg | Operation              | Table | Workers |
+                        -------------------------------------------------------
+                        |  0 | S0  | Top K                  |       |       1 |
+                        -------------------------------------------------------
+                        |  1 | S1  | └─Partial Top K        |       |       4 |
+                        |  2 | S1  |   └─Group By           |       |       4 |
+                        -------------------------------------------------------
+                        |  3 | S2  |     └─Partial Group By |       |       4 |
+                        |  4 | S2  |       └─Table Scan     | tab   |       4 |
+                        -------------------------------------------------------
+
+                          0 - keys: [key]
+                              limit: 10
+                          2 - keys: [key]
+                              values: [count_distinct(x) AS count_distinct(x)]
+
+                        Note
+                          - operation 2 merges partial groups
                         """,
                 """
                         key[VARCHAR],count_distinct(x)[BIGINT]
@@ -831,6 +934,7 @@ public class ServerMainQuerySmokeTest extends AbstractBootstrapTest {
             String ddl2,
             String query,
             String expectedPlan,
+            String expectedBatchPlan,
             String expectedResult
     ) throws Exception {
         // Here we're verifying that adaptive work stealing doesn't lead to deadlocks.
@@ -850,7 +954,13 @@ public class ServerMainQuerySmokeTest extends AbstractBootstrapTest {
 
                 try (ResultSet rs = conn.prepareStatement("EXPLAIN " + query).executeQuery()) {
                     sink.clear();
-                    assertResultSet(expectedPlan, sink, rs);
+                    assertResultSet(
+                            serverMain.getEngine().getConfiguration().getSqlQueryEngine() == QueryEngine.BATCH
+                                    ? expectedBatchPlan
+                                    : expectedPlan,
+                            sink,
+                            rs
+                    );
                 }
             }
 

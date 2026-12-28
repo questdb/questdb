@@ -25,10 +25,9 @@
 package io.questdb.test.griffin;
 
 import io.questdb.cairo.CairoEngine;
-import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.RecordCursorFactory;
-import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlCompilerFactory;
 import io.questdb.griffin.SqlCompilerImpl;
@@ -64,6 +63,16 @@ public class ProjectionTest extends AbstractCairoTest {
                                 Frame forward scan on: lp_projection
                             """,
                     """
+                            ---------------------------------------------
+                            | Id | Operation  | Table         | Workers |
+                            ---------------------------------------------
+                            |  0 | Table Scan | lp_projection |       1 |
+                            ---------------------------------------------
+
+                            Note
+                              - output ordered by ts
+                            """,
+                    """
                             ts	sym	id
                             2020-01-01T00:00:00.000000Z	C	3
                             2020-01-01T00:00:01.000000Z	A	1
@@ -81,6 +90,18 @@ public class ProjectionTest extends AbstractCairoTest {
                                     Frame forward scan on: lp_projection
                             """,
                     """
+                            ---------------------------------------------
+                            | Id | Operation  | Table         | Workers |
+                            ---------------------------------------------
+                            |* 0 | Table Scan | lp_projection |       1 |
+                            ---------------------------------------------
+
+                              0 - filter: id > 1
+
+                            Note
+                              - output ordered by ts
+                            """,
+                    """
                             ts	sym	id
                             2020-01-01T00:00:00.000000Z	C	3
                             2020-01-01T00:00:03.000000Z	B	2
@@ -94,6 +115,19 @@ public class ProjectionTest extends AbstractCairoTest {
                                 PageFrame
                                     Row backward scan
                                     Frame backward scan on: lp_projection
+                            """,
+                    """
+                            ---------------------------------------------
+                            | Id | Operation  | Table         | Workers |
+                            ---------------------------------------------
+                            |* 0 | Table Scan | lp_projection |       1 |
+                            ---------------------------------------------
+
+                              0 - filter: id > 1
+                                  order: ts desc
+
+                            Note
+                              - output ordered by ts desc
                             """,
                     """
                             ts	sym	id
@@ -112,6 +146,20 @@ public class ProjectionTest extends AbstractCairoTest {
                                         Frame forward scan on: lp_projection
                             """,
                     """
+                            -----------------------------------------------
+                            | Id | Operation    | Table         | Workers |
+                            -----------------------------------------------
+                            |  0 | Projection   |               |       1 |
+                            |* 1 | └─Table Scan | lp_projection |       1 |
+                            -----------------------------------------------
+
+                              0 - columns: [ts, sym]
+                              1 - filter: id > 1
+
+                            Note
+                              - output ordered by ts
+                            """,
+                    """
                             ts	sym
                             2020-01-01T00:00:00.000000Z	C
                             2020-01-01T00:00:03.000000Z	B
@@ -126,6 +174,20 @@ public class ProjectionTest extends AbstractCairoTest {
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: lp_projection
+                            """,
+                    """
+                            -----------------------------------------------
+                            | Id | Operation    | Table         | Workers |
+                            -----------------------------------------------
+                            |  0 | Projection   |               |       1 |
+                            |* 1 | └─Table Scan | lp_projection |       1 |
+                            -----------------------------------------------
+
+                              0 - columns: [ts, sym AS label, sym AS duplicate]
+                              1 - filter: id > 1
+
+                            Note
+                              - output ordered by ts
                             """,
                     """
                             ts	label	duplicate
@@ -311,6 +373,22 @@ public class ProjectionTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ----------------------------------------------------
+                            | Id | Operation         | Table         | Workers |
+                            ----------------------------------------------------
+                            |  0 | Projection        |               |       1 |
+                            |  1 | └─Projection      |               |       1 |
+                            |  2 |   └─Function Scan | long_sequence |       1 |
+                            ----------------------------------------------------
+
+                              0 - columns: [same]
+                              1 - columns: [rnd_int() AS r, r = r AS same]
+                              2 - count: 5
+
+                            Note
+                              - operation 1 computes each value when an operation above it first reads it
+                            """)
                     .withPlanContaining("memoize(")
                     .returns("same\ntrue\ntrue\ntrue\ntrue\ntrue\n");
         });
@@ -382,8 +460,15 @@ public class ProjectionTest extends AbstractCairoTest {
                 """, executionContext);
     }
 
-    private void assertPermutation(String sql, String expectedPlan, String expectedRows) throws Exception {
-        assertQuery(sql).noLeakCheck().inferTimestamp().inferRandomAccess().sizeMayVary().withPlan(expectedPlan).returns(expectedRows);
+    private void assertPermutation(String sql, String expectedPlan, String expectedBatchPlan, String expectedRows) throws Exception {
+        assertQuery(sql)
+                .noLeakCheck()
+                .inferTimestamp()
+                .inferRandomAccess()
+                .sizeMayVary()
+                .withBatchPlan(expectedBatchPlan)
+                .withPlan(expectedPlan)
+                .returns(expectedRows);
     }
 
     private void assertProjection(String sql, String expected) throws Exception {
@@ -393,7 +478,7 @@ public class ProjectionTest extends AbstractCairoTest {
         ) {
             final TextPlanSink plan = new TextPlanSink();
             plan.of(factory, sqlExecutionContext);
-            TestUtils.assertContains(plan.getSink(), "VirtualRecord");
+            TestUtils.assertContains(plan.getSink(), sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH ? "Projection" : "VirtualRecord");
             LogicalPlan source = compiler.getPlanForTesting();
             while (source.inputCount() > 0) {
                 source = source.inputAt(0);

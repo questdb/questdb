@@ -28,6 +28,7 @@ import io.questdb.Metrics;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.TableReader;
+import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.QueryEngine;
@@ -36,7 +37,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.batch.BatchRecordCursorFactory;
 import io.questdb.griffin.batch.BatchTestHooks;
 import io.questdb.griffin.batch.ExchangeEvidence;
-import io.questdb.griffin.batch.ReadPathPolicy;
+import io.questdb.griffin.batch.scan.ReadPathPolicy;
 import io.questdb.griffin.engine.table.parquet.ParquetCompression;
 import io.questdb.griffin.engine.table.parquet.ParquetVersion;
 import io.questdb.griffin.engine.table.parquet.PartitionDescriptor;
@@ -76,6 +77,30 @@ public class ReadPathPolicyTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDirectIoConfigReportsDirectIoInExplain() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "io");
+        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED, "true");
+        assertReadPaths(true);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE d AS (SELECT x, (x * 1_000_000)::TIMESTAMP ts FROM long_sequence(100)) TIMESTAMP(ts) PARTITION BY DAY");
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            try {
+                final StringSink explain = new StringSink();
+                printSql("EXPLAIN SELECT sum(x) FROM d", explain);
+                TestUtils.assertContains(explain, "read: direct_io");
+                TestUtils.assertNotContains(explain, "read: io\n");
+
+                final StringSink analyzed = new StringSink();
+                printSql("EXPLAIN ANALYZE SELECT sum(x) FROM d", analyzed);
+                TestUtils.assertContains(analyzed, "read mode: direct_io (native)");
+            } finally {
+                sqlExecutionContext.setQueryEngine(previousEngine);
+            }
+        });
+    }
+
+    @Test
     public void testMappedReadModeMapsEveryScan() throws Exception {
         setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
         assertReadPaths(false);
@@ -103,6 +128,7 @@ public class ReadPathPolicyTest extends AbstractCairoTest {
             explicitCount += read.equals(EXPLICIT) ? 1 : 0;
         }
         final StringSink rows = new StringSink();
+        final QueryEngine previousEngine = context.getQueryEngine();
         context.setQueryEngine(QueryEngine.LEGACY);
         TestUtils.printSql(compiler, context, sql, rows);
         engine.getBatchTestHooks().setCompileObserver(new Builds(built));
@@ -110,7 +136,8 @@ public class ReadPathPolicyTest extends AbstractCairoTest {
         try {
             final StringSink plan = new StringSink();
             TestUtils.printSql(compiler, context, "EXPLAIN " + sql, plan);
-            Assert.assertEquals(sql + '\n' + plan, explicitCount, count(plan, "read: io"));
+            final String expectedReadDetail = engine.getConfiguration().isBatchReadDirectIoEnabled() ? "read: direct_io" : "read: io";
+            Assert.assertEquals(sql + '\n' + plan, explicitCount, count(plan, expectedReadDetail));
             built.clear();
             try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
                 Assert.assertEquals(sql + ": first execution", expectedBuilds, sorted(built));
@@ -137,7 +164,7 @@ public class ReadPathPolicyTest extends AbstractCairoTest {
             }
         } finally {
             engine.getBatchTestHooks().setCompileObserver(null);
-            context.setQueryEngine(QueryEngine.LEGACY);
+            context.setQueryEngine(previousEngine);
         }
     }
 
@@ -192,6 +219,14 @@ public class ReadPathPolicyTest extends AbstractCairoTest {
             engine.execute("CREATE TABLE u AS (SELECT x b, (x * 7_000_000)::TIMESTAMP ts FROM long_sequence(1_000)) TIMESTAMP(ts) PARTITION BY HOUR", context);
             engine.execute("CREATE TABLE p AS (SELECT x a, (x * 1_000_000)::TIMESTAMP ts FROM long_sequence(10_000)) TIMESTAMP(ts) PARTITION BY HOUR", context);
             engine.execute("ALTER TABLE p CONVERT PARTITION TO PARQUET LIST '1970-01-01T00'", context);
+            engine.execute("CREATE TABLE c AS (SELECT * FROM p) TIMESTAMP(ts) PARTITION BY HOUR", context);
+            engine.execute("ALTER TABLE c CONVERT PARTITION TO PARQUET LIST '1970-01-01T00'", context);
+            try (TableWriter writer = engine.getWriter(engine.verifyTableName("c"), "test")) {
+                // the partition has no file of its own any more
+                writer.getTxWriter().setPartitionRemote(0, true);
+                writer.getTxWriter().setPartitionParquetGenerated(0, false);
+                writer.bumpPartitionTableVersion();
+            }
             engine.execute("CREATE TABLE waiting (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL", context);
             engine.execute("CREATE TABLE e AS (SELECT x, (x * 1_000_000)::TIMESTAMP ts FROM long_sequence(1_000))", context);
             writeParquet(engine, "e", "e.parquet");
@@ -207,14 +242,16 @@ public class ReadPathPolicyTest extends AbstractCairoTest {
             // the drivers of a latest read through the index evaluate the residual on the candidates the index selects
             assertReadPaths(engine, compiler, context, "SELECT s, a, ts FROM t WHERE s IN ('k1', 'k2') AND a % 3 = 0 LATEST ON ts PARTITION BY s", true,
                     isExplicitReadMode ? "MAPPED INDEX_READ" : mapped);
-            assertReadPaths(engine, compiler, context, "SELECT a FROM p", isExplicitReadMode ? "MAPPED PARQUET_PARTITIONS" : mapped);
+            // the partitions of the table are read as the files of each allow
+            assertReadPaths(engine, compiler, context, "SELECT a FROM p", explicit);
+            // but only the frames of the table reader find the file of one that cold storage serves
+            assertReadPaths(engine, compiler, context, "SELECT a FROM c", isExplicitReadMode ? "MAPPED CATALOG_PARTITIONS" : mapped);
             assertReadPaths(engine, compiler, context, "SELECT a FROM t WHERE ts > CASE WHEN wait_wal_table('waiting') THEN 10::TIMESTAMP END",
                     isExplicitReadMode ? "MAPPED WAITING_INTERVALS" : mapped);
-            // first and last order their values by the table row of each row, which the drivers report from frames
-            assertReadPaths(engine, compiler, context, "SELECT first(a), last(a) FROM t", isExplicitReadMode ? "MAPPED FRAME_ROWS" : mapped);
-            // the first observation anchors the grid of every driver
-            assertReadPaths(engine, compiler, context, "SELECT ts, sum(a) FROM t SAMPLE BY 1h ALIGN TO FIRST OBSERVATION",
-                    isExplicitReadMode ? "MAPPED SAMPLE_ANCHOR" : mapped);
+            // the partial groups of first and last know the morsels of their values, which every read keeps in order
+            assertReadPaths(engine, compiler, context, "SELECT first(a), last(a) FROM t", explicit);
+            // the drivers find the first observation, which anchors their grids, in the rows that they read
+            assertReadPaths(engine, compiler, context, "SELECT ts, sum(a) FROM t SAMPLE BY 1h ALIGN TO FIRST OBSERVATION", explicit);
             // the sort of a scan from the last row to the first breaks the ties of its keys by the row ids of the frames,
             // after the segment chose the read of the scan, and the late read of the filter's
             assertReadPaths(engine, compiler, context, "SELECT a, ts FROM (SELECT a, ts FROM t ORDER BY ts DESC LIMIT 5_000) ORDER BY a % 7, a",
@@ -223,9 +260,9 @@ public class ReadPathPolicyTest extends AbstractCairoTest {
                     isExplicitReadMode ? "MAPPED SCAN_FRAMES" : mapped);
             // touch() faults in the pages of the frames of its sub-query
             assertReadPaths(engine, compiler, context, "SELECT touch(SELECT a, ts FROM t)", isExplicitReadMode ? "MAPPED PAGE_FRAME_CONSUMER" : mapped);
-            // the drivers of the ASOF join read the frames of the master, and its lookup those of its table
+            // the drivers of the ASOF join read the master as a segment does, and its lookup the frames of its table
             final String joinFrames = isExplicitReadMode ? "MAPPED JOIN_FRAMES" : mapped;
-            assertReadPaths(engine, compiler, context, "SELECT t.a, u.b FROM t ASOF JOIN u", joinFrames, joinFrames);
+            assertReadPaths(engine, compiler, context, "SELECT t.a, u.b FROM t ASOF JOIN u", explicit, joinFrames);
             // the drivers of a parallel WINDOW JOIN read the master as a segment does, and the slave's frames themselves
             assertReadPaths(engine, compiler, context, "SELECT t.a, sum(u.b) s FROM t WINDOW JOIN u RANGE BETWEEN 10 seconds PRECEDING AND CURRENT ROW",
                     explicit, joinFrames);
@@ -251,12 +288,13 @@ public class ReadPathPolicyTest extends AbstractCairoTest {
             // an UPDATE writes the rows that the row ids of the frames of its scan name
             final List<String> built = Collections.synchronizedList(new ArrayList<>());
             engine.getBatchTestHooks().setCompileObserver(new Builds(built));
+            final QueryEngine previousEngine = context.getQueryEngine();
             context.setQueryEngine(QueryEngine.BATCH);
             try {
                 engine.execute("UPDATE u SET b = b + 1_000 WHERE b > 500", context);
             } finally {
                 engine.getBatchTestHooks().setCompileObserver(null);
-                context.setQueryEngine(QueryEngine.LEGACY);
+                context.setQueryEngine(previousEngine);
             }
             Assert.assertEquals(sorted(isExplicitReadMode ? "MAPPED ROW_IDS" : mapped), sorted(built));
             final StringSink updated = new StringSink();
@@ -270,17 +308,8 @@ public class ReadPathPolicyTest extends AbstractCairoTest {
      * {@link BatchTestHooks.CompileObserver#onScanBuild}.
      */
     private record Builds(List<String> built) implements BatchTestHooks.CompileObserver {
-
         @Override
         public void onGenerate() {
-        }
-
-        @Override
-        public void onJitCompile() {
-        }
-
-        @Override
-        public void onJitSerialize() {
         }
 
         @Override

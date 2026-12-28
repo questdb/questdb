@@ -24,35 +24,25 @@
 
 package io.questdb.griffin.batch;
 
-import io.questdb.cairo.CairoException;
-import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.SqlException;
-import io.questdb.std.Misc;
 import org.jetbrains.annotations.Nullable;
 
 /**
- * Passes every row of its input, or reads none of it: by a predicate that the plan proves has one value for the
- * execution, which the gate evaluates once. A gate whose predicate can wait for WAL progress evaluates it before it reads
- * its input, any other as it opens.
+ * The stage of a pipeline on one thread that passes every row of its input, or reads none of it, as its {@link Gate} says.
  */
 final class BatchGate implements BatchOperator {
-    private static final BatchTraits TRAITS = BatchTraits.subsetRows().selection().readAhead(false).replay(false).rowBytes(0)
+    private static final BatchTraits TRAITS = BatchTraits.subsetRows().selection().rowBytes(0)
             .demandTransparent().earlyEnd(true);
     private final int columnCount;
-    private final Function predicate;
-    private final boolean waitsForWal;
+    private final Gate gate;
     private SymbolTableSource input;
-    private boolean isEvaluated;
-    private boolean isOpen;
-    private boolean isPredicateStarted;
 
-    /** A gate over rows of {@code columnCount} columns, which owns {@code predicate}. */
-    BatchGate(Function predicate, int columnCount, boolean waitsForWal) {
-        this.predicate = predicate;
+    /** Lets rows of {@code columnCount} columns pass {@code gate}, which it takes. */
+    BatchGate(Gate gate, int columnCount) {
+        this.gate = gate;
         this.columnCount = columnCount;
-        this.waitsForWal = waitsForWal;
     }
 
     /** The traits of every gate. */
@@ -63,16 +53,13 @@ final class BatchGate implements BatchOperator {
     @Override
     public void beginOpen(SymbolTableSource input, long inputSize, BatchOpen batchOpen) throws SqlException {
         this.input = input;
-        isPredicateStarted = true;
-        predicate.init(input, batchOpen.getExecutionContext());
-        if (!waitsForWal) {
-            evaluate();
-        }
+        gate.open(batchOpen);
     }
 
     @Override
     public void close() {
-        CairoException.rethrowCleanupFailure(Misc.freeBestEffort(release(null), predicate));
+        input = null;
+        gate.close();
     }
 
     @Override
@@ -113,36 +100,17 @@ final class BatchGate implements BatchOperator {
 
     @Override
     public boolean prepareInput() {
-        if (!isEvaluated) {
-            evaluate();
-        }
-        return isOpen;
+        return gate.pass();
     }
 
     @Override
     public @Nullable Throwable release(@Nullable Throwable failure) {
         input = null;
-        isEvaluated = false;
-        isOpen = false;
-        if (isPredicateStarted) {
-            isPredicateStarted = false;
-            return Function.cursorClosed(failure, predicate);
-        }
-        return failure;
+        return gate.release(failure);
     }
 
     @Override
     public BatchTraits traits() {
         return TRAITS;
-    }
-
-    @Override
-    public boolean waitsAtOpen() {
-        return waitsForWal;
-    }
-
-    private void evaluate() {
-        isOpen = predicate.getBool(null);
-        isEvaluated = true;
     }
 }

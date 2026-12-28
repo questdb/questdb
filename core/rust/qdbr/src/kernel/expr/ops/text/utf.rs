@@ -40,9 +40,9 @@ use std::simd::{simd_swizzle, u64x2, Mask, Select, Simd, ToBytes};
 
 type Unit16 = [u8; 2];
 
-/// Whether `a` and `b`, of the same length, are equal: most texts are short,
-/// so words that overlap in the middle compare a text of up to 32 bytes
-/// without a loop or a call.
+/// Whether `a` and `b`, of the same length, are equal. Words that overlap in the middle compare a
+/// text of up to 64 bytes without a loop, and steps of 64 bytes one of up to 256, for which a call
+/// costs more.
 #[inline(always)]
 pub fn equal_bytes(a: &[u8], b: &[u8]) -> bool {
     /// Whether the first and the last `N` bytes, which cover `a` and `b`, are
@@ -53,17 +53,45 @@ pub fn equal_bytes(a: &[u8], b: &[u8]) -> bool {
         let (b0, b1) = (b.first_chunk::<N>()?, b.last_chunk::<N>()?);
         Some(a0 == b0 && a1 == b1)
     }
-    match a.len() {
-        0 => true,
-        // the first, the middle and the last byte: `==` calls `memcmp`
-        len @ 1..4 => [0, len / 2, len - 1]
-            .iter()
-            .all(|&at| a.get(at) == b.get(at)),
-        4..=8 => ends::<4>(a, b).unwrap_or(false),
-        9..=16 => ends::<8>(a, b).unwrap_or(false),
-        17..=32 => ends::<16>(a, b).unwrap_or(false),
-        _ => a == b,
+    /// The same in vectors, with one test for both.
+    #[inline(always)]
+    fn wide_ends<const N: usize>(a: &[u8], b: &[u8]) -> Option<bool> {
+        let of = |bytes: &[u8; N]| Simd::from_array(*bytes);
+        let first = of(a.first_chunk()?) ^ of(b.first_chunk()?);
+        let last = of(a.last_chunk()?) ^ of(b.last_chunk()?);
+        Some(first | last == Simd::splat(0))
     }
+    /// Whether whole steps and the last 64 bytes are equal.
+    #[inline(always)]
+    fn steps(a: &[u8], b: &[u8]) -> Option<bool> {
+        let of = |bytes: &[u8; 64]| Simd::from_array(*bytes);
+        // the last 64 bytes are no step
+        let (a0, b0) = (a.split_last()?.1, b.split_last()?.1);
+        let mut pairs = a0.as_chunks().0.iter().zip(b0.as_chunks().0);
+        let is_same = pairs.all(|(a, b)| of(a) == of(b));
+        Some(is_same && of(a.last_chunk()?) == of(b.last_chunk()?))
+    }
+    let len = a.len();
+    let is_equal = if len > 256 {
+        Some(a == b)
+    } else if len > 64 {
+        steps(a, b)
+    } else if len > 32 {
+        wide_ends::<32>(a, b)
+    } else if len > 16 {
+        wide_ends::<16>(a, b)
+    } else if len > 8 {
+        ends::<8>(a, b)
+    } else if len >= 4 {
+        ends::<4>(a, b)
+    } else if len > 0 {
+        // the first, the middle and the last byte: `==` calls `memcmp`
+        let places = [0, len / 2, len - 1];
+        Some(places.iter().all(|&at| a.get(at) == b.get(at)))
+    } else {
+        Some(true)
+    };
+    is_equal.unwrap_or(false)
 }
 
 /// Whether `text` holds the characters of `bytes`, which are ASCII.
@@ -92,9 +120,70 @@ pub fn equal_ascii(text: &[Unit16], bytes: &[u8]) -> bool {
         })
 }
 
-/// `Utf8s.equalsUtf16`: whether `bytes` encodes `text`. A byte sequence that is
-/// no UTF-8 equals the unit its bits spell, as it does in Java, which checks
-/// the bytes that continue a sequence of four alone.
+/// The units that the first character of `bytes` spells for `Utf8s.equalsUtf16`, how many they
+/// are, and how many bytes it takes, or `None` where it spells none. A byte sequence that is no
+/// UTF-8 spells the unit of its bits, as Java checks the bytes that continue a sequence of four
+/// alone.
+#[inline(always)]
+fn spelled_units(bytes: &[u8]) -> Option<([Unit16; 2], usize, usize)> {
+    // Java computes with the bytes as signed ints
+    let int = |byte: u8| byte as i8 as i32;
+    let one = |code: i32| [(code as u16).to_le_bytes(), [0; 2]];
+    Some(match *bytes {
+        [a @ 0..0x80, ..] => (one(a as i32), 1, 1),
+        [a @ 0xC0..0xE0, b, ..] => (one(int(a) << 6 ^ int(b) ^ 0xF80), 1, 2),
+        [a @ 0xE0..0xF0, b, c, ..] => {
+            let bits = int(0xE0) << 12 ^ int(0x80) << 6 ^ int(0x80);
+            (one(int(a) << 12 ^ int(b) << 6 ^ int(c) ^ bits), 1, 3)
+        }
+        [0xC0..0xF0, ..] => return None,
+        [a, b, c, d, ..] => {
+            let code = int(a) << 18 ^ int(b) << 12 ^ int(c) << 6 ^ int(d) ^ 0x38_1F80;
+            let is_well_formed = [b, c, d].iter().all(|&byte| byte & 0xC0 == 0x80);
+            let code = u32::try_from(code).ok().and_then(char::from_u32);
+            let code = code.filter(|code| is_well_formed && code.len_utf16() == 2)?;
+            let mut pair = [0; 2];
+            code.encode_utf16(&mut pair);
+            (pair.map(u16::to_le_bytes), 2, 4)
+        }
+        _ => return None,
+    })
+}
+
+/// Writes the only text for which [`equal_encodings`] holds with `bytes` into `out`, which holds
+/// a unit for each byte, and returns its units, or `None` when it holds for no text.
+pub fn decode_spelled(bytes: &[u8], out: &mut [Unit16]) -> Option<usize> {
+    let (mut at, mut len) = (0, 0);
+    while at < bytes.len() {
+        let (units, count, size) = spelled_units(&bytes[at..])?;
+        out.get_mut(len..len + count)?
+            .copy_from_slice(&units[..count]);
+        (at, len) = (at + size, len + count);
+    }
+    Some(len)
+}
+
+/// Writes bytes for which [`equal_encodings`] holds with `text` into `out`, which holds
+/// [`UTF8_BYTES_PER_UNIT`] per unit, and returns how many: UTF-8, but for a surrogate without its
+/// other half, which takes the three bytes of its bits.
+pub fn encode_spelled(text: &[Unit16], out: &mut [u8]) -> usize {
+    let mut len = 0;
+    for char in char::decode_utf16(text.iter().map(|&unit| u16::from_le_bytes(unit))) {
+        let out = &mut out[len..];
+        len += match char {
+            Ok(char) => char.encode_utf8(out).len(),
+            Err(half) => {
+                let unit = half.unpaired_surrogate();
+                let [low, middle] = [unit, unit >> 6].map(|bits| 0x80 | (bits & 0x3F) as u8);
+                out[..3].copy_from_slice(&[0xE0 | (unit >> 12) as u8, middle, low]);
+                3
+            }
+        };
+    }
+    len
+}
+
+/// `Utf8s.equalsUtf16`: whether `bytes` spells `text`, see [`spelled_units`].
 #[inline(always)]
 pub fn equal_encodings(text: &[Unit16], bytes: &[u8]) -> bool {
     const BYTES: usize = 16;
@@ -113,48 +202,16 @@ pub fn equal_encodings(text: &[Unit16], bytes: &[u8]) -> bool {
             }
             (text, bytes) = (more_units, more_bytes);
         }
-        let (Some((&unit, more_units)), Some((&byte, _))) =
-            (text.split_first(), bytes.split_first())
-        else {
+        let Some(first) = text.first().filter(|_| !bytes.is_empty()) else {
             return text.is_empty() && bytes.is_empty();
         };
-        let unit = u16::from_le_bytes(unit);
-        // Java computes with the bytes as signed ints
-        let int = |byte: u8| byte as i8 as i32;
-        let (is_equal, len) = match (byte, bytes) {
-            (0..0x80, _) => (unit == byte as u16, 1),
-            (0xC0..0xE0, &[a, b, ..]) => (unit == (int(a) << 6 ^ int(b) ^ 0xF80) as u16, 2),
-            (0xE0..0xF0, &[a, b, c, ..]) => {
-                let code = int(a) << 12
-                    ^ int(b) << 6
-                    ^ int(c)
-                    ^ (int(0xE0) << 12 ^ int(0x80) << 6 ^ int(0x80));
-                (unit == code as u16, 3)
-            }
-            (_, &[a, b, c, d, ..]) if byte >= 0x80 => {
-                let code = int(a) << 18 ^ int(b) << 12 ^ int(c) << 6 ^ int(d) ^ 0x38_1F80;
-                let is_well_formed = [b, c, d].iter().all(|&byte| byte & 0xC0 == 0x80);
-                let code = u32::try_from(code).ok().and_then(char::from_u32);
-                let mut pair = [0; 2];
-                match (code, more_units.first()) {
-                    (Some(code), Some(&low)) if is_well_formed && code.len_utf16() == 2 => {
-                        code.encode_utf16(&mut pair);
-                        (pair == [unit, u16::from_le_bytes(low)], 4)
-                    }
-                    _ => return false,
-                }
-            }
-            _ => return false,
+        let Some((units, count, len)) = spelled_units(bytes) else {
+            return false;
         };
-        if !is_equal {
+        if *first != units[0] || count == 2 && text.get(1) != Some(&units[1]) {
             return false;
         }
-        text = if len == 4 {
-            &more_units[1..]
-        } else {
-            more_units
-        };
-        bytes = &bytes[len..];
+        (text, bytes) = (&text[count..], &bytes[len..]);
     }
 }
 
@@ -762,8 +819,8 @@ mod tests {
 
     #[test]
     fn equal_bytes_finds_a_difference_at_every_place() {
-        for len in 0..80 {
-            let a: Vec<u8> = (0..len as u8).collect();
+        for len in (0..200).chain(250..260) {
+            let a: Vec<u8> = (0..len).map(|at| at as u8).collect();
             assert!(equal_bytes(&a, &a.clone()));
             for at in 0..len {
                 let mut b = a.clone();

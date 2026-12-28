@@ -55,6 +55,7 @@ import io.questdb.std.Unsafe;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.QueryAssertion;
+import io.questdb.test.cairo.Overrides;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -62,6 +63,7 @@ public class HybridColumnMaterializerTest extends AbstractCairoTest {
 
     @Test
     public void testClearReleasesProjectionFunctionState() throws Exception {
+        Overrides.assumeLegacyEngine("tests VirtualRecordCursorFactory page-frame-backed materializer");
         // A page-frame-backed export initializes the projection's functions itself, and the exporters clear the
         // materializer at the end of every export, before the factory closes or goes back to the select cache.
         // json_extract() grows its native result and padded-input sinks lazily when rows are materialized and
@@ -98,6 +100,7 @@ public class HybridColumnMaterializerTest extends AbstractCairoTest {
 
     @Test
     public void testColumnReferenceWithoutStaticSymbolTableExportsSymbolAsString() throws Exception {
+        Overrides.assumeLegacyEngine("tests HybridColumnMaterializer SYMBOL pass-through over legacy SymbolMapReader");
         // The export keeps a SYMBOL column that column references serve only when each reference on the way to the
         // table's symbol map has a static symbol table. Each case runs twice over t's symbol map, with static symbol
         // tables and without, so only the static flag decides between SYMBOL and STRING.
@@ -137,6 +140,7 @@ public class HybridColumnMaterializerTest extends AbstractCairoTest {
 
     @Test
     public void testComputedSymbolFunctionUnderLeftJoinExportsAsString() throws Exception {
+        Overrides.assumeLegacyEngine("tests legacy NullIncludingSymbolTable pass-through in HybridColumnMaterializer");
         // A LEFT JOIN wraps a null-free static symbol table on its null-extended side in
         // NullIncludingSymbolTable. Pass-through table columns keep isPassThrough=true so Parquet
         // export stays SYMBOL, while computed symbol functions like lag(sym, 0) and first(sym)
@@ -192,6 +196,7 @@ public class HybridColumnMaterializerTest extends AbstractCairoTest {
 
     @Test
     public void testNullIncludingSymbolTablePassThroughFlag() throws Exception {
+        Overrides.assumeLegacyEngine("casts scan symbol table to legacy SymbolMapReader");
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (sym SYMBOL)");
             execute("INSERT INTO t VALUES ('a'), ('b')");
@@ -231,6 +236,7 @@ public class HybridColumnMaterializerTest extends AbstractCairoTest {
 
     @Test
     public void testSetUpForgetsKeptSymbolColumnsOfPreviousExport() throws Exception {
+        Overrides.assumeLegacyEngine("tests HybridColumnMaterializer CURSOR_BASED reuse over legacy SymbolMapReader");
         // The exporters reuse one materializer: an export that keeps a SYMBOL column at column 0 leaves no symbol map
         // behind for the INT column 0 of the next export.
         assertMemoryLeak(() -> {

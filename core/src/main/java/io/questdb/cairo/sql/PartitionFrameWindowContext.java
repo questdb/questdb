@@ -40,6 +40,7 @@ import io.questdb.std.Misc;
 import io.questdb.std.QuietCloseable;
 import io.questdb.std.Unsafe;
 import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
 /**
  * Owns the Java side of one prepared partition-frame window. The native cursor
@@ -50,10 +51,13 @@ final class PartitionFrameWindowContext implements QuietCloseable {
     private static final int CUT_BACKWARD = 2;
     private static final int CUT_FORWARD = 1;
     private static final int CUT_NONE = 0;
-    private final BaseViewLease baseViewLease;
     private final PartitionFrameDecoder decoder;
+    private final BaseViewLease primaryBaseLease;
     private final ProjectionPlan projectionPlan;
+    private long coalescedWindowCount;
     private DirectLongList combinedBaseViews;
+    private boolean isRemainingBaseLoadedEagerly;
+    private int lastObservedSelectivityPermille = -1;
     private DirectIntList normalizedTargetColumns;
     private BaseViewLease payloadBaseLease;
     private DirectIntList payloadColumns;
@@ -65,11 +69,19 @@ final class PartitionFrameWindowContext implements QuietCloseable {
     private long preparedTrackerAddress;
     private boolean preparedTsAligned;
     private int preparedWindow = -1;
+    private long primaryBaseDecodedColumns;
+    private BaseViewLease remainingBaseLease;
+    private DirectIntList remainingBaseSurvivors;
+    private long remainingBaseDecodeCount;
+    private long remainingBaseDecodedColumns;
+    private long remainingBaseDecodedRows;
+    private long remainingBaseSkippedCount;
+    private DirectIntList remainingMissingColumns;
     private long state;
     private DirectIntList timestampOnlyColumns;
 
     PartitionFrameWindowContext(CairoConfiguration configuration) {
-        BaseViewLease baseViewLease = null;
+        BaseViewLease primaryBaseLease = null;
         PartitionFrameDecoder decoder = null;
         ProjectionPlan projectionPlan = null;
         try {
@@ -77,15 +89,15 @@ final class PartitionFrameWindowContext implements QuietCloseable {
             if (decoder == null) {
                 throw new IllegalStateException("partition frame decoder factory returned null");
             }
-            baseViewLease = new BaseViewLease(configuration);
+            primaryBaseLease = new BaseViewLease(configuration);
             projectionPlan = new ProjectionPlan();
         } catch (Throwable th) {
-            Misc.free(baseViewLease);
+            Misc.free(primaryBaseLease);
             Misc.free(decoder);
             Misc.free(projectionPlan);
             throw th;
         }
-        this.baseViewLease = baseViewLease;
+        this.primaryBaseLease = primaryBaseLease;
         this.decoder = decoder;
         this.projectionPlan = projectionPlan;
     }
@@ -93,7 +105,10 @@ final class PartitionFrameWindowContext implements QuietCloseable {
     @Override
     public void close() {
         releaseWindow();
-        Misc.free(baseViewLease);
+        Misc.free(primaryBaseLease);
+        remainingBaseLease = Misc.free(remainingBaseLease);
+        remainingBaseSurvivors = Misc.free(remainingBaseSurvivors);
+        remainingMissingColumns = Misc.free(remainingMissingColumns);
         payloadBaseLease = Misc.free(payloadBaseLease);
         payloadColumns = Misc.free(payloadColumns);
         normalizedTargetColumns = Misc.free(normalizedTargetColumns);
@@ -102,6 +117,7 @@ final class PartitionFrameWindowContext implements QuietCloseable {
         timestampOnlyColumns = Misc.free(timestampOnlyColumns);
         Misc.free(decoder);
         Misc.free(projectionPlan);
+        lastObservedSelectivityPermille = -1;
         state = 0;
     }
 
@@ -168,6 +184,177 @@ final class PartitionFrameWindowContext implements QuietCloseable {
         return preparedWindow >= 0;
     }
 
+    @TestOnly
+    long getCoalescedWindowCount() {
+        return coalescedWindowCount;
+    }
+
+    @TestOnly
+    long getPrimaryBaseDecodedColumns() {
+        return primaryBaseDecodedColumns;
+    }
+
+    @TestOnly
+    long getRemainingBaseDecodeCount() {
+        return remainingBaseDecodeCount;
+    }
+
+    @TestOnly
+    long getRemainingBaseDecodedColumns() {
+        return remainingBaseDecodedColumns;
+    }
+
+    @TestOnly
+    long getRemainingBaseDecodedRows() {
+        return remainingBaseDecodedRows;
+    }
+
+    @TestOnly
+    long getRemainingBaseSkippedCount() {
+        return remainingBaseSkippedCount;
+    }
+
+    @TestOnly
+    void resetMetrics() {
+        coalescedWindowCount = 0;
+        primaryBaseDecodedColumns = 0;
+        remainingBaseDecodeCount = 0;
+        remainingBaseDecodedColumns = 0;
+        remainingBaseDecodedRows = 0;
+        remainingBaseSkippedCount = 0;
+    }
+
+    /**
+     * Materializes Phase 2 remaining columns for {@code survivorRowsAddress[0..survivorRowCount)}.
+     * When {@link PartitionFrameDecoder#supportsLazyRemainingBase()} is true and Phase 1 deferred
+     * remaining base columns, acquires {@code remainingBaseLease} lazily ONLY when
+     * {@code baseSurvivorRows} is non-empty and at least one requested column is absent from
+     * {@code primaryBaseLease}.
+     */
+    long materializeRemaining(
+            PageFrameAddressCache addressCache,
+            int frameIndex,
+            RowGroupBuffers targetBuffers,
+            int columnOffset,
+            DirectIntList columns,
+            int rowLo,
+            int rowHi,
+            long survivorRowsAddress,
+            long survivorRowCount,
+            boolean fillNulls
+    ) {
+        prepareWindow(addressCache, frameIndex, targetBuffers);
+        if (isRemainingBaseLoadedEagerly || !decoder.supportsLazyRemainingBase()) {
+            final long resource = decoder.materializeRemaining(
+                    targetBuffers,
+                    columnOffset,
+                    columns,
+                    rowLo,
+                    rowHi,
+                    survivorRowsAddress,
+                    survivorRowCount,
+                    fillNulls
+            );
+            final int observed = decoder.observedSelectivityPermille();
+            if (observed >= 0) {
+                lastObservedSelectivityPermille = observed;
+            }
+            return resource;
+        }
+
+        if (remainingMissingColumns == null) {
+            remainingMissingColumns = new DirectIntList(32, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+        }
+        remainingMissingColumns.clear();
+        for (long i = 0, n = columns.size(); i < n; i += 2) {
+            final int colId = columns.get(i);
+            final int colType = columns.get(i + 1);
+            if (!primaryBaseLease.hasColumn(colId)) {
+                ProjectionPlan.addRequiredColumn(remainingMissingColumns, colId, colType);
+            }
+        }
+        ProjectionPlan.sortByColumnId(remainingMissingColumns);
+
+        final long plan = decoder.planRemainingExtents(columns, rowLo, rowHi, survivorRowsAddress, survivorRowCount);
+        try {
+            final int baseSurvivorCount = decoder.getExtentPlanBaseSurvivorCount(plan);
+            final long baseRows = PartitionFrameState.getBaseRowCount(state, preparedWindow);
+            long remainingViewsAddress = 0;
+            int remainingViewsCount = 0;
+            int remainingBaseLayout = PartitionFrameDecoder.REMAINING_BASE_LAYOUT_WINDOW_INDEXED;
+
+            if (baseSurvivorCount == 0 || baseRows == 0 || remainingMissingColumns.size() == 0) {
+                remainingBaseSkippedCount++;
+            } else if (addressCache.getFrameFormat(frameIndex) == PartitionFormat.PARQUET) {
+                if (remainingBaseSurvivors == null) {
+                    remainingBaseSurvivors = new DirectIntList(64, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+                }
+                decoder.writeExtentPlanBaseSurvivors(plan, remainingBaseSurvivors);
+                if (remainingBaseLease == null) {
+                    remainingBaseLease = new BaseViewLease(primaryBaseLease.configuration);
+                }
+                final int decodedCols = remainingBaseLease.prepareParquetFiltered(
+                        addressCache,
+                        frameIndex,
+                        remainingMissingColumns,
+                        targetBuffers,
+                        state,
+                        preparedWindow,
+                        Math.toIntExact(baseRows),
+                        remainingBaseSurvivors
+                );
+                if (decodedCols > 0) {
+                    remainingBaseDecodeCount++;
+                    remainingBaseDecodedColumns += decodedCols;
+                    remainingBaseDecodedRows += remainingBaseSurvivors.size();
+                } else {
+                    remainingBaseSkippedCount++;
+                }
+                remainingViewsAddress = remainingBaseLease.viewAddress();
+                remainingViewsCount = remainingBaseLease.viewCount();
+                remainingBaseLayout = PartitionFrameDecoder.REMAINING_BASE_LAYOUT_COMPACT_SURVIVORS;
+            } else {
+                if (remainingBaseLease == null) {
+                    remainingBaseLease = new BaseViewLease(primaryBaseLease.configuration);
+                }
+                remainingBaseLease.prepareNative(addressCache, frameIndex, remainingMissingColumns);
+                remainingViewsAddress = remainingBaseLease.viewAddress();
+                remainingViewsCount = remainingBaseLease.viewCount();
+                remainingBaseLayout = PartitionFrameDecoder.REMAINING_BASE_LAYOUT_WINDOW_INDEXED;
+                if (remainingViewsCount > 0) {
+                    remainingBaseDecodeCount++;
+                    remainingBaseDecodedColumns += remainingViewsCount;
+                } else {
+                    remainingBaseSkippedCount++;
+                }
+            }
+
+            final long resource = decoder.materializeRemainingWithBase(
+                    targetBuffers,
+                    columnOffset,
+                    columns,
+                    rowLo,
+                    rowHi,
+                    survivorRowsAddress,
+                    survivorRowCount,
+                    fillNulls,
+                    remainingViewsAddress,
+                    remainingViewsCount,
+                    remainingBaseLayout
+            );
+            final int observed = decoder.observedSelectivityPermille();
+            if (observed >= 0) {
+                lastObservedSelectivityPermille = observed;
+            }
+            return resource;
+        } finally {
+            decoder.releaseExtentPlan(plan);
+            if (remainingBaseLease != null) {
+                remainingBaseLease.clear();
+            }
+        }
+    }
+
     DirectIntList normalizedTargetColumns() {
         return normalizedTargetColumns;
     }
@@ -206,8 +393,8 @@ final class PartitionFrameWindowContext implements QuietCloseable {
             combinedBaseViews = new DirectLongList(64, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
         }
         combinedBaseViews.clear();
-        for (long i = 0, n = baseViewLease.views.size(); i < n; i++) {
-            combinedBaseViews.add(baseViewLease.views.get(i));
+        for (long i = 0, n = primaryBaseLease.views.size(); i < n; i++) {
+            combinedBaseViews.add(primaryBaseLease.views.get(i));
         }
         if (baseRowHi > baseRowLo) {
             if (payloadColumns == null) {
@@ -217,13 +404,13 @@ final class PartitionFrameWindowContext implements QuietCloseable {
             for (long i = 0, n = normalizedTargetColumns.size(); i < n; i += 2) {
                 final int colId = normalizedTargetColumns.get(i);
                 final int type = normalizedTargetColumns.get(i + 1);
-                if (!baseViewLease.hasColumn(colId)) {
+                if (!primaryBaseLease.hasColumn(colId)) {
                     ProjectionPlan.addRequiredColumn(payloadColumns, colId, type);
                 }
             }
             if (payloadColumns.size() > 0) {
                 if (payloadBaseLease == null) {
-                    payloadBaseLease = new BaseViewLease(baseViewLease.configuration);
+                    payloadBaseLease = new BaseViewLease(primaryBaseLease.configuration);
                 }
                 payloadBaseLease.prepareParquetRange(
                         addressCache,
@@ -259,14 +446,29 @@ final class PartitionFrameWindowContext implements QuietCloseable {
 
         releaseWindow();
         try {
-            baseViewLease.prepare(
+            final boolean hasRemaining = projectionPlan.hasRemainingColumns();
+            final boolean isCoalesced = hasRemaining
+                    && decoder.supportsLazyRemainingBase()
+                    && lastObservedSelectivityPermille >= PartitionFrameDecoder.DEFAULT_COALESCE_SELECTIVITY_PERMILLE;
+            final boolean isLazyRemaining = hasRemaining
+                    && decoder.supportsLazyRemainingBase()
+                    && !isCoalesced;
+            if (isCoalesced) {
+                coalescedWindowCount++;
+            }
+            final DirectIntList phase1Columns = projectionPlan.requiredColumns(frameState, window, isLazyRemaining);
+            final int preparedCols = primaryBaseLease.prepare(
                     addressCache,
                     frameIndex,
-                    projectionPlan.requiredColumns(frameState, window),
+                    phase1Columns,
                     targetBuffers,
                     frameState,
                     window
             );
+            if (preparedCols > 0) {
+                primaryBaseDecodedColumns += preparedCols;
+            }
+            isRemainingBaseLoadedEagerly = !isLazyRemaining;
             openAndAttachPreceding(
                     addressCache,
                     frameIndex,
@@ -321,16 +523,20 @@ final class PartitionFrameWindowContext implements QuietCloseable {
 
         releaseWindow();
         try {
-            baseViewLease.prepareParquetRange(
+            final int preparedCols = primaryBaseLease.prepareParquetRange(
                     addressCache,
                     frameIndex,
-                    projectionPlan.requiredColumns(frameState, window),
+                    projectionPlan.requiredColumns(frameState, window, false),
                     targetBuffers,
                     frameState,
                     window,
                     0,
                     cutHi
             );
+            if (preparedCols > 0) {
+                primaryBaseDecodedColumns += preparedCols;
+            }
+            isRemainingBaseLoadedEagerly = true;
             openAndAttachPreceding(
                     addressCache,
                     frameIndex,
@@ -370,8 +576,12 @@ final class PartitionFrameWindowContext implements QuietCloseable {
 
     void releaseWindow() {
         decoder.releaseWindow();
-        baseViewLease.clear();
+        primaryBaseLease.clear();
+        if (remainingBaseLease != null) {
+            remainingBaseLease.clear();
+        }
         clearPayloadBaseViews();
+        isRemainingBaseLoadedEagerly = false;
         invalidatePreparedKey();
     }
 
@@ -412,7 +622,7 @@ final class PartitionFrameWindowContext implements QuietCloseable {
         }
 
         final ColumnMapping mapping = addressCache.getColumnMapping();
-        final DirectIntList required = projectionPlan.requiredColumns(frameState, window);
+        final DirectIntList required = projectionPlan.requiredColumns(frameState, window, false);
         final int requiredColCount = (int) (required.size() / 2);
         final int keyColCount = (int) (projectionPlan.keysOnlyColumns(frameState, mapping).size() / 2);
         // On wide dedup tables, cap one-pass backward cuts so they never decode more cells than
@@ -426,12 +636,16 @@ final class PartitionFrameWindowContext implements QuietCloseable {
 
         releaseWindow();
         try {
-            final long dedupSortVersion = baseViewLease.getParquetDedupSortVersion(addressCache, frameIndex, window);
+            final long dedupSortVersion = primaryBaseLease.getParquetDedupSortVersion(addressCache, frameIndex, window);
             final boolean needsExactTsStart = !isExact && (rowLo > 0 || !decoder.isKeyOrderedWindow(window, dedupSortVersion));
             if (!needsExactTsStart) {
-                baseViewLease.prepareParquetRange(
+                final int preparedCols = primaryBaseLease.prepareParquetRange(
                         addressCache, frameIndex, required, targetBuffers, frameState, window, s0, baseRowsInt
                 );
+                if (preparedCols > 0) {
+                    primaryBaseDecodedColumns += preparedCols;
+                }
+                isRemainingBaseLoadedEagerly = true;
                 openAndAttachPreceding(
                         addressCache, frameIndex, targetBuffers, frameState, window, trackerAddress,
                         s0, -1, CUT_BACKWARD, s0, baseRowsInt, false
@@ -441,11 +655,11 @@ final class PartitionFrameWindowContext implements QuietCloseable {
 
             // Non-key-order dedup (or rowLo > 0): verify S is the first base row of its timestamp.
             // Decode [s0 - 1, baseRows) in one pass; if ts[s0 - 1] < ts[s0], the cut is already exact.
-            baseViewLease.prepareParquetRange(
+            final int initialPreparedCols = primaryBaseLease.prepareParquetRange(
                     addressCache, frameIndex, required, targetBuffers, frameState, window, s0 - 1, baseRowsInt
             );
             final int tsColId = mapping.getTimestampWriterIndex();
-            final long tsAddr = baseViewLease.getDataAddress(tsColId);
+            final long tsAddr = primaryBaseLease.getDataAddress(tsColId);
             if (tsAddr == 0) {
                 releaseWindow();
                 return false;
@@ -453,6 +667,10 @@ final class PartitionFrameWindowContext implements QuietCloseable {
             final long tsBefore = Unsafe.getLong(tsAddr);
             final long tsAtS0 = Unsafe.getLong(tsAddr + Long.BYTES);
             if (tsBefore < tsAtS0) {
+                if (initialPreparedCols > 0) {
+                    primaryBaseDecodedColumns += initialPreparedCols;
+                }
+                isRemainingBaseLoadedEagerly = true;
                 openAndAttachPreceding(
                         addressCache, frameIndex, targetBuffers, frameState, window, trackerAddress,
                         s0, -1, CUT_BACKWARD, s0, baseRowsInt, true
@@ -474,12 +692,12 @@ final class PartitionFrameWindowContext implements QuietCloseable {
             int exactS = -1;
             while (curHi >= minAllowedS) {
                 final int probeLo = Math.max(minAllowedS - 1, curHi - step);
-                baseViewLease.clear();
-                baseViewLease.prepareParquetRange(
+                primaryBaseLease.clear();
+                primaryBaseLease.prepareParquetRange(
                         addressCache, frameIndex, timestampOnlyColumns, targetBuffers,
                         frameState, window, probeLo, curHi
                 );
-                final long probeAddr = baseViewLease.getDataAddress(tsColId);
+                final long probeAddr = primaryBaseLease.getDataAddress(tsColId);
                 if (probeAddr == 0) {
                     break;
                 }
@@ -504,13 +722,17 @@ final class PartitionFrameWindowContext implements QuietCloseable {
                 curHi = probeLo;
                 step = step <= (baseRowsInt >>> 1) ? step << 1 : baseRowsInt;
             }
-            baseViewLease.clear();
+            primaryBaseLease.clear();
             if (exactS < minAllowedS) {
                 return false;
             }
-            baseViewLease.prepareParquetRange(
+            final int preparedCols = primaryBaseLease.prepareParquetRange(
                     addressCache, frameIndex, required, targetBuffers, frameState, window, exactS, baseRowsInt
             );
+            if (preparedCols > 0) {
+                primaryBaseDecodedColumns += preparedCols;
+            }
+            isRemainingBaseLoadedEagerly = true;
             openAndAttachPreceding(
                     addressCache, frameIndex, targetBuffers, frameState, window, trackerAddress,
                     exactS, -1, CUT_BACKWARD, exactS, baseRowsInt, true
@@ -525,6 +747,7 @@ final class PartitionFrameWindowContext implements QuietCloseable {
     void unbind() {
         if (state != 0) {
             releaseWindow();
+            lastObservedSelectivityPermille = -1;
             state = 0;
         }
     }
@@ -537,6 +760,7 @@ final class PartitionFrameWindowContext implements QuietCloseable {
     ) {
         if (projectionPlan.prepareCandidate(primaryPairs, primaryColumnIndexes, columnMapping, columnTypes)) {
             releaseWindow();
+            lastObservedSelectivityPermille = -1;
             projectionPlan.commitCandidate(columnMapping);
         }
     }
@@ -603,16 +827,16 @@ final class PartitionFrameWindowContext implements QuietCloseable {
                 window,
                 projectionPlan.pairs(),
                 projectionPlan.primaryColumnCount(),
-                baseViewLease.viewAddress(),
-                baseViewLease.viewCount(),
-                baseViewLease.dedupSortVersion,
+                primaryBaseLease.viewAddress(),
+                primaryBaseLease.viewCount(),
+                primaryBaseLease.dedupSortVersion,
                 trackerAddress,
                 baseRowLo,
                 baseRowHi
         );
         for (int previous; (previous = decoder.requiredBaseWindow()) >= 0; ) {
             if (precedingBase == null) {
-                precedingBase = new BaseViewLease(baseViewLease.configuration);
+                precedingBase = new BaseViewLease(primaryBaseLease.configuration);
             }
             try {
                 precedingBase.prepare(
@@ -643,6 +867,7 @@ final class PartitionFrameWindowContext implements QuietCloseable {
         private final RowGroupBuffers parquetBuffers;
         private final DirectIntList parquetColumns;
         private final DirectLongList views;
+        private @Nullable DirectLongList filteredRowLongs;
         // The dedup version whose keys order the prepared base rows within each timestamp. A parquet row
         // group records it in _pm; the partition frame state claims the order of a native base itself.
         private long dedupSortVersion = ParquetMetaFileReader.DEDUP_SORT_VERSION_UNSET;
@@ -674,6 +899,7 @@ final class PartitionFrameWindowContext implements QuietCloseable {
             clear();
             Misc.free(parquetBuffers);
             Misc.free(parquetColumns);
+            filteredRowLongs = Misc.free(filteredRowLongs);
             parquetDecoder = Misc.free(parquetDecoder);
             Misc.free(views);
         }
@@ -684,15 +910,19 @@ final class PartitionFrameWindowContext implements QuietCloseable {
         private void addDedupKeyView(PageFrameAddressCache addressCache, int frameIndex, int columnId, int type) {
             for (int key = 0, n = addressCache.getDedupKeyPageCount(frameIndex); key < n; key++) {
                 if (addressCache.getDedupKeyPage(frameIndex, key, PageFrame.DEDUP_KEY_PAGE_COLUMN_ID) == columnId) {
-                    addView(
-                            columnId,
-                            type,
-                            addressCache.getDedupKeyPage(frameIndex, key, PageFrame.DEDUP_KEY_PAGE_DATA_ADDRESS),
-                            addressCache.getDedupKeyPage(frameIndex, key, PageFrame.DEDUP_KEY_PAGE_DATA_SIZE),
-                            addressCache.getDedupKeyPage(frameIndex, key, PageFrame.DEDUP_KEY_PAGE_AUX_ADDRESS),
-                            addressCache.getDedupKeyPage(frameIndex, key, PageFrame.DEDUP_KEY_PAGE_AUX_SIZE),
-                            addressCache.getDedupKeyPage(frameIndex, key, PageFrame.DEDUP_KEY_PAGE_TOP)
-                    );
+                    final long dataAddr = addressCache.getDedupKeyPage(frameIndex, key, PageFrame.DEDUP_KEY_PAGE_DATA_ADDRESS);
+                    final long auxAddr = addressCache.getDedupKeyPage(frameIndex, key, PageFrame.DEDUP_KEY_PAGE_AUX_ADDRESS);
+                    if (dataAddr != 0 || auxAddr != 0) {
+                        addView(
+                                columnId,
+                                type,
+                                dataAddr,
+                                addressCache.getDedupKeyPage(frameIndex, key, PageFrame.DEDUP_KEY_PAGE_DATA_SIZE),
+                                auxAddr,
+                                addressCache.getDedupKeyPage(frameIndex, key, PageFrame.DEDUP_KEY_PAGE_AUX_SIZE),
+                                addressCache.getDedupKeyPage(frameIndex, key, PageFrame.DEDUP_KEY_PAGE_TOP)
+                        );
+                    }
                     return;
                 }
             }
@@ -776,7 +1006,7 @@ final class PartitionFrameWindowContext implements QuietCloseable {
             return false;
         }
 
-        private void prepare(
+        private int prepare(
                 PageFrameAddressCache addressCache,
                 int frameIndex,
                 DirectIntList requiredColumns,
@@ -786,9 +1016,9 @@ final class PartitionFrameWindowContext implements QuietCloseable {
         ) {
             if (addressCache.getFrameFormat(frameIndex) == PartitionFormat.NATIVE) {
                 prepareNative(addressCache, frameIndex, requiredColumns);
-            } else {
-                prepareParquet(addressCache, frameIndex, requiredColumns, targetBuffers, state, window);
+                return viewCount();
             }
+            return prepareParquet(addressCache, frameIndex, requiredColumns, targetBuffers, state, window);
         }
 
         private void prepareNative(PageFrameAddressCache addressCache, int frameIndex, DirectIntList requiredColumns) {
@@ -817,22 +1047,26 @@ final class PartitionFrameWindowContext implements QuietCloseable {
                     }
                 }
                 if (queryColumn >= 0) {
-                    addView(
-                            columnId,
-                            type,
-                            addressCache.getPageAddresses().get(columnOffset + queryColumn),
-                            addressCache.getPageSizes().get(columnOffset + queryColumn),
-                            addressCache.getAuxPageAddresses().get(columnOffset + queryColumn),
-                            addressCache.getAuxPageSizes().get(columnOffset + queryColumn),
-                            addressCache.getPageTops().get(columnOffset + queryColumn)
-                    );
+                    final long dataAddr = addressCache.getPageAddresses().get(columnOffset + queryColumn);
+                    final long auxAddr = addressCache.getAuxPageAddresses().get(columnOffset + queryColumn);
+                    if (dataAddr != 0 || auxAddr != 0) {
+                        addView(
+                                columnId,
+                                type,
+                                dataAddr,
+                                addressCache.getPageSizes().get(columnOffset + queryColumn),
+                                auxAddr,
+                                addressCache.getAuxPageSizes().get(columnOffset + queryColumn),
+                                addressCache.getPageTops().get(columnOffset + queryColumn)
+                        );
+                    }
                 } else {
                     addDedupKeyView(addressCache, frameIndex, columnId, type);
                 }
             }
         }
 
-        private void prepareParquet(
+        private int prepareParquet(
                 PageFrameAddressCache addressCache,
                 int frameIndex,
                 DirectIntList requiredColumns,
@@ -842,9 +1076,9 @@ final class PartitionFrameWindowContext implements QuietCloseable {
         ) {
             final long baseRows = PartitionFrameState.getBaseRowCount(state, window);
             if (baseRows == 0) {
-                return;
+                return 0;
             }
-            prepareParquetRange(
+            return prepareParquetRange(
                     addressCache,
                     frameIndex,
                     requiredColumns,
@@ -856,7 +1090,104 @@ final class PartitionFrameWindowContext implements QuietCloseable {
             );
         }
 
-        private void prepareParquetRange(
+        private int prepareParquetFiltered(
+                PageFrameAddressCache addressCache,
+                int frameIndex,
+                DirectIntList requiredColumns,
+                RowGroupBuffers targetBuffers,
+                long state,
+                int window,
+                int baseRows,
+                DirectIntList baseSurvivorRows
+        ) {
+            clear();
+            final ParquetDecoder frameDecoder = addressCache.getParquetDecoder(frameIndex);
+            if (!(frameDecoder instanceof ParquetPartitionDecoder parquetFrame)) {
+                throw new IllegalStateException("materialized parquet frame has no partition decoder");
+            }
+            if (parquetDecoder == null) {
+                parquetDecoder = configuration.newParquetPartitionDecoder();
+                if (parquetDecoder == null) {
+                    throw new IllegalStateException("parquet partition decoder factory returned null");
+                }
+            }
+            if (!parquetDecoder.isSamePageFrameBinding(parquetFrame)) {
+                parquetDecoder.of(parquetFrame);
+            }
+            if (baseRows <= 0 || baseSurvivorRows.size() == 0) {
+                return 0;
+            }
+            for (long i = 0, n = requiredColumns.size(); i < n; i += 2) {
+                final int columnId = requiredColumns.get(i);
+                final int parquetColumn = findParquetColumn(parquetDecoder, columnId);
+                if (parquetColumn >= 0) {
+                    parquetColumns.add(parquetColumn);
+                    parquetColumns.add(requiredColumns.get(i + 1));
+                }
+            }
+            final int count = (int) (parquetColumns.size() / 2);
+            if (count == 0) {
+                return 0;
+            }
+            final long survivorCount = baseSurvivorRows.size();
+            if (filteredRowLongs == null) {
+                filteredRowLongs = new DirectLongList(Math.max(64L, survivorCount), MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+            }
+            filteredRowLongs.clear();
+            filteredRowLongs.ensureCapacity(survivorCount);
+            long prev = -1;
+            for (long i = 0; i < survivorCount; i++) {
+                final long row = Integer.toUnsignedLong(baseSurvivorRows.get(i));
+                if (row >= baseRows || row <= prev) {
+                    throw CairoException.critical(0)
+                            .put("base survivor row index out of range or unsorted [row=").put(row)
+                            .put(", prev=").put(prev)
+                            .put(", baseRows=").put(baseRows).put(']');
+                }
+                filteredRowLongs.add(row);
+                prev = row;
+            }
+            parquetBuffers.copyMemoryTrackerFrom(targetBuffers);
+            parquetBuffers.reopen();
+            try {
+                parquetDecoder.decodeRowGroupWithRowFilter(
+                        parquetBuffers,
+                        0,
+                        parquetColumns,
+                        window,
+                        0,
+                        baseRows,
+                        filteredRowLongs.getAddress(),
+                        survivorCount
+                );
+                parquetResource = parquetDecoder.takeDecodeResource();
+            } catch (Throwable th) {
+                final long resource = parquetDecoder.takeDecodeResource();
+                parquetBuffers.close();
+                parquetDecoder.releaseDecodeResource(resource);
+                throw th;
+            }
+            for (int slot = 0; slot < count; slot++) {
+                final int columnId = parquetDecoder.getColumnId(parquetColumns.get(2L * slot));
+                final int type = parquetColumns.get(2L * slot + 1);
+                final long dataSize = parquetBuffers.getChunkDataSize(slot);
+                final long auxSize = parquetBuffers.getChunkAuxSize(slot);
+                if (dataSize != 0 || auxSize != 0) {
+                    addView(
+                            columnId,
+                            type,
+                            parquetBuffers.getChunkDataPtr(slot),
+                            dataSize,
+                            parquetBuffers.getChunkAuxPtr(slot),
+                            auxSize,
+                            0
+                    );
+                }
+            }
+            return count;
+        }
+
+        private int prepareParquetRange(
                 PageFrameAddressCache addressCache,
                 int frameIndex,
                 DirectIntList requiredColumns,
@@ -882,7 +1213,7 @@ final class PartitionFrameWindowContext implements QuietCloseable {
 
             final long baseRows = PartitionFrameState.getBaseRowCount(state, window);
             if (baseRows == 0 || rowLo >= rowHi) {
-                return;
+                return 0;
             }
             // A parquet window is one row group of the base.
             dedupSortVersion = parquetDecoder.metadata().getRowGroupDedupSortVersion(window);
@@ -897,7 +1228,7 @@ final class PartitionFrameWindowContext implements QuietCloseable {
 
             final int count = (int) (parquetColumns.size() / 2);
             if (count == 0) {
-                return;
+                return 0;
             }
             parquetBuffers.copyMemoryTrackerFrom(targetBuffers);
             parquetBuffers.reopen();
@@ -933,6 +1264,7 @@ final class PartitionFrameWindowContext implements QuietCloseable {
                     );
                 }
             }
+            return count;
         }
 
         private long viewAddress() {
@@ -949,8 +1281,10 @@ final class PartitionFrameWindowContext implements QuietCloseable {
         // Timestamp plus all dedup keys, rebuilt on demand for preceding base windows.
         private final DirectIntList keysOnlyRequiredColumns;
         private final DirectIntList pairs;
+        // Primary projection columns plus timestamp (Phase 1 lazy base set).
+        private final DirectIntList primaryRequiredColumns;
         private final DirectIntList requiredColumns;
-        // requiredColumns plus the dedup keys of an inexact window, rebuilt per prepared window.
+        // Required columns plus the dedup keys of an inexact window, rebuilt per prepared window.
         private final DirectIntList windowRequiredColumns;
         private int candidatePrimaryColumnCount;
         private int primaryColumnCount = -1;
@@ -960,18 +1294,21 @@ final class PartitionFrameWindowContext implements QuietCloseable {
             DirectIntList candidatePairs = null;
             DirectIntList keysOnlyRequiredColumns = null;
             DirectIntList pairs = null;
+            DirectIntList primaryRequiredColumns = null;
             DirectIntList requiredColumns = null;
             DirectIntList windowRequiredColumns = null;
             try {
                 candidatePairs = new DirectIntList(32, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
                 keysOnlyRequiredColumns = new DirectIntList(16, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
                 pairs = new DirectIntList(32, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+                primaryRequiredColumns = new DirectIntList(32, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
                 requiredColumns = new DirectIntList(32, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
                 windowRequiredColumns = new DirectIntList(32, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
             } catch (Throwable th) {
                 Misc.free(candidatePairs);
                 Misc.free(keysOnlyRequiredColumns);
                 Misc.free(pairs);
+                Misc.free(primaryRequiredColumns);
                 Misc.free(requiredColumns);
                 Misc.free(windowRequiredColumns);
                 throw th;
@@ -979,6 +1316,7 @@ final class PartitionFrameWindowContext implements QuietCloseable {
             this.candidatePairs = candidatePairs;
             this.keysOnlyRequiredColumns = keysOnlyRequiredColumns;
             this.pairs = pairs;
+            this.primaryRequiredColumns = primaryRequiredColumns;
             this.requiredColumns = requiredColumns;
             this.windowRequiredColumns = windowRequiredColumns;
         }
@@ -988,6 +1326,7 @@ final class PartitionFrameWindowContext implements QuietCloseable {
             Misc.free(candidatePairs);
             Misc.free(keysOnlyRequiredColumns);
             Misc.free(pairs);
+            Misc.free(primaryRequiredColumns);
             Misc.free(requiredColumns);
             Misc.free(windowRequiredColumns);
         }
@@ -1007,16 +1346,33 @@ final class PartitionFrameWindowContext implements QuietCloseable {
         }
 
         private void buildRequiredColumns(ColumnMapping columnMapping) {
+            primaryRequiredColumns.clear();
             requiredColumns.clear();
+            final long primaryLimit = 2L * Math.max(0, primaryColumnCount);
             for (long i = 0, n = pairs.size(); i < n; i += 2) {
-                addRequiredColumn(requiredColumns, pairs.get(i), pairs.get(i + 1));
+                final int colId = pairs.get(i);
+                final int colType = pairs.get(i + 1);
+                addRequiredColumn(requiredColumns, colId, colType);
+                if (i < primaryLimit) {
+                    addRequiredColumn(primaryRequiredColumns, colId, colType);
+                }
             }
+            addRequiredColumn(
+                    primaryRequiredColumns,
+                    columnMapping.getTimestampWriterIndex(),
+                    columnMapping.getTimestampType()
+            );
             addRequiredColumn(
                     requiredColumns,
                     columnMapping.getTimestampWriterIndex(),
                     columnMapping.getTimestampType()
             );
+            sortByColumnId(primaryRequiredColumns);
             sortByColumnId(requiredColumns);
+        }
+
+        private boolean hasRemainingColumns() {
+            return primaryColumnCount >= 0 && (int) (pairs.size() / 2) > primaryColumnCount;
         }
 
         private void commitCandidate(ColumnMapping columnMapping) {
@@ -1112,17 +1468,18 @@ final class PartitionFrameWindowContext implements QuietCloseable {
         }
 
         /**
-         * The base columns the decoder needs for {@code window}: the projection plus the
-         * timestamp, and for a window whose row count is inexact also every dedup key, since
-         * duplicate resolution compares keys of rows the query may not select.
+         * The base columns the decoder needs for {@code window}: the primary or full projection
+         * plus the timestamp, and for a window whose row count is inexact also every dedup key,
+         * since duplicate resolution compares keys of rows the query may not select.
          */
-        private DirectIntList requiredColumns(long state, int window) {
+        private DirectIntList requiredColumns(long state, int window, boolean isPrimaryOnly) {
+            final DirectIntList base = isPrimaryOnly ? primaryRequiredColumns : requiredColumns;
             final int keyCount = PartitionFrameState.getDedupKeyCount(state);
             if (keyCount == 0 || PartitionFrameState.isExactRowCount(state, window)) {
-                return requiredColumns;
+                return base;
             }
             windowRequiredColumns.clear();
-            windowRequiredColumns.addAll(requiredColumns);
+            windowRequiredColumns.addAll(base);
             for (int i = 0; i < keyCount; i++) {
                 addRequiredColumn(
                         windowRequiredColumns,

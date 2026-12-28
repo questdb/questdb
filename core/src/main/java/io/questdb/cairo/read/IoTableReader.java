@@ -32,6 +32,8 @@ import io.questdb.cairo.PartitionGeometry;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableReaderMetadata;
 import io.questdb.cairo.TableUtils;
+import io.questdb.cairo.sql.PartitionFrameSource;
+import io.questdb.cairo.sql.PartitionFrameState;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.IntHashSet;
@@ -47,10 +49,11 @@ import io.questdb.std.str.Path;
 import org.jetbrains.annotations.Nullable;
 
 /**
- * Opens the native partitions of a table reader's snapshot for explicit reads of their column files: it resolves each
- * column's file and top from the snapshot as the reader would, and opens the files, through the page cache or past it,
- * without mapping them. It finds the rows of a timestamp interval with reads of the designated timestamp column, which
- * it opens alone for a search. The reader stays the caller's.
+ * Opens the partitions of a table reader's snapshot for explicit reads of their files: it resolves each column's file
+ * and top in a native partition from the snapshot as the reader would, or the file of a Parquet partition, and opens
+ * the files, through the page cache or past it, without mapping them. It finds the rows of a timestamp interval in a
+ * native partition with reads of the designated timestamp column, which it opens alone for a search. The reader stays
+ * the caller's.
  * <p>
  * The opens of the files of a partition and the searches of the rows of an interval run as tasks of the caller's
  * queue, see {@link FileTask}, on the threads of its pool, so that the thread that claims the rows of a partition
@@ -65,6 +68,7 @@ public final class IoTableReader implements QuietCloseable {
     private static final int SEARCH_BLOCK_BYTES = Files.DIRECT_IO_ALIGNMENT;
     private final IntList columnIndexes = new IntList();
     private final String dbRoot;
+    private final PartitionFrameSource deltaSource = new PartitionFrameSource();
     private final FilesFacade ff;
     private final long gapBytes;
     // learns that an open or a search completed, on the thread that ran it
@@ -72,6 +76,7 @@ public final class IoTableReader implements QuietCloseable {
     private final ObjList<IoPartition> partitions = new ObjList<>();
     // the paths the opens that run at once build, one each, which a closed reader frees as the opens return them
     private final ObjList<Path> sparePaths = new ObjList<>();
+    private Object bindLock = this;
     private boolean isDirect;
     private boolean isPathsClosed;
     private @Nullable FileReadQueue queue;
@@ -134,9 +139,11 @@ public final class IoTableReader implements QuietCloseable {
                 search = null;
             }
         } finally {
-            reader = null;
-            queue = null;
-            readColumns = null;
+            synchronized (bindLock) {
+                reader = null;
+                queue = null;
+                readColumns = null;
+            }
         }
     }
 
@@ -186,6 +193,10 @@ public final class IoTableReader implements QuietCloseable {
 
     public int getColumnType(int columnIndex) {
         return reader.getMetadata().getColumnType(columnIndexes.getQuick(columnIndex));
+    }
+
+    public FilesFacade getFilesFacade() {
+        return ff;
     }
 
     /**
@@ -284,12 +295,32 @@ public final class IoTableReader implements QuietCloseable {
     }
 
     /**
+     * Installs an external synchronization lock shared across readers of the same {@link TableReader}
+     * snapshot so async Delta catalog opens serialize cleanly.
+     */
+    public void setBindLock(Object bindLock) {
+        this.bindLock = bindLock;
+    }
+
+    /**
+     * Replaces the queue that future partition opens and interval searches submit tasks to before any search is active.
+     */
+    public void setQueue(@Nullable FileReadQueue queue) {
+        assert search == null || !search.isPending() : "queue changed while search is active";
+        synchronized (bindLock) {
+            this.queue = queue;
+        }
+    }
+
+    /**
      * Leaves the files of the columns of the read that {@code readColumns} lacks closed in the partitions the reader
      * binds from now on, as no window reads them: their tops still bound the rows of a window. Every column's files
      * open when {@code readColumns} is null, as they do after {@link #of}.
      */
     public void setReadColumns(@Nullable IntHashSet readColumns) {
-        this.readColumns = readColumns;
+        synchronized (bindLock) {
+            this.readColumns = readColumns;
+        }
     }
 
     /**
@@ -308,25 +339,126 @@ public final class IoTableReader implements QuietCloseable {
     }
 
     /**
+     * Opens {@code file} for reads through the page cache or, when {@code isDirect}, past it, outside the descriptor
+     * cache in either case: the reads share no mapping with other readers of the file, and the cache would copy the
+     * path of every file it holds no descriptor of yet, which an execution opens anew.
+     */
+    static long open(FilesFacade ff, LPSZ file, boolean isDirect) {
+        final long fd = isDirect ? ff.openRODirect(file) : ff.openRONoCache(file);
+        if (fd < 0) {
+            throw CairoException.critical(ff.errno()).put("could not open column file [path=").put(file).put(']');
+        }
+        return fd;
+    }
+
+    private static int normalizeType(int columnType) {
+        return ColumnType.tagOf(columnType) == ColumnType.VARCHAR_SLICE ? ColumnType.VARCHAR : columnType;
+    }
+
+    /**
      * Binds {@code partition}, which is closed, to partition {@code partitionIndex} of the snapshot, with the geometry
      * that the snapshot froze when the partition is composite, and with the top, name, type and file txn of each of its
-     * columns, which the open of its files reads. It throws, as it allocates the geometry, before it changes the
-     * partition.
+     * columns, or the size of its Parquet file, which the open of its files reads. It throws, as it allocates the geometry,
+     * before it changes the partition.
      */
     void bind(IoPartition partition, int partitionIndex) {
-        final long rowCount = reader.getPartitionRowCountFromMetadata(partitionIndex);
-        final @Nullable PartitionGeometry geometry = reader.getTxFile().isPartitionComposite(partitionIndex)
-                ? reader.getGeometry(partitionIndex) : null;
-        final long fileRowCount = reader.getFileRowCount(partitionIndex, rowCount);
-        final long timestamp = reader.getPartitionTimestampByIndex(partitionIndex);
-        final TableReaderMetadata metadata = reader.getMetadata();
-        partition.of(partitionIndex, rowCount, fileRowCount, geometry, reader.getTableToken().getDirName(), metadata.getTimestampType(),
-                reader.getPartitionedBy(), timestamp, reader.getTxFile().getPartitionNameTxn(partitionIndex), isDirect);
+        if (reader.getTxFile().getPartitionHasDelta(partitionIndex)
+                || reader.getTxFile().isPartitionDeltaActive(partitionIndex)) {
+            partition.ofPendingDelta(partitionIndex, isDirect, reader, reader.getSharedPartitions());
+            return;
+        }
+        bindNonDelta(reader, partition, partitionIndex, isDirect);
+    }
+
+    void bindPendingDelta(IoPartition partition) {
+        final TableReader r = partition.getPinnedDeltaReader();
+        assert r != null;
+        final int partitionIndex = partition.getPartitionIndex();
+        synchronized (bindLock) {
+            if (partition.isHandedOff() || this.reader != r) {
+                partition.markDeltaBound();
+                return;
+            }
+            final long state = r.getOrOpenExplicitDeltaState(partitionIndex, deltaSource);
+            if (state != 0) {
+                final int kind = deltaSource.getKind();
+                if (kind == PartitionFrameSource.REMOTE_PARQUET) {
+                    throw CairoException.critical(0)
+                            .put("explicit IO cannot read remote catalog partition [partitionIndex=")
+                            .put(partitionIndex).put(']');
+                }
+                final boolean isParquet = kind == PartitionFrameSource.PARQUET;
+                if (!isParquet && r.getColumnVersionReader().getVersion() < deltaSource.getColumnVersion()) {
+                    throw CairoException.critical(0)
+                            .put("native base column version is newer than reader [partitionIndex=").put(partitionIndex)
+                            .put(", sourceVersion=").put(deltaSource.getColumnVersion())
+                            .put(", readerVersion=").put(r.getColumnVersionReader().getVersion()).put(']');
+                }
+                final long timestamp = r.getPartitionTimestampByIndex(partitionIndex);
+                final TableReaderMetadata metadata = r.getMetadata();
+                final long baseRowCount = PartitionFrameState.getBasePartitionRowCount(state);
+                final long nameTxn = deltaSource.getPartitionNameTxn();
+                // Keep base files and Delta Run/Part extents in the same I/O mode (never split-brain O_DIRECT vs buffered).
+                final boolean isPartDirect = r.isPartitionFrameStateExplicitIo(state)
+                        ? r.isPartitionFrameStateDirectIo(state)
+                        : partition.isDirect();
+                partition.of(partitionIndex, baseRowCount, baseRowCount, null, r.getTableToken().getDirName(),
+                        metadata.getTimestampType(), r.getPartitionedBy(), timestamp, nameTxn, isPartDirect);
+                partition.setDeltaState(state, baseRowCount == 0);
+                if (baseRowCount > 0) {
+                    if (isParquet) {
+                        partition.setParquet(PartitionFrameState.getParquetFileSize(state), deltaSource.getMetadataSlot());
+                    } else {
+                        final IntList boundIndexes = partition.getColumnIndexes();
+                        final IntHashSet readCols = this.readColumns;
+                        final int tsIdx = metadata.getTimestampIndex();
+                        final int keyCount = PartitionFrameState.getDedupKeyCount(state);
+                        for (int i = 0, n = boundIndexes.size(); i < n; i++) {
+                            final int columnIndex = boundIndexes.getQuick(i);
+                            boolean isColRead = readCols == null || readCols.contains(i) || columnIndex == tsIdx;
+                            if (!isColRead && keyCount > 0) {
+                                final int origWriterIdx = metadata.getOriginalWriterIndex(columnIndex);
+                                final int normColType = normalizeType(metadata.getColumnType(columnIndex));
+                                for (int k = 0; k < keyCount; k++) {
+                                    if (PartitionFrameState.getDedupKeyColumnId(state, k) == origWriterIdx
+                                            && normalizeType(PartitionFrameState.getDedupKeyType(state, k)) == normColType) {
+                                        isColRead = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            partition.addColumn(r.getColumnFileTop(timestamp, columnIndex, baseRowCount),
+                                    metadata.getColumnName(columnIndex), metadata.getColumnType(columnIndex),
+                                    r.getColumnFileTxn(timestamp, columnIndex), isColRead);
+                        }
+                    }
+                }
+            } else {
+                bindNonDelta(r, partition, partitionIndex, partition.isDirect());
+            }
+            partition.markDeltaBound();
+        }
+    }
+
+    private void bindNonDelta(TableReader r, IoPartition partition, int partitionIndex, boolean isPartDirect) {
+        final long timestamp = r.getPartitionTimestampByIndex(partitionIndex);
+        final TableReaderMetadata metadata = r.getMetadata();
+        final long rowCount = r.getPartitionRowCountFromMetadata(partitionIndex);
+        final @Nullable PartitionGeometry geometry = r.getTxFile().isPartitionComposite(partitionIndex)
+                ? r.getGeometry(partitionIndex) : null;
+        final long fileRowCount = r.getFileRowCount(partitionIndex, rowCount);
+        partition.of(partitionIndex, rowCount, fileRowCount, geometry, r.getTableToken().getDirName(), metadata.getTimestampType(),
+                r.getPartitionedBy(), timestamp, r.getTxFile().getPartitionNameTxn(partitionIndex), isPartDirect);
+        if (r.getTxFile().isPartitionParquet(partitionIndex)) {
+            partition.setParquet(r.getTxFile().getPartitionParquetFileSize(partitionIndex));
+            return;
+        }
         final IntList boundIndexes = partition.getColumnIndexes();
+        final IntHashSet readCols = this.readColumns;
         for (int i = 0, n = boundIndexes.size(); i < n; i++) {
             final int columnIndex = boundIndexes.getQuick(i);
-            partition.addColumn(reader.getColumnFileTop(timestamp, columnIndex, fileRowCount), metadata.getColumnName(columnIndex),
-                    metadata.getColumnType(columnIndex), reader.getColumnFileTxn(timestamp, columnIndex), readColumns == null || readColumns.contains(i));
+            partition.addColumn(r.getColumnFileTop(timestamp, columnIndex, fileRowCount), metadata.getColumnName(columnIndex),
+                    metadata.getColumnType(columnIndex), r.getColumnFileTxn(timestamp, columnIndex), readCols == null || readCols.contains(i));
         }
     }
 
@@ -335,16 +467,23 @@ public final class IoTableReader implements QuietCloseable {
     }
 
     /**
-     * Opens the files of {@code partition}, those of the columns that the read reads and the partition holds a file of,
-     * on the thread that runs the open, from what the bind of the partition took from the snapshot; the files it opened
-     * stay with the partition when an open fails.
+     * Opens the files of {@code partition}, those of the columns that the read reads and the partition holds a file of, or
+     * its Parquet file, on the thread that runs the open, from what the bind of the partition took from the snapshot; the
+     * files it opened stay with the partition when an open fails.
      */
     void openFiles(IoPartition partition) {
+        if (partition.isDeltaOnly()) {
+            return;
+        }
         final Path path = takePath();
         try {
             path.of(dbRoot).concat(partition.getDirName());
             TableUtils.setPathForNativePartition(path, partition.getTimestampType(), partition.getPartitionBy(), partition.getPartitionTimestamp(),
                     partition.getNameTxn());
+            if (partition.isParquet()) {
+                partition.openParquetFile(path);
+                return;
+            }
             final int partitionPathLen = path.size();
             final long fileRowCount = partition.getFileRowCount();
             for (int i = 0, n = partition.getColumnIndexes().size(); i < n; i++) {
@@ -368,19 +507,6 @@ public final class IoTableReader implements QuietCloseable {
         } finally {
             returnPath(path);
         }
-    }
-
-    /**
-     * Opens {@code file} for reads through the page cache or, when {@code isDirect}, past it, outside the descriptor
-     * cache in either case: the reads share no mapping with other readers of the file, and the cache would copy the
-     * path of every file it holds no descriptor of yet, which an execution opens anew.
-     */
-    private static long open(FilesFacade ff, LPSZ file, boolean isDirect) {
-        final long fd = isDirect ? ff.openRODirect(file) : ff.openRONoCache(file);
-        if (fd < 0) {
-            throw CairoException.critical(ff.errno()).put("could not open column file [path=").put(file).put(']');
-        }
-        return fd;
     }
 
     /**

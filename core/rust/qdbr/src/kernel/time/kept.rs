@@ -1,0 +1,894 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+
+//! The rows of an input that a join by time still needs once their batch is gone, by number.
+//!
+//! The rows of a batch go behind the others, each with its time. Now and then the join drops
+//! those that it no longer needs, such as every row of a key but the last one, and the rest
+//! get the numbers from 0 on. [`KeptRows::forget`] waits until few of the rows are needed, so
+//! that a row moves about once. A caller that knows which rows it no longer needs writes others
+//! in their places, see [`KeptRows::put`], and no row moves. Most of these it needs for a short
+//! time only, so their texts lie apart until it tells which ones stay.
+
+use crate::allocator::{AcVec, QdbAllocator};
+use crate::kernel::error::{KernelError, KernelResult};
+use crate::kernel::expr::arena::Arena;
+use crate::kernel::expr::errors::{CellError, CellErrors};
+use crate::kernel::expr::input::{layout, ColumnDesc};
+use crate::kernel::expr::types::SqlType;
+use crate::kernel::expr::view::View;
+use crate::kernel::lists::{renew_all, room_for, Excess, Renew};
+use crate::kernel::row_store::{
+    keep_error, Block, Failed, FailedCells, LeftTexts, RowArray, RowBatch, RowLayout, RowWriter,
+    SharedTexts,
+};
+use crate::kernel::simd::{dispatch, Tier};
+use crate::kernel::sort::run::Loop;
+use crate::kernel::BATCH_ROWS;
+use std::hint::select_unpredictable;
+use std::slice;
+
+/// The rows that go at least when some do, unless the texts of all rows take
+/// [`MIN_FORGOTTEN_TEXTS`] bytes.
+const MIN_FORGOTTEN: usize = if cfg!(test) { 8 } else { 2 * BATCH_ROWS };
+const MIN_FORGOTTEN_TEXTS: usize = 1 << 20;
+
+/// The number of the row whose values are all NULL.
+pub const NO_ROW: u32 = u32::MAX;
+
+pub struct KeptRows {
+    layout: RowLayout,
+    /// The column of a batch that each value comes from.
+    columns: AcVec<u32>,
+    /// The values that [`KeptRows::gather`] returns: 0, 1 and so on.
+    fields: AcVec<u32>,
+    writer: RowWriter,
+    rows: RowArray,
+    times: AcVec<i64>,
+    /// The row of [`NO_ROW`].
+    null_row: Block,
+    /// Lazily created on the first non-lasting variable-size write.
+    texts: Option<SharedTexts>,
+    /// The texts of the rows of [`KeptRows::put`] until [`KeptRows::keep_texts`].
+    new_texts: Option<SharedTexts>,
+    /// Whether no row has its texts in `new_texts` any more. The next one forgets them.
+    are_texts_kept: bool,
+    /// The memory of texts that an output still held when the rows had others.
+    left_texts: LeftTexts,
+    /// The dictionary of each column, 0 for one that is no SYMBOL.
+    symbols: AcVec<u64>,
+    failed: FailedCells,
+    /// Holds the data of `failed`.
+    errors: CellErrors,
+    /// The addresses of the rows of the last batch.
+    addresses: AcVec<u64>,
+    /// Which rows stay when some go, and the new number of each.
+    is_kept: AcVec<bool>,
+    places: AcVec<u32>,
+    tier: Tier,
+}
+
+impl Renew for KeptRows {
+    fn renew(&mut self, excess: &mut Excess) {
+        let Self {
+            layout: _,
+            columns: _,
+            fields: _,
+            writer,
+            rows,
+            times,
+            null_row: _,
+            texts,
+            new_texts,
+            are_texts_kept,
+            left_texts,
+            symbols,
+            failed,
+            errors,
+            addresses,
+            is_kept,
+            places,
+            tier: _,
+        } = self;
+        *are_texts_kept = true;
+        symbols.fill(0);
+        writer.renew(excess);
+        renew_all(&mut [texts, new_texts, left_texts, failed, errors], excess);
+        renew_all(&mut [rows, times, addresses, is_kept, places], excess);
+    }
+}
+
+impl KeptRows {
+    /// The rows have a value for each of `output`, a column of the batches and its type, and
+    /// one for each other column of `hidden`, which [`KeptRows::gather`] leaves out.
+    pub fn new(
+        output: &[(u32, SqlType)],
+        hidden: &[(u32, SqlType)],
+        allocator: &QdbAllocator,
+    ) -> KernelResult<Self> {
+        let count = output.len() + hidden.len();
+        let mut columns = AcVec::with_capacity_in(count, allocator.clone())?;
+        let mut stack_values = [(SqlType::INT, None); 16];
+        let layout = if count <= stack_values.len() {
+            let mut len = 0;
+            for (at, &(column, ty)) in output.iter().chain(hidden).enumerate() {
+                if at >= output.len() && columns.contains(&column) {
+                    continue;
+                }
+                columns.push(column)?;
+                stack_values[len] = (ty, None);
+                len += 1;
+            }
+            RowLayout::new(0, stack_values.into_iter().take(len), allocator)?
+        } else {
+            let mut values = AcVec::with_capacity_in(count, allocator.clone())?;
+            for (at, &(column, ty)) in output.iter().chain(hidden).enumerate() {
+                if at >= output.len() && columns.contains(&column) {
+                    continue;
+                }
+                columns.push(column)?;
+                values.push((ty, None))?;
+            }
+            RowLayout::new(0, values.iter().copied(), allocator)?
+        };
+        let writer = RowWriter::new(&layout, allocator)?;
+        let null_row = Block::new(layout.stride(), allocator)?;
+        // SAFETY: the block has that many bytes, and nobody else knows it.
+        layout
+            .write_nulls(unsafe { slice::from_raw_parts_mut(null_row.ptr(), layout.stride()) })?;
+        let mut symbols = AcVec::with_capacity_in(count, allocator.clone())?;
+        symbols.resize(columns.len(), 0)?;
+        let mut fields = AcVec::with_capacity_in(output.len(), allocator.clone())?;
+        fields.extend(0..output.len() as u32)?;
+        Ok(Self {
+            columns,
+            fields,
+            writer,
+            rows: RowArray::new(layout.stride(), allocator)?,
+            layout,
+            times: AcVec::new_in(allocator.clone()),
+            null_row,
+            texts: None,
+            new_texts: None,
+            left_texts: LeftTexts::new(allocator),
+            are_texts_kept: false,
+            symbols,
+            failed: FailedCells::new(allocator),
+            errors: CellErrors::new(allocator.clone()),
+            addresses: AcVec::new_in(allocator.clone()),
+            is_kept: AcVec::new_in(allocator.clone()),
+            places: AcVec::new_in(allocator.clone()),
+            tier: Tier::detect(),
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// The time of each row that [`KeptRows::push`] kept.
+    #[inline(always)]
+    pub fn times(&self) -> &[i64] {
+        &self.times
+    }
+
+    /// Mutable access to the time of each row that [`KeptRows::push`] kept.
+    #[inline(always)]
+    pub fn times_mut(&mut self) -> &mut [i64] {
+        &mut self.times
+    }
+
+    /// The dictionary address recorded for each column, or 0 for non-SYMBOL columns.
+    #[inline(always)]
+    pub fn symbols(&self) -> &[u64] {
+        &self.symbols
+    }
+
+    /// The value of each row that comes from the column `column` of the batches, if any.
+    pub fn field_of(&self, column: u32) -> Option<u32> {
+        let place = self.columns.iter().position(|&own| own == column);
+        place.map(|field| field as u32)
+    }
+
+    /// Keeps the first rows of a batch, at most [`BATCH_ROWS`], one for each of `times`. A
+    /// byte of `lasting` that is not 0 promises that the texts of its column last as long as
+    /// the rows.
+    ///
+    /// # Safety
+    /// As for [`ColumnReader::read`]. The dictionaries last as long as the rows.
+    pub unsafe fn push(
+        &mut self,
+        columns: &[ColumnDesc],
+        times: impl ExactSizeIterator<Item = i64>,
+        lasting: &[u8],
+    ) -> KernelResult<()> {
+        let (first, rows) = (self.len(), times.len());
+        let len = first + rows;
+        if len > self.times.capacity() && self.times.allocator().query_limit().is_none() {
+            let target = len.max(self.times.capacity().saturating_mul(2));
+            self.times
+                .reserve(target.saturating_sub(self.times.len()))?;
+        }
+        self.times.extend(times)?;
+        self.add(rows)?;
+        let addresses = room_for(rows, &mut self.addresses)?;
+        for (at, address) in addresses.iter_mut().enumerate() {
+            *address = self.rows.row(first + at);
+        }
+        // SAFETY: forwarded to the caller.
+        unsafe { self.write(rows, |column| column_of(columns, column), lasting, false) }
+    }
+
+    /// Writes the rows `rows` of a batch to the rows `places`, in the place of others that
+    /// [`KeptRows::keep_errors`] dropped, and without their times. The store has at least `len` rows
+    /// from then on. `selected` takes the columns. The texts stay until [`KeptRows::keep_texts`].
+    ///
+    /// # Safety
+    /// As for [`KeptRows::push`], and the batch has the rows.
+    pub unsafe fn put(
+        &mut self,
+        columns: &[ColumnDesc],
+        rows: &[u32],
+        selected: &mut Option<Box<RowBatch, QdbAllocator>>,
+        (places, len): (&[u32], usize),
+        lasting: &[u8],
+    ) -> KernelResult<()> {
+        if len > self.len() {
+            self.add(len - self.len())?;
+        }
+        if self.are_texts_kept {
+            if let Some(new_texts) = &mut self.new_texts {
+                new_texts.clear(&mut self.left_texts)?;
+            }
+            self.are_texts_kept = false;
+        }
+        let addresses = room_for(rows.len(), &mut self.addresses)?;
+        self.rows.address_all(self.tier, places, addresses);
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let max_row = rows.iter().copied().max().unwrap_or(0) as usize;
+        let mut has_selected = false;
+        let mut has_errors = false;
+        let allocator = self.columns.allocator().clone();
+        let addresses = self.addresses.get(..rows.len()).unwrap_or_default();
+        for (at, &column) in self.columns.iter().enumerate() {
+            let desc = column_of(columns, column)?;
+            let field = self.layout.field(at)?;
+            if let Some((src, step_bytes)) = dense_fixed_src(&desc, field.ty, field.width, max_row)
+            {
+                if field.ty == SqlType::SYMBOL && desc.symbols != 0 {
+                    self.symbols[at] = desc.symbols;
+                }
+                // SAFETY: `dense_fixed_src` validated bounds, alignment, layout, and width,
+                // and `addresses` holds the freshly allocated row slots for `places`.
+                unsafe {
+                    scatter_indexed(src, step_bytes, field.width, field.offset, rows, addresses);
+                }
+                continue;
+            }
+            let batch = match selected {
+                Some(batch) => &mut **batch,
+                None => &mut **selected.insert(Box::try_new_in(
+                    RowBatch::new(&allocator),
+                    allocator.clone(),
+                )?),
+            };
+            if !has_selected {
+                batch.clear();
+                // SAFETY: forwarded to the caller, and `rows` outlives the loop.
+                unsafe { batch.borrow_rows(rows) };
+                has_selected = true;
+            }
+            // SAFETY: forwarded to the caller, here and below.
+            unsafe { batch.select(&desc) }?;
+            let sel_desc = column_of(batch.columns(), batch.columns().len() as u32 - 1)?;
+            if field.ty == SqlType::SYMBOL && sel_desc.symbols != 0 {
+                self.symbols[at] = sel_desc.symbols;
+            }
+            let is_lasting = lasting.get(column as usize).is_some_and(|&byte| byte != 0);
+            let new_texts = &mut self.new_texts;
+            let (_, column_errors) = unsafe {
+                self.writer.write_column(
+                    &sel_desc,
+                    at as u32,
+                    at as u32,
+                    field,
+                    addresses,
+                    is_lasting,
+                    || {
+                        let texts = match new_texts {
+                            Some(texts) => texts,
+                            None => new_texts.insert(SharedTexts::new(&allocator)?),
+                        };
+                        Ok(texts.arena_mut())
+                    },
+                    |row| addresses.get(row as usize).copied(),
+                    &mut self.failed,
+                    &mut self.errors,
+                )
+            }?;
+            has_errors |= column_errors;
+        }
+        if has_errors {
+            self.failed.sort();
+        }
+        Ok(())
+    }
+
+    /// Adds rows, which the caller writes before it reads them.
+    fn add(&mut self, rows: usize) -> KernelResult<()> {
+        let first = self.len();
+        if rows > NO_ROW as usize - first {
+            return Err(KernelError::query("a join by time keeps too many rows"));
+        }
+        let old = self.rows.row(0);
+        let len = first + rows;
+        if len > self.rows.capacity() {
+            let target = if self.columns.allocator().query_limit().is_none() {
+                len.max(self.rows.capacity().saturating_mul(2))
+            } else {
+                // a quarter more at a time under a memory limit
+                len + len / 4
+            };
+            self.rows.reserve(target)?;
+        }
+        self.rows.extend(rows)?;
+        let start = self.rows.row(0);
+        // the rows move together when their memory grows
+        self.failed
+            .move_rows(old, old + self.stride(first), |row| row - old + start);
+        Ok(())
+    }
+
+    /// Writes the values of `rows` rows to those at `addresses`, from the columns that
+    /// `column_of` returns. `is_new`: the texts go to the new ones.
+    ///
+    /// # Safety
+    /// As for [`KeptRows::push`].
+    unsafe fn write(
+        &mut self,
+        rows: usize,
+        mut column_of: impl FnMut(u32) -> KernelResult<ColumnDesc>,
+        lasting: &[u8],
+        is_new: bool,
+    ) -> KernelResult<()> {
+        let allocator = self.columns.allocator().clone();
+        let addresses = self.addresses.get(..rows).unwrap_or_default();
+        let mut has_errors = false;
+        for (at, &column) in self.columns.iter().enumerate() {
+            let desc = column_of(column)?;
+            let field = self.layout.field(at)?;
+            // a batch of NULLs may come without the dictionary
+            if field.ty == SqlType::SYMBOL && desc.symbols != 0 {
+                self.symbols[at] = desc.symbols;
+            }
+            let is_lasting = lasting.get(column as usize).is_some_and(|&byte| byte != 0);
+            let target = if is_new {
+                &mut self.new_texts
+            } else {
+                &mut self.texts
+            };
+            // SAFETY: forwarded to the caller, and nobody else knows the new rows.
+            let (_, column_errors) = unsafe {
+                self.writer.write_column(
+                    &desc,
+                    at as u32,
+                    at as u32,
+                    field,
+                    addresses,
+                    is_lasting,
+                    || {
+                        let texts = match target {
+                            Some(texts) => texts,
+                            None => target.insert(SharedTexts::new(&allocator)?),
+                        };
+                        Ok(texts.arena_mut())
+                    },
+                    |row| addresses.get(row as usize).copied(),
+                    &mut self.failed,
+                    &mut self.errors,
+                )
+            }?;
+            has_errors |= column_errors;
+        }
+        if has_errors {
+            self.failed.sort();
+        }
+        Ok(())
+    }
+
+    fn stride(&self, rows: usize) -> u64 {
+        (rows * self.layout.stride()) as u64
+    }
+
+    /// Drops the rows before `from`, unless they are few beside the `needed` ones that stay,
+    /// and returns how many went. `visit` calls its argument for the number of each needed row,
+    /// and does so twice: the second time they get their new numbers. A number that no row has,
+    /// such as [`NO_ROW`], stays.
+    pub fn forget(
+        &mut self,
+        from: usize,
+        needed: usize,
+        mut visit: impl FnMut(&mut dyn FnMut(&mut u32)),
+    ) -> KernelResult<usize> {
+        let is_few = from < MIN_FORGOTTEN && self.text_bytes() < MIN_FORGOTTEN_TEXTS;
+        if is_few || from <= 2 * needed {
+            return Ok(0);
+        }
+        let rows = self.rows.len();
+        self.is_kept.clear();
+        self.is_kept.reserve(rows)?;
+        self.is_kept.resize(from, false)?;
+        self.is_kept.resize(rows, true)?;
+        visit(&mut |row| {
+            if let Some(is_kept) = self.is_kept.get_mut(*row as usize) {
+                *is_kept = true;
+            }
+        });
+        self.places.clear();
+        self.places.reserve(rows)?;
+        let mut kept = 0;
+        for (row, &is_kept) in self.is_kept.iter().enumerate() {
+            self.places.push(kept as u32)?;
+            self.times[kept] = self.times[row];
+            kept += is_kept as usize;
+        }
+        self.times.truncate(kept);
+        visit(&mut |row| *row = self.places.get(*row as usize).copied().unwrap_or(*row));
+        self.move_failed()?;
+        self.rows.retain(&self.is_kept);
+        self.move_texts(|_| true)?;
+        Ok(rows - kept)
+    }
+
+    /// Drops all rows, and keeps the memory.
+    pub fn clear(&mut self) -> KernelResult<()> {
+        self.rows.clear();
+        self.times.clear();
+        if let Some(texts) = &mut self.texts {
+            texts.clear(&mut self.left_texts)?;
+        }
+        self.are_texts_kept = true;
+        self.failed.clear();
+        self.errors.clear();
+        Ok(())
+    }
+
+    pub fn layout(&self) -> &RowLayout {
+        &self.layout
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    /// The pre-populated NULL row bytes, matching [`KeptRows::layout`].
+    pub fn null_row(&self) -> *const u8 {
+        self.null_row.ptr()
+    }
+
+    /// Makes all values of the rows of `errors` failed ones. No row comes twice.
+    ///
+    /// # Safety
+    /// The data of the errors is readable.
+    pub unsafe fn fail(&mut self, errors: &[CellError]) -> KernelResult<()> {
+        let rows = errors.iter().map(|error| error.row as usize);
+        self.addresses.clear();
+        self.addresses.extend(rows.map(|row| self.rows.row(row)))?;
+        self.addresses.sort_unstable();
+        let addresses = &self.addresses;
+        self.failed
+            .renumber(|row| addresses.binary_search(&row).is_err().then_some(row))?;
+        for error in errors {
+            let row = self.rows.row(error.row as usize);
+            // SAFETY: forwarded to the caller.
+            let error = unsafe { keep_error(&mut self.errors, *error) }?;
+            for field in 0..self.columns.len() as u32 {
+                self.failed.push(Failed { row, field, error })?;
+            }
+        }
+        self.failed.sort();
+        Ok(())
+    }
+
+    /// The cells that failed, by the address of their row.
+    pub fn failed(&self) -> &FailedCells {
+        &self.failed
+    }
+
+    /// The texts that the rows do not leave where they were.
+    pub fn texts(&self) -> Option<&Arena> {
+        self.texts.as_ref().map(SharedTexts::arena)
+    }
+
+    /// The bytes that the texts take, those of dropped rows included, but not the new ones.
+    pub fn text_bytes(&self) -> usize {
+        self.texts.as_ref().map_or(0, |texts| texts.arena().taken())
+    }
+
+    /// Drops the new texts, but for those of `rows`, some of which may come again.
+    pub fn keep_texts(&mut self, rows: impl Iterator<Item = u32> + Clone) -> KernelResult<()> {
+        if !self.are_texts_kept {
+            if let Some(new_texts) = &self.new_texts {
+                if new_texts.arena().taken() > 0 {
+                    let rows = rows.map(|row| row as usize);
+                    let to = match &mut self.texts {
+                        Some(texts) => texts,
+                        None => self
+                            .texts
+                            .insert(SharedTexts::new(self.columns.allocator())?),
+                    };
+                    copy_texts(
+                        &self.layout,
+                        &self.rows,
+                        rows,
+                        new_texts.arena(),
+                        to.arena_mut(),
+                    )?;
+                    self.are_texts_kept = true;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Drops the errors of the rows for which `is_needed` does not hold. Few rows have any.
+    pub fn keep_errors(&mut self, is_needed: impl Fn(usize) -> bool) -> KernelResult<()> {
+        let (first, stride) = (self.rows.row(0), self.stride(1));
+        let is_kept = |row: u64| is_needed(((row - first) / stride) as usize);
+        if self.failed.iter().all(|cell| is_kept(cell.row)) {
+            return Ok(());
+        }
+        self.failed.renumber(|row| is_kept(row).then_some(row))?;
+        // the data of the others goes with the memory
+        let mut errors = CellErrors::new(self.errors.allocator().clone());
+        for error in self.failed.errors_mut() {
+            // SAFETY: the former errors still hold the data.
+            *error = unsafe { keep_error(&mut errors, *error) }?;
+        }
+        self.errors = errors;
+        Ok(())
+    }
+
+    /// Gives the failed cells of the rows that stay their new places, before the rows move.
+    fn move_failed(&mut self) -> KernelResult<()> {
+        if self.failed.is_empty() {
+            return Ok(());
+        }
+        let mut failed = FailedCells::new(self.failed.allocator());
+        for (row, _) in self
+            .is_kept
+            .iter()
+            .enumerate()
+            .filter(|(_, &is_kept)| is_kept)
+        {
+            let place = self.rows.row(self.places[row] as usize);
+            for cell in self.failed.of_row(self.rows.row(row)) {
+                failed.push(Failed { row: place, ..cell })?;
+            }
+        }
+        self.failed = failed;
+        Ok(())
+    }
+
+    /// Copies the texts of the rows for which `is_needed` holds together, so that those of the
+    /// others make room for later ones. There are no new texts.
+    pub fn move_texts(&mut self, is_needed: impl Fn(usize) -> bool) -> KernelResult<()> {
+        let Self { layout, rows: store, texts, left_texts, .. } = self;
+        let Some(texts) = texts.as_mut().filter(|texts| texts.arena().taken() > 0) else {
+            return Ok(());
+        };
+        let rows = (0..store.len()).filter(|&row| is_needed(row));
+        texts.move_on(left_texts, |from, to| {
+            copy_texts(layout, store, rows, from, to)
+        })
+    }
+
+    /// The address of a row of the store, or of the one without a value for [`NO_ROW`].
+    #[inline(always)]
+    pub fn row(&self, number: u32) -> u64 {
+        select_unpredictable(
+            number == NO_ROW,
+            self.null_row.ptr() as u64,
+            self.rows.row(number as usize),
+        )
+    }
+
+    /// Adds the output of the rows with these `numbers` to `batch`, which stays as it is when
+    /// rows go. [`NO_ROW`] stands for a row of NULLs. The addresses of the rows go to
+    /// `addresses`.
+    ///
+    /// # Safety
+    /// The store has the rows, and the texts and dictionaries are still there.
+    pub unsafe fn gather(
+        &self,
+        numbers: impl ExactSizeIterator<Item = u32>,
+        addresses: &mut AcVec<u64>,
+        batch: &mut RowBatch,
+    ) -> KernelResult<()> {
+        // SAFETY: forwarded to the caller, here and below.
+        unsafe { self.gather_fields(&self.fields, numbers, addresses, batch) }?;
+        if self.text_bytes() > 0 {
+            unsafe { batch.keep_texts() }?;
+        }
+        Ok(())
+    }
+
+    /// [`KeptRows::gather`] for some of the `count` rows that a search found. The batch holds the
+    /// texts, which nobody copies, and has its share of the new ones.
+    ///
+    /// # Safety
+    /// As for [`KeptRows::gather`].
+    pub unsafe fn share(
+        &self,
+        numbers: impl ExactSizeIterator<Item = u32>,
+        count: usize,
+        addresses: &mut AcVec<u64>,
+        batch: &mut RowBatch,
+    ) -> KernelResult<()> {
+        let rows = numbers.len();
+        // SAFETY: forwarded to the caller.
+        unsafe { self.gather_fields(&self.fields, numbers, addresses, batch) }?;
+        if let Some(texts) = &self.texts {
+            if texts.arena().taken() > 0 {
+                batch.hold_texts(texts.hold(), 0, 0)?;
+            }
+        }
+        if !self.are_texts_kept {
+            if let Some(new_texts) = &self.new_texts {
+                let taken = new_texts.arena().taken();
+                if taken > 0 {
+                    let bytes = taken * rows / count.max(1);
+                    batch.hold_texts(new_texts.hold(), bytes, bytes)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The values `fields` of rows, see [`KeptRows::field_of`], for a batch that points at the
+    /// texts.
+    ///
+    /// # Safety
+    /// As for [`KeptRows::gather`].
+    pub unsafe fn gather_fields(
+        &self,
+        fields: &[u32],
+        numbers: impl ExactSizeIterator<Item = u32>,
+        addresses: &mut AcVec<u64>,
+        batch: &mut RowBatch,
+    ) -> KernelResult<()> {
+        addresses.clear();
+        let rows = numbers.map(|number| self.row(number));
+        dispatch(self.tier, Loop(|| addresses.extend(rows)))?;
+        let Self { layout, symbols, failed, .. } = self;
+        // SAFETY: forwarded to the caller.
+        unsafe { batch.gather(layout, fields, addresses, symbols, failed, false) }
+    }
+
+    /// [`KeptRows::gather`] for rows at addresses, some of which lie in other stores of the same
+    /// layout: `others` has what these need.
+    ///
+    /// # Safety
+    /// As for [`KeptRows::gather`], in all stores.
+    pub unsafe fn gather_with(
+        &self,
+        rows: impl ExactSizeIterator<Item = u64>,
+        others: &Others,
+        addresses: &mut AcVec<u64>,
+        batch: &mut RowBatch,
+    ) -> KernelResult<()> {
+        addresses.clear();
+        addresses.extend(rows)?;
+        let (fields, symbols, failed) = (&self.fields, &others.symbols, &others.failed);
+        // SAFETY: forwarded to the caller, here and below.
+        unsafe { batch.gather(&self.layout, fields, addresses, symbols, failed, false) }?;
+        if others.has_texts {
+            unsafe { batch.keep_texts() }?;
+        }
+        Ok(())
+    }
+}
+
+/// What rows of several stores need that go out together, see [`KeptRows::gather_with`].
+pub struct Others {
+    /// The dictionary of each column, 0 for one that no store has.
+    symbols: AcVec<u64>,
+    /// The cells of all stores that failed.
+    pub failed: FailedCells,
+    pub has_texts: bool,
+}
+
+impl Others {
+    pub fn new(allocator: &QdbAllocator) -> Self {
+        Self {
+            symbols: AcVec::new_in(allocator.clone()),
+            failed: FailedCells::new(allocator),
+            has_texts: false,
+        }
+    }
+
+    /// Forgets the stores, but not their dictionaries.
+    pub fn clear(&mut self) {
+        self.failed.clear();
+        self.has_texts = false;
+    }
+
+    /// Adds a store. All have the same columns.
+    pub fn add(&mut self, rows: &KeptRows) -> KernelResult<()> {
+        self.symbols.resize(rows.symbols.len(), 0)?;
+        for (own, &symbols) in self.symbols.iter_mut().zip(rows.symbols.iter()) {
+            *own = if symbols != 0 { symbols } else { *own };
+        }
+        self.has_texts |= rows.text_bytes() > 0;
+        self.failed.append(&rows.failed)
+    }
+
+    /// Ends the list of stores.
+    pub fn end(&mut self) {
+        self.failed.sort();
+    }
+}
+
+/// Copies the texts of `rows` that lie in `from` to `to`, and has the rows point there.
+pub fn copy_texts(
+    layout: &RowLayout,
+    store: &RowArray,
+    rows: impl Iterator<Item = usize> + Clone,
+    from: &Arena,
+    to: &mut Arena,
+) -> KernelResult<()> {
+    for field in layout
+        .fields()
+        .iter()
+        .filter(|field| field.ty.is_variable())
+    {
+        let mut near = 0;
+        for row in rows.clone() {
+            let view = (store.row(row) as usize + field.offset) as *mut View;
+            // SAFETY: the field of the row holds a view, into the texts of the store or into
+            // memory that lasts as long as the rows.
+            unsafe {
+                let text = view.read_unaligned();
+                if from.holds(text.address(), &mut near) {
+                    view.write_unaligned(text.copy_to(field.ty, to)?);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn column_of(columns: &[ColumnDesc], column: u32) -> KernelResult<ColumnDesc> {
+    let desc = columns.get(column as usize).copied();
+    desc.ok_or_else(|| KernelError::invalid("a batch without a column that a join keeps"))
+}
+
+/// Returns `(base_ptr, row_step_bytes)` when `desc` is a dense fixed-width column matching `ty`
+/// and `width` with zero errors and readable bounds covering `0..=max_row`.
+#[inline(always)]
+pub(crate) fn dense_fixed_src(
+    desc: &ColumnDesc,
+    ty: SqlType,
+    width: usize,
+    max_row: usize,
+) -> Option<(*const u8, usize)> {
+    if desc.layout != layout::FIXED
+        || desc.ty != ty.code()
+        || ty.is_variable()
+        || ty.vector_width() != Some(width)
+        || desc.error_count != 0
+        || desc.index != 0
+        || !(0..=1).contains(&desc.identity_step)
+        || desc.identity_start < 0
+        || desc.data == 0
+    {
+        return None;
+    }
+    let end_row = if desc.identity_step == 0 {
+        1u64
+    } else {
+        (max_row as u64).checked_add(1)?
+    };
+    let start_bytes = (desc.identity_start as u64).checked_mul(width as u64)?;
+    let need_bytes = end_row.checked_mul(width as u64)?;
+    let total = start_bytes.checked_add(need_bytes)?;
+    if total > desc.data_size || total > isize::MAX as u64 {
+        return None;
+    }
+    let ptr = desc.data.checked_add(start_bytes)?;
+    if !ptr.is_multiple_of(width.min(8) as u64) {
+        return None;
+    }
+    Some((ptr as *const u8, (desc.identity_step as usize) * width))
+}
+
+/// Copies `rows[i]` from `src + rows[i] * step_bytes` straight into `addresses[i] + offset`.
+///
+/// # Safety
+/// Every `row` in `rows` lies within the bounds checked by [`dense_fixed_src`], and every address
+/// in `addresses` has at least `offset + width` writable bytes.
+#[inline(always)]
+unsafe fn scatter_indexed(
+    src: *const u8,
+    step_bytes: usize,
+    width: usize,
+    offset: usize,
+    rows: &[u32],
+    addresses: &[u64],
+) {
+    // SAFETY: forwarded to the caller across all fixed widths.
+    unsafe {
+        match width {
+            1 => {
+                for (&row, &addr) in rows.iter().zip(addresses) {
+                    let val = *src.add(row as usize * step_bytes);
+                    *((addr as usize + offset) as *mut u8) = val;
+                }
+            }
+            2 => {
+                for (&row, &addr) in rows.iter().zip(addresses) {
+                    let val = (src.add(row as usize * step_bytes) as *const u16).read_unaligned();
+                    ((addr as usize + offset) as *mut u16).write_unaligned(val);
+                }
+            }
+            4 => {
+                for (&row, &addr) in rows.iter().zip(addresses) {
+                    let val = (src.add(row as usize * step_bytes) as *const u32).read_unaligned();
+                    ((addr as usize + offset) as *mut u32).write_unaligned(val);
+                }
+            }
+            8 => {
+                for (&row, &addr) in rows.iter().zip(addresses) {
+                    let val = (src.add(row as usize * step_bytes) as *const u64).read_unaligned();
+                    ((addr as usize + offset) as *mut u64).write_unaligned(val);
+                }
+            }
+            16 => {
+                for (&row, &addr) in rows.iter().zip(addresses) {
+                    let val =
+                        (src.add(row as usize * step_bytes) as *const [u64; 2]).read_unaligned();
+                    ((addr as usize + offset) as *mut [u64; 2]).write_unaligned(val);
+                }
+            }
+            32 => {
+                for (&row, &addr) in rows.iter().zip(addresses) {
+                    let val =
+                        (src.add(row as usize * step_bytes) as *const [u64; 4]).read_unaligned();
+                    ((addr as usize + offset) as *mut [u64; 4]).write_unaligned(val);
+                }
+            }
+            _ => {
+                for (&row, &addr) in rows.iter().zip(addresses) {
+                    std::ptr::copy_nonoverlapping(
+                        src.add(row as usize * step_bytes),
+                        (addr as usize + offset) as *mut u8,
+                        width,
+                    );
+                }
+            }
+        }
+    }
+}

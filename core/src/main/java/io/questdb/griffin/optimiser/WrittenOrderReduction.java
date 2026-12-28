@@ -25,8 +25,10 @@
 
 package io.questdb.griffin.optimiser;
 
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionRequirements;
 import io.questdb.griffin.bind.OuterJoinReduction;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.Fallibility;
@@ -66,17 +68,20 @@ final class WrittenOrderReduction implements OuterJoinReduction {
         final ObjList<JoinInput> inputs = bound.getInputs();
         final ObjList<BoundExpression> residuals = graph.getResiduals();
         final int last = inputs.size() - 1;
+        final boolean isBatch = executionContext.getQueryEngine() == QueryEngine.BATCH;
         for (int r = 0, n = residuals.size(); r < n; r++) {
-            if (Fallibility.mayFailOnColumnValue(residuals.getQuick(r))) {
+            final BoundExpression residual = residuals.getQuick(r);
+            if (Fallibility.mayFailOnColumnValue(residual) || isBatch && SqlExecutionRequirements.isObserved(residual)) {
                 return false;
             }
         }
         for (int i = 1; i <= last; i++) {
             final BoundExpression onResidual = inputs.getQuick(i).getOnResidual();
-            if (onResidual != null && Fallibility.mayFailOnColumnValue(onResidual)) {
+            if (onResidual != null && (Fallibility.mayFailOnColumnValue(onResidual) || isBatch && SqlExecutionRequirements.isObserved(onResidual))) {
                 return false;
             }
         }
+        context.of(executionContext, context.isTimestampRequired());
         try {
             for (int i = 0; i <= last; i++) {
                 final JoinInput input = inputs.getQuick(i);
@@ -104,7 +109,6 @@ final class WrittenOrderReduction implements OuterJoinReduction {
                     step.setPostJoinFilter(context.getRewriter().combineConjunction(step.getPostJoinFilter(), residual, residual.getPosition()));
                 }
             }
-            context.of(executionContext, context.isTimestampRequired());
             filterPushdown.reduceOuterJoins(join, null);
             boolean isReduced = false;
             for (int i = 0; i <= last; i++) {

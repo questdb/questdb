@@ -74,6 +74,7 @@ public class CompositeIndexedSampleByTest extends AbstractCairoTest {
             assertQuery(String.format(query, "indexed"))
                     .expectSize()
                     .withPlanContaining("LatestByAllIndexed")
+                    .withBatchPlanContaining("Latest By", "Index Scan")
                     .returns(expected);
         });
     }
@@ -103,6 +104,7 @@ public class CompositeIndexedSampleByTest extends AbstractCairoTest {
             assertQuery(String.format(query, "indexed"))
                     .expectSize()
                     .withPlanContaining("LatestByAllIndexed")
+                    .withBatchPlanContaining("Latest By", "Index Scan")
                     .returns(expected);
         });
     }
@@ -123,6 +125,7 @@ public class CompositeIndexedSampleByTest extends AbstractCairoTest {
             assertQuery("SELECT late_sym, ts, price FROM indexed WHERE g WITHIN(#u3) LATEST ON ts PARTITION BY late_sym ORDER BY late_sym")
                     .expectSize()
                     .withPlanContaining("LatestByAllIndexed")
+                    .withBatchPlanContaining("Latest By", "Index Scan", "within(g,")
                     .returns("""
                             late_sym\tts\tprice
                             \t2020-02-03T23:59:45.000000Z\t5760.0

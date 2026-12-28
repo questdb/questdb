@@ -46,7 +46,7 @@ import io.questdb.griffin.SqlExecutionRequirements;
 import io.questdb.griffin.batch.BatchSource;
 import io.questdb.griffin.batch.BatchSourceProvider;
 import io.questdb.griffin.batch.CursorBatchSource;
-import io.questdb.griffin.batch.ExplainNode;
+import io.questdb.griffin.batch.plan.ExplainNode;
 import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.metrics.QueryTracingJob;
 import io.questdb.std.Chars;

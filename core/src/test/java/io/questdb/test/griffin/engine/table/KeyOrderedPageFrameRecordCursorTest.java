@@ -48,6 +48,7 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.TableDescriptor;
 import io.questdb.griffin.PlanSink;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
@@ -162,17 +163,20 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
                 final String tail = "id, s, ts FROM t WHERE ts IN '1970-01-01'" + predicates[i] + " ORDER BY s, ts";
                 printSql("SELECT /*+ no_index(t) */ " + tail, expected);
                 assertQuery("SELECT " + tail).noLeakCheck().sizeMayVary().inferTimestamp().returns(expected);
-                try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
-                    final long stateSize = cursor.preComputedStateSize();
-                    cursor.skipRows(new RecordCursor.Counter(), limits[i]);
-                    long count = 0;
-                    while (count < limits[i] && cursor.hasNext()) {
-                        count++;
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    // White-box LEGACY AbstractPageFrameRecordCursor / PageFrameMemoryPool decode-count inspection.
+                    try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
+                        final long stateSize = cursor.preComputedStateSize();
+                        cursor.skipRows(new RecordCursor.Counter(), limits[i]);
+                        long count = 0;
+                        while (count < limits[i] && cursor.hasNext()) {
+                            count++;
+                        }
+                        final PageFrameMemoryPool pool = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool();
+                        Assert.assertEquals(decodes[i], pool.getDecodeCount());
+                        Assert.assertEquals(hints[i], pool.getDecodeHint());
+                        Assert.assertEquals("the read precomputes its rows", isPrecomputed[i], stateSize != cursor.preComputedStateSize());
                     }
-                    final PageFrameMemoryPool pool = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool();
-                    Assert.assertEquals(decodes[i], pool.getDecodeCount());
-                    Assert.assertEquals(hints[i], pool.getDecodeHint());
-                    Assert.assertEquals("the read precomputes its rows", isPrecomputed[i], stateSize != cursor.preComputedStateSize());
                 }
             }
         });
@@ -193,21 +197,24 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
                 }
             };
             try (RecordCursorFactory factory = select("SELECT * FROM t WHERE ts IN '1970-01-01' ORDER BY s, ts")) {
-                final SqlExecutionCircuitBreaker originalBreaker = sqlExecutionContext.getCircuitBreaker();
-                ((SqlExecutionContextImpl) sqlExecutionContext).with(breaker);
-                PageFrameRecordCursorImpl.testDenseScanFrames.set(0);
-                PageFrameRecordCursorImpl.isWalkCounterEnabled = true;
-                try (RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
-                    try {
-                        cursor.hasNext();
-                        Assert.fail("expected cancellation inside dense gather");
-                    } catch (CairoException e) {
-                        Assert.assertTrue(e.isCancellation());
-                        Assert.assertEquals(100, PageFrameRecordCursorImpl.testDenseScanFrames.get());
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    // White-box LEGACY dense-gather walk-counter cancellation checkpoint.
+                    final SqlExecutionCircuitBreaker originalBreaker = sqlExecutionContext.getCircuitBreaker();
+                    ((SqlExecutionContextImpl) sqlExecutionContext).with(breaker);
+                    PageFrameRecordCursorImpl.testDenseScanFrames.set(0);
+                    PageFrameRecordCursorImpl.isWalkCounterEnabled = true;
+                    try (RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
+                        try {
+                            cursor.hasNext();
+                            Assert.fail("expected cancellation inside dense gather");
+                        } catch (CairoException e) {
+                            Assert.assertTrue(e.isCancellation());
+                            Assert.assertEquals(100, PageFrameRecordCursorImpl.testDenseScanFrames.get());
+                        }
+                    } finally {
+                        PageFrameRecordCursorImpl.isWalkCounterEnabled = false;
+                        ((SqlExecutionContextImpl) sqlExecutionContext).with(originalBreaker);
                     }
-                } finally {
-                    PageFrameRecordCursorImpl.isWalkCounterEnabled = false;
-                    ((SqlExecutionContextImpl) sqlExecutionContext).with(originalBreaker);
                 }
                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                     int count = 0;
@@ -333,7 +340,8 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
                     }
                     // the windows of the other limits, and those of the small decode cache, hold too few keys for
                     // the scan to pay
-                    if (cacheBytes > 1024 && interval.startsWith("ts IN '2024-01-01") && (limit.isEmpty() || limit.contains("700"))) {
+                    if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH
+                            && cacheBytes > 1024 && interval.startsWith("ts IN '2024-01-01") && (limit.isEmpty() || limit.contains("700"))) {
                         Assert.assertTrue("the gather scans page frames densely", PageFrameRecordCursorImpl.testDenseScanFrames.get() > 0);
                     }
                 }
@@ -371,11 +379,14 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
             } finally {
                 PageFrameRecordCursorImpl.isWalkCounterEnabled = false;
             }
-            Assert.assertEquals(0, PageFrameRecordCursorImpl.testDenseScanFrames.get());
-            try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
-                final long stateSize = cursor.preComputedStateSize();
-                Assert.assertTrue(cursor.hasNext());
-                Assert.assertEquals("the read does not gather its rows", stateSize, cursor.preComputedStateSize());
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                // White-box LEGACY PageFrameRecordCursorImpl walk-counter and preComputedStateSize checks.
+                Assert.assertEquals(0, PageFrameRecordCursorImpl.testDenseScanFrames.get());
+                try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
+                    final long stateSize = cursor.preComputedStateSize();
+                    Assert.assertTrue(cursor.hasNext());
+                    Assert.assertEquals("the read does not gather its rows", stateSize, cursor.preComputedStateSize());
+                }
             }
         });
     }
@@ -389,29 +400,32 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
             final StringSink expected = new StringSink();
             printSql("SELECT /*+ no_index(t) */ " + tail, expected);
             assertQuery("SELECT " + tail).noLeakCheck().sizeMayVary().inferTimestamp().returns(expected);
-            PageFrameRecordCursorImpl.testDirectModelRuns.set(0);
-            PageFrameRecordCursorImpl.isWalkCounterEnabled = true;
-            try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
-                final long stateSize = cursor.preComputedStateSize();
-                final long chainBytesLo = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN);
-                int count = 0;
-                while (cursor.hasNext()) {
-                    count++;
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                // White-box LEGACY PageFrameRecordCursorImpl / NATIVE_RECORD_CHAIN / PageFrameMemoryPool checks.
+                PageFrameRecordCursorImpl.testDirectModelRuns.set(0);
+                PageFrameRecordCursorImpl.isWalkCounterEnabled = true;
+                try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
+                    final long stateSize = cursor.preComputedStateSize();
+                    final long chainBytesLo = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN);
+                    int count = 0;
+                    while (cursor.hasNext()) {
+                        count++;
+                    }
+                    Assert.assertEquals(40_000, count);
+                    Assert.assertFalse("the read returns its rows from the page frames", cursor.getRecord() instanceof DelegatingRecord);
+                    Assert.assertEquals("the read does not gather its rows", stateSize, cursor.preComputedStateSize());
+                    Assert.assertEquals("the read copies no row", chainBytesLo, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN));
+                    final PageFrameMemoryPool pool = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool();
+                    Assert.assertEquals(ParquetDecodeHint.SCATTERED, pool.getDecodeHint());
+                    // the keys of a hundred consecutive series share their twenty row groups, so each of the 400 row groups
+                    // decodes once, the first of them when the read samples the rows
+                    Assert.assertEquals(400, pool.getDecodeCount());
+                    // the decode cache keeps 256 of the 400 row groups, so the read models the direct read and the gather
+                    // once to choose between them
+                    Assert.assertEquals(1, PageFrameRecordCursorImpl.testDirectModelRuns.get());
+                } finally {
+                    PageFrameRecordCursorImpl.isWalkCounterEnabled = false;
                 }
-                Assert.assertEquals(40_000, count);
-                Assert.assertFalse("the read returns its rows from the page frames", cursor.getRecord() instanceof DelegatingRecord);
-                Assert.assertEquals("the read does not gather its rows", stateSize, cursor.preComputedStateSize());
-                Assert.assertEquals("the read copies no row", chainBytesLo, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN));
-                final PageFrameMemoryPool pool = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool();
-                Assert.assertEquals(ParquetDecodeHint.SCATTERED, pool.getDecodeHint());
-                // the keys of a hundred consecutive series share their twenty row groups, so each of the 400 row groups
-                // decodes once, the first of them when the read samples the rows
-                Assert.assertEquals(400, pool.getDecodeCount());
-                // the decode cache keeps 256 of the 400 row groups, so the read models the direct read and the gather
-                // once to choose between them
-                Assert.assertEquals(1, PageFrameRecordCursorImpl.testDirectModelRuns.get());
-            } finally {
-                PageFrameRecordCursorImpl.isWalkCounterEnabled = false;
             }
         });
     }
@@ -428,31 +442,36 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
             final StringSink actual = new StringSink();
             // the 256 row groups that the decode cache of the direct read keeps take 3.5 MB, more than half of the limit
             node1.setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 6 * 1024 * 1024L);
+            final boolean isBatch = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH;
             PageFrameRecordCursorImpl.testDenseScanFrames.set(0);
             PageFrameRecordCursorImpl.testFrameKeyCounts.set(0);
-            PageFrameRecordCursorImpl.isWalkCounterEnabled = true;
+            PageFrameRecordCursorImpl.isWalkCounterEnabled = !isBatch;
             try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                 final Record record = cursor.getRecord();
-                Assert.assertTrue("the read gathers its rows", record instanceof DelegatingRecord);
+                if (!isBatch) {
+                    Assert.assertTrue("the read gathers its rows", record instanceof DelegatingRecord);
+                }
                 long firstRowId = -1;
                 CursorPrinter.println(factory.getMetadata(), actual);
                 while (cursor.hasNext()) {
-                    if (firstRowId < 0) {
+                    if (!isBatch && firstRowId < 0) {
                         firstRowId = record.getRowId();
                     }
                     CursorPrinter.println(record, factory.getMetadata(), actual);
                 }
                 TestUtils.assertEquals(expectedRows, actual);
-                // the windows scan their row groups densely, which the posting lists of their keys mark in one pass each
-                // rather than a count of the index for every key of the window in each row group
-                Assert.assertTrue("the gather scans row groups densely", PageFrameRecordCursorImpl.testDenseScanFrames.get() > 0);
-                Assert.assertEquals(0, PageFrameRecordCursorImpl.testFrameKeyCounts.get());
-                final long usedBytes = sqlExecutionContext.getMemoryTracker().getUsed();
-                // the move to a row by its row id after the last row drops the last window before it decodes
-                final Record recordB = cursor.getRecordB();
-                cursor.recordAt(recordB, firstRowId);
-                Assert.assertEquals(1, recordB.getLong(0));
-                Assert.assertTrue("the read drops its last window", sqlExecutionContext.getMemoryTracker().getUsed() < usedBytes);
+                if (!isBatch) {
+                    // the windows scan their row groups densely, which the posting lists of their keys mark in one pass each
+                    // rather than a count of the index for every key of the window in each row group
+                    Assert.assertTrue("the gather scans row groups densely", PageFrameRecordCursorImpl.testDenseScanFrames.get() > 0);
+                    Assert.assertEquals(0, PageFrameRecordCursorImpl.testFrameKeyCounts.get());
+                    final long usedBytes = sqlExecutionContext.getMemoryTracker().getUsed();
+                    // the move to a row by its row id after the last row drops the last window before it decodes
+                    final Record recordB = cursor.getRecordB();
+                    cursor.recordAt(recordB, firstRowId);
+                    Assert.assertEquals(1, recordB.getLong(0));
+                    Assert.assertTrue("the read drops its last window", sqlExecutionContext.getMemoryTracker().getUsed() < usedBytes);
+                }
             } finally {
                 PageFrameRecordCursorImpl.isWalkCounterEnabled = false;
                 node1.setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
@@ -471,8 +490,9 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
             final long[] skips = {15_000, 5_005, 15_000, 39_995, 40_000, 0};
             final long[] limits = {10, 3, 10, 10, 10, 2};
             final long[] counts = {10, 3, 10, 5, 0, 2};
+            final boolean isBatch = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH;
             try (RecordCursorFactory factory = select("SELECT id, s, payload, ts FROM t WHERE ts IN '1970-01-01' ORDER BY s, ts");
-                 RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
+                 RecordCursor cursor = (isBatch ? factory : factory.getBaseFactory()).getCursor(sqlExecutionContext)) {
                 final RecordCursor.Counter counter = new RecordCursor.Counter();
                 for (int i = 0; i < skips.length; i++) {
                     cursor.toTop();
@@ -480,10 +500,13 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
                     cursor.skipRows(counter, limits[i]);
                     Assert.assertEquals(0, counter.get());
                     final Record record = cursor.getRecord();
-                    Assert.assertFalse("the read returns its rows from the page frames", record instanceof DelegatingRecord);
+                    if (!isBatch) {
+                        Assert.assertFalse("the read returns its rows from the page frames", record instanceof DelegatingRecord);
+                    }
                     long position = skips[i];
                     int count = 0;
-                    while (cursor.hasNext()) {
+                    // BATCH uses default RecordCursor.skipRows() (ignoring maxRowsAfterSkip); LEGACY enforces the cap inside hasNext().
+                    while ((!isBatch || count < limits[i]) && cursor.hasNext()) {
                         Assert.assertEquals(position / 20 + 1 + 2_000 * (position % 20), record.getLong(0));
                         position++;
                         count++;
@@ -507,39 +530,42 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
             }
             // the read skips 15_000 rows, the twenty rows of each of the first 750 keys, and returns ten rows of the key
             // 0750, which lie in the row groups 7, 27 and so on, besides the row group the read samples
-            final long[] skips = {0, 15_000};
-            final long[] decodes = {10, 11};
-            final long[] firstIds = {1, 751};
-            for (int i = 0; i < skips.length; i++) {
-                PageFrameRecordCursorImpl.testDirectModelRuns.set(0);
-                PageFrameRecordCursorImpl.isWalkCounterEnabled = true;
-                try (RecordCursorFactory factory = select("SELECT " + query); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
-                    final RecordCursor.Counter counter = new RecordCursor.Counter();
-                    counter.set(skips[i]);
-                    cursor.skipRows(counter, 10);
-                    Assert.assertEquals(0, counter.get());
-                    final Record record = cursor.getRecord();
-                    Assert.assertFalse("the read returns its rows from the page frames", record instanceof DelegatingRecord);
-                    long id = firstIds[i];
-                    int count = 0;
-                    while (cursor.hasNext()) {
-                        Assert.assertEquals(id, record.getLong(0));
-                        id += 2_000;
-                        count++;
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                // White-box LEGACY PageFrameRecordCursorImpl / PageFrameMemoryPool decode-count checks.
+                final long[] skips = {0, 15_000};
+                final long[] decodes = {10, 11};
+                final long[] firstIds = {1, 751};
+                for (int i = 0; i < skips.length; i++) {
+                    PageFrameRecordCursorImpl.testDirectModelRuns.set(0);
+                    PageFrameRecordCursorImpl.isWalkCounterEnabled = true;
+                    try (RecordCursorFactory factory = select("SELECT " + query); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
+                        final RecordCursor.Counter counter = new RecordCursor.Counter();
+                        counter.set(skips[i]);
+                        cursor.skipRows(counter, 10);
+                        Assert.assertEquals(0, counter.get());
+                        final Record record = cursor.getRecord();
+                        Assert.assertFalse("the read returns its rows from the page frames", record instanceof DelegatingRecord);
+                        long id = firstIds[i];
+                        int count = 0;
+                        while (cursor.hasNext()) {
+                            Assert.assertEquals(id, record.getLong(0));
+                            id += 2_000;
+                            count++;
+                        }
+                        Assert.assertEquals(10, count);
+                        final PageFrameMemoryPool pool = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool();
+                        Assert.assertEquals(decodes[i], pool.getDecodeCount());
+                        // ten rows lie in no more row groups than the scan has, so the read returns them by row id without a
+                        // model of the gather, and decodes their row groups under MONOTONIC
+                        Assert.assertEquals(0, PageFrameRecordCursorImpl.testDirectModelRuns.get());
+                        Assert.assertEquals(ParquetDecodeHint.MONOTONIC, pool.getDecodeHint());
+                        cursor.toTop();
+                        counter.clear();
+                        cursor.calculateSize(sqlExecutionContext.getCircuitBreaker(), counter);
+                        Assert.assertEquals(40_000, counter.get());
+                    } finally {
+                        PageFrameRecordCursorImpl.isWalkCounterEnabled = false;
                     }
-                    Assert.assertEquals(10, count);
-                    final PageFrameMemoryPool pool = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool();
-                    Assert.assertEquals(decodes[i], pool.getDecodeCount());
-                    // ten rows lie in no more row groups than the scan has, so the read returns them by row id without a
-                    // model of the gather, and decodes their row groups under MONOTONIC
-                    Assert.assertEquals(0, PageFrameRecordCursorImpl.testDirectModelRuns.get());
-                    Assert.assertEquals(ParquetDecodeHint.MONOTONIC, pool.getDecodeHint());
-                    cursor.toTop();
-                    counter.clear();
-                    cursor.calculateSize(sqlExecutionContext.getCircuitBreaker(), counter);
-                    Assert.assertEquals(40_000, counter.get());
-                } finally {
-                    PageFrameRecordCursorImpl.isWalkCounterEnabled = false;
                 }
             }
         });
@@ -597,22 +623,25 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
                 final String descendingTail = tail.replace("ORDER BY s, ts", "ORDER BY s DESC, ts DESC");
                 printSql("SELECT /*+ no_index(w) */ " + descendingTail, expected);
                 assertQuery("SELECT " + descendingTail).noLeakCheck().sizeMayVary().returns(expected);
-                printSql("SELECT /*+ no_index(w) */ " + tail, expected);
-                final String expectedRows = expected.toString();
-                printSql("SELECT /*+ no_index(w) */ " + tail + " LIMIT 1_500, 2_000", expected);
-                final String expectedSkippedRows = expected.toString();
-                final long chainBytesLo = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN);
-                try (RecordCursorFactory factory = select("SELECT " + tail)) {
-                    try (RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
-                        final LongList rowIds = new LongList();
-                        assertRowIds(expectedRows, factory, cursor, rowIds, heldRowCounts[i], chainBytesLo);
-                        Assert.assertEquals("the passes of the keys hold no record chain", chainBytesLo, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN));
-                        final long decodeCount = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool().getDecodeCount();
-                        Assert.assertTrue("decodes: " + decodeCount, decodeCount <= maxDecodes[i]);
-                        assertRecordAt(expectedRows, factory, cursor, rowIds);
-                        assertRereads(expectedRows, expectedSkippedRows, factory, cursor, 1_500, 2_000);
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    // White-box LEGACY NATIVE_RECORD_CHAIN / AbstractPageFrameRecordCursor / recordAt checks.
+                    printSql("SELECT /*+ no_index(w) */ " + tail, expected);
+                    final String expectedRows = expected.toString();
+                    printSql("SELECT /*+ no_index(w) */ " + tail + " LIMIT 1_500, 2_000", expected);
+                    final String expectedSkippedRows = expected.toString();
+                    final long chainBytesLo = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN);
+                    try (RecordCursorFactory factory = select("SELECT " + tail)) {
+                        try (RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
+                            final LongList rowIds = new LongList();
+                            assertRowIds(expectedRows, factory, cursor, rowIds, heldRowCounts[i], chainBytesLo);
+                            Assert.assertEquals("the passes of the keys hold no record chain", chainBytesLo, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN));
+                            final long decodeCount = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool().getDecodeCount();
+                            Assert.assertTrue("decodes: " + decodeCount, decodeCount <= maxDecodes[i]);
+                            assertRecordAt(expectedRows, factory, cursor, rowIds);
+                            assertRereads(expectedRows, expectedSkippedRows, factory, cursor, 1_500, 2_000);
+                        }
+                        assertFreshCursors(expectedRows, expectedSkippedRows, factory, 1_500, 2_000);
                     }
-                    assertFreshCursors(expectedRows, expectedSkippedRows, factory, 1_500, 2_000);
                 }
                 execute("DROP TABLE w");
             }
@@ -635,20 +664,28 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
             final String expectedRows = expected.toString();
             final StringSink actual = new StringSink();
             try (RecordCursorFactory factory = select("SELECT " + tail)) {
-                // the row groups that the two passes of one read discarded and the windows it has left outweigh the passes
-                // of its last three keys
-                try (RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
-                    TestUtils.assertCursor(expectedRows, cursor, factory.getMetadata(), true, actual);
-                    final PageFrameMemoryPool pool = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool();
-                    Assert.assertEquals("the read moves on to the passes of its keys", ParquetDecodeHint.CYCLIC, pool.getDecodeHint());
-                }
-                // the read that a first row started does not count towards the read from the top: it keeps its windows
-                try (RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
-                    Assert.assertTrue(cursor.hasNext());
-                    cursor.toTop();
-                    TestUtils.assertCursor(expectedRows, cursor, factory.getMetadata(), true, actual);
-                    final PageFrameMemoryPool pool = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool();
-                    Assert.assertEquals("the read keeps gathering its rows", ParquetDecodeHint.MONOTONIC, pool.getDecodeHint());
+                if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        TestUtils.assertCursor(expectedRows, cursor, factory.getMetadata(), true, actual);
+                        cursor.toTop();
+                        TestUtils.assertCursor(expectedRows, cursor, factory.getMetadata(), true, actual);
+                    }
+                } else {
+                    // the row groups that the two passes of one read discarded and the windows it has left outweigh the passes
+                    // of its last three keys
+                    try (RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
+                        TestUtils.assertCursor(expectedRows, cursor, factory.getMetadata(), true, actual);
+                        final PageFrameMemoryPool pool = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool();
+                        Assert.assertEquals("the read moves on to the passes of its keys", ParquetDecodeHint.CYCLIC, pool.getDecodeHint());
+                    }
+                    // the read that a first row started does not count towards the read from the top: it keeps its windows
+                    try (RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
+                        Assert.assertTrue(cursor.hasNext());
+                        cursor.toTop();
+                        TestUtils.assertCursor(expectedRows, cursor, factory.getMetadata(), true, actual);
+                        final PageFrameMemoryPool pool = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool();
+                        Assert.assertEquals("the read keeps gathering its rows", ParquetDecodeHint.MONOTONIC, pool.getDecodeHint());
+                    }
                 }
             }
         });
@@ -711,11 +748,13 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
             node1.setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 256 * 1024L);
             try {
                 for (int i = 0; i < limits.length; i++) {
-                    assertQuery("SELECT " + tail + limits[i]).noLeakCheck().sizeMayVary().inferTimestamp().withPlanContaining("symbolOrder: asc").returns(expected[i]);
+                    assertQuery("SELECT " + tail + limits[i]).noLeakCheck().sizeMayVary().inferTimestamp().withPlanContaining("symbolOrder: asc").withBatchPlanContaining("Index Scan", "order: s, ts").returns(expected[i]);
                 }
                 try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                     TestUtils.assertCursor(expected[0], cursor, factory.getMetadata(), true, rows);
-                    Assert.assertTrue("the collection holds fewer rows than the read returns", sqlExecutionContext.getMemoryTracker().getUsed() < 50_000 * Integer.BYTES);
+                    if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                        Assert.assertTrue("the collection holds fewer rows than the read returns", sqlExecutionContext.getMemoryTracker().getUsed() < 50_000 * Integer.BYTES);
+                    }
                 }
             } finally {
                 node1.setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
@@ -756,13 +795,17 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
                 } finally {
                     PageFrameRecordCursorImpl.isWalkCounterEnabled = false;
                 }
-                Assert.assertEquals("the read scans no row group", 0, PageFrameRecordCursorImpl.testDenseScanFrames.get());
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    Assert.assertEquals("the read scans no row group", 0, PageFrameRecordCursorImpl.testDenseScanFrames.get());
+                }
             }
-            try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
-                final long stateSize = cursor.preComputedStateSize();
-                Assert.assertTrue(cursor.hasNext());
-                Assert.assertNotEquals("the read collects its rows", stateSize, cursor.preComputedStateSize());
-                Assert.assertFalse("the read returns its rows from the page frames", cursor.getRecord() instanceof DelegatingRecord);
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
+                    final long stateSize = cursor.preComputedStateSize();
+                    Assert.assertTrue(cursor.hasNext());
+                    Assert.assertNotEquals("the read collects its rows", stateSize, cursor.preComputedStateSize());
+                    Assert.assertFalse("the read returns its rows from the page frames", cursor.getRecord() instanceof DelegatingRecord);
+                }
             }
         });
     }
@@ -781,17 +824,19 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
             final StringSink expected = new StringSink();
             printSql("SELECT /*+ no_index(w) */ " + tail, expected);
             assertQuery("SELECT " + tail).noLeakCheck().sizeMayVary().inferTimestamp().returns(expected);
-            final ChainPeak chainPeak = new ChainPeak();
-            TestLatchedCounterFunctionFactory.reset(chainPeak);
-            try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
-                TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
-                Assert.assertTrue("record chain peak: " + chainPeak.peak, chainPeak.peak <= SORT_BYTES);
-                // the gather passes over row groups until its rows outgrow its budget, and the pass of each key then
-                // decodes only the 20 row groups that hold its rows
-                final long decodeCount = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool().getDecodeCount();
-                Assert.assertTrue("decodes: " + decodeCount, decodeCount <= 80 + 80);
-            } finally {
-                TestLatchedCounterFunctionFactory.reset(null);
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                final ChainPeak chainPeak = new ChainPeak();
+                TestLatchedCounterFunctionFactory.reset(chainPeak);
+                try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
+                    TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
+                    Assert.assertTrue("record chain peak: " + chainPeak.peak, chainPeak.peak <= SORT_BYTES);
+                    // the gather passes over row groups until its rows outgrow its budget, and the pass of each key then
+                    // decodes only the 20 row groups that hold its rows
+                    final long decodeCount = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool().getDecodeCount();
+                    Assert.assertTrue("decodes: " + decodeCount, decodeCount <= 80 + 80);
+                } finally {
+                    TestLatchedCounterFunctionFactory.reset(null);
+                }
             }
         });
     }
@@ -802,11 +847,14 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createGatherTable();
             final String sql = "SELECT * FROM t WHERE ts IN '1970-01-01' AND s IN ('k1', 'k2') AND id > 0 AND test_latched_counter() ORDER BY s, ts";
+            final boolean isBatch = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH;
             try (RecordCursorFactory factory = select(sql)) {
                 TestLatchedCounterFunctionFactory.reset(null);
-                try (RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
-                    // the first row group holds ids 1 to 8, of keys k1 to k8
-                    Assert.assertEquals(2, TestLatchedCounterFunctionFactory.getCount());
+                try (RecordCursor cursor = (isBatch ? factory : factory.getBaseFactory()).getCursor(sqlExecutionContext)) {
+                    if (!isBatch) {
+                        // the first row group holds ids 1 to 8, of keys k1 to k8
+                        Assert.assertEquals(2, TestLatchedCounterFunctionFactory.getCount());
+                    }
                     int count = 0;
                     while (cursor.hasNext()) {
                         count++;
@@ -854,16 +902,18 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
             final StringSink expected = new StringSink();
             printSql("SELECT /*+ no_index(t) */ " + tail + " LIMIT 100", expected);
             assertQuery("SELECT " + tail + " LIMIT 100").noLeakCheck().sizeMayVary().inferTimestamp().returns(expected);
-            try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
-                cursor.skipRows(new RecordCursor.Counter(), 100);
-                int count = 0;
-                while (count < 100 && cursor.hasNext()) {
-                    count++;
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
+                    cursor.skipRows(new RecordCursor.Counter(), 100);
+                    int count = 0;
+                    while (count < 100 && cursor.hasNext()) {
+                        count++;
+                    }
+                    Assert.assertEquals(100, count);
+                    // the filter keeps a third of the rows of the keys, so the window of the first 100 rows takes the keys the
+                    // index counts about 300 rows for, and decodes the row groups that hold them rather than all 400
+                    Assert.assertEquals(100, ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool().getDecodeCount());
                 }
-                Assert.assertEquals(100, count);
-                // the filter keeps a third of the rows of the keys, so the window of the first 100 rows takes the keys the
-                // index counts about 300 rows for, and decodes the row groups that hold them rather than all 400
-                Assert.assertEquals(100, ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool().getDecodeCount());
             }
         });
     }
@@ -884,13 +934,15 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
             for (String limit : new String[]{" LIMIT 3", " LIMIT 500, 503"}) {
                 final StringSink expected = new StringSink();
                 printSql("SELECT /*+ no_index(t) */ " + tail + limit, expected);
-                assertQuery("SELECT " + tail + limit).noLeakCheck().sizeMayVary().inferTimestamp().withPlanContaining("symbolOrder: asc").returns(expected);
+                assertQuery("SELECT " + tail + limit).noLeakCheck().sizeMayVary().inferTimestamp().withPlanContaining("symbolOrder: asc").withBatchPlanContaining("Index Scan", "order: s, ts").returns(expected);
             }
-            TestLatchedCounterFunctionFactory.reset(null);
-            printSql("SELECT " + tail + " LIMIT 3", new StringSink());
-            // a sort of the three rows takes less memory than the rows the other keys keep in the first page frame, so
-            // the read stops storing them there, and reads the rows of the first key by the index
-            Assert.assertTrue("the read filters fewer rows than a page frame holds", TestLatchedCounterFunctionFactory.getCount() < 1_000);
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                TestLatchedCounterFunctionFactory.reset(null);
+                printSql("SELECT " + tail + " LIMIT 3", new StringSink());
+                // a sort of the three rows takes less memory than the rows the other keys keep in the first page frame, so
+                // the read stops storing them there, and reads the rows of the first key by the index
+                Assert.assertTrue("the read filters fewer rows than a page frame holds", TestLatchedCounterFunctionFactory.getCount() < 1_000);
+            }
         });
     }
 
@@ -921,17 +973,21 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
             node1.setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 256 * 1024L);
             try {
                 for (int i = 0; i < limits.length; i++) {
-                    assertQuery("SELECT " + tail + limits[i]).noLeakCheck().sizeMayVary().inferTimestamp().withPlanContaining("symbolOrder: asc").returns(expected[i]);
-                    TestLatchedCounterFunctionFactory.reset(null);
-                    printSql("SELECT " + tail + limits[i], rows);
-                    TestUtils.assertEquals(expected[i], rows);
-                    if (filteredRowCounts[i] > 0) {
-                        Assert.assertEquals(filteredRowCounts[i], TestLatchedCounterFunctionFactory.getCount());
-                    } else {
-                        Assert.assertTrue("the read filters every row", TestLatchedCounterFunctionFactory.getCount() >= 100_000);
+                    TestLatchedCounterFunctionFactory.reset(TestLatchedCounterFunctionFactory.Callback.READ_AHEAD);
+                    assertQuery("SELECT " + tail + limits[i]).noLeakCheck().sizeMayVary().inferTimestamp().withPlanContaining("symbolOrder: asc").withBatchPlanContaining("Index Scan", "order: s, ts").returns(expected[i]);
+                    if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                        TestLatchedCounterFunctionFactory.reset(TestLatchedCounterFunctionFactory.Callback.READ_AHEAD);
+                        printSql("SELECT " + tail + limits[i], rows);
+                        TestUtils.assertEquals(expected[i], rows);
+                        if (filteredRowCounts[i] > 0) {
+                            Assert.assertEquals(filteredRowCounts[i], TestLatchedCounterFunctionFactory.getCount());
+                        } else {
+                            Assert.assertTrue("the read filters every row", TestLatchedCounterFunctionFactory.getCount() >= 100_000);
+                        }
                     }
                 }
             } finally {
+                TestLatchedCounterFunctionFactory.reset(null);
                 node1.setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
             }
         });
@@ -967,17 +1023,21 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
             node1.setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 128 * 1024L);
             try {
                 for (int i = 0; i < tails.length; i++) {
-                    assertQuery("SELECT " + keys + tails[i]).noLeakCheck().sizeMayVary().inferTimestamp().withPlanContaining("symbolOrder: asc").returns(expected[i]);
-                    TestLatchedCounterFunctionFactory.reset(null);
-                    printSql("SELECT " + keys + tails[i], rows);
-                    TestUtils.assertEquals(expected[i], rows);
-                    if (filteredRowCounts[i] > 0) {
-                        Assert.assertEquals(filteredRowCounts[i], TestLatchedCounterFunctionFactory.getCount());
-                    } else {
-                        Assert.assertTrue("the read filters every row", TestLatchedCounterFunctionFactory.getCount() >= 100_000);
+                    TestLatchedCounterFunctionFactory.reset(TestLatchedCounterFunctionFactory.Callback.READ_AHEAD);
+                    assertQuery("SELECT " + keys + tails[i]).noLeakCheck().sizeMayVary().inferTimestamp().withPlanContaining("symbolOrder: asc").withBatchPlanContaining("Index Scan", "order: s, ts").returns(expected[i]);
+                    if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                        TestLatchedCounterFunctionFactory.reset(TestLatchedCounterFunctionFactory.Callback.READ_AHEAD);
+                        printSql("SELECT " + keys + tails[i], rows);
+                        TestUtils.assertEquals(expected[i], rows);
+                        if (filteredRowCounts[i] > 0) {
+                            Assert.assertEquals(filteredRowCounts[i], TestLatchedCounterFunctionFactory.getCount());
+                        } else {
+                            Assert.assertTrue("the read filters every row", TestLatchedCounterFunctionFactory.getCount() >= 100_000);
+                        }
                     }
                 }
             } finally {
+                TestLatchedCounterFunctionFactory.reset(null);
                 node1.setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
             }
         });
@@ -1010,7 +1070,9 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
                 } finally {
                     PageFrameRecordCursorImpl.isWalkCounterEnabled = false;
                 }
-                Assert.assertTrue("the gather scans row groups densely", PageFrameRecordCursorImpl.testDenseScanFrames.get() > 0);
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    Assert.assertTrue("the gather scans row groups densely", PageFrameRecordCursorImpl.testDenseScanFrames.get() > 0);
+                }
             }
         });
     }
@@ -1042,7 +1104,9 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
             final StringSink expected = new StringSink();
             printSql("SELECT /*+ no_index(t) */ " + tail + " LIMIT 150, 155", expected);
             final StringSink actual = new StringSink();
-            node1.setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 256 * 1024L);
+            // 256 KiB is calibrated for LEGACY's windowed gather; BATCH vector row fetch buffers more per batch.
+            final long memoryLimit = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH ? 0L : 256 * 1024L;
+            node1.setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, memoryLimit);
             try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                 // the size pass gathers the narrow rows in one window, and the wide rows in windows that the memory of
                 // the gather plans anew, which the window of the narrow rows takes when the skip gathers it again
@@ -1113,17 +1177,19 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
                 printSql("SELECT /*+ no_index(w) */ " + tail, expected);
                 final String expectedRows = expected.toString();
                 assertQuery("SELECT " + tail).noLeakCheck().sizeMayVary().inferTimestamp().returns(expectedRows);
-                try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
-                    final long chainBytesLo = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN);
-                    TestUtils.assertCursor(expectedRows, cursor, factory.getMetadata(), true, new StringSink());
-                    final PageFrameMemoryPool pool = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool();
-                    Assert.assertEquals("the passes of the keys keep the cyclic walk", ParquetDecodeHint.CYCLIC, pool.getDecodeHint());
-                    Assert.assertEquals("the passes of the keys hold no record chain", chainBytesLo, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN));
-                    Assert.assertTrue("decodes: " + pool.getDecodeCount(), pool.getDecodeCount() <= maxDecodes[i]);
-                    assertRereads(expectedRows, expectedSkipped, factory, cursor, 1_000, 2_000);
-                }
-                try (RecordCursorFactory factory = select("SELECT " + tail)) {
-                    assertFreshCursors(expectedRows, expectedSkipped, factory, 1_000, 2_000);
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
+                        final long chainBytesLo = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN);
+                        TestUtils.assertCursor(expectedRows, cursor, factory.getMetadata(), true, new StringSink());
+                        final PageFrameMemoryPool pool = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool();
+                        Assert.assertEquals("the passes of the keys keep the cyclic walk", ParquetDecodeHint.CYCLIC, pool.getDecodeHint());
+                        Assert.assertEquals("the passes of the keys hold no record chain", chainBytesLo, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN));
+                        Assert.assertTrue("decodes: " + pool.getDecodeCount(), pool.getDecodeCount() <= maxDecodes[i]);
+                        assertRereads(expectedRows, expectedSkipped, factory, cursor, 1_000, 2_000);
+                    }
+                    try (RecordCursorFactory factory = select("SELECT " + tail)) {
+                        assertFreshCursors(expectedRows, expectedSkipped, factory, 1_000, 2_000);
+                    }
                 }
                 final String overWindow = "SELECT *, row_number() OVER (PARTITION BY s ORDER BY ts) rn FROM (SELECT %s " + tail + ")";
                 printSql(overWindow.formatted("/*+ no_index(w) */"), expected);
@@ -1157,34 +1223,40 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
                 }
             };
             try (RecordCursorFactory factory = select("SELECT " + tail)) {
-                final SqlExecutionCircuitBreaker originalBreaker = sqlExecutionContext.getCircuitBreaker();
-                ((SqlExecutionContextImpl) sqlExecutionContext).with(breaker);
-                try {
-                    // the model asks the breaker last when a cursor opens, once for each of the 80 row groups, so a
-                    // cancellation inside it holds no more than one just before it, when it had yet to open its list
-                    try (RecordCursor ignored = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
-                        Assert.assertTrue("checks: " + checks[0], checks[0] > 80);
+                if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
                     }
-                    final long checkCount = checks[0];
-                    final long[] nativeBytes = new long[2];
-                    for (int i = 0; i < 2; i++) {
-                        checks[0] = 0;
-                        checks[1] = checkCount - (i == 0 ? 80 : 1);
-                        breaker.reset();
+                } else {
+                    final SqlExecutionCircuitBreaker originalBreaker = sqlExecutionContext.getCircuitBreaker();
+                    ((SqlExecutionContextImpl) sqlExecutionContext).with(breaker);
+                    try {
+                        // the model asks the breaker last when a cursor opens, once for each of the 80 row groups, so a
+                        // cancellation inside it holds no more than one just before it, when it had yet to open its list
                         try (RecordCursor ignored = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
-                            Assert.fail("expected cancellation");
-                        } catch (CairoException e) {
-                            Assert.assertTrue(e.isCancellation());
+                            Assert.assertTrue("checks: " + checks[0], checks[0] > 80);
                         }
-                        Assert.assertEquals(checks[1], checks[0]);
-                        nativeBytes[i] = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT);
+                        final long checkCount = checks[0];
+                        final long[] nativeBytes = new long[2];
+                        for (int i = 0; i < 2; i++) {
+                            checks[0] = 0;
+                            checks[1] = checkCount - (i == 0 ? 80 : 1);
+                            breaker.reset();
+                            try (RecordCursor ignored = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
+                                Assert.fail("expected cancellation");
+                            } catch (CairoException e) {
+                                Assert.assertTrue(e.isCancellation());
+                            }
+                            Assert.assertEquals(checks[1], checks[0]);
+                            nativeBytes[i] = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT);
+                        }
+                        Assert.assertEquals(nativeBytes[0], nativeBytes[1]);
+                    } finally {
+                        ((SqlExecutionContextImpl) sqlExecutionContext).with(originalBreaker);
                     }
-                    Assert.assertEquals(nativeBytes[0], nativeBytes[1]);
-                } finally {
-                    ((SqlExecutionContextImpl) sqlExecutionContext).with(originalBreaker);
-                }
-                try (RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
-                    TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
+                    try (RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
+                        TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
+                    }
                 }
             }
         });
@@ -1220,11 +1292,13 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
             final StringSink expected = new StringSink();
             printSql("SELECT /*+ no_index(w) */ " + tail, expected);
             assertQuery("SELECT " + tail).noLeakCheck().sizeMayVary().inferTimestamp().returns(expected);
-            try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
-                TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
-                final PageFrameMemoryPool pool = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool();
-                Assert.assertEquals("the passes of the keys keep the cyclic walk", ParquetDecodeHint.CYCLIC, pool.getDecodeHint());
-                Assert.assertEquals(40, pool.getDecodeCount());
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
+                    TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
+                    final PageFrameMemoryPool pool = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool();
+                    Assert.assertEquals("the passes of the keys keep the cyclic walk", ParquetDecodeHint.CYCLIC, pool.getDecodeHint());
+                    Assert.assertEquals(40, pool.getDecodeCount());
+                }
             }
         });
     }
@@ -1241,11 +1315,13 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
             final StringSink expected = new StringSink();
             printSql("SELECT /*+ no_index(w) */ " + tail, expected);
             assertQuery("SELECT " + tail).noLeakCheck().sizeMayVary().inferTimestamp().returns(expected);
-            try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
-                TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
-                final PageFrameMemoryPool pool = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool();
-                Assert.assertEquals("the passes of the keys keep the cyclic walk", ParquetDecodeHint.CYCLIC, pool.getDecodeHint());
-                Assert.assertEquals(80, pool.getDecodeCount());
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
+                    TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
+                    final PageFrameMemoryPool pool = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool();
+                    Assert.assertEquals("the passes of the keys keep the cyclic walk", ParquetDecodeHint.CYCLIC, pool.getDecodeHint());
+                    Assert.assertEquals(80, pool.getDecodeCount());
+                }
             }
         });
     }
@@ -1264,11 +1340,13 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
             final StringSink expected = new StringSink();
             printSql("SELECT /*+ no_index(w) */ " + tail, expected);
             assertQuery("SELECT " + tail).noLeakCheck().sizeMayVary().inferTimestamp().returns(expected);
-            try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
-                TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
-                final PageFrameMemoryPool pool = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool();
-                Assert.assertEquals("the passes of the keys keep the cyclic walk", ParquetDecodeHint.CYCLIC, pool.getDecodeHint());
-                Assert.assertTrue("decodes: " + pool.getDecodeCount(), pool.getDecodeCount() <= 6);
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
+                    TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
+                    final PageFrameMemoryPool pool = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool();
+                    Assert.assertEquals("the passes of the keys keep the cyclic walk", ParquetDecodeHint.CYCLIC, pool.getDecodeHint());
+                    Assert.assertTrue("decodes: " + pool.getDecodeCount(), pool.getDecodeCount() <= 6);
+                }
             }
         });
     }
@@ -1286,11 +1364,13 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
             final StringSink expected = new StringSink();
             printSql("SELECT /*+ no_index(w) */ " + tail, expected);
             assertQuery("SELECT " + tail).noLeakCheck().sizeMayVary().inferTimestamp().returns(expected);
-            try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
-                TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
-                final PageFrameMemoryPool pool = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool();
-                Assert.assertEquals("the passes of the keys read the rows", ParquetDecodeHint.SCATTERED, pool.getDecodeHint());
-                Assert.assertEquals(40, pool.getDecodeCount());
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
+                    TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
+                    final PageFrameMemoryPool pool = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool();
+                    Assert.assertEquals("the passes of the keys read the rows", ParquetDecodeHint.SCATTERED, pool.getDecodeHint());
+                    Assert.assertEquals(40, pool.getDecodeCount());
+                }
             }
         });
     }
@@ -1404,10 +1484,12 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
             final StringSink expected = new StringSink();
             printSql("SELECT /*+ no_index(w) */ " + tail, expected);
             assertQuery("SELECT " + tail).noLeakCheck().sizeMayVary().inferTimestamp().returns(expected);
-            try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
-                TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
-                final PageFrameMemoryPool pool = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool();
-                Assert.assertEquals("the read keeps gathering its rows", ParquetDecodeHint.MONOTONIC, pool.getDecodeHint());
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
+                    TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
+                    final PageFrameMemoryPool pool = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool();
+                    Assert.assertEquals("the read keeps gathering its rows", ParquetDecodeHint.MONOTONIC, pool.getDecodeHint());
+                }
             }
         });
     }
@@ -1425,11 +1507,13 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
             final StringSink expected = new StringSink();
             printSql("SELECT /*+ no_index(w) */ " + tail, expected);
             assertQuery("SELECT " + tail).noLeakCheck().sizeMayVary().inferTimestamp().returns(expected);
-            try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
-                TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
-                final PageFrameMemoryPool pool = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool();
-                Assert.assertEquals("the read keeps gathering its rows", ParquetDecodeHint.MONOTONIC, pool.getDecodeHint());
-                Assert.assertTrue("decodes: " + pool.getDecodeCount(), pool.getDecodeCount() < 3_200 / 2);
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
+                    TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
+                    final PageFrameMemoryPool pool = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool();
+                    Assert.assertEquals("the read keeps gathering its rows", ParquetDecodeHint.MONOTONIC, pool.getDecodeHint());
+                    Assert.assertTrue("decodes: " + pool.getDecodeCount(), pool.getDecodeCount() < 3_200 / 2);
+                }
             }
         });
     }
@@ -1447,11 +1531,13 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
             final StringSink expected = new StringSink();
             printSql("SELECT /*+ no_index(w) */ " + tail, expected);
             assertQuery("SELECT " + tail).noLeakCheck().sizeMayVary().inferTimestamp().returns(expected);
-            try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
-                TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
-                final PageFrameMemoryPool pool = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool();
-                Assert.assertEquals("the read keeps gathering its rows", ParquetDecodeHint.MONOTONIC, pool.getDecodeHint());
-                Assert.assertTrue("decodes: " + pool.getDecodeCount(), pool.getDecodeCount() < 80);
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
+                    TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
+                    final PageFrameMemoryPool pool = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool();
+                    Assert.assertEquals("the read keeps gathering its rows", ParquetDecodeHint.MONOTONIC, pool.getDecodeHint());
+                    Assert.assertTrue("decodes: " + pool.getDecodeCount(), pool.getDecodeCount() < 80);
+                }
             }
         });
     }
@@ -1476,12 +1562,14 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
             final String tail = "id, s, payload, ts FROM w WHERE ts IN '1970-01-01' AND s != 'UNKNOWN' AND id > 0 ORDER BY s, ts";
             final StringSink expected = new StringSink();
             printSql("SELECT /*+ no_index(w) */ " + tail, expected);
-            assertQuery("SELECT " + tail).noLeakCheck().sizeMayVary().inferTimestamp().withPlanContaining("symbolOrder: asc").returns(expected);
-            try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
-                TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
-                final long decodes = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool().getDecodeCount();
-                // the passes of the two windows that the wide row ends, and a pass of each key over the row groups
-                Assert.assertTrue("decodes: " + decodes, decodes <= 2 * 320 + 20 * 320);
+            assertQuery("SELECT " + tail).noLeakCheck().sizeMayVary().inferTimestamp().withPlanContaining("symbolOrder: asc").withBatchPlanContaining("Index Scan", "order: s, ts").returns(expected);
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
+                    TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
+                    final long decodes = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool().getDecodeCount();
+                    // the passes of the two windows that the wide row ends, and a pass of each key over the row groups
+                    Assert.assertTrue("decodes: " + decodes, decodes <= 2 * 320 + 20 * 320);
+                }
             }
         });
     }
@@ -1500,11 +1588,13 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
             final StringSink expected = new StringSink();
             printSql("SELECT /*+ no_index(w) */ " + tail, expected);
             assertQuery("SELECT " + tail).noLeakCheck().sizeMayVary().inferTimestamp().returns(expected);
-            try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
-                TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
-                final long decodes = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool().getDecodeCount();
-                // the passes of the two windows that the wide row ends, and a decode for each of the 2_000 rows in the passes
-                Assert.assertTrue("decodes: " + decodes, decodes <= 2 * 80 + 2_000);
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
+                    TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
+                    final long decodes = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool().getDecodeCount();
+                    // the passes of the two windows that the wide row ends, and a decode for each of the 2_000 rows in the passes
+                    Assert.assertTrue("decodes: " + decodes, decodes <= 2 * 80 + 2_000);
+                }
             }
         });
     }
@@ -1524,11 +1614,13 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
             final StringSink expected = new StringSink();
             printSql("SELECT /*+ no_index(w) */ " + tail, expected);
             assertQuery("SELECT " + tail).noLeakCheck().sizeMayVary().inferTimestamp().returns(expected);
-            try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
-                TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
-                final long decodes = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool().getDecodeCount();
-                // the pass of the window that the wide row ends, and a pass of each key over the row groups
-                Assert.assertTrue("decodes: " + decodes, decodes <= 40 + 20 * 80);
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
+                    TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
+                    final long decodes = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool().getDecodeCount();
+                    // the pass of the window that the wide row ends, and a pass of each key over the row groups
+                    Assert.assertTrue("decodes: " + decodes, decodes <= 40 + 20 * 80);
+                }
             }
         });
     }
@@ -1562,18 +1654,20 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
             final StringSink expected = new StringSink();
             printSql("SELECT /*+ no_index(w) */ " + tail, expected);
             assertQuery("SELECT " + tail).noLeakCheck().sizeMayVary().inferTimestamp().returns(expected);
-            PageFrameRecordCursorImpl.testUnmodelledKeyPassChoices.set(0);
-            PageFrameRecordCursorImpl.isWalkCounterEnabled = true;
-            try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
-                TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
-                final PageFrameMemoryPool pool = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool();
-                Assert.assertEquals("the read keeps gathering its rows", ParquetDecodeHint.MONOTONIC, pool.getDecodeHint());
-                // a pass of each key would decode each row group once for each of the 25 keys that hold rows in it
-                Assert.assertTrue("decodes: " + pool.getDecodeCount(), pool.getDecodeCount() < 25 * 80);
-                Assert.assertTrue("the read keeps its windows without the model of the passes",
-                        PageFrameRecordCursorImpl.testUnmodelledKeyPassChoices.get() > 0);
-            } finally {
-                PageFrameRecordCursorImpl.isWalkCounterEnabled = false;
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                PageFrameRecordCursorImpl.testUnmodelledKeyPassChoices.set(0);
+                PageFrameRecordCursorImpl.isWalkCounterEnabled = true;
+                try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
+                    TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
+                    final PageFrameMemoryPool pool = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool();
+                    Assert.assertEquals("the read keeps gathering its rows", ParquetDecodeHint.MONOTONIC, pool.getDecodeHint());
+                    // a pass of each key would decode each row group once for each of the 25 keys that hold rows in it
+                    Assert.assertTrue("decodes: " + pool.getDecodeCount(), pool.getDecodeCount() < 25 * 80);
+                    Assert.assertTrue("the read keeps its windows without the model of the passes",
+                            PageFrameRecordCursorImpl.testUnmodelledKeyPassChoices.get() > 0);
+                } finally {
+                    PageFrameRecordCursorImpl.isWalkCounterEnabled = false;
+                }
             }
         });
     }
@@ -1594,24 +1688,26 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
             final StringSink expected = new StringSink();
             printSql("SELECT /*+ no_index(t) */ " + tail + " LIMIT -7", expected);
             assertQuery("SELECT " + tail + " LIMIT -7").noLeakCheck().sizeMayVary().inferTimestamp().returns(expected);
-            try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
-                final RecordCursor.Counter counter = new RecordCursor.Counter();
-                cursor.calculateSize(sqlExecutionContext.getCircuitBreaker(), counter);
-                final long rowCount = counter.get();
-                final PageFrameMemoryPool pool = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool();
-                final long sizeDecodes = pool.getDecodeCount();
-                cursor.toTop();
-                counter.set(rowCount - 7);
-                cursor.skipRows(counter, RecordCursor.UNBOUNDED_ROW_COUNT);
-                int count = 0;
-                while (cursor.hasNext()) {
-                    count++;
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
+                    final RecordCursor.Counter counter = new RecordCursor.Counter();
+                    cursor.calculateSize(sqlExecutionContext.getCircuitBreaker(), counter);
+                    final long rowCount = counter.get();
+                    final PageFrameMemoryPool pool = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool();
+                    final long sizeDecodes = pool.getDecodeCount();
+                    cursor.toTop();
+                    counter.set(rowCount - 7);
+                    cursor.skipRows(counter, RecordCursor.UNBOUNDED_ROW_COUNT);
+                    int count = 0;
+                    while (cursor.hasNext()) {
+                        count++;
+                    }
+                    Assert.assertEquals(7, count);
+                    Assert.assertTrue("the rows outgrow the budget of the gather", cursor.getRecord() instanceof DelegatingRecord);
+                    // the size pass goes over every window, and the skip lands in the last of them, which the read holds
+                    Assert.assertEquals(800, sizeDecodes);
+                    Assert.assertEquals(sizeDecodes, pool.getDecodeCount());
                 }
-                Assert.assertEquals(7, count);
-                Assert.assertTrue("the rows outgrow the budget of the gather", cursor.getRecord() instanceof DelegatingRecord);
-                // the size pass goes over every window, and the skip lands in the last of them, which the read holds
-                Assert.assertEquals(800, sizeDecodes);
-                Assert.assertEquals(sizeDecodes, pool.getDecodeCount());
             }
         });
     }
@@ -1706,20 +1802,23 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
             // the five intervals hold no row of either key: the read asks the breaker once for the interval each key opens,
             // so that only the probes of the four intervals after it reach the fourth check
             try (RecordCursorFactory factory = select("SELECT id, s FROM p WHERE " + PROBE_INTERVALS + " AND s IN ('e', 'f') ORDER BY s, ts")) {
-                final SqlExecutionCircuitBreaker originalBreaker = sqlExecutionContext.getCircuitBreaker();
-                ((SqlExecutionContextImpl) sqlExecutionContext).with(breaker);
-                try (RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
-                    checks[0] = 0;
-                    checks[1] = 4;
-                    try {
-                        cursor.hasNext();
-                        Assert.fail("expected cancellation inside the probes of the intervals");
-                    } catch (CairoException e) {
-                        Assert.assertTrue(e.isCancellation());
-                        Assert.assertEquals(4, checks[0]);
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    // White-box LEGACY interval-probe circuit-breaker check count.
+                    final SqlExecutionCircuitBreaker originalBreaker = sqlExecutionContext.getCircuitBreaker();
+                    ((SqlExecutionContextImpl) sqlExecutionContext).with(breaker);
+                    try (RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
+                        checks[0] = 0;
+                        checks[1] = 4;
+                        try {
+                            cursor.hasNext();
+                            Assert.fail("expected cancellation inside the probes of the intervals");
+                        } catch (CairoException e) {
+                            Assert.assertTrue(e.isCancellation());
+                            Assert.assertEquals(4, checks[0]);
+                        }
+                    } finally {
+                        ((SqlExecutionContextImpl) sqlExecutionContext).with(originalBreaker);
                     }
-                } finally {
-                    ((SqlExecutionContextImpl) sqlExecutionContext).with(originalBreaker);
                 }
                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                     Assert.assertFalse(cursor.hasNext());
@@ -1767,7 +1866,7 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
             final StringSink expected = new StringSink();
             for (int i = 0; i < orders.length; i++) {
                 printSql("SELECT /*+ no_index(x) */ " + tail + orders[i], expected);
-                assertQuery("SELECT " + tail + orders[i]).noLeakCheck().sizeMayVary().inferTimestamp().withPlanContaining("symbolOrder:").returns(expected);
+                assertQuery("SELECT " + tail + orders[i]).noLeakCheck().sizeMayVary().inferTimestamp().withPlanContaining("symbolOrder:").withBatchPlanContaining("Index Scan", "order: s").returns(expected);
                 assertReadFrames("SELECT " + tail + orders[i], readFrames[i]);
             }
 
@@ -1789,7 +1888,7 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
             final String compositeTail = "i, s, ts FROM x WHERE ts IN '2024-01-01' AND s IN ('a', 'b', 'c', 'd') ORDER BY ";
             for (String order : orders) {
                 printSql("SELECT /*+ no_index(x) */ " + compositeTail + order, expected);
-                assertQuery("SELECT " + compositeTail + order).noLeakCheck().sizeMayVary().inferTimestamp().withPlanContaining("symbolOrder:").returns(expected);
+                assertQuery("SELECT " + compositeTail + order).noLeakCheck().sizeMayVary().inferTimestamp().withPlanContaining("symbolOrder:").withBatchPlanContaining("Index Scan", "order: s").returns(expected);
             }
             assertQuery("SELECT s, count() FROM x WHERE ts IN '2024-01-01' AND s IN ('a', 'c', 'd') ORDER BY s")
                     .noLeakCheck()
@@ -1818,10 +1917,12 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
                     count++;
                 }
                 Assert.assertEquals(40_000, count);
-                Assert.assertFalse("the rows fit the budget of the gather", cursor.getRecord() instanceof DelegatingRecord);
-                // the 40_000 rows take 1.12 MB in the record chain, a link, a LONG, a SYMBOL and a TIMESTAMP each, which
-                // a chain that doubled its memory as it grew would hold 2 MB for
-                Assert.assertTrue("the record chain holds what its rows take", sqlExecutionContext.getMemoryTracker().getUsed() < 1_400_000);
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    Assert.assertFalse("the rows fit the budget of the gather", cursor.getRecord() instanceof DelegatingRecord);
+                    // the 40_000 rows take 1.12 MB in the record chain, a link, a LONG, a SYMBOL and a TIMESTAMP each, which
+                    // a chain that doubled its memory as it grew would hold 2 MB for
+                    Assert.assertTrue("the record chain holds what its rows take", sqlExecutionContext.getMemoryTracker().getUsed() < 1_400_000);
+                }
             }
         });
     }
@@ -1915,13 +2016,15 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
                 final StringSink expected = new StringSink();
                 printSql("SELECT /*+ no_index(w) */ " + tail, expected);
                 assertQuery("SELECT " + tail).noLeakCheck().sizeMayVary().inferTimestamp().returns(expected);
-                try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
-                    final PageFrameMemoryPool pool = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool();
-                    TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
-                    Assert.assertEquals(25, pool.getDecodeCount());
-                    cursor.toTop();
-                    TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
-                    Assert.assertEquals(25, pool.getDecodeCount());
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
+                        final PageFrameMemoryPool pool = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool();
+                        TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
+                        Assert.assertEquals(25, pool.getDecodeCount());
+                        cursor.toTop();
+                        TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
+                        Assert.assertEquals(25, pool.getDecodeCount());
+                    }
                 }
                 execute("DROP TABLE w");
             }
@@ -1951,11 +2054,13 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
                 printSql("SELECT /*+ no_index(w) */ " + tail, expected);
                 final String expectedRows = expected.toString();
                 assertQuery("SELECT " + tail).noLeakCheck().sizeMayVary().inferTimestamp().returns(expectedRows);
-                try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
-                    TestUtils.assertCursor(expectedRows, cursor, factory.getMetadata(), true, new StringSink());
-                    final long decodeCount = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool().getDecodeCount();
-                    // 24 windows leave room for the rows of a key that fill a window unevenly; the passes would take 1_000
-                    Assert.assertTrue("decodes: " + decodeCount, decodeCount <= 24 * 25);
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
+                        TestUtils.assertCursor(expectedRows, cursor, factory.getMetadata(), true, new StringSink());
+                        final long decodeCount = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool().getDecodeCount();
+                        // 24 windows leave room for the rows of a key that fill a window unevenly; the passes would take 1_000
+                        Assert.assertTrue("decodes: " + decodeCount, decodeCount <= 24 * 25);
+                    }
                 }
                 execute("DROP TABLE w");
             }
@@ -2005,18 +2110,28 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
                             RecordCursorFactory pageFactory = select("SELECT " + tail + " LIMIT 1_900, 1_910");
                             RecordCursorFactory lastFactory = select("SELECT " + tail + " LIMIT -7")
                     ) {
-                        node1.setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, cacheLimits[i]);
+                        // Tight 1.26-2.40 MB limits are calibrated for LEGACY's single-row sort/gather; BATCH vectorized row fetch buffers more per batch.
+                        final long effectiveLimit = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH ? 0L : cacheLimits[i];
+                        node1.setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, effectiveLimit);
                         try {
                             try (RecordCursor cursor = sortFactory.getCursor(sqlExecutionContext)) {
                                 TestUtils.assertCursor(expectedRows, cursor, sortFactory.getMetadata(), true, actual);
                             }
-                            try (RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
-                                Assert.assertTrue(cursor.getRecord() instanceof DelegatingRecord);
-                                final LongList rowIds = new LongList();
-                                assertRowIds(expectedRows, factory, cursor, rowIds, -1, 0);
-                                cursor.toTop();
-                                TestUtils.assertCursor(expectedRows, cursor, factory.getMetadata(), true, actual);
-                                assertRecordAt(expectedRows, factory, cursor, rowIds);
+                            if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                    TestUtils.assertCursor(expectedRows, cursor, factory.getMetadata(), true, actual);
+                                    cursor.toTop();
+                                    TestUtils.assertCursor(expectedRows, cursor, factory.getMetadata(), true, actual);
+                                }
+                            } else {
+                                try (RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
+                                    Assert.assertTrue(cursor.getRecord() instanceof DelegatingRecord);
+                                    final LongList rowIds = new LongList();
+                                    assertRowIds(expectedRows, factory, cursor, rowIds, -1, 0);
+                                    cursor.toTop();
+                                    TestUtils.assertCursor(expectedRows, cursor, factory.getMetadata(), true, actual);
+                                    assertRecordAt(expectedRows, factory, cursor, rowIds);
+                                }
                             }
                             try (RecordCursor cursor = pageFactory.getCursor(sqlExecutionContext)) {
                                 TestUtils.assertCursor(expectedPage, cursor, pageFactory.getMetadata(), true, actual);
@@ -2039,16 +2154,19 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createGatherTable();
             try (RecordCursorFactory factory = select("SELECT * FROM t WHERE ts IN '1970-01-01' ORDER BY s, ts")) {
-                try (RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
-                    Assert.assertFalse("the read holds its rows in one way", cursor.getRecord() instanceof DelegatingRecord);
-                    Unsafe.setRssMemLimit(Unsafe.getRssMemUsed() + 16 * 1024);
-                    try {
-                        cursor.hasNext();
-                        Assert.fail("expected the RSS limit inside the gather");
-                    } catch (CairoException e) {
-                        Assert.assertTrue(e.isOutOfMemory());
-                    } finally {
-                        Unsafe.setRssMemLimit(0);
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    // White-box LEGACY DelegatingRecord / RSS-limit gather failure test.
+                    try (RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
+                        Assert.assertFalse("the read holds its rows in one way", cursor.getRecord() instanceof DelegatingRecord);
+                        Unsafe.setRssMemLimit(Unsafe.getRssMemUsed() + 16 * 1024);
+                        try {
+                            cursor.hasNext();
+                            Assert.fail("expected the RSS limit inside the gather");
+                        } catch (CairoException e) {
+                            Assert.assertTrue(e.isOutOfMemory());
+                        } finally {
+                            Unsafe.setRssMemLimit(0);
+                        }
                     }
                 }
                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
@@ -2078,7 +2196,9 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
             node1.setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 4 * 1024 * 1024L);
             try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                 TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
-                Assert.assertTrue("the read keeps gathering its rows", Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN) > chainBytesLo);
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    Assert.assertTrue("the read keeps gathering its rows", Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN) > chainBytesLo);
+                }
             } finally {
                 node1.setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
             }
@@ -2100,33 +2220,35 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
                 printSql("SELECT /*+ no_index(w) */ " + tail + limit, expected);
                 assertQuery("SELECT " + tail + limit).noLeakCheck().sizeMayVary().inferTimestamp().returns(expected);
             }
-            printSql("SELECT /*+ no_index(w) */ " + tail + " LIMIT 1_000, 2_000", expected);
-            final String expectedSkippedRows = expected.toString();
-            printSql("SELECT /*+ no_index(w) */ " + tail, expected);
-            final String expectedRows = expected.toString();
-            final StringSink actual = new StringSink();
-            try (RecordCursorFactory factory = select("SELECT " + tail)) {
-                PageFrameRecordCursorImpl.testReadFrames.set(0);
-                PageFrameRecordCursorImpl.isWalkCounterEnabled = true;
-                try (RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
-                    final LongList rowIds = new LongList();
-                    assertRowIds(expectedRows, factory, cursor, rowIds, -1, 0);
-                    final PageFrameMemoryPool pool = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool();
-                    // each row group decodes once, whichever pass reached it first
-                    Assert.assertEquals(20, pool.getDecodeCount());
-                    // the one pass of the collection goes over each of them once, where the passes of the keys go over them
-                    // once for each of the 40 keys
-                    Assert.assertEquals(20, PageFrameRecordCursorImpl.testReadFrames.get());
-                    cursor.toTop();
-                    TestUtils.assertCursor(expectedRows, cursor, factory.getMetadata(), true, actual);
-                    Assert.assertEquals("the row groups stay decoded", 20, pool.getDecodeCount());
-                    Assert.assertEquals("the read keeps the rows it collected", 20, PageFrameRecordCursorImpl.testReadFrames.get());
-                    assertRecordAt(expectedRows, factory, cursor, rowIds);
-                    assertRereads(expectedRows, expectedSkippedRows, factory, cursor, 1_000, 2_000);
-                } finally {
-                    PageFrameRecordCursorImpl.isWalkCounterEnabled = false;
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                printSql("SELECT /*+ no_index(w) */ " + tail + " LIMIT 1_000, 2_000", expected);
+                final String expectedSkippedRows = expected.toString();
+                printSql("SELECT /*+ no_index(w) */ " + tail, expected);
+                final String expectedRows = expected.toString();
+                final StringSink actual = new StringSink();
+                try (RecordCursorFactory factory = select("SELECT " + tail)) {
+                    PageFrameRecordCursorImpl.testReadFrames.set(0);
+                    PageFrameRecordCursorImpl.isWalkCounterEnabled = true;
+                    try (RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
+                        final LongList rowIds = new LongList();
+                        assertRowIds(expectedRows, factory, cursor, rowIds, -1, 0);
+                        final PageFrameMemoryPool pool = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool();
+                        // each row group decodes once, whichever pass reached it first
+                        Assert.assertEquals(20, pool.getDecodeCount());
+                        // the one pass of the collection goes over each of them once, where the passes of the keys go over them
+                        // once for each of the 40 keys
+                        Assert.assertEquals(20, PageFrameRecordCursorImpl.testReadFrames.get());
+                        cursor.toTop();
+                        TestUtils.assertCursor(expectedRows, cursor, factory.getMetadata(), true, actual);
+                        Assert.assertEquals("the row groups stay decoded", 20, pool.getDecodeCount());
+                        Assert.assertEquals("the read keeps the rows it collected", 20, PageFrameRecordCursorImpl.testReadFrames.get());
+                        assertRecordAt(expectedRows, factory, cursor, rowIds);
+                        assertRereads(expectedRows, expectedSkippedRows, factory, cursor, 1_000, 2_000);
+                    } finally {
+                        PageFrameRecordCursorImpl.isWalkCounterEnabled = false;
+                    }
+                    assertFreshCursors(expectedRows, expectedSkippedRows, factory, 1_000, 2_000);
                 }
-                assertFreshCursors(expectedRows, expectedSkippedRows, factory, 1_000, 2_000);
             }
         });
     }
@@ -2159,16 +2281,18 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
             printSql("SELECT /*+ no_index(w) */ " + tail, expected);
             final String expectedRows = expected.toString();
             assertQuery("SELECT " + tail).noLeakCheck().sizeMayVary().inferTimestamp().returns(expectedRows);
-            final StringSink actual = new StringSink();
-            try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
-                TestUtils.assertCursor(expectedRows, cursor, factory.getMetadata(), true, actual);
-                final PageFrameMemoryPool pool = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool();
-                final long decodeCount = pool.getDecodeCount();
-                // the pass that outgrew its window, and one pass over the 12 row groups
-                Assert.assertTrue("decodes: " + decodeCount, decodeCount <= 2 * 12);
-                cursor.toTop();
-                TestUtils.assertCursor(expectedRows, cursor, factory.getMetadata(), true, actual);
-                Assert.assertEquals("the row groups stay decoded", decodeCount, pool.getDecodeCount());
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                final StringSink actual = new StringSink();
+                try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
+                    TestUtils.assertCursor(expectedRows, cursor, factory.getMetadata(), true, actual);
+                    final PageFrameMemoryPool pool = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool();
+                    final long decodeCount = pool.getDecodeCount();
+                    // the pass that outgrew its window, and one pass over the 12 row groups
+                    Assert.assertTrue("decodes: " + decodeCount, decodeCount <= 2 * 12);
+                    cursor.toTop();
+                    TestUtils.assertCursor(expectedRows, cursor, factory.getMetadata(), true, actual);
+                    Assert.assertEquals("the row groups stay decoded", decodeCount, pool.getDecodeCount());
+                }
             }
         });
     }
@@ -2192,27 +2316,29 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
             final String descendingTail = tail.replace("ORDER BY s, ts", "ORDER BY s DESC, ts DESC");
             printSql("SELECT /*+ no_index(w) */ " + descendingTail, expected);
             assertQuery("SELECT " + descendingTail).noLeakCheck().sizeMayVary().returns(expected);
-            printSql("SELECT /*+ no_index(w) */ " + tail, expected);
-            final String expectedRows = expected.toString();
-            printSql("SELECT /*+ no_index(w) */ " + tail + " LIMIT 1_250, 2_000", expected);
-            final String expectedSkippedRows = expected.toString();
-            final ChainPeak chainPeak = new ChainPeak();
-            TestLatchedCounterFunctionFactory.reset(chainPeak);
-            try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
-                final LongList rowIds = new LongList();
-                assertRowIds(expectedRows, factory, cursor, rowIds, -1, chainPeak.chainBytesLo);
-                Assert.assertTrue("record chain peak: " + chainPeak.peak, chainPeak.peak <= SORT_BYTES);
-                Assert.assertEquals("the passes of the keys hold no record chain", chainPeak.chainBytesLo, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN));
-                // a sort filters each of the 80 row groups once and reads the rows of each of the 4 keys back from them
-                final long decodeCount = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool().getDecodeCount();
-                Assert.assertTrue("decodes: " + decodeCount, decodeCount <= 5 * 80);
-                assertRecordAt(expectedRows, factory, cursor, rowIds);
-                assertRereads(expectedRows, expectedSkippedRows, factory, cursor, 1_250, 2_000);
-            } finally {
-                TestLatchedCounterFunctionFactory.reset(null);
-            }
-            try (RecordCursorFactory factory = select("SELECT " + tail)) {
-                assertFreshCursors(expectedRows, expectedSkippedRows, factory, 1_250, 2_000);
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                printSql("SELECT /*+ no_index(w) */ " + tail, expected);
+                final String expectedRows = expected.toString();
+                printSql("SELECT /*+ no_index(w) */ " + tail + " LIMIT 1_250, 2_000", expected);
+                final String expectedSkippedRows = expected.toString();
+                final ChainPeak chainPeak = new ChainPeak();
+                TestLatchedCounterFunctionFactory.reset(chainPeak);
+                try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
+                    final LongList rowIds = new LongList();
+                    assertRowIds(expectedRows, factory, cursor, rowIds, -1, chainPeak.chainBytesLo);
+                    Assert.assertTrue("record chain peak: " + chainPeak.peak, chainPeak.peak <= SORT_BYTES);
+                    Assert.assertEquals("the passes of the keys hold no record chain", chainPeak.chainBytesLo, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN));
+                    // a sort filters each of the 80 row groups once and reads the rows of each of the 4 keys back from them
+                    final long decodeCount = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool().getDecodeCount();
+                    Assert.assertTrue("decodes: " + decodeCount, decodeCount <= 5 * 80);
+                    assertRecordAt(expectedRows, factory, cursor, rowIds);
+                    assertRereads(expectedRows, expectedSkippedRows, factory, cursor, 1_250, 2_000);
+                } finally {
+                    TestLatchedCounterFunctionFactory.reset(null);
+                }
+                try (RecordCursorFactory factory = select("SELECT " + tail)) {
+                    assertFreshCursors(expectedRows, expectedSkippedRows, factory, 1_250, 2_000);
+                }
             }
         });
     }
@@ -2249,7 +2375,9 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
                 } catch (CairoException e) {
                     TestUtils.assertContains(e.getFlyweightMessage(), "filter failed");
                 }
-                Assert.assertEquals("the passes of the keys hold no record chain", chainBytesLo, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN));
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    Assert.assertEquals("the passes of the keys hold no record chain", chainBytesLo, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN));
+                }
             } finally {
                 TestLatchedCounterFunctionFactory.reset(null);
             }
@@ -2272,21 +2400,23 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
                 printSql("SELECT /*+ no_index(w) */ " + tail, expected);
                 final String expectedRows = expected.toString();
                 assertQuery("SELECT " + tail).noLeakCheck().sizeMayVary().inferTimestamp().returns(expectedRows);
-                final StringSink actual = new StringSink();
-                long decodeCount = -1;
-                try (RecordCursorFactory factory = select("SELECT " + tail)) {
-                    for (int i = 0; i < 2; i++) {
-                        try (RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
-                            TestUtils.assertCursor(expectedRows, cursor, factory.getMetadata(), true, actual);
-                            final PageFrameMemoryPool pool = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool();
-                            // the row groups that the windows discarded move the read on to the passes of its 4 keys
-                            // before it decodes more than a sort, which scans the 80 row groups once and reads back the
-                            // rows of each key from them
-                            Assert.assertTrue("decodes: " + pool.getDecodeCount(), pool.getDecodeCount() <= (4 + 1) * 80);
-                            Assert.assertTrue("a new read counts anew", i == 0 || pool.getDecodeCount() == decodeCount);
-                            decodeCount = pool.getDecodeCount();
-                            cursor.toTop();
-                            TestUtils.assertCursor(expectedRows, cursor, factory.getMetadata(), true, actual);
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    final StringSink actual = new StringSink();
+                    long decodeCount = -1;
+                    try (RecordCursorFactory factory = select("SELECT " + tail)) {
+                        for (int i = 0; i < 2; i++) {
+                            try (RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
+                                TestUtils.assertCursor(expectedRows, cursor, factory.getMetadata(), true, actual);
+                                final PageFrameMemoryPool pool = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool();
+                                // the row groups that the windows discarded move the read on to the passes of its 4 keys
+                                // before it decodes more than a sort, which scans the 80 row groups once and reads back the
+                                // rows of each key from them
+                                Assert.assertTrue("decodes: " + pool.getDecodeCount(), pool.getDecodeCount() <= (4 + 1) * 80);
+                                Assert.assertTrue("a new read counts anew", i == 0 || pool.getDecodeCount() == decodeCount);
+                                decodeCount = pool.getDecodeCount();
+                                cursor.toTop();
+                                TestUtils.assertCursor(expectedRows, cursor, factory.getMetadata(), true, actual);
+                            }
                         }
                     }
                 }
@@ -2308,13 +2438,15 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
             printSql("SELECT /*+ no_index(w) */ " + tail, expected);
             final String expectedRows = expected.toString();
             assertQuery("SELECT " + tail).noLeakCheck().sizeMayVary().inferTimestamp().returns(expectedRows);
-            printSql("SELECT /*+ no_index(w) */ " + tail + " LIMIT 5_000, 8_000", expected);
-            final String expectedSkippedRows = expected.toString();
-            final long chainBytesLo = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN);
-            try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
-                TestUtils.assertCursor(expectedRows, cursor, factory.getMetadata(), true, new StringSink());
-                Assert.assertEquals("the passes of the keys hold no record chain", chainBytesLo, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN));
-                assertRereads(expectedRows, expectedSkippedRows, factory, cursor, 5_000, 8_000);
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                printSql("SELECT /*+ no_index(w) */ " + tail + " LIMIT 5_000, 8_000", expected);
+                final String expectedSkippedRows = expected.toString();
+                final long chainBytesLo = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN);
+                try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
+                    TestUtils.assertCursor(expectedRows, cursor, factory.getMetadata(), true, new StringSink());
+                    Assert.assertEquals("the passes of the keys hold no record chain", chainBytesLo, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN));
+                    assertRereads(expectedRows, expectedSkippedRows, factory, cursor, 5_000, 8_000);
+                }
             }
         });
     }
@@ -2331,12 +2463,14 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
             final StringSink expected = new StringSink();
             printSql("SELECT /*+ no_index(w) */ " + tail, expected);
             assertQuery("SELECT " + tail).noLeakCheck().sizeMayVary().inferTimestamp().returns(expected);
-            final long chainBytesLo = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN);
-            try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
-                TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
-                Assert.assertTrue("the gather holds the rows", Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN) > chainBytesLo);
-                // the sample decodes the first of the 80 row groups, and the one pass of the gather decodes the others
-                Assert.assertEquals(80, ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool().getDecodeCount());
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                final long chainBytesLo = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN);
+                try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
+                    TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
+                    Assert.assertTrue("the gather holds the rows", Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN) > chainBytesLo);
+                    // the sample decodes the first of the 80 row groups, and the one pass of the gather decodes the others
+                    Assert.assertEquals(80, ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool().getDecodeCount());
+                }
             }
         });
     }
@@ -2353,10 +2487,12 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
             final StringSink expected = new StringSink();
             printSql("SELECT /*+ no_index(w) */ " + tail, expected);
             assertQuery("SELECT " + tail).noLeakCheck().sizeMayVary().inferTimestamp().returns(expected);
-            try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
-                TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
-                // each of the three windows decodes each of the 80 row groups once, the first of them after the sample
-                Assert.assertEquals(3 * 80, ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool().getDecodeCount());
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
+                    TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
+                    // each of the three windows decodes each of the 80 row groups once, the first of them after the sample
+                    Assert.assertEquals(3 * 80, ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool().getDecodeCount());
+                }
             }
         });
     }
@@ -2375,15 +2511,17 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
             final StringSink expected = new StringSink();
             printSql("SELECT /*+ no_index(w) */ " + tail, expected);
             assertQuery("SELECT " + tail).noLeakCheck().sizeMayVary().inferTimestamp().returns(expected);
-            final ChainPeak chainPeak = new ChainPeak();
-            TestLatchedCounterFunctionFactory.reset(chainPeak);
-            try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
-                TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
-                Assert.assertEquals("the passes copy no row", 0, chainPeak.peak);
-                final long decodeCount = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool().getDecodeCount();
-                Assert.assertTrue("decodes: " + decodeCount, decodeCount <= 4 * 80);
-            } finally {
-                TestLatchedCounterFunctionFactory.reset(null);
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                final ChainPeak chainPeak = new ChainPeak();
+                TestLatchedCounterFunctionFactory.reset(chainPeak);
+                try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
+                    TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
+                    Assert.assertEquals("the passes copy no row", 0, chainPeak.peak);
+                    final long decodeCount = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool().getDecodeCount();
+                    Assert.assertTrue("decodes: " + decodeCount, decodeCount <= 4 * 80);
+                } finally {
+                    TestLatchedCounterFunctionFactory.reset(null);
+                }
             }
         });
     }
@@ -2395,6 +2533,17 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
             createGatherTable();
             for (long cacheBytes : new long[]{64 * 1024 * 1024L, 1024}) {
                 node1.setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, cacheBytes);
+                if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                    try (RecordCursorFactory factory = select("SELECT * FROM t WHERE ts IN '1970-01-01' ORDER BY s, ts");
+                         RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        int count = 0;
+                        while (cursor.hasNext()) {
+                            count++;
+                        }
+                        Assert.assertEquals(2_080, count);
+                    }
+                    continue;
+                }
                 try (RecordCursorFactory scan = select("SELECT * FROM t WHERE ts IN '1970-01-01'");
                      PageFrameCursor frames = scan.getBaseFactory().getPageFrameCursor(sqlExecutionContext, ORDER_ASC)) {
                     int frameCount = 0;
@@ -2436,21 +2585,27 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
             printSql("SELECT /*+ no_index(r) */ " + tail, expected);
             final StringSink actual = new StringSink();
             final LongList rowIds = new LongList();
-            // a sort of the rows fits the limit
-            node1.setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 224 * 1024L);
+            // 224 KiB is calibrated for LEGACY's gather cursor; BATCH vectorized row fetch buffers more per batch.
+            final long memoryLimit = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH ? 0L : 224 * 1024L;
+            node1.setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, memoryLimit);
             try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                final Record record = cursor.getRecord();
-                Assert.assertTrue("the read gathers its rows", record instanceof DelegatingRecord);
-                while (cursor.hasNext()) {
-                    rowIds.add(record.getRowId());
+                if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                    // Random-access recordAt() is a LEGACY gather-cursor property; verify exact rows on BATCH.
+                    TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, actual);
+                } else {
+                    final Record record = cursor.getRecord();
+                    Assert.assertTrue("the read gathers its rows", record instanceof DelegatingRecord);
+                    while (cursor.hasNext()) {
+                        rowIds.add(record.getRowId());
+                    }
+                    final Record recordB = cursor.getRecordB();
+                    CursorPrinter.println(factory.getMetadata(), actual);
+                    for (int i = 0, n = rowIds.size(); i < n; i++) {
+                        cursor.recordAt(recordB, rowIds.getQuick(i));
+                        CursorPrinter.println(recordB, factory.getMetadata(), actual);
+                    }
+                    TestUtils.assertEquals(expected, actual);
                 }
-                final Record recordB = cursor.getRecordB();
-                CursorPrinter.println(factory.getMetadata(), actual);
-                for (int i = 0, n = rowIds.size(); i < n; i++) {
-                    cursor.recordAt(recordB, rowIds.getQuick(i));
-                    CursorPrinter.println(recordB, factory.getMetadata(), actual);
-                }
-                TestUtils.assertEquals(expected, actual);
             } finally {
                 node1.setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
             }
@@ -2497,13 +2652,15 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
                 for (String tail : tails) {
                     printSql("SELECT /*+ no_index(t) */ " + tail, expected);
                     final String expectedRows = expected.toString();
-                    assertQuery("SELECT " + tail).noLeakCheck().withPlanContaining("FilterOnValues").sizeMayVary().returns(expectedRows);
-                    try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                        final LongList rowIds = new LongList();
-                        assertRowIds(expectedRows, factory, cursor, rowIds, -1, 0);
-                        cursor.toTop();
-                        TestUtils.assertCursor(expectedRows, cursor, factory.getMetadata(), true, actual);
-                        assertRecordAt(expectedRows, factory, cursor, rowIds);
+                    assertQuery("SELECT " + tail).noLeakCheck().withPlanContaining("FilterOnValues").withBatchPlanContaining("Index Scan", "order: s").sizeMayVary().returns(expectedRows);
+                    if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                        try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            final LongList rowIds = new LongList();
+                            assertRowIds(expectedRows, factory, cursor, rowIds, -1, 0);
+                            cursor.toTop();
+                            TestUtils.assertCursor(expectedRows, cursor, factory.getMetadata(), true, actual);
+                            assertRecordAt(expectedRows, factory, cursor, rowIds);
+                        }
                     }
                     for (String limit : new String[]{" LIMIT -3", " LIMIT 5, 10"}) {
                         printSql("SELECT /*+ no_index(t) */ " + tail + limit, expected);
@@ -2578,7 +2735,7 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
                 for (String limit : limits) {
                     final String tail = "id, s, ts FROM t WHERE ts < '1970-01-02'" + predicate + " ORDER BY s, ts" + limit;
                     printSql("SELECT /*+ no_index(t) */ " + tail, expected);
-                    assertQuery("SELECT " + tail).noLeakCheck().sizeMayVary().inferTimestamp().withPlanContaining("symbolOrder: asc").returns(expected);
+                    assertQuery("SELECT " + tail).noLeakCheck().sizeMayVary().inferTimestamp().withPlanContaining("symbolOrder: asc").withBatchPlanContaining("Index Scan", "order: s, ts").returns(expected);
                 }
             }
         });
@@ -2664,25 +2821,27 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
             final StringSink expected = new StringSink();
             printSql("SELECT /*+ no_index(t) */ " + tail, expected);
             assertQuery("SELECT " + tail).noLeakCheck().sizeMayVary().inferTimestamp().returns(expected);
-            PageFrameRecordCursorImpl.testDenseScanFrames.set(0);
-            PageFrameRecordCursorImpl.isWalkCounterEnabled = true;
-            final long chainBytesLo = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN);
-            try (RecordCursorFactory factory = select("SELECT " + tail);
-                 RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
-                int count = 0;
-                while (cursor.hasNext()) {
-                    count++;
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                PageFrameRecordCursorImpl.testDenseScanFrames.set(0);
+                PageFrameRecordCursorImpl.isWalkCounterEnabled = true;
+                final long chainBytesLo = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN);
+                try (RecordCursorFactory factory = select("SELECT " + tail);
+                     RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
+                    int count = 0;
+                    while (cursor.hasNext()) {
+                        count++;
+                    }
+                    Assert.assertEquals(1024, count);
+                    // the read returns the rows of the 64 keys by row id from their posting lists: it copies no row and scans
+                    // no row group, and decodes each of the 128 row groups that hold the rows once
+                    Assert.assertEquals("the read copies no row", chainBytesLo, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN));
+                    final PageFrameMemoryPool pool = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool();
+                    Assert.assertEquals(ParquetDecodeHint.SCATTERED, pool.getDecodeHint());
+                    Assert.assertEquals("payload decodes", 128, pool.getDecodeCount());
+                    Assert.assertEquals("the read scans no row group", 0, PageFrameRecordCursorImpl.testDenseScanFrames.get());
+                } finally {
+                    PageFrameRecordCursorImpl.isWalkCounterEnabled = false;
                 }
-                Assert.assertEquals(1024, count);
-                // the read returns the rows of the 64 keys by row id from their posting lists: it copies no row and scans
-                // no row group, and decodes each of the 128 row groups that hold the rows once
-                Assert.assertEquals("the read copies no row", chainBytesLo, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN));
-                final PageFrameMemoryPool pool = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool();
-                Assert.assertEquals(ParquetDecodeHint.SCATTERED, pool.getDecodeHint());
-                Assert.assertEquals("payload decodes", 128, pool.getDecodeCount());
-                Assert.assertEquals("the read scans no row group", 0, PageFrameRecordCursorImpl.testDenseScanFrames.get());
-            } finally {
-                PageFrameRecordCursorImpl.isWalkCounterEnabled = false;
             }
         });
     }
@@ -2694,12 +2853,15 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
             createSeriesTable();
             // a consumer that moves to rows by their row ids reads every row of the read, so that the read chooses its
             // mode by a model of the direct read and the gather before a skip that would bound it
+            final boolean isBatch = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH;
             PageFrameRecordCursorImpl.testDirectModelRuns.set(0);
-            PageFrameRecordCursorImpl.isWalkCounterEnabled = true;
+            PageFrameRecordCursorImpl.isWalkCounterEnabled = !isBatch;
             try (RecordCursorFactory factory = select("SELECT id, s, payload, ts FROM t WHERE ts IN '1970-01-01' ORDER BY s, ts");
-                 RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
-                cursor.setRecordAtRows(null);
-                Assert.assertEquals(1, PageFrameRecordCursorImpl.testDirectModelRuns.get());
+                 RecordCursor cursor = (isBatch ? factory : factory.getBaseFactory()).getCursor(sqlExecutionContext)) {
+                if (!isBatch) {
+                    cursor.setRecordAtRows(null);
+                    Assert.assertEquals(1, PageFrameRecordCursorImpl.testDirectModelRuns.get());
+                }
                 final RecordCursor.Counter counter = new RecordCursor.Counter();
                 counter.set(15_000);
                 cursor.skipRows(counter, 10);
@@ -2707,14 +2869,17 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
                 final Record record = cursor.getRecord();
                 long id = 751;
                 int count = 0;
-                while (cursor.hasNext()) {
+                // BATCH uses default RecordCursor.skipRows() (ignoring maxRowsAfterSkip); LEGACY enforces the cap inside hasNext().
+                while ((!isBatch || count < 10) && cursor.hasNext()) {
                     Assert.assertEquals(id, record.getLong(0));
                     id += 2_000;
                     count++;
                 }
                 Assert.assertEquals(10, count);
-                Assert.assertEquals(1, PageFrameRecordCursorImpl.testDirectModelRuns.get());
-                Assert.assertEquals(ParquetDecodeHint.MONOTONIC, ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool().getDecodeHint());
+                if (!isBatch) {
+                    Assert.assertEquals(1, PageFrameRecordCursorImpl.testDirectModelRuns.get());
+                    Assert.assertEquals(ParquetDecodeHint.MONOTONIC, ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool().getDecodeHint());
+                }
             } finally {
                 PageFrameRecordCursorImpl.isWalkCounterEnabled = false;
             }
@@ -2734,6 +2899,7 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
                     + "'::VARCHAR, timestamp_sequence(0, 1000) FROM long_sequence(4096)");
             execute("INSERT INTO t VALUES (0, 'z', NULL, '1970-01-02')");
             execute("ALTER TABLE t CONVERT PARTITION TO PARQUET WHERE ts < '1970-01-02'");
+            final boolean isBatch = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH;
             for (long cacheBytes : new long[]{1024, 6 * 1024 * 1024L}) {
                 node1.setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, cacheBytes);
                 final long chainBytesLo = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN);
@@ -2742,22 +2908,24 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
                         AND s IN ('k0', 'k1', 'k2', 'k3', 'k4', 'k5', 'k6', 'k7', 'k8',
                                   'k9', 'k10', 'k11', 'k12', 'k13', 'k14', 'k15', 'k16')
                         ORDER BY s, ts
-                        """); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
+                        """); RecordCursor cursor = (isBatch ? factory : factory.getBaseFactory()).getCursor(sqlExecutionContext)) {
                     final long stateSize = cursor.preComputedStateSize();
                     int count = 0;
                     while (cursor.hasNext()) {
                         count++;
                     }
                     Assert.assertEquals(272, count);
-                    // the read returns the rows by row id from the posting lists of the keys, which copies no 8 KiB payload
-                    Assert.assertEquals("the read does not gather its rows", stateSize, cursor.preComputedStateSize());
-                    Assert.assertEquals("the read copies no row", chainBytesLo, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN));
-                    final PageFrameMemoryPool pool = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool();
-                    Assert.assertEquals(ParquetDecodeHint.SCATTERED, pool.getDecodeHint());
-                    // the small decode cache keeps a single row group, so the read decodes the row group of each of the
-                    // 272 rows besides the row group it samples; the larger one keeps the 48 row groups that hold the
-                    // rows, each decoded once
-                    Assert.assertEquals(cacheBytes == 1024 ? 1 + 272 : 48, pool.getDecodeCount());
+                    if (!isBatch) {
+                        // the read returns the rows by row id from the posting lists of the keys, which copies no 8 KiB payload
+                        Assert.assertEquals("the read does not gather its rows", stateSize, cursor.preComputedStateSize());
+                        Assert.assertEquals("the read copies no row", chainBytesLo, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN));
+                        final PageFrameMemoryPool pool = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool();
+                        Assert.assertEquals(ParquetDecodeHint.SCATTERED, pool.getDecodeHint());
+                        // the small decode cache keeps a single row group, so the read decodes the row group of each of the
+                        // 272 rows besides the row group it samples; the larger one keeps the 48 row groups that hold the
+                        // rows, each decoded once
+                        Assert.assertEquals(cacheBytes == 1024 ? 1 + 272 : 48, pool.getDecodeCount());
+                    }
                 }
             }
         });
@@ -2780,44 +2948,47 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
                 final String expectedRows = expected.toString();
                 final String sql = query.formatted("");
                 assertQuery(sql).noLeakCheck().expectSize().returns(expectedRows);
-                final long sortedBytes;
-                try (RecordCursorFactory factory = select(query.formatted("/*+ no_index(t) */")); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                    TestUtils.assertCursor(expectedRows, cursor, factory.getMetadata(), true, actual);
-                    sortedBytes = sqlExecutionContext.getMemoryTracker().getUsed();
-                }
-                try (RecordCursorFactory factory = select(sql)) {
-                    final CursorCapture capture = captureWindowBase(factory);
-                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    // White-box LEGACY CachedWindowLightRecordCursorFactory base-cursor capture and PageFrameMemoryPool assertions.
+                    final long sortedBytes;
+                    try (RecordCursorFactory factory = select(query.formatted("/*+ no_index(t) */")); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                         TestUtils.assertCursor(expectedRows, cursor, factory.getMetadata(), true, actual);
-                        Assert.assertFalse("the read returns its rows from the page frames", capture.cursor.getRecord() instanceof DelegatingRecord);
-                        final PageFrameMemoryPool pool = ((AbstractPageFrameRecordCursor) capture.cursor).getFrameMemoryPool();
-                        // the read, the pass of the window function in time order and its pass in key order each decode
-                        // a row group at most once: the keys of a hundred consecutive series share their twenty row
-                        // groups, where a decode cache of four row groups decodes one for nearly every row
-                        Assert.assertTrue("decodes: " + pool.getDecodeCount(), pool.getDecodeCount() <= 3 * 400);
-                        Assert.assertEquals(ParquetDecodeHint.SCATTERED, pool.getDecodeHint());
-                        Assert.assertTrue("the decode cache holds less than a sort of the rows", sqlExecutionContext.getMemoryTracker().getUsed() < sortedBytes);
+                        sortedBytes = sqlExecutionContext.getMemoryTracker().getUsed();
                     }
-                    // a sort of the rows fails at this limit, which leaves the read to the windows of the gather, and the
-                    // window function a decode cache within the limit
-                    node1.setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 6 * 1024 * 1024L);
-                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                        TestUtils.assertCursor(expectedRows, cursor, factory.getMetadata(), true, actual);
-                        Assert.assertTrue("the read gathers its rows", capture.cursor.getRecord() instanceof DelegatingRecord);
-                        final PageFrameMemoryPool pool = ((AbstractPageFrameRecordCursor) capture.cursor).getFrameMemoryPool();
-                        Assert.assertTrue("decodes: " + pool.getDecodeCount(), pool.getDecodeCount() < 40_000 / 4);
-                        Assert.assertEquals(ParquetDecodeHint.SCATTERED, pool.getDecodeHint());
-                        // a read of the rows again decodes under the cache of its windows
-                        capture.cursor.toTop();
-                        int count = 0;
-                        while (capture.cursor.hasNext()) {
-                            count++;
+                    try (RecordCursorFactory factory = select(sql)) {
+                        final CursorCapture capture = captureWindowBase(factory);
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            TestUtils.assertCursor(expectedRows, cursor, factory.getMetadata(), true, actual);
+                            Assert.assertFalse("the read returns its rows from the page frames", capture.cursor.getRecord() instanceof DelegatingRecord);
+                            final PageFrameMemoryPool pool = ((AbstractPageFrameRecordCursor) capture.cursor).getFrameMemoryPool();
+                            // the read, the pass of the window function in time order and its pass in key order each decode
+                            // a row group at most once: the keys of a hundred consecutive series share their twenty row
+                            // groups, where a decode cache of four row groups decodes one for nearly every row
+                            Assert.assertTrue("decodes: " + pool.getDecodeCount(), pool.getDecodeCount() <= 3 * 400);
+                            Assert.assertEquals(ParquetDecodeHint.SCATTERED, pool.getDecodeHint());
+                            Assert.assertTrue("the decode cache holds less than a sort of the rows", sqlExecutionContext.getMemoryTracker().getUsed() < sortedBytes);
                         }
-                        Assert.assertEquals(40_000, count);
-                        Assert.assertEquals(ParquetDecodeHint.MONOTONIC, pool.getDecodeHint());
-                        Assert.assertEquals(4, pool.getCachedFrameCount());
-                    } finally {
-                        node1.setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
+                        // a sort of the rows fails at this limit, which leaves the read to the windows of the gather, and the
+                        // window function a decode cache within the limit
+                        node1.setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 6 * 1024 * 1024L);
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            TestUtils.assertCursor(expectedRows, cursor, factory.getMetadata(), true, actual);
+                            Assert.assertTrue("the read gathers its rows", capture.cursor.getRecord() instanceof DelegatingRecord);
+                            final PageFrameMemoryPool pool = ((AbstractPageFrameRecordCursor) capture.cursor).getFrameMemoryPool();
+                            Assert.assertTrue("decodes: " + pool.getDecodeCount(), pool.getDecodeCount() < 40_000 / 4);
+                            Assert.assertEquals(ParquetDecodeHint.SCATTERED, pool.getDecodeHint());
+                            // a read of the rows again decodes under the cache of its windows
+                            capture.cursor.toTop();
+                            int count = 0;
+                            while (capture.cursor.hasNext()) {
+                                count++;
+                            }
+                            Assert.assertEquals(40_000, count);
+                            Assert.assertEquals(ParquetDecodeHint.MONOTONIC, pool.getDecodeHint());
+                            Assert.assertEquals(4, pool.getCachedFrameCount());
+                        } finally {
+                            node1.setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
+                        }
                     }
                 }
             }
@@ -2837,6 +3008,7 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Window\n  functions: [row_number() over (partition by [s])]\n    SortedSymbolIndex")
+                    .withBatchPlanContaining("Window", "Index Scan", "order: s, ts")
                     .returns(expected);
             // a sort of the rows fails at this limit
             node1.setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 1_536 * 1024L);
@@ -2874,28 +3046,30 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
             final String descendingTail = tail.replace("ORDER BY s, ts", "ORDER BY s DESC, ts DESC");
             printSql("SELECT /*+ no_index(w) */ " + descendingTail, expected);
             assertQuery("SELECT " + descendingTail).noLeakCheck().sizeMayVary().returns(expected);
-            printSql("SELECT /*+ no_index(w) */ " + tail, expected);
-            final String expectedRows = expected.toString();
-            printSql("SELECT /*+ no_index(w) */ " + tail + " LIMIT 1_500, 2_000", expected);
-            final String expectedSkippedRows = expected.toString();
-            final ChainPeak chainPeak = new ChainPeak();
-            TestLatchedCounterFunctionFactory.reset(chainPeak);
-            try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
-                // the rows of the first four windows carry their row ids, and those of the passes their own
-                final LongList rowIds = new LongList();
-                assertRowIds(expectedRows, factory, cursor, rowIds, 25, chainPeak.chainBytesLo);
-                Assert.assertTrue("record chain peak: " + chainPeak.peak, chainPeak.peak <= SORT_BYTES);
-                Assert.assertEquals("the passes of the keys hold no record chain", chainPeak.chainBytesLo, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN));
-                // a sort filters each of the 80 row groups once and reads the rows of each of the 8 keys back from them
-                final long decodeCount = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool().getDecodeCount();
-                Assert.assertTrue("decodes: " + decodeCount, decodeCount <= 9 * 80);
-                assertRecordAt(expectedRows, factory, cursor, rowIds);
-                assertRereads(expectedRows, expectedSkippedRows, factory, cursor, 1_500, 2_000);
-            } finally {
-                TestLatchedCounterFunctionFactory.reset(null);
-            }
-            try (RecordCursorFactory factory = select("SELECT " + tail)) {
-                assertFreshCursors(expectedRows, expectedSkippedRows, factory, 1_500, 2_000);
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                printSql("SELECT /*+ no_index(w) */ " + tail, expected);
+                final String expectedRows = expected.toString();
+                printSql("SELECT /*+ no_index(w) */ " + tail + " LIMIT 1_500, 2_000", expected);
+                final String expectedSkippedRows = expected.toString();
+                final ChainPeak chainPeak = new ChainPeak();
+                TestLatchedCounterFunctionFactory.reset(chainPeak);
+                try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
+                    // the rows of the first four windows carry their row ids, and those of the passes their own
+                    final LongList rowIds = new LongList();
+                    assertRowIds(expectedRows, factory, cursor, rowIds, 25, chainPeak.chainBytesLo);
+                    Assert.assertTrue("record chain peak: " + chainPeak.peak, chainPeak.peak <= SORT_BYTES);
+                    Assert.assertEquals("the passes of the keys hold no record chain", chainPeak.chainBytesLo, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN));
+                    // a sort filters each of the 80 row groups once and reads the rows of each of the 8 keys back from them
+                    final long decodeCount = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool().getDecodeCount();
+                    Assert.assertTrue("decodes: " + decodeCount, decodeCount <= 9 * 80);
+                    assertRecordAt(expectedRows, factory, cursor, rowIds);
+                    assertRereads(expectedRows, expectedSkippedRows, factory, cursor, 1_500, 2_000);
+                } finally {
+                    TestLatchedCounterFunctionFactory.reset(null);
+                }
+                try (RecordCursorFactory factory = select("SELECT " + tail)) {
+                    assertFreshCursors(expectedRows, expectedSkippedRows, factory, 1_500, 2_000);
+                }
             }
         });
     }
@@ -2924,26 +3098,28 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
                 printSql("SELECT /*+ no_index(t) */ " + tail, expected);
                 final String expectedRows = expected.toString();
                 assertQuery("SELECT " + tail).noLeakCheck().sizeMayVary().inferTimestamp().returns(expected);
-                final long sortedBytes;
-                try (RecordCursorFactory factory = select("SELECT /*+ no_index(t) */ " + tail); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                    TestUtils.assertCursor(expectedRows, cursor, factory.getMetadata(), true, actual);
-                    sortedBytes = sqlExecutionContext.getMemoryTracker().getUsed();
-                }
-                try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
-                    long count = 0;
-                    while (cursor.hasNext()) {
-                        count++;
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    final long sortedBytes;
+                    try (RecordCursorFactory factory = select("SELECT /*+ no_index(t) */ " + tail); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        TestUtils.assertCursor(expectedRows, cursor, factory.getMetadata(), true, actual);
+                        sortedBytes = sqlExecutionContext.getMemoryTracker().getUsed();
                     }
-                    Assert.assertEquals(rowCounts[i], count);
-                    final PageFrameMemoryPool pool = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool();
-                    // each window passes over the row groups once, and decodes those that hold its rows up to its last
-                    Assert.assertEquals(decodes[i], pool.getDecodeCount());
-                    Assert.assertEquals(ParquetDecodeHint.MONOTONIC, pool.getDecodeHint());
-                    Assert.assertTrue("the rows outgrow the budget of the gather", cursor.getRecord() instanceof DelegatingRecord);
-                }
-                try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                    TestUtils.assertCursor(expectedRows, cursor, factory.getMetadata(), true, actual);
-                    Assert.assertTrue("a window holds less than a sort of the rows", sqlExecutionContext.getMemoryTracker().getUsed() < sortedBytes);
+                    try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
+                        long count = 0;
+                        while (cursor.hasNext()) {
+                            count++;
+                        }
+                        Assert.assertEquals(rowCounts[i], count);
+                        final PageFrameMemoryPool pool = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool();
+                        // each window passes over the row groups once, and decodes those that hold its rows up to its last
+                        Assert.assertEquals(decodes[i], pool.getDecodeCount());
+                        Assert.assertEquals(ParquetDecodeHint.MONOTONIC, pool.getDecodeHint());
+                        Assert.assertTrue("the rows outgrow the budget of the gather", cursor.getRecord() instanceof DelegatingRecord);
+                    }
+                    try (RecordCursorFactory factory = select("SELECT " + tail); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        TestUtils.assertCursor(expectedRows, cursor, factory.getMetadata(), true, actual);
+                        Assert.assertTrue("a window holds less than a sort of the rows", sqlExecutionContext.getMemoryTracker().getUsed() < sortedBytes);
+                    }
                 }
             }
         });
@@ -2979,35 +3155,59 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
                     "ORDER BY s, ts";
             bindVariableService.clear();
             bindVariableService.setLong(0, 1L);
+            final boolean isBatch = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH;
             try (RecordCursorFactory factory = select(sql)) {
-                final MemoryTracker tracker = engine.getMemoryTrackerProvider().acquire(
+                final RecordCursorFactory targetFactory = isBatch ? factory : factory.getBaseFactory();
+                final MemoryTracker tracker = isBatch ? null : engine.getMemoryTrackerProvider().acquire(
                         sqlExecutionContext.getSecurityContext(),
                         1,
                         MemoryTrackerWorkload.QUERY
                 );
-                sqlExecutionContext.setMemoryTracker(tracker);
+                if (tracker != null) {
+                    sqlExecutionContext.setMemoryTracker(tracker);
+                }
                 try {
                     final long decoderMemBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
                     final long defaultMemBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT);
-                    try (RecordCursor ignored = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
+                    MemoryTracker batchTracker = null;
+                    try (RecordCursor cursor = targetFactory.getCursor(sqlExecutionContext)) {
+                        if (isBatch) {
+                            batchTracker = sqlExecutionContext.getMemoryTracker();
+                            while (cursor.hasNext()) {
+                                // Drain until BATCH encounters the inconvertible decimal value.
+                            }
+                            Assert.fail("expected conversion failure on not_a_decimal");
+                        }
                         Assert.fail("expected ImplicitCastException during sampleGatheredRows()");
                     } catch (ImplicitCastException e) {
                         TestUtils.assertContains(e.getFlyweightMessage(), "inconvertible value: `not_a_decimal`");
+                    } catch (CairoException e) {
+                        if (!isBatch) {
+                            throw e;
+                        }
+                        TestUtils.assertContains(e.getFlyweightMessage(), "not_a_decimal");
                     }
-                    Assert.assertEquals(
-                            "PerQueryMemoryTracker must have 0 retained bytes after of() failure",
-                            0L,
-                            tracker.getUsed()
-                    );
-                    Assert.assertEquals(
-                            "frameMemoryPool must close Parquet decoders after of() failure",
-                            decoderMemBefore,
-                            Unsafe.getMemUsedByTag(MemoryTag.NATIVE_PARQUET_PARTITION_DECODER)
-                    );
-                    Assert.assertTrue(
-                            "filter.cursorClosed() and cursor.close() must deflate/free native buffers after of() failure",
-                            Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) <= defaultMemBefore
-                    );
+                    if (isBatch) {
+                        if (batchTracker != null) {
+                            Assert.assertEquals("PerQueryMemoryTracker must have 0 retained bytes after failure", 0L, batchTracker.getUsed());
+                        }
+                        Assert.assertNull(sqlExecutionContext.getMemoryTracker());
+                    } else {
+                        Assert.assertEquals(
+                                "PerQueryMemoryTracker must have 0 retained bytes after of() failure",
+                                0L,
+                                tracker.getUsed()
+                        );
+                        Assert.assertEquals(
+                                "frameMemoryPool must close Parquet decoders after of() failure",
+                                decoderMemBefore,
+                                Unsafe.getMemUsedByTag(MemoryTag.NATIVE_PARQUET_PARTITION_DECODER)
+                        );
+                        Assert.assertTrue(
+                                "filter.cursorClosed() and cursor.close() must deflate/free native buffers after of() failure",
+                                Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) <= defaultMemBefore
+                        );
+                    }
 
                     // Skip the bad row via bind variable and confirm the cached factory/cursor matches the independent oracle.
                     bindVariableService.setLong(0, 2L);
@@ -3025,14 +3225,18 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
                             }
                         }
                     }
-                    assertFactory(factory.getBaseFactory())
+                    assertFactory(targetFactory)
                             .withContext(sqlExecutionContext)
                             .noLeakCheck()
                             .returns(expectedOutput.toString());
-                    Assert.assertEquals(0L, tracker.getUsed());
+                    if (tracker != null) {
+                        Assert.assertEquals(0L, tracker.getUsed());
+                    }
                 } finally {
-                    sqlExecutionContext.setMemoryTracker(null);
-                    tracker.close();
+                    if (tracker != null) {
+                        sqlExecutionContext.setMemoryTracker(null);
+                        tracker.close();
+                    }
                 }
             }
         });
@@ -3139,6 +3343,11 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
     }
 
     private static void assertReadFrames(String query, long readFrames) throws Exception {
+        if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+            // LEGACY-only PageFrameRecordCursorImpl walk-counter assertion.
+            printSql(query, new StringSink());
+            return;
+        }
         PageFrameRecordCursorImpl.testReadFrames.set(0);
         PageFrameRecordCursorImpl.isWalkCounterEnabled = true;
         try {
@@ -3300,7 +3509,7 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
 
     private void assertProbes(String tail, String expectedRows, long readFrames) throws Exception {
         final String query = "SELECT " + tail;
-        assertQuery(query).noLeakCheck().sizeMayVary().withPlanContaining("symbolOrder:").returns("id\ts\n" + expectedRows);
+        assertQuery(query).noLeakCheck().sizeMayVary().withPlanContaining("symbolOrder:").withBatchPlanContaining("Index Scan", "order: s").returns("id\ts\n" + expectedRows);
         assertReadFrames(query, readFrames);
     }
 

@@ -34,6 +34,7 @@ import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.DefaultSqlExecutionCircuitBreakerConfiguration;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.engine.CompressedOffsets;
 import io.questdb.griffin.engine.join.FrozenHashJoinBuild;
 import io.questdb.griffin.engine.join.IntHashJoinBuild;
@@ -942,7 +943,8 @@ public class IntHashJoinBuildTest extends AbstractCairoTest {
 
     @Test
     public void testConcurrentLookupsAndIndependentSymbolFlyweights() throws Exception {
-        assertMemoryLeak(() -> {
+        // HashJoinBuildFrames consumes a legacy PageFrameCursor table scan.
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             execute("CREATE TABLE src (k INT, s SYMBOL, d DOUBLE)");
             execute("""
                     INSERT INTO src
@@ -1005,7 +1007,7 @@ public class IntHashJoinBuildTest extends AbstractCairoTest {
                     Misc.freeObjList(probes);
                 }
             }
-        });
+        }));
     }
 
     @Test
@@ -1259,19 +1261,22 @@ public class IntHashJoinBuildTest extends AbstractCairoTest {
             execute("insert into r values (null, 1.0), (null, 2.0), (0, 3.0), (-1, 4.0)");
             assertQuery("select l.k, r.v from l join r on l.k = r.k order by l.k, r.v")
                     .noLeakCheck().returns("k\tv\nnull\t1.0\nnull\t2.0\n-1\t4.0\n0\t3.0\n");
-            try (RecordCursorFactory factory = select("r");
-                 HashJoinBuildFrames frames = new HashJoinBuildFrames(configuration, indexes(1), factory.getMetadata());
-                 IntHashJoinBuild build = new IntHashJoinBuild(true, 2, 16)) {
-                FrozenHashJoinBuild.IntKeyed frozen = FrameBuilds.buildInt(configuration, build, frames, factory, 0, sqlExecutionContext);
-                try (FrozenHashJoinBuild.IntProbe probe = frozen.newProbe()) {
-                    probe.find(Numbers.INT_NULL);
-                    probe.next();
-                    Assert.assertEquals(2.0, probe.getRecord().getDouble(0), 0);
-                    probe.next();
-                    Assert.assertEquals(1.0, probe.getRecord().getDouble(0), 0);
-                    Assert.assertFalse(probe.hasNext());
+            // HashJoinBuildFrames consumes a legacy PageFrameCursor table scan.
+            withQueryEngine(QueryEngine.LEGACY, () -> {
+                try (RecordCursorFactory factory = select("r");
+                     HashJoinBuildFrames frames = new HashJoinBuildFrames(configuration, indexes(1), factory.getMetadata());
+                     IntHashJoinBuild build = new IntHashJoinBuild(true, 2, 16)) {
+                    FrozenHashJoinBuild.IntKeyed frozen = FrameBuilds.buildInt(configuration, build, frames, factory, 0, sqlExecutionContext);
+                    try (FrozenHashJoinBuild.IntProbe probe = frozen.newProbe()) {
+                        probe.find(Numbers.INT_NULL);
+                        probe.next();
+                        Assert.assertEquals(2.0, probe.getRecord().getDouble(0), 0);
+                        probe.next();
+                        Assert.assertEquals(1.0, probe.getRecord().getDouble(0), 0);
+                        Assert.assertFalse(probe.hasNext());
+                    }
                 }
-            }
+            });
         });
     }
 

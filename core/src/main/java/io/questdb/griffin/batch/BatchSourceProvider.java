@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.batch;
 
+import io.questdb.griffin.batch.plan.ExplainNode;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 
@@ -36,6 +37,15 @@ public interface BatchSourceProvider {
      * Describes the source for EXPLAIN; {@code arguments} holds the arguments of its call as written.
      */
     ExplainNode explain(ObjList<CharSequence> arguments);
+
+    /**
+     * Whether the record of the provider's cursor finds a value only when it is read, at a cost such as the walk of a
+     * directory. A filter over the source then runs on the record, which the source reads in full only for a row that
+     * passes, see {@link CursorBatchSource}.
+     */
+    default boolean isReadOnDemand() {
+        return false;
+    }
 
     /**
      * Returns a source of the given columns of the provider's metadata, in that order. Closing the source closes the

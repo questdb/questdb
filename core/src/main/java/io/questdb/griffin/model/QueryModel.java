@@ -111,6 +111,7 @@ public class QueryModel implements Mutable, ExecutionModel, Sinkable {
     private final ObjList<ExpressionNode> expressionModels = new ObjList<>();
     private final ObjList<ExpressionNode> groupBy = new ObjList<>();
     private final LowerCaseCharSequenceObjHashMap<CharSequence> hintsMap = new LowerCaseCharSequenceObjHashMap<>();
+    private final ObjList<CharSequence> ignoredHints = new ObjList<>();
     private final HorizonJoinContext horizonJoinContext = new HorizonJoinContext();
     private final ObjList<ExpressionNode> joinColumns = new ObjList<>(4);
     private final ObjList<QueryModel> joinModels = new ObjList<>();
@@ -158,6 +159,7 @@ public class QueryModel implements Mutable, ExecutionModel, Sinkable {
     // Each IntList contains indices into groupBy for columns active in that grouping set.
     // Empty IntList = empty set () = grand total. Null means no GROUPING SETS syntax.
     private ObjList<IntList> groupingSets;
+    private boolean isComputedSetOrderWrapper;
     private boolean isCteModel;
     private boolean isUpdateModel;
     // whether the parser parsed the model from the text of a view the statement reads, see isWrittenInView()
@@ -264,6 +266,13 @@ public class QueryModel implements Mutable, ExecutionModel, Sinkable {
         hintsMap.put(key, value);
     }
 
+    /**
+     * Adds the note EXPLAIN shows for a plan hint the parser dropped, see {@link io.questdb.griffin.SqlHints#isPlanHint}.
+     */
+    public void addIgnoredHint(CharSequence note) {
+        ignoredHints.add(note);
+    }
+
     public void addJoinColumn(ExpressionNode node) {
         joinColumns.add(node);
     }
@@ -345,6 +354,7 @@ public class QueryModel implements Mutable, ExecutionModel, Sinkable {
         //  default is SELECT
         isUpdateModel = false;
         isCommaJoin = false;
+        isComputedSetOrderWrapper = false;
         isWrittenInView = false;
         isCteModel = false;
         modelType = ExecutionModel.QUERY;
@@ -372,6 +382,7 @@ public class QueryModel implements Mutable, ExecutionModel, Sinkable {
         auditedDecls.clear();
         overridableDecls.clear();
         hintsMap.clear();
+        ignoredHints.clear();
         asOfJoinTolerance = null;
         horizonJoinContext.clear();
         windowJoinContext.clear();
@@ -482,6 +493,10 @@ public class QueryModel implements Mutable, ExecutionModel, Sinkable {
 
     public HorizonJoinContext getHorizonJoinContext() {
         return horizonJoinContext;
+    }
+
+    public ObjList<CharSequence> getIgnoredHints() {
+        return ignoredHints;
     }
 
     public ObjList<ExpressionNode> getJoinColumns() {
@@ -754,6 +769,10 @@ public class QueryModel implements Mutable, ExecutionModel, Sinkable {
         return isCommaJoin;
     }
 
+    public boolean isComputedSetOrderWrapper() {
+        return isComputedSetOrderWrapper;
+    }
+
     public boolean isCteModel() {
         return isCteModel;
     }
@@ -857,6 +876,10 @@ public class QueryModel implements Mutable, ExecutionModel, Sinkable {
 
     public void setCacheable(boolean b) {
         cacheable = b;
+    }
+
+    public void setComputedSetOrderWrapper(boolean isComputedSetOrderWrapper) {
+        this.isComputedSetOrderWrapper = isComputedSetOrderWrapper;
     }
 
     /**

@@ -98,6 +98,7 @@ public class VarcharGroupByResultConsumerTest extends AbstractCairoTest {
                 "SELECT a.k, b.v FROM (SELECT ts, k, %s v FROM src SAMPLE BY 1d) a " +
                         "ASOF JOIN (SELECT v, ts FROM dimts ORDER BY ts LIMIT 100) b ON (v) ORDER BY a.k",
                 "AsOf Join Light",
+                "Asof Join",
                 true,
                 "k\tv\n" + matchedRows() + NULL_GROUP + "\t\n"
         );
@@ -110,6 +111,7 @@ public class VarcharGroupByResultConsumerTest extends AbstractCairoTest {
                 "SELECT d.k FROM (SELECT DISTINCT v FROM (SELECT k, %s v FROM src)) x JOIN dimk d ON x.v = d.v ORDER BY d.k",
                 // DISTINCT compiles to GROUP BY
                 "GroupBy",
+                "Group By",
                 false,
                 "k\n" + perGroup(k -> k + "\n")
         );
@@ -120,6 +122,7 @@ public class VarcharGroupByResultConsumerTest extends AbstractCairoTest {
         assertEveryFunction(
                 "SELECT a.k, d.v FROM (SELECT k, %s v FROM src) a FULL JOIN dim d ON a.v = d.v ORDER BY a.k, d.v",
                 "Hash Full Outer Join Light",
+                "Hash Full Join",
                 false,
                 "k\tv\nnull\tkiwi\n" + matchedRows() + NULL_GROUP + "\t\n"
         );
@@ -130,6 +133,7 @@ public class VarcharGroupByResultConsumerTest extends AbstractCairoTest {
         assertEveryFunction(
                 "SELECT min(k) k, v, count() c FROM (SELECT k, %s v FROM src) GROUP BY v ORDER BY k",
                 "GroupBy",
+                "Group By",
                 true,
                 "k\tv\tc\n" + perGroup(k -> k + "\t" + valueOf(k) + "\t1\n")
         );
@@ -140,6 +144,7 @@ public class VarcharGroupByResultConsumerTest extends AbstractCairoTest {
         // the grand total row has a NULL v, the smallest k and the count of all groups
         assertEveryFunction(
                 "SELECT min(k) k, v, count() c FROM (SELECT k, %s v FROM src) GROUP BY ROLLUP(v) ORDER BY k, c",
+                null,
                 null,
                 true,
                 "k\tv\tc\n" + perGroup(k -> k + "\t" + valueOf(k) + "\t1\n" + (k == 1 ? "1\t\t" + NULL_GROUP + "\n" : ""))
@@ -179,6 +184,7 @@ public class VarcharGroupByResultConsumerTest extends AbstractCairoTest {
                     assertQuery("SELECT a.k, d.v FROM (SELECT k, " + function + " v FROM grown) a JOIN grown_dim d ON a.v = d.v ORDER BY a.k")
                             .noLeakCheck()
                             .withPlanContaining("Hash Join Light")
+                            .withBatchPlanContaining("Hash Join", "Group By")
                             .returns(c[1]);
                 }
             }
@@ -191,6 +197,7 @@ public class VarcharGroupByResultConsumerTest extends AbstractCairoTest {
         assertEveryFunction(
                 "SELECT a.k, d.v FROM dim d JOIN (SELECT k, %s v FROM src) a ON a.v = d.v ORDER BY a.k",
                 "Hash Join Light",
+                "Hash Join",
                 false,
                 "k\tv\n" + matchedRows()
         );
@@ -203,6 +210,7 @@ public class VarcharGroupByResultConsumerTest extends AbstractCairoTest {
         assertEveryFunction(
                 "WITH a AS (SELECT k, %s v FROM src) SELECT a.k, b.k FROM a JOIN a b ON a.v = b.v ORDER BY a.k",
                 "Hash Join Light",
+                "Hash Join",
                 false,
                 "k\tk1\n" + perGroup(k -> k + "\t" + k + "\n")
         );
@@ -214,6 +222,7 @@ public class VarcharGroupByResultConsumerTest extends AbstractCairoTest {
         assertEveryFunction(
                 "SELECT a.k, d.v FROM (SELECT k, %s v FROM src) a JOIN dim d ON a.v = d.v ORDER BY a.k",
                 "Hash Join Light",
+                "Hash Join",
                 false,
                 "k\tv\n" + matchedRows()
         );
@@ -224,6 +233,7 @@ public class VarcharGroupByResultConsumerTest extends AbstractCairoTest {
         assertEveryFunction(
                 "SELECT a.k, d.v FROM (SELECT k, %s v FROM src) a LEFT JOIN dim d ON a.v = d.v ORDER BY a.k",
                 "Hash Left Outer Join Light",
+                "Hash Left Join",
                 false,
                 "k\tv\n" + matchedRows() + NULL_GROUP + "\t\n"
         );
@@ -235,6 +245,7 @@ public class VarcharGroupByResultConsumerTest extends AbstractCairoTest {
                 "SELECT a.k, b.v FROM (SELECT ts, k, %s v FROM src SAMPLE BY 1d) a " +
                         "LT JOIN (SELECT v, ts FROM dimts ORDER BY ts LIMIT 100) b ON (v) ORDER BY a.k",
                 "Lt Join Light",
+                "Lt Join",
                 true,
                 "k\tv\n" + matchedRows() + NULL_GROUP + "\t\n"
         );
@@ -288,6 +299,7 @@ public class VarcharGroupByResultConsumerTest extends AbstractCairoTest {
                                     .noLeakCheck()
                                     .withCompiler(compiler)
                                     .withContext(ctx)
+                                    .withBatchPlanContaining("Hash Join", "Group By")
                                     .assertsPlanContaining("Hash Join Light", "Async Group By");
                             assertQuery(query)
                                     .noLeakCheck()
@@ -307,6 +319,7 @@ public class VarcharGroupByResultConsumerTest extends AbstractCairoTest {
         assertEveryFunction(
                 "SELECT d.v FROM (SELECT %s v FROM src WHERE k = 9) a JOIN dim d ON a.v = d.v ORDER BY d.v",
                 "Hash Join Light",
+                "Hash Join",
                 false,
                 "v\ncherry\n"
         );
@@ -319,6 +332,7 @@ public class VarcharGroupByResultConsumerTest extends AbstractCairoTest {
         assertEveryFunction(
                 "SELECT length(d.v) n FROM (SELECT %s v FROM src WHERE k = 10) a JOIN dim d ON a.v = d.v ORDER BY n",
                 "Hash Join Light",
+                "Hash Join",
                 false,
                 "n\n" + LONG_VALUE.length() + "\n"
         );
@@ -330,6 +344,7 @@ public class VarcharGroupByResultConsumerTest extends AbstractCairoTest {
         assertEveryFunction(
                 "SELECT k, regexp_replace(v, '^(.+)$', '$1') r FROM (SELECT k, %s v FROM src) ORDER BY k",
                 null,
+                null,
                 true,
                 "k\tr\n" + perGroup(k -> k + "\t" + valueOf(k) + "\n")
         );
@@ -340,6 +355,7 @@ public class VarcharGroupByResultConsumerTest extends AbstractCairoTest {
         assertEveryFunction(
                 "SELECT a.k, d.v FROM (SELECT k, %s v FROM src) a RIGHT JOIN dim d ON a.v = d.v ORDER BY a.k",
                 "Hash Right Outer Join Light",
+                "Hash Right Join",
                 false,
                 "k\tv\nnull\tkiwi\n" + matchedRows()
         );
@@ -352,6 +368,7 @@ public class VarcharGroupByResultConsumerTest extends AbstractCairoTest {
         assertEveryFunction(
                 "SELECT a.k, d.v FROM (SELECT k, %s v FROM (SELECT * FROM src UNION ALL SELECT * FROM src)) a JOIN dim d ON a.v = d.v ORDER BY a.k",
                 "GroupBy vectorized: false",
+                "Group By",
                 false,
                 "k\tv\n" + matchedRows()
         );
@@ -363,22 +380,32 @@ public class VarcharGroupByResultConsumerTest extends AbstractCairoTest {
         assertEveryFunction(
                 "SELECT k, count() OVER (PARTITION BY v) c FROM (SELECT k, %s v FROM src) ORDER BY k",
                 "Window",
+                "Cached Window",
                 true,
                 "k\tc\n" + perGroup(k -> k + "\t1\n")
         );
     }
 
-    private void assertEveryFunction(String queryTemplate, @Nullable String planFragment, boolean isSizeKnown, String expected) throws Exception {
+    private void assertEveryFunction(
+            String queryTemplate,
+            @Nullable String planFragment,
+            @Nullable String batchPlanFragment,
+            boolean isSizeKnown,
+            String expected
+    ) throws Exception {
         assertMemoryLeak(() -> {
             createTables();
             for (String argument : ARGUMENTS) {
                 for (String function : FUNCTIONS) {
                     final String query = String.format(queryTemplate, String.format(function, argument));
-                    assertQuery(query)
+                    final io.questdb.test.QueryAssertion assertion = assertQuery(query)
                             .noLeakCheck()
                             .withPlanContaining(planFragment)
-                            .expectSize(isSizeKnown)
-                            .returns(expected);
+                            .expectSize(isSizeKnown);
+                    if (batchPlanFragment != null) {
+                        assertion.withBatchPlanContaining(batchPlanFragment);
+                    }
+                    assertion.returns(expected);
                 }
             }
         });

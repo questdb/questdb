@@ -41,14 +41,14 @@
 use crate::allocator::AcVec;
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::arena::Arena;
-use crate::kernel::expr::array::{self, to_int, write, write_rows, Array, Int};
+use crate::kernel::expr::array::{self, entry_size, to_int, write, Array, Int};
 use crate::kernel::expr::errors::{ErrorKind, Fault, RowError};
 use crate::kernel::expr::ops::array::kernels::{is_shared, keep_rows, next, Arrays, Limit, Shape};
 use crate::kernel::expr::ops::array::{array_arg, check_call, extra, is_declared_array};
 use crate::kernel::expr::ops::text::kernels::compute;
 use crate::kernel::expr::ops::{convert_arg, Family};
 use crate::kernel::expr::program::{Context, RawInstr};
-use crate::kernel::expr::registry::{Args, Conversion, Cx, Kernel, Mode, Op, Staging};
+use crate::kernel::expr::registry::{text_arena, Args, Conversion, Cx, Kernel, Mode, Op, Staging};
 use crate::kernel::expr::types::{nulls, tag, SqlType};
 use crate::kernel::expr::vector::{PerRow, Sel, Vector};
 use crate::kernel::expr::view::View;
@@ -86,11 +86,7 @@ fn resolve(
                 };
                 convert_arg(raw, cx, index, target, Mode::Implicit, conversions)?;
             }
-            Ok(Some(Op::Kernel(Kernel::new(
-                "ARRAY_LITERAL",
-                literal,
-                false,
-            ))))
+            Ok(Some(Op::Kernel(Kernel::new(literal, false))))
         }
         "ARRAY_STACK" => {
             check_call(raw, count.max(2), count.max(2) - 1)?;
@@ -101,8 +97,8 @@ fn resolve(
                 }
             }
             Ok(Some(Op::Staged {
-                kernel: Kernel::new("ARRAY_STACK", stack, true),
-                staging: Staging { operand: limit_first, keep: keep_stacked },
+                kernel: Kernel::new(stack, true),
+                staging: &Staging { operand: limit_first, keep: keep_stacked },
             }))
         }
         "ARRAY_BUILD" => {
@@ -123,8 +119,8 @@ fn resolve(
                 }
             }
             Ok(Some(Op::Staged {
-                kernel: Kernel::new("ARRAY_BUILD", build, true),
-                staging: Staging { operand: limit_first, keep: keep_built },
+                kernel: Kernel::new(build, true),
+                staging: &Staging { operand: limit_first, keep: keep_built },
             }))
         }
         _ => Ok(None),
@@ -149,8 +145,8 @@ fn limit_of(args: &Args, position: i64) -> KernelResult<Limit> {
     Ok(Limit { max, position })
 }
 
-/// All rows have one shape, so the elements go into the arena column by
-/// column, without a look at the types of the operands for each row.
+/// All rows have one shape, so `literal()` reserves contiguous `u64`-aligned arena memory once,
+/// precomputes the shape header and view head, and writes entries and views in a single pass.
 fn literal(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
     let count = args.len();
     let dims = cx.ty.array_dims();
@@ -160,41 +156,244 @@ fn literal(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
         *length = to_int(extra(cx, count, index)? as usize);
     }
     let shape = shape.as_slice();
+    let head_bytes = entry_size(dims, 0);
+    let head_words = head_bytes / std::mem::size_of::<u64>();
+    let mut header_bytes = [0u8; array::MAX_DIMS * std::mem::size_of::<Int>()];
+    for (dst, &length) in header_bytes.as_chunks_mut::<4>().0.iter_mut().zip(shape) {
+        *dst = length;
+    }
+    let mut header = [0u64; array::MAX_DIMS.div_ceil(2)];
+    for (dst, &chunk) in header.iter_mut().zip(header_bytes.as_chunks::<8>().0) {
+        *dst = u64::from_ne_bytes(chunk);
+    }
+    let header = &header[..head_words];
+    let size = entry_size(dims, count);
+    let stride_words = size / std::mem::size_of::<u64>();
+    let code = cx.ty.with_array_dims(dims).code();
+    let view_head = View::array_head(size, code)?;
+
     let is_shared = is_shared(args)?;
     let rows = if is_shared { 1 } else { cx.rows };
     let sel = if is_shared { Sel::All(1) } else { cx.sel };
+    let selected = sel.len();
     let failures = &*cx.failures;
-    let (views, arena) = out.views(rows)?;
-    write_rows(
-        arena,
-        cx.ty,
-        shape,
-        sel.len(),
-        |grid| {
-            for index in 0..count {
-                let arg = args.get(index)?;
-                if args.ty(index)?.tag() == tag::BOOLEAN {
-                    let values = arg.per_row::<u8>(rows)?;
-                    grid.set(index, |at| values.at(sel.row(at)) as f64);
-                } else {
-                    let values = arg.per_row::<f64>(rows)?;
-                    grid.set(index, |at| values.at(sel.row(at)));
+    let views = out.dense::<View>(rows)?;
+    if selected == 0 {
+        return Ok(());
+    }
+    let total = size.saturating_mul(selected);
+    let arena = text_arena(&mut cx.texts)?;
+    let raw = arena.reserve(total, std::mem::align_of::<f64>())?;
+    let base_addr = raw.as_ptr() as u64;
+    // SAFETY: `arena.reserve` returns 8-byte aligned memory of `total` bytes, a multiple of 8.
+    let words = unsafe {
+        std::slice::from_raw_parts_mut(
+            raw.as_mut_ptr().cast::<u64>(),
+            total / std::mem::size_of::<u64>(),
+        )
+    };
+    let has_failures = !is_shared && failures.has_root_failures();
+    let all_doubles =
+        (0..count).all(|index| args.ty(index).is_ok_and(|ty| ty.tag() != tag::BOOLEAN));
+
+    if let Sel::All(n) = sel {
+        if !has_failures && all_doubles && head_words == 1 {
+            let head0 = header[0];
+            match count {
+                1 => {
+                    let v0 = args.get(0)?.per_row::<f64>(rows)?;
+                    write_literal_1(words, views, n, base_addr, view_head, head0, v0);
+                    arena.commit(total)?;
+                    if is_shared {
+                        out.share_first()?;
+                    }
+                    return Ok(());
                 }
+                2 => {
+                    let v0 = args.get(0)?.per_row::<f64>(rows)?;
+                    let v1 = args.get(1)?.per_row::<f64>(rows)?;
+                    write_literal_2(words, views, n, base_addr, view_head, head0, v0, v1);
+                    arena.commit(total)?;
+                    if is_shared {
+                        out.share_first()?;
+                    }
+                    return Ok(());
+                }
+                3 => {
+                    let v0 = args.get(0)?.per_row::<f64>(rows)?;
+                    let v1 = args.get(1)?.per_row::<f64>(rows)?;
+                    let v2 = args.get(2)?.per_row::<f64>(rows)?;
+                    write_literal_3(words, views, n, base_addr, view_head, head0, v0, v1, v2);
+                    arena.commit(total)?;
+                    if is_shared {
+                        out.share_first()?;
+                    }
+                    return Ok(());
+                }
+                4 => {
+                    let v0 = args.get(0)?.per_row::<f64>(rows)?;
+                    let v1 = args.get(1)?.per_row::<f64>(rows)?;
+                    let v2 = args.get(2)?.per_row::<f64>(rows)?;
+                    let v3 = args.get(3)?.per_row::<f64>(rows)?;
+                    write_literal_4(words, views, n, base_addr, view_head, head0, v0, v1, v2, v3);
+                    arena.commit(total)?;
+                    if is_shared {
+                        out.share_first()?;
+                    }
+                    return Ok(());
+                }
+                _ => {}
             }
-            Ok(())
-        },
-        |at, view| {
-            let row = sel.row(at);
-            if let Some(out) = views.get_mut(row) {
-                let is_failed = !is_shared && failures.is_failed(row);
-                *out = if is_failed { View::NULL } else { view };
+        }
+    }
+
+    // General path: write shape headers and views in one pass, then fill elements per column.
+    let mut addr = base_addr;
+    for (at, entry) in words.chunks_exact_mut(stride_words).enumerate() {
+        entry[..head_words].copy_from_slice(header);
+        let row = sel.row(at);
+        if let Some(slot) = views.get_mut(row) {
+            let is_failed = has_failures && failures.is_failed(row);
+            *slot = if is_failed {
+                View::NULL
+            } else {
+                View::of_head(view_head, addr)
+            };
+        }
+        addr += size as u64;
+    }
+    for index in 0..count {
+        let arg = args.get(index)?;
+        let slot = head_words + index;
+        if args.ty(index)?.tag() == tag::BOOLEAN {
+            let values = arg.per_row::<u8>(rows)?;
+            for (at, entry) in words.chunks_exact_mut(stride_words).enumerate() {
+                entry[slot] = (values.at(sel.row(at)) as f64).to_bits();
             }
-        },
-    )?;
+        } else {
+            let values = arg.per_row::<f64>(rows)?;
+            for (at, entry) in words.chunks_exact_mut(stride_words).enumerate() {
+                entry[slot] = values.at(sel.row(at)).to_bits();
+            }
+        }
+    }
+    arena.commit(total)?;
     if is_shared {
         out.share_first()?;
     }
     Ok(())
+}
+
+#[inline(never)]
+fn write_literal_1(
+    words: &mut [u64],
+    views: &mut [View],
+    rows: usize,
+    mut addr: u64,
+    view_head: u64,
+    head0: u64,
+    v0: PerRow<'_, f64>,
+) {
+    let entries = words.as_chunks_mut::<2>().0;
+    for (row, (entry, view)) in entries
+        .iter_mut()
+        .zip(views.iter_mut())
+        .take(rows)
+        .enumerate()
+    {
+        *entry = [head0, v0.at(row).to_bits()];
+        *view = View::of_head(view_head, addr);
+        addr += 16;
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn write_literal_2(
+    words: &mut [u64],
+    views: &mut [View],
+    rows: usize,
+    mut addr: u64,
+    view_head: u64,
+    head0: u64,
+    v0: PerRow<'_, f64>,
+    v1: PerRow<'_, f64>,
+) {
+    let entries = words.as_chunks_mut::<3>().0;
+    for (row, (entry, view)) in entries
+        .iter_mut()
+        .zip(views.iter_mut())
+        .take(rows)
+        .enumerate()
+    {
+        *entry = [head0, v0.at(row).to_bits(), v1.at(row).to_bits()];
+        *view = View::of_head(view_head, addr);
+        addr += 24;
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn write_literal_3(
+    words: &mut [u64],
+    views: &mut [View],
+    rows: usize,
+    mut addr: u64,
+    view_head: u64,
+    head0: u64,
+    v0: PerRow<'_, f64>,
+    v1: PerRow<'_, f64>,
+    v2: PerRow<'_, f64>,
+) {
+    let entries = words.as_chunks_mut::<4>().0;
+    for (row, (entry, view)) in entries
+        .iter_mut()
+        .zip(views.iter_mut())
+        .take(rows)
+        .enumerate()
+    {
+        *entry = [
+            head0,
+            v0.at(row).to_bits(),
+            v1.at(row).to_bits(),
+            v2.at(row).to_bits(),
+        ];
+        *view = View::of_head(view_head, addr);
+        addr += 32;
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn write_literal_4(
+    words: &mut [u64],
+    views: &mut [View],
+    rows: usize,
+    mut addr: u64,
+    view_head: u64,
+    head0: u64,
+    v0: PerRow<'_, f64>,
+    v1: PerRow<'_, f64>,
+    v2: PerRow<'_, f64>,
+    v3: PerRow<'_, f64>,
+) {
+    let entries = words.as_chunks_mut::<5>().0;
+    for (row, (entry, view)) in entries
+        .iter_mut()
+        .zip(views.iter_mut())
+        .take(rows)
+        .enumerate()
+    {
+        *entry = [
+            head0,
+            v0.at(row).to_bits(),
+            v1.at(row).to_bits(),
+            v2.at(row).to_bits(),
+            v3.at(row).to_bits(),
+        ];
+        *view = View::of_head(view_head, addr);
+        addr += 40;
+    }
 }
 
 /// The lengths of `count` arrays like `first`, side by side.

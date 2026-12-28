@@ -50,7 +50,6 @@ public class HavingTest extends AbstractCairoTest {
     public void testAggregateInSelectAndHaving() throws Exception {
         assertQuery("SELECT k, sum(v) s FROM t GROUP BY k HAVING sum(v) > 5 ORDER BY k NULLS FIRST")
                 .ddl(DDL, ROWS)
-                .onBothEngines()
                 .returns("""
                         k\ts
                         \t7
@@ -63,7 +62,6 @@ public class HavingTest extends AbstractCairoTest {
     public void testAggregateOnlyInHaving() throws Exception {
         assertQuery("SELECT k FROM t GROUP BY k HAVING count(*) > 1 ORDER BY k")
                 .ddl(DDL, ROWS)
-                .onBothEngines()
                 .returns("""
                         k
                         a
@@ -103,7 +101,6 @@ public class HavingTest extends AbstractCairoTest {
             // unlike in DuckDB, NULL <> 'c' holds in QuestDB, as it does in WHERE, so the NULL group stays
             assertQuery("SELECT k, sum(v) s FROM t GROUP BY k HAVING sum(v) > 5 AND k <> 'c' ORDER BY k NULLS FIRST")
                     .noLeakCheck()
-                    .onBothEngines()
                     .returns("""
                             k\ts
                             \t7
@@ -111,7 +108,6 @@ public class HavingTest extends AbstractCairoTest {
                             """);
             assertQuery("SELECT k, sum(v) s FROM t GROUP BY k HAVING sum(v) > 5 OR k = 'a' ORDER BY k NULLS FIRST")
                     .noLeakCheck()
-                    .onBothEngines()
                     .returns("""
                             k\ts
                             \t7
@@ -130,7 +126,6 @@ public class HavingTest extends AbstractCairoTest {
             // the grouping key is not projected, so DISTINCT reads the counts of the groups HAVING keeps
             assertQuery("SELECT DISTINCT count(*) c FROM t GROUP BY k HAVING count(*) > 1 ORDER BY c")
                     .noLeakCheck()
-                    .onBothEngines()
                     .expectSize()
                     .returns("""
                             c
@@ -139,7 +134,6 @@ public class HavingTest extends AbstractCairoTest {
             // the projection is the tuple of the groups, so DISTINCT reads the groups HAVING keeps
             assertQuery("SELECT DISTINCT k, count(*) c FROM t GROUP BY k HAVING count(*) > 1 ORDER BY k")
                     .noLeakCheck()
-                    .onBothEngines()
                     .expectSize()
                     .returns("""
                             k\tc
@@ -178,6 +172,21 @@ public class HavingTest extends AbstractCairoTest {
     public void testFilterRunsAboveTheAggregate() throws Exception {
         assertQuery("SELECT k FROM t GROUP BY k HAVING count(*) > 1")
                 .ddl(DDL, ROWS)
+                .withBatchPlan("""
+                        -------------------------------------------
+                        | Id | Operation        | Table | Workers |
+                        -------------------------------------------
+                        |  0 | Projection       |       |       1 |
+                        |* 1 | └─Filter         |       |       1 |
+                        |  2 |   └─Group By     |       |       1 |
+                        |  3 |     └─Table Scan | t     |       1 |
+                        -------------------------------------------
+
+                          0 - columns: [k]
+                          1 - filter: count > 1
+                          2 - keys: [k]
+                              values: [count()]
+                        """)
                 .assertsPlan("""
                         SelectedRecord
                             Filter filter: 1<count
@@ -195,7 +204,6 @@ public class HavingTest extends AbstractCairoTest {
         assertQuery("SELECT k, count(*) c FROM t GROUP BY k HAVING k IS NULL")
                 .ddl(DDL, ROWS)
                 .expectSize()
-                .onBothEngines()
                 .returns("""
                         k\tc
                         \t1
@@ -243,7 +251,6 @@ public class HavingTest extends AbstractCairoTest {
             // the optimiser drops a predicate that holds for every group, so the size of the groups stays known
             assertQuery("SELECT k, count() c FROM t GROUP BY k HAVING true ORDER BY k NULLS FIRST")
                     .noLeakCheck()
-                    .onBothEngines()
                     .expectSize()
                     .returns("""
                             k\tc
@@ -254,7 +261,6 @@ public class HavingTest extends AbstractCairoTest {
                             """);
             assertQuery("SELECT k, count() c FROM t GROUP BY k HAVING 1 = 2")
                     .noLeakCheck()
-                    .onBothEngines()
                     .returns("k\tc\n");
         });
     }
@@ -264,7 +270,6 @@ public class HavingTest extends AbstractCairoTest {
         // the columns of the SELECT list outside any aggregate are the grouping keys, as they are without HAVING
         assertQuery("SELECT k, sum(v) s FROM t HAVING sum(v) > 5 ORDER BY k NULLS FIRST")
                 .ddl(DDL, ROWS)
-                .onBothEngines()
                 .returns("""
                         k\ts
                         \t7
@@ -277,7 +282,6 @@ public class HavingTest extends AbstractCairoTest {
     public void testInSubquery() throws Exception {
         assertQuery("SELECT k, v FROM t WHERE k IN (SELECT k FROM t GROUP BY k HAVING sum(v) > 9) ORDER BY k, v")
                 .ddl(DDL, ROWS)
-                .onBothEngines()
                 .returns("""
                         k\tv
                         b\t10
@@ -308,7 +312,6 @@ public class HavingTest extends AbstractCairoTest {
     public void testJoin() throws Exception {
         assertQuery("SELECT t1.k, count(*) c FROM t t1 JOIN t t2 ON t1.k = t2.k GROUP BY t1.k HAVING count(*) > 1 ORDER BY t1.k")
                 .ddl(DDL, ROWS)
-                .onBothEngines()
                 .returns("""
                         k\tc
                         a\t4
@@ -321,6 +324,20 @@ public class HavingTest extends AbstractCairoTest {
         // a conjunct that reads grouping keys alone holds for a group exactly when it holds for each of its rows
         assertQuery("SELECT k, sum(v) s FROM t GROUP BY k HAVING sum(v) > 5 AND k <> 'c'")
                 .ddl(DDL, ROWS)
+                .withBatchPlan("""
+                        -----------------------------------------
+                        | Id | Operation      | Table | Workers |
+                        -----------------------------------------
+                        |* 0 | Filter         |       |       1 |
+                        |  1 | └─Group By     |       |       1 |
+                        |* 2 |   └─Table Scan | t     |       1 |
+                        -----------------------------------------
+
+                          0 - filter: s > 5
+                          1 - keys: [k]
+                              values: [sum(v) AS s]
+                          2 - filter: k <> 'c'
+                        """)
                 .assertsPlan("""
                         Filter filter: 5<s
                             Async JIT Group By workers: 1
@@ -397,12 +414,10 @@ public class HavingTest extends AbstractCairoTest {
             execute(ROWS);
             assertQuery("SELECT sum(v) FROM t HAVING sum(v) > 100")
                     .noLeakCheck()
-                    .onBothEngines()
                     .noRandomAccess()
                     .returns("sum\n");
             assertQuery("SELECT sum(v) FROM t HAVING sum(v) > 1")
                     .noLeakCheck()
-                    .onBothEngines()
                     .noRandomAccess()
                     .returns("""
                             sum
@@ -411,12 +426,10 @@ public class HavingTest extends AbstractCairoTest {
             // the row count has a fast path that HAVING must not take
             assertQuery("SELECT count(*) FROM t HAVING count(*) > 100")
                     .noLeakCheck()
-                    .onBothEngines()
                     .noRandomAccess()
                     .returns("count\n");
             assertQuery("SELECT count(*) FROM t WHERE v < 0 HAVING count(*) = 0")
                     .noLeakCheck()
-                    .onBothEngines()
                     .noRandomAccess()
                     .returns("""
                             count
@@ -430,7 +443,6 @@ public class HavingTest extends AbstractCairoTest {
         assertQuery("SELECT k, sum(v) s FROM t GROUP BY k HAVING count(*) > 1 ORDER BY s DESC LIMIT 1")
                 .ddl(DDL, ROWS)
                 .expectSize()
-                .onBothEngines()
                 .returns("""
                         k\ts
                         c\t11
@@ -475,7 +487,6 @@ public class HavingTest extends AbstractCairoTest {
                 .ddl(DDL, ROWS)
                 .timestamp("ts")
                 .noRandomAccess()
-                .onBothEngines()
                 .returns("""
                         ts\ts
                         2024-01-02T00:00:00.000000Z\t18
@@ -486,7 +497,6 @@ public class HavingTest extends AbstractCairoTest {
     public void testScalarSubquery() throws Exception {
         assertQuery("SELECT k, sum(d) s FROM t GROUP BY k HAVING sum(d) > (SELECT avg(d) FROM t) ORDER BY k NULLS FIRST")
                 .ddl(DDL, ROWS)
-                .onBothEngines()
                 .returns("""
                         k\ts
                         \t7.0
@@ -506,7 +516,6 @@ public class HavingTest extends AbstractCairoTest {
                     SELECT k FROM t GROUP BY k HAVING count(*) = 1
                     ORDER BY k NULLS FIRST""")
                     .noLeakCheck()
-                    .onBothEngines()
                     .returns("""
                             k
 
@@ -516,7 +525,6 @@ public class HavingTest extends AbstractCairoTest {
                             """);
             assertQuery("WITH g AS (SELECT k, sum(v) s FROM t GROUP BY k HAVING sum(v) > 5) SELECT * FROM g ORDER BY k NULLS FIRST")
                     .noLeakCheck()
-                    .onBothEngines()
                     .returns("""
                             k\ts
                             \t7
@@ -552,7 +560,6 @@ public class HavingTest extends AbstractCairoTest {
                 ORDER BY r""")
                 .ddl(DDL, ROWS)
                 .expectSize()
-                .onBothEngines()
                 .returns("""
                         k\ts\tr
                         c\t11\t1

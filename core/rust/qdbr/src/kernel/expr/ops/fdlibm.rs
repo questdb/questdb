@@ -26,7 +26,8 @@
 //! of the vector functions in [`super::vmath`].
 //!
 //! The vector functions call `rem_pio2`, `asin`, `acos`, `atan`, `atan2`
-//! and `pow` here for the lanes with rare arguments. The other functions
+//! and `pow` here for the lanes with rare arguments, and the moving averages
+//! of windows call `exp`, one row after another. The other functions
 //! serve the tests: they check each vector function against its scalar
 //! counterpart, and every scalar function against the bits of Java's
 //! `StrictMath`, which Java specifies as fdlibm's results.
@@ -1086,7 +1087,6 @@ pub fn atan2(y: f64, x: f64) -> f64 {
 // exp
 // ---------------------------------------------------------------------------
 
-#[cfg(test)]
 const HALF: [f64; 2] = [0.5, -0.5];
 /// 2^-1000: 0x1.0p-1000
 pub(super) const TWOM1000: f64 = f64::from_bits(0x0170_0000_0000_0000);
@@ -1122,7 +1122,6 @@ pub(super) const P5: f64 = f64::from_bits(0x3e66_3769_72be_a4d0);
 /// `x` reduces to `k*ln2 + r` with `|r| <= 0.5*ln2`, a rational function
 /// gives `exp(r)`, and `k` scales it back. `exp(+Inf)` is `+Inf`,
 /// `exp(-Inf)` is 0.
-#[cfg(test)]
 #[inline]
 pub fn exp(x: f64) -> f64 {
     let mut x = x;

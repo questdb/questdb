@@ -27,8 +27,8 @@ package io.questdb.griffin;
 /**
  * Names the aggregate algorithm a concrete factory implements, so the batch engine binds a native aggregate kernel
  * to the resolved overload rather than updating the factory's function row by row. Argument types come from the
- * overload and constants from the bound call. The family determines the argument demand of its kernel. An extension
- * with its own algorithm can supply a kernel through {@link io.questdb.griffin.batch.AggregateKernelFactory}.
+ * overload and constants from the bound call. The family determines the argument demand of its kernel. The batch engine
+ * refuses the aggregate of a factory that names no family.
  *
  * <p>Built-in factories are registered in {@link BuiltinFunctionLowerings}; custom factories may override
  * {@link FunctionFactory#getAggregateLowering()}.

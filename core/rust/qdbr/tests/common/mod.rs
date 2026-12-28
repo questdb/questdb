@@ -23,7 +23,7 @@ use parquet::{
 };
 use qdb_core::col_type::{ColumnType, ColumnTypeTag};
 use questdbr::{
-    allocator::{MemTracking, QdbAllocator},
+    allocator::{Accounts, MemTracking, QdbAllocator},
     parquet_read::{DecodeContext, ParquetDecoder, RowGroupBuffers},
 };
 
@@ -75,6 +75,7 @@ pub fn non_null_only<T: Clone>(all: &[T], nulls: &[bool]) -> Vec<T> {
 struct TestAlloc {
     _mem_tracking: Box<MemTracking>,
     _tagged_used: Box<AtomicUsize>,
+    _accounts: Box<Accounts>,
     allocator: QdbAllocator,
 }
 
@@ -82,10 +83,17 @@ impl TestAlloc {
     fn new() -> Self {
         let mem_tracking = Box::new(MemTracking::new());
         let tagged_used = Box::new(AtomicUsize::new(0));
-        let allocator = QdbAllocator::new(&*mem_tracking, std::ptr::null(), &*tagged_used, 65);
+        let accounts = Box::new(Accounts::new(
+            &*mem_tracking,
+            std::ptr::null(),
+            &*tagged_used,
+            65,
+        ));
+        let allocator = accounts.allocator();
         Self {
             _mem_tracking: mem_tracking,
             _tagged_used: tagged_used,
+            _accounts: accounts,
             allocator,
         }
     }

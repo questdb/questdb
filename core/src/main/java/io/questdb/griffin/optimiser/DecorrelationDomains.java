@@ -183,6 +183,7 @@ final class DecorrelationDomains implements Mutable {
         final JoinPlan master = ctx.master();
         final ObjList<JoinInput> ordered = LogicalPlans.orderedSteps(master);
         final JoinPlan prefix = planNodes.joins.next().of(position);
+        prefix.setRuntimeFilterHint(master.getRuntimeFilterHint());
         for (int i = 0; i < inputCount; i++) {
             prefix.getOrderedInputs().add(ordered.getQuick(i));
         }
@@ -257,7 +258,7 @@ final class DecorrelationDomains implements Mutable {
     /**
      * A read of the rows of the master input {@code source} through a column of its own for each outer column
      * {@link #outerIds} holds, in that order, each paired with the source column it reads, under names of their own,
-     * see {@link OptimiserContext#uniqueSourceReadNames}: the columns of an input that nests several, see
+     * see {@link OptimiserContext#uniqueReadNames}: the columns of an input that nests several, see
      * {@link #nestUnstablePrefix}, may share a name.
      */
     private SourceReadPlan readSource(JoinInput source, int position) {
@@ -266,7 +267,7 @@ final class DecorrelationDomains implements Mutable {
         for (int i = 0, n = domainOuterIds.size(); i < n; i++) {
             read.addColumn(context.newColumnId(), sourceOutput.getColumnIndexById(ctx.masterColumn(domainOuterIds.getQuick(i))), false);
         }
-        context.uniqueSourceReadNames(read);
+        context.uniqueReadNames(read);
         return read;
     }
 

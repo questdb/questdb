@@ -48,10 +48,24 @@ import io.questdb.std.QuietCloseable;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.CharSink;
 import io.questdb.std.str.DirectString;
+import io.questdb.std.str.StringSink;
+import io.questdb.std.str.Utf16Sink;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8SplitString;
+import io.questdb.std.str.Utf8StringSink;
+import io.questdb.std.str.Utf8s;
+import org.jetbrains.annotations.Nullable;
 
+import java.util.Arrays;
+
+/**
+ * The rows of a batch as records. The record of a result keeps where the values of the batch's columns lie, and finds the
+ * physical row of a row once for the columns whose rows lie in the same order, so its reads of fixed-width values look up
+ * no column: the batch must not change until the record is bound again, see {@link #of(BatchView)}. Any other record reads
+ * the columns as they are.
+ */
 public final class BatchRecord implements Record, QuietCloseable {
+    private static final int MAX_RETAINED_SINK_CAPACITY = 64 * 1024;
     private final ObjList<BorrowedArray> arrays = new ObjList<>(0);
     private final ObjList<DirectByteSequenceView> binaries = new ObjList<>(0);
     private final ObjList<Interval> intervals = new ObjList<>(0);
@@ -61,24 +75,47 @@ public final class BatchRecord implements Record, QuietCloseable {
     private BatchCopier recordCopier;
     private final ObjList<DirectString> stringsA = new ObjList<>(0);
     private final ObjList<DirectString> stringsB = new ObjList<>(0);
+    private final DirectString strLenDirect = new DirectString();
+    private final ObjList<StringSink> strSinksA = new ObjList<>(0);
+    private final ObjList<StringSink> strSinksB = new ObjList<>(0);
+    private final Utf16LengthSink utf16LengthSink = new Utf16LengthSink();
     private final ObjList<Utf8SplitString> varcharsA = new ObjList<>(0);
     private final ObjList<Utf8SplitString> varcharsB = new ObjList<>(0);
+    private final Utf8SplitString varcharLenView = new Utf8SplitString();
+    private final ObjList<Utf8StringSink> utf8SinksA = new ObjList<>(0);
+    private final ObjList<Utf8StringSink> utf8SinksB = new ObjList<>(0);
     private BatchView batch;
+    // the addresses of the values of the columns of a result, 0 for a column each read looks at: one whose rows lie in
+    // another order than those of the others, a constant, one without values, and one whose cells hold errors, which a read
+    // raises. Null for a record of other rows.
+    private long @Nullable [] addresses;
+    // a column of the result holds keys of a static symbol table, see #getInt
+    private boolean hasStaticKeys;
+    // the order of the rows of the columns with an address, which the first of them gives: its mapping, or without one the
+    // physical row of row 0 and the stride, which is 0 while no column has an address
+    private int identityStart;
+    private int identityStep;
+    private long indexAddress;
+    // the row in that order
+    private long physicalRow;
     private int row;
-    private final boolean isResultRow;
 
     public BatchRecord() {
         this(false);
     }
 
     BatchRecord(boolean isResultRow) {
-        this.isResultRow = isResultRow;
+        addresses = isResultRow ? new long[0] : null;
     }
 
     @Override
     public void close() {
         Misc.freeObjListAndClear(arrays);
         Misc.freeObjListAndClear(records);
+        strSinksA.clear();
+        strSinksB.clear();
+        utf8SinksA.clear();
+        utf8SinksB.clear();
     }
 
     @Override
@@ -138,7 +175,22 @@ public final class BatchRecord implements Record, QuietCloseable {
 
     @Override
     public void getDecimal128(int col, Decimal128 sink) {
-        final long address = fixedAddress(col, 4);
+        final ColumnView column = batch.getColumn(col);
+        if (column.getLayout() == ColumnView.LAYOUT_COMPACT) {
+            final long address = column.fixedAddress(row, 3);
+            if (address != 0) {
+                final long value = Unsafe.getLong(address);
+                if (value == Numbers.LONG_NULL) {
+                    sink.ofRawNull();
+                } else {
+                    sink.ofRaw(value);
+                }
+            } else {
+                sink.ofRawNull();
+            }
+            return;
+        }
+        final long address = column.fixedAddress(row, 4);
         if (address != 0) {
             sink.ofRaw(Unsafe.getLong(address), Unsafe.getLong(address + Long.BYTES));
         } else {
@@ -154,7 +206,22 @@ public final class BatchRecord implements Record, QuietCloseable {
 
     @Override
     public void getDecimal256(int col, Decimal256 sink) {
-        final long address = fixedAddress(col, 5);
+        final ColumnView column = batch.getColumn(col);
+        if (column.getLayout() == ColumnView.LAYOUT_COMPACT) {
+            final long address = column.fixedAddress(row, 3);
+            if (address != 0) {
+                final long value = Unsafe.getLong(address);
+                if (value == Numbers.LONG_NULL) {
+                    sink.ofRawNull();
+                } else {
+                    sink.ofRaw(value);
+                }
+            } else {
+                sink.ofRawNull();
+            }
+            return;
+        }
+        final long address = column.fixedAddress(row, 5);
         if (address != 0) {
             sink.ofRawAddress(address);
         } else {
@@ -239,7 +306,7 @@ public final class BatchRecord implements Record, QuietCloseable {
     public int getInt(int col) {
         final int value = readInt(col);
         // Reattaching a partition after TRUNCATE can leave keys outside the new dictionary.
-        return isResultRow && batch.getColumn(col).getSymbolTable() instanceof StaticSymbolTable symbols && value >= symbols.getSymbolCount()
+        return hasStaticKeys && batch.getColumn(col).getSymbolTable() instanceof StaticSymbolTable symbols && value >= symbols.getSymbolCount()
                 ? SymbolTable.VALUE_IS_NULL : value;
     }
 
@@ -318,18 +385,37 @@ public final class BatchRecord implements Record, QuietCloseable {
 
     @Override
     public CharSequence getStrA(int col) {
-        return isSymbol(col) ? getSymA(col) : readStr(col, stringsA);
+        return isSymbol(col) ? getSymA(col) : readStr(col, stringsA, varcharsA, strSinksA);
     }
 
     @Override
     public CharSequence getStrB(int col) {
-        return isSymbol(col) ? getSymB(col) : readStr(col, stringsB);
+        return isSymbol(col) ? getSymB(col) : readStr(col, stringsB, varcharsB, strSinksB);
     }
 
     @Override
     public int getStrLen(int col) {
         if (isSymbol(col)) {
-            return TableUtils.lengthOf(getSymA(col));
+            final int key = readInt(col);
+            return key != SymbolTable.VALUE_IS_NULL
+                    ? TableUtils.lengthOf(batch.getColumn(col).getSymbolTable().valueOfOnce(key))
+                    : TableUtils.NULL_LEN;
+        }
+        final ColumnView column = batch.getColumn(col);
+        final int layout = column.getLayout();
+        if (layout == ColumnView.LAYOUT_ABSENT) {
+            return TableUtils.NULL_LEN;
+        }
+        if (layout == ColumnView.LAYOUT_VARCHAR || layout == ColumnView.LAYOUT_VARCHAR_SLICE || layout == ColumnView.LAYOUT_DICT) {
+            final Utf8Sequence value = column.varchar(row, varcharLenView);
+            if (value == null) {
+                return TableUtils.NULL_LEN;
+            }
+            if (value.isAscii()) {
+                return value.size();
+            }
+            utf16LengthSink.reset();
+            return Utf8s.utf8ToUtf16(value, utf16LengthSink) ? utf16LengthSink.length : TableUtils.NULL_LEN;
         }
         final long address = varAddress(col, ColumnView.LAYOUT_STRING);
         return address == 0 ? TableUtils.NULL_LEN : Unsafe.getInt(address);
@@ -346,7 +432,7 @@ public final class BatchRecord implements Record, QuietCloseable {
     @Override
     public CharSequence getSymA(int col) {
         if (batch.getColumn(col).getLayout() == ColumnView.LAYOUT_STRING) {
-            return readStr(col, stringsA);
+            return readStrColumn(col, stringsA);
         }
         final int key = readInt(col);
         return key != SymbolTable.VALUE_IS_NULL ? batch.getColumn(col).getSymbolTable().valueOf(key) : null;
@@ -371,12 +457,12 @@ public final class BatchRecord implements Record, QuietCloseable {
 
     @Override
     public Utf8Sequence getVarcharA(int col) {
-        return readVarchar(col, varcharsA);
+        return readVarchar(col, varcharsA, stringsA, utf8SinksA);
     }
 
     @Override
     public Utf8Sequence getVarcharB(int col) {
-        return readVarchar(col, varcharsB);
+        return readVarchar(col, varcharsB, stringsB, utf8SinksB);
     }
 
     @Override
@@ -385,16 +471,20 @@ public final class BatchRecord implements Record, QuietCloseable {
         return switch (column.getLayout()) {
             case ColumnView.LAYOUT_VARCHAR -> VarcharTypeDriver.getValueSize(column.getAuxAddress(), column.physicalRow(row));
             case ColumnView.LAYOUT_VARCHAR_SLICE -> VarcharTypeDriver.getSliceValueSize(column.getAuxAddress(), column.physicalRow(row));
+            case ColumnView.LAYOUT_DICT -> {
+                final int code = Unsafe.getInt(column.getDataAddress() + (column.physicalRow(row) << 2));
+                yield code < 0 ? TableUtils.NULL_LEN : VarcharTypeDriver.getSliceValueSize(column.getAuxAddress(), code);
+            }
+            case ColumnView.LAYOUT_STRING -> utf8ByteSize(readStrDirect(col));
+            case ColumnView.LAYOUT_FIXED -> {
+                if (column.getSymbolTable() != null) {
+                    final int key = readInt(col);
+                    yield key != SymbolTable.VALUE_IS_NULL ? utf8ByteSize(column.getSymbolTable().valueOfOnce(key)) : TableUtils.NULL_LEN;
+                }
+                yield TableUtils.NULL_LEN;
+            }
             default -> TableUtils.NULL_LEN;
         };
-    }
-
-    BatchView getBatch() {
-        return batch;
-    }
-
-    int getLogicalRow() {
-        return row;
     }
 
     Record at(int row) {
@@ -405,13 +495,32 @@ public final class BatchRecord implements Record, QuietCloseable {
         return this;
     }
 
+    /** Binds the record to {@code batch}, whose columns a row of a result reads as they are now. */
     public void of(BatchView batch) {
         this.batch = batch;
         this.row = 0;
+        if (addresses != null) {
+            findAddresses();
+        }
+        if (batch == null) {
+            trimStrSinks(strSinksA);
+            trimStrSinks(strSinksB);
+            trimUtf8Sinks(utf8SinksA);
+            trimUtf8Sinks(utf8SinksB);
+            for (int i = 0, n = records.size(); i < n; i++) {
+                final BatchRecord nested = records.getQuick(i);
+                if (nested != null) {
+                    nested.of(null);
+                }
+            }
+        }
     }
 
     public void setRow(int row) {
         this.row = row;
+        if (identityStep != 0) {
+            physicalRow = indexAddress == 0 ? identityStart + (long) identityStep * row : Unsafe.getInt(indexAddress + ((long) row << 2));
+        }
     }
 
     private static Long256Impl long256(ObjList<Long256Impl> cache, int col) {
@@ -439,11 +548,49 @@ public final class BatchRecord implements Record, QuietCloseable {
      */
     boolean isFixedWidth(int col, int shift) {
         final ColumnView column = batch.getColumn(col);
+        if (column.getLayout() == ColumnView.LAYOUT_COMPACT) {
+            return (column.physicalRow(row) + 1) << 3 <= column.getDataSize();
+        }
         return column.getLayout() == ColumnView.LAYOUT_FIXED && (column.physicalRow(row) + 1) << shift <= column.getDataSize();
     }
 
     private long fixedAddress(int col, int shift) {
-        return batch.getColumn(col).fixedAddress(row, shift);
+        if (addresses == null) {
+            return batch.getColumn(col).fixedAddress(row, shift);
+        }
+        final long address = addresses[col];
+        return address != 0 ? address + (physicalRow << shift) : batch.getColumn(col).fixedAddress(row, shift);
+    }
+
+    private void findAddresses() {
+        assert addresses != null;
+        hasStaticKeys = false;
+        identityStep = 0;
+        // a deferred projection computes the values of its rows, see #at
+        final int count = batch != null && batch.deferredProjection == null ? batch.getColumnCount() : 0;
+        if (addresses.length < count) {
+            addresses = new long[count];
+        }
+        for (int i = 0; i < count; i++) {
+            final ColumnView column = batch.getColumn(i);
+            hasStaticKeys |= column.getSymbolTable() instanceof StaticSymbolTable;
+            addresses[i] = 0;
+            if (column.getDataAddress() == 0 || column.isConstant() || column.hasRowErrors()) {
+                continue;
+            }
+            if (identityStep == 0) {
+                identityStart = column.getIdentityStart();
+                identityStep = column.getIdentityStep();
+                indexAddress = column.getIndexAddress();
+            }
+            if (indexAddress == column.getIndexAddress() && identityStart == column.getIdentityStart() && identityStep == column.getIdentityStep()) {
+                addresses[i] = column.getDataAddress();
+            }
+        }
+        Arrays.fill(addresses, count, addresses.length, 0);
+        if (count > 0 && batch.getRowCount() > 0) {
+            setRow(0);
+        }
     }
 
     private int readInt(int col) {
@@ -466,7 +613,71 @@ public final class BatchRecord implements Record, QuietCloseable {
         return column.getLayout() == ColumnView.LAYOUT_FIXED && column.getSymbolTable() != null;
     }
 
-    private CharSequence readStr(int col, ObjList<DirectString> cache) {
+    private static StringSink strSink(ObjList<StringSink> cache, int col) {
+        StringSink sink = cache.getQuiet(col);
+        if (sink == null) {
+            cache.extendAndSet(col, sink = new StringSink());
+        }
+        return sink;
+    }
+
+    private static Utf8Sequence encodeUtf8(int col, CharSequence value, ObjList<Utf8StringSink> sinks) {
+        if (value == null) {
+            return null;
+        }
+        Utf8StringSink sink = sinks.getQuiet(col);
+        if (sink == null) {
+            sinks.extendAndSet(col, sink = new Utf8StringSink());
+        } else {
+            sink.clear();
+        }
+        sink.put(value);
+        return sink;
+    }
+
+    private static void trimStrSinks(ObjList<StringSink> sinks) {
+        for (int i = 0, n = sinks.size(); i < n; i++) {
+            final StringSink sink = sinks.getQuick(i);
+            if (sink != null) {
+                if (sink.capacity() > MAX_RETAINED_SINK_CAPACITY) {
+                    sink.restoreInitialCapacity();
+                } else {
+                    sink.clear();
+                }
+            }
+        }
+    }
+
+    private static void trimUtf8Sinks(ObjList<Utf8StringSink> sinks) {
+        for (int i = 0, n = sinks.size(); i < n; i++) {
+            final Utf8StringSink sink = sinks.getQuick(i);
+            if (sink != null) {
+                if (sink.getCapacity() > MAX_RETAINED_SINK_CAPACITY) {
+                    sink.resetCapacity();
+                } else {
+                    sink.clear();
+                }
+            }
+        }
+    }
+
+    private CharSequence readStr(int col, ObjList<DirectString> strCache, ObjList<Utf8SplitString> varcharCache, ObjList<StringSink> sinks) {
+        final ColumnView column = batch.getColumn(col);
+        final int layout = column.getLayout();
+        if (layout == ColumnView.LAYOUT_ABSENT) {
+            return null;
+        }
+        if (layout == ColumnView.LAYOUT_VARCHAR || layout == ColumnView.LAYOUT_VARCHAR_SLICE || layout == ColumnView.LAYOUT_DICT) {
+            final Utf8Sequence value = readVarcharColumn(col, column, varcharCache);
+            if (value == null) {
+                return null;
+            }
+            return Utf8s.utf8ToUtf16OrView(value, strSink(sinks, col));
+        }
+        return readStrColumn(col, strCache);
+    }
+
+    private CharSequence readStrColumn(int col, ObjList<DirectString> cache) {
         final long address = varAddress(col, ColumnView.LAYOUT_STRING);
         if (address == 0) {
             return null;
@@ -482,15 +693,26 @@ public final class BatchRecord implements Record, QuietCloseable {
         return view.of(address + Integer.BYTES, len);
     }
 
-    private Utf8Sequence readVarchar(int col, ObjList<Utf8SplitString> cache) {
+    private Utf8Sequence readVarchar(int col, ObjList<Utf8SplitString> varcharCache, ObjList<DirectString> strCache, ObjList<Utf8StringSink> sinks) {
         final ColumnView column = batch.getColumn(col);
         final int layout = column.getLayout();
         if (layout == ColumnView.LAYOUT_ABSENT) {
             return null;
         }
-        if (layout != ColumnView.LAYOUT_VARCHAR && layout != ColumnView.LAYOUT_VARCHAR_SLICE) {
+        if (layout == ColumnView.LAYOUT_STRING) {
+            return encodeUtf8(col, readStrColumn(col, strCache), sinks);
+        }
+        if (layout == ColumnView.LAYOUT_FIXED && column.getSymbolTable() != null) {
+            final CharSequence sym = sinks == utf8SinksA ? getSymA(col) : getSymB(col);
+            return encodeUtf8(col, sym, sinks);
+        }
+        if (layout != ColumnView.LAYOUT_VARCHAR && layout != ColumnView.LAYOUT_VARCHAR_SLICE && layout != ColumnView.LAYOUT_DICT) {
             throw unreadable(col, "VARCHAR");
         }
+        return readVarcharColumn(col, column, varcharCache);
+    }
+
+    private Utf8Sequence readVarcharColumn(int col, ColumnView column, ObjList<Utf8SplitString> cache) {
         Utf8SplitString view = cache.getQuiet(col);
         if (view == null) {
             cache.extendAndSet(col, view = new Utf8SplitString());
@@ -498,7 +720,89 @@ public final class BatchRecord implements Record, QuietCloseable {
         return column.varchar(row, view);
     }
 
+    private @Nullable CharSequence readStrDirect(int col) {
+        final long address = varAddress(col, ColumnView.LAYOUT_STRING);
+        if (address == 0) {
+            return null;
+        }
+        final int len = Unsafe.getInt(address);
+        if (len == TableUtils.NULL_LEN) {
+            return null;
+        }
+        return strLenDirect.of(address + Integer.BYTES, len);
+    }
+
+    private static int utf8ByteSize(@Nullable CharSequence cs) {
+        if (cs == null) {
+            return TableUtils.NULL_LEN;
+        }
+        final int len = cs.length();
+        int bytes = 0;
+        for (int i = 0; i < len; i++) {
+            final char c = cs.charAt(i);
+            if (c < 0x80) {
+                bytes++;
+            } else if (c < 0x800) {
+                bytes += 2;
+            } else if (Character.isHighSurrogate(c)) {
+                if (i + 1 < len) {
+                    bytes += Character.isLowSurrogate(cs.charAt(++i)) ? 4 : 1;
+                } else {
+                    bytes++;
+                }
+            } else if (Character.isSurrogate(c)) {
+                bytes++;
+            } else {
+                bytes += 3;
+            }
+        }
+        return bytes;
+    }
+
     private CairoException unreadable(int col, String type) {
         return CairoException.nonCritical().put("column cannot be read as ").put(type).put(" [index=").put(col).put(']');
+    }
+
+    private static final class Utf16LengthSink implements Utf16Sink {
+        private int length;
+
+        @Override
+        public Utf16Sink put(char c) {
+            length++;
+            return this;
+        }
+
+        @Override
+        public Utf16Sink put(@Nullable Utf8Sequence us) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public Utf16Sink putAscii(char c) {
+            length++;
+            return this;
+        }
+
+        @Override
+        public Utf16Sink putAscii(@Nullable CharSequence cs) {
+            if (cs != null) {
+                length += cs.length();
+            }
+            return this;
+        }
+
+        @Override
+        public Utf16Sink putNonAscii(long lo, long hi) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public int[] ryuScratch() {
+            throw new UnsupportedOperationException();
+        }
+
+        private void reset() {
+            length = 0;
+        }
     }
 }

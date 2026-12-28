@@ -94,7 +94,7 @@ public final class ExtentPlan {
         for (int i = 0, n = ranges.count(); i < n; i++) {
             final long lo = ranges.lo(i);
             final long hi = ranges.hi(i);
-            assert lo <= hi && (i == 0 || lo >= ranges.lo(i - 1) && hi >= ranges.hi(i - 1)) : "ranges do not ascend";
+            assert lo <= hi && (i == 0 || lo >= ranges.lo(i - 1)) : "ranges do not ascend";
             if (hi > coveredHi) {
                 neededBytes += hi - Math.max(lo, coveredHi);
                 coveredHi = hi;
@@ -102,7 +102,7 @@ public final class ExtentPlan {
         }
         long gap = gapBytes;
         while (!coalesce(ranges, alignment, gap)) {
-            gap = Math.max(2 * gap, alignment);
+            gap = gap >= Long.MAX_VALUE / 2 ? Long.MAX_VALUE : Math.max(2 * gap, alignment);
         }
         final int count = getExtentCount();
         if (count > 1) {
@@ -135,8 +135,8 @@ public final class ExtentPlan {
             final long alignedHi = (hi + alignment - 1) & -alignment;
             final int last = extents.size() - EXTENT_LONGS;
             if (last >= 0 && alignedLo - extents.getQuick(last + 3) <= gap) {
-                extents.setQuick(last + 1, hi);
-                extents.setQuick(last + 3, alignedHi);
+                extents.setQuick(last + 1, Math.max(extents.getQuick(last + 1), hi));
+                extents.setQuick(last + 3, Math.max(extents.getQuick(last + 3), alignedHi));
                 continue;
             }
             if (getExtentCount() == MAX_EXTENTS) {

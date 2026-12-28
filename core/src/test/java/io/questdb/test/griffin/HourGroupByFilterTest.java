@@ -276,6 +276,7 @@ public class HourGroupByFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("Interval forward scan on: t")
+                    .withBatchPlanContaining("Interval Scan", "intervals: ts >= (subquery #1)")
                     .returns("hour\tcount_distinct\n2\t2\n");
 
             // 5. Designated timestamp interval + residual filter (previously dropped interval scan!)
@@ -283,6 +284,7 @@ public class HourGroupByFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("Interval forward scan on: t")
+                    .withBatchPlanContaining("Interval Scan", "intervals: ts in [2024-01-01T02:00:00Z, +inf)", "filter: k = 1")
                     .returns("hour\tcount\n2\t1\n");
 
             // 6. Indexed symbol predicate + residual filter (previously dropped index scan!)
@@ -290,6 +292,7 @@ public class HourGroupByFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("Index forward scan on: s")
+                    .withBatchPlanContaining("Frame Scan", "key filter: s = 'a'", "filter: k > 0")
                     .returns("hour\tsum\n1\t10.0\n2\t30.0\n");
 
             // 7. Vectorized Rosti happy path must remain vectorized (no regression)
@@ -297,11 +300,13 @@ public class HourGroupByFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("GroupBy vectorized: true")
+                    .withBatchPlanContaining("Group By", "keys: [hour(ts)]", "values: [count()]")
                     .returns("hour\tcount\n1\t2\n2\t2\n");
             assertQuery("SELECT hour(ts), sum(v) FROM t WHERE ts >= '2024-01-01T02:00:00Z' ORDER BY 1")
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("GroupBy vectorized: true", "Interval forward scan on: t")
+                    .withBatchPlanContaining("Group By", "Interval Scan", "intervals: ts in [2024-01-01T02:00:00Z, +inf)")
                     .returns("hour\tsum\n2\t70.0\n");
 
             // 8. GROUPING SETS with filtered sub-query (direct and over hour(ts) subquery)
@@ -329,6 +334,7 @@ public class HourGroupByFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("GroupBy vectorized: true")
+                    .withBatchPlanContaining("Group By", "keys: [hour(ts)]", "values: [count()]")
                     .returns("hour\tcount\n1\t2\n2\t2\n");
             assertQuery("SELECT k, hour(ts), count() FROM t ORDER BY 1, 2")
                     .noLeakCheck()

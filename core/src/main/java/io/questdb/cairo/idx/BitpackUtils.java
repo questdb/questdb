@@ -108,6 +108,88 @@ public final class BitpackUtils {
     }
 
     /**
+     * Sums {@code valueCount} bit-packed values in registers without writing to a destination buffer.
+     * Used by single-row backward lookups to compute the last cumulative delta value with zero scratch allocation.
+     */
+    public static long sumUnpackedValues(long srcAddr, int valueCount, int bitWidth, long minValue) {
+        if (valueCount < 0 || bitWidth < 0 || bitWidth > 64) {
+            throw io.questdb.cairo.CairoException.critical(0)
+                    .put("invalid bitpack parameters [valueCount=").put(valueCount)
+                    .put(", bitWidth=").put(bitWidth).put(']');
+        }
+        long sum = (long) valueCount * minValue;
+        if (valueCount == 0 || bitWidth == 0) {
+            return sum;
+        }
+        switch (bitWidth) {
+            case 8 -> {
+                for (int i = 0; i < valueCount; i++) {
+                    sum += Unsafe.getByte(srcAddr + i) & 0xFFL;
+                }
+                return sum;
+            }
+            case 16 -> {
+                for (int i = 0; i < valueCount; i++) {
+                    sum += Unsafe.getShort(srcAddr + ((long) i << 1)) & 0xFFFFL;
+                }
+                return sum;
+            }
+            case 32 -> {
+                for (int i = 0; i < valueCount; i++) {
+                    sum += Unsafe.getInt(srcAddr + ((long) i << 2)) & 0xFFFFFFFFL;
+                }
+                return sum;
+            }
+            default -> {
+            }
+        }
+        long buffer = 0;
+        int bufferBits = 0;
+        int srcOffset = 0;
+        long mask = bitWidth == 64 ? -1L : (1L << bitWidth) - 1;
+        int totalBytes = packedDataSize(valueCount, bitWidth);
+        long spillBits = 0;
+        int spillCount = 0;
+        for (int i = 0; i < valueCount; i++) {
+            if (bufferBits < bitWidth) {
+                if (bufferBits == 0 && srcOffset + 8 <= totalBytes) {
+                    buffer = Unsafe.getLong(srcAddr + srcOffset);
+                    bufferBits = 64;
+                    srcOffset += 8;
+                } else {
+                    while (bufferBits < bitWidth && srcOffset < totalBytes) {
+                        long b = Unsafe.getByte(srcAddr + srcOffset) & 0xFFL;
+                        srcOffset++;
+                        if (bufferBits <= 56) {
+                            buffer |= (b << bufferBits);
+                            bufferBits += 8;
+                        } else {
+                            int fitBits = 64 - bufferBits;
+                            buffer |= (b << bufferBits);
+                            spillBits = b >>> fitBits;
+                            spillCount = 8 - fitBits;
+                            bufferBits = 64;
+                        }
+                    }
+                }
+            }
+            sum += buffer & mask;
+            if (bitWidth < 64) {
+                buffer >>>= bitWidth;
+            } else {
+                buffer = 0;
+            }
+            bufferBits -= bitWidth;
+            if (spillCount > 0) {
+                buffer |= (spillBits << bufferBits);
+                bufferBits += spillCount;
+                spillCount = 0;
+            }
+        }
+        return sum;
+    }
+
+    /**
      * Unpacks all values from a block into an array.
      *
      * @param srcAddr    source memory address of packed data

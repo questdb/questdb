@@ -37,7 +37,9 @@ use std::simd::{Mask, Select};
 use crate::allocator::AcVec;
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::arena::Arena;
-use crate::kernel::expr::array::{count, int, walk, write_with, Array, Int, Run, MAX_DIMS};
+use crate::kernel::expr::array::{
+    count, int, walk, write_1d_with, write_with, Array, Element, Int, Run, MAX_DIMS,
+};
 use crate::kernel::expr::errors::{ErrorKind, Fault, RowError};
 use crate::kernel::expr::ops::array::kernels::{
     is_shared, load_doubles, store_doubles, Arrays, Lanes, Limit, Shape,
@@ -89,11 +91,7 @@ fn resolve(
             return Ok(None);
         }
     }
-    Ok(Some(Op::Kernel(Kernel::new(
-        "ARRAY_ELEMENTWISE",
-        run,
-        true,
-    ))))
+    Ok(Some(Op::Kernel(Kernel::new(run, true))))
 }
 
 /// The numbers of [`LANES`] elements of the result: the value so far, NaN when
@@ -188,12 +186,79 @@ impl Combine for Max {
     }
 }
 
+/// Maximum arity handled by the stack-cached 1D fast path without heap allocation.
+const MAX_FAST_1D_ARGS: usize = 8;
+
 fn combine<C: Combine>(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
     let n = args.len();
     let rows = cx.rows;
     let position = extra(cx, n, 1)?;
     let limit = Limit::of(cx, -1)?;
     let declared = (!cx.ty.has_weak_dims()).then(|| cx.ty.array_dims());
+    if declared == Some(1) && n > 0 && n <= MAX_FAST_1D_ARGS {
+        let mut ops = [Arrays::of(args, 0, rows)?; MAX_FAST_1D_ARGS];
+        let mut all_1d = ops[0].is_1d_double();
+        for (slot, index) in ops.iter_mut().zip(0..n).skip(1) {
+            *slot = Arrays::of(args, index, rows)?;
+            all_1d &= slot.is_1d_double();
+        }
+        if all_1d {
+            let ops = &ops[..n];
+            return compute(
+                cx,
+                is_shared(args)?,
+                out,
+                #[inline(always)]
+                |row, arena| {
+                    let mut elems: [Option<&[Element]>; MAX_FAST_1D_ARGS] =
+                        [None; MAX_FAST_1D_ARGS];
+                    let mut max_len = 0usize;
+                    let mut all_fast = true;
+                    for (dst, op) in elems.iter_mut().zip(ops) {
+                        match op.at_1d(row) {
+                            Some(Some(slice)) => {
+                                *dst = Some(slice);
+                                max_len = max_len.max(slice.len());
+                            }
+                            Some(None) => {}
+                            None => {
+                                all_fast = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !all_fast {
+                        std::hint::cold_path();
+                        return combine_row::<C>(args, row, rows, declared, position, limit, arena);
+                    }
+                    if max_len == 0 {
+                        return Ok(View::NULL);
+                    }
+                    limit.check_1d(max_len, arena)?;
+                    Ok(write_1d_with(
+                        arena,
+                        max_len,
+                        max_len.saturating_mul(C::KEPT),
+                        #[inline(always)]
+                        |values, kept| {
+                            values.fill(NULL);
+                            kept.fill(0.0);
+                            let (compensations, counts) =
+                                kept.split_at_mut(kept.len().min(max_len));
+                            let mut result = Totals { values, compensations, counts };
+                            for slice in elems[..n].iter().flatten() {
+                                result.add_lanes::<C>(0, *slice, slice.len());
+                            }
+                            if C::KEPT > 1 {
+                                result.finish::<C>();
+                            }
+                            Ok(())
+                        },
+                    )?)
+                },
+            );
+        }
+    }
     compute(
         cx,
         is_shared(args)?,

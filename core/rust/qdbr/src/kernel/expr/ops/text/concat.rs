@@ -28,14 +28,15 @@
 //! The kernel takes an operand at a time, so each has a loop of its own type.
 //! A first pass sums the room every row takes at most, which finds all texts a
 //! place in one value of the arena; each operand then appends its text to every
-//! row, straight from the value, without a text of its own in between.
+//! row, straight from the value, without a text of its own in between. Each row
+//! has room for [`SHORT`] units more, so that a short text writes a vector of them.
 
 use crate::allocator::AcVec;
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::ops::decimal::text::{DecimalTexts, WIDE_ROOM};
 use crate::kernel::expr::ops::text::format::{float, integer, ipv4, ReadTexts, NUMBER_ROOM};
 use crate::kernel::expr::ops::text::number::boolean_text;
-use crate::kernel::expr::ops::text::units::{copy_units, Ascii};
+use crate::kernel::expr::ops::text::units::{copy_units, Ascii, Short, SHORT};
 use crate::kernel::expr::ops::text::utf::{decode, widen};
 use crate::kernel::expr::ops::{conversion, convert_arg, Family};
 use crate::kernel::expr::program::{Context, RawInstr};
@@ -75,7 +76,7 @@ fn resolve(
         }
         convert_arg(raw, cx, index, target, mode, conversions)?;
     }
-    Ok(Some(Op::Kernel(Kernel::new("CONCAT", concat, false))))
+    Ok(Some(Op::Kernel(Kernel::new(concat, false))))
 }
 
 /// What a value of a type adds to a row at most.
@@ -117,7 +118,8 @@ fn concat(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
     } else {
         (cx.rows, cx.sel)
     };
-    let (views, arena) = out.views(rows)?;
+    let views = out.dense::<View>(rows)?;
+    let (cx, arena) = cx.split()?;
 
     // the room of each row, in place of the address of its text
     let mut room = 0;
@@ -148,12 +150,12 @@ fn concat(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
     sel.try_for_each(|row| {
         let room = views[row].address() as usize;
         if room > MAX_TEXT_LEN {
-            return Err(KernelError::invalid(format!(
+            return Err(KernelError::query(format!(
                 "a CONCAT of up to {room} characters is too long"
             )));
         }
         views[row] = empty_at(total);
-        total += room;
+        total += room + SHORT;
         Ok(())
     })?;
     let units = arena.reserve(2 * total, 1)?.as_chunks_mut::<2>().0;
@@ -164,7 +166,7 @@ fn concat(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
             views: &mut *views,
             units: &mut *units,
         };
-        append(rows, cx, args, index)?;
+        append(rows, &cx, args, index)?;
     }
 
     let units = arena.commit(2 * total)?.as_chunks::<2>().0;
@@ -198,8 +200,9 @@ struct Rows<'a> {
 
 impl Rows<'_> {
     /// Appends to each row the text `write` writes for it into the slice it
-    /// gets, which starts at the end of the row's text and holds its room at
-    /// least. `write` returns the units and whether they are ASCII for certain.
+    /// gets, which starts at the end of the row's text and holds its room and
+    /// [`SHORT`] units at least. `write` returns the units and whether they are
+    /// ASCII for certain.
     fn append(self, write: impl Fn(usize, &mut [[u8; 2]]) -> (usize, bool)) -> KernelResult<()> {
         dispatch(self.tier, Append { rows: self, write })
     }
@@ -243,6 +246,23 @@ fn append(rows: Rows, cx: &Cx, args: &Args, index: usize) -> KernelResult<()> {
     match ty.tag() {
         tag::NULL => Ok(()),
         tag::STRING => {
+            if a.is_scalar() {
+                let text = a.first::<View>()?;
+                // SAFETY: the program evaluated the one text of the operand.
+                let units = unsafe { text.units::<Utf16>() };
+                if units.is_empty() {
+                    return Ok(());
+                }
+                if let Some(short) = Short::of::<Utf16>(units, text.is_ascii()) {
+                    return rows.append(
+                        #[inline(always)]
+                        |_, to| {
+                            short.write::<Utf16>(to);
+                            (units.len(), true)
+                        },
+                    );
+                }
+            }
             let texts = a.per_row::<View>(cx.rows)?;
             rows.append(
                 #[inline(always)]
@@ -265,6 +285,10 @@ fn append(rows: Rows, cx: &Cx, args: &Args, index: usize) -> KernelResult<()> {
                     let text = texts.at(row);
                     // SAFETY: the loop asks for selected rows of a VARCHAR.
                     let bytes = unsafe { text.units::<Utf8>() };
+                    if let Some(short) = Short::of::<Utf8>(bytes, text.is_ascii()) {
+                        short.write::<Utf16>(to);
+                        return (bytes.len(), true);
+                    }
                     let Some(to) = to.get_mut(..bytes.len()) else {
                         return (0, true);
                     };

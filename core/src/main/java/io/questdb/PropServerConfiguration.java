@@ -507,6 +507,7 @@ public class PropServerConfiguration implements ServerConfiguration {
     private final boolean parquetExportStatisticsEnabled;
     private final CharSequence parquetExportTableNamePrefix;
     private final int parquetExportVersion;
+    private final int parquetPageIndexMinSliceRows;
     private final long partitionCompactionAvgRowsPieceLim;
     private final long partitionCompactionCheckInterval;
     private final long partitionCompactionDeadMinSize;
@@ -652,6 +653,10 @@ public class PropServerConfiguration implements ServerConfiguration {
     private final boolean batchReadLateMaterializationEnabled;
     private final int batchReadLocatorOpenPartitions;
     private final int batchReadWorkerCount;
+    private final boolean isBatchScanProfileEnabled;
+    private final int batchScanProfileEvictPartitionMultiplier;
+    private final boolean isMmapHugePageEnabled;
+    private final long mmapHugePageMinBytes;
     private final int sqlJoinContextPoolCapacity;
     private final int sqlJoinMetadataMaxResizes;
     private final int sqlJoinMetadataPageSize;
@@ -724,6 +729,7 @@ public class PropServerConfiguration implements ServerConfiguration {
     private final boolean sqlWindowCachedLightEnabled;
     private final int sqlWindowColumnPoolCapacity;
     private final int sqlWindowInitialRangeBufferSize;
+    private final boolean sqlWindowJoinDecomposeEnabled;
     private final boolean sqlWindowMapFusionEnabled;
     private final int sqlWindowMaxRecursion;
     private final long sqlWindowRowIdMaxBytes;
@@ -2065,6 +2071,18 @@ public class PropServerConfiguration implements ServerConfiguration {
             this.parquetExportRowGroupSize = getInt(properties, env, PropertyKey.CAIRO_PARQUET_EXPORT_ROW_GROUP_SIZE, 100_000);
             this.parquetExportDataPageSize = getInt(properties, env, PropertyKey.CAIRO_PARQUET_EXPORT_DATA_PAGE_SIZE, 1_048_576);
             this.parquetExportBatchSize = getLong(properties, env, PropertyKey.CAIRO_PARQUET_EXPORT_BATCH_SIZE, 100_000);
+            this.parquetPageIndexMinSliceRows = getInt(
+                    properties,
+                    env,
+                    PropertyKey.CAIRO_PARQUET_PAGE_INDEX_MIN_SLICE_ROWS,
+                    io.questdb.cairo.ParquetMetaFileReader.DEFAULT_MIN_SLICE_ROWS
+            );
+            if (this.parquetPageIndexMinSliceRows < 1) {
+                throw ServerConfigurationException.forInvalidKey(
+                        PropertyKey.CAIRO_PARQUET_PAGE_INDEX_MIN_SLICE_ROWS.getPropertyPath(),
+                        String.valueOf(this.parquetPageIndexMinSliceRows)
+                );
+            }
             this.sqlMaxArrayElementCount = getInt(properties, env, PropertyKey.CAIRO_SQL_MAX_ARRAY_ELEMENT_COUNT, 10_000_000);
             this.preferencesStringPoolCapacity = getInt(properties, env, PropertyKey.CAIRO_PREFERENCES_STRING_POOL_CAPACITY, 64);
 
@@ -2132,6 +2150,14 @@ public class PropServerConfiguration implements ServerConfiguration {
                 throw ServerConfigurationException.forInvalidKey(PropertyKey.CAIRO_SQL_BATCH_READ_WORKER_COUNT.getPropertyPath(),
                         String.valueOf(batchReadWorkerCount));
             }
+            this.isBatchScanProfileEnabled = getBoolean(properties, env, PropertyKey.CAIRO_BATCH_SCAN_PROFILE_ENABLED, true);
+            this.batchScanProfileEvictPartitionMultiplier = getInt(properties, env, PropertyKey.CAIRO_BATCH_SCAN_PROFILE_EVICT_PARTITION_MULTIPLIER, 2);
+            if (batchScanProfileEvictPartitionMultiplier < 1) {
+                throw ServerConfigurationException.forInvalidKey(PropertyKey.CAIRO_BATCH_SCAN_PROFILE_EVICT_PARTITION_MULTIPLIER.getPropertyPath(),
+                        String.valueOf(batchScanProfileEvictPartitionMultiplier));
+            }
+            this.isMmapHugePageEnabled = getBoolean(properties, env, PropertyKey.CAIRO_MMAP_HUGEPAGE_ENABLED, true);
+            this.mmapHugePageMinBytes = getLongSize(properties, env, PropertyKey.CAIRO_MMAP_HUGEPAGE_MIN_BYTES, 2L * Numbers.SIZE_1MB, 1);
             this.sqlJitIRMemoryPageSize = getIntSize(properties, env, PropertyKey.CAIRO_SQL_JIT_IR_MEMORY_PAGE_SIZE, 8 * 1024);
             this.sqlJitIRMemoryMaxPages = getInt(properties, env, PropertyKey.CAIRO_SQL_JIT_IR_MEMORY_MAX_PAGES, 8);
             this.sqlJitBindVarsMemoryPageSize = getIntSize(properties, env, PropertyKey.CAIRO_SQL_JIT_BIND_VARS_MEMORY_PAGE_SIZE, 4 * 1024);
@@ -2273,6 +2299,7 @@ public class PropServerConfiguration implements ServerConfiguration {
                 );
             }
             this.sqlWindowCachedLightEnabled = getBoolean(properties, env, PropertyKey.CAIRO_SQL_WINDOW_CACHED_LIGHT_ENABLED, true);
+            this.sqlWindowJoinDecomposeEnabled = getBoolean(properties, env, PropertyKey.CAIRO_SQL_WINDOW_JOIN_DECOMPOSE_ENABLED, true);
             this.sqlWindowMapFusionEnabled = getBoolean(properties, env, PropertyKey.CAIRO_SQL_WINDOW_MAP_FUSION_ENABLED, true);
             this.sqlWindowMaxRecursion = getInt(properties, env, PropertyKey.CAIRO_SQL_WINDOW_MAX_RECURSION, 128);
             int sqlWindowStorePageSize = Numbers.ceilPow2(getIntSize(properties, env, PropertyKey.CAIRO_SQL_ANALYTIC_STORE_PAGE_SIZE, Numbers.SIZE_1MB));
@@ -4839,6 +4866,11 @@ public class PropServerConfiguration implements ServerConfiguration {
         }
 
         @Override
+        public int getBatchScanProfileEvictPartitionMultiplier() {
+            return batchScanProfileEvictPartitionMultiplier;
+        }
+
+        @Override
         public int getBinaryEncodingMaxLength() {
             return binaryEncodingMaxLength;
         }
@@ -5477,6 +5509,11 @@ public class PropServerConfiguration implements ServerConfiguration {
         }
 
         @Override
+        public long getMmapHugePageMinBytes() {
+            return mmapHugePageMinBytes;
+        }
+
+        @Override
         public int getO3CallbackQueueCapacity() {
             return o3CallbackQueueCapacity;
         }
@@ -5634,6 +5671,11 @@ public class PropServerConfiguration implements ServerConfiguration {
         @Override
         public int getParquetExportVersion() {
             return parquetExportVersion;
+        }
+
+        @Override
+        public int getParquetPageIndexMinSliceRows() {
+            return parquetPageIndexMinSliceRows;
         }
 
         @Override
@@ -6703,6 +6745,11 @@ public class PropServerConfiguration implements ServerConfiguration {
         }
 
         @Override
+        public boolean isBatchScanProfileEnabled() {
+            return isBatchScanProfileEnabled;
+        }
+
+        @Override
         public boolean isWalCommitWritebackDrainEnabled() {
             return walCommitWritebackDrain;
         }
@@ -6833,6 +6880,11 @@ public class PropServerConfiguration implements ServerConfiguration {
         }
 
         @Override
+        public boolean isMmapHugePageEnabled() {
+            return isMmapHugePageEnabled;
+        }
+
+        @Override
         public boolean isMultiKeyDedupEnabled() {
             return false;
         }
@@ -6960,6 +7012,11 @@ public class PropServerConfiguration implements ServerConfiguration {
         @Override
         public boolean isSqlWindowCachedLightEnabled() {
             return sqlWindowCachedLightEnabled;
+        }
+
+        @Override
+        public boolean isSqlWindowJoinDecomposeEnabled() {
+            return sqlWindowJoinDecomposeEnabled;
         }
 
         @Override

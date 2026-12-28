@@ -86,7 +86,9 @@ import io.questdb.cairo.vm.api.MemoryMARW;
 import io.questdb.cairo.wal.WalUtils;
 import io.questdb.cutlass.parquet.CopyExportRequestTask;
 import io.questdb.griffin.batch.BatchExecution;
-import io.questdb.griffin.batch.BatchPlan;
+import io.questdb.griffin.batch.BatchRecordCursorFactory;
+import io.questdb.griffin.batch.plan.PhysicalPlan;
+import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.griffin.bind.ExpiryPolicyBinder;
 import io.questdb.griffin.bind.SqlBinder;
 import io.questdb.griffin.bind.UpdateTarget;
@@ -122,9 +124,11 @@ import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.griffin.model.InsertModel;
 import io.questdb.griffin.model.QueryColumn;
 import io.questdb.griffin.model.QueryModel;
+import io.questdb.griffin.optimiser.RuntimeFilterCatalog;
 import io.questdb.griffin.model.RenameTableModel;
 import io.questdb.griffin.model.WindowExpression;
 import io.questdb.griffin.plan.logical.LogicalPlan;
+import io.questdb.griffin.plan.logical.PlanHints;
 import io.questdb.griffin.plan.logical.PlanNodePools;
 import io.questdb.griffin.plan.logical.PlanTables;
 import io.questdb.griffin.plan.logical.Subquery;
@@ -188,6 +192,15 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     private static final BatchCallback EMPTY_CALLBACK = new BatchCallback() {
         @Override
         public void postCompile(SqlCompiler compiler, CompiledQuery cq, CharSequence queryText) {
+            Throwable failure = null;
+            try {
+                cq.closeAllButSelect();
+            } catch (Throwable th) {
+                failure = th;
+            }
+            failure = Misc.freeBestEffort(failure, cq.getOperation());
+            failure = Misc.freeBestEffort(failure, cq.getRecordCursorFactory());
+            CairoException.rethrowCleanupFailure(failure);
         }
 
         @Override
@@ -262,6 +275,8 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     private boolean isFullFatJoins = false;
     private boolean isJitNullChecksEnabled = true;
     private boolean isLastGeneratedSelectCacheable;
+    // Non-null while compileUsingModel() scopes outermost query_engine(...) hint overrides; holds the caller's original engine.
+    private @Nullable QueryEngine queryEngineHintBase;
     //determines how compiler parses query text
     //true - compiler treats whole input as single query and doesn't stop on ';'. Default mode.
     //false - compiler treats input as list of statements and stops processing statement on ';'. Used in batch processing.
@@ -1126,6 +1141,11 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     }
 
     @TestOnly
+    public long getOptimiserPassClearCount() {
+        return planner.getOptimiserPassClearCount();
+    }
+
+    @TestOnly
     public int getPlanColumnPoolCapacity() {
         return planner.getPlanColumnPoolCapacity();
     }
@@ -1136,6 +1156,22 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     @TestOnly
     public LogicalPlan getPlanForTesting() {
         return planner.getRoot();
+    }
+
+    /**
+     * Returns the plan hints of the statement this compiler compiled last.
+     */
+    @TestOnly
+    public PlanHints getPlanHintsForTesting() {
+        return planner.getPlanHintsForTesting();
+    }
+
+    /**
+     * Returns the runtime filter catalog planned for the statement this compiler compiled last.
+     */
+    @TestOnly
+    public RuntimeFilterCatalog getRuntimeFilterCatalogForTesting() {
+        return planner.getRuntimeFilterCatalog();
     }
 
     @TestOnly
@@ -5126,12 +5162,51 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         }
     }
 
+    private static @Nullable QueryEngine hintedQueryEngine(ExecutionModel model) {
+        final QueryModel queryModel = switch (model.getModelType()) {
+            case ExecutionModel.QUERY -> (QueryModel) model;
+            case ExecutionModel.EXPLAIN -> {
+                final ExecutionModel inner = ((ExplainModel) model).getInnerExecutionModel();
+                yield switch (inner.getModelType()) {
+                    case ExecutionModel.CREATE_VIEW,
+                         ExecutionModel.CREATE_MAT_VIEW,
+                         ExecutionModel.CREATE_LIVE_VIEW,
+                         ExecutionModel.UPDATE -> null;
+                    default -> inner.getQueryModel();
+                };
+            }
+            case ExecutionModel.CREATE_VIEW,
+                 ExecutionModel.CREATE_MAT_VIEW,
+                 ExecutionModel.CREATE_LIVE_VIEW,
+                 ExecutionModel.UPDATE -> null;
+            default -> model.getQueryModel();
+        };
+        if (queryModel == null) {
+            return null;
+        }
+        final CharSequence hint = QueryPlanner.outermostSelect(queryModel).getHints().get(SqlHints.QUERY_ENGINE_HINT);
+        return hint != null ? QueryEngine.of(hint) : null;
+    }
+
     private ExecutionModel compileExecutionModelOnce(
             SqlExecutionContext executionContext,
             boolean generateCompileViewEvents,
             @Nullable LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> viewDependencies
     ) throws SqlException {
+        if (queryEngineHintBase != null) {
+            executionContext.setQueryEngine(queryEngineHintBase);
+        }
         final ExecutionModel model = parser.parse(lexer, executionContext, this);
+        if (queryEngineHintBase != null
+                && !executionContext.isLiveViewCompile()
+                && !executionContext.isMatViewRefresh()
+                && !executionContext.isViewCompile()
+                && !executionContext.isMatViewCompile()) {
+            final QueryEngine hinted = hintedQueryEngine(model);
+            if (hinted != null) {
+                executionContext.setQueryEngine(hinted);
+            }
+        }
         try {
             if (model.getModelType() == ExecutionModel.QUERY) {
                 if (executionContext.isMatViewRefresh()) {
@@ -5174,7 +5249,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         switch (model.getModelType()) {
             case ExecutionModel.CREATE_VIEW:
                 executionContext.getSecurityContext().authorizeViewCreate();
-                planner.compileQuery(model.getQueryModel(), executionContext);
+                planner.compileQuery(model.getQueryModel(), executionContext, PlanHints.QUERY_ENGINE_VIEW);
                 return;
             case ExecutionModel.CREATE_TABLE:
                 executionContext.getSecurityContext().authorizeTableCreate();
@@ -5187,7 +5262,12 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 executionContext.getSecurityContext().authorizeMatViewCreate();
                 final CreateMatViewOperationBuilder createMatViewBuilder = (CreateMatViewOperationBuilder) model;
                 if (createMatViewBuilder.getQueryModel() != null) {
-                    compileMaterializedQuery(createMatViewBuilder.getQueryModel(), createMatViewBuilder.getTableName(), executionContext);
+                    compileMaterializedQuery(
+                            createMatViewBuilder.getQueryModel(),
+                            createMatViewBuilder.getTableName(),
+                            executionContext,
+                            PlanHints.QUERY_ENGINE_MAT_VIEW
+                    );
                 }
                 return;
             case ExecutionModel.CREATE_LIVE_VIEW:
@@ -5201,7 +5281,12 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 if (createLiveViewBuilder.getQueryModel() != null) {
                     executionContext.setLiveViewCompileMode(LiveViewCompileMode.EXPLAIN);
                     try {
-                        compileMaterializedQuery(createLiveViewBuilder.getQueryModel(), createLiveViewBuilder.getViewName(), executionContext);
+                        compileMaterializedQuery(
+                                createLiveViewBuilder.getQueryModel(),
+                                createLiveViewBuilder.getViewName(),
+                                executionContext,
+                                PlanHints.QUERY_ENGINE_LIVE_VIEW
+                        );
                     } finally {
                         executionContext.setLiveViewCompileMode(LiveViewCompileMode.NONE);
                     }
@@ -5229,12 +5314,17 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     /**
      * Binds the query of a materialized or live view, which cannot read a source under an EXPIRE ROWS policy.
      */
-    private void compileMaterializedQuery(QueryModel queryModel, CharSequence viewName, SqlExecutionContext executionContext) throws SqlException {
+    private void compileMaterializedQuery(
+            QueryModel queryModel,
+            CharSequence viewName,
+            SqlExecutionContext executionContext,
+            @Nullable String queryEngineIgnoreReason
+    ) throws SqlException {
         final ExpiryReadPolicy previousExpiryReadPolicy = executionContext.getExpiryReadPolicy();
         final CharSequence previousMaterializingViewName = executionContext.getExpiryMaterializingViewName();
         executionContext.setExpiryReadPolicy(ExpiryReadPolicy.REJECT, viewName);
         try {
-            planner.compileQuery(queryModel, executionContext);
+            planner.compileQuery(queryModel, executionContext, queryEngineIgnoreReason);
         } finally {
             executionContext.setExpiryReadPolicy(previousExpiryReadPolicy, previousMaterializingViewName);
         }
@@ -6380,6 +6470,9 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         planner.clearCodeGenerator();
         long sqlId = -1;
 
+        final QueryEngine previousQueryEngine = executionContext.getQueryEngine();
+        final QueryEngine previousHintBase = queryEngineHintBase;
+        queryEngineHintBase = previousQueryEngine;
         ExecutionModel executionModel = null;
         try {
             // Snapshot before parsing: the parser makes both policy and no-policy decisions while building the
@@ -6499,7 +6592,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                             expiryPolicyVersion
                     );
                     compiledQuery.ofExplain(generateProgressLogger
-                            ? new QueryProgress(queryRegistry, sqlText, explainFactory)
+                            ? new QueryProgress(queryRegistry, sqlText, explainFactory, executionContext.getQueryEngine())
                             : explainFactory);
                     QueryProgress.logEnd(sqlId, sqlText, executionContext, beginNanos);
                     break;
@@ -6534,6 +6627,9 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
 
             QueryProgress.logError(th, sqlId, sqlText, executionContext, beginNanos);
             throw th;
+        } finally {
+            queryEngineHintBase = previousHintBase;
+            executionContext.setQueryEngine(previousQueryEngine);
         }
     }
 
@@ -6596,9 +6692,12 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         try (SqlCompiler compiler = engine.getSqlCompiler()) {
             compileViewContext.setQueryEngine(executionContext.getQueryEngine());
             compiler.generateExecutionModel(viewDefinition.getViewSql(), compileViewContext);
-        } catch (SqlException | CairoException e) {
+        } catch (SqlException e) {
             // position would be reported from the view SQL, so we are overriding it,
             // it should point to the name of the view in 'COMPILE VIEW viewName'
+            e.setPosition(compileViewModel.getTableNameExpr().position);
+            throw e;
+        } catch (CairoException e) {
             throw SqlException.$(compileViewModel.getTableNameExpr().position, e.getFlyweightMessage());
         } finally {
             if (!executionContext.isValidationOnly()) {
@@ -6994,7 +7093,14 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                             }
                             Misc.free(newFactory);
                             newFactory = compiledQuery.getRecordCursorFactory();
-                            newCursor = newFactory.getCursor(executionContext);
+                            final boolean isBatchFactory = StaleViewCheckFactory.unwrap(newFactory) instanceof BatchRecordCursorFactory;
+                            final QueryEngine previousEngine = executionContext.getQueryEngine();
+                            executionContext.setQueryEngine(isBatchFactory ? QueryEngine.BATCH : QueryEngine.LEGACY);
+                            try {
+                                newCursor = newFactory.getCursor(executionContext);
+                            } finally {
+                                executionContext.setQueryEngine(previousEngine);
+                            }
                             break;
                         } catch (TableReferenceOutOfDateException e) {
                             if (retryCount == maxRecompileAttempts) {
@@ -7555,6 +7661,10 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
 
     private RecordCursorFactory generateExplain(ExplainModel model, SqlExecutionContext executionContext) throws SqlException {
         final ExecutionModel innerModel = model.getInnerExecutionModel();
+        if (model.isAnalyze() && executionContext.getQueryEngine() != QueryEngine.BATCH) {
+            throw SqlException.$(model.getAnalyzePosition(), "EXPLAIN ANALYZE needs the batch query engine [engine=")
+                    .put(executionContext.getQueryEngine().name()).put(']');
+        }
         if (innerModel.getModelType() == ExecutionModel.UPDATE) {
             QueryModel updateQueryModel = innerModel.getQueryModel();
             final RecordCursorFactory recordCursorFactory = generateUpdateFactory(
@@ -7562,7 +7672,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                     updateQueryModel,
                     executionContext
             );
-            return planner.generateExplain(updateQueryModel, recordCursorFactory, model.getFormat());
+            return planner.generateExplain(updateQueryModel, recordCursorFactory, model.getFormat(), false);
         }
         final QueryModel queryModel = innerModel.getQueryModel();
         executionContext.setLiveViewCompileMode(innerModel.getModelType() == ExecutionModel.CREATE_LIVE_VIEW
@@ -7574,13 +7684,14 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         } finally {
             executionContext.setLiveViewCompileMode(LiveViewCompileMode.NONE);
         }
-        return planner.generateExplain(innerModel, factory, model.getFormat());
+        return planner.generateExplain(innerModel, factory, model.getFormat(), model.isAnalyze());
     }
 
     @Override
-    public BatchExecution newBatchExecution(PreparedBatchPlan plan, BatchPlan descriptors, SqlExecutionContext context) throws SqlException {
+    public BatchExecution newBatchExecution(PreparedBatchPlan plan, PhysicalPlan physicalPlan, SqlExecutionContext context, @Nullable PlanAnalysis analysis)
+            throws SqlException {
         clear();
-        return planner.newBatchExecution(plan, descriptors, context);
+        return planner.newBatchExecution(plan, physicalPlan, context, analysis);
     }
 
     /**

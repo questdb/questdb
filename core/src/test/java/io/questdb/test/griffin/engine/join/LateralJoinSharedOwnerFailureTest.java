@@ -208,7 +208,9 @@ public class LateralJoinSharedOwnerFailureTest extends AbstractCairoTest {
                     k\tn\ts\tv
                     4\t6\t10,20,21,30,40,11\tnull
                     """;
-            assertQuery(query).noLeakCheck().assertsPlanContaining("(Shared)", "GroupBy vectorized: false", "CachedWindow", "Distinct");
+            assertQuery(query).noLeakCheck()
+                    .withBatchPlanContaining("Shared Result #1", "Shared Read #1", "Group By", "Cached Window")
+                    .assertsPlanContaining("(Shared)", "GroupBy vectorized: false", "CachedWindow", "Distinct");
             assertQuery(query).noLeakCheck().noRandomAccess().returns(expectedBefore);
             final StringSink rows = new StringSink();
             int failureCount = 0;
@@ -262,7 +264,9 @@ public class LateralJoinSharedOwnerFailureTest extends AbstractCairoTest {
                     + ") l2 ON true";
             bindVariableService.clear();
             bindVariableService.setStr(0, ".*");
-            assertQuery(query).noLeakCheck().assertsPlanContaining("(Shared)", "GroupBy vectorized: false", "CachedWindow", "Distinct");
+            assertQuery(query).noLeakCheck()
+                    .withBatchPlanContaining("Shared Result #1", "Shared Read #1", "Group By", "Cached Window")
+                    .assertsPlanContaining("(Shared)", "GroupBy vectorized: false", "CachedWindow", "Distinct");
             try (RecordCursorFactory factory = select(query)) {
                 assertExecutionFails(factory, query);
                 execute("INSERT INTO t VALUES (4, 40), (1, 11)");
@@ -369,7 +373,9 @@ public class LateralJoinSharedOwnerFailureTest extends AbstractCairoTest {
             final String query = "SELECT o.k, o.n, l.mv FROM (" + outer + ") o" + LATERAL;
             bindVariableService.clear();
             bindVariableService.setStr(0, ".*");
-            assertQuery(query).noLeakCheck().assertsPlanContaining("(Shared)");
+            assertQuery(query).noLeakCheck()
+                    .withBatchPlanContaining("Shared Result #1", "Shared Read #1")
+                    .assertsPlanContaining("(Shared)");
             try (RecordCursorFactory factory = select(query)) {
                 assertExecutionFails(factory, query);
                 // the next execution must see the rows that the failed one could not
@@ -396,7 +402,9 @@ public class LateralJoinSharedOwnerFailureTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createTables();
             final String query = "SELECT o.k, o.n, l.mv, l2.mv2 FROM (" + outer + ") o" + TWO_LATERALS;
-            assertQuery(query).noLeakCheck().assertsPlanContaining("(Shared)", groupBy);
+            assertQuery(query).noLeakCheck()
+                    .withBatchPlanContaining("Shared Result #1", "Shared Read #1", "Group By")
+                    .assertsPlanContaining("(Shared)", groupBy);
             // the readers are warm, so that both executions at a point allocate alike
             assertQuery(query).noLeakCheck().returns(expectedBefore);
             final StringSink rows = new StringSink();

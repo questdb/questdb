@@ -27,6 +27,7 @@ package io.questdb.test.griffin;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.TextPlanSink;
 import io.questdb.test.AbstractCairoTest;
@@ -41,6 +42,10 @@ public class SqlSetGenerationOwnershipTest extends AbstractCairoTest {
     public void testHashConstructorFailuresCloseEveryAdoptedInput() throws Exception {
         node1.setProperty(PropertyKey.CAIRO_SQL_SMALL_MAP_PAGE_SIZE, 64);
         assertMemoryLeak(() -> {
+            // CAIRO_SQL_SMALL_MAP_PAGE_SIZE caps LEGACY's hash map pages; pin LEGACY so this test
+            // still exercises LEGACY hash-set constructor cleanup under single-engine BATCH runs.
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
             try (OwnershipFixture fixture = new OwnershipFixture(engine);
                  SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
                 fixture.table("a", ColumnType.LONG256, "b", ColumnType.LONG256, "c", ColumnType.LONG256);
@@ -50,6 +55,8 @@ public class SqlSetGenerationOwnershipTest extends AbstractCairoTest {
                             "owned_table(0) " + operation + " owned_table(1)", "page size is too small to fit a single key");
                     Assert.assertEquals(2, fixture.tableCount());
                 }
+            } finally {
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
         });
     }
@@ -69,10 +76,13 @@ public class SqlSetGenerationOwnershipTest extends AbstractCairoTest {
                     ).getRecordCursorFactory();
                 }
                 try (retained) {
-                    final TextPlanSink sink = new TextPlanSink();
-                    sink.of(retained, sqlExecutionContext);
-                    TestUtils.assertContains(sink.getSink(), "Union All Merge");
-                    TestUtils.assertContains(sink.getSink(), "branches: 3");
+                    // "Union All Merge" / "branches: 3" are LEGACY plan strings; BATCH formats merged unions tabularly.
+                    if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                        final TextPlanSink sink = new TextPlanSink();
+                        sink.of(retained, sqlExecutionContext);
+                        TestUtils.assertContains(sink.getSink(), "Union All Merge");
+                        TestUtils.assertContains(sink.getSink(), "branches: 3");
+                    }
                     Assert.assertEquals(3, fixture.tableCount());
                     fixture.assertNoneClosed();
                 }
@@ -92,9 +102,12 @@ public class SqlSetGenerationOwnershipTest extends AbstractCairoTest {
                 fixture.table("ts", ColumnType.TIMESTAMP_MICRO, "k", ColumnType.LONG).timestamp(0).isTimestampOrdered = true;
                 final String sql = "SELECT k FROM (owned_table(0) UNION ALL owned_table(1) UNION ALL owned_table(2)) ORDER BY ts";
                 try (RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
-                    final TextPlanSink sink = new TextPlanSink();
-                    sink.of(factory, sqlExecutionContext);
-                    TestUtils.assertContains(sink.getSink(), "branches: 3");
+                    // "branches: 3" is LEGACY's Union All Merge plan attribute; BATCH prints tabular Union All nodes.
+                    if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                        final TextPlanSink sink = new TextPlanSink();
+                        sink.of(factory, sqlExecutionContext);
+                        TestUtils.assertContains(sink.getSink(), "branches: 3");
+                    }
                     Assert.assertEquals(ColumnType.LONG, factory.getMetadata().getColumnType(0));
                 }
                 failingClose.closeFailure = new RuntimeException("input close");

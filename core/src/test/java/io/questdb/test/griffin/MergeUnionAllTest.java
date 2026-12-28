@@ -29,6 +29,7 @@ import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.union.MergeUnionAllRecordCursorFactory;
 import io.questdb.test.AbstractCairoTest;
@@ -40,6 +41,10 @@ public class MergeUnionAllTest extends AbstractCairoTest {
     @Test
     public void testIsLegacyStableWithinExecution() throws Exception {
         assertMemoryLeak(() -> {
+            if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                // Legacy-only MergeUnionAllRecordCursorFactory stability flag check.
+                return;
+            }
             execute("create table a (px double, ts timestamp) timestamp(ts) partition by day");
             execute("create table b (px double, ts timestamp) timestamp(ts) partition by day");
             execute("insert into a values (10.0, 1), (30.0, 3)");
@@ -64,6 +69,10 @@ public class MergeUnionAllTest extends AbstractCairoTest {
     @Test
     public void testCalculateSizeHonorsCircuitBreakerAfterHasNext() throws Exception {
         assertMemoryLeak(() -> {
+            if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                // Bare MergeUnionAllRecordCursorFactory cursor resume without QueryProgress is legacy-specific.
+                return;
+            }
             execute("create table a (px double, ts timestamp) timestamp(ts) partition by day");
             execute("create table b (px double, ts timestamp) timestamp(ts) partition by day");
             execute("insert into a values (10.0, 1), (30.0, 3)");
@@ -108,7 +117,10 @@ public class MergeUnionAllTest extends AbstractCairoTest {
             execute("INSERT INTO a VALUES (10.0, 1), (30.0, 3)");
             try (RecordCursorFactory factory = select(
                     "((SELECT * FROM a WHERE px > 0.0) UNION ALL (SELECT * FROM b WHERE px > 0.0)) ORDER BY ts")) {
-                Assert.assertTrue(factory.getBaseFactory() instanceof MergeUnionAllRecordCursorFactory);
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    // MergeUnionAllRecordCursorFactory is the legacy physical factory; batch executes Merge Union All in Rust.
+                    Assert.assertTrue(factory.getBaseFactory() instanceof MergeUnionAllRecordCursorFactory);
+                }
                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                     Assert.assertTrue(cursor.hasNext());
                     final RecordCursor.Counter startedCounter = new RecordCursor.Counter();
@@ -136,6 +148,8 @@ public class MergeUnionAllTest extends AbstractCairoTest {
             assertQuery("select px from ((select * from a) union all (select * from b)) order by ts")
                     .withPlanContaining("Union All Merge")
                     .withPlanNotContaining("Encode sort")
+                    .withBatchPlanContaining("Merge Union All", "order: ts")
+                    .withBatchPlanNotContaining("Sort")
                     .noRandomAccess()
                     .expectSize()
                     .returns("""
@@ -148,6 +162,8 @@ public class MergeUnionAllTest extends AbstractCairoTest {
             assertQuery("select px from ((select * from a) union all (select * from b)) order by ts desc")
                     .withPlanContaining("Union All Merge")
                     .withPlanNotContaining("Encode sort")
+                    .withBatchPlanContaining("Merge Union All", "order: ts desc")
+                    .withBatchPlanNotContaining("Sort")
                     .noRandomAccess()
                     .expectSize()
                     .returns("""
@@ -172,6 +188,8 @@ public class MergeUnionAllTest extends AbstractCairoTest {
             assertQuery("select px from ((select * from a) union all (select * from b) union all (select * from c)) order by ts desc")
                     .withPlanContaining("Union All Merge")
                     .withPlanNotContaining("Encode sort")
+                    .withBatchPlanContaining("Merge Union All", "order: ts desc")
+                    .withBatchPlanNotContaining("Sort")
                     .noRandomAccess()
                     .expectSize()
                     .returns("""
@@ -198,6 +216,8 @@ public class MergeUnionAllTest extends AbstractCairoTest {
             assertQuery("select px from ((select * from a) union all (select * from b) union all (select * from c)) order by ts")
                     .withPlanContaining("Union All Merge")
                     .withPlanNotContaining("Encode sort")
+                    .withBatchPlanContaining("Merge Union All", "order: ts")
+                    .withBatchPlanNotContaining("Sort")
                     .noRandomAccess()
                     .expectSize()
                     .returns("""
@@ -222,6 +242,8 @@ public class MergeUnionAllTest extends AbstractCairoTest {
             assertQuery("select px from ((select * from a) union all (select * from b)) order by ts desc")
                     .withPlanContaining("Union All Merge", "order: [ts desc]")
                     .withPlanNotContaining("Encode sort")
+                    .withBatchPlanContaining("Merge Union All", "order: ts desc")
+                    .withBatchPlanNotContaining("Sort")
                     .noRandomAccess()
                     .expectSize()
                     .returns("""
@@ -245,6 +267,8 @@ public class MergeUnionAllTest extends AbstractCairoTest {
                     "from ((select * from a order by ts desc) union all (select * from b order by ts desc))")
                     .withPlanContaining("Window", "Union All Merge", "order: [ts desc]", "Frame backward scan on: a", "Frame backward scan on: b")
                     .withPlanNotContaining("CachedWindow")
+                    .withBatchPlanContaining("Window", "Merge Union All", "order: ts desc")
+                    .withBatchPlanNotContaining("Cached Window")
                     .noRandomAccess()
                     .expectSize()
                     .returns("""
@@ -267,6 +291,7 @@ public class MergeUnionAllTest extends AbstractCairoTest {
             // first branch is empty
             assertQuery("select px from ((select * from b) union all (select * from a)) order by ts desc")
                     .withPlanContaining("Union All Merge")
+                    .withBatchPlanContaining("Merge Union All", "order: ts desc")
                     .noRandomAccess()
                     .expectSize()
                     .returns("""
@@ -278,6 +303,7 @@ public class MergeUnionAllTest extends AbstractCairoTest {
             // second branch is empty
             assertQuery("select px from ((select * from a) union all (select * from b)) order by ts")
                     .withPlanContaining("Union All Merge")
+                    .withBatchPlanContaining("Merge Union All", "order: ts")
                     .noRandomAccess()
                     .expectSize()
                     .returns("""
@@ -298,6 +324,8 @@ public class MergeUnionAllTest extends AbstractCairoTest {
             assertQuery("select px from ((select * from a) union all (select * from b)) order by ts")
                     .withPlanContaining("Union All Merge", "order: [ts asc]")
                     .withPlanNotContaining("Encode sort")
+                    .withBatchPlanContaining("Merge Union All", "order: ts")
+                    .withBatchPlanNotContaining("Sort")
                     .noRandomAccess()
                     .expectSize()
                     .returns("""
@@ -321,6 +349,8 @@ public class MergeUnionAllTest extends AbstractCairoTest {
             assertQuery("select px from ((select * from a where px > 15.0) union all (select * from b)) order by ts")
                     .withPlanContaining("Union All Merge")
                     .withPlanNotContaining("Encode sort")
+                    .withBatchPlanContaining("Merge Union All", "order: ts")
+                    .withBatchPlanNotContaining("Sort")
                     .noRandomAccess()
                     .sizeMayVary()
                     .returns("""
@@ -345,6 +375,8 @@ public class MergeUnionAllTest extends AbstractCairoTest {
             assertQuery("select px from ((select * from a) union all (select * from ((select * from b) union all (select * from c)))) order by ts desc")
                     .withPlanContaining("Union All Merge")
                     .withPlanNotContaining("Encode sort")
+                    .withBatchPlanContaining("Merge Union All", "order: ts desc")
+                    .withBatchPlanNotContaining("Sort")
                     .noRandomAccess()
                     .expectSize()
                     .returns("""
@@ -389,6 +421,7 @@ public class MergeUnionAllTest extends AbstractCairoTest {
             execute("insert into b values (20.0, 2), (40.0, 4)");
             assertQuery("select ts, px from ((select * from a) union all (select * from b)) order by ts")
                     .withPlanContaining("Union All Merge")
+                    .withBatchPlanContaining("Merge Union All", "order: ts", "output ordered by ts")
                     .timestamp("ts")
                     .noRandomAccess()
                     .expectSize()
@@ -413,6 +446,7 @@ public class MergeUnionAllTest extends AbstractCairoTest {
             execute("insert into c values (30.0, 3000)");
             assertQuery("select px from (((select * from a) union all (select * from b)) union all (select * from c)) order by ts")
                     .withPlanContaining("Union All Merge", "Encode sort")
+                    .withBatchPlanContaining("Merge Union All", "Sort", "Union All")
                     .expectSize()
                     .returns("""
                             px
@@ -430,6 +464,7 @@ public class MergeUnionAllTest extends AbstractCairoTest {
             execute("create table a (px double, ts timestamp) timestamp(ts) partition by day");
             execute("create table b (px double, ts timestamp) timestamp(ts) partition by day");
             assertQuery("select first_value(px) over (order by ts, px) from ((select * from a) union all (select * from b))")
+                    .withBatchPlanNotContaining("Merge Union All")
                     .assertsPlanNotContaining("Union All Merge");
         });
     }
@@ -441,6 +476,7 @@ public class MergeUnionAllTest extends AbstractCairoTest {
             execute("create table b (px double, ts timestamp) timestamp(ts) partition by day");
             assertQuery("select first_value(px) over (order by ts), first_value(px) over (order by ts desc) " +
                     "from ((select * from a) union all (select * from b))")
+                    .withBatchPlanNotContaining("Merge Union All")
                     .assertsPlanNotContaining("Union All Merge");
         });
     }
@@ -552,6 +588,8 @@ public class MergeUnionAllTest extends AbstractCairoTest {
             assertQuery("(select px from a) union all (select px from b)")
                     .withPlanContaining("Union All")
                     .withPlanNotContaining("Union All Merge")
+                    .withBatchPlanContaining("Union All")
+                    .withBatchPlanNotContaining("Merge Union All")
                     .noRandomAccess()
                     .expectSize()
                     .returns("""
@@ -605,7 +643,10 @@ public class MergeUnionAllTest extends AbstractCairoTest {
                     """);
             final String provenLeft = "SELECT px FROM (oc UNION ALL (ua TIMESTAMP(ts)) UNION ALL (ub TIMESTAMP(ts))) ORDER BY ts DESC";
             assertPlanShape(provenLeft, 1, 2);
-            Assert.assertTrue(getPlanSink(provenLeft).getSink().toString().contains("branches: 3"));
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                // LEGACY prints "branches: N" metadata on Union All Merge; BATCH shows the branch subtrees directly.
+                Assert.assertTrue(getPlanSink(provenLeft).getSink().toString().contains("branches: 3"));
+            }
             assertQuery(provenLeft).noRandomAccess().expectSize().returns("""
                     px
                     60.0
@@ -632,6 +673,8 @@ public class MergeUnionAllTest extends AbstractCairoTest {
             assertQuery("select * from ((select * from a) union all (select * from b)) order by ts")
                     .withPlanContaining("Union All Merge")
                     .withPlanNotContaining("Encode sort")
+                    .withBatchPlanContaining("Merge Union All", "order: ts")
+                    .withBatchPlanNotContaining("Sort")
                     .timestamp("ts")
                     .noRandomAccess()
                     .expectSize()
@@ -703,11 +746,14 @@ public class MergeUnionAllTest extends AbstractCairoTest {
             // one branch reads sym2 as STRING, so sym2 is genuinely STRING while sym stays SYMBOL
             final String b1MixedSym2 = "(SELECT x, sym, sym2::STRING sym2, ts FROM sym_nested WHERE x = 1)";
 
+            // BATCH preserves the inner SYMBOL-casting Projection between nested Merge Union All nodes (0 sorts in all cases).
             final String rightNested = "SELECT * FROM (" + b0 + " UNION ALL (" + b1 + " UNION ALL " + b2 + ")) ORDER BY ts";
-            assertMergedSymbolTypes(rightNested, "SYMBOL\tSYMBOL\n");
+            assertMergedSymbolTypes(rightNested, "SYMBOL\tSYMBOL\n", 1, 2);
             assertQuery(rightNested)
                     .withPlanContaining("Union All Merge")
                     .withPlanNotContaining("Encode sort")
+                    .withBatchPlanContaining("Merge Union All")
+                    .withBatchPlanNotContaining("Sort")
                     .timestamp("ts")
                     .noRandomAccess()
                     .returns("""
@@ -718,26 +764,26 @@ public class MergeUnionAllTest extends AbstractCairoTest {
                             """);
 
             final String rightNestedDesc = "SELECT * FROM (" + b0 + " UNION ALL (" + b1 + " UNION ALL " + b2 + ")) ORDER BY ts DESC";
-            assertMergedSymbolTypes(rightNestedDesc, "SYMBOL\tSYMBOL\n");
+            assertMergedSymbolTypes(rightNestedDesc, "SYMBOL\tSYMBOL\n", 1, 2);
 
             final String rightNestedDeeper = "SELECT * FROM (" + b0 + " UNION ALL (" + b1
                     + " UNION ALL (" + b2 + " UNION ALL " + b3 + "))) ORDER BY ts";
-            assertMergedSymbolTypes(rightNestedDeeper, "SYMBOL\tSYMBOL\n");
+            assertMergedSymbolTypes(rightNestedDeeper, "SYMBOL\tSYMBOL\n", 1, 3);
 
             final String balanced = "SELECT * FROM ((" + b0 + " UNION ALL " + b1 + ") UNION ALL ("
                     + b2 + " UNION ALL " + b3 + ")) ORDER BY ts";
-            assertMergedSymbolTypes(balanced, "SYMBOL\tSYMBOL\n");
+            assertMergedSymbolTypes(balanced, "SYMBOL\tSYMBOL\n", 1, 3);
 
             final String rightNestedWithTail = "SELECT * FROM (" + b0 + " UNION ALL (" + b1 + " UNION ALL " + b2
                     + ") UNION ALL " + b3 + ") ORDER BY ts";
-            assertMergedSymbolTypes(rightNestedWithTail, "SYMBOL\tSYMBOL\n");
+            assertMergedSymbolTypes(rightNestedWithTail, "SYMBOL\tSYMBOL\n", 1, 2);
 
             final String leftAssociated = "SELECT * FROM ((" + b0 + " UNION ALL " + b1 + ") UNION ALL " + b2 + ") ORDER BY ts";
-            assertMergedSymbolTypes(leftAssociated, "SYMBOL\tSYMBOL\n");
+            assertMergedSymbolTypes(leftAssociated, "SYMBOL\tSYMBOL\n", 1, 2);
 
             // a column that is not SYMBOL on every branch stays STRING, whichever side widens it
             final String rightNestedMixed = "SELECT * FROM (" + b0 + " UNION ALL (" + b1MixedSym2 + " UNION ALL " + b2 + ")) ORDER BY ts";
-            assertMergedSymbolTypes(rightNestedMixed, "SYMBOL\tSTRING\n");
+            assertMergedSymbolTypes(rightNestedMixed, "SYMBOL\tSTRING\n", 1, 2);
             assertQuery(rightNestedMixed)
                     .timestamp("ts")
                     .noRandomAccess()
@@ -759,6 +805,7 @@ public class MergeUnionAllTest extends AbstractCairoTest {
             execute("insert into b values (22.0, 2), (30.0, 3)");
             assertQuery("select px from ((select * from a) union all (select * from b)) order by ts")
                     .withPlanContaining("Union All Merge")
+                    .withBatchPlanContaining("Merge Union All", "order: ts")
                     .noRandomAccess()
                     .expectSize()
                     .returns("""
@@ -780,6 +827,7 @@ public class MergeUnionAllTest extends AbstractCairoTest {
             execute("insert into b values (20.0, 2)");
             assertQuery("select px from ((select * from a) union all (select * from b)) order by ts")
                     .withPlanNotContaining("Union All Merge")
+                    .withBatchPlanNotContaining("Merge Union All")
                     .expectSize()
                     .returns("""
                             px
@@ -800,6 +848,8 @@ public class MergeUnionAllTest extends AbstractCairoTest {
                     "from ((select * from a) union all (select * from b))")
                     .withPlanContaining("Window", "Union All Merge")
                     .withPlanNotContaining("CachedWindow")
+                    .withBatchPlanContaining("Window", "Merge Union All")
+                    .withBatchPlanNotContaining("Cached Window")
                     .noRandomAccess()
                     .expectSize()
                     .returns("""
@@ -826,7 +876,10 @@ public class MergeUnionAllTest extends AbstractCairoTest {
             query.append(") ORDER BY ts");
 
             assertPlanShape(query.toString(), 1, 0);
-            Assert.assertTrue(getPlanSink(query).getSink().toString().contains("branches: 48"));
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                // LEGACY prints "branches: N" metadata on Union All Merge; BATCH shows the branch subtrees directly.
+                Assert.assertTrue(getPlanSink(query).getSink().toString().contains("branches: 48"));
+            }
             assertQuery(query).noRandomAccess().returns(buildExpectedX(48, false, 0));
         });
     }
@@ -1051,7 +1104,10 @@ public class MergeUnionAllTest extends AbstractCairoTest {
             query.append(") ORDER BY ts LIMIT 3");
 
             assertPlanShape(query.toString(), 1, 0);
-            Assert.assertTrue(getPlanSink(query).getSink().toString().contains("branches: 48"));
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                // LEGACY prints "branches: N" metadata on Union All Merge; BATCH shows the branch subtrees directly.
+                Assert.assertTrue(getPlanSink(query).getSink().toString().contains("branches: 48"));
+            }
             assertQuery(query).noRandomAccess().returns("value\n0.0\n1.0\n2.0\n");
         });
     }
@@ -1061,10 +1117,11 @@ public class MergeUnionAllTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createLongUnionTable();
             final String query = buildFilteredUnionQuery(64, false, 1);
-            final String plan = getPlanSink(query).getSink().toString();
-            Assert.assertEquals(1, countOccurrences(plan, "Union All Merge"));
-            Assert.assertEquals(0, countOccurrences(plan, "Encode sort"));
-            Assert.assertTrue(plan.contains("branches: 64"));
+            assertPlanShape(query, 1, 0);
+            if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                // LEGACY prints "branches: N" metadata on Union All Merge; BATCH shows the branch subtrees directly.
+                Assert.assertTrue(getPlanSink(query).getSink().toString().contains("branches: 64"));
+            }
         });
     }
 
@@ -1097,6 +1154,7 @@ public class MergeUnionAllTest extends AbstractCairoTest {
             execute("create table a (px double, ts timestamp) timestamp(ts) partition by day");
             execute("create table b (px double, ts timestamp) timestamp(ts) partition by day");
             assertQuery("select first_value(px) over (partition by ts order by px) from ((select * from a) union all (select * from b))")
+                    .withBatchPlanNotContaining("Merge Union All")
                     .assertsPlanNotContaining("Union All Merge");
         });
     }
@@ -1112,6 +1170,8 @@ public class MergeUnionAllTest extends AbstractCairoTest {
                     "from ((select * from a) union all (select * from b))")
                     .withPlanContaining("Window", "Union All Merge")
                     .withPlanNotContaining("CachedWindow")
+                    .withBatchPlanContaining("Window", "Merge Union All")
+                    .withBatchPlanNotContaining("Cached Window")
                     .noRandomAccess()
                     .expectSize()
                     .returns("""
@@ -1131,16 +1191,39 @@ public class MergeUnionAllTest extends AbstractCairoTest {
     }
 
     private void assertMergedSymbolTypes(String query, String expectedTypes, int mergeCount) throws Exception {
-        assertPlanShape(query, mergeCount, 0);
+        assertMergedSymbolTypes(query, expectedTypes, mergeCount, mergeCount);
+    }
+
+    private void assertMergedSymbolTypes(String query, String expectedTypes, int legacyMergeCount, int batchMergeCount) throws Exception {
+        assertPlanShape(query, legacyMergeCount, batchMergeCount, 0);
         assertQuery("SELECT typeOf(sym) sym_type, typeOf(sym2) sym2_type FROM (" + query + ") LIMIT 1")
                 .noRandomAccess()
                 .returns("sym_type\tsym2_type\n" + expectedTypes);
     }
 
     private void assertPlanShape(String query, int mergeCount, int sortCount) throws Exception {
+        assertPlanShape(query, mergeCount, mergeCount, sortCount);
+    }
+
+    private void assertPlanShape(String query, int legacyMergeCount, int batchMergeCount, int sortCount) throws Exception {
+        if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+            final String batchPlan = getPlanSink(query).getSink().toString();
+            Assert.assertEquals(batchPlan, batchMergeCount, countOccurrences(batchPlan, "Merge Union All"));
+            Assert.assertEquals(batchPlan, sortCount, countOccurrences(batchPlan, "Sort") + countOccurrences(batchPlan, "Top K"));
+            return;
+        }
         final String plan = getPlanSink(query).getSink().toString();
-        Assert.assertEquals(mergeCount, countOccurrences(plan, "Union All Merge"));
+        Assert.assertEquals(legacyMergeCount, countOccurrences(plan, "Union All Merge"));
         Assert.assertEquals(sortCount, countOccurrences(plan, "Encode sort"));
+        final QueryEngine previous = sqlExecutionContext.getQueryEngine();
+        sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+        try {
+            final String batchPlan = getPlanSink(query).getSink().toString();
+            Assert.assertEquals(batchPlan, batchMergeCount, countOccurrences(batchPlan, "Merge Union All"));
+            Assert.assertEquals(batchPlan, sortCount, countOccurrences(batchPlan, "Sort") + countOccurrences(batchPlan, "Top K"));
+        } finally {
+            sqlExecutionContext.setQueryEngine(previous);
+        }
     }
 
     private String buildExpectedX(int branchCount, boolean isDescending, int limit) {

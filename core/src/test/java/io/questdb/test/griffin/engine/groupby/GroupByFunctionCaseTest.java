@@ -25,6 +25,7 @@
 package io.questdb.test.griffin.engine.groupby;
 
 import io.questdb.cairo.ColumnType;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.std.Chars;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
@@ -37,6 +38,7 @@ import static io.questdb.cairo.ColumnType.*;
 
 
 public class GroupByFunctionCaseTest extends AbstractCairoTest {
+    private final StringSink batchPlanSink = new StringSink();
     private final StringSink planSink = new StringSink();
     private final StringSink sqlSink = new StringSink();
 
@@ -73,11 +75,11 @@ public class GroupByFunctionCaseTest extends AbstractCairoTest {
 
                     sqlSink.clear();
                     sqlSink.put("select ").put(function.toLowerCase()).put("(val) agg from test");
-                    assertExecutionPlan(sqlSink, typeName, function, planSink);
+                    assertExecutionPlan(sqlSink, typeName, function, planSink, batchPlanSink);
 
                     sqlSink.clear();
                     sqlSink.put("select ").put(function.toUpperCase()).put("(val) agg from test");
-                    assertExecutionPlan(sqlSink, typeName, function, planSink);
+                    assertExecutionPlan(sqlSink, typeName, function, planSink, batchPlanSink);
                 }
 
                 execute("drop table test;");
@@ -118,11 +120,11 @@ public class GroupByFunctionCaseTest extends AbstractCairoTest {
 
                     sqlSink.clear();
                     sqlSink.put("select key, ").put(function.toLowerCase()).put("(val) agg from test group by key;");
-                    assertExecutionPlan(sqlSink, typeName, function, planSink);
+                    assertExecutionPlan(sqlSink, typeName, function, planSink, batchPlanSink);
 
                     sqlSink.clear();
                     sqlSink.put("select key, ").put(function.toUpperCase()).put("(val) agg from test group by key;");
-                    assertExecutionPlan(sqlSink, typeName, function, planSink);
+                    assertExecutionPlan(sqlSink, typeName, function, planSink, batchPlanSink);
                 }
 
                 execute("drop table test;");
@@ -154,6 +156,13 @@ public class GroupByFunctionCaseTest extends AbstractCairoTest {
 
                     try {
                         StringSink planSink = getPlanSink(sqlSink).getSink();
+                        if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                            // BATCH executes two-key aggregates via its unified Group By operator rather than legacy Rosti.
+                            if (Chars.contains(planSink, "Group By") && Chars.contains(planSink, "keys: [key1, key2]")) {
+                                continue;
+                            }
+                            Assert.fail("expected BATCH Group By plan: " + planSink);
+                        }
                         if (Chars.contains(planSink, "vectorized: false") || Chars.contains(planSink, "Async Group By workers: 1")) {
                             continue;
                         }
@@ -206,6 +215,24 @@ public class GroupByFunctionCaseTest extends AbstractCairoTest {
                       SAMPLE BY 1h\s
                       ALIGN TO CALENDAR TIME ZONE 'UTC'""")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------------
+                            | Id | Operation         | Table       | Workers |
+                            --------------------------------------------------
+                            |  0 | Projection        |             |       1 |
+                            |  1 | └─Stream Group By |             |       1 |
+                            |* 2 |   └─Interval Scan | spot_trades |       1 |
+                            --------------------------------------------------
+
+                              0 - columns: [candle_st, venue, num_ticks, quote_volume, quote_volume / SUM AS vwap]
+                              1 - keys: [timestamp_floor_utc('1h', trade_timestamp, null, '00:00', null) AS candle_st, venue]
+                                  values: [count() AS num_ticks, sum(qty * price) AS quote_volume, sum(qty) AS SUM]
+                              2 - intervals: trade_timestamp in [2022-01-01, +inf)
+                                  filter: instrument_key LIKE 'ETH_USD_S_%' AND venue IN ('CBS', 'FUS', 'LMX', 'BTS')
+
+                            Note
+                              - output ordered by candle_st
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [candle_st,venue,num_ticks,quote_volume,quote_volume/SUM]
@@ -227,10 +254,11 @@ public class GroupByFunctionCaseTest extends AbstractCairoTest {
         return Character.toUpperCase(type.charAt(0)) + type.substring(1).toLowerCase(Locale.ROOT);
     }
 
-    private void assertExecutionPlan(StringSink sink, String typeName, String function, CharSequence expectedPlan) throws Exception {
+    private void assertExecutionPlan(StringSink sink, String typeName, String function, CharSequence expectedPlan, CharSequence expectedBatchPlan) throws Exception {
         try {
             assertQuery(sink)
                     .noLeakCheck()
+                    .withBatchPlan(expectedBatchPlan)
                     .assertsPlan(expectedPlan);
         } catch (AssertionError ae) {
             throwWithContext(typeName, function, ae);
@@ -280,6 +308,23 @@ public class GroupByFunctionCaseTest extends AbstractCairoTest {
                                 Frame forward scan on: test
                         """
         );
+
+        batchPlanSink.clear();
+        batchPlanSink.put("""
+                ---------------------------------------
+                | Id | Operation    | Table | Workers |
+                ---------------------------------------
+                |  0 | Group By     |       |       1 |
+                |  1 | └─Table Scan | test  |       1 |
+                ---------------------------------------
+
+                """);
+        if (keys != null) {
+            batchPlanSink.put("  0 - keys: [").put(keys).put("]\n");
+            batchPlanSink.put("      values: [").put(expectedFunction).put(" AS agg]\n");
+        } else {
+            batchPlanSink.put("  0 - values: [").put(expectedFunction).put(" AS agg]\n");
+        }
     }
 
     private void throwWithContext(String typeName, String function, Throwable ae) {

@@ -59,6 +59,7 @@ import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
@@ -188,9 +189,9 @@ public class PageFrameRecordCursorImplFactoryTest extends AbstractCairoTest {
                     ), INDEX(s) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
                     """);
             final String[][] shapes = {
-                    {"s IN ('k1', 'k2')", "FilterOnValues", "id\n1\n"},
-                    {"s NOT IN ('k1', 'k2')", "FilterOnExcludedValues", "id\n3\n"},
-                    {"s IN (SELECT s FROM t WHERE id = 1)", "FilterOnSubQuery", "id\n1\n"}
+                    {"s IN ('k1', 'k2')", "FilterOnValues", "id\n1\n", "Frame Scan", "key filter: s IN ('k1', 'k2')"},
+                    {"s NOT IN ('k1', 'k2')", "FilterOnExcludedValues", "id\n3\n", "Frame Scan", "key filter: s NOT IN ('k1', 'k2')"},
+                    {"s IN (SELECT s FROM t WHERE id = 1)", "FilterOnSubQuery", "id\n1\n", "Index Scan", "keys: s IN (subquery #1)"}
             };
             for (String[] shape : shapes) {
                 final String sql = "SELECT id FROM t WHERE " + shape[0] + " AND s = s2 AND id > 0 AND id::STRING ~ $1";
@@ -207,24 +208,33 @@ public class PageFrameRecordCursorImplFactoryTest extends AbstractCairoTest {
                     }
                 }
                 bindVariableService.setStr(0, "^[13]$");
-                assertQuery(sql).noLeakCheck().withPlanContaining(shape[1]).sizeMayVary().returns(shape[2]);
-                try (RecordCursorFactory factory = select(sql)) {
-                    final SqlExecutionCircuitBreaker breaker = new AtomicBooleanCircuitBreaker(engine) {
-                        @Override
-                        public void statefulThrowExceptionIfTrippedTimeThrottledOrYield() {
-                            throw CairoException.queryCancelled();
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .withPlanContaining(shape[1])
+                        .withBatchPlanContaining(shape[3], shape[4])
+                        .sizeMayVary()
+                        .returns(shape[2]);
+                // Legacy FilterOnValues/FilterOnExcludedValues/FilterOnSubQuery poll statefulThrowExceptionIfTrippedTimeThrottledOrYield()
+                // eagerly during getCursor(); batch cursors open lazily on hasNext().
+                withQueryEngine(QueryEngine.LEGACY, () -> {
+                    try (RecordCursorFactory factory = select(sql)) {
+                        final SqlExecutionCircuitBreaker breaker = new AtomicBooleanCircuitBreaker(engine) {
+                            @Override
+                            public void statefulThrowExceptionIfTrippedTimeThrottledOrYield() {
+                                throw CairoException.queryCancelled();
+                            }
+                        };
+                        final SqlExecutionCircuitBreaker previous = sqlExecutionContext.getCircuitBreaker();
+                        ((SqlExecutionContextImpl) sqlExecutionContext).with(breaker);
+                        try (RecordCursor ignored = factory.getCursor(sqlExecutionContext)) {
+                            Assert.fail(sql);
+                        } catch (CairoException e) {
+                            TestUtils.assertContains(e.getFlyweightMessage(), "cancelled by user");
+                        } finally {
+                            ((SqlExecutionContextImpl) sqlExecutionContext).with(previous);
                         }
-                    };
-                    final SqlExecutionCircuitBreaker previous = sqlExecutionContext.getCircuitBreaker();
-                    ((SqlExecutionContextImpl) sqlExecutionContext).with(breaker);
-                    try (RecordCursor ignored = factory.getCursor(sqlExecutionContext)) {
-                        Assert.fail(sql);
-                    } catch (CairoException e) {
-                        TestUtils.assertContains(e.getFlyweightMessage(), "cancelled by user");
-                    } finally {
-                        ((SqlExecutionContextImpl) sqlExecutionContext).with(previous);
                     }
-                }
+                });
             }
         });
     }
@@ -952,19 +962,26 @@ public class PageFrameRecordCursorImplFactoryTest extends AbstractCairoTest {
             execute("ALTER TABLE t ADD COLUMN sym SYMBOL INDEX");
             execute("INSERT INTO t SELECT timestamp_sequence(10_000_000, 1_000_000), 'a' FROM long_sequence(5)");
             execute("INSERT INTO t SELECT timestamp_sequence(86_400_000_000, 1_000_000), 'b' FROM long_sequence(5)");
-            for (int order : new int[]{ORDER_ASC, ORDER_DESC}) {
-                try (
-                        RecordCursorFactory factory = select("SELECT ts, sym FROM t");
-                        PageFrameCursor frameCursor = factory.getPageFrameCursor(sqlExecutionContext, order)
-                ) {
-                    // a lightweight frame describes a partition frame that no page frame has opened yet
-                    PageFrame frame;
-                    while ((frame = frameCursor.next(Long.MAX_VALUE)) != null) {
-                        final long columnTop = frame.getPartitionIndex() == 0 ? 5 : 0;
-                        Assert.assertEquals(columnTop, frame.getIndexReader(1, IndexReader.DIR_FORWARD).getColumnTop());
-                        Assert.assertEquals(columnTop, frame.getIndexReader(1, IndexReader.DIR_BACKWARD).getColumnTop());
+            // PageFrameCursor is exposed by LEGACY PageFrameRecordCursorFactory; BATCH wraps scans in BatchRecordCursorFactory.
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+            try {
+                for (int order : new int[]{ORDER_ASC, ORDER_DESC}) {
+                    try (
+                            RecordCursorFactory factory = select("SELECT ts, sym FROM t");
+                            PageFrameCursor frameCursor = factory.getPageFrameCursor(sqlExecutionContext, order)
+                    ) {
+                        // a lightweight frame describes a partition frame that no page frame has opened yet
+                        PageFrame frame;
+                        while ((frame = frameCursor.next(Long.MAX_VALUE)) != null) {
+                            final long columnTop = frame.getPartitionIndex() == 0 ? 5 : 0;
+                            Assert.assertEquals(columnTop, frame.getIndexReader(1, IndexReader.DIR_FORWARD).getColumnTop());
+                            Assert.assertEquals(columnTop, frame.getIndexReader(1, IndexReader.DIR_BACKWARD).getColumnTop());
+                        }
                     }
                 }
+            } finally {
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
         });
     }
@@ -1313,6 +1330,7 @@ public class PageFrameRecordCursorImplFactoryTest extends AbstractCairoTest {
                 .ddl(COLUMN_TOP_TABLE_DDL, COLUMN_TOP_TABLE_DML_BELOW_TOP, COLUMN_TOP_TABLE_ADD_COLUMN, COLUMN_TOP_TABLE_DML_ABOVE_TOP)
                 .noRandomAccess()
                 .withPlanContaining("Interval forward scan on: t")
+                .withBatchPlanContaining("Cross Join", "Interval Scan", "intervals: ts in [2024-01-01, 2024-01-02)")
                 .returns("""
                         x\ti\tpad
                         1\t3\t3
@@ -1340,6 +1358,7 @@ public class PageFrameRecordCursorImplFactoryTest extends AbstractCairoTest {
                 .ddl(COLUMN_TOP_TABLE_DDL, COLUMN_TOP_TABLE_DML_BELOW_TOP, COLUMN_TOP_TABLE_ADD_COLUMN, COLUMN_TOP_TABLE_DML_ABOVE_TOP)
                 .noRandomAccess()
                 .withPlanContaining("Interval forward scan on: t")
+                .withBatchPlanContaining("Cross Join", "Interval Scan", "intervals: ts in [2024-01-01, 2024-01-02)")
                 .returns("""
                         x\ti\tpad
                         1\t93\t93
@@ -1362,6 +1381,7 @@ public class PageFrameRecordCursorImplFactoryTest extends AbstractCairoTest {
         assertQuery("SELECT * FROM (SELECT i, pad FROM t WHERE ts IN '2024-01-01' LIMIT 2,12) ORDER BY i DESC")
                 .ddl(COLUMN_TOP_TABLE_DDL, COLUMN_TOP_TABLE_DML_BELOW_TOP, COLUMN_TOP_TABLE_ADD_COLUMN, COLUMN_TOP_TABLE_DML_ABOVE_TOP)
                 .withPlanContaining("Encode sort light", "Interval forward scan on: t")
+                .withBatchPlanContaining("Sort", "Limit", "Interval Scan", "intervals: ts in [2024-01-01, 2024-01-02)")
                 .returns("""
                         i\tpad
                         12\t12
@@ -1486,10 +1506,13 @@ public class PageFrameRecordCursorImplFactoryTest extends AbstractCairoTest {
                     RecordCursorFactory factory = engine.select("SELECT * FROM bids ORDER BY ts DESC", sqlExecutionContext);
                     RecordCursor cursor = factory.getCursor(sqlExecutionContext)
             ) {
-                Assert.assertTrue(
-                        "ORDER BY ts DESC no longer scans page frames, so this test stopped covering the backward cursor",
-                        factory.getBaseFactory() instanceof PageFrameRecordCursorFactory
-                );
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    // BATCH wraps table scans in BatchRecordCursorFactory rather than legacy PageFrameRecordCursorFactory.
+                    Assert.assertTrue(
+                            "ORDER BY ts DESC no longer scans page frames, so this test stopped covering the backward cursor",
+                            factory.getBaseFactory() instanceof PageFrameRecordCursorFactory
+                    );
+                }
                 Assert.assertEquals(13, walk(cursor, null));
                 cursor.toTop();
                 skipRows(cursor, 4);

@@ -31,6 +31,7 @@ import io.questdb.cutlass.qwp.server.egress.QwpEgressUpgradeProcessor;
 import io.questdb.griffin.engine.QueryProgress;
 import io.questdb.griffin.engine.table.AbstractPageFrameRecordCursor;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cairo.Overrides;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -47,6 +48,7 @@ public class QwpEgressRowWindowReadBoundTest extends AbstractCairoTest {
 
     @Test
     public void testCountedWindowOnParquetDecodesOnlyTheWindow() throws Exception {
+        Overrides.assumeLegacyEngine("casts scan cursor to legacy AbstractPageFrameRecordCursor");
         assertMemoryLeak(() -> {
             setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100_000);
             execute("CREATE TABLE t (ts TIMESTAMP, a LONG, b LONG, c LONG) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");

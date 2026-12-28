@@ -26,6 +26,7 @@ package io.questdb.test.griffin;
 
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.TextPlanSink;
@@ -462,7 +463,7 @@ public class GroupByPlanningTest extends AbstractCairoTest {
                     fixed
                     7
                     """);
-            assertPlanContains("SELECT DISTINCT 7 AS fixed FROM lp_group WHERE false", "Count");
+            assertPlanContains("SELECT DISTINCT 7 AS fixed FROM lp_group WHERE false", "Count", "Group By");
             assertRowsOnly(
                     "SELECT k FROM (SELECT DISTINCT k,s FROM lp_group) ORDER BY k",
                     """
@@ -1108,9 +1109,9 @@ public class GroupByPlanningTest extends AbstractCairoTest {
                             b
                             """
             );
-            assertPlanContains("SELECT DISTINCT indexed FROM lp_group", "PostingIndex op: distinct");
-            assertPlanContains("SELECT DISTINCT indexed FROM lp_group WHERE ts>='2020-01-03'", "PostingIndex op: distinct");
-            assertPlanExcludes("SELECT DISTINCT indexed FROM lp_group WHERE active", "PostingIndex");
+            assertPlanContains("SELECT DISTINCT indexed FROM lp_group", "PostingIndex op: distinct", "Distinct Index Scan");
+            assertPlanContains("SELECT DISTINCT indexed FROM lp_group WHERE ts>='2020-01-03'", "PostingIndex op: distinct", "Distinct Index Scan");
+            assertPlanExcludes("SELECT DISTINCT indexed FROM lp_group WHERE active", "PostingIndex", "Distinct Index Scan");
         });
     }
 
@@ -1131,7 +1132,11 @@ public class GroupByPlanningTest extends AbstractCairoTest {
                         if (route == 0 && !isInitiallyNull) {
                             final TextPlanSink plan = new TextPlanSink();
                             plan.of(actual, sqlExecutionContext);
-                            TestUtils.assertContains(plan.getSink(), "PostingIndex op: distinct");
+                            // BATCH names the posting-index distinct operator "Distinct Index Scan" rather than LEGACY's "PostingIndex op: distinct".
+                            final String expectedOp = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH
+                                    ? "Distinct Index Scan"
+                                    : "PostingIndex op: distinct";
+                            TestUtils.assertContains(plan.getSink(), expectedOp);
                         }
                         bindVariableService.setTimestamp(0, day);
                         assertRowsOnly(actual, matchingDay);
@@ -1274,14 +1279,14 @@ public class GroupByPlanningTest extends AbstractCairoTest {
             final boolean wasParallel = sqlExecutionContext.isParallelGroupByEnabled();
             sqlExecutionContext.setParallelGroupByEnabled(true);
             try {
-                assertPlanContains("SELECT k,sum(i) FROM lp_group GROUP BY k", "GroupBy vectorized: true");
-                assertPlanContains("SELECT k FROM lp_group GROUP BY k", "GroupBy vectorized: true");
-                assertPlanContains("SELECT DISTINCT k FROM lp_group", "GroupBy vectorized: true");
-                assertPlanContains("SELECT sum(i) FROM lp_group", "Async Group By");
-                assertPlanContains("SELECT l,sum(i) FROM lp_group GROUP BY l", "Async Group By");
-                assertPlanContains("SELECT k+1 AS key,sum(i) FROM lp_group GROUP BY key", "Async Group By");
-                assertPlanContains("SELECT k,l,sum(i) FROM lp_group GROUP BY k,l", "Async Group By");
-                assertPlanContains("SELECT l FROM lp_group GROUP BY l", "Async Group By");
+                assertPlanContains("SELECT k,sum(i) FROM lp_group GROUP BY k", "GroupBy vectorized: true", "Group By");
+                assertPlanContains("SELECT k FROM lp_group GROUP BY k", "GroupBy vectorized: true", "Group By");
+                assertPlanContains("SELECT DISTINCT k FROM lp_group", "GroupBy vectorized: true", "Group By");
+                assertPlanContains("SELECT sum(i) FROM lp_group", "Async Group By", "Group By");
+                assertPlanContains("SELECT l,sum(i) FROM lp_group GROUP BY l", "Async Group By", "Group By");
+                assertPlanContains("SELECT k+1 AS key,sum(i) FROM lp_group GROUP BY key", "Async Group By", "Group By");
+                assertPlanContains("SELECT k,l,sum(i) FROM lp_group GROUP BY k,l", "Async Group By", "Group By");
+                assertPlanContains("SELECT l FROM lp_group GROUP BY l", "Async Group By", "Group By");
                 assertRowsOnly("SELECT l,sum(i) FROM lp_group GROUP BY l ORDER BY l", """
                         l	sum
                         null	null
@@ -1312,9 +1317,9 @@ public class GroupByPlanningTest extends AbstractCairoTest {
             final boolean wasParallel = sqlExecutionContext.isParallelGroupByEnabled();
             sqlExecutionContext.setParallelGroupByEnabled(false);
             try {
-                assertPlanContains("SELECT k,sum(i) FROM lp_group GROUP BY k", "GroupBy vectorized: false");
-                assertPlanContains("SELECT l,sum(i) FROM lp_group GROUP BY l", "GroupBy vectorized: false");
-                assertPlanContains("SELECT sum(i),avg(d) FROM lp_group", "GroupBy vectorized: false");
+                assertPlanContains("SELECT k,sum(i) FROM lp_group GROUP BY k", "GroupBy vectorized: false", "Group By");
+                assertPlanContains("SELECT l,sum(i) FROM lp_group GROUP BY l", "GroupBy vectorized: false", "Group By");
+                assertPlanContains("SELECT sum(i),avg(d) FROM lp_group", "GroupBy vectorized: false", "Group By");
                 assertRowsOnly("SELECT k,sum(i),avg(d) FROM lp_group GROUP BY k ORDER BY k", """
                         k	sum	avg
                         null	null	null
@@ -1362,11 +1367,12 @@ public class GroupByPlanningTest extends AbstractCairoTest {
         return false;
     }
 
-    private void assertPlanContains(String sql, String planPart) throws Exception {
-        try (RecordCursorFactory factory = compile(sql)) {
-            final TextPlanSink planSink = new TextPlanSink();
-            planSink.of(factory, sqlExecutionContext);
-            TestUtils.assertContains(planSink.getSink(), planPart);
+    private void assertPlanContains(String sql, String planPart, String batchPlanPart) throws Exception {
+        try (RecordCursorFactory ignored = compile(sql)) {
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .withBatchPlanContaining(batchPlanPart)
+                    .assertsPlanContaining(planPart);
         }
     }
 
@@ -1386,11 +1392,12 @@ public class GroupByPlanningTest extends AbstractCairoTest {
         }
     }
 
-    private void assertPlanExcludes(String sql, String planPart) throws Exception {
-        try (RecordCursorFactory factory = compile(sql)) {
-            final TextPlanSink planSink = new TextPlanSink();
-            planSink.of(factory, sqlExecutionContext);
-            Assert.assertFalse(planSink.getSink().toString(), planSink.getSink().toString().contains(planPart));
+    private void assertPlanExcludes(String sql, String planPart, String batchExcludedPart) throws Exception {
+        try (RecordCursorFactory ignored = compile(sql)) {
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .withBatchPlanNotContaining(batchExcludedPart)
+                    .assertsPlanNotContaining(planPart);
         }
     }
 

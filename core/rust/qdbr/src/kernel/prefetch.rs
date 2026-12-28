@@ -59,9 +59,24 @@ pub fn prefetch_read<T>(ptr: *const T) {
     let _ = ptr;
 }
 
+/// [`prefetch_read`] of the address that `address_of` makes of each of `items`, eight at a
+/// time: next to no instruction then counts items, where LLVM would leave one or two each.
+#[inline(always)]
+pub fn prefetch_each<T: Copy, P>(items: &[T], address_of: impl Fn(T) -> *const P) {
+    let (eights, rest) = items.as_chunks::<8>();
+    for items in eights {
+        for &item in items {
+            prefetch_read(address_of(item));
+        }
+    }
+    for &item in rest {
+        prefetch_read(address_of(item));
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::prefetch_read;
+    use super::{prefetch_each, prefetch_read};
 
     #[test]
     fn prefetch_accepts_any_address() {
@@ -70,5 +85,19 @@ mod tests {
         prefetch_read(data.as_ptr().wrapping_add(1 << 20));
         prefetch_read(std::ptr::null::<u64>());
         assert_eq!(data[0], 1);
+    }
+
+    #[test]
+    fn each_item_has_its_hint() {
+        use std::cell::RefCell;
+        for len in [0usize, 1, 7, 8, 9, 23] {
+            let items: Vec<usize> = (0..len).collect();
+            let seen = RefCell::new(Vec::new());
+            prefetch_each(&items, |item| {
+                seen.borrow_mut().push(item);
+                std::ptr::without_provenance::<u8>(item)
+            });
+            assert_eq!(seen.into_inner(), items);
+        }
     }
 }

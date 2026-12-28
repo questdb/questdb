@@ -463,7 +463,7 @@ public class ParquetRowGroupPruningTest extends AbstractCairoTest {
             execute("ALTER TABLE x CONVERT PARTITION TO PARQUET WHERE ts >= 0 WITH (bloom_filter_columns = 'val')");
 
             ParquetRowGroupFilter.resetRowGroupsSkipped();
-            try (RecordCursorFactory filterFactory = select("SELECT * FROM x WHERE val = 42")) {
+            try (RecordCursorFactory filterFactory = selectLegacy("SELECT * FROM x WHERE val = 42")) {
                 // The residual filter lives in the wrapper; the pushdown conditions sit
                 // on the page-frame factory beneath it. Do not close the base separately -
                 // the wrapper owns it.
@@ -2970,11 +2970,14 @@ public class ParquetRowGroupPruningTest extends AbstractCairoTest {
                 if (scanFactory instanceof QueryProgress) {
                     scanFactory = scanFactory.getBaseFactory();
                 }
-                Assert.assertTrue(
-                        "the folded WHERE must leave the page-frame factory unwrapped [factory="
-                                + scanFactory.getClass().getSimpleName() + ']',
-                        scanFactory instanceof PageFrameRecordCursorFactory
-                );
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    // BATCH wraps table scans in BatchRecordCursorFactory rather than legacy PageFrameRecordCursorFactory.
+                    Assert.assertTrue(
+                            "the folded WHERE must leave the page-frame factory unwrapped [factory="
+                                    + scanFactory.getClass().getSimpleName() + ']',
+                            scanFactory instanceof PageFrameRecordCursorFactory
+                    );
+                }
                 try (RecordCursor cursor = scanFactory.getCursor(sqlExecutionContext)) {
                     Assert.assertEquals(501, cursor.size());
                 }
@@ -7054,7 +7057,7 @@ public class ParquetRowGroupPruningTest extends AbstractCairoTest {
             execute("INSERT INTO x VALUES (501, '2024-01-02T02:00:00.000000Z')");
             execute("ALTER TABLE x CONVERT PARTITION TO PARQUET WHERE ts >= 0");
 
-            try (RecordCursorFactory factory = select("SELECT * FROM x WHERE val >= 0")) {
+            try (RecordCursorFactory factory = selectLegacy("SELECT * FROM x WHERE val >= 0")) {
                 final RecordCursorFactory scan = pageFrameScan(factory);
                 try (RecordCursor cursor = scan.getCursor(sqlExecutionContext)) {
                     // size() == -1 proves pushdown is active, which has skipRows() pass the
@@ -7081,7 +7084,7 @@ public class ParquetRowGroupPruningTest extends AbstractCairoTest {
             final boolean[] isDayPresent = PUSHDOWN_SKIP_DAYS_PRESENT.clone();
             final boolean[] isParquetDay = PUSHDOWN_SKIP_PARQUET_DAYS.clone();
             sqlExecutionContext.changePageFrameSizes(4, 16);
-            try (RecordCursorFactory factory = select(PUSHDOWN_SKIP_SELECT)) {
+            try (RecordCursorFactory factory = selectLegacy(PUSHDOWN_SKIP_SELECT)) {
                 final RecordCursorFactory scan = pageFrameScan(factory);
                 assertPushdownSkipsMatchModel(scan, isDayPresent, isParquetDay);
 
@@ -7119,7 +7122,7 @@ public class ParquetRowGroupPruningTest extends AbstractCairoTest {
             execute("ALTER TABLE x CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
             final LongList vals = tieVals(250_000, 300_000);
             sqlExecutionContext.changePageFrameSizes(100_000, 1_000_000);
-            try (RecordCursorFactory factory = select("SELECT val FROM x WHERE val > 0")) {
+            try (RecordCursorFactory factory = selectLegacy("SELECT val FROM x WHERE val > 0")) {
                 assertTieSkip(pageFrameScan(factory), vals, 200_001, 1);
             } finally {
                 sqlExecutionContext.restoreToDefaultPageFrameSizes();
@@ -7139,7 +7142,7 @@ public class ParquetRowGroupPruningTest extends AbstractCairoTest {
             execute("INSERT INTO x VALUES (5_000, '2024-01-02T00:00:00.000000Z')");
             execute("ALTER TABLE x CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
             final LongList vals = tieVals(1_000, 5_000);
-            try (RecordCursorFactory factory = select("SELECT val FROM x WHERE val > 0")) {
+            try (RecordCursorFactory factory = selectLegacy("SELECT val FROM x WHERE val > 0")) {
                 final RecordCursorFactory scan = pageFrameScan(factory);
                 for (long k : new long[]{1, 99, 100, 101, 250, 300, 950, 999}) {
                     assertTieSkip(scan, vals, k, 1);
@@ -7167,7 +7170,7 @@ public class ParquetRowGroupPruningTest extends AbstractCairoTest {
             }
             final long fromTimestamp = MicrosTimestampDriver.floor("2024-01-01T00:00:14.000000Z");
             sqlExecutionContext.changePageFrameSizes(4, 16);
-            try (RecordCursorFactory factory = select(PUSHDOWN_SKIP_SELECT)) {
+            try (RecordCursorFactory factory = selectLegacy(PUSHDOWN_SKIP_SELECT)) {
                 final RecordCursorFactory scan = pageFrameScan(factory);
                 assertPushdownWalk(scan, fromTimestamp, rows);
                 assertPushdownSkips(scan, fromTimestamp, rows);
@@ -7186,7 +7189,7 @@ public class ParquetRowGroupPruningTest extends AbstractCairoTest {
             createPushdownSkipTable(false);
             final ObjList<PushdownScanRow> rows = pushdownSkipRows(PUSHDOWN_SKIP_DAYS_PRESENT, PUSHDOWN_SKIP_PARQUET_DAYS);
             sqlExecutionContext.changePageFrameSizes(4, 16);
-            try (RecordCursorFactory factory = select(PUSHDOWN_SKIP_SELECT)) {
+            try (RecordCursorFactory factory = selectLegacy(PUSHDOWN_SKIP_SELECT)) {
                 final RecordCursorFactory scan = pageFrameScan(factory);
                 // Five rows are left in the row group the skip lands in.
                 for (long maxRowsAfterSkip : new long[]{0, 1, 5, 6, RecordCursor.UNBOUNDED_ROW_COUNT}) {
@@ -7213,7 +7216,7 @@ public class ParquetRowGroupPruningTest extends AbstractCairoTest {
             final int rowCount = rows.size();
             final String allRows = pushdownRowsText(rows, 0, rowCount);
             sqlExecutionContext.changePageFrameSizes(4, 16);
-            try (RecordCursorFactory factory = select(PUSHDOWN_SKIP_SELECT)) {
+            try (RecordCursorFactory factory = selectLegacy(PUSHDOWN_SKIP_SELECT)) {
                 final RecordCursorFactory scan = pageFrameScan(factory);
                 final RecordMetadata metadata = scan.getMetadata();
                 // The scan's frames end after rows 10, 20, 30, 46, 62, 78, 80, 90, 100 and 105.
@@ -7302,7 +7305,7 @@ public class ParquetRowGroupPruningTest extends AbstractCairoTest {
             execute("INSERT INTO x VALUES (5_000, '2024-01-03T00:00:00.000000Z')");
             execute("ALTER TABLE x CONVERT PARTITION TO PARQUET LIST '2024-01-02'");
             final LongList vals = tieVals(320, 5_000);
-            try (RecordCursorFactory factory = select("SELECT val FROM x WHERE val > 0")) {
+            try (RecordCursorFactory factory = selectLegacy("SELECT val FROM x WHERE val > 0")) {
                 final RecordCursorFactory scan = pageFrameScan(factory);
                 final int valIndex = scan.getMetadata().getColumnIndex("val");
                 try (RecordCursor cursor = scan.getCursor(sqlExecutionContext)) {
@@ -7354,7 +7357,7 @@ public class ParquetRowGroupPruningTest extends AbstractCairoTest {
             execute("INSERT INTO x SELECT 120 + x, timestamp_sequence('2024-01-02T00:01', 1_000_000), 's' || (120 + x) FROM long_sequence(20)");
             execute("INSERT INTO x VALUES (9_000, '2024-01-03T00:00:00.000000Z', 's9000')");
             sqlExecutionContext.changePageFrameSizes(4, 16);
-            try (RecordCursorFactory factory = select(PUSHDOWN_SKIP_SELECT)) {
+            try (RecordCursorFactory factory = selectLegacy(PUSHDOWN_SKIP_SELECT)) {
                 final RecordCursorFactory scan = pageFrameScan(factory);
                 final ObjList<PushdownScanRow> rows = walkPushdownScan(scan, val -> val <= 30);
                 // The 20 rows of the row groups of 2024-01-01 the pushdown keeps, 40 of 2024-01-02 and one of 2024-01-03.
@@ -7414,7 +7417,7 @@ public class ParquetRowGroupPruningTest extends AbstractCairoTest {
                 Assert.assertTrue("test precondition: 2024-01-02 must be composite", reader.getTxFile().isPartitionComposite(1));
                 Assert.assertTrue("test precondition: 2024-01-02 must hold several pieces", reader.getGeometry().getPieceCount(1) > 2);
             }
-            try (RecordCursorFactory factory = select(PUSHDOWN_SKIP_SELECT)) {
+            try (RecordCursorFactory factory = selectLegacy(PUSHDOWN_SKIP_SELECT)) {
                 final RecordCursorFactory scan = pageFrameScan(factory);
                 final ObjList<PushdownScanRow> rows = walkPushdownScan(scan, val -> val <= 30);
                 // The 20 rows of the row groups of 2024-01-01 the pushdown keeps, 410 of 2024-01-02 and one of 2024-01-03.
@@ -7438,7 +7441,7 @@ public class ParquetRowGroupPruningTest extends AbstractCairoTest {
             final SqlExecutionCircuitBreaker previousBreaker = sqlExecutionContext.getCircuitBreaker();
             final NetworkSqlExecutionCircuitBreaker breaker = new NetworkSqlExecutionCircuitBreaker(engine, new DefaultSqlExecutionCircuitBreakerConfiguration());
             sqlExecutionContext.changePageFrameSizes(4, 16);
-            try (RecordCursorFactory factory = select(PUSHDOWN_SKIP_SELECT)) {
+            try (RecordCursorFactory factory = selectLegacy(PUSHDOWN_SKIP_SELECT)) {
                 final RecordCursorFactory scan = pageFrameScan(factory);
                 ((SqlExecutionContextImpl) sqlExecutionContext).with(breaker);
                 try (RecordCursor cursor = scan.getCursor(sqlExecutionContext)) {
@@ -7710,9 +7713,15 @@ public class ParquetRowGroupPruningTest extends AbstractCairoTest {
     // it to "Async Filter" on a JIT-unsupported host) and "Async Filter" for shapes it declines.
     private void assertIntWidthNativeMatchesParquet(String whereClause, String planNode, String expected) throws Exception {
         assertQuery("SELECT a FROM tn WHERE " + whereClause + " ORDER BY ts")
-                .noLeakCheck().withPlanContaining(planNode).returns(expected);
+                .noLeakCheck()
+                .withPlanContaining(planNode)
+                .withBatchPlanContaining("Table Scan", "filter:")
+                .returns(expected);
         assertQuery("SELECT a FROM tp WHERE " + whereClause + " ORDER BY ts")
-                .noLeakCheck().withPlanContaining(planNode).returns(expected);
+                .noLeakCheck()
+                .withPlanContaining(planNode)
+                .withBatchPlanContaining("Table Scan", "filter:")
+                .returns(expected);
     }
 
     // All-native tn and a partial-parquet sibling tp with identical data. The first daily
@@ -7802,6 +7811,9 @@ public class ParquetRowGroupPruningTest extends AbstractCairoTest {
             boolean isPruningExpected
     ) throws Exception {
         final int savedJitMode = sqlExecutionContext.getJitMode();
+        // Per-SqlJitMode float-tolerance and ParquetRowGroupFilter pruning parity tests LEGACY JIT vs Java filters.
+        final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
         try {
             for (int jitMode : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_FORCE_SCALAR, SqlJitMode.JIT_MODE_ENABLED}) {
                 sqlExecutionContext.setJitMode(jitMode);
@@ -7825,6 +7837,7 @@ public class ParquetRowGroupPruningTest extends AbstractCairoTest {
                 );
             }
         } finally {
+            sqlExecutionContext.setQueryEngine(previousEngine);
             sqlExecutionContext.setJitMode(savedJitMode);
         }
     }
@@ -8217,7 +8230,7 @@ public class ParquetRowGroupPruningTest extends AbstractCairoTest {
             final long expectedTotalRows = fwdRows.size();
             for (String query : new String[]{PUSHDOWN_SKIP_SELECT, PUSHDOWN_SKIP_SELECT + " ORDER BY ts DESC"}) {
                 ParquetRowGroupFilter.resetRowGroupsSkipped();
-                try (RecordCursorFactory factory = select(query)) {
+                try (RecordCursorFactory factory = selectLegacy(query)) {
                     final RecordCursorFactory scan = pageFrameScan(factory);
                     long totalRows = 0;
                     int nativeSkeletons = 0;
@@ -8255,14 +8268,14 @@ public class ParquetRowGroupPruningTest extends AbstractCairoTest {
             Assert.assertEquals(105, rows.size());
             sqlExecutionContext.changePageFrameSizes(4, 16);
             try {
-                try (RecordCursorFactory factory = select(PUSHDOWN_SKIP_SELECT)) {
+                try (RecordCursorFactory factory = selectLegacy(PUSHDOWN_SKIP_SELECT)) {
                     final RecordCursorFactory scan = pageFrameScan(factory);
                     assertPushdownWalk(scan, Numbers.LONG_NULL, rows);
                     Assert.assertTrue("the pushdown must prune row groups", ParquetRowGroupFilter.getRowGroupsSkipped() > 0);
                     assertPushdownSkips(scan, Numbers.LONG_NULL, rows);
                 }
                 // The backward scan yields the same rows in reverse.
-                try (RecordCursorFactory factory = select(PUSHDOWN_SKIP_SELECT + " ORDER BY ts DESC")) {
+                try (RecordCursorFactory factory = selectLegacy(PUSHDOWN_SKIP_SELECT + " ORDER BY ts DESC")) {
                     final RecordCursorFactory scan = pageFrameScan(factory);
                     final ObjList<PushdownScanRow> reversedRows = reversePushdownRows(rows);
                     assertPushdownWalk(scan, Numbers.LONG_NULL, reversedRows);
@@ -8272,6 +8285,17 @@ public class ParquetRowGroupPruningTest extends AbstractCairoTest {
                 sqlExecutionContext.restoreToDefaultPageFrameSizes();
             }
         });
+    }
+
+    // Direct PageFrameRecordCursorFactory pushdown/skipRows contract tests target LEGACY page-frame mechanics.
+    private static RecordCursorFactory selectLegacy(String sql) throws SqlException {
+        final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+        try {
+            return select(sql);
+        } finally {
+            sqlExecutionContext.setQueryEngine(previousEngine);
+        }
     }
 
     // A row the raw pushdown scan yields, as val and s, and whether it sits in a parquet frame.

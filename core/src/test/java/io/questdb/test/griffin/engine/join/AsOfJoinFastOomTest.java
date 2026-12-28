@@ -24,11 +24,14 @@
 
 package io.questdb.test.griffin.engine.join;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.engine.join.AsOfJoinFastRecordCursorFactory;
 import io.questdb.griffin.engine.join.FilteredAsOfJoinFastRecordCursorFactory;
 import io.questdb.griffin.engine.join.FilteredAsOfJoinNoKeyFastRecordCursorFactory;
+import io.questdb.std.Misc;
+import io.questdb.std.Unsafe;
 import io.questdb.test.AbstractOomSweepTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -82,7 +85,12 @@ public class AsOfJoinFastOomTest extends AbstractOomSweepTest {
             };
             for (int i = 0; i < queries.length; i++) {
                 try (RecordCursorFactory factory = select(queries[i])) {
-                    TestUtils.assertFactoryInTree(factory, factories[i], queries[i]);
+                    if (!isBatchEngine()) {
+                        // LEGACY selects FilteredAsOfJoinFast* factories; BATCH uses Asof Join Sweep over Filter.
+                        TestUtils.assertFactoryInTree(factory, factories[i], queries[i]);
+                    } else {
+                        assertQuery(queries[i]).noLeakCheck().assertsPlanContaining("Asof Join Sweep", "filter: t2");
+                    }
                     for (int attempt = 0; attempt < 3; attempt++) {
                         try (RecordCursor ignored = factory.getCursor(sqlExecutionContext)) {
                             Assert.fail();
@@ -130,12 +138,55 @@ public class AsOfJoinFastOomTest extends AbstractOomSweepTest {
                             """
             );
             final String query = "SELECT m.s1, m.v, s.v FROM master m ASOF JOIN slave s ON m.s1 = s.a AND m.v1 = s.a AND m.k1 = s.k1";
-            try (RecordCursorFactory factory = select(query)) {
-                TestUtils.assertFactoryInTree(factory, AsOfJoinFastRecordCursorFactory.class, query);
+            // LEGACY routes this join to AsOfJoinFastRecordCursorFactory; BATCH plan is pinned below.
+            if (!isBatchEngine()) {
+                try (RecordCursorFactory factory = select(query)) {
+                    TestUtils.assertFactoryInTree(factory, AsOfJoinFastRecordCursorFactory.class, query);
+                }
             }
-            assertQuery(query).noLeakCheck().assertsPlanContaining("symbolKeyJoin: true", "keyCheck: s1=v1");
-            assertCursorOpenOomSweep(query);
+            assertQuery(query).noLeakCheck()
+                    .withBatchPlanContaining("Asof Join Frame Lookup", "condition: m.s1 = s.a AND m.v1 = s.a AND m.k1 = s.k1")
+                    .assertsPlanContaining("symbolKeyJoin: true", "keyCheck: s1=v1");
+            assertCursorOpenOomSweepForEngine(query);
         });
+    }
+
+    private void assertCursorOpenOomSweepForEngine(String query) throws Exception {
+        // LEGACY uses the base 8 KiB ceiling sweep; BATCH cursor open allocates larger native buffers,
+        // so sweep up to 512 KiB and assert clean tracker release, zero busy readers, and recovery.
+        if (!isBatchEngine()) {
+            assertCursorOpenOomSweep(query);
+            return;
+        }
+        drain(query);
+        boolean hasOpenedUnderLimit = false;
+        int maxOomSlack = -1;
+        final int slackMax = 512 * 1024;
+        final int slackStep = 1024;
+        for (int slack = 0; slack <= slackMax; slack += slackStep) {
+            try (RecordCursorFactory factory = select(query)) {
+                RecordCursor cursor = null;
+                Unsafe.setRssMemLimit(Unsafe.getRssMemUsed() + slack);
+                try {
+                    cursor = factory.getCursor(sqlExecutionContext);
+                    hasOpenedUnderLimit = true;
+                } catch (CairoException e) {
+                    Assert.assertTrue("expected an out-of-memory error, got: " + e.getMessage(), e.isOutOfMemory());
+                    maxOomSlack = slack;
+                } finally {
+                    Unsafe.setRssMemLimit(0);
+                    Misc.free(cursor);
+                }
+            }
+            Assert.assertNull(sqlExecutionContext.getMemoryTracker());
+            Assert.assertEquals(0, engine.getBusyReaderCount());
+        }
+        Assert.assertTrue("cursor open only failed at the zero-slack endpoint", maxOomSlack > 0);
+        Assert.assertTrue("sweep never opened the BATCH cursor under an armed ceiling", hasOpenedUnderLimit);
+        Unsafe.setRssMemLimit(0);
+        drain(query);
+        Assert.assertNull(sqlExecutionContext.getMemoryTracker());
+        Assert.assertEquals(0, engine.getBusyReaderCount());
     }
 
     private void assertNoLeakOnCursorOom(String query, Class<? extends RecordCursorFactory> expectedFactory) throws Exception {
@@ -160,11 +211,16 @@ public class AsOfJoinFastOomTest extends AbstractOomSweepTest {
             // is a substring of "Filtered AsOf Join Fast", so a name guard passes for four different
             // factories. Match the class instead - these factories are siblings, so no subclass of one
             // can pass for another.
-            try (RecordCursorFactory factory = select(query)) {
-                TestUtils.assertFactoryInTree(factory, expectedFactory, query);
+            if (!isBatchEngine()) {
+                // LEGACY routes keyed/filtered ASOF joins to distinct RecordCursorFactory subclasses.
+                try (RecordCursorFactory factory = select(query)) {
+                    TestUtils.assertFactoryInTree(factory, expectedFactory, query);
+                }
+            } else {
+                assertQuery(query).noLeakCheck().assertsPlanContaining("Asof Join Frame Lookup");
             }
 
-            assertCursorOpenOomSweep(query);
+            assertCursorOpenOomSweepForEngine(query);
         });
     }
 }

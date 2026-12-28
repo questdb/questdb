@@ -68,6 +68,11 @@ public abstract class AbstractSampleByRecordCursorFactory extends AbstractRecord
     }
 
     @Override
+    public boolean hasNonNullTimestamp() {
+        return getMetadata().getTimestampIndex() >= 0 && base.hasNonNullTimestamp();
+    }
+
+    @Override
     public boolean isStableAcrossRewinds() {
         final AbstractNoRecordSampleByCursor rawCursor = getRawCursor();
         return RecordCursorFactory.isFunctionStableWithinExecution(timezoneNameFunc)

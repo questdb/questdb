@@ -193,6 +193,8 @@ public class NullArgumentValueTest extends AbstractCairoTest {
                 assertQuery("SELECT cr.k, cl.k lk FROM cl RIGHT JOIN cr ON cl.k = cr.k WHERE " + predicate)
                         .noLeakCheck()
                         .noRandomAccess()
+                        .withBatchPlanContaining("Hash Join", "condition: cl.k = cr.k")
+                        .withBatchPlanNotContaining("Hash Right Join", "Hash Left Join", "Hash Full Join")
                         .withPlanContaining("Hash Join Light")
                         .withPlanNotContaining("Outer", "guard")
                         .returns("k\tlk\n1\t1\n");

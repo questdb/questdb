@@ -51,6 +51,7 @@ public abstract sealed class GroupingPlan extends UnaryPlan permits AggregatePla
     private boolean hasSampleByTimestampDeclaration;
     private boolean isSampleByBucketRead;
     private boolean isSampleByCursorRequired;
+    private boolean isSampleByOrderDeclared;
     private BoundExpression offset;
     private int periodPosition;
     private CharSequence periodToken;
@@ -84,6 +85,7 @@ public abstract sealed class GroupingPlan extends UnaryPlan permits AggregatePla
         hasSampleByTimestampDeclaration = false;
         isSampleByBucketRead = false;
         isSampleByCursorRequired = false;
+        isSampleByOrderDeclared = false;
         offset = null;
         periodPosition = 0;
         periodToken = null;
@@ -114,6 +116,7 @@ public abstract sealed class GroupingPlan extends UnaryPlan permits AggregatePla
         hasSampleByTimestampDeclaration = grouping.hasSampleByTimestampDeclaration;
         isSampleByBucketRead = grouping.isSampleByBucketRead;
         isSampleByCursorRequired = grouping.isSampleByCursorRequired;
+        isSampleByOrderDeclared = grouping.isSampleByOrderDeclared;
         offset = grouping.offset;
         periodPosition = grouping.periodPosition;
         periodToken = grouping.periodToken;
@@ -311,6 +314,14 @@ public abstract sealed class GroupingPlan extends UnaryPlan permits AggregatePla
     }
 
     /**
+     * True when nothing but a TIMESTAMP clause says that the rows of the SAMPLE BY have the order of the timestamp it
+     * samples, and the engine that runs it, the batch engine, does not rely on that.
+     */
+    public boolean isSampleByOrderDeclared() {
+        return isSampleByOrderDeclared;
+    }
+
+    /**
      * Makes the node a grouping of the rows of {@code input}.
      */
     public abstract GroupingPlan of(LogicalPlan input, int position);
@@ -366,6 +377,10 @@ public abstract sealed class GroupingPlan extends UnaryPlan permits AggregatePla
         this.hasSampleByFill = hasFill;
     }
 
+    public void setSampleByOrderDeclared(boolean isOrderDeclared) {
+        this.isSampleByOrderDeclared = isOrderDeclared;
+    }
+
     public void setSampleByRange(boolean hasRange) {
         this.hasSampleByRange = hasRange;
     }
@@ -406,6 +421,7 @@ public abstract sealed class GroupingPlan extends UnaryPlan permits AggregatePla
         visitor.fact("hasSampleByTimestampDeclaration", hasSampleByTimestampDeclaration);
         visitor.fact("isSampleByBucketRead", isSampleByBucketRead);
         visitor.fact("isSampleByCursorRequired", isSampleByCursorRequired);
+        visitor.fact("isSampleByOrderDeclared", isSampleByOrderDeclared);
         visitor.fact("periodPosition", periodPosition);
         visitor.fact("periodToken", periodToken);
         visitor.fact("periodUnit", periodUnit);

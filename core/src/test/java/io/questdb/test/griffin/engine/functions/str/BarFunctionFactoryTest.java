@@ -346,6 +346,16 @@ public class BarFunctionFactoryTest extends AbstractCairoTest {
             execute("CREATE TABLE t (val DOUBLE, ts TIMESTAMP) TIMESTAMP(ts)");
             assertQuery("SELECT val, bar(val, 0, 100, 10) FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | t     |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [val, bar(val, 0, 100, 10)]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [val,bar(val,0,100,10)]

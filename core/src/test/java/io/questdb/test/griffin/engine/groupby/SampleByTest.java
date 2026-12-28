@@ -46,9 +46,9 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SingleSymbolFilter;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlCompilerImpl;
-import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
@@ -255,6 +255,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .expectSize()
                     .withPlanContaining("Sample By\n")
+                    .withBatchPlanContaining("Fill", "fill: [LINEAR]", "Sample By")
                     .returns("""
                             ts\tk\ta
                             2024-01-01T00:00:00.000000Z\ta\t0.0
@@ -332,6 +333,7 @@ public class SampleByTest extends AbstractCairoTest {
                     2024-01-01T06:00:00.000000Z\tc\tnull\tnull
                     2024-01-01T06:00:00.000000Z\td\t9.0\t9
                     """;
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             for (QueryEngine queryEngine : QueryEngine.values()) {
                 sqlExecutionContext.setQueryEngine(queryEngine);
                 try {
@@ -348,7 +350,7 @@ public class SampleByTest extends AbstractCairoTest {
                             .sizeMayVary()
                             .returns(expected);
                 } finally {
-                    sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                    sqlExecutionContext.setQueryEngine(previousEngine);
                 }
             }
         });
@@ -4230,6 +4232,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .noRandomAccess()
                     .withPlanContaining("Sample By\n  keys: [ts,sym]\n")
+                    .withBatchPlanContaining("Sample By", "keys: [ts, sym]")
                     .returns("""
                             ts\tsym\tc\ts
                             2021-10-30T22:00:00.000000Z\tS3\t1\t101.0
@@ -4248,6 +4251,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .noRandomAccess()
                     .withPlanContaining("Sample By\n  keys: [ts,k]\n")
+                    .withBatchPlanContaining("Sample By", "keys: [ts, k]")
                     .returns("""
                             ts\tk\tc\tf\tl
                             2021-10-30T22:00:00.000000Z\tA\t1\t101.0\t101.0
@@ -4275,6 +4279,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .noRandomAccess()
                     .withPlanContaining("Sample By\n  keys: [ts,sym]\n")
+                    .withBatchPlanContaining("Sample By", "keys: [ts, sym]")
                     .returns("""
                             ts\tsym\tf\tl
                             2021-10-30T22:00:00.000000Z\tS3\t101.0\t101.0
@@ -4293,6 +4298,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .noRandomAccess()
                     .withPlanContaining("Sample By\n  keys: [ts,k]\n")
+                    .withBatchPlanContaining("Sample By", "keys: [ts, k]")
                     .returns("""
                             ts\tk\tf\tl
                             2021-10-30T22:00:00.000000Z\tA\t101.0\t101.0
@@ -4340,6 +4346,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .noRandomAccess()
                     .withPlanContaining("Sample By Fill\n", "fill: null\n", "Sample By\n", "keys: [ts,sym]\n")
+                    .withBatchPlanContaining("Fill", "fill: [NULL", "Sample By", "keys: [ts, sym]")
                     .returns("""
                             ts\tsym\tc\ts
                             2021-10-30T22:00:00.000000Z\tS3\t1\t101.0
@@ -4380,6 +4387,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .noRandomAccess()
                     .withPlanContaining("Sample By Fill\n", "fill: null\n", "Sample By\n", "keys: [ts,k]\n")
+                    .withBatchPlanContaining("Fill", "fill: [NULL", "Sample By", "keys: [ts, k]")
                     .returns("""
                             ts\tk\tc\tf\tl
                             2021-10-30T22:00:00.000000Z\tA\t1\t101.0\t101.0
@@ -4402,6 +4410,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .noRandomAccess()
                     .withPlanContaining("Sample By Fill\n", "fill: null\n", "Sample By\n", "keys: [ts,sym]\n")
+                    .withBatchPlanContaining("Fill", "fill: [NULL", "Sample By", "keys: [ts, sym]")
                     .returns("""
                             ts\tsym\tc\ts
                             2021-10-30T21:00:00.000000Z\tS3\t1\t101.0
@@ -4449,6 +4458,7 @@ public class SampleByTest extends AbstractCairoTest {
                 .timestamp("ts")
                 .noRandomAccess()
                 .withPlanContaining("Sample By Fill\n", "fill: null\n", "Sample By\n", "keys: [ts,sym]\n")
+                .withBatchPlanContaining("Fill", "fill: [NULL", "Sample By", "keys: [ts, sym]")
                 .returns("""
                         ts\tsym\tc\ts
                         2021-10-30T23:00:00.000000Z\tA\t1\t1.0
@@ -4491,6 +4501,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .noRandomAccess()
                     .withPlanContaining("Sample By Fill\n", "fill: null\n", "Sample By\n", "keys: [ts,sym]\n")
+                    .withBatchPlanContaining("Fill", "fill: [NULL", "Sample By", "keys: [ts, sym]")
                     .returns("""
                             ts\tsym\tc\ts
                             2021-03-27T23:00:00.000000Z\tA\t1\t1.0
@@ -4516,6 +4527,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .noRandomAccess()
                     .withPlanContaining("Sample By Fill\n", "Sample By\n", "keys: [ts,sym]\n")
+                    .withBatchPlanContaining("Fill", "Sample By", "keys: [ts, sym]")
                     .returns("""
                             ts\tsym\tc\ts
                             2021-03-27T23:00:00.000000Z\tA\t1\t1.0
@@ -4542,6 +4554,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .noRandomAccess()
                     .withPlanContaining("Sample By Fill\n", "fill: null\n", "Sample By\n", "keys: [ts,sym]\n")
+                    .withBatchPlanContaining("Fill", "fill: [NULL", "Sample By", "keys: [ts, sym]")
                     .returns("""
                             ts\tsym\tc\ts
                             2021-03-27T23:00:00.000000Z\tA\t4\t17.0
@@ -4609,6 +4622,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .noRandomAccess()
                     .withPlanContaining("Sample By Fill\n", "fill: prev\n", "Sample By\n")
+                    .withBatchPlanContaining("Fill", "fill: [PREV", "Sample By")
                     .returns(expected);
             // PREV for some columns and NULL for others takes the FILL(value) cursor, which reads the
             // PREV columns of B from the same map value
@@ -4622,6 +4636,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .noRandomAccess()
                     .withPlanContaining("Sample By Fill\n", "Sample By\n")
+                    .withBatchPlanContaining("Fill", "Sample By")
                     .returns(expected);
             // the GROUP BY path, which emits the keys of a bucket in another order
             assertQuery("""
@@ -4634,6 +4649,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .noRandomAccess()
                     .withPlanContaining("Sample By Fill\n")
+                    .withBatchPlanContaining("Fill", "Stream Group By")
                     .returns("""
                             ts\tsym\tpd\tpdp\tpl\tplp\tc
                             2021-01-01T00:00:00.000000Z\tA\t10.0\t10.0\t10.0\t10.0\t1
@@ -4658,6 +4674,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .noRandomAccess()
                     .withPlanContaining("Sample By Fill\n", "fill: prev\n", "Sample By\n", "keys: [ts,sym]\n")
+                    .withBatchPlanContaining("Fill", "fill: [PREV", "Sample By", "keys: [ts, sym]")
                     .returns("""
                             ts\tsym\tc\ts
                             2021-10-30T22:00:00.000000Z\tS3\t1\t101.0
@@ -4698,6 +4715,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .noRandomAccess()
                     .withPlanContaining("Sample By Fill\n", "fill: prev\n", "Sample By\n", "keys: [ts,k]\n")
+                    .withBatchPlanContaining("Fill", "fill: [PREV", "Sample By", "keys: [ts, k]")
                     .returns("""
                             ts\tk\tc\tf\tl
                             2021-10-30T22:00:00.000000Z\tA\t1\t101.0\t101.0
@@ -4745,6 +4763,7 @@ public class SampleByTest extends AbstractCairoTest {
                 .timestamp("ts")
                 .noRandomAccess()
                 .withPlanContaining("Sample By Fill\n", "Sample By\n", "keys: [ts,sym]\n")
+                .withBatchPlanContaining("Fill", "Sample By", "keys: [ts, sym]")
                 .returns("""
                         ts\tsym\tc\ts
                         2021-10-30T22:00:00.000000Z\tS3\t1\t101.0
@@ -5337,6 +5356,23 @@ public class SampleByTest extends AbstractCairoTest {
 
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Projection        |       |       1 |
+                            |  1 | └─Stream Group By |       |       1 |
+                            |* 2 |   └─Interval Scan | x     |       1 |
+                            --------------------------------------------
+
+                              0 - columns: [min, max, ts]
+                              1 - keys: [timestamp_floor_utc('17m', ts, null, '00:00', 'Europe/Berlin') AS ts]
+                                  values: [min(i), max(i)]
+                              2 - intervals: ts in [2021-03-27T23:00:00Z, 2021-03-28T01:43:00Z)
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Async Stream Group By workers: 1
@@ -5990,6 +6026,7 @@ public class SampleByTest extends AbstractCairoTest {
                                 .timestamp("ts")
                                 .noRandomAccess()
                                 .withPlanContaining("Sample By\n", "keys: [ts,sym]")
+                                .withBatchPlanContaining("Sample By", "keys: [ts, sym]", "values: [sum(price)]")
                                 .returns("""
                                         ts\tsym\tsum
                                         2023-12-31T18:30:00.000000Z\ta\t1.0
@@ -6002,6 +6039,7 @@ public class SampleByTest extends AbstractCairoTest {
                                 .timestamp("ts")
                                 .noRandomAccess()
                                 .withPlanContaining("Sample By\n", "values: [sum(price)]")
+                                .withBatchPlanContaining("Sample By", "values: [sum(price)]")
                                 .returns("""
                                         ts\tsum
                                         2023-12-31T18:30:00.000000Z\t3.0
@@ -6019,6 +6057,7 @@ public class SampleByTest extends AbstractCairoTest {
                         .timestamp("ts")
                         .noRandomAccess()
                         .withPlanContaining("Sample By\n", "keys: [ts,sym]")
+                        .withBatchPlanContaining("Sample By", "keys: [ts, sym]", "values: [sum(price)]")
                         .returns("""
                                 ts\tsym\tsum
                                 2023-12-31T19:30:00.000000Z\ta\t5.0
@@ -6055,6 +6094,7 @@ public class SampleByTest extends AbstractCairoTest {
             bindVariableService.setStr(0, "+05:30");
             assertQuery(sql)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Limit", "limit: 10", "Sample By")
                     .assertsPlanContaining("Limit value: 10", "Sample By\n");
 
             final String rowsAt0530 = """
@@ -6273,6 +6313,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .noRandomAccess()
                     .withPlanContaining("Sample By\n")
+                    .withBatchPlanContaining("Limit", "limit: 3", "Sample By")
                     .returns("""
                             ts\tc
                             2021-10-28T22:00:00.000000Z\t3
@@ -6335,6 +6376,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .noRandomAccess()
                     .withPlanContaining("Sample By\n")
+                    .withBatchPlanContaining("Limit", "limit: 3", "Sample By")
                     .returns("""
                             ts\tc
                             2021-10-29T20:00:00.000000Z\t8
@@ -6350,6 +6392,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .noRandomAccess()
                     .withPlanContaining("Sample By\n")
+                    .withBatchPlanContaining("Limit", "limit: 3", "Sample By")
                     .returns("""
                             ts\tc
                             2021-10-28T22:00:00.000000Z\t3
@@ -6368,6 +6411,7 @@ public class SampleByTest extends AbstractCairoTest {
                         .timestamp("ts")
                         .noRandomAccess()
                         .withPlanContaining("Sample By\n")
+                        .withBatchPlanContaining("Limit", "limit: 3", "Sample By")
                         .returns("""
                                 ts\tc
                                 2021-10-29T20:00:00.000000Z\t2
@@ -6699,6 +6743,20 @@ public class SampleByTest extends AbstractCairoTest {
                     "sample by 1m align to calendar ) " +
                     "where tstmp >= '2022-12-01T00:00:00.000000Z' and  sym = 'B' and length(sym)*tstmp::long > 0")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Projection        |       |       1 |
+                            |  1 | └─Stream Group By |       |       1 |
+                            |* 2 |   └─Table Scan    | x     |       1 |
+                            --------------------------------------------
+
+                              0 - columns: [tstmp, sym, first, avg, last, max]
+                              1 - keys: [ts2 AS tstmp, sym, timestamp_floor_utc('1m', ts1, null, '00:00', null) AS ts1]
+                                  values: [first(val), avg(val), last(val), max(val)]
+                              2 - filter: ts2 >= '2022-12-01T00:00:00.000000Z'::TIMESTAMP AND sym = 'B' AND length(sym) * ts2::LONG > 0
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Async JIT Stream Group By workers: 1
@@ -7030,6 +7088,7 @@ public class SampleByTest extends AbstractCairoTest {
                 .timestamp("ts")
                 .noRandomAccess()
                 .withPlanContaining("Sample By Fill\n", "fill: null\n", "Sample By\n")
+                .withBatchPlanContaining("Fill", "fill: [NULL", "Sample By")
                 .returns("""
                         ts\tc\ts
                         2021-11-06T04:00:00.000000Z\t1\t1.0
@@ -7632,6 +7691,27 @@ public class SampleByTest extends AbstractCairoTest {
 
             assertQuery("select * from (select ts, s, first(v) from tab sample by 30m fill(prev) align to first observation) where s = 'B'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |* 0 | Filter           |       |       1 |
+                            |  1 | └─Fill           |       |       1 |
+                            |  2 |   └─Sample By    |       |       1 |
+                            |  3 |     └─Table Scan | tab   |       1 |
+                            -------------------------------------------
+
+                              0 - filter: s = 'B'
+                              1 - stride: 30m
+                                  fill: [PREV]
+                              2 - stride: 30m
+                                  keys: [ts, s]
+                                  values: [first(v)]
+                                  align: first observation
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Filter filter: s='B'
                                 Sample By Fill
@@ -7670,6 +7750,27 @@ public class SampleByTest extends AbstractCairoTest {
 
             assertQuery("select * from (select ts, first(v) from tab sample by 30m fill(prev) align to first observation) where ts > '2022-12-01T01:10:00.000000Z'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |* 0 | Filter           |       |       1 |
+                            |  1 | └─Fill           |       |       1 |
+                            |  2 |   └─Sample By    |       |       1 |
+                            |  3 |     └─Table Scan | tab   |       1 |
+                            -------------------------------------------
+
+                              0 - filter: ts > '2022-12-01T01:10:00.000000Z'::TIMESTAMP
+                              1 - stride: 30m
+                                  fill: [PREV]
+                              2 - stride: 30m
+                                  keys: [ts]
+                                  values: [first(v)]
+                                  align: first observation
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Filter filter: 2022-12-01T01:10:00.000000Z<ts
                                 Sample By Fill
@@ -7855,13 +7956,29 @@ public class SampleByTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute(SUB_DAY_TIME_ZONE_DDL);
             for (String fill : new String[]{"", " FILL(PREV)", " FILL(NULL)", " FILL(42, 42, 42)"}) {
-                assertQuery("SELECT ts, count() c, first(price) f, last(price) l FROM " + DST_FALL_BACK_ROWS
+                final QueryAssertion assertion = assertQuery("SELECT ts, count() c, first(price) f, last(price) l FROM " + DST_FALL_BACK_ROWS
                         + " SAMPLE BY 1h" + fill + " ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin'")
                         .noLeakCheck()
                         .timestamp("ts")
                         .noRandomAccess()
                         .withPlanContaining("Sample By\n", "values: [count(*),first(price),last(price)]")
-                        .returns("""
+                        .withBatchPlanContaining(
+                                "Sample By",
+                                "values: [count() AS c, first(price) AS f, last(price) AS l]",
+                                "timezone: 'Europe/Berlin'",
+                                "Interval Scan"
+                        );
+                if (fill.isEmpty()) {
+                    assertion.withBatchPlanNotContaining("Fill");
+                } else {
+                    final String expectedFill = switch (fill) {
+                        case " FILL(PREV)" -> "fill: [PREV, PREV, PREV]";
+                        case " FILL(NULL)" -> "fill: [NULL, NULL, NULL]";
+                        default -> "fill: [42, 42, 42]";
+                    };
+                    assertion.withBatchPlanContaining("Fill", expectedFill);
+                }
+                assertion.returns("""
                                 ts\tc\tf\tl
                                 2021-10-30T22:00:00.000000Z\t2\t101.0\t102.0
                                 2021-10-30T23:00:00.000000Z\t1\t103.0\t103.0
@@ -8203,6 +8320,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .timestamp("ts")
                     .withPlanContaining("Sample By\n", "fill: linear\n")
+                    .withBatchPlanContaining("Fill", "fill: [LINEAR]", "Sample By")
                     .expectSize()
                     .returns("""
                             ts\ts
@@ -8432,6 +8550,7 @@ public class SampleByTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .withPlanContaining("Sample By\n", "values: [first(i)]\n")
+                        .withBatchPlanContaining("Sample By", "values: [first(i) AS f1]")
                         .returns("""
                                 k\tf1\tf2
                                 a\t1\t1
@@ -8533,6 +8652,25 @@ public class SampleByTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .noRandomAccess()
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation           | Table  | Workers |
+                            -----------------------------------------------
+                            |  0 | Projection          |        |       1 |
+                            |  1 | └─Fill              |        |       1 |
+                            |  2 |   └─Stream Group By |        |       1 |
+                            |  3 |     └─Table Scan    | trades |       1 |
+                            -----------------------------------------------
+
+                              0 - columns: [ts2 AS ts, ts2, total]
+                              1 - stride: 30m
+                                  fill: [NULL]
+                              2 - keys: [timestamp_floor_utc('30m', ts, null, '00:00', null) AS ts2]
+                                  values: [sum(qty) AS total]
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Sample By Fill
@@ -8570,6 +8708,27 @@ public class SampleByTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .noRandomAccess()
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------------
+                            | Id | Operation             | Table  | Workers |
+                            -------------------------------------------------
+                            |  0 | Limit                 |        |       1 |
+                            |  1 | └─Projection          |        |       1 |
+                            |  2 |   └─Fill              |        |       1 |
+                            |  3 |     └─Stream Group By |        |       1 |
+                            |  4 |       └─Table Scan    | trades |       1 |
+                            -------------------------------------------------
+
+                              0 - limit: 2
+                              1 - columns: [dateadd('m', 1, ts1) AS ts, total]
+                              2 - stride: 30m
+                                  fill: [NULL]
+                              3 - keys: [timestamp_floor_utc('30m', ts, null, '00:00', null) AS ts1]
+                                  values: [sum(qty) AS total]
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .withPlan("""
                             Limit value: 2 skip-rows-max: 0 take-rows-max: 2
                                 VirtualRecord
@@ -8688,6 +8847,7 @@ public class SampleByTest extends AbstractCairoTest {
                         .inferRandomAccess()
                         .sizeMayVary()
                         .withPlanContaining("SampleByFirstLast")
+                        .withBatchPlanContaining("Sample By", "Frame Scan")
                         .returns(c[1]);
                 bindVariableService.clear();
                 bindVariableService.setTimestamp(0, 0);
@@ -8697,6 +8857,7 @@ public class SampleByTest extends AbstractCairoTest {
                         .inferRandomAccess()
                         .sizeMayVary()
                         .withPlanContaining("SampleByFirstLast")
+                        .withBatchPlanContaining("Sample By", "Index Scan")
                         .returns(c[1]);
                 bindVariableService.clear();
             }
@@ -8722,6 +8883,21 @@ public class SampleByTest extends AbstractCairoTest {
                     " from pos " +
                     " where id = 'A' sample by 15m ALIGN to CALENDAR")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Stream Group By |       |       1 |
+                            |* 1 | └─Index Scan    | pos   |       1 |
+                            ------------------------------------------
+
+                              0 - keys: [timestamp_floor_utc('15m', time, null, '00:00', null) AS time]
+                                  values: [last(lat) AS lat, last(lon) AS lon]
+                              1 - keys: id = 'A'
+
+                            Note
+                              - output ordered by time
+                            """)
                     .assertsPlan("""
                             Stream Group By
                               keys: [time]
@@ -8754,6 +8930,21 @@ public class SampleByTest extends AbstractCairoTest {
                     " from pos " +
                     " where id = 'A' sample by 15m ALIGN to CALENDAR")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Stream Group By |       |       1 |
+                            |* 1 | └─Index Scan    | pos   |       1 |
+                            ------------------------------------------
+
+                              0 - keys: [id, timestamp_floor_utc('15m', time, null, '00:00', null) AS time, ts]
+                                  values: [last(lat) AS lat, last(lon) AS lon]
+                              1 - keys: id = 'A'
+
+                            Note
+                              - output ordered by time
+                            """)
                     .assertsPlan("""
                             Stream Group By
                               segmentKey: timestamp_floor_utc('15m',time)
@@ -8787,6 +8978,21 @@ public class SampleByTest extends AbstractCairoTest {
                     " from pos " +
                     " where id = 'A' sample by 15m ALIGN to CALENDAR")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Stream Group By |       |       1 |
+                            |* 1 | └─Index Scan    | pos   |       1 |
+                            ------------------------------------------
+
+                              0 - keys: [timestamp_floor_utc('15m', time, null, '00:00', null) AS time, type]
+                                  values: [last(lat) AS lat, last(lon) AS lon]
+                              1 - keys: id = 'A'
+
+                            Note
+                              - output ordered by time
+                            """)
                     .assertsPlan("""
                             Stream Group By
                               segmentKey: timestamp_floor_utc('15m',time)
@@ -8803,6 +9009,21 @@ public class SampleByTest extends AbstractCairoTest {
                     " from pos " +
                     " where id = 'A' sample by 15m ALIGN to CALENDAR")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Stream Group By |       |       1 |
+                            |* 1 | └─Index Scan    | pos   |       1 |
+                            ------------------------------------------
+
+                              0 - keys: [id, timestamp_floor_utc('15m', time, null, '00:00', null) AS time, type]
+                                  values: [last(lat) AS lat, last(lon) AS lon]
+                              1 - keys: id = 'A'
+
+                            Note
+                              - output ordered by time
+                            """)
                     .assertsPlan("""
                             Stream Group By
                               segmentKey: timestamp_floor_utc('15m',time)
@@ -8835,6 +9056,21 @@ public class SampleByTest extends AbstractCairoTest {
                     " from pos " +
                     " where id = 'A' sample by 15m ALIGN to CALENDAR")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Stream Group By |       |       1 |
+                            |* 1 | └─Index Scan    | pos   |       1 |
+                            ------------------------------------------
+
+                              0 - keys: [id, timestamp_floor_utc('15m', time, null, '00:00', null) AS time, geo6]
+                                  values: [last(lat) AS lat, last(lon) AS lon]
+                              1 - keys: id = 'A'
+
+                            Note
+                              - output ordered by time
+                            """)
                     .assertsPlan("""
                             Stream Group By
                               segmentKey: timestamp_floor_utc('15m',time)
@@ -8851,6 +9087,21 @@ public class SampleByTest extends AbstractCairoTest {
                     " from pos " +
                     " where id = 'A' sample by 15m ALIGN to CALENDAR")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Stream Group By |       |       1 |
+                            |* 1 | └─Index Scan    | pos   |       1 |
+                            ------------------------------------------
+
+                              0 - keys: [id, timestamp_floor_utc('15m', time, null, '00:00', null) AS time, lat]
+                                  values: [last(lat) AS lastlat, last(lon) AS lon]
+                              1 - keys: id = 'A'
+
+                            Note
+                              - output ordered by time
+                            """)
                     .assertsPlan("""
                             Stream Group By
                               segmentKey: timestamp_floor_utc('15m',time)
@@ -8915,6 +9166,7 @@ public class SampleByTest extends AbstractCairoTest {
                         .inferRandomAccess()
                         .sizeMayVary()
                         .withPlanContaining("SampleByFirstLast")
+                        .withBatchPlanContaining("Sample By", "Frame Scan")
                         .returns(c[1]);
             }
 
@@ -8930,6 +9182,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .inferRandomAccess()
                     .sizeMayVary()
                     .withPlanContaining("SampleByFirstLast")
+                    .withBatchPlanContaining("Sample By", "Index Scan")
                     .returns("""
                             ts\tfirst
                             2024-01-01T05:30:00.000000Z\t10
@@ -8941,6 +9194,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .inferRandomAccess()
                     .sizeMayVary()
                     .withPlanContaining("SampleByFirstLast")
+                    .withBatchPlanContaining("Sample By", "Index Scan")
                     .returns("ts\tfirst\n");
             bindVariableService.clear();
         });
@@ -8961,11 +9215,14 @@ public class SampleByTest extends AbstractCairoTest {
                 try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
                     retained = compiler.compile("SELECT ts,sym,first(val) fv,last(val) lv FROM t "
                             + "WHERE sym='A' SAMPLE BY 1h ALIGN TO FIRST OBSERVATION", sqlExecutionContext).getRecordCursorFactory();
-                    RecordCursorFactory sample = retained;
-                    while (sample != null && !(sample instanceof SampleByFirstLastRecordCursorFactory)) {
-                        sample = sample.getBaseFactory();
+                    // SampleByFirstLastRecordCursorFactory is a LEGACY-only factory; BATCH compiles to a BatchRecordCursorFactory.
+                    if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                        RecordCursorFactory sample = retained;
+                        while (sample != null && !(sample instanceof SampleByFirstLastRecordCursorFactory)) {
+                            sample = sample.getBaseFactory();
+                        }
+                        Assert.assertNotNull(sample);
                     }
-                    Assert.assertNotNull(sample);
                     compiler.clear();
                     try (RecordCursorFactory ignored = compiler.compile("SELECT last(val) lv,first(val) fv,sym,ts FROM t "
                             + "WHERE sym='A' SAMPLE BY 1h ALIGN TO FIRST OBSERVATION", sqlExecutionContext).getRecordCursorFactory()) {
@@ -8981,7 +9238,7 @@ public class SampleByTest extends AbstractCairoTest {
                 Misc.free(retained);
             }
             assertQuery("SELECT ts,min(val),last(val) FROM t WHERE sym='A' SAMPLE BY 1h ALIGN TO FIRST OBSERVATION")
-                    .timestamp("ts").noRandomAccess().withPlanContaining("Sample By").returns("""
+                    .timestamp("ts").noRandomAccess().withPlanContaining("Sample By").withBatchPlanContaining("Sample By").returns("""
                             ts\tmin\tlast
                             2024-01-01T00:00:00.000000Z\t10\t20
                             2024-01-01T01:00:00.000000Z\t30\t30
@@ -9058,6 +9315,7 @@ public class SampleByTest extends AbstractCairoTest {
             final String query = "SELECT ts, first(x), last(x) FROM t WHERE s = NULL SAMPLE BY 1h ALIGN TO FIRST OBSERVATION";
             assertQuery(query)
                     .withPlanContaining("SampleByFirstLast")
+                    .withBatchPlanContaining("Sample By", "Frame Scan")
                     .timestamp("ts")
                     .noRandomAccess()
                     .returns(expected);
@@ -9066,6 +9324,7 @@ public class SampleByTest extends AbstractCairoTest {
             execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '2024-01-01', '2024-01-02', '2024-01-03'");
             assertQuery(query)
                     .withPlanContaining("SampleByFirstLast")
+                    .withBatchPlanContaining("Sample By", "Frame Scan")
                     .timestamp("ts")
                     .noRandomAccess()
                     .returns(expected);
@@ -9073,6 +9332,7 @@ public class SampleByTest extends AbstractCairoTest {
             // Non-null filter must still skip the column-absent partition and return only 'a'.
             assertQuery("SELECT ts, first(x), last(x) FROM t WHERE s = 'a' SAMPLE BY 1h ALIGN TO FIRST OBSERVATION")
                     .withPlanContaining("SampleByFirstLast")
+                    .withBatchPlanContaining("Sample By", "Index Scan")
                     .timestamp("ts")
                     .noRandomAccess()
                     .returns("""
@@ -9199,6 +9459,7 @@ public class SampleByTest extends AbstractCairoTest {
             execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
             assertQuery("SELECT ts, first(x), last(x) FROM t WHERE s = 'b' SAMPLE BY 1h ALIGN TO FIRST OBSERVATION")
                     .withPlanContaining("SampleByFirstLast")
+                    .withBatchPlanContaining("Sample By", "Index Scan")
                     .timestamp("ts")
                     .noRandomAccess()
                     .returns("""
@@ -10187,6 +10448,21 @@ public class SampleByTest extends AbstractCairoTest {
 
             assertQuery("select ts, avg(price) from tbl sample by 5m from '2018-01-01' to '2019-01-01' align to calendar with offset '10:00'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Stream Group By |       |       1 |
+                            |* 1 | └─Interval Scan | tbl   |       1 |
+                            ------------------------------------------
+
+                              0 - keys: [timestamp_floor_utc('5m', ts, '2018-01-01'::TIMESTAMP, '10:00', null) AS ts]
+                                  values: [avg(price)]
+                              1 - intervals: ts in [2018-01-01, 2019-01-01)
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Async Stream Group By workers: 1
                               keys: [ts]
@@ -10200,6 +10476,21 @@ public class SampleByTest extends AbstractCairoTest {
 
             assertQuery("select ts, avg(price) from tbl sample by 5m from '2018-01-01' align to calendar with offset '10:00'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Stream Group By |       |       1 |
+                            |* 1 | └─Interval Scan | tbl   |       1 |
+                            ------------------------------------------
+
+                              0 - keys: [timestamp_floor_utc('5m', ts, '2018-01-01'::TIMESTAMP, '10:00', null) AS ts]
+                                  values: [avg(price)]
+                              1 - intervals: ts in [2018-01-01, +inf)
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Async Stream Group By workers: 1
                               keys: [ts]
@@ -10213,6 +10504,21 @@ public class SampleByTest extends AbstractCairoTest {
 
             assertQuery("select ts, avg(price) from tbl sample by 5m to '2019-01-01' align to calendar with offset '10:00'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Stream Group By |       |       1 |
+                            |* 1 | └─Interval Scan | tbl   |       1 |
+                            ------------------------------------------
+
+                              0 - keys: [timestamp_floor_utc('5m', ts, null, '10:00', null) AS ts]
+                                  values: [avg(price)]
+                              1 - intervals: ts in [-inf, 2019-01-01)
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Async Stream Group By workers: 1
                               keys: [ts]
@@ -10226,6 +10532,20 @@ public class SampleByTest extends AbstractCairoTest {
 
             assertQuery("select ts, avg(price) from tbl sample by 5m align to calendar with offset '10:00'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Stream Group By |       |       1 |
+                            |  1 | └─Table Scan    | tbl   |       1 |
+                            ------------------------------------------
+
+                              0 - keys: [timestamp_floor_utc('5m', ts, null, '10:00', null) AS ts]
+                                  values: [avg(price)]
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Async Stream Group By workers: 1
                               keys: [ts]
@@ -10327,6 +10647,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .noRandomAccess()
                     .withPlanContaining("Sample By\n")
+                    .withBatchPlanContaining("Limit", "limit: 1, 3", "Sample By")
                     .returns("""
                             ts\tc
                             2021-10-29T23:00:00.000000Z\t8
@@ -10337,6 +10658,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .noRandomAccess()
                     .withPlanContaining("Sample By\n")
+                    .withBatchPlanContaining("Limit", "limit: 3", "Sample By")
                     .returns(firstRows);
 
             // FROM without TO
@@ -10367,6 +10689,7 @@ public class SampleByTest extends AbstractCairoTest {
                 .timestamp("ts")
                 .noRandomAccess()
                 .withPlanContaining("Sample By\n")
+                .withBatchPlanContaining("Limit", "limit: 3", "Fill", "Sample By")
                 .returns("""
                         ts\tc
                         2021-10-28T22:00:00.000000Z\tnull
@@ -10417,6 +10740,7 @@ public class SampleByTest extends AbstractCairoTest {
                 .timestamp("ts")
                 .noRandomAccess()
                 .withPlanContaining("Sample By\n")
+                .withBatchPlanContaining("Limit", "limit: 3", "Fill", "Sample By")
                 .returns("""
                         ts\tc
                         2021-10-28T22:00:00.000000Z\t42
@@ -10631,6 +10955,7 @@ public class SampleByTest extends AbstractCairoTest {
                 .timestamp("ts")
                 .noRandomAccess()
                 .withPlanContaining("Sample By\n")
+                .withBatchPlanContaining("Limit", "limit: 3", "Sample By")
                 .returns("""
                         ts\tc
                         2021-10-29T18:00:00.000000Z\t5
@@ -10653,6 +10978,7 @@ public class SampleByTest extends AbstractCairoTest {
                 .noRandomAccess()
                 .expectSize()
                 .withPlanContaining("Sample By\n")
+                .withBatchPlanContaining("Limit", "limit: -3", "Fill", "Sample By")
                 .returns("""
                         ts\tc
                         2021-10-30T18:00:00.000000Z\t5
@@ -10736,6 +11062,7 @@ public class SampleByTest extends AbstractCairoTest {
                 .noRandomAccess()
                 .expectSize()
                 .withPlanContaining("Sample By\n")
+                .withBatchPlanContaining("Limit", "limit: -3", "Fill", "Sample By")
                 .returns("""
                         ts\tc
                         2021-10-30T18:00:00.000000Z\t5
@@ -11126,6 +11453,7 @@ public class SampleByTest extends AbstractCairoTest {
                                 .inferRandomAccess()
                                 .sizeMayVary()
                                 .withPlanContaining("SampleByFirstLast")
+                                .withBatchPlanContaining("Sample By", "Frame Scan")
                                 .returns(sink.toString());
                     }
                 }
@@ -11560,6 +11888,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .withPlanContaining("Limit left: 1 right: 3")
                     .withPlanNotContaining("sort")
+                    .withBatchPlanContaining("Limit", "limit: 1, 3", "Stream Group By").withBatchPlanNotContaining("Sort", "Top K")
                     .returns("""
                             count\tx
                             24\t2024-01-29T01:00:00.000000Z
@@ -11571,6 +11900,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .timestamp("ts2")
                     .withPlanContaining("Limit value: 2")
                     .withPlanNotContaining("sort")
+                    .withBatchPlanContaining("Limit", "limit: 2", "Stream Group By").withBatchPlanNotContaining("Sort", "Top K")
                     .returns("""
                             ts\tts2\tcount
                             2024-01-28T00:00:00.000000Z\t2024-01-28T00:00:00.000000Z\t24
@@ -11582,6 +11912,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .timestamp("ts2")
                     .withPlanContaining("Limit left: 1 right: 3")
                     .withPlanNotContaining("sort")
+                    .withBatchPlanContaining("Limit", "limit: 1, 3", "Stream Group By").withBatchPlanNotContaining("Sort", "Top K")
                     .returns("""
                             ts\tts2\tcount
                             2024-01-29T00:00:00.000000Z\t2024-01-29T00:00:00.000000Z\t24
@@ -11946,6 +12277,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .timestamp("ts")
                     .withPlanContaining("Sample By\n", "fill: linear\n")
+                    .withBatchPlanContaining("Fill", "fill: [LINEAR]", "Sample By", "align: first observation")
                     .expectSize()
                     .returns("""
                             ts\ts
@@ -12013,6 +12345,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .inferRandomAccess()
                     .sizeMayVary()
                     .withPlanNotContaining("Sample By\n")
+                    .withBatchPlanContaining("Stream Group By").withBatchPlanNotContaining("Sample By")
                     .returns(quarterly);
         });
     }
@@ -12655,6 +12988,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .timestamp("ts")
                     .withPlanContaining("Sample By\n", "fill: linear\n")
+                    .withBatchPlanContaining("Fill", "fill: [LINEAR]", "Sample By")
                     .expectSize()
                     .returns("""
                             ts\ts
@@ -12795,6 +13129,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .expectSize()
                     .withPlanContaining("Sample By\n", "fill: linear\n")
+                    .withBatchPlanContaining("Fill", "fill: [LINEAR]", "Sample By", "align: first observation")
                     .returns("""
                             ts\tsym\tc\ts
                             1969-12-31T20:00:00.000000Z\ta\t1\t1.0
@@ -12811,6 +13146,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .expectSize()
                     .withPlanContaining("Sample By\n", "fill: linear\n")
+                    .withBatchPlanContaining("Fill", "fill: [LINEAR]", "Sample By", "align: first observation")
                     .returns("""
                             ts\tc\ts
                             1969-12-31T20:00:00.000000Z\t2\t3.0
@@ -12885,6 +13221,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .expectSize()
                     .withPlanContaining("Sample By\n", "fill: linear\n")
+                    .withBatchPlanContaining("Fill", "fill: [LINEAR]", "Sample By", "align: first observation")
                     .returns("""
                             ts\tsym\tc\ts
                             1969-12-31T20:00:00.000000Z\ta\t1\t1.0
@@ -13444,6 +13781,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .noRandomAccess()
                     .withPlanContaining("Sample By\n")
+                    .withBatchPlanContaining("Sample By")
                     .returns("""
                             ts\tsa
                             2024-01-01T02:00:00.000000Z\ta1,c3
@@ -13455,6 +13793,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .noRandomAccess()
                     .withPlanContaining("Sample By\n")
+                    .withBatchPlanContaining("Fill", "Sample By")
                     .returns("""
                             ts\tsa
                             2024-01-01T02:00:00.000000Z\ta1,c3
@@ -13468,6 +13807,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .noRandomAccess()
                     .withPlanContaining("Sample By\n")
+                    .withBatchPlanContaining("Fill", "Sample By")
                     .returns("""
                             ts\tsa\tc
                             2024-01-01T02:00:00.000000Z\ta1\t1
@@ -13479,6 +13819,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .noRandomAccess()
                     .withPlanContaining("fill: value\n")
+                    .withBatchPlanContaining("Fill", "fill: [PREV, LINEAR]", "Sample By")
                     .returns("""
                             ts\tsa\tc
                             2024-01-01T02:00:00.000000Z\ta1\t1
@@ -13575,6 +13916,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .expectSize()
                     .withPlanContaining("Sample By\n", "fill: linear\n")
+                    .withBatchPlanContaining("Fill", "fill: [LINEAR]", "Sample By", "align: first observation")
                     .returns("""
                             ts\tc\ts
                             2024-01-01T00:00:00.000000Z\t1\t1.0
@@ -13606,6 +13948,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .expectSize()
                     .withPlanContaining("keyFunctions: [timestamp_floor_utc('1h',ts)]")
+                    .withBatchPlanContaining("Group By", "timestamp_floor_utc('1h', ts")
                     .returns("""
                             ts\tc\ts
                             \t1\t2.0
@@ -13624,12 +13967,14 @@ public class SampleByTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .noRandomAccess()
                     .withPlanContaining("Sample By Fill\n")
+                    .withBatchPlanContaining("Fill", "Group By")
                     .returns(expected);
             assertQuery("SELECT ts, count() c, sum(v) s FROM n TIMESTAMP(ts) WHERE ts IS NOT NULL SAMPLE BY 1h FILL(NULL)")
                     .noLeakCheck()
                     .timestamp("ts")
                     .noRandomAccess()
                     .withPlanContaining("Sample By Fill\n")
+                    .withBatchPlanContaining("Fill", "Group By")
                     .returns(expected);
         });
     }
@@ -13663,6 +14008,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .timestamp("filled_at")
                     .noRandomAccess()
                     .withPlanContaining("Sample By\n", "fill: none\n")
+                    .withBatchPlanContaining("Sample By")
                     .returns(expected);
             // the table alone and the sub-query in single parentheses take the GROUP BY path, which streams over the
             // sorted sub-query but not over the timestamp only the TIMESTAMP clause declares
@@ -13672,6 +14018,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .expectSize()
                     .withPlanContaining("keyFunctions: [timestamp_floor_utc('1M',filled_at)]")
                     .withPlanNotContaining("Stream Group By")
+                    .withBatchPlanContaining("Group By", "timestamp_floor_utc('1M', filled_at").withBatchPlanNotContaining("Stream Group By")
                     .returns(expected);
             assertQuery("SELECT filled_at, sum(qty) s"
                     + " FROM (SELECT filled_at, sym, qty FROM orders ORDER BY filled_at) TIMESTAMP(filled_at) SAMPLE BY 1M")
@@ -13679,6 +14026,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .timestamp("filled_at")
                     .noRandomAccess()
                     .withPlanContaining("Stream Group By")
+                    .withBatchPlanContaining("Stream Group By")
                     .returns(expected);
 
             // the keyed statement, with a stride of a year
@@ -13696,6 +14044,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .timestamp("filled_at")
                     .noRandomAccess()
                     .withPlanContaining("Sample By\n", "keys: [filled_at,sym]\n")
+                    .withBatchPlanContaining("Sample By", "keys: [filled_at, sym]")
                     .returns(expectedKeyed);
             // the GROUP BY path does not order the keys of a bucket
             assertQuery("SELECT * FROM (SELECT filled_at, sym, sum(qty) s FROM orders TIMESTAMP(filled_at) SAMPLE BY 1y)"
@@ -13704,6 +14053,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .timestamp("filled_at")
                     .expectSize()
                     .withPlanContaining("keyFunctions: [timestamp_floor_utc('1y',filled_at)]")
+                    .withBatchPlanContaining("Group By", "timestamp_floor_utc('1y', filled_at")
                     .returns("""
                             filled_at\tsym\ts
                             \ta\t32.0
@@ -13716,11 +14066,12 @@ public class SampleByTest extends AbstractCairoTest {
             // The cursor rewinds the arguments of the aggregates after the NULL bucket, as it does after every
             // bucket of the grid. timestamp_sequence() counts the rows that an aggregate reads since the last
             // rewind, so min() and max() show where the count starts: at 0 in every bucket. Without the rewind
-            // after the NULL bucket, the first bucket of the grid counts on from 3.
+            // after the NULL bucket, the first bucket of the grid counts on from 3. The batch engine rewinds nothing:
+            // it computes the argument once for each row of its input, ahead of the buckets.
             createNullBucketTable();
             final String rowCounters = "count() c, min(timestamp_sequence(0, 1)::LONG) mn, max(timestamp_sequence(0, 1)::LONG) mx"
                     + " FROM ((SELECT * FROM nb ORDER BY ts) TIMESTAMP(ts)) SAMPLE BY 1M";
-            assertSampleByCursorFrom(
+            assertSampleByCursorRewinds(
                     "SELECT ts, " + rowCounters,
                     "fill: none\n",
                     """
@@ -13734,7 +14085,7 @@ public class SampleByTest extends AbstractCairoTest {
                             """
             );
             // the keys of a bucket share the count
-            assertSampleByCursorFrom(
+            assertSampleByCursorRewinds(
                     "SELECT ts, sym, " + rowCounters,
                     "keys: [ts,sym]\n",
                     """
@@ -13855,6 +14206,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Sample By\n", "fill: none\n")
+                    .withBatchPlanContaining("Sample By")
                     .returns("""
                             c\ts
                             2\t3.0
@@ -13894,6 +14246,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .expectSize()
                     .withPlanContaining("keyFunctions: [timestamp_floor_utc('1h',ts)]")
+                    .withBatchPlanContaining("Group By", "timestamp_floor_utc('1h', ts")
                     .returns("""
                             ts\tc\ts
                             \t2\t3.0
@@ -13992,6 +14345,7 @@ public class SampleByTest extends AbstractCairoTest {
                         .timestamp("ts")
                         .expectSize()
                         .withPlanContaining("keyFunctions: [timestamp_floor_utc('1M',ts")
+                        .withBatchPlanContaining("Group By", "timestamp_floor_utc('1M', ts")
                         .returns(expected[i]);
             }
         });
@@ -14019,6 +14373,7 @@ public class SampleByTest extends AbstractCairoTest {
                             + " ORDER BY " + orderBys[i];
                     assertQuery(groupByStatement)
                             .noLeakCheck()
+                            .withBatchPlanContaining("Group By", "timestamp_floor_utc(")
                             .assertsPlanContaining("keyFunctions: [timestamp_floor_utc(");
                     printSql(groupByStatement);
                     final String expected = sink.toString();
@@ -14037,6 +14392,7 @@ public class SampleByTest extends AbstractCairoTest {
                             .timestamp("ts")
                             .supportsRandomAccess(!"ts".equals(orderBys[i]))
                             .withPlanContaining("Sample By\n")
+                            .withBatchPlanContaining("Sample By")
                             .returns(expected);
                 }
             }
@@ -14046,6 +14402,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .noRandomAccess()
                     .withPlanContaining("Sample By\n", "fill: none\n")
+                    .withBatchPlanContaining("Limit", "limit: 1", "Sample By")
                     .returns("""
                             ts\tc\ts
                             \t2000\t2.001E7
@@ -14335,6 +14692,27 @@ public class SampleByTest extends AbstractCairoTest {
                 }
             }
             assertQuery("SELECT ts, k, count() c, sum(v) s" + from + " FILL(NULL)")
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Fill               |       |       1 |
+                            |  1 | └─Group By         |       |       1 |
+                            |  2 |   └─Projection     |       |       1 |
+                            |  3 |     └─Projection   |       |       1 |
+                            |  4 |       └─Table Scan | e     |       1 |
+                            ---------------------------------------------
+
+                              0 - stride: 1h
+                                  fill: [NULL, NULL]
+                              1 - keys: [timestamp_floor_utc('1h', ts, null, '00:00', null) AS ts, k]
+                                  values: [count() AS c, sum(v) AS s]
+                              2 - columns: [k, v, ts]
+                              3 - columns: [k, v, case(v < 3, null, ts) AS ts]
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Sample By Fill
                               stride: '1h'
@@ -14646,6 +15024,25 @@ public class SampleByTest extends AbstractCairoTest {
 
             sqlExecutionContext.setParallelHashJoinGroupByEnabled(configuration.isSqlParallelHashJoinGroupByEnabled());
             assertQuery("SELECT count() c, sum(r.c1) s FROM a l JOIN b r ON l.k = r.k SAMPLE BY 1h ALIGN TO FIRST OBSERVATION")
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Sample By          |       |       1 |
+                            |  1 | └─Projection       |       |       1 |
+                            |* 2 |   └─Hash Join      |       |       1 |
+                            |  3 |     ├─Table Scan   | a     |       1 |
+                            |  4 |     └─Hash Build   |       |       1 |
+                            |  5 |       └─Table Scan | b     |       1 |
+                            ---------------------------------------------
+
+                              0 - stride: 1h
+                                  keys: []
+                                  values: [count() AS c, sum(r.c1) AS s]
+                                  align: first observation
+                              1 - columns: [r.c1, l.ts]
+                              2 - condition: l.k = r.k
+                            """)
                     .assertsPlan("""
                             Sample By
                               fill: none
@@ -14662,6 +15059,25 @@ public class SampleByTest extends AbstractCairoTest {
                                                 Frame forward scan on: b
                             """);
             assertQuery("SELECT count() c, sum(r.c1) s FROM a l JOIN (SELECT * FROM b LIMIT 10) r ON l.k = r.k SAMPLE BY 1h")
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation            | Table | Workers |
+                            -----------------------------------------------
+                            |  0 | Projection           |       |       1 |
+                            |  1 | └─Stream Group By    |       |       1 |
+                            |* 2 |   └─Hash Join        |       |       1 |
+                            |  3 |     ├─Table Scan     | a     |       1 |
+                            |  4 |     └─Hash Build     |       |       1 |
+                            |  5 |       └─Limit        |       |       1 |
+                            |  6 |         └─Table Scan | b     |       1 |
+                            -----------------------------------------------
+
+                              0 - columns: [c, s]
+                              1 - keys: [timestamp_floor_utc('1h', l.ts, null, '00:00', null) AS ts]
+                                  values: [count() AS c, sum(r.c1) AS s]
+                              2 - condition: l.k = r.k
+                              5 - limit: 10
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Stream Group By
@@ -14680,6 +15096,7 @@ public class SampleByTest extends AbstractCairoTest {
                                                     Frame forward scan on: b
                             """);
             assertQuery("SELECT count() c, sum(r.c1) s FROM a l JOIN b r ON l.k = r.k SAMPLE BY 1h FROM '2024-01-01' TO '2024-01-01T04:00'")
+                    .withBatchPlanContaining("Interval Scan", "intervals: ts in [2024-01-01, 2024-01-01T04:00:00Z)")
                     .assertsPlanContaining(
                             "Interval forward scan on: a",
                             "intervals: [(\"2024-01-01T00:00:00.000000Z\",\"2024-01-01T03:59:59.999999Z\")]"
@@ -14886,6 +15303,30 @@ public class SampleByTest extends AbstractCairoTest {
                     "from x " +
                     "sample by 1m align to calendar) b on(sym) ")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------------
+                            | Id | Operation               | Table | Workers |
+                            --------------------------------------------------
+                            |  0 | Projection              |       |       1 |
+                            |* 1 | └─Hash Left Join        |       |       1 |
+                            |  2 |   ├─Projection          |       |       1 |
+                            |  3 |   │ └─Stream Group By   |       |       1 |
+                            |  4 |   │   └─Table Scan      | x     |       1 |
+                            |  5 |   └─Hash Build          |       |       1 |
+                            |  6 |     └─Projection        |       |       1 |
+                            |  7 |       └─Stream Group By |       |       1 |
+                            |  8 |         └─Table Scan    | x     |       1 |
+                            --------------------------------------------------
+
+                              0 - columns: [a.sym, a.first, a.avg, a.last, a.max, b.sym AS sym1, b.first AS first1, b.avg AS avg1, b.last AS last1, b.max AS max1]
+                              1 - condition: a.sym = b.sym
+                              2 - columns: [sym, first, avg, last, max]
+                              3 - keys: [sym, timestamp_floor_utc('1m', ts1, null, '00:00', null) AS ts1]
+                                  values: [first(val), avg(val), last(val), max(val)]
+                              6 - columns: [sym, first, avg, last, max]
+                              7 - keys: [sym, timestamp_floor_utc('1m', ts1, null, '00:00', null) AS ts1]
+                                  values: [first(val), avg(val), last(val), max(val)]
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Hash Left Outer Join Light
@@ -14931,6 +15372,27 @@ public class SampleByTest extends AbstractCairoTest {
                     "from x " +
                     "sample by 1m align to calendar) b ")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------
+                            | Id | Operation           | Table | Workers |
+                            ----------------------------------------------
+                            |  0 | Projection          |       |       1 |
+                            |  1 | └─Asof Join Sweep   |       |       1 |
+                            |  2 |   ├─Stream Group By |       |       1 |
+                            |  3 |   │ └─Table Scan    | x     |       1 |
+                            |  4 |   └─Stream Group By |       |       1 |
+                            |  5 |     └─Table Scan    | x     |       1 |
+                            ----------------------------------------------
+
+                              0 - columns: [a.ts1, a.sym, a.first, a.avg, a.last, a.max, b.ts1 AS ts11, b.sym AS sym1, b.first AS first1, b.avg AS avg1, b.last AS last1, b.max AS max1]
+                              2 - keys: [timestamp_floor_utc('1m', ts1, null, '00:00', null) AS ts1, sym]
+                                  values: [first(val), avg(val), last(val), max(val)]
+                              4 - keys: [timestamp_floor_utc('1m', ts1, null, '00:00', null) AS ts1, sym]
+                                  values: [first(val), avg(val), last(val), max(val)]
+
+                            Note
+                              - output ordered by ts1
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 AsOf Join
@@ -15007,6 +15469,22 @@ public class SampleByTest extends AbstractCairoTest {
                     "from x " +
                     "sample by 1m align to calendar ")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Projection        |       |       1 |
+                            |  1 | └─Stream Group By |       |       1 |
+                            |  2 |   └─Table Scan    | x     |       1 |
+                            --------------------------------------------
+
+                              0 - columns: [b AS a, b, sym, first, avg, last, max]
+                              1 - keys: [timestamp_floor_utc('1m', ts1, null, '00:00', null) AS b, sym]
+                                  values: [first(val), avg(val), last(val), max(val)]
+
+                            Note
+                              - output ordered by b
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Async Stream Group By workers: 1
@@ -15032,6 +15510,22 @@ public class SampleByTest extends AbstractCairoTest {
                     "from x " +
                     "sample by 1m align to calendar ")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Projection        |       |       1 |
+                            |  1 | └─Stream Group By |       |       1 |
+                            |  2 |   └─Table Scan    | x     |       1 |
+                            --------------------------------------------
+
+                              0 - columns: [b AS a, b, first, avg, last, max]
+                              1 - keys: [timestamp_floor_utc('1m', ts1, null, '00:00', null) AS b]
+                                  values: [first(val), avg(val), last(val), max(val)]
+
+                            Note
+                              - output ordered by b
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Async Stream Group By workers: 1
@@ -15056,6 +15550,22 @@ public class SampleByTest extends AbstractCairoTest {
                     "from x " +
                     "sample by 1m align to calendar ")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Projection        |       |       1 |
+                            |  1 | └─Stream Group By |       |       1 |
+                            |  2 |   └─Table Scan    | x     |       1 |
+                            --------------------------------------------
+
+                              0 - columns: [d AS a, d AS b, sym, first, avg, d AS e, last, max, d AS c, d]
+                              1 - keys: [timestamp_floor_utc('1m', ts1, null, '00:00', null) AS d, sym]
+                                  values: [first(val), avg(val), last(val), max(val)]
+
+                            Note
+                              - output ordered by d
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Async Stream Group By workers: 1
@@ -15098,6 +15608,22 @@ public class SampleByTest extends AbstractCairoTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Projection        |       |       1 |
+                            |  1 | └─Stream Group By |       |       1 |
+                            |  2 |   └─Table Scan    | x     |       1 |
+                            --------------------------------------------
+
+                              0 - columns: [ts1, ts2, ts1 - ts2 AS ts_diff, count]
+                              1 - keys: [timestamp_floor_utc('2m', ts1, null, '00:00', null) AS ts1, ts2]
+                                  values: [count()]
+
+                            Note
+                              - output ordered by ts1
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [ts1,ts2,ts1-ts2,count]
@@ -15125,6 +15651,22 @@ public class SampleByTest extends AbstractCairoTest {
                             """);
             assertQuery(query2)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Projection        |       |       1 |
+                            |  1 | └─Stream Group By |       |       1 |
+                            |  2 |   └─Table Scan    | x     |       1 |
+                            --------------------------------------------
+
+                              0 - columns: [ts1, ts1 - ts2 AS ts_diff, count]
+                              1 - keys: [timestamp_floor_utc('2m', ts1, null, '00:00', null) AS ts1, ts2]
+                                  values: [count()]
+
+                            Note
+                              - output ordered by ts1
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [ts1,ts1-ts2,count]
@@ -15170,6 +15712,24 @@ public class SampleByTest extends AbstractCairoTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Sort             |       |       1 |
+                            |  1 | └─Projection     |       |       1 |
+                            |  2 |   └─Group By     |       |       1 |
+                            |  3 |     └─Table Scan | x     |       1 |
+                            -------------------------------------------
+
+                              0 - keys: [ts]
+                              1 - columns: [ts, count::DOUBLE / datediff('h', ts, dateadd('d', 1, ts, 'Europe/Copenhagen')) AS Coverage]
+                              2 - keys: [timestamp_floor_utc('1d', ts, null, '00:00', 'Europe/Copenhagen') AS ts]
+                                  values: [count()]
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Encode sort light
                               keys: [ts]
@@ -15202,6 +15762,22 @@ public class SampleByTest extends AbstractCairoTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Projection        |       |       1 |
+                            |  1 | └─Stream Group By |       |       1 |
+                            |  2 |   └─Table Scan    | x     |       1 |
+                            --------------------------------------------
+
+                              0 - columns: [ts, count, max::LONG / count AS ts_divided]
+                              1 - keys: [timestamp_floor_utc('1d', ts, null, '00:00', null) AS ts]
+                                  values: [count(), max(ts)]
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [ts,count,max::long/count]
@@ -15231,6 +15807,22 @@ public class SampleByTest extends AbstractCairoTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Projection        |       |       1 |
+                            |  1 | └─Stream Group By |       |       1 |
+                            |  2 |   └─Table Scan    | x     |       1 |
+                            --------------------------------------------
+
+                              0 - columns: [ts, datediff('h', ts, '2010-01-01'::TIMESTAMP) / max AS diff1, datediff('d', ts, '2010-01-01'::TIMESTAMP) / max AS diff2]
+                              1 - keys: [timestamp_floor_utc('1h', ts, null, '00:00', null) AS ts]
+                                  values: [max(i)]
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [ts,datediff('h',ts,1262304000000000)/max,datediff('d',ts,1262304000000000)/max]
@@ -15260,6 +15852,24 @@ public class SampleByTest extends AbstractCairoTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------
+                            | Id | Operation           | Table | Workers |
+                            ----------------------------------------------
+                            |  0 | Projection          |       |       1 |
+                            |  1 | └─Projection        |       |       1 |
+                            |  2 |   └─Stream Group By |       |       1 |
+                            |  3 |     └─Table Scan    | x     |       1 |
+                            ----------------------------------------------
+
+                              0 - columns: [ts, cse AS diff1, cse AS diff2]
+                              1 - columns: [ts, max + datediff('m', ts, '2010-01-01'::TIMESTAMP) AS cse]
+                              2 - keys: [timestamp_floor_utc('1h', ts, null, '00:00', null) AS ts]
+                                  values: [max(i)]
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [ts,max+datediff('m',ts,1262304000000000),max+datediff('m',ts,1262304000000000)]
@@ -15289,6 +15899,22 @@ public class SampleByTest extends AbstractCairoTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Projection        |       |       1 |
+                            |  1 | └─Stream Group By |       |       1 |
+                            |  2 |   └─Table Scan    | x     |       1 |
+                            --------------------------------------------
+
+                              0 - columns: [ts, max, datediff('h', ts, '2010-01-01'::TIMESTAMP) / max AS diff1, datediff('d', ts, '2010-01-01'::TIMESTAMP) / max AS diff2]
+                              1 - keys: [timestamp_floor_utc('1h', ts, null, '00:00', null) AS ts]
+                                  values: [max(i)]
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [ts,max,datediff('h',ts,1262304000000000)/max,datediff('d',ts,1262304000000000)/max]
@@ -15318,6 +15944,22 @@ public class SampleByTest extends AbstractCairoTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Projection        |       |       1 |
+                            |  1 | └─Stream Group By |       |       1 |
+                            |  2 |   └─Table Scan    | x     |       1 |
+                            --------------------------------------------
+
+                              0 - columns: [ts, datediff('h', ts2, ts) / count AS diff]
+                              1 - keys: [timestamp_floor_utc('12h', ts, null, '00:00', null) AS ts, ts2]
+                                  values: [count()]
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [ts,datediff('h',ts2,ts)/count]
@@ -15348,6 +15990,22 @@ public class SampleByTest extends AbstractCairoTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Projection        |       |       1 |
+                            |  1 | └─Stream Group By |       |       1 |
+                            |  2 |   └─Table Scan    | x     |       1 |
+                            --------------------------------------------
+
+                              0 - columns: [ts, datediff('h', ts2, ts) / count AS diff1, datediff('M', ts2, '2010-01-01T01'::TIMESTAMP) / count AS diff2]
+                              1 - keys: [timestamp_floor_utc('12h', ts, null, '00:00', null) AS ts, ts2]
+                                  values: [count()]
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [ts,datediff('h',ts2,ts)/count,datediff('M',ts2,1262307600000000)/count]
@@ -15374,6 +16032,20 @@ public class SampleByTest extends AbstractCairoTest {
                     "from x " +
                     "sample by 1m align to calendar time zone 'UTC'")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Stream Group By |       |       1 |
+                            |  1 | └─Table Scan    | x     |       1 |
+                            ------------------------------------------
+
+                              0 - keys: [timestamp_floor_utc('1m', ts1, null, '00:00', null) AS ts1, sym]
+                                  values: [min(val), avg(val), max(val)]
+
+                            Note
+                              - output ordered by ts1
+                            """)
                     .assertsPlan("""
                             Async Stream Group By workers: 1
                               segmentKey: timestamp_floor_utc('1m',ts1)
@@ -15402,6 +16074,30 @@ public class SampleByTest extends AbstractCairoTest {
                     "from x " +
                     "sample by 1m align to calendar ")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------------
+                            | Id | Operation             | Table | Workers |
+                            ------------------------------------------------
+                            |  0 | Union All             |       |       1 |
+                            |  1 | ├─Projection          |       |       1 |
+                            |  2 | │ └─Projection        |       |       1 |
+                            |  3 | │   └─Stream Group By |       |       1 |
+                            |  4 | │     └─Table Scan    | x     |       1 |
+                            |  5 | └─Projection          |       |       1 |
+                            |  6 |   └─Projection        |       |       1 |
+                            |  7 |     └─Stream Group By |       |       1 |
+                            |  8 |       └─Table Scan    | x     |       1 |
+                            ------------------------------------------------
+
+                              1 - columns: [sym::SYMBOL, first, avg, last, max]
+                              2 - columns: [sym, first, avg, last, max]
+                              3 - keys: [sym, timestamp_floor_utc('1m', ts1, null, '00:00', null) AS ts1]
+                                  values: [first(val), avg(val), last(val), max(val)]
+                              5 - columns: [sym::SYMBOL, first, avg, last, max]
+                              6 - columns: [sym, first, avg, last, max]
+                              7 - keys: [sym, timestamp_floor_utc('1m', ts1, null, '00:00', null) AS ts1]
+                                  values: [first(val), avg(val), last(val), max(val)]
+                            """)
                     .assertsPlan("""
                             UnionSymbolCast
                               functions: [sym::symbol,first,avg,last,max]
@@ -15443,6 +16139,26 @@ public class SampleByTest extends AbstractCairoTest {
                     "from x " +
                     "sample by 1m align to calendar ")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------
+                            | Id | Operation           | Table | Workers |
+                            ----------------------------------------------
+                            |  0 | Union All           |       |       1 |
+                            |  1 | ├─Projection        |       |       1 |
+                            |  2 | │ └─Stream Group By |       |       1 |
+                            |  3 | │   └─Table Scan    | x     |       1 |
+                            |  4 | └─Projection        |       |       1 |
+                            |  5 |   └─Stream Group By |       |       1 |
+                            |  6 |     └─Table Scan    | x     |       1 |
+                            ----------------------------------------------
+
+                              1 - columns: [tstmp, sym::SYMBOL, first, avg, last, max]
+                              2 - keys: [timestamp_floor_utc('1m', ts1, null, '00:00', null) AS tstmp, sym]
+                                  values: [first(val), avg(val), last(val), max(val)]
+                              4 - columns: [tstmp, sym::SYMBOL, first, avg, last, max]
+                              5 - keys: [timestamp_floor_utc('1m', ts1, null, '00:00', null) AS tstmp, sym]
+                                  values: [first(val), avg(val), last(val), max(val)]
+                            """)
                     .assertsPlan("""
                             UnionSymbolCast
                               functions: [tstmp,sym::symbol,first,avg,last,max]
@@ -15478,6 +16194,22 @@ public class SampleByTest extends AbstractCairoTest {
                     "from x " +
                     "sample by 1m align to calendar) select * from y ")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Projection        |       |       1 |
+                            |  1 | └─Stream Group By |       |       1 |
+                            |  2 |   └─Table Scan    | x     |       1 |
+                            --------------------------------------------
+
+                              0 - columns: [d AS a, d AS b, sym, first, avg, d AS e, last, max, d AS c, d]
+                              1 - keys: [timestamp_floor_utc('1m', ts1, null, '00:00', null) AS d, sym]
+                                  values: [first(val), avg(val), last(val), max(val)]
+
+                            Note
+                              - output ordered by d
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Async Stream Group By workers: 1
@@ -15517,6 +16249,29 @@ public class SampleByTest extends AbstractCairoTest {
             formatter.setTimeZone(TimeZone.getTimeZone("UTC"));
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation         | Table  | Workers |
+                            ---------------------------------------------
+                            |  0 | Fill              |        |       1 |
+                            |  1 | └─Sample By       |        |       1 |
+                            |* 2 |   └─Interval Scan | trades |       1 |
+                            ---------------------------------------------
+
+                              0 - stride: 1m
+                                  fill: [NULL]
+                                  range: [date_trunc('day', now()), +inf)
+                              1 - stride: 1m
+                                  keys: [timestamp]
+                                  values: [count()]
+                                  align: calendar
+                                  offset: '00:00'
+                                  range: [date_trunc('day', now()), +inf)
+                              2 - intervals: timestamp >= date_trunc('day', now())
+
+                            Note
+                              - output ordered by timestamp
+                            """)
                     .assertsPlan("Sample By Fill\n" +
                             "  range: (timestamp_floor('day',now()),null)\n" +
                             "  stride: '1m'\n" +
@@ -15877,6 +16632,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .inferRandomAccess()
                     .sizeMayVary()
                     .withPlanContaining("Sample By Fill\n")
+                    .withBatchPlanContaining("Fill", "Stream Group By")
                     .returns(expected);
             assertSampleByCursorFrom(
                     "SELECT ts, count() c, sum(v) s FROM (SELECT ts, v FROM t WHERE v > 0) SAMPLE BY 2h"
@@ -16653,6 +17409,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .noRandomAccess()
                     .withPlanContaining("Sample By\n", "fill: null\n")
+                    .withBatchPlanContaining("Limit", "limit: 9, 12", "Fill", "fill: [NULL", "Sample By")
                     .returns("""
                             ts\tc\ts
                             2021-03-14T06:40:00.000000Z\t3\t7.0
@@ -16684,6 +17441,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .noRandomAccess()
                     .withPlanContaining("Sample By\n")
+                    .withBatchPlanContaining("Sample By")
                     .returns(noFillRows);
 
             execute("CREATE TABLE ny_no_fill AS (" + select + newYork + ") TIMESTAMP(ts)");
@@ -16791,6 +17549,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .inferRandomAccess()
                     .sizeMayVary()
                     .withPlanNotContaining("Sample By\n")
+                    .withBatchPlanContaining("Stream Group By").withBatchPlanNotContaining("Sample By")
                     .returns(expected);
             assertQuery(groupBy + " FILL(NULL)" + zone)
                     .noLeakCheck()
@@ -16798,6 +17557,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .inferRandomAccess()
                     .sizeMayVary()
                     .withPlanNotContaining("Sample By\n")
+                    .withBatchPlanContaining("Fill", "Stream Group By").withBatchPlanNotContaining("Sample By")
                     .returns(expectedNull);
             assertQuery(groupBy + " FILL(PREV)" + zone)
                     .noLeakCheck()
@@ -16805,6 +17565,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .inferRandomAccess()
                     .sizeMayVary()
                     .withPlanNotContaining("Sample By\n")
+                    .withBatchPlanContaining("Fill", "Stream Group By").withBatchPlanNotContaining("Sample By")
                     .returns(expectedPrev);
             assertQuery(groupBy + " FILL(0, 0)" + zone)
                     .noLeakCheck()
@@ -16812,6 +17573,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .inferRandomAccess()
                     .sizeMayVary()
                     .withPlanNotContaining("Sample By\n")
+                    .withBatchPlanContaining("Fill", "Stream Group By").withBatchPlanNotContaining("Sample By")
                     .returns(expectedValue);
             setCurrentMicros(MicrosTimestampDriver.floor("2024-01-15"));
             try {
@@ -16906,6 +17668,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .inferRandomAccess()
                     .sizeMayVary()
                     .withPlanContaining("Sample By Fill\n")
+                    .withBatchPlanContaining("Fill", "Stream Group By")
                     .returns(expectedTo);
             assertQuery("SELECT ts, sum(v) s, count() n FROM be_sp SAMPLE BY 30m FROM '2021-03-28T02:30:00' FILL(NULL)" + zone)
                     .noLeakCheck()
@@ -16913,6 +17676,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .inferRandomAccess()
                     .sizeMayVary()
                     .withPlanContaining("Sample By Fill\n")
+                    .withBatchPlanContaining("Fill", "Stream Group By")
                     .returns(expectedNoTo);
             setCurrentMicros(MicrosTimestampDriver.floor("2021-03-29"));
             try {
@@ -17430,6 +18194,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .inferRandomAccess()
                     .sizeMayVary()
                     .withPlanNotContaining("Sample By\n")
+                    .withBatchPlanContaining("Fill", "Stream Group By").withBatchPlanNotContaining("Sample By")
                     .returns(expectedNull);
             assertQuery(groupBy + " FILL(0, 0)" + zone)
                     .noLeakCheck()
@@ -17437,6 +18202,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .inferRandomAccess()
                     .sizeMayVary()
                     .withPlanNotContaining("Sample By\n")
+                    .withBatchPlanContaining("Fill", "Stream Group By").withBatchPlanNotContaining("Sample By")
                     .returns(expectedValue);
             setCurrentMicros(MicrosTimestampDriver.floor("2024-01-15"));
             try {
@@ -17466,6 +18232,7 @@ public class SampleByTest extends AbstractCairoTest {
                         .inferRandomAccess()
                         .sizeMayVary()
                         .withPlanNotContaining("Sample By\n")
+                        .withBatchPlanContaining("Stream Group By").withBatchPlanNotContaining("Sample By")
                         .returns(expectedKolkata);
                 assertSampleByCursorFrom(
                         "SELECT ts, count() c, sum(v) s FROM (SELECT ts, v FROM t WHERE v > 0)" + kolkata
@@ -17846,6 +18613,7 @@ public class SampleByTest extends AbstractCairoTest {
             bindVariableService.setTimestamp(0, to);
             assertQuery(sql)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Limit", "limit: 100", "Fill", "fill: [NULL", "Sample By")
                     .assertsPlanContaining("Sample By\n", "fill: null\n");
 
             final ObjList<BindVarTuple> cases = new ObjList<>();
@@ -18358,6 +19126,27 @@ public class SampleByTest extends AbstractCairoTest {
 
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Fill              |       |       1 |
+                            |  1 | └─Sample By       |       |       1 |
+                            |* 2 |   └─Interval Scan | tab   |       1 |
+                            --------------------------------------------
+
+                              0 - stride: 30m
+                                  fill: [PREV]
+                              1 - stride: 30m
+                                  keys: [ts, s]
+                                  values: [first(v)]
+                                  align: first observation
+                              2 - intervals: ts in [2022-12-01T00:00:00.000001Z, +inf)
+                                  filter: s = 'B'
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Sample By Fill
                               stride: '30m'
@@ -18635,6 +19424,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .timestamp("ts")
                     .withPlanContaining("Sample By\n", "fill: linear\n")
+                    .withBatchPlanContaining("Fill", "fill: [LINEAR]", "Sample By", "align: first observation")
                     .expectSize()
                     .returns("""
                             ts\ts
@@ -20057,6 +20847,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .expectSize()
                     .withPlanContaining("fill: linear")
+                    .withBatchPlanContaining("Fill", "fill: [LINEAR]", "Sample By")
                     .returns("""
                             ts\tsym\ti\ts\td
                             2024-01-01T00:00:00.000000Z\tA\t10\t10\t10.0
@@ -20089,6 +20880,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .expectSize()
                     .withPlanContaining("fill: linear")
+                    .withBatchPlanContaining("Fill", "fill: [LINEAR]", "Sample By")
                     .returns("""
                             ts\ti\ts\td
                             2024-01-01T00:00:00.000000Z\t10\t10\t10.0
@@ -20105,6 +20897,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .noRandomAccess()
                     .withPlanContaining("fill: value")
+                    .withBatchPlanContaining("Fill", "fill: [LINEAR, LINEAR, LINEAR, LINEAR, NULL]", "Sample By")
                     .returns("""
                             ts\ti\ts\td\tc\tn
                             2023-12-31T00:00:00.000000Z\tnull\tnull\tnull\t\tnull
@@ -22378,6 +23171,22 @@ public class SampleByTest extends AbstractCairoTest {
 
             assertQuery("select last(n) s from x sample by 30m fill(null)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------
+                            | Id | Operation           | Table | Workers |
+                            ----------------------------------------------
+                            |  0 | Projection          |       |       1 |
+                            |  1 | └─Fill              |       |       1 |
+                            |  2 |   └─Stream Group By |       |       1 |
+                            |  3 |     └─Table Scan    | x     |       1 |
+                            ----------------------------------------------
+
+                              0 - columns: [s]
+                              1 - stride: 30m
+                                  fill: [NULL]
+                              2 - keys: [timestamp_floor_utc('30m', k, null, '00:00', null) AS k]
+                                  values: [last(n) AS s]
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Sample By Fill
@@ -24635,6 +25444,7 @@ public class SampleByTest extends AbstractCairoTest {
                 .timestamp("ts")
                 .noRandomAccess()
                 .withPlanContaining("Sample By Fill\n", "fill: prev\n", "Sample By\n")
+                .withBatchPlanContaining("Fill", "fill: [PREV", "Sample By")
                 .returns("""
                         ts\tc\tsp\tfq\tll\tcd
                         2021-10-30T19:45:00.000000Z\tnull\tnull\tnull\tnull\tnull
@@ -24684,6 +25494,7 @@ public class SampleByTest extends AbstractCairoTest {
                 .ddl(FILL_PREV_FROM_DDL, FILL_PREV_FROM_INSERT)
                 .noRandomAccess()
                 .withPlanContaining("Sample By\n")
+                .withBatchPlanContaining("Cross Join", "Fill", "Sample By")
                 .returns("""
                         x\tts\tpd\tpdp\tpl\tplp\tc
                         1\t2021-10-30T19:45:00.000000Z\tnull\tnull\tnull\tnull\tnull
@@ -24718,6 +25529,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .noRandomAccess()
                     .withPlanContaining("Sample By\n", "fill: value\n")
+                    .withBatchPlanContaining("Fill", "fill: [PREV, PREV, LINEAR, NULL, 0]", "Sample By")
                     .returns("""
                             ts\tfv\tll\tmv\tc\tsl
                             2021-01-01T00:00:00.000000Z\tnull\tnull\tnull\tnull\t0
@@ -24747,6 +25559,7 @@ public class SampleByTest extends AbstractCairoTest {
                 .timestamp("ts")
                 .noRandomAccess()
                 .withPlanContaining("Sample By Fill\n", "fill: prev\n", "Sample By\n")
+                .withBatchPlanContaining("Fill", "fill: [PREV", "Sample By")
                 .returns("""
                         ts\tls\tc
                         2021-10-30T19:45:00.000000Z\t\tnull
@@ -24870,6 +25683,7 @@ public class SampleByTest extends AbstractCairoTest {
                 .timestamp("ts")
                 .noRandomAccess()
                 .withPlanContaining("Sample By Fill\n", "fill: prev\n", "Sample By\n")
+                .withBatchPlanContaining("Fill", "fill: [PREV", "Sample By")
                 .returns("""
                         ts\ts
                         2024-01-01T05:00:00.000000Z\t1.0
@@ -25781,23 +26595,46 @@ public class SampleByTest extends AbstractCairoTest {
         Rnd rnd = TestUtils.generateRandom(LOG);
         setProperty(PropertyKey.DEBUG_CAIRO_COPIER_TYPE, rnd.nextInt(4));
 
-        assertQuery("select b, sum(a), count(), min(a), max(a), avg(a), k from x sample by 30m fill(20.56, null, prev, prev, prev)")
-                .ddl("create table x as " +
-                        "(" +
-                        "select" +
-                        " rnd_double(0)*100 a," +
-                        " rnd_symbol('ABC', 'XYZ') b," +
-                        " timestamp_sequence(172800000000, 3600000000) k" +
-                        " from" +
-                        " long_sequence(5)" +
-                        " union " +
-                        "select" +
-                        " rnd_double(0)*100 a," +
-                        " rnd_symbol('ABC', 'XYZ') b," +
-                        " timestamp_sequence(212400000000, 600000000) k" +
-                        " from" +
-                        " long_sequence(10)" +
-                        ") timestamp(k) partition by NONE")
+        final String ddl = "create table x as " +
+                "(" +
+                "select" +
+                " rnd_double(0)*100 a," +
+                " rnd_symbol('ABC', 'XYZ') b," +
+                " timestamp_sequence(172800000000, 3600000000) k" +
+                " from" +
+                " long_sequence(5)" +
+                " union " +
+                "select" +
+                " rnd_double(0)*100 a," +
+                " rnd_symbol('ABC', 'XYZ') b," +
+                " timestamp_sequence(212400000000, 600000000) k" +
+                " from" +
+                " long_sequence(10)" +
+                ") timestamp(k) partition by NONE";
+        final String sql = "select b, sum(a), count(), min(a), max(a), avg(a), k from x sample by 30m fill(20.56, null, prev, prev, prev)";
+        if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+            // BATCH UNION evaluates stateful timestamp_sequence/rnd_double once per row (unlike LEGACY UNION's double evaluation),
+            // producing 26 30m buckets (00:00..12:30) in x; compare BATCH's SAMPLE BY FILL against LEGACY over the same table x.
+            assertMemoryLeak(() -> {
+                execute(ddl);
+                final StringSink expected = new StringSink();
+                final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                try {
+                    printSql(sql, expected);
+                } finally {
+                    sqlExecutionContext.setQueryEngine(previousEngine);
+                }
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .timestamp("k")
+                        .noRandomAccess()
+                        .returns(expected.toString());
+            });
+            return;
+        }
+        assertQuery(sql)
+                .ddl(ddl)
                 .timestamp("k")
                 .noRandomAccess()
                 .returns("""
@@ -25931,23 +26768,46 @@ public class SampleByTest extends AbstractCairoTest {
         Rnd rnd = TestUtils.generateRandom(LOG);
         setProperty(PropertyKey.DEBUG_CAIRO_COPIER_TYPE, rnd.nextInt(4));
 
-        assertQuery("select sum(a), count(), min(a), max(a), avg(a), k from x sample by 30m fill(20.56, null, prev, prev, linear)")
-                .ddl("create table x as " +
-                        "(" +
-                        "select" +
-                        " rnd_double(0)*100 a," +
-                        " rnd_symbol(5,4,4,1) b," +
-                        " timestamp_sequence(172800000000, 3600000000) k" +
-                        " from" +
-                        " long_sequence(5)" +
-                        " union " +
-                        "select" +
-                        " rnd_double(0)*100 a," +
-                        " rnd_symbol(5,4,4,1) b," +
-                        " timestamp_sequence(212400000000, 600000000) k" +
-                        " from" +
-                        " long_sequence(10)" +
-                        ") timestamp(k) partition by NONE")
+        final String ddl = "create table x as " +
+                "(" +
+                "select" +
+                " rnd_double(0)*100 a," +
+                " rnd_symbol(5,4,4,1) b," +
+                " timestamp_sequence(172800000000, 3600000000) k" +
+                " from" +
+                " long_sequence(5)" +
+                " union " +
+                "select" +
+                " rnd_double(0)*100 a," +
+                " rnd_symbol(5,4,4,1) b," +
+                " timestamp_sequence(212400000000, 600000000) k" +
+                " from" +
+                " long_sequence(10)" +
+                ") timestamp(k) partition by NONE";
+        final String sql = "select sum(a), count(), min(a), max(a), avg(a), k from x sample by 30m fill(20.56, null, prev, prev, linear)";
+        if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+            // BATCH UNION evaluates stateful timestamp_sequence/rnd_double once per row (unlike LEGACY UNION's double evaluation),
+            // producing 26 30m buckets (00:00..12:30) in x; compare BATCH's SAMPLE BY FILL against LEGACY over the same table x.
+            assertMemoryLeak(() -> {
+                execute(ddl);
+                final StringSink expected = new StringSink();
+                final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                try {
+                    printSql(sql, expected);
+                } finally {
+                    sqlExecutionContext.setQueryEngine(previousEngine);
+                }
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .timestamp("k")
+                        .noRandomAccess()
+                        .returns(expected.toString());
+            });
+            return;
+        }
+        assertQuery(sql)
+                .ddl(ddl)
                 .timestamp("k")
                 .noRandomAccess()
                 .returns("""
@@ -26639,6 +27499,25 @@ public class SampleByTest extends AbstractCairoTest {
             execute(ddl);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------
+                            | Id | Operation           | Table | Workers |
+                            ----------------------------------------------
+                            |  0 | Projection          |       |       1 |
+                            |  1 | └─Fill              |       |       1 |
+                            |  2 |   └─Stream Group By |       |       1 |
+                            |  3 |     └─Table Scan    | x     |       1 |
+                            ----------------------------------------------
+
+                              0 - columns: [sum, k]
+                              1 - stride: 30m
+                                  fill: [20.56]
+                              2 - keys: [timestamp_floor_utc('30m', k, null, '00:00', 'Europe/Berlin') AS k]
+                                  values: [sum(a)]
+
+                            Note
+                              - output ordered by k
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Sample By Fill
@@ -26758,6 +27637,29 @@ public class SampleByTest extends AbstractCairoTest {
             execute(ddl);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation            | Table | Workers |
+                            -----------------------------------------------
+                            |  0 | Projection           |       |       1 |
+                            |  1 | └─Projection         |       |       1 |
+                            |  2 |   └─Fill             |       |       1 |
+                            |  3 |     └─Sort           |       |       1 |
+                            |  4 |       └─Group By     |       |       1 |
+                            |  5 |         └─Table Scan | x     |       1 |
+                            -----------------------------------------------
+
+                              0 - columns: [s, k, to_timezone(k, 'Europe/Riga') AS kz]
+                              1 - columns: [s, k]
+                              2 - stride: 30m
+                                  fill: [9999]
+                              3 - keys: [k]
+                              4 - keys: [timestamp_floor_utc('30m', k, null, '00:40', 'Europe/Riga') AS k]
+                                  values: [count() AS s]
+
+                            Note
+                              - output ordered by k
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [s,k,to_timezone(k)]
@@ -26797,6 +27699,29 @@ public class SampleByTest extends AbstractCairoTest {
             execute(ddl);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation            | Table | Workers |
+                            -----------------------------------------------
+                            |  0 | Projection           |       |       1 |
+                            |  1 | └─Projection         |       |       1 |
+                            |  2 |   └─Fill             |       |       1 |
+                            |  3 |     └─Sort           |       |       1 |
+                            |  4 |       └─Group By     |       |       1 |
+                            |  5 |         └─Table Scan | x     |       1 |
+                            -----------------------------------------------
+
+                              0 - columns: [s, k, to_timezone(k, 'Asia/Kathmandu') AS kz]
+                              1 - columns: [s, k]
+                              2 - stride: 30m
+                                  fill: [9999]
+                              3 - keys: [k]
+                              4 - keys: [timestamp_floor_utc('30m', k, null, '00:40', 'Asia/Kathmandu') AS k]
+                                  values: [count() AS s]
+
+                            Note
+                              - output ordered by k
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [s,k,to_timezone(k)]
@@ -26985,6 +27910,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .inferRandomAccess()
                     .sizeMayVary()
                     .withPlanContaining("Sample By Fill\n")
+                    .withBatchPlanContaining("Fill", "Stream Group By")
                     .returns(expected);
             // the sub-query keeps the statement on the SAMPLE BY cursor
             final String cursorSql = select + "(SELECT * FROM t WHERE v > 0)" + sampleBy;
@@ -26993,6 +27919,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Sample By Fill\n", "Sample By\n")
+                    .withBatchPlanContaining("Cross Join", "Fill", "Sample By")
                     .returns("""
                             x\tts\tsv\tlv\tml\tls\tlvc\tpv\tmnl\tc
                             1\t2020-12-31T22:00:00.000000Z\tnull\tnull\tnull\t\t\tnull\t7\tnull
@@ -27229,9 +28156,9 @@ public class SampleByTest extends AbstractCairoTest {
                         .returns(shape[2].replace("{s}", "-32768").replace("{b}", "-128"));
             }
             // the shapes reach the paths they are meant to
-            assertQuery(shapes[0][0] + "1, 1" + shapes[0][1]).noLeakCheck().assertsPlanContaining("Sample By Fill\n");
+            assertQuery(shapes[0][0] + "1, 1" + shapes[0][1]).noLeakCheck().withBatchPlanContaining("Fill", "fill: [1, 1]", "Stream Group By").assertsPlanContaining("Sample By Fill\n");
             for (int i = 1; i < shapes.length; i++) {
-                assertQuery(shapes[i][0] + "1, 1" + shapes[i][1]).noLeakCheck().assertsPlanContaining("Sample By\n");
+                assertQuery(shapes[i][0] + "1, 1" + shapes[i][1]).noLeakCheck().withBatchPlanContaining("Fill", "Sample By").assertsPlanContaining("Sample By\n");
             }
         });
     }
@@ -27656,6 +28583,22 @@ public class SampleByTest extends AbstractCairoTest {
             execute("INSERT INTO t_fv_no_fill VALUES (10::SHORT, '2024-01-01T00:00:00.000000Z'), (20::SHORT, '2024-01-01T03:00:00.000000Z')");
             assertQuery("SELECT sum(c - 1000) AS s, ts FROM t_fv_no_fill SAMPLE BY 1h ALIGN TO CALENDAR")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------------
+                            | Id | Operation         | Table        | Workers |
+                            ---------------------------------------------------
+                            |  0 | Projection        |              |       1 |
+                            |  1 | └─Stream Group By |              |       1 |
+                            |  2 |   └─Table Scan    | t_fv_no_fill |       1 |
+                            ---------------------------------------------------
+
+                              0 - columns: [sum - COUNT * 1000 AS s, ts]
+                              1 - keys: [timestamp_floor_utc('1h', ts, null, '00:00', null) AS ts]
+                                  values: [sum(c), count() AS COUNT]
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [sum-COUNT*1000,ts]
@@ -28321,6 +29264,50 @@ public class SampleByTest extends AbstractCairoTest {
         return planFill == null || (planFill.startsWith("fill: ") && !"fill: none\n".equals(planFill));
     }
 
+    private static String keyedSampleByReuseBatchPlan(String fill, String planFill) {
+        if (planFill == null) {
+            return """
+                    ------------------------------------------
+                    | Id | Operation      | Table  | Workers |
+                    ------------------------------------------
+                    |  0 | Sample By      |        |       1 |
+                    |  1 | └─Projection   |        |       1 |
+                    |  2 |   └─Table Scan | trades |       1 |
+                    ------------------------------------------
+
+                      0 - stride: 1h
+                          keys: [sym]
+                          values: [sum(price)]
+                          align: calendar
+                          offset: '00:00'
+                      1 - columns: [sym, price, ts AS ]
+                    """;
+        }
+        final String fillValue = fill.contains("FILL(42)") ? "42" : planFill.toUpperCase();
+        final String alignLines = fill.contains("FIRST OBSERVATION")
+                ? "      align: first observation\n"
+                : "      align: calendar\n      offset: '00:00'\n";
+        return """
+                ----------------------------------------------
+                | Id | Operation          | Table  | Workers |
+                ----------------------------------------------
+                |  0 | Projection         |        |       1 |
+                |  1 | └─Fill             |        |       1 |
+                |  2 |   └─Sample By      |        |       1 |
+                |  3 |     └─Projection   |        |       1 |
+                |  4 |       └─Table Scan | trades |       1 |
+                ----------------------------------------------
+
+                  0 - columns: [sym, sum]
+                  1 - stride: 1h
+                      fill: [%s]
+                  2 - stride: 1h
+                      keys: [sym, ]
+                      values: [sum(price)]
+                %s  3 - columns: [sym, price, ts AS ]
+                """.formatted(fillValue, alignLines);
+    }
+
     private static String keyedSampleByReusePlan(String planFill) {
         if (planFill == null) {
             return """
@@ -28460,6 +29447,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlan(keyedSampleByReusePlan(planFill))
+                    .withBatchPlan(keyedSampleByReuseBatchPlan(fill, planFill))
                     .returns(expected);
             // LIMIT stops reading in the middle of the first bucket, so the repeated passes
             // of the assertion rewind a partially read cursor.
@@ -28488,7 +29476,9 @@ public class SampleByTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createKeyedSampleByReuseTable(keyType, timestampType);
             final String sql = keyedSampleByReuseSql(fill);
-            assertQuery(sql).noLeakCheck().assertsPlan(keyedSampleByReusePlan(planFill));
+            assertQuery(sql).noLeakCheck()
+                    .withBatchPlan(keyedSampleByReuseBatchPlan(fill, planFill))
+                    .assertsPlan(keyedSampleByReusePlan(planFill));
             try (RecordCursorFactory factory = select(sql)) {
                 // read two of the three keys of the first bucket, then close the cursor
                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
@@ -28515,12 +29505,25 @@ public class SampleByTest extends AbstractCairoTest {
         assertSampleByCursorFrom(sql + " LIMIT 100", planFill, expected);
     }
 
+    // As assertSampleByCursorFrom(), for a statement that shows how the cursor rewinds the arguments of its aggregates.
+    private void assertSampleByCursorRewinds(String sql, String planFill, String expected) throws Exception {
+        if (!isBatchEngine()) {
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .withPlanContaining(isSampleByNodeOnly(planFill) ? new String[]{"Sample By\n"} : new String[]{"Sample By\n", planFill})
+                    .returns(expected);
+        }
+    }
+
     private void assertSampleByCursorFrom(String sql, String planFill, String expected) throws Exception {
         assertQuery(sql)
                 .noLeakCheck()
                 .timestamp("ts")
                 .noRandomAccess()
                 .withPlanContaining(isSampleByNodeOnly(planFill) ? new String[]{"Sample By\n"} : new String[]{"Sample By\n", planFill})
+                .withBatchPlanContaining("fill: linear\n".equals(planFill) ? new String[]{"Sample By", "fill: [LINEAR]"} : new String[]{"Sample By"})
                 .returns(expected);
     }
 
@@ -28532,6 +29535,7 @@ public class SampleByTest extends AbstractCairoTest {
                 .timestamp("ts")
                 .noRandomAccess()
                 .withPlanContaining("Sample By\n")
+                .withBatchPlanContaining("Limit", "Sample By")
                 .returns(firstRows);
         assertQuery(sql + " LIMIT -3")
                 .noLeakCheck()
@@ -28539,6 +29543,7 @@ public class SampleByTest extends AbstractCairoTest {
                 .noRandomAccess()
                 .expectSize()
                 .withPlanContaining("Sample By\n")
+                .withBatchPlanContaining("Limit", "Sample By")
                 .returns(lastRows);
     }
 
@@ -28552,6 +29557,8 @@ public class SampleByTest extends AbstractCairoTest {
                 .inferRandomAccess()
                 .sizeMayVary()
                 .withPlanNotContaining("Sample By\n")
+                .withBatchPlanContaining("Group By")
+                .withBatchPlanNotContaining("Sample By")
                 .returns(expected);
         assertSampleByCursorFrom(
                 "SELECT ts, count() c, sum(v) s FROM (SELECT ts, v FROM " + table + " WHERE v > 0)" + sampleBy,
@@ -28569,6 +29576,7 @@ public class SampleByTest extends AbstractCairoTest {
                 .inferRandomAccess()
                 .sizeMayVary()
                 .withPlanContaining("Sample By Fill\n")
+                .withBatchPlanContaining("Fill", "Stream Group By")
                 .returns(expected);
         assertSampleByCursorFrom(select + " FROM (SELECT * FROM t WHERE i > 0)" + sampleBy, "fill: value\n", expected);
     }
@@ -28585,7 +29593,10 @@ public class SampleByTest extends AbstractCairoTest {
                 .timestamp("ts")
                 .inferRandomAccess()
                 .sizeMayVary();
-        (isIndexed ? assertion.withPlanContaining("SampleByFirstLast") : assertion).returns(expected);
+        (isIndexed
+                ? assertion.withPlanContaining("SampleByFirstLast")
+                .withBatchPlanContaining("Sample By", "values: [first(v), last(v)]", sampleBy.contains("$1") ? "Index Scan" : "Frame Scan")
+                : assertion).returns(expected);
     }
 
     private void assertSampleByFlavours(String expected, String sql) throws Exception {
@@ -28653,6 +29664,7 @@ public class SampleByTest extends AbstractCairoTest {
                 .inferRandomAccess()
                 .sizeMayVary()
                 .withPlanContaining(groupByPlan)
+                .withBatchPlanContaining(batchSampleByPlanFragment(groupByPlan))
                 .returns(expectedGroupBy);
         assertQuery(select + " FROM (SELECT * FROM t WHERE v > 0)" + sampleBy + " LIMIT 100")
                 .noLeakCheck()
@@ -28660,7 +29672,17 @@ public class SampleByTest extends AbstractCairoTest {
                 .inferRandomAccess()
                 .sizeMayVary()
                 .withPlanContaining("Sample By\n")
+                .withBatchPlanContaining("Limit", "Sample By")
                 .returns(expectedCursor);
+    }
+
+    private static String batchSampleByPlanFragment(String legacyFragment) {
+        return switch (legacyFragment) {
+            case "Sample By\n" -> "Sample By";
+            case "Sample By Fill\n" -> "Fill";
+            case "fill: linear\n" -> "fill: [LINEAR]";
+            default -> legacyFragment;
+        };
     }
 
     // Asserts a statement without FILL on the SAMPLE BY cursor path over table nb, sorted so that the rows with a NULL
@@ -28686,12 +29708,14 @@ public class SampleByTest extends AbstractCairoTest {
                 .timestamp(select.startsWith("SELECT ts") ? "ts" : null)
                 .noRandomAccess()
                 .withPlanContaining("Sample By\n")
+                .withBatchPlanContaining("Sample By")
                 .returns(expected);
 
         if (!sampleBy.contains("FIRST OBSERVATION")) {
             final String groupByStatement = "SELECT * FROM (" + select + " FROM nb TIMESTAMP(ts) SAMPLE BY " + sampleBy + ") ORDER BY " + orderBy;
             assertQuery(groupByStatement)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Group By", "timestamp_floor_utc(")
                     .assertsPlanContaining("keyFunctions: [timestamp_floor_utc(");
             printSql(groupByStatement);
             final String expectedOrdered = sink.toString();
@@ -28706,6 +29730,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .timestamp(select.startsWith("SELECT ts") ? "ts" : null)
                     .supportsRandomAccess(!"ts".equals(orderBy))
                     .withPlanContaining("Sample By\n")
+                    .withBatchPlanContaining("Sample By")
                     .returns(expectedOrdered);
         }
     }
@@ -28725,6 +29750,7 @@ public class SampleByTest extends AbstractCairoTest {
     private void assertSampleByNullBucketFault(String sql, String expected) throws Exception {
         assertQuery(sql)
                 .noLeakCheck()
+                .withBatchPlanContaining("Sample By")
                 .assertsPlanContaining("Sample By\n");
         try (RecordCursorFactory factory = select(sql)) {
             TestFaultFunctionFactory.armToFailAfter(1);
@@ -28752,6 +29778,7 @@ public class SampleByTest extends AbstractCairoTest {
     private void assertSampleByNullBucketPartialRead(String sql, String expected) throws Exception {
         assertQuery(sql)
                 .noLeakCheck()
+                .withBatchPlanContaining("Sample By")
                 .assertsPlanContaining("Sample By\n");
         // expected holds the header and the rows, a line each
         final int rowCount = expected.split("\n").length - 1;
@@ -28796,6 +29823,7 @@ public class SampleByTest extends AbstractCairoTest {
         bindVariableService.setStr(0, "none");
         assertQuery(sql)
                 .noLeakCheck()
+                .withBatchPlanContaining("Sample By")
                 .assertsPlanContaining("Sample By\n", planFragment);
 
         final ObjList<BindVarTuple> cases = new ObjList<>();
@@ -28865,6 +29893,7 @@ public class SampleByTest extends AbstractCairoTest {
         final String limited = sql + " LIMIT 10";
         assertQuery(limited)
                 .noLeakCheck()
+                .withBatchPlanContaining(batchSampleByPlanFragment(planFragment))
                 .assertsPlanContaining(planFragment);
         assertQuery(limited)
                 .noLeakCheck()
@@ -28884,6 +29913,7 @@ public class SampleByTest extends AbstractCairoTest {
         bindVariableService.setStr(0, "b");
         assertQuery(sql)
                 .noLeakCheck()
+                .withBatchPlanContaining(batchSampleByPlanFragment(planFragment))
                 .assertsPlanContaining(planFragment);
 
         final String error = "SAMPLE BY designated timestamp cannot be NULL";
@@ -28935,6 +29965,7 @@ public class SampleByTest extends AbstractCairoTest {
                 .inferRandomAccess()
                 .sizeMayVary()
                 .withPlanContaining("Sample By Fill\n")
+                .withBatchPlanContaining("Fill", "Stream Group By")
                 .returns(expected);
         assertSampleByCursorFrom(
                 sampleBy + " FROM CASE WHEN now() > '1971-01-01' THEN '" + from + "'::timestamp END" + toOverNow(to) + fill,
@@ -28960,6 +29991,7 @@ public class SampleByTest extends AbstractCairoTest {
                 .inferRandomAccess()
                 .sizeMayVary()
                 .withPlanContaining("Sample By Fill\n")
+                .withBatchPlanContaining("Fill", "Stream Group By")
                 .returns(expected);
         assertSampleByCursorFrom(
                 "SELECT ts, count() c, sum(v) s FROM (SELECT ts, v FROM " + table + " WHERE v > 0)" + sampleByFrom + toOverNow(to) + fill,
@@ -28984,6 +30016,7 @@ public class SampleByTest extends AbstractCairoTest {
                 .inferRandomAccess()
                 .sizeMayVary()
                 .withPlanContaining("Sample By Fill\n")
+                .withBatchPlanContaining("Fill", "Group By")
                 .returns(expected);
         assertSampleByCursorFrom(
                 declare + "SELECT ts, count() c, sum(v) s FROM (SELECT ts, v FROM " + table + " WHERE v > 0)" + sampleBy + " LIMIT 100",
@@ -28997,6 +30030,7 @@ public class SampleByTest extends AbstractCairoTest {
         bindVariableService.setStr(0, "+02:00");
         assertQuery(sql)
                 .noLeakCheck()
+                .withBatchPlanContaining("Limit", "Sample By")
                 .assertsPlanContaining("Sample By\n");
 
         final ObjList<BindVarTuple> cases = new ObjList<>();
@@ -29430,8 +30464,197 @@ public class SampleByTest extends AbstractCairoTest {
     }
 
     private static RecordCursorFactory unwrapBaseFactory(String tableName) throws Exception {
-        final RecordCursorFactory factory = select("SELECT * FROM " + tableName);
-        return factory instanceof QueryProgress ? ((QueryProgress) factory).getBaseFactory() : factory;
+        // White-box LEGACY SampleBy*RecordCursorFactory tests require a LEGACY PageFrameCursor-capable base factory.
+        final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+        try {
+            final RecordCursorFactory factory = select("SELECT * FROM " + tableName);
+            return factory instanceof QueryProgress ? ((QueryProgress) factory).getBaseFactory() : factory;
+        } finally {
+            sqlExecutionContext.setQueryEngine(previousEngine);
+        }
+    }
+
+    private static String sampleByPushdownBatchPlan(String fill, String align, boolean hasDesignatedTimestamp) {
+        final boolean isFirstObs = "align to first observation".equals(align);
+        final boolean isFilled = fill.equals("null") || fill.equals("prev");
+        final boolean isLinear = "linear".equals(fill);
+        final boolean isNoneFill = fill.isEmpty() || "none".equals(fill);
+        if (isNoneFill && !isFirstObs) {
+            if (hasDesignatedTimestamp) {
+                return """
+                        ------------------------------------------
+                        | Id | Operation       | Table | Workers |
+                        ------------------------------------------
+                        |  0 | Stream Group By |       |       1 |
+                        |* 1 | └─Interval Scan | #TABLE#     |       1 |
+                        ------------------------------------------
+
+                          0 - keys: [timestamp_floor_utc('1m', ts, null, '00:00', null) AS tstmp, sym]
+                              values: [first(val), avg(val), last(val), max(val)]
+                          1 - intervals: ts in [2022-12-01, +inf)
+                              filter: sym = 'B' AND length(sym) * timestamp_floor_utc('1m', ts, null, '00:00', null)::LONG > 0
+
+                        Note
+                          - output ordered by tstmp
+                        """;
+            }
+            return """
+                    ------------------------------------------
+                    | Id | Operation       | Table | Workers |
+                    ------------------------------------------
+                    |  0 | Stream Group By |       |       1 |
+                    |  1 | └─Sort          |       |       1 |
+                    |* 2 |   └─Table Scan  | #TABLE#     |       1 |
+                    ------------------------------------------
+
+                      0 - keys: [timestamp_floor_utc('1m', ts, null, '00:00', null) AS tstmp, sym]
+                          values: [first(val), avg(val), last(val), max(val)]
+                      1 - keys: [ts]
+                      2 - filter: timestamp_floor_utc('1m', ts, null, '00:00', null) >= '2022-12-01T00:00:00.000000Z'::TIMESTAMP AND sym = 'B' AND length(sym) * timestamp_floor_utc('1m', ts, null, '00:00', null)::LONG > 0
+
+                    Note
+                      - output ordered by tstmp
+                    """;
+        }
+        if (isFilled && !isFirstObs) {
+            final String fillUpper = fill.toUpperCase();
+            final String fillList = fillUpper + ", " + fillUpper + ", " + fillUpper + ", " + fillUpper;
+            if (hasDesignatedTimestamp) {
+                return """
+                        ----------------------------------------------
+                        | Id | Operation           | Table | Workers |
+                        ----------------------------------------------
+                        |* 0 | Filter              |       |       1 |
+                        |  1 | └─Fill              |       |       1 |
+                        |  2 |   └─Stream Group By |       |       1 |
+                        |* 3 |     └─Table Scan    | #TABLE#     |       1 |
+                        ----------------------------------------------
+
+                          0 - filter: tstmp >= '2022-12-01T00:00:00.000000Z'::TIMESTAMP AND length(sym) * tstmp::LONG > 0
+                          1 - stride: 1m
+                              fill: [%s]
+                          2 - keys: [timestamp_floor_utc('1m', ts, null, '00:00', null) AS tstmp, sym]
+                              values: [first(val), avg(val), last(val), max(val)]
+                          3 - filter: sym = 'B'
+
+                        Note
+                          - output ordered by tstmp
+                        """.formatted(fillList);
+            }
+            return """
+                    ----------------------------------------------
+                    | Id | Operation           | Table | Workers |
+                    ----------------------------------------------
+                    |* 0 | Filter              |       |       1 |
+                    |  1 | └─Fill              |       |       1 |
+                    |  2 |   └─Stream Group By |       |       1 |
+                    |  3 |     └─Sort          |       |       1 |
+                    |* 4 |       └─Table Scan  | #TABLE#     |       1 |
+                    ----------------------------------------------
+
+                      0 - filter: tstmp >= '2022-12-01T00:00:00.000000Z'::TIMESTAMP AND length(sym) * tstmp::LONG > 0
+                      1 - stride: 1m
+                          fill: [%s]
+                      2 - keys: [timestamp_floor_utc('1m', ts, null, '00:00', null) AS tstmp, sym]
+                          values: [first(val), avg(val), last(val), max(val)]
+                      3 - keys: [ts]
+                      4 - filter: sym = 'B'
+
+                    Note
+                      - output ordered by tstmp
+                    """.formatted(fillList);
+        }
+        final String alignLines = isFirstObs
+                ? "      align: first observation\n"
+                : "      align: calendar\n      offset: '00:00'\n";
+        if (isNoneFill) {
+            if (hasDesignatedTimestamp) {
+                return """
+                        -----------------------------------------
+                        | Id | Operation      | Table | Workers |
+                        -----------------------------------------
+                        |* 0 | Filter         |       |       1 |
+                        |  1 | └─Sample By    |       |       1 |
+                        |  2 |   └─Table Scan | #TABLE#     |       1 |
+                        -----------------------------------------
+
+                          0 - filter: tstmp >= '2022-12-01T00:00:00.000000Z'::TIMESTAMP AND sym = 'B' AND length(sym) * tstmp::LONG > 0
+                          1 - stride: 1m
+                              keys: [ts AS tstmp, sym]
+                              values: [first(val), avg(val), last(val), max(val)]
+                        %s
+                        Note
+                          - output ordered by tstmp
+                        """.formatted(alignLines);
+            }
+            return """
+                    -------------------------------------------
+                    | Id | Operation        | Table | Workers |
+                    -------------------------------------------
+                    |* 0 | Filter           |       |       1 |
+                    |  1 | └─Sample By      |       |       1 |
+                    |  2 |   └─Sort         |       |       1 |
+                    |  3 |     └─Table Scan | #TABLE#     |       1 |
+                    -------------------------------------------
+
+                      0 - filter: tstmp >= '2022-12-01T00:00:00.000000Z'::TIMESTAMP AND sym = 'B' AND length(sym) * tstmp::LONG > 0
+                      1 - stride: 1m
+                          keys: [ts AS tstmp, sym]
+                          values: [first(val), avg(val), last(val), max(val)]
+                    %s  2 - keys: [ts]
+
+                    Note
+                      - output ordered by tstmp
+                    """.formatted(alignLines);
+        }
+        final String fillSpec;
+        if (isLinear) {
+            fillSpec = "  1 - fill: [LINEAR]\n";
+        } else {
+            final String fillUpper = fill.toUpperCase();
+            fillSpec = "  1 - stride: 1m\n      fill: [" + fillUpper + ", " + fillUpper + ", " + fillUpper + ", " + fillUpper + "]\n";
+        }
+        if (hasDesignatedTimestamp) {
+            return """
+                    -------------------------------------------
+                    | Id | Operation        | Table | Workers |
+                    -------------------------------------------
+                    |* 0 | Filter           |       |       1 |
+                    |  1 | └─Fill           |       |       1 |
+                    |  2 |   └─Sample By    |       |       1 |
+                    |  3 |     └─Table Scan | #TABLE#     |       1 |
+                    -------------------------------------------
+
+                      0 - filter: tstmp >= '2022-12-01T00:00:00.000000Z'::TIMESTAMP AND sym = 'B' AND length(sym) * tstmp::LONG > 0
+                    %s  2 - stride: 1m
+                          keys: [ts AS tstmp, sym]
+                          values: [first(val), avg(val), last(val), max(val)]
+                    %s
+                    Note
+                      - output ordered by tstmp
+                    """.formatted(fillSpec, alignLines);
+        }
+        return """
+                ---------------------------------------------
+                | Id | Operation          | Table | Workers |
+                ---------------------------------------------
+                |* 0 | Filter             |       |       1 |
+                |  1 | └─Fill             |       |       1 |
+                |  2 |   └─Sample By      |       |       1 |
+                |  3 |     └─Sort         |       |       1 |
+                |  4 |       └─Table Scan | #TABLE#     |       1 |
+                ---------------------------------------------
+
+                  0 - filter: tstmp >= '2022-12-01T00:00:00.000000Z'::TIMESTAMP AND sym = 'B' AND length(sym) * tstmp::LONG > 0
+                %s  2 - stride: 1m
+                      keys: [ts AS tstmp, sym]
+                      values: [first(val), avg(val), last(val), max(val)]
+                %s  3 - keys: [ts]
+
+                Note
+                  - output ordered by tstmp
+                """.formatted(fillSpec, alignLines);
     }
 
     private void testSampleByPushdown(String fill, String alignTo) throws Exception {
@@ -29451,6 +30674,7 @@ public class SampleByTest extends AbstractCairoTest {
             String actualPlan = plan.replace("#TABLE#", "x");
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan(sampleByPushdownBatchPlan(fill, alignTo, true).replace("#TABLE#", "x"))
                     .assertsPlan(actualPlan);
         });
     }
@@ -29467,6 +30691,7 @@ public class SampleByTest extends AbstractCairoTest {
             String actualPlan = plan.replace("#TABLE#", "y");
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan(sampleByPushdownBatchPlan(fill, alignTo, false).replace("#TABLE#", "y"))
                     .assertsPlan(actualPlan);
         });
     }

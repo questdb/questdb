@@ -31,11 +31,13 @@
 use crate::kernel::error::KernelResult;
 use crate::kernel::expr::arena::Arena;
 use crate::kernel::expr::ops::text::kernels::compute;
+use crate::kernel::expr::ops::text::units::Short;
 use crate::kernel::expr::ops::text::utf::{
-    decode, encode, narrow, widen, DECODE_SPARE, UTF8_BYTES_PER_UNIT,
+    decode, decode_spelled, encode, encode_spelled, narrow, widen, DECODE_SPARE,
+    UTF8_BYTES_PER_UNIT,
 };
 use crate::kernel::expr::ops::Family;
-use crate::kernel::expr::registry::{Args, Conversion, Cx, Kernel, KernelFn, Op};
+use crate::kernel::expr::registry::{Args, Conversion, Cx, Kernel, KernelFn, Op, Role};
 use crate::kernel::expr::types::{tag, SqlType};
 use crate::kernel::expr::vector::Vector;
 use crate::kernel::expr::view::{Encoding, Utf16, Utf8, View};
@@ -43,14 +45,17 @@ use crate::kernel::expr::view::{Encoding, Utf16, Utf8, View};
 pub(in crate::kernel::expr::ops) const FAMILY: Family = Family::of_conversions(conversion);
 
 fn conversion(source: SqlType, conversion: Conversion) -> Option<Op> {
-    let (name, run): (_, KernelFn) = match (source.tag(), conversion.target.tag()) {
-        (tag::VARCHAR, tag::STRING) => ("VARCHAR_TO_STRING", varchar_to_string),
-        (tag::STRING, tag::VARCHAR) => ("STRING_TO_VARCHAR", string_to_varchar),
-        (tag::CHAR, tag::STRING) => ("CHAR_TO_STRING", char_to_text::<Utf16>),
-        (tag::CHAR, tag::VARCHAR) => ("CHAR_TO_VARCHAR", char_to_text::<Utf8>),
+    let run: KernelFn = match (source.tag(), conversion.target.tag()) {
+        (tag::VARCHAR, tag::STRING) => {
+            let kernel = Kernel::new(varchar_to_string, false);
+            return Some(Op::Kernel(kernel.of_role(Role::Decoding)));
+        }
+        (tag::STRING, tag::VARCHAR) => string_to_varchar,
+        (tag::CHAR, tag::STRING) => char_to_text::<Utf16>,
+        (tag::CHAR, tag::VARCHAR) => char_to_text::<Utf8>,
         _ => return None,
     };
-    Some(Op::Kernel(Kernel::new(name, run, false)))
+    Some(Op::Kernel(Kernel::new(run, false)))
 }
 
 /// A VARCHAR as a STRING: NULL when it is no UTF-8.
@@ -70,6 +75,9 @@ fn varchar_to_string(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult
             // SAFETY: `compute` asks for selected rows, and the operand is a
             // VARCHAR.
             let bytes = unsafe { text.units::<Utf8>() };
+            if let Some(short) = Short::of::<Utf8>(bytes, text.is_ascii()) {
+                return Ok(short.store::<Utf16>(arena)?);
+            }
             let is_ascii = text.is_ascii() || bytes.is_ascii();
             Ok(to_utf16(bytes, is_ascii, arena)?.unwrap_or(View::NULL))
         },
@@ -78,7 +86,7 @@ fn varchar_to_string(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult
 
 /// `bytes` as a STRING, or `None` when they are no UTF-8.
 #[inline(always)]
-pub(in crate::kernel::expr::ops) fn to_utf16(
+pub(in crate::kernel) fn to_utf16(
     bytes: &[u8],
     is_ascii: bool,
     arena: &mut Arena,
@@ -114,6 +122,9 @@ fn string_to_varchar(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult
             }
             // SAFETY: as in `varchar_to_string`, for a STRING.
             let units = unsafe { text.units::<Utf16>() };
+            if let Some(short) = Short::of::<Utf16>(units, text.is_ascii()) {
+                return Ok(short.store::<Utf8>(arena)?);
+            }
             Ok(to_utf8(
                 units,
                 text.is_ascii() || Utf16::is_ascii(units),
@@ -136,6 +147,90 @@ pub(in crate::kernel::expr::ops) fn to_utf8(
         encode(units, arena.reserve(units.len() * UTF8_BYTES_PER_UNIT, 1)?)
     };
     View::text::<Utf8>(arena.commit(size)?, is_ascii)
+}
+
+/// Encodes UTF-16 `view` to UTF-8 as Java's `String.getBytes(StandardCharsets.UTF_8)` does,
+/// replacing each unpaired surrogate with `?`.
+///
+/// # Safety
+/// As for [`View::units`].
+pub(in crate::kernel::expr::ops) unsafe fn to_utf8_replacing(
+    view: View,
+    arena: &mut Arena,
+) -> KernelResult<View> {
+    if view.is_empty() {
+        return Ok(view);
+    }
+    // SAFETY: forwarded to the caller.
+    let units = unsafe { view.units::<Utf16>() };
+    let is_ascii = view.is_ascii() || Utf16::is_ascii(units);
+    if is_ascii {
+        return to_utf8(units, true, arena);
+    }
+    let out = arena.reserve(units.len() * UTF8_BYTES_PER_UNIT, 1)?;
+    let mut len = 0;
+    for decoded in char::decode_utf16(units.iter().map(|&unit| u16::from_le_bytes(unit))) {
+        let ch = decoded.unwrap_or('?');
+        len += ch.encode_utf8(&mut out[len..]).len();
+    }
+    let is_out_ascii = out[..len].is_ascii();
+    View::text::<Utf8>(arena.commit(len)?, is_out_ascii)
+}
+
+/// The text of `view`, which has the other encoding, in the encoding `E`, or `None` for one
+/// that `E` does not spell: a VARCHAR that is no UTF-8, or a STRING that has a surrogate
+/// without its other half.
+///
+/// # Safety
+/// As for [`View::units`].
+pub(in crate::kernel::expr::ops) unsafe fn respelled<E: Encoding>(
+    view: View,
+    arena: &mut Arena,
+) -> KernelResult<Option<View>> {
+    if view.is_empty() {
+        return Ok(Some(view));
+    }
+    if E::TYPE == SqlType::VARCHAR {
+        // SAFETY: forwarded to the caller.
+        let units = unsafe { view.units::<Utf16>() };
+        let mut chars = char::decode_utf16(units.iter().map(|&unit| u16::from_le_bytes(unit)));
+        if chars.any(|char| char.is_err()) {
+            return Ok(None);
+        }
+        return to_utf8(units, Utf16::is_ascii(units), arena).map(Some);
+    }
+    // SAFETY: forwarded to the caller.
+    let bytes = unsafe { view.units::<Utf8>() };
+    to_utf16(bytes, bytes.is_ascii(), arena)
+}
+
+/// The text of `view`, which has the other encoding and is no NULL, in the encoding `E`, as
+/// `Utf8s.equalsUtf16` reads the VARCHAR of the two, malformed or not: the only STRING that
+/// equals a VARCHAR, or `None` where there is none, and one of the VARCHARs that equal a STRING.
+///
+/// # Safety
+/// As for [`View::units`].
+pub(in crate::kernel::expr::ops) unsafe fn spelled<E: Encoding>(
+    view: View,
+    arena: &mut Arena,
+) -> KernelResult<Option<View>> {
+    if view.is_empty() {
+        return Ok(Some(view));
+    }
+    if E::TYPE == SqlType::VARCHAR {
+        // SAFETY: forwarded to the caller.
+        let units = unsafe { view.units::<Utf16>() };
+        let size = encode_spelled(units, arena.reserve(units.len() * UTF8_BYTES_PER_UNIT, 1)?);
+        return View::text::<Utf8>(arena.commit(size)?, Utf16::is_ascii(units)).map(Some);
+    }
+    // SAFETY: forwarded to the caller.
+    let bytes = unsafe { view.units::<Utf8>() };
+    let target = arena.reserve(bytes.len() * 2, 1)?.as_chunks_mut::<2>().0;
+    let Some(len) = decode_spelled(bytes, target) else {
+        return Ok(None);
+    };
+    let units = arena.commit(len * 2)?.as_chunks::<2>().0;
+    View::text::<Utf16>(units, bytes.is_ascii()).map(Some)
 }
 
 /// The text of a CHAR: the CHAR 0 is NULL.

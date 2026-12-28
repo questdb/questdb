@@ -24,41 +24,77 @@
 
 package io.questdb.griffin.batch;
 
+import io.questdb.griffin.batch.scan.ScanAccess;
+import io.questdb.griffin.batch.scan.MorselScan;
 import io.questdb.cairo.CairoException;
 import io.questdb.griffin.QueryPendingException;
 import io.questdb.griffin.SqlException;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.function.Consumer;
 
 /**
- * The stages of one driver of a driver segment over the morsels its source claims, see {@link BatchDriver}: each
- * advance runs them over the next batch of the morsel, or resumes the stage that has more output first, and ends with
- * the morsel. Its output goes to a lease the driver publishes, or to the local sink of the driver's lane. The stages
- * run until the input of a morsel ends: none ends its output early, which the segment checks as it builds its drivers,
+ * The stages of one driver over the morsels it claims from {@link SegmentRows}, those of its source and then those of
+ * the rows nothing matched of its RIGHT and FULL join steps: each advance runs them over the next batch of the morsel, or
+ * resumes the stage that has more output first, and ends with the morsel. Its output goes to a lease that a
+ * {@link BatchDriver} publishes, to the local sink of the driver's lane, or to the pipeline that reads this one as a
+ * branch of a UNION, see {@link UnionInput}. The stages
+ * run until the input of a morsel ends: none ends its output early, which the rows check as they are built,
  * see {@link BatchTraits#hasEarlyEnd()}, and none finishes, as the consumer of the segment merges what the drivers
  * keep. Once the input of a morsel ended, the stages end the morsel in order, each emitting through the stages after it
  * what it carried across the batches of the morsel, see {@link BatchOperator#endMorsel}, and the advance after the last
  * of them ends with the morsel.
  */
-final class DriverPipeline extends StageChain {
-    // the stage that ends the morsel next once its input ended, or -1 while the morsel has input
-    private int endingStage = -1;
+public final class DriverPipeline extends StageChain {
+    private final DriverSource driverSource;
+    private final SegmentInput input;
+    private final int inputPhaseCount;
+    private final Consumer<BatchView> nextOutput = batch -> output = batch;
+    // the rows that stages hold back, a phase each after those of the source
+    private final ObjList<LateRows.Reader> lateRows;
+    private final BatchOpen.Step openLateRowsStep = this::openLateRows;
+    private @Nullable BatchView output;
+    // the late rows that the morsel reads, or null for a morsel of the source
+    private @Nullable LateRows.Reader late;
 
     /**
-     * The pipeline of {@code operators} over {@code source}, of which it owns the first {@code ownedCount}, writing
-     * through stage outputs of its own when it delivers to a local sink, with {@code ownsOutputs}.
+     * The pipeline of {@code operators}, of which it owns the first {@code ownedCount}, over the phases of
+     * {@code source}, the source of {@code input} for the driver, and then {@code lateRows}, writing through stage
+     * outputs of its own when it publishes no lease, with {@code ownsOutputs}. Takes the source and the readers.
+     * {@code memory}: see {@link StageChain}.
      */
-    DriverPipeline(DriverSource source, ObjList<BatchOperator> operators, int ownedCount, boolean ownsOutputs) {
-        super(source, operators, ownedCount, ownsOutputs);
+    DriverPipeline(SegmentInput input, DriverSource source, ObjList<LateRows.Reader> lateRows, ObjList<BatchOperator> operators,
+                   int ownedCount, boolean ownsOutputs, @Nullable ExecutionMemory memory) {
+        super(source, operators, ownedCount, ownsOutputs, memory);
+        this.input = input;
+        this.driverSource = source;
+        this.inputPhaseCount = input.getPhaseCount();
+        this.lateRows = lateRows;
+        if (operators.size() > 0) {
+            // the chain takes long batches apart for a stage that reads no such batch
+            source.serveLongBatches();
+        }
+    }
+
+    @Override
+    public void close() {
+        Throwable failure = Misc.freeObjListBestEffort(null, lateRows);
+        try {
+            super.close();
+        } catch (Throwable th) {
+            failure = Misc.foldCleanupFailure(failure, th);
+        }
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     /**
-     * Publishes the next output batch of the driver, written through {@code outputs}, into {@code lease}.
+     * Publishes the next output batch of the driver, written through {@code outputs}, into {@code lease}. The consumer of the
+     * segment has enough with {@code enoughRows} rows of all drivers, see {@link BatchSource#demand}.
      */
-    Step advance(StageOutputs outputs, BatchLease lease) {
-        final Step step = drive(lease, outputs.getViews());
+    Step advance(StageOutputs outputs, BatchLease lease, long enoughRows) {
+        final Step step = drive(lease, outputs.getViews(), Long.MAX_VALUE, enoughRows);
         if (step == Step.OUTPUT) {
             outputs.finishPublish(pendingInputs.size() == 0);
         }
@@ -70,29 +106,168 @@ final class DriverPipeline extends StageChain {
      */
     Step advanceLocal(Consumer<BatchView> sink) {
         assert outputs.size() == operators.size();
-        return drive(sink, outputs) == Step.END ? Step.END : Step.NO_OUTPUT;
+        return drive(sink, outputs, Long.MAX_VALUE, Long.MAX_VALUE) == Step.END ? Step.END : Step.NO_OUTPUT;
     }
 
-    void beginOpen(BatchOpen open) throws SqlException {
+    public void beginOpen(BatchOpen open) throws SqlException {
         endingStage = -1;
+        clearDrain();
         beginChain(open);
+        if (lateRows.size() > 0) {
+            open.then(openLateRowsStep);
+        }
     }
 
     /**
-     * Tells the stages that the driver opens the morsel of {@code ordinal}, see {@link BatchOperator#openMorsel}.
+     * See {@link DriverSource#canClaimAtOnce}.
      */
-    void openMorsel(int ordinal) {
+    public boolean canClaimAtOnce(int phase) {
+        return phase < inputPhaseCount && driverSource.canClaimAtOnce(phase);
+    }
+
+    /**
+     * Claims the next morsel of phase {@code phase} of the rows, see {@link SegmentRows}, of at most {@code maxRows} rows
+     * of the source; false when the phase has none left.
+     */
+    public boolean claim(int phase, int maxRows) {
+        if (phase < inputPhaseCount) {
+            late = null;
+            final int caller = enterStage(-1);
+            try {
+                return driverSource.claimNext(phase, maxRows);
+            } finally {
+                leaveStage(caller);
+            }
+        }
+        late = lateRows.getQuick(phase - inputPhaseCount);
+        return late.claimNext();
+    }
+
+    /**
+     * See {@link DriverSource#claimedRows()}; 0 for late rows.
+     */
+    public int claimedRows() {
+        return isReadingLateRows() ? 0 : driverSource.claimedRows();
+    }
+
+    @Override
+    public boolean looksUpFrames() {
+        return super.looksUpFrames() || driverSource.looksUpFrames();
+    }
+
+    @Override
+    public Object physicalSource() {
+        return input;
+    }
+
+    /**
+     * The source of the pipeline, whose windows a gather charges for the storage the driver's leases publish.
+     */
+    public DriverSource getSource() {
+        return driverSource;
+    }
+
+    /**
+     * Whether the consumer of the segment needs no more rows than a stage has read, see
+     * {@link BatchOperator#hasEnoughInput}.
+     */
+    boolean hasEnoughInput() {
         for (int i = 0, n = operators.size(); i < n; i++) {
+            if (operators.getQuick(i).hasEnoughInput()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Whether the claimed morsel holds late rows, which the query holds already.
+     */
+    public boolean isReadingLateRows() {
+        return late != null;
+    }
+
+    /**
+     * Whether a stage has more to do with the last batch of the source, or drains rows before a deferred error.
+     */
+    boolean isResumable() {
+        return resumableStages.notEmpty() || drainingStage >= 0;
+    }
+
+    /**
+     * Has the stages leave the morsel that the driver leaves, see {@link BatchOperator#leaveMorsel}.
+     */
+    public @Nullable Throwable leaveMorsel(@Nullable Throwable failure) {
+        endingStage = -1;
+        clearDrain();
+        dropInputs();
+        if (late == null) {
+            failure = driverSource.leaveMorsel(failure);
+        }
+        for (int i = late == null ? 0 : late.getEntryStage(), n = operators.size(); i < n; i++) {
+            failure = operators.getQuick(i).leaveMorsel(failure);
+        }
+        return failure;
+    }
+
+    /**
+     * The next output batch of the morsel for the pipeline that reads this one, whose consumer still reads {@code demand}
+     * rows and has enough with {@code enoughRows}, see {@link BatchSource#demand}: one without rows when a step put none
+     * out, or null at the end of the morsel.
+     */
+    public @Nullable BatchView next(long demand, long enoughRows) {
+        return switch (drive(nextOutput, outputs, demand, enoughRows)) {
+            case OUTPUT -> output;
+            case NO_OUTPUT -> NO_ROWS;
+            case END -> null;
+        };
+    }
+
+    /**
+     * Opens the claimed morsel, morsel {@code ordinal} of the segment, see {@link BatchOperator#openMorsel}.
+     */
+    public void openMorsel(int ordinal) {
+        endingStage = -1;
+        clearDrain();
+        if (late == null) {
+            final int caller = enterStage(-1);
+            try {
+                driverSource.openMorsel(ordinal);
+            } finally {
+                leaveStage(caller);
+            }
+        }
+        // late rows pass none of the stages before the one they enter, see endMorsel
+        for (int i = late == null ? 0 : late.getEntryStage(), n = operators.size(); i < n; i++) {
             operators.getQuick(i).openMorsel(ordinal);
         }
     }
 
-    void release() {
+    public void release() {
         CairoException.rethrowCleanupFailure(release(null));
     }
 
-    @Nullable Throwable release(@Nullable Throwable failure) {
+    public @Nullable Throwable release(@Nullable Throwable failure) {
+        final StageMeter activeMeter = meter;
+        meter = null;
+        if (activeMeter != null) {
+            final MorselScan scan = input.getScan();
+            if (scan != null) {
+                long dropped = 0;
+                for (int i = 0, n = operators.size(); i < n; i++) {
+                    dropped += operators.getQuick(i).getDictionaryDroppedRows();
+                }
+                if (dropped > 0) {
+                    activeMeter.getAnalysis().addScanDictionaryDroppedRows(scan, dropped);
+                }
+            }
+        }
         endingStage = -1;
+        output = null;
+        late = null;
+        for (int i = 0, n = lateRows.size(); i < n; i++) {
+            failure = lateRows.getQuick(i).release(failure);
+        }
         return releaseChain(failure, false);
     }
 
@@ -102,75 +277,149 @@ final class DriverPipeline extends StageChain {
         return null;
     }
 
-    private Step drive(Consumer<BatchView> sink, ObjList<BatchView> stageOutputs) {
-        final int stageCount = operators.size();
-        if (needsInputCheck) {
-            for (int i = prepareStage; i >= 0; i = --prepareStage) {
-                final boolean hasInput = operators.getQuick(i).prepareInput();
-                assert hasInput : "an operator of a driver ended its output early";
-            }
-            needsInputCheck = false;
+    /**
+     * The consumer of the segment keeps the last rows, see {@link BatchSource#resumeAfterErrors()}.
+     */
+    void resumeAfterErrors() {
+        resumeAfterErrors(operators.size());
+    }
+
+    /**
+     * The consumer of the pipeline takes long batches, see {@link BatchSource#serveLongBatches}.
+     */
+    void serveLongBatches() {
+        if (operators.size() == 0) {
+            driverSource.serveLongBatches();
         }
-        demand = Long.MAX_VALUE;
+    }
+
+    /**
+     * Restores standard {@link BatchRuntime#BATCH_ROW_COUNT} batches when a consumer switches from
+     * long batches back to standard batches on a reused execution.
+     */
+    public void serveNormalBatches() {
+        if (operators.size() == 0) {
+            driverSource.serveNormalBatches();
+        }
+    }
+
+    /**
+     * Sets the bytes that a stage may write at once, here and in the pipelines that this one reads, 0 for any number.
+     */
+    public void setBatchByteLimit(long bytes) {
+        batchByteLimit = bytes;
+        driverSource.setBatchByteLimit(bytes);
+    }
+
+    private Step drive(Consumer<BatchView> sink, ObjList<BatchView> stageOutputs, long demand, long enoughRows) {
+        final int stageCount = operators.size();
+        prepareChain(true);
+        this.demand = demand;
+        // the consumer may not have counted the last batches of the driver yet
+        this.enoughRows = Math.min(this.enoughRows, enoughRows);
         final int stage;
         BatchView input;
+        boolean isResumed = false;
         if (resumableStages.notEmpty()) {
             stage = resumableStages.pop();
             input = pendingInputs.popLast();
-        } else if (endingStage >= 0) {
-            return endMorsel(sink, stageOutputs, stageCount);
+            isResumed = true;
+        } else if (drainingStage >= 0 || endingStage >= 0) {
+            return advanceTailLoop(drainingStage >= 0, sink, stageOutputs, stageCount);
         } else {
-            stage = 0;
-            source.demand(tellDemand(0, stageCount));
-            injectPending(-1);
-            input = source.next();
+            if (late != null) {
+                stage = late.getEntryStage();
+                try {
+                    input = nextLate(stage - 1, stageOutputs);
+                } catch (QueryPendingException pending) {
+                    throw pending;
+                } catch (RuntimeException e) {
+                    failAndStartDrain(stage - 1, e, stageCount);
+                    return advanceTailLoop(true, sink, stageOutputs, stageCount);
+                }
+            } else {
+                stage = 0;
+                input = pullOrDrain(stageCount);
+                if (input == DRAIN_STARTED) {
+                    return advanceTailLoop(true, sink, stageOutputs, stageCount);
+                }
+            }
             if (input == null) {
-                endingStage = 0;
-                return endMorsel(sink, stageOutputs, stageCount);
+                // the stages before the one the rows enter carry nothing
+                endingStage = stage;
+                return advanceTailLoop(false, sink, stageOutputs, stageCount);
+            }
+            if (input.getRowError() == null && input.getRowCount() == 0) {
+                return Step.NO_OUTPUT;
             }
         }
-        return deliver(sink, runStages(stage, input, stageOutputs, stageCount), stageCount);
+        return runAndDeliver(stage, input, sink, stageOutputs, stageCount, isResumed);
     }
 
-    /**
-     * Hands {@code output}, the output of the last stage or null for none, to {@code sink}.
-     */
-    private Step deliver(Consumer<BatchView> sink, @Nullable BatchView output, int stageCount) {
+    private Step advanceTailLoop(boolean isDrain, Consumer<BatchView> sink, ObjList<BatchView> stageOutputs, int stageCount) {
+        while (true) {
+            final boolean isDraining = isDrain || drainingStage >= 0;
+            if ((isDraining ? drainingStage : endingStage) >= stageCount) {
+                if (isDraining) {
+                    rethrowDeferredError();
+                } else {
+                    endingStage = -1;
+                }
+                return Step.END;
+            }
+            final BatchView output = advanceTailOrDrain(stageOutputs, stageCount, isDraining);
+            if (output == DRAIN_STARTED) {
+                isDrain = true;
+                continue;
+            }
+            if (output == NO_ROWS) {
+                return Step.NO_OUTPUT;
+            }
+            if (output != null) {
+                return runAndDeliver(tailNextStage, output, sink, stageOutputs, stageCount, false);
+            }
+        }
+    }
+
+    private Step runAndDeliver(
+            int stage,
+            BatchView input,
+            Consumer<BatchView> sink,
+            ObjList<BatchView> stageOutputs,
+            int stageCount,
+            boolean isResumed
+    ) {
+        final BatchView output = runOrDrain(stage, input, stageOutputs, stageCount, isResumed);
+        if (output == DRAIN_STARTED) {
+            return advanceTailLoop(true, sink, stageOutputs, stageCount);
+        }
         assert finishStage < 0 : "an operator of a driver ended its output early";
-        if (output == null) {
-            return Step.NO_OUTPUT;
-        }
-        try {
-            injectPending(stageCount);
-            sink.accept(output);
-        } catch (QueryPendingException pending) {
-            resumableStages.push(stageCount);
-            pendingInputs.add(output);
-            throw pending;
-        }
-        return Step.OUTPUT;
+        return deliverOutput(sink, output, stageCount) ? Step.OUTPUT : Step.NO_OUTPUT;
     }
 
     /**
-     * Has the stages from {@link #endingStage} on end the morsel whose input ended, the output of each going through the
-     * stages after it, and ends with the morsel once the last ended it. A stage that meets a wait ends the morsel again
-     * on the next advance.
+     * The next batch of the late rows of {@code stage}, or null at their end.
      */
-    private Step endMorsel(Consumer<BatchView> sink, ObjList<BatchView> stageOutputs, int stageCount) {
-        while (endingStage < stageCount) {
-            final int stage = endingStage;
-            final BatchView output = stageOutputs.getQuick(stage);
-            injectPending(stage);
-            tellDemand(stage, stageCount);
-            if (operators.getQuick(stage).endMorsel(output) == BatchOperator.Progress.NEED_INPUT) {
-                endingStage++;
-            }
-            if (output.getRowCount() > 0) {
-                return deliver(sink, runStages(stage + 1, output, stageOutputs, stageCount), stageCount);
-            }
+    private @Nullable BatchView nextLate(int stage, ObjList<BatchView> stageOutputs) {
+        assert late != null;
+        final BatchView output = stageOutputs.getQuick(stage);
+        final BatchView batch;
+        final int caller = enterStage(stage);
+        try {
+            batch = late.next(output) ? output : null;
+        } finally {
+            leaveStage(caller);
         }
-        endingStage = -1;
-        return Step.END;
+        if (meter != null) {
+            meter.addRows(stage, batch);
+        }
+        return batch;
+    }
+
+    private void openLateRows(BatchOpen open) throws SqlException {
+        for (int i = 0, n = lateRows.size(); i < n; i++) {
+            lateRows.getQuick(i).open(open);
+        }
     }
 
     enum Step {

@@ -25,6 +25,7 @@
 package io.questdb.test.griffin.engine.functions.groupby;
 
 import io.questdb.mp.WorkerPool;
+import io.questdb.mp.WorkerPoolMode;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.TestUtils;
@@ -267,6 +268,46 @@ public class GeomeanDoubleGroupByFunctionFactoryTest extends AbstractCairoTest {
                         """);
     }
 
+    private static String expectedBatchPlan(WorkerPoolMode workerPoolMode) {
+        return workerPoolMode == WorkerPoolMode.FIBER_HOST
+                ? """
+                        ---------------------------------------------------------
+                        | Id | Seg | Operation                | Table | Workers |
+                        ---------------------------------------------------------
+                        |  0 | S0  | Ordered Gather           |       |       1 |
+                        ---------------------------------------------------------
+                        |  1 | S1  | └─Sort                   |       |       4 |
+                        ---------------------------------------------------------
+                        |  2 | S2  |   └─Partial Sort         |       |       4 |
+                        |  3 | S2  |     └─Group By           |       |       4 |
+                        ---------------------------------------------------------
+                        |  4 | S3  |       └─Partial Group By |       |       4 |
+                        |  5 | S3  |         └─Table Scan     | tab   |       4 |
+                        ---------------------------------------------------------
+
+                          1 - keys: [sym]
+                          3 - keys: [sym]
+                              values: [geomean(value)]
+
+                        Note
+                          - operation 0 restores sort order for the result
+                          - operation 3 merges partial groups
+                        """
+                : """
+                        -----------------------------------------
+                        | Id | Operation      | Table | Workers |
+                        -----------------------------------------
+                        |  0 | Sort           |       |       1 |
+                        |  1 | └─Group By     |       |       1 |
+                        |  2 |   └─Table Scan | tab   |       1 |
+                        -----------------------------------------
+
+                          0 - keys: [sym]
+                          1 - keys: [sym]
+                              values: [geomean(value)]
+                        """;
+    }
+
     @Test
     public void testGeomeanParallel() throws Exception {
         execute("create table tab as (" +
@@ -274,7 +315,8 @@ public class GeomeanDoubleGroupByFunctionFactoryTest extends AbstractCairoTest {
                 "abs(rnd_double()) + 0.001 value " +
                 "from long_sequence(10000))");
 
-        try (WorkerPool pool = new TestWorkerPool(4, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)))) {
+        final WorkerPoolMode workerPoolMode = TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG));
+        try (WorkerPool pool = new TestWorkerPool(4, workerPoolMode)) {
             TestUtils.execute(
                     pool,
                     (engine, _, sqlExecutionContext) -> {
@@ -285,6 +327,7 @@ public class GeomeanDoubleGroupByFunctionFactoryTest extends AbstractCairoTest {
                                 .withEngine(engine)
                                 .withContext(sqlExecutionContext)
                                 .noLeakCheck()
+                                .withBatchPlan(expectedBatchPlan(workerPoolMode))
                                 .assertsPlan("""
                                         Encode sort light
                                           keys: [sym]
@@ -348,7 +391,8 @@ public class GeomeanDoubleGroupByFunctionFactoryTest extends AbstractCairoTest {
                 "  abs(rnd_double()) + 0.001 value " +
                 "from long_sequence(2000000))");
 
-        try (WorkerPool pool = new TestWorkerPool(4, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)))) {
+        final WorkerPoolMode workerPoolMode = TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG));
+        try (WorkerPool pool = new TestWorkerPool(4, workerPoolMode)) {
             TestUtils.execute(
                     pool,
                     (engine, _, sqlExecutionContext) -> {
@@ -359,6 +403,7 @@ public class GeomeanDoubleGroupByFunctionFactoryTest extends AbstractCairoTest {
                                 .withEngine(engine)
                                 .withContext(sqlExecutionContext)
                                 .noLeakCheck()
+                                .withBatchPlan(expectedBatchPlan(workerPoolMode))
                                 .assertsPlan("""
                                         Encode sort light
                                           keys: [sym]

@@ -60,6 +60,13 @@ open module io.questdb {
 
     exports io.questdb.griffin;
     exports io.questdb.griffin.batch;
+    exports io.questdb.griffin.batch.plan;
+    exports io.questdb.griffin.batch.scan;
+    exports io.questdb.griffin.batch.expr;
+    exports io.questdb.griffin.batch.agg;
+    exports io.questdb.griffin.batch.join;
+    exports io.questdb.griffin.batch.sort;
+    exports io.questdb.griffin.batch.window;
     exports io.questdb.griffin.batch.kernel to io.questdb.test;
     exports io.questdb.griffin.bind;
     exports io.questdb.griffin.codegen;

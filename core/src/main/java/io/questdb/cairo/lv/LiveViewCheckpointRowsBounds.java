@@ -108,6 +108,7 @@ public final class LiveViewCheckpointRowsBounds implements QuietCloseable {
     private long highTsExclusive;
     private int indexedKeyColumnIndex = -1;
     private long indexedKeyLookups;
+    private boolean isBatch;
     private boolean isOutputKeyDomainComplete;
     private Map keyMap;
     private long outputKeyBudget;
@@ -202,7 +203,18 @@ public final class LiveViewCheckpointRowsBounds implements QuietCloseable {
             long changeLowTs,
             long changeMaxTs
     ) throws SqlException {
-        discover(plan, pageFrameFactory, executionContext, filter, null, viewLowerBoundTs, outputLowTs, changeLowTs, changeMaxTs);
+        discover(
+                plan,
+                pageFrameFactory,
+                executionContext,
+                filter,
+                null,
+                executionContext.getQueryEngine() == QueryEngine.BATCH,
+                viewLowerBoundTs,
+                outputLowTs,
+                changeLowTs,
+                changeMaxTs
+        );
     }
 
     public void discover(
@@ -214,8 +226,18 @@ public final class LiveViewCheckpointRowsBounds implements QuietCloseable {
             long changeLowTs,
             long changeMaxTs
     ) throws SqlException {
-        discover(plan, compiled.getPageFrameFactory(), context, compiled.getFilter(), compiled.getBatchInputProjection(),
-                viewLowerBoundTs, outputLowTs, changeLowTs, changeMaxTs);
+        discover(
+                plan,
+                compiled.getPageFrameFactory(),
+                context,
+                compiled.getFilter(),
+                compiled.getBatchInputProjection(),
+                compiled.isBatch(),
+                viewLowerBoundTs,
+                outputLowTs,
+                changeLowTs,
+                changeMaxTs
+        );
     }
 
     private void discover(
@@ -224,6 +246,7 @@ public final class LiveViewCheckpointRowsBounds implements QuietCloseable {
             SqlExecutionContext executionContext,
             @Nullable Function filter,
             @Nullable LiveViewInputProjection batchInput,
+            boolean isBatch,
             long viewLowerBoundTs,
             long outputLowTs,
             long changeLowTs,
@@ -251,7 +274,8 @@ public final class LiveViewCheckpointRowsBounds implements QuietCloseable {
         if (pageFrameFactory.isIndexedBackwardTimestampRangeSupported(keyColumnIndex)) {
             indexedKeyColumnIndex = keyColumnIndex;
         }
-        this.batchInput = filter != null ? batchInput : null;
+        this.isBatch = isBatch;
+        this.batchInput = isBatch && filter != null ? batchInput : null;
         try {
             openKeyMap(plan);
             if (discoverHighBoundAndKeys(plan, pageFrameFactory, executionContext, filter, outputLowTs, changeLowTs, changeMaxTs)) {
@@ -259,6 +283,7 @@ public final class LiveViewCheckpointRowsBounds implements QuietCloseable {
                 discoverDependencyLowTs(plan, pageFrameFactory, executionContext, filter, viewLowerBoundTs, outputLowTs);
             }
         } finally {
+            this.isBatch = false;
             this.batchInput = null;
             filteredBounds = null;
         }
@@ -379,7 +404,7 @@ public final class LiveViewCheckpointRowsBounds implements QuietCloseable {
     private RecordCursor openRange(PageFrameRecordCursorFactory factory, SqlExecutionContext context, long lo, long hi,
                                    boolean backward, int keyColumn, int symbolKey) throws SqlException {
         filteredBounds = null;
-        if (context.getQueryEngine() == QueryEngine.BATCH) {
+        if (isBatch) {
             final LiveViewFrameScan scan = LiveViewFrameScan.openBounds(factory, context, lo, hi, backward, keyColumn, symbolKey, batchInput);
             filteredBounds = batchInput != null ? scan : null;
             return scan;
@@ -413,6 +438,7 @@ public final class LiveViewCheckpointRowsBounds implements QuietCloseable {
         highTsExclusive = Numbers.LONG_NULL;
         indexedKeyColumnIndex = -1;
         indexedKeyLookups = 0;
+        isBatch = false;
         isOutputKeyDomainComplete = false;
         outputKeys.clear();
         outputKeyCount = 0;

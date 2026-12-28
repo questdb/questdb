@@ -1,0 +1,131 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+
+package io.questdb.griffin.batch.scan;
+
+import io.questdb.griffin.batch.BatchView;
+import io.questdb.griffin.batch.BufferOwner;
+import io.questdb.griffin.batch.ColumnView;
+import io.questdb.cairo.TableReaderSnapshot;
+import io.questdb.cairo.sql.ColumnMapping;
+import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.cairo.sql.SymbolTable;
+import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.std.IntHashSet;
+import org.jetbrains.annotations.Nullable;
+
+/**
+ * The scan whose frames a {@link MorselSource} reads, as the source sees it: a {@link TableScan}, whose frames are
+ * mapped, or an {@link IoTableScan}, of whose Parquet partitions the source reads the row groups with explicit reads.
+ */
+interface MorselFrames {
+
+    /**
+     * Whether {@link #nextMorsel} cuts the next morsel from the frame it has open, whose addresses {@code target} holds.
+     */
+    default boolean canClaimAtOnce(MorselSource target) {
+        return false;
+    }
+
+    /**
+     * The VARCHAR query columns that may decode directly into dictionary codes ({@link ColumnView#LAYOUT_DICT}) when
+     * read from Parquet files, or null.
+     */
+    default @Nullable IntHashSet dictColumns() {
+        return null;
+    }
+
+    /**
+     * The columns of a decoded frame that a consumer reads to choose and order its rows, which reads the others back
+     * itself, see {@link TableScan#earlyColumns()}, or null when the batches hold every column.
+     */
+    @Nullable IntHashSet earlyColumns();
+
+    /**
+     * The columns of the scan in the table.
+     */
+    ColumnMapping getColumnMapping();
+
+    default @Nullable int[] getCoveringMapping() {
+        return null;
+    }
+
+    /**
+     * Mapped backing pages of an external file scan (such as {@code read_parquet()}), or null when the scan reads a table
+     * snapshot or has no mapped backing pages.
+     */
+    default @Nullable BufferOwner getExternalPages() {
+        return null;
+    }
+
+    RecordMetadata getMetadata();
+
+    /**
+     * The dictionaries of the scan, which the drivers of the scan share, see {@link ScanSymbols}.
+     */
+    SymbolTableSource getScanSymbols();
+
+    /**
+     * The snapshot of the table that the scan reads, or null when it reads no table.
+     */
+    @Nullable TableReaderSnapshot getSnapshot();
+
+    /**
+     * The transaction in which the row ids of the table are valid, see {@link TableScan.RowIds#TABLE}.
+     */
+    long getUpdateTxn();
+
+    boolean isBackward();
+
+    default boolean isExternal() {
+        return false;
+    }
+
+    default boolean isIndexRowsDeferred() {
+        return false;
+    }
+
+    boolean isIndexed();
+
+    /**
+     * Whether the morsels deliver their rows from the last to the first.
+     */
+    default boolean isRowBackward() {
+        return isBackward();
+    }
+
+    SymbolTable newSymbolTable(int columnIndex);
+
+    /**
+     * Hands the next morsel of at most {@code maxRows} rows to {@code target}; false when the scan has no more rows.
+     */
+    default boolean nextMorsel(MorselSource target, int maxRows) {
+        throw new UnsupportedOperationException("the reader of the scan claims for its sources");
+    }
+
+    /**
+     * The ids the rows of the open scan carry, see {@link BatchView#getRowId}.
+     */
+    TableScan.RowIds rowIds();
+}

@@ -40,8 +40,10 @@ use crate::kernel::expr::errors::{ErrorKind, Fault, RowError};
 use crate::kernel::expr::ops::kernels::{map1, splat, Operand, ALL_LANES, LANES, V};
 use crate::kernel::expr::ops::text::text_arg;
 use crate::kernel::expr::ops::time::arith::{add, by_unit, is_add_unit};
+use crate::kernel::expr::ops::time::buckets::FixedBuckets;
 use crate::kernel::expr::ops::time::calendar::{
-    shift_within_range, Micros, Nanos, Unit, INT_NULL, LONG_NULL,
+    batch_span, shift_within_range, shift_within_range_scalar, Micros, Nanos, Unit, INT_NULL,
+    LONG_NULL,
 };
 use crate::kernel::expr::ops::time::locale::{locale, parse_offset, KernelScale, Locale, ZoneRef};
 use crate::kernel::expr::ops::time::rows::map_rows;
@@ -57,13 +59,14 @@ use crate::kernel::expr::program::{Context, RawInstr};
 use crate::kernel::expr::registry::{Args, Conversion, Cx, Kernel, KernelFn, Mode, Op, Scope};
 use crate::kernel::expr::rows::keep_present;
 use crate::kernel::expr::types::SqlType;
-use crate::kernel::expr::vector::{PerRow, Vector};
+use crate::kernel::expr::vector::{OwnedVector, PerRow, Vector};
 use crate::kernel::expr::view::{Utf16, View};
+use crate::kernel::lists::{Excess, Renew};
 
 pub(in crate::kernel::expr::ops) const FAMILY: Family = Family::new(resolve);
 
 /// A timestamp type with zones.
-pub(super) trait ZoneUnit: Unit + KernelScale {}
+pub trait ZoneUnit: Unit + KernelScale {}
 
 impl ZoneUnit for Micros {}
 
@@ -149,7 +152,27 @@ impl<U: ZoneUnit> PreparedKernel for Convert<U> {
         }
         match zone {
             ZoneRef::Fixed(offset) => run!(ZoneRef::Fixed(offset)),
-            ZoneRef::Rules(zone) => run!(ZoneRef::Rules(zone)),
+            ZoneRef::Rules(zone) => {
+                let table = zone.table(function);
+                let input = args.get(0)?;
+                if let Some((min, max)) =
+                    batch_span(cx, input, |lo, hi| table.uniform_piece(lo, hi).is_some())?
+                {
+                    if let Some((keep, add)) = table.uniform_piece(min, max) {
+                        if keep == 0 {
+                            return out.set_scalar(add);
+                        }
+                        return map1(
+                            cx,
+                            input,
+                            out,
+                            #[inline(always)]
+                            move |x: V<i64>| x + splat(add),
+                        );
+                    }
+                }
+                run!(ZoneRef::Rules(zone))
+            }
         }
     }
 }
@@ -434,25 +457,118 @@ fn map_present<F: Fn(V<i64>) -> V<i64> + Copy>(
 
 impl<U: ZoneUnit> PreparedKernel for FloorOffset<U> {
     /// The local times, and their buckets.
-    type Scratch = [Vector; 2];
+    type Scratch = [OwnedVector; 2];
 
-    fn scratch(&self, allocator: &QdbAllocator) -> KernelResult<[Vector; 2]> {
-        Ok([(); 2].map(|()| Vector::new(size_of::<i64>(), allocator.clone())))
+    fn scratch(&self, allocator: &QdbAllocator) -> KernelResult<[OwnedVector; 2]> {
+        Ok([(); 2].map(|()| OwnedVector::new(size_of::<i64>(), allocator.clone())))
+    }
+
+    fn renew(&self, scratch: &mut [OwnedVector; 2], excess: &mut Excess) -> bool {
+        scratch.iter_mut().for_each(|own| own.renew(excess));
+        !excess.takes(size_of::<[OwnedVector; 2]>())
+    }
+
+    fn fixed_buckets(&self, first: i64, last: i64) -> Option<FixedBuckets> {
+        let offset = match self.local {
+            Local::Same => 0,
+            Local::Fixed(offset) if self.is_utc => offset,
+            // the result is a local time, or the rules of the zone change the width
+            _ => return None,
+        };
+        let local = |instant| match instant {
+            LONG_NULL => LONG_NULL,
+            instant => shift_within_range_scalar(instant, offset),
+        };
+        let floor = self.floor;
+        let buckets = floor.fixed_buckets::<U>(local(first), local(last), self.origin)?;
+        let (first, last) = (
+            buckets.first.checked_sub(offset)?,
+            buckets.last.checked_sub(offset)?,
+        );
+        FixedBuckets::new(first, last, buckets.width)
     }
 
     fn run(
         &self,
         cx: &mut Cx,
         args: &Args,
-        scratch: &mut [Vector; 2],
+        scratch: &mut [OwnedVector; 2],
         out: &mut Vector,
     ) -> KernelResult<()> {
         let Self { floor, origin, ref local, is_utc } = *self;
         let instants = args.get(1)?;
+        if !matches!(floor, Floor::Same) {
+            match *local {
+                Local::Same => {}
+                Local::Fixed(offset) => {
+                    if let Some((min, _)) = batch_span(cx, instants, |lo, hi| {
+                        let local_lo = shift_within_range_scalar(lo, offset);
+                        let local_hi = shift_within_range_scalar(hi, offset);
+                        if local_lo == LONG_NULL || local_hi == LONG_NULL {
+                            return false;
+                        }
+                        let bucket = floor.eval_one::<U>(local_lo, origin);
+                        bucket != LONG_NULL && bucket == floor.eval_one::<U>(local_hi, origin)
+                    })? {
+                        let local_min = shift_within_range_scalar(min, offset);
+                        let mut bucket = floor.eval_one::<U>(local_min, origin);
+                        if is_utc && bucket != LONG_NULL {
+                            bucket = shift_within_range_scalar(bucket, -offset);
+                        }
+                        return out.set_scalar(bucket);
+                    }
+                }
+                Local::HighWater(zone) => {
+                    let hw_table = zone.table(ZoneFn::HighWater);
+                    if let Some((min, max)) = batch_span(cx, instants, |lo, hi| {
+                        let Some((keep, add)) = hw_table.uniform_piece(lo, hi) else {
+                            return false;
+                        };
+                        let local_lo = (lo & keep).wrapping_add(add);
+                        let local_hi = (hi & keep).wrapping_add(add);
+                        let bucket = floor.eval_one::<U>(local_lo, origin);
+                        bucket != LONG_NULL && bucket == floor.eval_one::<U>(local_hi, origin)
+                    })? {
+                        if let Some((keep, add)) = hw_table.uniform_piece(min, max) {
+                            let local_min = (min & keep).wrapping_add(add);
+                            let mut bucket = floor.eval_one::<U>(local_min, origin);
+                            if is_utc && bucket != LONG_NULL {
+                                bucket = zone.at(ZoneFn::FirstInstant, bucket);
+                            }
+                            return out.set_scalar(bucket);
+                        }
+                    }
+                }
+                Local::Offset(zone) => {
+                    let to_local = zone.table(ZoneFn::ToLocalWithin);
+                    if let Some((min, max)) = batch_span(cx, instants, |lo, hi| {
+                        let Some((keep, add)) = to_local.uniform_piece(lo, hi) else {
+                            return false;
+                        };
+                        let local_lo = (lo & keep).wrapping_add(add);
+                        let local_hi = (hi & keep).wrapping_add(add);
+                        let bucket = floor.eval_one::<U>(local_lo, origin);
+                        bucket != LONG_NULL && bucket == floor.eval_one::<U>(local_hi, origin)
+                    })? {
+                        if let Some((keep, add)) = to_local.uniform_piece(min, max) {
+                            let local_min = (min & keep).wrapping_add(add);
+                            let mut bucket = floor.eval_one::<U>(local_min, origin);
+                            let gap_start = zone.at(ZoneFn::ToGapStart, bucket);
+                            if gap_start != bucket {
+                                bucket = floor.eval_one::<U>(gap_start, origin);
+                            }
+                            return out.set_scalar(bucket);
+                        }
+                    }
+                }
+            }
+        }
+        let rows = cx.rows.max(1);
         let [locals, buckets] = scratch;
         match *local {
             Local::Same => floor.run::<U>(cx, instants, origin, out),
             Local::Fixed(offset) => {
+                let locals = locals.with_room(rows)?;
                 let shift = |by: i64| {
                     #[inline(always)]
                     move |x: V<i64>| shift_within_range(x, splat(by))
@@ -461,10 +577,12 @@ impl<U: ZoneUnit> PreparedKernel for FloorOffset<U> {
                 if !is_utc {
                     return floor.run::<U>(cx, locals, origin, out);
                 }
+                let buckets = buckets.with_room(rows)?;
                 floor.run::<U>(cx, locals, origin, buckets)?;
                 map_present(cx, buckets, out, shift(-offset))
             }
             Local::HighWater(zone) => {
+                let locals = locals.with_room(rows)?;
                 let map = |function| {
                     let table = zone.table(function);
                     #[inline(always)]
@@ -474,10 +592,12 @@ impl<U: ZoneUnit> PreparedKernel for FloorOffset<U> {
                 if !is_utc {
                     return floor.run::<U>(cx, locals, origin, out);
                 }
+                let buckets = buckets.with_room(rows)?;
                 floor.run::<U>(cx, locals, origin, buckets)?;
                 map_present(cx, buckets, out, map(ZoneFn::FirstInstant))
             }
             Local::Offset(zone) => {
+                let (locals, buckets) = (locals.with_room(rows)?, buckets.with_room(rows)?);
                 let to_local = zone.table(ZoneFn::ToLocalWithin);
                 map_present(
                     cx,
@@ -541,7 +661,7 @@ fn prepare_floor<U: ZoneUnit, const IS_UTC: bool>(
         LONG_NULL => offset,
         origin => origin.wrapping_add(offset),
     };
-    let floor = Floor::new::<U>(unit, stride, origin)
+    let floor = Floor::new::<U>(unit, stride.into(), origin)
         .ok_or_else(|| KernelError::invalid(format!("no unit of time [unit={text}]")))?;
     let has_zone = !args.get(4)?.first::<View>()?.is_null();
     let local = if !has_zone {
@@ -587,19 +707,14 @@ fn resolve(
             if cx.arg(raw, 1)?.scope == Scope::Row {
                 let run: KernelFn = by_type!(convert_by_row, is_nano, is_utc);
                 return Ok(Some(Op::Guarded {
-                    kernel: Kernel::new("ZONE_BY_ROW", run, false),
+                    kernel: Kernel::new(run, false),
                     first: 0,
                     // Java reads the zone only there
                     guard: keep_present::<{ SqlType::LONG.code() }>,
                 }));
             }
             let prepare: PrepareFn = by_type!(prepare_convert, is_nano, is_utc);
-            Ok(Some(Op::Prepared(Preparer {
-                name: "ZONE",
-                prepare,
-                setup: SetupArgs::at(1),
-                can_fail: false,
-            })))
+            Ok(Some(Op::Prepared(Preparer::new(prepare, SetupArgs::at(1)))))
         }
         "DATEADD_WITH_TIMEZONE" => {
             if raw.imms.len() < 8 {
@@ -613,11 +728,7 @@ fn resolve(
             }
             let is_constant = is_constant(raw, cx, 2)? && is_constant(raw, cx, 3)?;
             let run: KernelFn = by_type!(add_with_zone, is_nano, is_constant);
-            Ok(Some(Op::Kernel(Kernel::new(
-                "DATEADD_WITH_TIMEZONE",
-                run,
-                true,
-            ))))
+            Ok(Some(Op::Kernel(Kernel::new(run, true))))
         }
         "TIMESTAMP_FLOOR_OFFSET" | "TIMESTAMP_FLOOR_OFFSET_UTC" => {
             if raw.imms.len() < 8 {
@@ -632,12 +743,10 @@ fn resolve(
             }
             let is_utc = raw.name == "TIMESTAMP_FLOOR_OFFSET_UTC";
             let prepare: PrepareFn = by_type!(prepare_floor, is_nano, is_utc);
-            Ok(Some(Op::Prepared(Preparer {
-                name: "TIMESTAMP_FLOOR_OFFSET",
+            Ok(Some(Op::Prepared(Preparer::new(
                 prepare,
-                setup: SetupArgs::at(0).and(SetupArgs::from(2)),
-                can_fail: false,
-            })))
+                SetupArgs::at(0).and(SetupArgs::from(2)),
+            ))))
         }
         _ => Ok(None),
     }

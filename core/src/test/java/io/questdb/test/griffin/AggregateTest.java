@@ -36,6 +36,7 @@ import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -323,6 +324,20 @@ public class AggregateTest extends AbstractCairoTest {
                             (ColumnType.isTimestampMicro(timestampType) ?
                                     "              intervals: [(\"2023-02-01T00:00:00.000001Z\",\"2023-02-01T23:59:59.999999Z\")]\n"
                                     : "              intervals: [(\"2023-02-01T00:00:00.000000001Z\",\"2023-02-01T23:59:59.999999999Z\")]\n"))
+                    .withBatchPlan("----------------------------------------------\n" +
+                            "| Id | Operation         | Table   | Workers |\n" +
+                            "----------------------------------------------\n" +
+                            "|  0 | Sort              |         |       1 |\n" +
+                            "|  1 | └─Group By        |         |       1 |\n" +
+                            "|* 2 |   └─Interval Scan | records |       1 |\n" +
+                            "----------------------------------------------\n" +
+                            "\n" +
+                            "  0 - keys: [account_uuid]\n" +
+                            "  1 - keys: [account_uuid]\n" +
+                            "      values: [sum(requests) AS request_count]\n" +
+                            (ColumnType.isTimestampMicro(timestampType)
+                                    ? "  2 - intervals: ts in [2023-02-01T00:00:00.000001Z, 2023-02-02)\n"
+                                    : "  2 - intervals: ts in [2023-02-01T00:00:00.000000001Z, 2023-02-02)\n"))
                     .returns("""
                             account_uuid\trequest_count
                             s0\t0
@@ -353,6 +368,20 @@ public class AggregateTest extends AbstractCairoTest {
             if (enableParallelGroupBy) {
                 assertQuery(query)
                         .noLeakCheck()
+                        .withBatchPlan("----------------------------------------------\n" +
+                                "| Id | Operation         | Table   | Workers |\n" +
+                                "----------------------------------------------\n" +
+                                "|  0 | Sort              |         |       1 |\n" +
+                                "|  1 | └─Group By        |         |       1 |\n" +
+                                "|* 2 |   └─Interval Scan | records |       1 |\n" +
+                                "----------------------------------------------\n" +
+                                "\n" +
+                                "  0 - keys: [account_uuid]\n" +
+                                "  1 - keys: [account_uuid]\n" +
+                                "      values: [sum(requests) AS request_count]\n" +
+                                (ColumnType.isTimestampMicro(timestampType)
+                                        ? "  2 - intervals: ts in [2023-02-01T00:00:00.000001Z, 2023-02-02)\n"
+                                        : "  2 - intervals: ts in [2023-02-01T00:00:00.000000001Z, 2023-02-02)\n"))
                         .assertsPlan("Encode sort light\n" +
                                 "  keys: [account_uuid]\n" +
                                 "    GroupBy vectorized: true workers: 1\n" +
@@ -429,6 +458,20 @@ public class AggregateTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlan(plan)
+                    .withBatchPlan("----------------------------------------------\n" +
+                            "| Id | Operation         | Table   | Workers |\n" +
+                            "----------------------------------------------\n" +
+                            "|  0 | Sort              |         |       1 |\n" +
+                            "|  1 | └─Group By        |         |       1 |\n" +
+                            "|* 2 |   └─Interval Scan | records |       1 |\n" +
+                            "----------------------------------------------\n" +
+                            "\n" +
+                            "  0 - keys: [org_uuid]\n" +
+                            "  1 - keys: [org_uuid, account_uuid]\n" +
+                            "      values: [sum(price) AS total_price]\n" +
+                            (ColumnType.isTimestampMicro(timestampType)
+                                    ? "  2 - intervals: ts in [2023-02-01T00:00:00.000001Z, 2023-02-02)\n"
+                                    : "  2 - intervals: ts in [2023-02-01T00:00:00.000000001Z, 2023-02-02)\n"))
                     .returns("""
                             org_uuid\taccount_uuid\ttotal_price
                             o0\ts0\t0.0
@@ -1389,6 +1432,16 @@ public class AggregateTest extends AbstractCairoTest {
                                     Row forward scan
                                     Frame forward scan on: tab
                             """)
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |  1 | └─Table Scan | tab   |       1 |
+                            ---------------------------------------
+
+                              0 - values: [min(ts), max(ts), first(ashort)]
+                            """)
                     .returns("""
                             min\tmax\tfirst
                             1970-01-01T00:00:00.000000Z\t1970-01-01T00:00:00.000004Z\t5
@@ -1543,6 +1596,19 @@ public class AggregateTest extends AbstractCairoTest {
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: tab
+                            """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Group By     |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+
+                              0 - keys: [skey]
+                              1 - keys: [skey]
+                                  values: [min(ashort), max(ashort)]
                             """)
                     .returns("""
                             skey\tmin\tmax
@@ -2262,6 +2328,7 @@ public class AggregateTest extends AbstractCairoTest {
                             .withEngine(engine)
                             .withContext(sqlExecutionContext)
                             .noLeakCheck()
+                            .withBatchPlanContaining("Group By", "keys: [i]", "values: [sum(d)]")
                             .assertsPlanContaining("GroupBy vectorized: true");
 
                     try (
@@ -2431,6 +2498,19 @@ public class AggregateTest extends AbstractCairoTest {
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: tab
+                            """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Group By     |       |       1 |
+                            |  2 |   └─Table Scan | tab   |       1 |
+                            -----------------------------------------
+
+                              0 - keys: [skey]
+                              1 - keys: [skey]
+                                  values: [sum(along256)]
                             """)
                     .returns("""
                             skey\tsum
@@ -2729,6 +2809,10 @@ public class AggregateTest extends AbstractCairoTest {
             RostiAllocFacade rostiAllocFacade,
             CustomisableRunnable runnable
     ) throws Exception {
+        if (rostiAllocFacade != RostiAllocFacadeImpl.INSTANCE && sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+            // Custom RostiAllocFacade fault-injection and NATIVE_ROSTI accounting tests target the LEGACY Rosti engine only.
+            return;
+        }
         // we need to create entire engine
         assertMemoryLeak(() -> {
             if (workerCount > 0) {

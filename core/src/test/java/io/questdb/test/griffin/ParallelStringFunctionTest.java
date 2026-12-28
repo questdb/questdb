@@ -30,6 +30,7 @@ import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.sql.BindVariableService;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.table.AsyncFilterAtom;
@@ -195,6 +196,7 @@ public class ParallelStringFunctionTest extends AbstractCairoTest {
         assertParallel(
                 "SELECT sum(length(CASE WHEN x % 2 = 0 THEN 'W'::VARCHAR ELSE CASE WHEN x % 3 = 0 THEN 'PNP' ELSE 'QQQQ' END END)) FROM t",
                 ASYNC_GROUP_BY,
+                new String[]{"Group By", "Table Scan"},
                 false,
                 "sum\n1400000\n"
         );
@@ -253,8 +255,11 @@ public class ParallelStringFunctionTest extends AbstractCairoTest {
                     bindVariableService.setStr("b", "QQQQ");
                     final String query = "SELECT count() FROM t WHERE length_bytes(CASE WHEN x % 3 = 0 THEN :a ELSE :b END) = 3";
                     try (RecordCursorFactory factory = compiler.compile(query, sqlExecutionContext).getRecordCursorFactory()) {
-                        final AsyncFilterAtom atom = (AsyncFilterAtom) TestUtils.findAtom(factory, query);
-                        Assert.assertSame(atom.getFilter(-1), atom.getFilter(0));
+                        // AsyncFilterAtom is a LEGACY parallel filter internal; BATCH evaluates the same bind variables without it.
+                        if (sqlExecutionContext.getQueryEngine() == QueryEngine.LEGACY) {
+                            final AsyncFilterAtom atom = (AsyncFilterAtom) TestUtils.findAtom(factory, query);
+                            Assert.assertSame(atom.getFilter(-1), atom.getFilter(0));
+                        }
                         // a, b and the rows of 3 bytes: the multiples of 3 are a third of the rows
                         final Object[][] runs = {
                                 {"PNP", "QQQQ", 200_000L},
@@ -284,6 +289,7 @@ public class ParallelStringFunctionTest extends AbstractCairoTest {
         assertParallel(
                 "SELECT sum(length_bytes(CASE WHEN x % 3 = 0 THEN 'PNP' ELSE 'QQQQ' END)) FROM t",
                 ASYNC_GROUP_BY,
+                new String[]{"Group By", "Table Scan"},
                 false,
                 "sum\n2200000\n"
         );
@@ -314,14 +320,14 @@ public class ParallelStringFunctionTest extends AbstractCairoTest {
     }
 
     private void assertFilter(String query, long expectedCount) throws Exception {
-        assertParallel(query, ASYNC_FILTER, false, "count\n" + expectedCount + "\n");
+        assertParallel(query, ASYNC_FILTER, new String[]{"Group By", "Table Scan", "filter:"}, false, "count\n" + expectedCount + "\n");
     }
 
     // 1_000 groups in a sharded map, over the top-K threshold, so the top-K runs one task per shard.
     private void assertParallelTopK(String query, String expected, boolean expectsDescTimestamp) throws Exception {
         setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_SHARDING_THRESHOLD, 1);
         setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_TOP_K_THRESHOLD, 10);
-        assertParallel(query, ASYNC_GROUP_BY, true, expected, true, expectsDescTimestamp);
+        assertParallel(query, ASYNC_GROUP_BY, new String[]{"Top K", "Group By", "Table Scan"}, true, expected, true, expectsDescTimestamp);
     }
 
     // Only the per-shard top-K takes lists from the atom; the single-threaded top-K fills the caller's list.
@@ -341,16 +347,17 @@ public class ParallelStringFunctionTest extends AbstractCairoTest {
     }
 
     private void assertGroupBy(String query, String expected) throws Exception {
-        assertParallel(query, ASYNC_GROUP_BY, true, expected);
+        assertParallel(query, ASYNC_GROUP_BY, new String[]{"Sort", "Group By", "Table Scan"}, true, expected);
     }
 
-    private void assertParallel(String query, String planFragment, boolean supportsRandomAccess, String expected) throws Exception {
-        assertParallel(query, planFragment, supportsRandomAccess, expected, false, false);
+    private void assertParallel(String query, String planFragment, String[] batchPlanFragments, boolean supportsRandomAccess, String expected) throws Exception {
+        assertParallel(query, planFragment, batchPlanFragments, supportsRandomAccess, expected, false, false);
     }
 
     private void assertParallel(
             String query,
             String planFragment,
+            String[] batchPlanFragments,
             boolean supportsRandomAccess,
             String expected,
             boolean expectsParallelTopK,
@@ -372,13 +379,15 @@ public class ParallelStringFunctionTest extends AbstractCairoTest {
                             .noLeakCheck()
                             .supportsRandomAccess(supportsRandomAccess)
                             .expectSize()
-                            .withPlanContaining(planFragment);
+                            .withPlanContaining(planFragment)
+                            .withBatchPlanContaining(batchPlanFragments);
                     if (expectsDescTimestamp) {
                         // the sort on a TIMESTAMP column makes it the designated timestamp of the result
                         assertion.timestampDesc("c");
                     }
                     assertion.returns(expected);
-                    if (expectsParallelTopK) {
+                    // AsyncGroupByAtom sharded top-K list check inspects LEGACY parallel GroupBy internals.
+                    if (expectsParallelTopK && sqlExecutionContext.getQueryEngine() == QueryEngine.LEGACY) {
                         assertTopKRunsOnShards(engine, sqlExecutionContext, query);
                     }
                 },

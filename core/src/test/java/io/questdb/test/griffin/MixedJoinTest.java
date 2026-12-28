@@ -78,7 +78,7 @@ public class MixedJoinTest extends AbstractCairoTest {
                     + " ASOF JOIN lp_mix_b b ON a.s=b.s LEFT JOIN lp_mix_c c ON b.s=c.s AND b.s IN('A','B') ORDER BY aid";
             final String expected = "aid\tbs\tupper_bs\tcs\n1\tA\tA\tA\n2\tB\tB\tB\n3\t\t\t\n";
             for (boolean isFullFat : new boolean[]{false, true}) {
-                assertRows(sql, expected, isFullFat, "symbolKeyJoin: true");
+                assertRows(sql, expected, isFullFat, isBatchEngine() ? "Hash Left Join" : "symbolKeyJoin: true");
                 RecordCursorFactory retained = null;
                 try {
                     final String expectedPlan;
@@ -215,8 +215,12 @@ public class MixedJoinTest extends AbstractCairoTest {
                 assertQuery("SELECT a.id FROM lp_mix_a a " + operations.getQuick(i)
                         + " JOIN lp_mix_b b ON a.k=b.k ASOF JOIN lp_mix_c c ON a.k=c.k").noLeakCheck().fails(62, "left side of time series join has no timestamp");
             }
-            assertQuery("SELECT a.id FROM lp_mix_a a LEFT JOIN lp_mix_b b ON a.k=b.k"
-                    + " ASOF JOIN (SELECT * FROM lp_mix_c ORDER BY ts DESC) c ON a.k=c.k").noLeakCheck().fails(60, "right side of time series join doesn't have ASC timestamp order");
+            assertBatchSortsJoinSide(
+                    "SELECT a.id, c.id FROM lp_mix_a a LEFT JOIN lp_mix_b b ON a.k=b.k ASOF JOIN (SELECT * FROM lp_mix_c ORDER BY ts DESC) c ON a.k=c.k",
+                    66,
+                    "right side of time series join doesn't have ASC timestamp order",
+                    "SELECT a.id, c.id FROM lp_mix_a a LEFT JOIN lp_mix_b b ON a.k=b.k ASOF JOIN lp_mix_c c ON a.k=c.k"
+            );
             assertQuery("SELECT a.id FROM lp_mix_a a LEFT JOIN lp_mix_b b ON a.k=b.k"
                     + " ASOF JOIN lp_mix_c c ON a.k=c.k TOLERANCE 0s").noLeakCheck().fails(102, "zero is not a valid tolerance value");
             assertRows("SELECT a.id aid,b.id bid,c.id cid FROM lp_mix_a a LEFT JOIN lp_mix_b b ON a.k=b.k"
@@ -233,7 +237,14 @@ public class MixedJoinTest extends AbstractCairoTest {
             try (RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
                 assertRowsOnly(factory, expected);
                 if (algorithm != null) {
-                    TestUtils.assertContains(planText(factory), algorithm);
+                    final String expectedAlgorithm = isBatchEngine()
+                            ? algorithm
+                            .replace("Hash Left Outer Join", "Hash Left Join")
+                            .replace("Hash Right Outer Join", "Hash Right Join")
+                            .replace("Hash Full Outer Join", "Hash Full Join")
+                            .replace("AsOf Join", "Asof Join")
+                            : algorithm;
+                    TestUtils.assertContains(planText(factory), expectedAlgorithm);
                 }
             }
         } finally {

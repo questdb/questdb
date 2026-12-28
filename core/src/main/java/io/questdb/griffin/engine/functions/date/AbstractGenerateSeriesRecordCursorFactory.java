@@ -40,7 +40,7 @@ import io.questdb.griffin.batch.BatchSource;
 import io.questdb.griffin.batch.BatchSourceProvider;
 import io.questdb.griffin.batch.BatchView;
 import io.questdb.griffin.batch.ColumnBuffer;
-import io.questdb.griffin.batch.ExplainNode;
+import io.questdb.griffin.batch.plan.ExplainNode;
 import io.questdb.griffin.engine.functions.table.TableFunctionArguments;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
@@ -148,6 +148,10 @@ public abstract class AbstractGenerateSeriesRecordCursorFactory extends Abstract
         CairoException.rethrowCleanupFailure(arguments.closeFunctions(null));
     }
 
+    boolean hasConstantArguments() {
+        return startFunc.isConstant() && endFunc.isConstant() && stepFunc.isConstant();
+    }
+
     /**
      * Abstract base class for generate_series record cursors.
      */
@@ -165,70 +169,8 @@ public abstract class AbstractGenerateSeriesRecordCursorFactory extends Abstract
     }
 
     /**
-     * The rows start + step * i, for i from 0 below size, of a series whose step has a constant width. The record
-     * cursors and the batch sources walk it alike.
-     */
-    static final class ArithmeticSeries {
-        // Rows already handed out. The walk counts rather than comparing value with end: neither end of the series is
-        // bounds-checked, so every arithmetic position, toTop()'s start - step included, can run off the end of the
-        // long range, and a comparison cannot tell a wrapped value from an in-range one.
-        long rowIndex;
-        long size;
-        long start;
-        long step;
-        long value;
-
-        boolean next() {
-            if (rowIndex >= size) {
-                return false;
-            }
-            value = valueAt(rowIndex++);
-            return true;
-        }
-
-        void of(long start, long end, long step, int stepPosition) throws SqlException {
-            if (step == 0) {
-                throw SqlException.$(stepPosition, "step cannot be zero");
-            }
-            of(start, end, step, step > 0);
-        }
-
-        /**
-         * Swaps the ends when the step runs against them, so that they bound a range.
-         */
-        void of(long start, long end, long step, boolean isAscending) {
-            if (start <= end && !isAscending || start >= end && isAscending) {
-                final long temp = start;
-                start = end;
-                end = temp;
-            }
-            // The span between the ends can need the 64th bit, so subtract in the direction that cannot go negative
-            // and divide the result as unsigned. Math.abs(step) is likewise the step's magnitude read unsigned, which
-            // is what a step of Long.MIN_VALUE needs. Saturate on the +1 rather than wrapping: a count no long can
-            // hold must not come back as a negative row count.
-            final long steps = Long.divideUnsigned(end >= start ? end - start : start - end, Math.abs(step));
-            this.size = steps < 0 || steps == Long.MAX_VALUE ? Long.MAX_VALUE : steps + 1;
-            this.start = start;
-            this.step = step;
-            toTop();
-        }
-
-        void toTop() {
-            rowIndex = 0;
-            value = valueAt(-1);
-        }
-
-        /**
-         * Every row of the series fits in a long even when the span between the ends does not. The multiply may wrap
-         * on the way there; two's complement carries it back, so the sum is exact for every row the size admits.
-         */
-        long valueAt(long index) {
-            return start + step * index;
-        }
-    }
-
-    /**
-     * Produces the rows of a series in batches, walking the series as the record cursor of its variant does.
+     * Produces the rows of a series in batches, walking the series as the record cursor of its variant does: each row
+     * depends on the one before it.
      */
     abstract static class SeriesBatchSource implements BatchSource {
         private final BatchView batch;

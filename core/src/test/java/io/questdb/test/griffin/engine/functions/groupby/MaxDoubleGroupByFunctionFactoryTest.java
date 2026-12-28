@@ -24,13 +24,16 @@
 
 package io.questdb.test.griffin.engine.functions.groupby;
 
+import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.std.Numbers;
 import io.questdb.std.Rnd;
+import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import org.junit.Assert;
 import org.junit.Test;
@@ -380,12 +383,30 @@ public class MaxDoubleGroupByFunctionFactoryTest extends AbstractCairoTest {
         );
 
         for (String align : new String[]{"first observation", "calendar"}) {
-            assertException(
-                    "select b, max(a), k from (x where b = 'PEHN' union all x where b = 'VTJW') timestamp(k) "
-                            + "sample by 3h fill(linear) align to " + align + " order by 3, 2, 1",
-                    -1,
-                    "SAMPLE BY FILL(LINEAR) requires ascending designated timestamp order"
-            );
+            final String unorderedSql = "select b, max(a), k from (x where b = 'PEHN' union all x where b = 'VTJW') timestamp(k) "
+                    + "sample by 3h fill(linear) align to " + align + " order by 3, 2, 1";
+            if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                // BATCH treats TIMESTAMP(k) over UNION ALL as unordered and sorts by k in TimeOrder; match LEGACY ORDER BY k ASC.
+                final String orderedSql = "select b, max(a), k from (select * from (x where b = 'PEHN' union all x where b = 'VTJW') order by k asc) timestamp(k) "
+                        + "sample by 3h fill(linear) align to " + align + " order by 3, 2, 1";
+                final String expected;
+                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                try (RecordCursorFactory ref = select(orderedSql);
+                     RecordCursor cursor = ref.getCursor(sqlExecutionContext)) {
+                    final StringSink expectedSink = new StringSink();
+                    CursorPrinter.println(cursor, ref.getMetadata(), expectedSink);
+                    expected = expectedSink.toString();
+                } finally {
+                    sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+                }
+                assertQuery(unorderedSql).noLeakCheck().timestamp("k").returns(expected);
+            } else {
+                assertException(
+                        unorderedSql,
+                        -1,
+                        "SAMPLE BY FILL(LINEAR) requires ascending designated timestamp order"
+                );
+            }
         }
     }
 }

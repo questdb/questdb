@@ -192,6 +192,18 @@ mod tests {
             assert_eq!(lower_unit(unit), lower_of(unit), "{unit:04X}");
         }
         assert_eq!(lower_unit(0xD801), 0xD801);
+        // FoldedMatch relies on U+0130 ('İ' -> 'i') and U+212A ('K' -> 'k') being the
+        // ONLY non-ASCII BMP units that lowercase into ASCII.
+        let mut non_ascii_to_ascii = Vec::new();
+        for unit in 0x80u16..=u16::MAX {
+            if lower_unit(unit) < 0x80 {
+                non_ascii_to_ascii.push((unit, lower_unit(unit)));
+            }
+        }
+        assert_eq!(
+            non_ascii_to_ascii,
+            vec![(0x0130, b'i' as u16), (0x212A, b'k' as u16)]
+        );
     }
 
     #[test]

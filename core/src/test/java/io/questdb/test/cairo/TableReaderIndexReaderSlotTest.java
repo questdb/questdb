@@ -242,6 +242,7 @@ public class TableReaderIndexReaderSlotTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .timestamp("ts")
                     .withPlanContaining("Index forward scan on: s1")
+                    .withBatchPlanContaining("Frame Scan", "filter: s1 = 'a'", "selectivity:")
                     .returns("ts\ts1\tr\n2024-01-01T10:00:00.000000Z\ta\ta\n");
         });
     }
@@ -417,6 +418,7 @@ public class TableReaderIndexReaderSlotTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .timestampDesc("ts")
                     .withPlanContaining("Index backward scan on: x")
+                    .withBatchPlanContaining("Frame Scan", "filter: x = 'a'", "order: ts desc", "selectivity:")
                     .returns("""
                             ts\tx
                             2024-01-02T10:00:00.000000Z\ta
@@ -438,6 +440,7 @@ public class TableReaderIndexReaderSlotTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .timestampDesc("ts")
                     .withPlanContaining("Index backward scan on: s")
+                    .withBatchPlanContaining("Frame Scan", "filter: s = 'a'", "order: ts desc", "selectivity:")
                     .returns("""
                             ts\ts
                             2024-01-02T10:00:00.000000Z\ta
@@ -511,6 +514,7 @@ public class TableReaderIndexReaderSlotTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .timestamp("ts")
                     .withPlanContaining("Index forward scan on: " + column)
+                    .withBatchPlanContaining("Frame Scan", "filter: " + column + " = 'a'", "selectivity:")
                     .returns("ts\t" + column + "\n"
                             + rewrittenRow
                             + "2024-01-01T10:00:00.000000Z\ta\n"
@@ -520,6 +524,7 @@ public class TableReaderIndexReaderSlotTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .timestampDesc("ts")
                     .withPlanContaining("Index backward scan on: " + column)
+                    .withBatchPlanContaining("Frame Scan", "filter: " + column + " = 'a'", "order: ts desc", "selectivity:")
                     .returns("ts\t" + column + "\n"
                             + "2024-01-02T10:00:00.000000Z\ta\n"
                             + secondRow

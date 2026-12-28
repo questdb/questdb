@@ -23,8 +23,8 @@
  ******************************************************************************/
 
 #![feature(allocator_api)]
+#![feature(maybe_uninit_fill)]
 #![feature(portable_simd)]
-#![feature(once_cell_try)]
 extern crate core;
 pub extern crate jni;
 

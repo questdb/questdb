@@ -33,6 +33,7 @@ import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.async.UnorderedPageFrameSequence;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.TextPlanSink;
@@ -111,6 +112,11 @@ public class ParallelGroupByErrorTest extends AbstractCairoTest {
                     "SELECT k, approx_count_distinct(vk) FROM err_t WHERE lk IS NOT NULL",
             };
             for (String sql : queries) {
+                if (ctx.getQueryEngine() == QueryEngine.BATCH) {
+                    // PerWorkerLocks and UnorderedPageFrameSequence slot-release ordering are LEGACY AsyncGroupBy internals.
+                    assertImplicitCastFailure(eng, ctx, sql);
+                    continue;
+                }
                 try (RecordCursorFactory factory = eng.select(sql, ctx)) {
                     final AsyncGroupByRecordCursorFactory asyncFactory = unwrapAsyncGroupByFactory(factory);
                     final UnorderedPageFrameSequence<AsyncGroupByAtom> frameSequence = asyncFactory.getFrameSequence();
@@ -337,27 +343,35 @@ public class ParallelGroupByErrorTest extends AbstractCairoTest {
                     INSERT INTO big_t
                     SELECT timestamp_sequence('2024-01-01', 60_000_000L), (x % 100)::INT, lpad(x::VARCHAR, 64, 'a')
                     FROM long_sequence(2000)""", ctx);
-            for (int i = 0; i < 16; i++) {
-                try (RecordCursorFactory factory = eng.select("SELECT k, vk FROM big_t ORDER BY vk LIMIT 1000", ctx)) {
-                    final TextPlanSink sink = new TextPlanSink();
-                    sink.of(factory, ctx);
-                    Assert.assertTrue(sink.getSink().toString().contains("Async Top K"));
-                    boolean failed = false;
-                    try (RecordCursor cursor = factory.getCursor(ctx)) {
-                        while (cursor.hasNext()) {
-                            // consume
+            final String sql = "SELECT k, vk FROM big_t ORDER BY vk LIMIT 1000";
+            // CAIRO_SQL_SORT_KEY_MAX_BYTES bounds LEGACY EncodedSort only; BATCH enforces CAIRO_QUERY_MEMORY_LIMIT_BYTES.
+            if (ctx.getQueryEngine() != QueryEngine.BATCH) {
+                for (int i = 0; i < 16; i++) {
+                    try (RecordCursorFactory factory = eng.select(sql, ctx)) {
+                        final TextPlanSink sink = new TextPlanSink();
+                        sink.of(factory, ctx);
+                        Assert.assertTrue(sink.getSink().toString().contains("Async Top K"));
+                        boolean failed = false;
+                        try (RecordCursor cursor = factory.getCursor(ctx)) {
+                            while (cursor.hasNext()) {
+                                // consume
+                            }
+                        } catch (CairoException e) {
+                            Assert.assertTrue(
+                                    "unexpected message: " + e.getMessage(),
+                                    e.getMessage().contains("cairo.sql.sort.key.max.bytes")
+                            );
+                            failed = true;
                         }
-                    } catch (CairoException e) {
-                        Assert.assertTrue(
-                                "unexpected message: " + e.getMessage(),
-                                e.getMessage().contains("cairo.sql.sort.key.max.bytes")
-                        );
-                        failed = true;
+                        Assert.assertTrue("expected EncodedSort memory cap breach", failed);
+                        TestUtils.assertNoSlotLeak(factory, sql);
                     }
-                    Assert.assertTrue("expected EncodedSort memory cap breach", failed);
-                    TestUtils.assertNoSlotLeak(factory, "SELECT k, vk FROM big_t ORDER BY vk LIMIT 1000");
                 }
             }
+            assertQuery(sql).withEngine(eng).withContext(ctx).noLeakCheck()
+                    .withBatchPlanContaining("Top K", "limit: 1000")
+                    .assertsPlanContaining("Async Top K");
+            assertBatchMemoryLimit(eng, ctx, sql, 4 * 1024L);
         });
     }
 
@@ -382,11 +396,19 @@ public class ParallelGroupByErrorTest extends AbstractCairoTest {
     ) throws Exception {
         try (RecordCursorFactory factory = eng.select(sql, ctx)) {
             if (expectedPlanFragment != null) {
+                // BATCH names Top K and Hash Join operators without LEGACY's "Async Top K" / "Hash Join Group By" prefixes.
+                final String expected = ctx.getQueryEngine() == QueryEngine.BATCH
+                        ? switch (expectedPlanFragment) {
+                    case "Async Top K" -> "Top K";
+                    case "Hash Join Group By" -> "Hash Join";
+                    default -> expectedPlanFragment;
+                }
+                        : expectedPlanFragment;
                 final TextPlanSink sink = new TextPlanSink();
                 sink.of(factory, ctx);
                 Assert.assertTrue(
-                        "expected plan containing '" + expectedPlanFragment + "', got:\n" + sink.getSink(),
-                        sink.getSink().toString().contains(expectedPlanFragment)
+                        "expected plan containing '" + expected + "', got:\n" + sink.getSink(),
+                        sink.getSink().toString().contains(expected)
                 );
             }
             final AtomicBoolean failed = new AtomicBoolean(false);
@@ -400,7 +422,10 @@ public class ParallelGroupByErrorTest extends AbstractCairoTest {
                 failed.set(true);
             }
             Assert.assertTrue("expected ImplicitCastException for: " + sql, failed.get());
-            TestUtils.assertNoSlotLeak(factory, sql);
+            if (ctx.getQueryEngine() != QueryEngine.BATCH) {
+                // assertNoSlotLeak inspects LEGACY Async* factory PerWorkerLocks atoms.
+                TestUtils.assertNoSlotLeak(factory, sql);
+            }
         }
     }
 
@@ -411,6 +436,11 @@ public class ParallelGroupByErrorTest extends AbstractCairoTest {
             int iterations
     ) throws Exception {
         for (int iter = 0; iter < iterations; iter++) {
+            if (ctx.getQueryEngine() == QueryEngine.BATCH) {
+                // AsyncGroupByRecordCursorFactory sharding and PerWorkerLocks hooks are LEGACY-only internals.
+                assertImplicitCastFailure(eng, ctx, sql);
+                continue;
+            }
             try (RecordCursorFactory factory = eng.select(sql, ctx)) {
                 final AsyncGroupByRecordCursorFactory asyncFactory = unwrapAsyncGroupByFactory(factory);
                 final AsyncGroupByAtom atom = asyncFactory.getAtom();

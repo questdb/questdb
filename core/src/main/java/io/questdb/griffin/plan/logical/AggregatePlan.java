@@ -35,11 +35,14 @@ import io.questdb.std.ObjectFactory;
 public final class AggregatePlan extends GroupingPlan {
     public static final ObjectFactory<AggregatePlan> FACTORY = AggregatePlan::new;
     private final ObjList<IntList> groupingSets = new ObjList<>();
+    // per output column the most digits of its value, empty until derived, see addValueDigits()
+    private final IntList valueDigits = new IntList();
     private Algorithm algorithm;
     private PlanToFactoryRules.AggregateFactory factory;
     private HashJoinAggregation hashJoin;
     private boolean isInputOrderKept;
     private boolean isStreamBackward;
+    private boolean isStreamInputReversed;
     private int readerCount;
     private SortDirection requestedDirection;
     private int requestedOrderColumnId = -1;
@@ -53,11 +56,13 @@ public final class AggregatePlan extends GroupingPlan {
     public void clear() {
         super.clear();
         groupingSets.clear();
+        valueDigits.clear();
         algorithm = null;
         factory = null;
         hashJoin = null;
         isInputOrderKept = false;
         isStreamBackward = false;
+        isStreamInputReversed = false;
         readerCount = 0;
         requestedDirection = null;
         requestedOrderColumnId = -1;
@@ -73,6 +78,15 @@ public final class AggregatePlan extends GroupingPlan {
      */
     public void addReader() {
         readerCount++;
+    }
+
+    /**
+     * Records what the batch planner derives of the values of the next output column, once the optimiser has fixed them:
+     * the most {@code digits} of a decimal or an integer value, -1 when nothing tells any.
+     */
+    public void addValueDigits(int digits) {
+        assert !hasValueDigits();
+        valueDigits.add(digits);
     }
 
     /**
@@ -182,9 +196,24 @@ public final class AggregatePlan extends GroupingPlan {
         return streamKeyIndex;
     }
 
+    /**
+     * The most digits of a value of the output column at {@code index}, or -1, see {@link #addValueDigits}.
+     */
+    public int getValueDigits(int index) {
+        assert hasValueDigits();
+        return valueDigits.getQuick(index);
+    }
+
     @Override
     public boolean hasGroupingSets() {
         return groupingSets.size() > 0;
+    }
+
+    /**
+     * Whether the batch planner derived the digits of every output column, see {@link #addValueDigits}.
+     */
+    public boolean hasValueDigits() {
+        return valueDigits.size() == getOutput().getColumnCount();
     }
 
     /**
@@ -205,12 +234,22 @@ public final class AggregatePlan extends GroupingPlan {
     }
 
     /**
-     * Whether the stream GROUP BY reads the page frames of its input backward, emitting its groups in descending key
-     * order.
+     * Whether the stream GROUP BY emits its groups in descending key order: either because its input already arrives
+     * descending or because operator planning reversed a forward scan of its input, see
+     * {@link #isStreamInputReversed()}.
      */
     public boolean isStreamBackward() {
         checkPhysicalRead("AggregatePlan.isStreamBackward");
         return isStreamBackward;
+    }
+
+    /**
+     * Whether operator planning reversed a forward scan under this stream GROUP BY, so input rows arrive in reverse of
+     * the input order and row order within each group must be inverted back.
+     */
+    public boolean isStreamInputReversed() {
+        checkPhysicalRead("AggregatePlan.isStreamInputReversed");
+        return isStreamInputReversed;
     }
 
     /**
@@ -282,13 +321,24 @@ public final class AggregatePlan extends GroupingPlan {
 
     /**
      * Records how the GROUP BY groups its rows: by hash for a negative {@code streamKeyIndex}, else as a stream by the
-     * grouping expression at that index, scanning backward when {@code isStreamBackward}, see
+     * grouping expression at that index, emitting groups descending when {@code isStreamBackward}, see
      * {@link #getStreamKeyIndex()}.
      */
     public void setStreaming(int streamKeyIndex, boolean isStreamBackward) {
+        setStreaming(streamKeyIndex, isStreamBackward, false);
+    }
+
+    /**
+     * Records how the GROUP BY groups its rows: by hash for a negative {@code streamKeyIndex}, else as a stream by the
+     * grouping expression at that index, emitting groups descending when {@code isStreamBackward}, and inverting
+     * intra-group row order when {@code isStreamInputReversed} because a forward scan was flipped backward.
+     */
+    public void setStreaming(int streamKeyIndex, boolean isStreamBackward, boolean isStreamInputReversed) {
         assert streamKeyIndex >= 0 || !isStreamBackward;
+        assert isStreamBackward || !isStreamInputReversed;
         this.streamKeyIndex = streamKeyIndex;
         this.isStreamBackward = isStreamBackward;
+        this.isStreamInputReversed = isStreamInputReversed;
     }
 
     @Override
@@ -300,6 +350,7 @@ public final class AggregatePlan extends GroupingPlan {
         visitor.reference("hashJoin", hashJoin);
         visitor.fact("isInputOrderKept", isInputOrderKept);
         visitor.fact("isStreamBackward", isStreamBackward);
+        visitor.fact("isStreamInputReversed", isStreamInputReversed);
         visitor.fact("readerCount", readerCount);
         visitor.fact("requestedDirection", requestedDirection);
         visitor.fact("requestedOrderColumnId", requestedOrderColumnId);
@@ -308,6 +359,7 @@ public final class AggregatePlan extends GroupingPlan {
         visitor.fact("sharedConsumerCount", sharedConsumerCount);
         visitor.fact("sourceReadCount", sourceReadCount);
         visitor.fact("streamKeyIndex", streamKeyIndex);
+        visitor.facts("valueDigits", valueDigits);
     }
 
     /**

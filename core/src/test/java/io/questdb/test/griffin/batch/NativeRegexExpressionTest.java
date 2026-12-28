@@ -25,13 +25,18 @@
 package io.questdb.test.griffin.batch;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoException;
+import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.TableWriter;
-import io.questdb.griffin.batch.kernel.NativeExpressions;
+import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
+import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
+import io.questdb.griffin.QueryEngine;
+import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.functions.regex.RegexpReplaceVarcharFunctionFactory;
-import io.questdb.std.MemoryTag;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
-import io.questdb.std.Unsafe;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
@@ -79,19 +84,82 @@ public class NativeRegexExpressionTest extends AbstractCairoTest {
             "", "x", "$0", "$1", "$2", "<$1>", "$1$0", "$10", "\\$1", "\\\\", "\\", "$", "$a", "${name}", "${other}", "${}", "${1a}", "${name", "\u00e9$0\ud83d\ude00", "$1\u20ac"
     };
     private static final int ROUNDS = Integer.getInteger("questdb.fuzz.regex", 60);
+    // an error without a timeout behind it. It reads a text without one from each of its characters to its end
+    private static final String SLOW_PATTERN = ".*error(?!.*timeout)";
     private final ObjList<String> texts = new ObjList<>();
 
+    /**
+     * A pattern that takes a time exponential in the length of the text, for which LEGACY has no limit and no cancel,
+     * ends the query once the matcher took its steps. The next query runs.
+     */
     @Test
-    public void testErrorsOfCells() throws Exception {
+    public void testCancelWithinABatch() throws Exception {
+        // the rows of one batch take many calls of the engine, between which the query sees that it is cancelled
         assertMemoryLeak(() -> {
-            // the limit takes seconds to reach, so the test writes the error
-            final long error = Unsafe.calloc(NativeExpressions.CELL_ERROR_SIZE, MemoryTag.NATIVE_DEFAULT);
+            execute("CREATE TABLE t AS (SELECT x, 1 k, rpad(x::VARCHAR, 6_000, 'a')::VARCHAR v, rpad(x::VARCHAR, 6_000, 'a')::SYMBOL y FROM long_sequence(25))");
+            execute("CREATE TABLE u AS (SELECT 1 k, 'bb' z)");
+            final SqlExecutionCircuitBreaker previous = sqlExecutionContext.getCircuitBreaker();
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+            final CancellingBreaker breaker = new CancellingBreaker();
+            ((SqlExecutionContextImpl) sqlExecutionContext).with(breaker);
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             try {
-                Unsafe.putShort(error + NativeExpressions.CELL_ERROR_KIND_OFFSET, (short) NativeExpressions.ERROR_REGEX_STEPS);
-                Unsafe.putLong(error + NativeExpressions.CELL_ERROR_A_OFFSET, 1_000);
-                TestUtils.assertContains(NativeExpressions.cellError(error).getMessage(), "regular expression takes too many steps [limit=1000]");
+                for (String sql : new String[]{
+                        "SELECT x FROM t WHERE v !~ '<pattern>'",
+                        "SELECT x FROM t WHERE y !~ '<pattern>'",
+                        "SELECT x, v ~ '<pattern>' FROM t",
+                        "SELECT v ~ '<pattern>' m, count() FROM t",
+                        "SELECT t.x FROM t JOIN u ON t.k = u.k WHERE (t.v || u.z) !~ '<pattern>'",
+                        "SELECT t.x, u.z FROM t LEFT JOIN u ON t.k = u.k AND (t.v || u.z) ~ '<pattern>'",
+                }) {
+                    final int quickChecks;
+                    try (RecordCursorFactory factory = select(sql.replace("<pattern>", "error"))) {
+                        quickChecks = breaker.run(factory, 0);
+                    }
+                    try (RecordCursorFactory factory = select(sql.replace("<pattern>", SLOW_PATTERN))) {
+                        final int checks = breaker.run(factory, 0);
+                        Assert.assertTrue(sql + ", " + checks + " checks, " + quickChecks + " without a slow row", checks >= quickChecks + 15);
+                        for (int cancelAt : new int[]{checks / 3, checks / 2}) {
+                            final CairoException e = Assert.assertThrows(CairoException.class, () -> breaker.run(factory, cancelAt));
+                            Assert.assertTrue(e.isCancellation());
+                            Assert.assertEquals(sql, cancelAt, breaker.checks);
+                        }
+                        Assert.assertEquals(sql, checks, breaker.run(factory, 0));
+                    }
+                }
             } finally {
-                Unsafe.free(error, NativeExpressions.CELL_ERROR_SIZE, MemoryTag.NATIVE_DEFAULT);
+                sqlExecutionContext.setQueryEngine(previousEngine);
+                ((SqlExecutionContextImpl) sqlExecutionContext).with(previous);
+            }
+        });
+    }
+
+    @Test
+    public void testHostilePatternEndsTheQuery() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t AS (SELECT x, rpad('a', 60, 'a') s FROM long_sequence(3))");
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            try {
+                for (String projection : new String[]{"s ~ '(a+)+\\1b'", "regexp_replace(s, '(a+)+\\1b', 'x')"}) {
+                    assertQuery("SELECT " + projection + " FROM t").noLeakCheck().fails(-1, "regular expression takes too many steps [limit=134217728]");
+                }
+                try (RecordCursorFactory factory = select("SELECT s ~ '(a+)+\\1b' FROM t"); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    // the data is at fault and not the engine (CellError path)
+                    final CairoException failure = Assert.assertThrows(CairoException.class, () -> CursorPrinter.println(cursor, factory.getMetadata(), new StringSink()));
+                    Assert.assertFalse(failure.isCritical());
+                    Assert.assertFalse(failure.isKernelDefect());
+                }
+                // KernelError::query path across JNI also produces a non-critical, non-defect CairoException
+                try (RecordCursorFactory factory = select("SELECT approx_median(-1.0) FROM long_sequence(1)"); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    final CairoException failure = Assert.assertThrows(CairoException.class, () -> CursorPrinter.println(cursor, factory.getMetadata(), new StringSink()));
+                    TestUtils.assertContains(failure.getFlyweightMessage(), "Negative values cannot be recorded");
+                    Assert.assertFalse(failure.isCritical());
+                    Assert.assertFalse(failure.isKernelDefect());
+                }
+                assertQuery("SELECT count() FROM t WHERE s ~ '(a+)\\1$'").noLeakCheck().noRandomAccess().sizeMayVary().returns("count\n3\n");
+            } finally {
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
         });
     }
@@ -190,6 +258,76 @@ public class NativeRegexExpressionTest extends AbstractCairoTest {
                 }
                 compare(projection.toString());
             }
+        });
+    }
+
+    @Test
+    public void testManySlowTexts() throws Exception {
+        // the pattern looks for an error from each start of a text: 20 texts take more steps together than one may
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE t AS (
+                        SELECT x, (x % 3)::INT k, v, v::STRING s, v::SYMBOL y FROM (
+                            SELECT x, CASE x % 5
+                                WHEN 0 THEN rpad(x::VARCHAR, 3_000, 'a')
+                                WHEN 1 THEN x || ' error ' || rpad('', 2_000, 'b')
+                                WHEN 2 THEN x || ' error ' || rpad('', 2_000, 'b') || ' timeout'
+                                WHEN 3 THEN x || ' timeout error \u00e9'
+                            END::VARCHAR v
+                            FROM long_sequence(100)
+                        )
+                    )
+                    """);
+            execute("CREATE TABLE u AS (SELECT (x % 3)::INT k, CASE WHEN x = 1 THEN 'timeout' ELSE 'error' END z FROM long_sequence(2))");
+            final StringSink matching = new StringSink();
+            final StringSink others = new StringSink();
+            final StringSink projected = new StringSink();
+            final StringSink joined = new StringSink();
+            final StringSink extended = new StringSink();
+            int matchCount = 0;
+            for (int x = 1; x <= 100; x++) {
+                final boolean isMatch = x % 5 == 1 || x % 5 == 3;
+                matchCount += isMatch ? 1 : 0;
+                (isMatch ? matching : others).put(x).put('\n');
+                final int length = switch (x % 5) {
+                    case 0 -> 3_000;
+                    case 1 -> 2_001;
+                    case 2 -> Integer.toString(x).length() + 2_015;
+                    case 3 -> 2;
+                    default -> -1;
+                };
+                projected.put(x).put('\t').put(isMatch).put('\t').put(!isMatch).put('\t').put(length).put('\n');
+                // a timeout behind the text where k is 1, an error where it is 2; NULL || z is z
+                final boolean isJoined = x % 3 == 2;
+                if (isJoined) {
+                    joined.put(x).put('\n');
+                }
+                extended.put(x).put('\t').put(isJoined ? "error" : "").put('\n');
+            }
+            final String expectedMatches = "x\n" + matching;
+            final QueryEngine previous = sqlExecutionContext.getQueryEngine();
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            try {
+                for (String column : new String[]{"v", "s", "y"}) {
+                    assertQuery("SELECT x FROM t WHERE " + column + " ~ '" + SLOW_PATTERN + "'").noLeakCheck().noRandomAccess().sizeMayVary().returns(expectedMatches);
+                }
+                assertQuery("SELECT x FROM t WHERE v !~ '" + SLOW_PATTERN + "'").noLeakCheck().noRandomAccess().sizeMayVary().returns("x\n" + others);
+                assertQuery("SELECT x, v ~ '" + SLOW_PATTERN + "' a, s !~ '" + SLOW_PATTERN + "' b, length(regexp_replace(s, '" + SLOW_PATTERN + "', '')) c FROM t")
+                        .noLeakCheck().noRandomAccess().sizeMayVary().returns("x\ta\tb\tc\n" + projected);
+                assertQuery("SELECT y ~ '" + SLOW_PATTERN + "' m, count() FROM t ORDER BY m")
+                        .noLeakCheck().noRandomAccess().sizeMayVary().returns("m\tcount\nfalse\t" + (100 - matchCount) + "\ntrue\t" + matchCount + "\n");
+                assertQuery("SELECT t.x FROM t JOIN u ON t.k = u.k WHERE (t.s || u.z) ~ '" + SLOW_PATTERN + "' ORDER BY x")
+                        .noLeakCheck().noRandomAccess().sizeMayVary().returns("x\n" + joined);
+                assertQuery("SELECT t.x, u.z FROM t LEFT JOIN u ON t.k = u.k AND (t.s || u.z) ~ '" + SLOW_PATTERN + "' ORDER BY x")
+                        .noLeakCheck().noRandomAccess().sizeMayVary().returns("x\tz\n" + extended);
+            } finally {
+                sqlExecutionContext.setQueryEngine(previous);
+            }
+            // what counts its rows counts each once
+            new NativeExpressionComparison(sqlExecutionContext, "x, v, s, y", "t").ordered().compare(
+                    "rnd_int(), timestamp_sequence(0, 1_000), v ~ '" + SLOW_PATTERN + "', CASE WHEN x % 2 = 0 THEN rnd_long() END,"
+                            + " regexp_replace(v, '" + SLOW_PATTERN + "', '<$0>'), y !~ '" + SLOW_PATTERN + "', rnd_double()"
+            );
         });
     }
 
@@ -477,6 +615,39 @@ public class NativeRegexExpressionTest extends AbstractCairoTest {
             sink.put(PIECES[rnd.nextInt(pieces)]);
         }
         return sink.toString();
+    }
+
+    /** Cancels the query at one of its checks. */
+    private static class CancellingBreaker extends AtomicBooleanCircuitBreaker {
+        private int cancelAt;
+        private int checks;
+
+        private CancellingBreaker() {
+            super(engine);
+        }
+
+        @Override
+        public void statefulThrowExceptionIfTrippedNoThrottle() {
+            if (++checks == cancelAt) {
+                cancel();
+            }
+            super.statefulThrowExceptionIfTrippedNoThrottle();
+        }
+
+        /** Reads the rows of {@code factory}, cancels at the check {@code cancelAt} unless that is 0, and returns how many there were. */
+        private int run(RecordCursorFactory factory, int cancelAt) throws Exception {
+            reset();
+            this.cancelAt = cancelAt;
+            checks = 0;
+            int rows = 0;
+            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                while (cursor.hasNext()) {
+                    rows++;
+                }
+            }
+            Assert.assertTrue(rows == 25 || rows == 1);
+            return checks;
+        }
     }
 
     private static class CountedText implements CharSequence {

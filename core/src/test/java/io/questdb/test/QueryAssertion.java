@@ -42,10 +42,10 @@ import io.questdb.std.Rnd;
 import io.questdb.std.Unsafe;
 import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.str.AbstractCharSequence;
-import io.questdb.std.str.MutableUtf16Sink;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.test.cairo.Overrides;
+import io.questdb.test.griffin.batch.PlanOrderOracle;
 import io.questdb.test.tools.BindVarTuple;
 import io.questdb.test.tools.CountingSqlExecutionCircuitBreaker;
 import io.questdb.test.tools.MutationStep;
@@ -76,6 +76,8 @@ public class QueryAssertion {
     private static final boolean[] FACTORY_TAGS = new boolean[MemoryTag.SIZE];
     private static final Log LOG = LogFactory.getLog(QueryAssertion.class);
     private final long[] SNAPSHOT = new long[MemoryTag.SIZE];
+    private final ExpectedPlan batchPlan = new ExpectedPlan();
+    private final ExpectedPlan plan = new ExpectedPlan();
     private final Runnable prepareHook;
     private final CharSequence query;
     private final LongList rows = new LongList();
@@ -91,24 +93,19 @@ public class QueryAssertion {
     private boolean expectCircuitBreakerChecks = true;
     private boolean expectSize;
     private IntList expectedColumnTypes;
-    private CharSequence expectedPlan;
-    private CharSequence expectedPlanQuery;
     private CharSequence expectedTimestamp;
     private TimestampOrder expectedTimestampOrder = TimestampOrder.ASC;
     private RecordCursorFactory factory;
     private boolean fullFatJoins;
-    private boolean isBatchRun;
-    private boolean isOnBothEngines = Overrides.IS_ENGINE_AXIS_ENABLED;
     private boolean isRandomAccessInferred;
     private boolean isRandomAccessProbeSkipped;
     private boolean isTimestampInferred;
     private boolean leakCheck = true;
     private long memoryUsage = -1;
     private boolean memoryUsageCheck = true;
+    // the query of the same rows that legacy runs, whose plan says which order the rows of a batch-only query have
+    private @Nullable CharSequence orderQuery;
     private boolean overridden;
-    private ObjList<CharSequence> planFragments;
-    private ObjList<CharSequence> planFragmentsAbsent;
-    private ObjList<Pattern> planPatterns;
     private boolean sizeCanBeVariable;
     private boolean supportsRandomAccess = true;
 
@@ -148,11 +145,11 @@ public class QueryAssertion {
         if (leakCheck) {
             assertMemoryLeak(() -> {
                 runDdl();
-                assertSql(engine, context, query, sink, expected);
+                assertSqlOnce(expected);
             });
         } else {
             runDdl();
-            assertSql(engine, context, query, sink, expected);
+            assertSqlOnce(expected);
         }
     }
 
@@ -198,21 +195,17 @@ public class QueryAssertion {
     /**
      * Terminal: assert ONLY the query's execution plan (EXPLAIN output) matches {@code expectedPlan}
      * exactly, without running the query for a result. Use for EXPLAIN/plan-routing tests that have no
-     * row result to assert. Supports only {@link #ddl}, {@link #noLeakCheck}, {@link #withContext} and
-     * {@link #withEngine}.
+     * row result to assert. Supports {@link #ddl}, {@link #fullFatJoins}, {@link #noLeakCheck},
+     * {@link #withCompiler}, {@link #withContext}, {@link #withEngine}, {@link #withPlanContaining},
+     * {@link #withPlanNotContaining}, {@link #withPlanMatching}, and {@link #withBatchPlan} and its like.
      */
     public void assertsPlan(CharSequence expectedPlan) throws Exception {
         requirePlanOnlyCompatible();
-        runPrepareHook();
-        if (leakCheck) {
-            assertMemoryLeak(() -> {
-                runDdl();
-                assertExactPlan(expectedPlan);
-            });
-        } else {
-            runDdl();
-            assertExactPlan(expectedPlan);
+        if (plan.text != null) {
+            throw new IllegalStateException("withPlan(...) cannot be combined with assertsPlan(...)");
         }
+        plan.text = expectedPlan;
+        assertPlanOnly();
     }
 
     /**
@@ -221,7 +214,7 @@ public class QueryAssertion {
      * {@link #noLeakCheck}, {@link #withContext} and {@link #withEngine}.
      */
     public void assertsLogicalPlan(CharSequence expectedPlan) throws Exception {
-        requirePlanOnlyCompatible();
+        requireLogicalPlanCompatible();
         runPrepareHook();
         if (leakCheck) {
             assertMemoryLeak(() -> {
@@ -237,68 +230,56 @@ public class QueryAssertion {
     /**
      * Terminal: assert ONLY the query's execution plan (EXPLAIN output) contains every one of
      * {@code fragments}, without running the query for a result. The plan-only counterpart of
-     * {@link #withPlanContaining}. Supports only {@link #ddl}, {@link #noLeakCheck},
-     * {@link #withContext} and {@link #withEngine}.
+     * {@link #withPlanContaining}.
      */
     public void assertsPlanContaining(CharSequence... fragments) throws Exception {
         requirePlanOnlyCompatible();
-        final ObjList<CharSequence> list = new ObjList<>(fragments.length);
-        for (CharSequence fragment : fragments) {
-            list.add(fragment);
-        }
-        runPrepareHook();
-        if (leakCheck) {
-            assertMemoryLeak(() -> {
-                runDdl();
-                assertPlanContains(list);
-            });
-        } else {
-            runDdl();
-            assertPlanContains(list);
-        }
+        ExpectedPlan.addAll(plan.fragments, fragments);
+        assertPlanOnly();
+    }
+
+    /**
+     * Terminal: assert ONLY the query's execution plan (EXPLAIN output) has a match of every one of
+     * {@code patterns}, without running the query for a result. The plan-only counterpart of
+     * {@link #withPlanMatching}.
+     */
+    public void assertsPlanMatching(Pattern... patterns) throws Exception {
+        requirePlanOnlyCompatible();
+        ExpectedPlan.addAll(plan.patterns, patterns);
+        assertPlanOnly();
+    }
+
+    /**
+     * String-regex overload of {@link #assertsPlanMatching(Pattern...)}.
+     */
+    public void assertsPlanMatching(String... regexes) throws Exception {
+        requirePlanOnlyCompatible();
+        ExpectedPlan.addAllRegexes(plan.patterns, regexes);
+        assertPlanOnly();
     }
 
     /**
      * Terminal: assert ONLY the query's execution plan (EXPLAIN output) contains NONE of
      * {@code fragments}, without running the query for a result. The negative counterpart of
-     * {@link #assertsPlanContaining}. Supports only {@link #ddl}, {@link #noLeakCheck},
-     * {@link #withContext} and {@link #withEngine}.
+     * {@link #assertsPlanContaining}.
      */
     public void assertsPlanNotContaining(CharSequence... fragments) throws Exception {
         requirePlanOnlyCompatible();
-        final ObjList<CharSequence> list = new ObjList<>(fragments.length);
-        for (CharSequence fragment : fragments) {
-            list.add(fragment);
-        }
-        runPrepareHook();
-        if (leakCheck) {
-            assertMemoryLeak(() -> {
-                runDdl();
-                assertPlanNotContains(list);
-            });
-        } else {
-            runDdl();
-            assertPlanNotContains(list);
-        }
+        ExpectedPlan.addAll(plan.absentFragments, fragments);
+        assertPlanOnly();
     }
 
     /**
      * Terminal: assert ONLY that the query's execution plan (EXPLAIN output) equals that of {@code planQuery},
-     * without running the query for a result. The plan-only counterpart of {@link #withPlanOf}. Supports only
-     * {@link #ddl}, {@link #noLeakCheck}, {@link #withContext} and {@link #withEngine}.
+     * without running the query for a result. The plan-only counterpart of {@link #withPlanOf}.
      */
     public void assertsPlanOf(CharSequence planQuery) throws Exception {
         requirePlanOnlyCompatible();
-        runPrepareHook();
-        if (leakCheck) {
-            assertMemoryLeak(() -> {
-                runDdl();
-                TestUtils.assertEquals(planOf(planQuery), planOf(query));
-            });
-        } else {
-            runDdl();
-            TestUtils.assertEquals(planOf(planQuery), planOf(query));
+        if (plan.query != null) {
+            throw new IllegalStateException("withPlanOf(...) cannot be combined with assertsPlanOf(...)");
         }
+        plan.query = planQuery;
+        assertPlanOnly();
     }
 
     /**
@@ -386,10 +367,11 @@ public class QueryAssertion {
         if (ddl != null && fullFatJoins) {
             throw new IllegalStateException("fullFatJoins() is not supported together with ddl() on the fails() path");
         }
+        final TestUtils.LeakProneCode body = () -> failsNoLeak(errorPos, contains);
         if (leakCheck) {
-            assertMemoryLeak(() -> failsNoLeak(errorPos, contains));
+            assertMemoryLeak(body);
         } else {
-            failsNoLeak(errorPos, contains);
+            body.run();
         }
     }
 
@@ -566,16 +548,6 @@ public class QueryAssertion {
         return this;
     }
 
-    /**
-     * Run the {@link #returns} battery on the batch engine as well, as the engine axis
-     * ({@link Overrides#IS_ENGINE_AXIS_ENABLED}) does for every assertion; {@link #returns(CharSequence)} says what
-     * the batch run asserts. The other terminals run on the context's engine alone.
-     */
-    public QueryAssertion onBothEngines() {
-        this.isOnBothEngines = true;
-        return this;
-    }
-
     public void printFactoryMemoryUsageDiff() {
         for (int i = 0; i < MemoryTag.SIZE; i++) {
             if (!FACTORY_TAGS[i]) {
@@ -591,16 +563,12 @@ public class QueryAssertion {
     }
 
     /**
-     * Terminal: assert the query produces exactly {@code expected}.
+     * Terminal: assert the query produces {@code expected} on the execution context's active query engine.
      * <p>
-     * With the engine axis on ({@link Overrides#IS_ENGINE_AXIS_ENABLED} or {@link #onBothEngines()}) and a context on
-     * the legacy engine, the battery runs a second time on the batch engine, with a factory of its own, against the
-     * same expected rows. The batch run asserts the result: the rows, {@link #columnType}, the designated timestamp,
-     * and the cursor's consistency with its own declarations across re-reads, {@code calculateSize()} and
-     * {@code skipRows()}. It does not assert legacy's mechanisms: {@link #withBaseFactoryClass}, random access and a
-     * known size follow the batch factory's declarations, and the plan assertions ({@link #withPlan} and the like) and
-     * an EXPLAIN query run on legacy only. The batch run counts its own circuit breaker checks and factory memory, and
-     * holds its factory across {@link #mutateWith}.
+     * When running under {@code -Dquestdb.test.query.engine=batch} on the batch engine, legacy-only
+     * implementation checks ({@link #withBaseFactoryClass}, strict {@code supportsRandomAccess} and
+     * {@link #expectSize}) follow the batch factory's own declarations, and row comparison consults
+     * {@link PlanOrderOracle#comparePrinted} when unordered rows or floating-point sum rounding differ.
      */
     public void returns(CharSequence expected) throws Exception {
         if (ddl2 != null) {
@@ -611,28 +579,13 @@ public class QueryAssertion {
 
     /**
      * Terminal: assert the query produces {@code expectedBefore}, then run the {@link #mutateWith}
-     * statement and assert the same factory now produces {@code expectedAfter}. The engine axis applies as
-     * {@link #returns(CharSequence)} describes: the statement runs once, and both engines' factories assert both
-     * results.
+     * statement and assert the same factory now produces {@code expectedAfter}.
      */
     public void returns(CharSequence expectedBefore, CharSequence expectedAfter) throws Exception {
         if (ddl2 == null) {
             throw new IllegalStateException("returns(before, after) requires mutateWith(...)");
         }
         dispatch(expectedBefore, expectedAfter);
-    }
-
-    private static void assertSql(
-            CairoEngine engine,
-            SqlExecutionContext sqlExecutionContext,
-            CharSequence sql,
-            MutableUtf16Sink sink,
-            CharSequence expected
-    ) throws SqlException {
-        try (SqlCompiler compiler = engine.getSqlCompiler()) {
-            TestUtils.printSql(compiler, sqlExecutionContext, sql, sink);
-            TestUtils.assertEquals(expected, sink);
-        }
     }
 
     /**
@@ -734,6 +687,65 @@ public class QueryAssertion {
     }
 
     /**
+     * The plan of the batch engine, next to legacy's that {@link #withPlan} or {@link #assertsPlan} holds: in
+     * legacy mode the assertion checks legacy's plan, and in batch mode it checks this batch plan.
+     */
+    public QueryAssertion withBatchPlan(CharSequence expectedPlan) {
+        batchPlan.text = expectedPlan;
+        return this;
+    }
+
+    /**
+     * As {@link #withBatchPlan}, for {@code fragments} that the plan of the batch engine contains, each of them.
+     */
+    public QueryAssertion withBatchPlanContaining(CharSequence... fragments) {
+        ExpectedPlan.addAll(batchPlan.fragments, fragments);
+        return this;
+    }
+
+    /**
+     * As {@link #withBatchPlan}, asserting the plan of the batch engine has a match of every one of {@code patterns},
+     * on top of the patterns of earlier calls.
+     */
+    public QueryAssertion withBatchPlanMatching(Pattern... patterns) {
+        ExpectedPlan.addAll(batchPlan.patterns, patterns);
+        return this;
+    }
+
+    /**
+     * String-regex overload of {@link #withBatchPlanMatching(Pattern...)}.
+     */
+    public QueryAssertion withBatchPlanMatching(String... regexes) {
+        ExpectedPlan.addAllRegexes(batchPlan.patterns, regexes);
+        return this;
+    }
+
+    /**
+     * As {@link #withBatchPlan}, for {@code fragments} that the plan of the batch engine contains NONE of.
+     */
+    public QueryAssertion withBatchPlanNotContaining(CharSequence... fragments) {
+        ExpectedPlan.addAll(batchPlan.absentFragments, fragments);
+        return this;
+    }
+
+    /**
+     * As {@link #withBatchPlan}, asserting the plan of the batch engine equals that of {@code planQuery}.
+     */
+    public QueryAssertion withBatchPlanOf(CharSequence planQuery) {
+        batchPlan.query = planQuery;
+        return this;
+    }
+
+    /**
+     * Reference SQL query that legacy can compile, used by {@link PlanOrderOracle#comparePrinted} when comparing
+     * rows of a batch-only query whose own syntax legacy rejects (for example, an unsorted temporal join side).
+     */
+    public QueryAssertion withOrderQuery(CharSequence orderQuery) {
+        this.orderQuery = orderQuery;
+        return this;
+    }
+
+    /**
      * Compile the query with a specific {@link SqlCompiler} instead of one borrowed from the engine.
      * Routes the assertion through the single-factory cursor path (no {@code calculateSize()} pass).
      * Supports {@link #ddl}, {@link #timestamp}, {@link #expectSize} and {@link #noRandomAccess}.
@@ -768,7 +780,7 @@ public class QueryAssertion {
      * full-fat joins; cannot be combined with {@link #withCompiler}.
      */
     public QueryAssertion withPlan(CharSequence expectedPlan) {
-        this.expectedPlan = expectedPlan;
+        plan.text = expectedPlan;
         return this;
     }
 
@@ -779,7 +791,7 @@ public class QueryAssertion {
      * {@link #withCompiler}.
      */
     public QueryAssertion withPlanOf(CharSequence planQuery) {
-        this.expectedPlanQuery = planQuery;
+        plan.query = planQuery;
         return this;
     }
 
@@ -790,14 +802,7 @@ public class QueryAssertion {
      * full-fat joins; cannot be combined with {@link #withCompiler}.
      */
     public QueryAssertion withPlanContaining(CharSequence... fragments) {
-        if (planFragments == null) {
-            planFragments = new ObjList<>(fragments.length);
-        }
-        for (CharSequence fragment : fragments) {
-            if (fragment != null) {
-                planFragments.add(fragment);
-            }
-        }
+        ExpectedPlan.addAll(plan.fragments, fragments);
         return this;
     }
 
@@ -807,12 +812,15 @@ public class QueryAssertion {
      * compiles with full-fat joins; cannot be combined with {@link #withCompiler}.
      */
     public QueryAssertion withPlanMatching(Pattern... patterns) {
-        if (planPatterns == null) {
-            planPatterns = new ObjList<>(patterns.length);
-        }
-        for (Pattern pattern : patterns) {
-            planPatterns.add(pattern);
-        }
+        ExpectedPlan.addAll(plan.patterns, patterns);
+        return this;
+    }
+
+    /**
+     * String-regex overload of {@link #withPlanMatching(Pattern...)}.
+     */
+    public QueryAssertion withPlanMatching(String... regexes) {
+        ExpectedPlan.addAllRegexes(plan.patterns, regexes);
         return this;
     }
 
@@ -824,12 +832,7 @@ public class QueryAssertion {
      * with {@link #withCompiler}.
      */
     public QueryAssertion withPlanNotContaining(CharSequence... fragments) {
-        if (planFragmentsAbsent == null) {
-            planFragmentsAbsent = new ObjList<>(fragments.length);
-        }
-        for (CharSequence fragment : fragments) {
-            planFragmentsAbsent.add(fragment);
-        }
+        ExpectedPlan.addAll(plan.absentFragments, fragments);
         return this;
     }
 
@@ -846,6 +849,22 @@ public class QueryAssertion {
      */
     private static SqlExecutionCircuitBreaker uncounted(SqlExecutionCircuitBreaker breaker) {
         return breaker instanceof CountingSqlExecutionCircuitBreaker counting ? counting.getDelegate() : breaker;
+    }
+
+    private static void assertBindExceptionMatches(BindVarTuple testCase, Throwable e) {
+        if (!(e instanceof FlyweightMessageContainer container)) {
+            if (e instanceof RuntimeException runtime) {
+                throw runtime;
+            }
+            if (e instanceof Error error) {
+                throw error;
+            }
+            throw new AssertionError(testCase.getDescription(), e);
+        }
+        TestUtils.assertContains(testCase.getDescription(), container.getFlyweightMessage(), testCase.getExpected());
+        if (testCase.getErrorPosition() != BindVarTuple.ANY_POSITION) {
+            Assert.assertEquals(testCase.getDescription(), testCase.getErrorPosition(), container.getPosition());
+        }
     }
 
     private static void assertCalculateSize(RecordCursorFactory factory, SqlExecutionContext sqlExecutionContext) throws SqlException {
@@ -932,6 +951,66 @@ public class QueryAssertion {
         engine.getFrameFactory().clear();
         Assert.assertEquals("busy writer count", 0, engine.getBusyWriterCount());
         Assert.assertEquals("busy reader count", 0, engine.getBusyReaderCount());
+    }
+
+    static boolean isExplain(CharSequence sql) {
+        final int lo = skipLeadingWhitespaceAndComments(sql);
+        final int len = sql.length();
+        int hi = lo;
+        while (hi < len) {
+            final char c = sql.charAt(hi);
+            if (Character.isLetterOrDigit(c) || c == '_') {
+                hi++;
+            } else {
+                break;
+            }
+        }
+        return SqlKeywords.isExplainKeyword(sql.subSequence(lo, hi));
+    }
+
+    private static int skipLeadingWhitespaceAndComments(CharSequence sql) {
+        final int len = sql.length();
+        int i = 0;
+        while (i < len) {
+            final char c = sql.charAt(i);
+            if (Character.isWhitespace(c)) {
+                i++;
+            } else if (c == '-' && i + 1 < len && sql.charAt(i + 1) == '-') {
+                i += 2;
+                while (i < len && sql.charAt(i) != '\n' && sql.charAt(i) != '\r') {
+                    i++;
+                }
+            } else if (c == '/' && i + 1 < len && sql.charAt(i + 1) == '*') {
+                i += 2;
+                int depth = 1;
+                while (i < len && depth > 0) {
+                    if (i + 1 < len && sql.charAt(i) == '/' && sql.charAt(i + 1) == '*') {
+                        depth++;
+                        i += 2;
+                    } else if (i + 1 < len && sql.charAt(i) == '*' && sql.charAt(i + 1) == '/') {
+                        depth--;
+                        i += 2;
+                    } else {
+                        i++;
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+        return i;
+    }
+
+    private static boolean isBatchRelaxed(@Nullable SqlExecutionContext activeContext) {
+        return activeContext != null && activeContext.getQueryEngine() == QueryEngine.BATCH && Overrides.isBatchTestEngine();
+    }
+
+    private static CharSequence jitText(CharSequence plan) {
+        return JitUtil.isJitSupported() ? plan : Chars.toString(plan).replace("Async JIT", "Async");
+    }
+
+    private static CharSequence stripQueryPlanHeader(CharSequence text) {
+        return Chars.startsWith(text, "QUERY PLAN\n") ? text.subSequence("QUERY PLAN\n".length(), text.length()) : text;
     }
 
     private static void testStringsLong256AndBinary(RecordMetadata metadata, RecordCursor cursor) {
@@ -1112,12 +1191,34 @@ public class QueryAssertion {
     }
 
     private void assertBaseFactoryClass(RecordCursorFactory factory) {
-        if (baseFactoryClass != null && !isBatchRun) {
+        if (baseFactoryClass != null && !isBatchRelaxed()) {
             Assert.assertEquals(baseFactoryClass, factory.getBaseFactory().getClass());
         }
     }
 
-    private void assertBindFailure(RecordCursorFactory factory, BindVarTuple testCase, SqlExecutionContext executionContext) throws SqlException {
+    private RecordCursorFactory assertBindFailure(RecordCursorFactory factory, BindVarTuple testCase, SqlExecutionContext executionContext) {
+        try {
+            if (factory == null) {
+                factory = compileSelect(executionContext);
+            }
+            runBindCursorToEnd(factory, testCase, executionContext);
+        } catch (TableReferenceOutOfDateException e) {
+            // Recompile on bind-variable type changes (e.g. batch engine invalidating a cached plan).
+            Misc.free(factory);
+            factory = null;
+            try {
+                factory = compileSelect(executionContext);
+                runBindCursorToEnd(factory, testCase, executionContext);
+            } catch (Throwable recompileError) {
+                assertBindExceptionMatches(testCase, recompileError);
+            }
+        } catch (Throwable e) {
+            assertBindExceptionMatches(testCase, e);
+        }
+        return factory;
+    }
+
+    private void runBindCursorToEnd(RecordCursorFactory factory, BindVarTuple testCase, SqlExecutionContext executionContext) throws SqlException {
         try (RecordCursor cursor = factory.getCursor(executionContext)) {
             sink.clear();
             final Record record = cursor.getRecord();
@@ -1125,14 +1226,6 @@ public class QueryAssertion {
                 TestUtils.println(record, factory.getMetadata(), sink);
             }
             Assert.fail(testCase.getDescription() + ": expected failure but the query succeeded");
-        } catch (Throwable e) {
-            if (!(e instanceof FlyweightMessageContainer container)) {
-                throw e;
-            }
-            TestUtils.assertContains(testCase.getDescription(), container.getFlyweightMessage(), testCase.getExpected());
-            if (testCase.getErrorPosition() != BindVarTuple.ANY_POSITION) {
-                Assert.assertEquals(testCase.getDescription(), testCase.getErrorPosition(), container.getPosition());
-            }
         }
     }
 
@@ -1214,7 +1307,8 @@ public class QueryAssertion {
             return true;
         }
 
-        TestUtils.assertCursor(expected, cursor, metadata, true, sink);
+        CursorPrinter.println(cursor, metadata, sink, true, false);
+        assertRows(expected, sink, sqlExecutionContext);
         long preComputerStateSize = cursor.preComputedStateSize();
 
         testSymbolAPI(metadata, cursor, fragmentedSymbolTables);
@@ -1244,7 +1338,8 @@ public class QueryAssertion {
         }
         sink.clear();
         cursor.toTop();
-        TestUtils.assertCursor(expected, cursor, metadata, true, sink);
+        CursorPrinter.println(cursor, metadata, sink, true, false);
+        assertRows(expected, sink, sqlExecutionContext);
 
         if (!sizeCanBeVariable) {
             if (sizeExpected) {
@@ -1310,7 +1405,7 @@ public class QueryAssertion {
             Assert.assertFalse(cursor.hasNext());
         }
 
-        TestUtils.assertEquals(expected, sink);
+        assertRows(expected, sink, sqlExecutionContext);
 
         if (supportsRandomAccess) {
             cursor.toTop();
@@ -1328,7 +1423,7 @@ public class QueryAssertion {
                 TestUtils.println(rec, metadata, sink);
             }
 
-            TestUtils.assertEquals(expected, sink);
+            assertRows(expected, sink, sqlExecutionContext);
 
             sink.clear();
 
@@ -1339,7 +1434,7 @@ public class QueryAssertion {
                 TestUtils.println(factRec, metadata, sink);
             }
 
-            TestUtils.assertEquals(expected, sink);
+            assertRows(expected, sink, sqlExecutionContext);
 
             // test that absolute positioning of record does not affect the state of record cursor
             if (rows.size() > 0) {
@@ -1363,7 +1458,7 @@ public class QueryAssertion {
                     TestUtils.println(record, metadata, sink);
                 }
 
-                TestUtils.assertEquals(expected, sink);
+                assertRows(expected, sink, sqlExecutionContext);
 
                 // now test that cursor.hasNext() won't affect the state of recordB
                 sink.clear();
@@ -1389,7 +1484,7 @@ public class QueryAssertion {
                     cursor.recordAt(factRec, rows.getQuick(i));
                     TestUtils.println(factRec, metadata, sink);
                 }
-                TestUtils.assertEquals(expected, sink);
+                assertRows(expected, sink, sqlExecutionContext);
             }
         } else if (!isRandomAccessProbeSkipped) {
             try {
@@ -1415,9 +1510,9 @@ public class QueryAssertion {
             boolean sizeCanBeVariable, // this means size() can either be -1 in some cases or known in others
             SqlExecutionContext sqlExecutionContext
     ) throws SqlException {
-        supportsRandomAccess = resolveRandomAccess(supportsRandomAccess, factory);
-        // the batch run checks a size the cursor reports against the rows it counts; legacy's known size is a mechanism
-        sizeCanBeVariable |= isBatchRun;
+        supportsRandomAccess = resolveRandomAccess(supportsRandomAccess, factory, sqlExecutionContext);
+        // under -Dquestdb.test.query.engine=batch, the batch factory's own size declaration governs
+        sizeCanBeVariable |= isBatchRelaxed(sqlExecutionContext);
         boolean cursorAsserted;
         try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
             Assert.assertEquals("supports random access (" + (factory.recordCursorSupportsRandomAccess() ? "remove" : "add") + " .noRandomAccess())", supportsRandomAccess, factory.recordCursorSupportsRandomAccess());
@@ -1447,7 +1542,7 @@ public class QueryAssertion {
             }
 
             final long rowsCount = cursor.size();
-            if (expectSize) {
+            if (expectSize && !isBatchRelaxed(sqlExecutionContext)) {
                 Assert.assertEquals(rowsCount, expected.length);
             }
 
@@ -1462,6 +1557,7 @@ public class QueryAssertion {
             Assert.assertNotNull(record);
             int expectedRow = 0;
             while (cursor.hasNext()) {
+                Assert.assertTrue("unexpected extra row at index " + expectedRow, expectedRow < expected.length);
                 for (int col = 0, n = metadata.getColumnCount(); col < n; col++) {
                     switch (ColumnType.tagOf(metadata.getColumnType(col))) {
                         case ColumnType.BOOLEAN:
@@ -1520,7 +1616,10 @@ public class QueryAssertion {
                 }
                 expectedRow++;
             }
-            Assert.assertTrue((expectSize && rowsCount != -1) || (!expectSize && rowsCount == -1));
+            Assert.assertEquals(expected.length, expectedRow);
+            if (!isBatchRelaxed(sqlExecutionContext)) {
+                Assert.assertTrue((expectSize && rowsCount != -1) || (!expectSize && rowsCount == -1));
+            }
             Assert.assertTrue(rowsCount == -1 || expectedRow == rowsCount);
         }
         assertFactoryMemoryUsage();
@@ -1537,16 +1636,54 @@ public class QueryAssertion {
         }
     }
 
-    private void assertExactPlan(CharSequence expectedPlan) throws SqlException {
-        final StringSink explainSql = new StringSink();
-        explainSql.put("EXPLAIN ").put(query);
-        try (
-                RecordCursorFactory planFactory = selectPlanFactory(explainSql);
-                RecordCursor cursor = planFactory.getCursor(context)
-        ) {
-            final CharSequence plan = JitUtil.isJitSupported() ? expectedPlan : Chars.toString(expectedPlan).replace("Async JIT", "Async");
-            TestUtils.assertCursor(plan, cursor, planFactory.getMetadata(), false, sink);
+    private void assertPlan(ExpectedPlan plan) throws SqlException {
+        if (plan.isEmpty()) {
+            return;
         }
+        assertPlanChecks(plan, planOf(query), true);
+    }
+
+    private void assertPlanChecks(ExpectedPlan plan, CharSequence actual, boolean checkText) throws SqlException {
+        if (checkText && plan.text != null) {
+            TestUtils.assertEquals(jitText(stripQueryPlanHeader(plan.text)), actual);
+        }
+        if (plan.query != null) {
+            TestUtils.assertEquals(planOf(plan.query), actual);
+        }
+        for (int i = 0, n = plan.fragments.size(); i < n; i++) {
+            TestUtils.assertContains(actual, jitText(plan.fragments.getQuick(i)));
+        }
+        for (int i = 0, n = plan.absentFragments.size(); i < n; i++) {
+            TestUtils.assertNotContains(actual, jitText(plan.absentFragments.getQuick(i)));
+        }
+        for (int i = 0, n = plan.patterns.size(); i < n; i++) {
+            final Pattern pattern = plan.patterns.getQuick(i);
+            if (!pattern.matcher(actual).find()) {
+                Assert.fail("plan does not match [pattern=" + pattern + "]:\n" + actual);
+            }
+        }
+    }
+
+    private void assertPlanOnly() throws Exception {
+        runPrepareHook();
+        if (leakCheck) {
+            assertMemoryLeak(() -> {
+                runDdl();
+                assertPlans();
+            });
+        } else {
+            runDdl();
+            assertPlans();
+        }
+    }
+
+    /**
+     * Asserts the plan of the context's active query engine: {@link #plan} on {@link QueryEngine#LEGACY},
+     * and {@link #batchPlan} when present (otherwise {@link #plan}) on {@link QueryEngine#BATCH}.
+     */
+    private void assertPlans() throws SqlException {
+        final boolean isBatch = context.getQueryEngine() == QueryEngine.BATCH;
+        assertPlan(isBatch && !batchPlan.isEmpty() ? batchPlan : plan);
     }
 
     private void assertExternalFactory(CharSequence expected) throws SqlException {
@@ -1569,13 +1706,13 @@ public class QueryAssertion {
 
     private boolean assertExternalFactoryCursor(CharSequence expected, StringSink localSink, LongList localRows) throws SqlException {
         try (RecordCursor cursor = factory.getCursor(context)) {
-            final boolean randomAccess = resolveRandomAccess(supportsRandomAccess, factory);
+            final boolean randomAccess = resolveRandomAccess(supportsRandomAccess, factory, context);
             Assert.assertEquals("supports random access (" + (factory.recordCursorSupportsRandomAccess() ? "remove" : "add") + " .noRandomAccess())", randomAccess, factory.recordCursorSupportsRandomAccess());
             return assertCursor(
                     expected,
                     randomAccess,
                     expectSize,
-                    sizeCanBeVariable,
+                    sizeCanBeVariable || isBatchRelaxed(context),
                     cursor,
                     factory.getMetadata(),
                     localSink,
@@ -1627,61 +1764,17 @@ public class QueryAssertion {
         });
     }
 
-    private void assertPlanContains(ObjList<CharSequence> fragments) throws SqlException {
-        final CharSequence actualPlan = planOf(query);
-        for (int i = 0, n = fragments.size(); i < n; i++) {
-            CharSequence fragment = fragments.getQuick(i);
-            if (!JitUtil.isJitSupported()) {
-                fragment = Chars.toString(fragment).replace("Async JIT", "Async");
-            }
-            TestUtils.assertContains(actualPlan, fragment);
-        }
-    }
-
-    private void assertPlanMatches(ObjList<Pattern> patterns) throws SqlException {
-        final StringSink explainSql = new StringSink();
-        explainSql.put("EXPLAIN ").put(query);
-        final StringSink actualPlan = new StringSink();
-        try (
-                RecordCursorFactory planFactory = selectPlanFactory(explainSql);
-                RecordCursor cursor = planFactory.getCursor(context)
-        ) {
-            CursorPrinter.println(cursor, planFactory.getMetadata(), actualPlan, false, false);
-        }
-        for (int i = 0, n = patterns.size(); i < n; i++) {
-            final Pattern pattern = patterns.getQuick(i);
-            if (!pattern.matcher(actualPlan).find()) {
-                Assert.fail("plan does not match [pattern=" + pattern + "]:\n" + actualPlan);
-            }
-        }
-    }
-
-    private void assertPlanNotContains(ObjList<CharSequence> fragments) throws SqlException {
-        final CharSequence actualPlan = planOf(query);
-        for (int i = 0, n = fragments.size(); i < n; i++) {
-            CharSequence fragment = fragments.getQuick(i);
-            if (!JitUtil.isJitSupported()) {
-                fragment = Chars.toString(fragment).replace("Async JIT", "Async");
-            }
-            TestUtils.assertNotContains(actualPlan, fragment);
-        }
-    }
-
     private void assertReturns(CharSequence expected, CharSequence expected2) throws SqlException {
         final CountingSqlExecutionCircuitBreaker countingCircuitBreaker = installCountingCircuitBreaker();
         try {
-            assertReturnsBattery(expected, expected2, countingCircuitBreaker);
+            assertReturnsBattery(expected, expected2);
         } finally {
             restoreCircuitBreaker(countingCircuitBreaker);
         }
         assertCircuitBreakerWasChecked(countingCircuitBreaker);
     }
 
-    private void assertReturnsBattery(
-            CharSequence expected,
-            CharSequence expected2,
-            @Nullable CountingSqlExecutionCircuitBreaker countingCircuitBreaker
-    ) throws SqlException {
+    private void assertReturnsBattery(CharSequence expected, CharSequence expected2) throws SqlException {
         snapshotMemoryUsage();
         RecordCursorFactory factory = compileSelect();
         try {
@@ -1694,17 +1787,11 @@ public class QueryAssertion {
             // make sure strings, binary fields and symbols are compliant with expected record behaviour
             assertVariableColumns(factory, context);
 
-            if (isBatchRunDue()) {
-                // the batch run nests here and runs the mutation, so that both held factories see it
-                runOnBatch(countingCircuitBreaker, () -> assertReturns(expected, expected2));
-            } else if (ddl2 != null) {
+            if (ddl2 != null) {
                 runMutations();
                 if (engine.getConfiguration().getWalEnabledDefault()) {
                     drainWalQueue(engine);
                 }
-            }
-
-            if (ddl2 != null) {
                 int count = 3;
                 TableReferenceOutOfDateException lastError = null;
                 while (count > 0) {
@@ -1773,6 +1860,43 @@ public class QueryAssertion {
                 Misc.free(factory);
             }
         });
+    }
+
+    /**
+     * Asserts that {@code actual} are the rows {@code expected}, but for what the plan leaves open on the batch engine,
+     * see {@link PlanOrderOracle#comparePrinted}.
+     */
+    private void assertRows(CharSequence expected, CharSequence actual, @Nullable SqlExecutionContext executionContext) {
+        final SqlExecutionContext activeContext = executionContext != null ? executionContext : context;
+        final CharSequence oracleQuery = orderQuery != null
+                ? orderQuery
+                : (isBatchRelaxed(activeContext) ? query : null);
+        if (oracleQuery == null || isExplain(oracleQuery) || Chars.equals(expected, actual)) {
+            TestUtils.assertEquals(expected, actual);
+            return;
+        }
+        final SqlExecutionCircuitBreaker previousBreaker = activeContext instanceof SqlExecutionContextImpl
+                ? activeContext.getCircuitBreaker()
+                : null;
+        if (previousBreaker instanceof CountingSqlExecutionCircuitBreaker) {
+            ((SqlExecutionContextImpl) activeContext).with(uncounted(previousBreaker));
+        }
+        try {
+            new PlanOrderOracle(engine, activeContext).comparePrinted(Chars.toString(oracleQuery), expected, actual);
+        } catch (SqlException e) {
+            throw new AssertionError(e);
+        } finally {
+            if (previousBreaker instanceof CountingSqlExecutionCircuitBreaker) {
+                ((SqlExecutionContextImpl) activeContext).with(previousBreaker);
+            }
+        }
+    }
+
+    private void assertSqlOnce(CharSequence expected) throws SqlException {
+        try (SqlCompiler sqlCompiler = engine.getSqlCompiler()) {
+            TestUtils.printSql(sqlCompiler, context, query, sink);
+            assertRows(expected, sink, context);
+        }
     }
 
     private void assertThrows(int errorPos, CharSequence contains, boolean fullFat) throws Exception {
@@ -1845,6 +1969,17 @@ public class QueryAssertion {
                 Assert.fail("Expected no timestamp but found " + factory.getMetadata().getColumnName(timestampIdx) + ", idx=" + timestampIdx);
             }
         } else {
+            int index = factory.getMetadata().getColumnIndexQuiet(column);
+            Assert.assertTrue("Column '" + column + "' can't be found in metadata", index > -1);
+            final CharSequence designationQuery = orderQuery != null ? orderQuery : query;
+            if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH
+                    && factory.getMetadata().getTimestampIndex() == -1
+                    && factory.getScanDirection() == RecordCursorFactory.SCAN_DIRECTION_OTHER
+                    && designationQuery != null
+                    && !isExplain(designationQuery)
+                    && hasOpenDesignation(sqlExecutionContext, designationQuery)) {
+                return;
+            }
             boolean expectAscendingOrder = order != TimestampOrder.DESC;
             if (expectAscendingOrder) {
                 try {
@@ -1860,8 +1995,6 @@ public class QueryAssertion {
                 }
             }
 
-            int index = factory.getMetadata().getColumnIndexQuiet(column);
-            Assert.assertTrue("Column '" + column + "' can't be found in metadata", index > -1);
             Assert.assertNotEquals("Expected non-negative value as timestamp index", -1, index);
             Assert.assertEquals("Timestamp column index", index, factory.getMetadata().getTimestampIndex());
             assertTimestampColumnValues(factory, sqlExecutionContext, expectAscendingOrder);
@@ -1949,14 +2082,6 @@ public class QueryAssertion {
         assertFactoryMemoryUsage();
     }
 
-    private void assertViaFactoryCursor(CharSequence expected) throws SqlException {
-        runDdl();
-        assertViaFactoryCursorBattery(expected);
-        if (isBatchRunDue()) {
-            runOnBatch(null, () -> assertViaFactoryCursorBattery(expected));
-        }
-    }
-
     private void assertViaFactoryCursorBattery(CharSequence expected) throws SqlException {
         snapshotMemoryUsage();
         final CountingSqlExecutionCircuitBreaker countingCircuitBreaker = installCountingCircuitBreaker();
@@ -1965,13 +2090,13 @@ public class QueryAssertion {
                 if (fullFatJoins) {
                     compiler.setFullFatJoins(true);
                 }
-                try (RecordCursorFactory factory = CairoEngine.select(compiler, query, context)) {
+                try (RecordCursorFactory factory = compileSelect(compiler)) {
                     assertFactoryCursor(expected, factory, supportsRandomAccess, context, expectSize);
                 }
             } else {
                 try (SqlCompiler fullFatCompiler = engine.getSqlCompiler()) {
                     fullFatCompiler.setFullFatJoins(true);
-                    try (RecordCursorFactory factory = CairoEngine.select(fullFatCompiler, query, context)) {
+                    try (RecordCursorFactory factory = compileSelect(fullFatCompiler)) {
                         assertFactoryCursor(expected, factory, supportsRandomAccess, context, expectSize);
                     }
                 }
@@ -1983,7 +2108,34 @@ public class QueryAssertion {
     }
 
     private RecordCursorFactory compileSelect() throws SqlException {
-        return compiler != null ? CairoEngine.select(compiler, query, context) : engine.select(query, context);
+        return compileSelect(context);
+    }
+
+    private RecordCursorFactory compileSelect(SqlExecutionContext activeContext) throws SqlException {
+        if (compiler != null) {
+            return compileSelect(compiler, activeContext);
+        }
+        final RecordCursorFactory factory = engine.select(query, activeContext);
+        if (activeContext.getQueryEngine() == QueryEngine.BATCH) {
+            // the plan holds its compiled programs in native memory until it closes, where LEGACY's functions are Java
+            // objects, so what a cursor keeps counts from here
+            snapshotMemoryUsage();
+        }
+        return factory;
+    }
+
+    private RecordCursorFactory compileSelect(SqlCompiler activeCompiler) throws SqlException {
+        return compileSelect(activeCompiler, context);
+    }
+
+    private RecordCursorFactory compileSelect(SqlCompiler activeCompiler, SqlExecutionContext activeContext) throws SqlException {
+        final RecordCursorFactory factory = CairoEngine.select(activeCompiler, query, activeContext);
+        if (activeContext.getQueryEngine() == QueryEngine.BATCH) {
+            // the plan holds its compiled programs in native memory until it closes, where LEGACY's functions are Java
+            // objects, so what a cursor keeps counts from here
+            snapshotMemoryUsage();
+        }
+        return factory;
     }
 
     private void dispatch(CharSequence expected, CharSequence expected2) throws Exception {
@@ -1994,8 +2146,7 @@ public class QueryAssertion {
             if (expected2 != null) {
                 throw new IllegalStateException("mutateWith(...) is not supported in external-factory mode");
             }
-            if (compiler != null || ddl != null || ddlMore != null || fullFatJoins
-                    || isPlanAsserted()) {
+            if (compiler != null || ddl != null || ddlMore != null || fullFatJoins || isPlanAsserted()) {
                 throw new IllegalStateException("external-factory mode supports only withContext()/withBaseFactoryClass()/columnType()/timestamp()/inferTimestamp()/noRandomAccess()/inferRandomAccess()/expectSize()/sizeMayVary()");
             }
             assertExternalFactory(expected);
@@ -2010,29 +2161,25 @@ public class QueryAssertion {
             throw new IllegalStateException("fullFatJoins()/withCompiler() cannot be combined with mutateWith()/sizeMayVary()");
         }
         final TestUtils.LeakProneCode body = () -> {
-            if (isFactoryCursorAsserted) {
-                assertViaFactoryCursor(expected);
-            } else {
-                runDdl();
-                assertReturns(expected, expected2);
+            runDdl();
+            final boolean isBatch = context.getQueryEngine() == QueryEngine.BATCH;
+            final boolean isExplainQuery = isExplain(query);
+            if (isBatch && isExplainQuery && !batchPlan.isEmpty() && expected2 == null) {
+                if (batchPlan.text != null) {
+                    final CharSequence normalized = jitText(stripQueryPlanHeader(batchPlan.text));
+                    runQueryAssertion(isFactoryCursorAsserted, "QUERY PLAN\n" + normalized, null);
+                    assertPlanChecks(batchPlan, normalized, false);
+                } else {
+                    final CharSequence actualPlan = planOf(query);
+                    assertPlanChecks(batchPlan, actualPlan, false);
+                    runQueryAssertion(isFactoryCursorAsserted, "QUERY PLAN\n" + actualPlan, null);
+                }
+                return;
             }
+            runQueryAssertion(isFactoryCursorAsserted, expected, expected2);
             // selectPlanFactory() compiles the EXPLAIN with full-fat joins under fullFatJoins(), so the
-            // plan describes the factory that assertViaFactoryCursor() asserted
-            if (expectedPlan != null) {
-                assertExactPlan(expectedPlan);
-            }
-            if (expectedPlanQuery != null) {
-                TestUtils.assertEquals(planOf(expectedPlanQuery), planOf(query));
-            }
-            if (planFragments != null) {
-                assertPlanContains(planFragments);
-            }
-            if (planFragmentsAbsent != null) {
-                assertPlanNotContains(planFragmentsAbsent);
-            }
-            if (planPatterns != null) {
-                assertPlanMatches(planPatterns);
-            }
+            // plan describes the factory that assertViaFactoryCursorBattery() asserted
+            assertPlans();
         };
         if (leakCheck) {
             assertMemoryLeak(body);
@@ -2070,6 +2217,10 @@ public class QueryAssertion {
             // interpose on the circuit breaker, so skip the expectation instead of failing.
             return null;
         }
+        if (context.getQueryEngine() == QueryEngine.BATCH && !impl.getCircuitBreaker().isThreadSafe()) {
+            // the batch engine checks a copy of its own that follows such a breaker, see CursorContext
+            return null;
+        }
         final CountingSqlExecutionCircuitBreaker countingCircuitBreaker = new CountingSqlExecutionCircuitBreaker(impl.getCircuitBreaker());
         impl.with(countingCircuitBreaker);
         // While a DML operation is in flight the context serves its simple circuit breaker, in which
@@ -2081,45 +2232,48 @@ public class QueryAssertion {
     }
 
     /**
-     * Whether the engine axis is due to run the battery on the batch engine as well: it is on, the battery is not
-     * already running on batch, as a run of the axis or for a context the test set to batch, and the query is no
-     * EXPLAIN, whose result is legacy's plan.
+     * Whether legacy-only factory assertions ({@link #withBaseFactoryClass}, strict {@code supportsRandomAccess} and
+     * {@link #expectSize}) are relaxed to follow the batch factory's own declarations: true only when the suite switch
+     * ({@code -Dquestdb.test.query.engine=batch}) is active AND the context is on {@link QueryEngine#BATCH}. Batch-only
+     * tests running under the default legacy switch keep strict factory assertions.
      */
-    private boolean isBatchRunDue() {
-        return isOnBothEngines && !isBatchRun && context.getQueryEngine() == QueryEngine.LEGACY && !isExplain();
-    }
-
-    private boolean isExplain() {
-        int lo = 0;
-        while (lo < query.length() && Character.isWhitespace(query.charAt(lo))) {
-            lo++;
-        }
-        int hi = lo;
-        while (hi < query.length() && Character.isLetter(query.charAt(hi))) {
-            hi++;
-        }
-        return SqlKeywords.isExplainKeyword(query.subSequence(lo, hi));
+    private boolean isBatchRelaxed() {
+        return isBatchRelaxed(context);
     }
 
     private boolean isPlanAsserted() {
-        return expectedPlan != null || expectedPlanQuery != null || planFragments != null || planFragmentsAbsent != null || planPatterns != null;
+        return !plan.isEmpty() || !batchPlan.isEmpty();
     }
 
     private CharSequence planOf(CharSequence sql) throws SqlException {
-        final StringSink explainSql = new StringSink();
-        explainSql.put("EXPLAIN ").put(sql);
         final StringSink plan = new StringSink();
         try (
-                RecordCursorFactory planFactory = selectPlanFactory(explainSql);
+                RecordCursorFactory planFactory = selectPlanFactory(sql);
                 RecordCursor cursor = planFactory.getCursor(context)
         ) {
             CursorPrinter.println(cursor, planFactory.getMetadata(), plan, false, false);
         }
         return plan;
     }
+
+    private boolean hasOpenDesignation(SqlExecutionContext sqlExecutionContext, CharSequence designationQuery) throws SqlException {
+        final SqlExecutionCircuitBreaker previousBreaker = sqlExecutionContext instanceof SqlExecutionContextImpl
+                ? sqlExecutionContext.getCircuitBreaker()
+                : null;
+        if (previousBreaker instanceof CountingSqlExecutionCircuitBreaker) {
+            ((SqlExecutionContextImpl) sqlExecutionContext).with(uncounted(previousBreaker));
+        }
+        try {
+            return new PlanOrderOracle(engine, sqlExecutionContext).hasOpenDesignation(Chars.toString(designationQuery));
+        } finally {
+            if (previousBreaker instanceof CountingSqlExecutionCircuitBreaker) {
+                ((SqlExecutionContextImpl) sqlExecutionContext).with(previousBreaker);
+            }
+        }
+    }
+
     private void requireBindsCompatible() {
-        if (ddl2 != null || fullFatJoins || compiler != null
-                || isPlanAsserted()) {
+        if (ddl2 != null || fullFatJoins || compiler != null || isPlanAsserted()) {
             throw new IllegalStateException(
                     "assertBinds(...) supports only ddl()/timestamp*()/expectSize()/noRandomAccess()/sizeMayVary()/noLeakCheck()/withContext()/withEngine()");
         }
@@ -2132,18 +2286,24 @@ public class QueryAssertion {
         }
     }
 
+    private void requireLogicalPlanCompatible() {
+        if (expectSize || expectedTimestamp != null || isTimestampInferred || isRandomAccessInferred || isRandomAccessProbeSkipped || ddl2 != null || fullFatJoins
+                || compiler != null || !supportsRandomAccess || sizeCanBeVariable || isPlanAsserted()) {
+            throw new IllegalStateException("assertsLogicalPlan(...) supports only ddl()/noLeakCheck()/withContext()/withEngine()");
+        }
+    }
+
     private void requireMutateStepwiseCompatible() {
-        if (ddl2 != null || fullFatJoins || compiler != null || isTimestampInferred
-                || isPlanAsserted()) {
+        if (ddl2 != null || fullFatJoins || compiler != null || isTimestampInferred || isPlanAsserted()) {
             throw new IllegalStateException(
                     "mutateStepwise(...) supports only ddl()/expectSize()/noRandomAccess()/sizeMayVary()/noLeakCheck()/withContext()/withEngine()");
         }
     }
 
     private void requirePlanOnlyCompatible() {
-        if (expectSize || expectedTimestamp != null || isTimestampInferred || isRandomAccessInferred || isRandomAccessProbeSkipped || ddl2 != null || fullFatJoins
-                || !supportsRandomAccess || sizeCanBeVariable || isPlanAsserted()) {
-            throw new IllegalStateException("assertsPlan(...)/assertsPlanOf(...)/assertsPlanContaining(...)/assertsPlanNotContaining(...) supports only ddl()/noLeakCheck()/withCompiler()/withContext()/withEngine()");
+        if (expectSize || expectedTimestamp != null || isTimestampInferred || isRandomAccessInferred || isRandomAccessProbeSkipped || ddl2 != null
+                || !supportsRandomAccess || sizeCanBeVariable) {
+            throw new IllegalStateException("assertsPlan(...)/assertsPlanOf(...)/assertsPlanContaining(...)/assertsPlanNotContaining(...)/assertsPlanMatching(...) supports only ddl()/fullFatJoins()/noLeakCheck()/withCompiler()/withContext()/withEngine()/withPlan*()/withBatchPlan*()");
         }
     }
 
@@ -2159,15 +2319,15 @@ public class QueryAssertion {
         }
     }
 
-    private boolean resolveRandomAccess(boolean supportsRandomAccess, RecordCursorFactory factory) {
+    private boolean resolveRandomAccess(boolean supportsRandomAccess, RecordCursorFactory factory, @Nullable SqlExecutionContext activeContext) {
         if (isRandomAccessInferred) {
             if (!supportsRandomAccess) {
                 throw new IllegalStateException("inferRandomAccess() cannot be combined with noRandomAccess()/supportsRandomAccess(false)");
             }
             return factory.recordCursorSupportsRandomAccess();
         }
-        // the batch run holds the cursor to the batch factory's own declaration
-        return isBatchRun ? factory.recordCursorSupportsRandomAccess() : supportsRandomAccess;
+        // under -Dquestdb.test.query.engine=batch, the batch factory's own declaration governs
+        return isBatchRelaxed(activeContext) ? factory.recordCursorSupportsRandomAccess() : supportsRandomAccess;
     }
 
     private TimestampOrder resolveTimestampOrder(BindVarTuple testCase) {
@@ -2197,7 +2357,8 @@ public class QueryAssertion {
                 break;
             }
         }
-        try (RecordCursorFactory factory = compileSelect()) {
+        RecordCursorFactory factory = compileSelect();
+        try {
             for (int i = 0, n = cases.size(); i < n; i++) {
                 final BindVarTuple testCase = cases.getQuick(i);
                 // A case may execute under its own context (with its own bind service) to verify the
@@ -2208,10 +2369,20 @@ public class QueryAssertion {
                 caseContext.getBindVariableService().clear();
                 testCase.getBinds().assignBindVariables(caseContext.getBindVariableService());
                 if (testCase.isExpectedToFail()) {
-                    assertBindFailure(factory, testCase, caseContext);
+                    factory = assertBindFailure(factory, testCase, caseContext);
                 } else {
                     try {
-                        assertBindSuccess(factory, testCase, caseContext);
+                        if (factory == null) {
+                            factory = compileSelect(caseContext);
+                        }
+                        try {
+                            assertBindSuccess(factory, testCase, caseContext);
+                        } catch (TableReferenceOutOfDateException e) {
+                            Misc.free(factory);
+                            factory = null;
+                            factory = compileSelect(caseContext);
+                            assertBindSuccess(factory, testCase, caseContext);
+                        }
                     } catch (AssertionError e) {
                         // Tag generic per-cursor assertions (size, random access, row data) with the
                         // offending case, so a failure names the tuple instead of just the symptom.
@@ -2220,6 +2391,8 @@ public class QueryAssertion {
                     }
                 }
             }
+        } finally {
+            Misc.free(factory);
         }
     }
 
@@ -2264,44 +2437,29 @@ public class QueryAssertion {
         }
     }
 
-    /**
-     * Runs {@code battery} as the engine axis's batch run: on the batch engine, with a factory memory baseline of its
-     * own, and without {@code legacyCountingCircuitBreaker}, the counter of the legacy run it nests in, so that each
-     * run counts only its own checks. It restores legacy's engine, counter and baseline afterwards, and names the
-     * batch run in its failure.
-     */
-    private void runOnBatch(
-            @Nullable CountingSqlExecutionCircuitBreaker legacyCountingCircuitBreaker,
-            TestUtils.LeakProneCode battery
-    ) {
-        final long legacyMemoryUsage = memoryUsage;
-        final long[] legacySnapshot = SNAPSHOT.clone();
-        restoreCircuitBreaker(legacyCountingCircuitBreaker);
-        context.setQueryEngine(QueryEngine.BATCH);
-        isBatchRun = true;
-        try {
-            battery.run();
-        } catch (Throwable th) {
-            throw new AssertionError("engine axis, batch run: " + th.getMessage(), th);
-        } finally {
-            isBatchRun = false;
-            context.setQueryEngine(QueryEngine.LEGACY);
-            if (legacyCountingCircuitBreaker != null) {
-                ((SqlExecutionContextImpl) context).with(legacyCountingCircuitBreaker);
-            }
-            memoryUsage = legacyMemoryUsage;
-            System.arraycopy(legacySnapshot, 0, SNAPSHOT, 0, SNAPSHOT.length);
-        }
-    }
-
     private void runPrepareHook() {
         if (prepareHook != null) {
             prepareHook.run();
         }
     }
 
-    private RecordCursorFactory selectPlanFactory(CharSequence explainSql) throws SqlException {
+    private void runQueryAssertion(boolean isFactoryCursorAsserted, CharSequence expected, CharSequence expected2) throws SqlException {
+        if (isFactoryCursorAsserted) {
+            assertViaFactoryCursorBattery(expected);
+        } else {
+            assertReturns(expected, expected2);
+        }
+    }
+
+    /**
+     * The factory that returns the plan of {@code sql}, or the plan that {@code sql} asks for where it is an EXPLAIN.
+     */
+    private RecordCursorFactory selectPlanFactory(CharSequence sql) throws SqlException {
+        final CharSequence explainSql = isExplain(sql) ? sql : "EXPLAIN " + sql;
         if (compiler != null) {
+            if (fullFatJoins) {
+                compiler.setFullFatJoins(true);
+            }
             return CairoEngine.select(compiler, explainSql, context);
         }
         if (fullFatJoins) {
@@ -2336,8 +2494,43 @@ public class QueryAssertion {
         FACTORY_TAGS[MemoryTag.NATIVE_REPL] = false;
         FACTORY_TAGS[MemoryTag.NATIVE_INDEX_READER] = false;
         FACTORY_TAGS[MemoryTag.NATIVE_TABLE_WAL_WRITER] = false;
+        // belongs to the compiled query, as the functions of the row engine do, and not to its cursor
+        FACTORY_TAGS[MemoryTag.NATIVE_QUERY_PROGRAM] = false;
     }
 
     // Expected designated-timestamp scan order, set by timestamp()/timestampAsc()/timestampDesc().
     private enum TimestampOrder {ASC, DESC}
+
+    /**
+     * What a test expects of the plan of one engine.
+     */
+    private static final class ExpectedPlan {
+        private final ObjList<CharSequence> absentFragments = new ObjList<>();
+        private final ObjList<CharSequence> fragments = new ObjList<>();
+        private final ObjList<Pattern> patterns = new ObjList<>();
+        // another spelling of the query, which has the same plan
+        private CharSequence query;
+        private CharSequence text;
+
+        @SafeVarargs
+        private static <T> void addAll(ObjList<T> list, T... items) {
+            for (T item : items) {
+                if (item != null) {
+                    list.add(item);
+                }
+            }
+        }
+
+        private static void addAllRegexes(ObjList<Pattern> list, String... regexes) {
+            for (String regex : regexes) {
+                if (regex != null) {
+                    list.add(Pattern.compile(regex));
+                }
+            }
+        }
+
+        private boolean isEmpty() {
+            return text == null && query == null && fragments.size() == 0 && absentFragments.size() == 0 && patterns.size() == 0;
+        }
+    }
 }

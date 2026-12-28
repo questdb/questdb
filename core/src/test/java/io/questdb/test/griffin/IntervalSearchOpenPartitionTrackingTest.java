@@ -73,6 +73,19 @@ public class IntervalSearchOpenPartitionTrackingTest extends AbstractCairoTest {
         Assert.assertEquals("[3]", partitionList.toString());
         assertQuery(sql)
                 .noLeakCheck()
+                .withBatchPlan("""
+                        ----------------------------------------
+                        | Id | Operation     | Table | Workers |
+                        ----------------------------------------
+                        |* 0 | Interval Scan | tmp   |       1 |
+                        ----------------------------------------
+
+                          0 - intervals: ts in [2025-07-11T03:00:00Z, 2025-07-11T04:00:00Z)
+                              order: ts desc
+
+                        Note
+                          - output ordered by ts desc
+                        """)
                 .assertsPlan("PageFrame\n" +
                         "    Row backward scan\n" +
                         "    Interval backward scan on: tmp\n" +
@@ -104,6 +117,20 @@ public class IntervalSearchOpenPartitionTrackingTest extends AbstractCairoTest {
         Assert.assertEquals("[7]", partitionList.toString());
         assertQuery(sql)
                 .noLeakCheck()
+                .withBatchPlan("""
+                        ---------------------------------------
+                        | Id | Operation    | Table | Workers |
+                        ---------------------------------------
+                        |  0 | Limit        |       |       1 |
+                        |  1 | └─Table Scan | tmp   |       1 |
+                        ---------------------------------------
+
+                          0 - limit: 20, 30
+                          1 - order: ts desc
+
+                        Note
+                          - output ordered by ts desc
+                        """)
                 .assertsPlan("""
                         Limit left: 20 right: 30 skip-rows: 20 take-rows: 10
                             PageFrame
@@ -134,6 +161,18 @@ public class IntervalSearchOpenPartitionTrackingTest extends AbstractCairoTest {
         Assert.assertEquals("[5]", partitionList.toString());
         assertQuery(sql)
                 .noLeakCheck()
+                .withBatchPlan("""
+                        ----------------------------------------
+                        | Id | Operation     | Table | Workers |
+                        ----------------------------------------
+                        |* 0 | Interval Scan | tmp   |       1 |
+                        ----------------------------------------
+
+                          0 - intervals: ts in [2025-07-11T05:00:00Z, 2025-07-11T06:00:00Z)
+
+                        Note
+                          - output ordered by ts
+                        """)
                 .assertsPlan("PageFrame\n" +
                         "    Row forward scan\n" +
                         "    Interval forward scan on: tmp\n" +
@@ -175,6 +214,19 @@ public class IntervalSearchOpenPartitionTrackingTest extends AbstractCairoTest {
         Assert.assertEquals("[8,9]", partitionList.toString());
         assertQuery(sql)
                 .noLeakCheck()
+                .withBatchPlan("""
+                        ---------------------------------------
+                        | Id | Operation    | Table | Workers |
+                        ---------------------------------------
+                        |  0 | Limit        |       |       1 |
+                        |  1 | └─Table Scan | tmp   |       1 |
+                        ---------------------------------------
+
+                          0 - limit: -20
+
+                        Note
+                          - output ordered by ts
+                        """)
                 .assertsPlan("""
                         Limit value: -20 skip-rows: 80 take-rows: 20
                             PageFrame

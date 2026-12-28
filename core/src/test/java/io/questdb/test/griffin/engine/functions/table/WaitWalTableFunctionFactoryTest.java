@@ -43,7 +43,7 @@ import io.questdb.griffin.QueryPendingException;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.batch.BatchRecordCursorFactory;
-import io.questdb.griffin.batch.ExplainNode;
+import io.questdb.griffin.batch.plan.ExplainNode;
 import io.questdb.griffin.engine.functions.catalogue.TxIDCurrentFunctionFactory;
 import io.questdb.griffin.engine.functions.constants.LongConstant;
 import io.questdb.griffin.engine.functions.constants.StrConstant;
@@ -272,16 +272,19 @@ public class WaitWalTableFunctionFactoryTest extends AbstractCairoTest {
             context.setQueryEngine(QueryEngine.BATCH);
             final AtomicBooleanCircuitBreaker breaker = new AtomicBooleanCircuitBreaker(local);
             ((SqlExecutionContextImpl) context).with(breaker);
+            final String filterQuery = "select count(), sum(n) from seq where n > 0 and wait_wal_table('foo')";
             final String scalarQuery = "select count(), sum(n) from seq where n % 2 = "
                     + "(select case when test_latched_counter() and wait_wal_table('foo') then 1L else 0L end)";
             for (String sql : new String[]{
-                    "select count(), sum(n) from seq where n > 0 and wait_wal_table('foo')",
+                    filterQuery,
+                    // one driver computes an aggregate argument that waits
                     "select count(), sum(case when n > 0 and wait_wal_table('foo') then n else 0L end) from seq",
                     scalarQuery
             }) {
                 final boolean scalar = sql.equals(scalarQuery);
+                final boolean isFilter = sql.equals(filterQuery);
                 try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
-                    Assert.assertTrue(sql, hasBatchOperation(factory, scalar ? "Table Scan" : "Partial Group By", 4, scalar));
+                    Assert.assertTrue(sql, hasBatchOperation(factory, scalar ? "Table Scan" : isFilter ? "Partial Group By" : "Group By", scalar || isFilter ? 4 : 1, scalar));
                     final var tracker = local.getTableSequencerAPI().getTxnTracker(local.verifyTableName("foo"));
                     for (boolean cancel : new boolean[]{false, true, false}) {
                         local.execute("insert into foo values(42)", context);
@@ -289,7 +292,7 @@ public class WaitWalTableFunctionFactoryTest extends AbstractCairoTest {
                         final long previous = tracker.getWaiterRegistrationCount();
                         final CompletableFuture<Void> wake = CompletableFuture.runAsync(() -> {
                             try {
-                                TestUtils.assertEventually(() -> Assert.assertTrue(tracker.getWaiterRegistrationCount() >= previous + (scalar ? 1 : 2)), 5);
+                                TestUtils.assertEventually(() -> Assert.assertTrue(tracker.getWaiterRegistrationCount() >= previous + (isFilter ? 2 : 1)), 5);
                                 if (cancel) {
                                     breaker.cancel();
                                 }
@@ -328,7 +331,7 @@ public class WaitWalTableFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test(timeout = 30_000)
-    public void testPartitionedGroupResumesSelectedRowsAfterAsofSweep() throws Exception {
+    public void testGroupResumesSelectedRowsAfterAsofSweep() throws Exception {
         final TestWorkerPool pool = new TestWorkerPool("partition-wait", 4, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
         assertMemoryLeak(() -> TestUtils.execute(pool, (local, compiler, context) -> {
             context.setQueryEngine(QueryEngine.BATCH);
@@ -344,24 +347,29 @@ public class WaitWalTableFunctionFactoryTest extends AbstractCairoTest {
             }
             final var tracker = local.getTableSequencerAPI().getTxnTracker(local.verifyTableName("targets"));
             try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
-                Assert.assertTrue(sql, hasBatchOperation(factory, "Partitioned Group By", 4, false));
+                Assert.assertTrue(sql, hasBatchOperation(factory, "Group By", 4, false));
                 for (int execution = 0; execution < 3; execution++) {
                     try (RecordCursor cursor = factory.getCursor(context)) {
                         final AtomicReference<TaskWait> wait = new AtomicReference<>();
                         final TaskWait.Sink previous = TaskWait.enter(wait::set);
                         try {
                             if (execution < 2) {
+                                long registrations = tracker.getWaiterRegistrationCount();
                                 for (int target = 1; target <= (execution == 0 ? 1 : 2); target++) {
-                                    final long registrations = tracker.getWaiterRegistrationCount();
-                                    do {
+                                    // two drivers wait before the target commits, whenever the second one gets there
+                                    boolean isCommitDue = false;
+                                    while (!isCommitDue) {
                                         wait.set(null);
                                         Assert.assertThrows(QueryPendingException.class, cursor::hasNext);
                                         final TaskWait registration = wait.get();
                                         Assert.assertNotNull(registration);
-                                        if (tracker.getWaiterRegistrationCount() >= registrations + 2) {
+                                        isCommitDue = tracker.getWaiterRegistrationCount() >= registrations + 2;
+                                        if (isCommitDue) {
                                             if (execution == 0) {
                                                 break;
                                             }
+                                            // the drivers wait for the next target as soon as this one commits
+                                            registrations = tracker.getWaiterRegistrationCount();
                                             local.execute("insert into targets values(1)", context);
                                             TestUtils.drainWalQueue(local);
                                         }
@@ -369,7 +377,7 @@ public class WaitWalTableFunctionFactoryTest extends AbstractCairoTest {
                                         registration.arm(ready::countDown);
                                         Assert.assertTrue(ready.await(5, TimeUnit.SECONDS));
                                         registration.close();
-                                    } while (tracker.getWaiterRegistrationCount() < registrations + 2);
+                                    }
                                 }
                                 if (execution == 0) {
                                     continue;
@@ -733,13 +741,7 @@ public class WaitWalTableFunctionFactoryTest extends AbstractCairoTest {
                             final TaskWait.Sink previous = TaskWait.enter(wait::set);
                             try {
                                 for (int i = 0; i < expected.length; i += 3) {
-                                    try {
-                                        Assert.assertTrue(sql, cursor.hasNext());
-                                    } catch (QueryPendingException pending) {
-                                        Assert.assertNotNull(sql, wait.get());
-                                        drainWalQueue();
-                                        Assert.assertTrue(sql, cursor.hasNext());
-                                    }
+                                    assertHasNextAfterWait(sql, cursor, wait);
                                     for (int col = 0; col < 3; col++) {
                                         Assert.assertEquals(sql, expected[i + col], cursor.getRecord().getLong(col));
                                     }
@@ -766,10 +768,12 @@ public class WaitWalTableFunctionFactoryTest extends AbstractCairoTest {
                 }
                 final String first = "SELECT first_value(CASE WHEN x<=2 OR wait_wal_table('foo') THEN x ELSE 0L END) "
                         + "OVER (PARTITION BY k ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM seq";
-                final TaskWait.Sink old = TaskWait.enter(wait -> Assert.fail("first_value evaluated a later row in the partition"));
+                // the window computes the argument of every row, so it may wait for rows that first_value() does not need
+                final AtomicReference<TaskWait> wait = new AtomicReference<>();
+                final TaskWait.Sink old = TaskWait.enter(wait::set);
                 try (RecordCursorFactory factory = select(first, context); RecordCursor cursor = factory.getCursor(context)) {
                     for (int i = 0; i < 6; i++) {
-                        Assert.assertTrue(cursor.hasNext());
+                        assertHasNextAfterWait(first, cursor, wait);
                         Assert.assertEquals(1 + i % 2, cursor.getRecord().getLong(0));
                     }
                     Assert.assertFalse(cursor.hasNext());
@@ -1274,12 +1278,15 @@ public class WaitWalTableFunctionFactoryTest extends AbstractCairoTest {
             execute("CREATE TABLE notwal (v LONG)");
             // the JIT compiles v > 0 and the Java filter re-checks wait_wal_table() on the rows it keeps
             final Class<?> parallelFilter = JitUtil.isJitSupported() ? AsyncJitFilteredRecordCursorFactory.class : AsyncFilteredRecordCursorFactory.class;
+            // Batch ExplainNode reports workers = drivers - 1 (excluding the query thread), so 4 workers need 5 planned drivers.
+            engine.getBatchTestHooks().setPlannedDrivers(5);
             try (SqlExecutionContextImpl context = planContext()) {
                 for (String call : new String[]{"wait_wal_table('notwal')", "wait_wal_table('notwal', 1L)"}) {
                     try (RecordCursorFactory factory = select("SELECT * FROM notwal WHERE " + call, context)) {
                         if (context.getQueryEngine() == QueryEngine.BATCH) {
-                            Assert.assertTrue(hasBatchOperation(factory, "Filter", 1, true));
-                            Assert.assertTrue(hasBatchOperation(factory, "Table Scan", 4, false));
+                            // The gate runs in the parallel segment above the 4-worker scan.
+                            Assert.assertTrue(describeBatchPlan(factory), hasBatchOperation(factory, "Filter", 4, true));
+                            Assert.assertTrue(describeBatchPlan(factory), hasBatchOperation(factory, "Table Scan", 4, false));
                         } else {
                             Assert.assertTrue(containsFactory(factory, RuntimeConstGateRecordCursorFactory.class));
                             Assert.assertFalse(containsFactory(factory, FilteredRecordCursorFactory.class));
@@ -1288,13 +1295,23 @@ public class WaitWalTableFunctionFactoryTest extends AbstractCairoTest {
                     }
                     try (RecordCursorFactory factory = select("SELECT * FROM notwal WHERE " + call + " AND v > 0", context)) {
                         if (context.getQueryEngine() == QueryEngine.BATCH) {
-                            Assert.assertTrue(hasBatchOperation(factory, "Table Scan", 4, true));
+                            // Top-level SELECT * evaluates waiting predicates at consumer demand above Gather while keeping Table Scan parallel.
+                            Assert.assertTrue(describeBatchPlan(factory), hasBatchOperation(factory, "Filter", 1, true));
+                            Assert.assertTrue(describeBatchPlan(factory), hasBatchOperation(factory, "Table Scan", 4, false));
                         } else {
                             Assert.assertTrue(containsFactory(factory, parallelFilter));
                             Assert.assertFalse(containsFactory(factory, FilteredRecordCursorFactory.class));
                         }
                     }
+                    if (context.getQueryEngine() == QueryEngine.BATCH) {
+                        // When an aggregate consumes every row, the waiting filter runs inside the parallel 4-worker scan.
+                        try (RecordCursorFactory factory = select("SELECT count() FROM notwal WHERE " + call + " AND v > 0", context)) {
+                            Assert.assertTrue(describeBatchPlan(factory), hasBatchOperation(factory, "Table Scan", 4, true));
+                        }
+                    }
                 }
+            } finally {
+                engine.getBatchTestHooks().setPlannedDrivers(0);
             }
         });
     }
@@ -1491,14 +1508,21 @@ public class WaitWalTableFunctionFactoryTest extends AbstractCairoTest {
     public void testWaitFunctionDoesNotDisableParallelGroupBy() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE notwal (v LONG)");
+            // Batch ExplainNode reports workers = drivers - 1 (excluding the query thread), so 4 workers need 5 planned drivers.
+            engine.getBatchTestHooks().setPlannedDrivers(5);
             try (SqlExecutionContextImpl context = planContext();
                  RecordCursorFactory factory = select("SELECT first(wait_wal_table('notwal')) FROM notwal", context)) {
                 if (context.getQueryEngine() == QueryEngine.BATCH) {
-                    Assert.assertTrue(hasBatchOperation(factory, "Partial Group By", 4, false));
+                    // EndpointLimit pushes Limit(1) below Group By for unkeyed first(), keeping Table Scan parallel without a 2-phase Partial Group By.
+                    Assert.assertTrue(describeBatchPlan(factory), hasBatchOperation(factory, "Group By", 1, false));
+                    Assert.assertTrue(describeBatchPlan(factory), hasBatchOperation(factory, "Limit", 1, false));
+                    Assert.assertTrue(describeBatchPlan(factory), hasBatchOperation(factory, "Table Scan", 4, false));
                 } else {
                     Assert.assertTrue(containsFactory(factory, AsyncGroupByNotKeyedRecordCursorFactory.class)
                             || containsFactory(factory, AsyncGroupByRecordCursorFactory.class));
                 }
+            } finally {
+                engine.getBatchTestHooks().setPlannedDrivers(0);
             }
         });
     }
@@ -1508,6 +1532,8 @@ public class WaitWalTableFunctionFactoryTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE notwal (v INT)");
             execute("insert into notwal values(0),(1),(2)");
+            // Batch ExplainNode reports workers = drivers - 1 (excluding the query thread), so 4 workers need 5 planned drivers.
+            engine.getBatchTestHooks().setPlannedDrivers(5);
             try (
                     SqlExecutionContextImpl context = planContext();
                     RecordCursorFactory factory = select("""
@@ -1522,7 +1548,22 @@ public class WaitWalTableFunctionFactoryTest extends AbstractCairoTest {
                             """, context)
             ) {
                 if (context.getQueryEngine() == QueryEngine.BATCH) {
-                    Assert.assertTrue(hasBatchOperation(factory, "Table Scan", 4, true));
+                    // Top-level SELECT * keeps the waiting scalar-subquery filter at consumer demand above Gather while Table Scan stays parallel.
+                    Assert.assertTrue(describeBatchPlan(factory), hasBatchOperation(factory, "Filter", 1, true));
+                    Assert.assertTrue(describeBatchPlan(factory), hasBatchOperation(factory, "Table Scan", 4, false));
+                    // When an aggregate consumes all rows, the waiting scalar-subquery filter pushes into the parallel 4-worker scan.
+                    try (RecordCursorFactory aggFactory = select("""
+                            SELECT count()
+                            FROM notwal
+                            WHERE v = (
+                                SELECT CASE
+                                    WHEN wait_wal_table('notwal') THEN 1
+                                    ELSE 0
+                                END
+                            )
+                            """, context)) {
+                        Assert.assertTrue(describeBatchPlan(aggFactory), hasBatchOperation(aggFactory, "Table Scan", 4, true));
+                    }
                 } else {
                     Assert.assertTrue(containsFactory(factory, AsyncFilteredRecordCursorFactory.class));
                     Assert.assertFalse(containsFactory(factory, FilteredRecordCursorFactory.class));
@@ -1532,6 +1573,8 @@ public class WaitWalTableFunctionFactoryTest extends AbstractCairoTest {
                     Assert.assertEquals(1, result.getRecord().getInt(0));
                     Assert.assertFalse(result.hasNext());
                 }
+            } finally {
+                engine.getBatchTestHooks().setPlannedDrivers(0);
             }
         });
     }
@@ -1639,6 +1682,7 @@ public class WaitWalTableFunctionFactoryTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlanContaining("filter: wait_wal_table('notwal', case((subquery #1), 1, 2)) AND v > 0")
                     .withPlanContaining("Async JIT Filter", "[state-shared]")
                     .returns("""
                             count
@@ -1647,6 +1691,7 @@ public class WaitWalTableFunctionFactoryTest extends AbstractCairoTest {
             assertQuery("SELECT wait_wal_table('notwal', CASE WHEN (SELECT max(y) > 200 FROM t2 WHERE k = 1) THEN 1 ELSE 2 END) w, count() FROM notwal GROUP BY w")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlanContaining("Group By", "keys: [wait_wal_table('notwal', case((subquery #1), 1, 2)) AS w]")
                     .withPlanContaining("Async Group By", "[state-shared]")
                     .returns("""
                             w\tcount
@@ -1760,6 +1805,43 @@ public class WaitWalTableFunctionFactoryTest extends AbstractCairoTest {
                 }
             }
         }, new DefaultTestCairoConfiguration(temp.newFolder().getAbsolutePath()), LOG));
+    }
+
+    private static void assertHasNextAfterWait(String sql, RecordCursor cursor, AtomicReference<TaskWait> wait) {
+        try {
+            Assert.assertTrue(sql, cursor.hasNext());
+        } catch (QueryPendingException pending) {
+            Assert.assertNotNull(sql, wait.get());
+            drainWalQueue();
+            Assert.assertTrue(sql, cursor.hasNext());
+        }
+    }
+
+    private static String describeBatchPlan(RecordCursorFactory factory) {
+        RecordCursorFactory f = factory;
+        while (f != null && !(f instanceof BatchRecordCursorFactory)) {
+            f = f.getBaseFactory();
+        }
+        if (!(f instanceof BatchRecordCursorFactory batch)) {
+            return "not BatchRecordCursorFactory: " + (factory == null ? "null" : factory.getClass().getName());
+        }
+        final StringBuilder sb = new StringBuilder();
+        describeExplainNode(batch.getExplainRoot(), sb);
+        return sb.toString();
+    }
+
+    private static void describeExplainNode(ExplainNode plan, StringBuilder sb) {
+        sb.append(plan.getOperation()).append("(w=").append(plan.getWorkers()).append(",pred=").append(plan.hasPredicate()).append(')');
+        if (plan.getChildCount() > 0) {
+            sb.append('[');
+            for (int i = 0; i < plan.getChildCount(); i++) {
+                if (i > 0) {
+                    sb.append(',');
+                }
+                describeExplainNode(plan.getChild(i), sb);
+            }
+            sb.append(']');
+        }
     }
 
     private static boolean hasBatchOperation(RecordCursorFactory factory, String operation, int workers, boolean predicate) {

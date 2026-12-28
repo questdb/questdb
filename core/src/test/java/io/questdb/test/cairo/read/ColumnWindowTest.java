@@ -32,9 +32,11 @@ import io.questdb.cairo.ColumnTypeDriver;
 import io.questdb.cairo.FullPartitionFrameCursorFactory;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.VarcharTypeDriver;
+import io.questdb.cairo.read.ChunkWindow;
 import io.questdb.cairo.read.ColumnWindow;
 import io.questdb.cairo.read.ExtentPlan;
 import io.questdb.cairo.read.FileReadPool;
+import io.questdb.cairo.read.FileWindow;
 import io.questdb.cairo.read.FileReadQueue;
 import io.questdb.cairo.read.IoPartition;
 import io.questdb.cairo.read.IoTableReader;
@@ -99,6 +101,168 @@ public class ColumnWindowTest extends AbstractCairoTest {
     @Parameterized.Parameters(name = "direct={0}")
     public static Collection<Object[]> data() {
         return Arrays.asList(new Object[][]{{false}, {true}});
+    }
+
+    @Test
+    public void testReadMemoryAlignmentGrowthAndZeroByteFree() throws Exception {
+        // Reusing a window from buffered alignment (8) to direct alignment (4096) where rawSize fits the smaller
+        // direct read must recompute the 4096-aligned address; opening a 0-extent ChunkWindow must free memory cleanly
+        // without issuing a 0-byte malloc (mallocCount == freeCount).
+        if (isDirect) {
+            return;
+        }
+        assertMemoryLeak(() -> {
+            createTable(4_096);
+            try (Fixture buffered = new Fixture("t", 5, TestFilesFacadeImpl.INSTANCE)) {
+                final ColumnWindow window = new ColumnWindow();
+                final IoTableReader directIo = new IoTableReader(configuration);
+                final IntList allCols = new IntList();
+                for (int i = 0; i < 5; i++) {
+                    allCols.add(i);
+                }
+                directIo.of(buffered.reader, allCols, false, true);
+                final IoPartition directPart = directIo.acquirePartition(0);
+                try {
+                    // 1. Allocate 8 KiB at alignment 8 (2048 ints).
+                    window.of(buffered.io, buffered.queue, buffered.tracker, completing(ignore -> {
+                    }), false, 0, 0);
+                    window.read(buffered.partition, 0, 2_048, columnSet(I), null);
+                    await(window);
+                    Assert.assertTrue(window.release(new RecordingOwner(false)));
+
+                    // 2. Reuse the same window at alignment 4096 for 4 KiB (1024 ints) -> rawSize (8 KiB) already fits
+                    //    size (4 KiB + 4 KiB slack = 8 KiB) so ReadMemory reuses raw and MUST recompute 4096-alignment.
+                    window.of(directIo, buffered.queue, buffered.tracker, completing(ignore -> {
+                    }), false, 0, 0);
+                    window.read(directPart, 0, 1_024, columnSet(I), null);
+                    await(window);
+                    final long alignment = directIo.getReadAlignment();
+                    Assert.assertEquals(0, window.getDataAddress(I) % alignment);
+                    assertRows(window, I, 0, 1_024);
+                    Assert.assertTrue(window.release(new RecordingOwner(false)));
+                } finally {
+                    window.close();
+                    directPart.release();
+                    directIo.close();
+                }
+            }
+
+            // 3. Zero-extent ChunkWindow calls ReadMemory.allocate(0, alignment): must free with 0 extra mallocs.
+            execute("CREATE TABLE pq_zero (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO pq_zero SELECT x, ('2024-01-01'::TIMESTAMP + x * 1_000_000L)::TIMESTAMP FROM long_sequence(100)");
+            execute("INSERT INTO pq_zero VALUES (999, '2024-01-02T00:00:00.000000Z')");
+            execute("ALTER TABLE pq_zero CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+            try (Fixture pq = new Fixture("pq_zero", 2, TestFilesFacadeImpl.INSTANCE);
+                 ChunkWindow chunk = new ChunkWindow()) {
+                chunk.of(pq.io, pq.queue, pq.tracker, ignore -> {
+                });
+                chunk.open(pq.partition, 0, columnSet(0));
+                final long mallocBefore = Unsafe.getMallocCount();
+                final long freeBefore = Unsafe.getFreeCount();
+                chunk.open(pq.partition, 0, new IntHashSet());
+                Assert.assertEquals("0-byte allocate must not call malloc", mallocBefore, Unsafe.getMallocCount());
+                Assert.assertTrue("0-byte allocate must free previous memory", Unsafe.getFreeCount() >= freeBefore);
+            }
+        });
+    }
+
+    @Test
+    public void testKeepRestFreesOldMemoryWhenEmptyAndClearsSelectedRows() throws Exception {
+        assertMemoryLeak(() -> {
+            createTable(2_048);
+            try (Fixture fixture = new Fixture("t", 5, TestFilesFacadeImpl.INSTANCE);
+                 DirectIntList selected = rows(1, 3, 5, 7, 9)) {
+                final ColumnWindow rest = fixture.newWindow();
+                // Populate rest with a selected-rows read so rows != null, slots != empty, and buffers are allocated.
+                rest.readRows(fixture.partition, 0, 100, columnSet(I, L), selected);
+                await(rest);
+                Assert.assertEquals(selected.size(), rest.getRowCount());
+                Assert.assertTrue(rest.getSlotAddress(I) != 0);
+                Assert.assertTrue(rest.getCapacity() > 0);
+
+                // Read an exact alignment-aligned full-range window [0, 1024) of LONG (8_192 bytes, multiple of 4096)
+                // so the carried rest past requestedHi is empty (lo == hi).
+                final ColumnWindow aligned = fixture.newWindow();
+                aligned.read(fixture.partition, 0, 1_024, columnSet(L), null);
+                await(aligned);
+
+                rest.keepRest(aligned);
+                // M4-M3: empty rest must release rest's previous native buffers and clear stale selected rows/slots.
+                Assert.assertEquals("empty keepRest must free previous native memory", 0L, rest.getCapacity());
+                Assert.assertEquals(1_024L, rest.getRowCount());
+                Assert.assertEquals(0L, rest.getSlotAddress(I));
+                Assert.assertEquals(0L, rest.getSlotAddress(L));
+                Assert.assertEquals(aligned.getCapacity(), fixture.tracker.getUsed());
+            }
+        });
+    }
+
+    @Test
+    public void testWindowPhaseSubmitsAllExtentsUnderSinglePoolLock() throws Exception {
+        assertMemoryLeak(() -> {
+            createTable(2_048);
+            try (Fixture fixture = new Fixture("t", 5, TestFilesFacadeImpl.INSTANCE, 2);
+                 DirectIntList selected = rows(0, 500, 1_000, 1_500, 2_000)) {
+                final ColumnWindow window = fixture.newWindow();
+                // All 5 columns (TS, I, L fixed + V, S var-size): Phase 1 submits 5 extents, Phase 2 submits 2 data extents.
+                // Batch submit must acquire FileReadPool.lock ONCE per phase (2 total), NOT 7 times!
+                final long locksBefore = fixture.pool.getSubmitLockCount();
+                window.read(fixture.partition, 0, 2_048, null, null);
+                await(window);
+                final long locksDelta = fixture.pool.getSubmitLockCount() - locksBefore;
+                Assert.assertEquals("5-column 2-phase window must acquire FileReadPool lock once per phase", 2L, locksDelta);
+                assertRows(window, TS, 0, 2_048);
+                assertRows(window, I, 0, 2_048);
+                assertRows(window, L, 0, 2_048);
+                assertRows(window, V, 0, 2_048);
+                assertRows(window, S, 0, 2_048);
+
+                // Selected-rows read with 5 spaced rows across all 5 columns (many extents per phase): still 2 lock acquisitions!
+                final long selLocksBefore = fixture.pool.getSubmitLockCount();
+                window.readRows(fixture.partition, 0, 2_048, null, selected);
+                await(window);
+                final long selLocksDelta = fixture.pool.getSubmitLockCount() - selLocksBefore;
+                Assert.assertEquals("multi-extent selected-rows window must acquire FileReadPool lock once per phase", 2L, selLocksDelta);
+                assertSelectedRows(window, 0, selected);
+            }
+        });
+    }
+
+    @Test
+    public void testWindowReadsSetListenerConcurrentRace() throws Exception {
+        // Stresses Dekker ordering between ChunkWindow.setListener() and WindowReads.complete() across 200 phases:
+        // every single phase must either observe advance() == true or fire the newly installed listener (0 missed wakes).
+        if (isDirect) {
+            return;
+        }
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE pq_race (x LONG, v VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO pq_race SELECT x, rpad(x::VARCHAR, 120, '.'), ('2024-01-01'::TIMESTAMP + x * 1_000_000L)::TIMESTAMP FROM long_sequence(2_000)");
+            execute("INSERT INTO pq_race VALUES (9999, 'tail', '2024-01-02T00:00:00.000000Z')");
+            execute("ALTER TABLE pq_race CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+            try (Fixture pq = new Fixture("pq_race", 3, TestFilesFacadeImpl.INSTANCE, 2);
+                 ChunkWindow chunk = new ChunkWindow()) {
+                final IntHashSet cols = columnSet(0, 1, 2);
+                for (int iter = 0; iter < 200; iter++) {
+                    final CountDownLatch done = new CountDownLatch(1);
+                    final FileWindow.Listener initial = ignore -> {
+                    };
+                    final FileWindow.Listener swapped = ignore -> done.countDown();
+                    chunk.of(pq.io, pq.queue, pq.tracker, initial);
+                    chunk.open(pq.partition, 0, cols);
+                    chunk.readColumns(cols);
+                    // Race setListener() against the pool threads completing readColumns(), then check advance()
+                    // just like IoMorselReader.transferPrefetch() -> awaitReads() does.
+                    chunk.setListener(swapped);
+                    if (!chunk.advance()) {
+                        Assert.assertTrue("missed listener wakeup at iter=" + iter, done.await(10, TimeUnit.SECONDS));
+                        Assert.assertTrue(chunk.advance());
+                    }
+                    Assert.assertTrue(chunk.release(new RecordingOwner(false)));
+                    chunk.detachPartition();
+                }
+            }
+        });
     }
 
     @Test
@@ -512,16 +676,16 @@ public class ColumnWindowTest extends AbstractCairoTest {
                 Assert.assertTrue(gateEntered.await(60, TimeUnit.SECONDS));
                 // the read completes once the release found it in flight and before the release lets go
                 final AtomicReference<Thread> settledOn = new AtomicReference<>();
-                fixture.pool.setReleaseObserver(new ColumnWindow.ReleaseObserver() {
+                fixture.pool.setReleaseObserver(new FileWindow.ReleaseObserver() {
                     @Override
-                    public void onHandOff(ColumnWindow released) {
+                    public void onHandOff(FileWindow released) {
                         ff.hold(null, null);
                         gate.countDown();
                         awaitQuietly(completed);
                     }
 
                     @Override
-                    public void onSettled(ColumnWindow released) {
+                    public void onSettled(FileWindow released) {
                         settledOn.set(Thread.currentThread());
                     }
                 });
@@ -664,24 +828,24 @@ public class ColumnWindowTest extends AbstractCairoTest {
                 Assert.assertTrue(gateEntered.await(60, TimeUnit.SECONDS));
                 final long fds = Files.getOpenFileCount();
                 final CountDownLatch settled = new CountDownLatch(1);
-                fixture.pool.setReleaseObserver(new ColumnWindow.ReleaseObserver() {
+                fixture.pool.setReleaseObserver(new FileWindow.ReleaseObserver() {
                     @Override
-                    public void onHandOff(ColumnWindow released) {
+                    public void onHandOff(FileWindow released) {
                     }
 
                     @Override
-                    public void onSettled(ColumnWindow released) {
+                    public void onSettled(FileWindow released) {
                         settled.countDown();
                     }
                 });
                 try {
-                    Assert.assertFalse(window.release(new ColumnWindow.Owner() {
+                    Assert.assertFalse(window.release(new FileWindow.Owner() {
                         @Override
-                        public void onHandOff(ColumnWindow released) {
+                        public void onHandOff(FileWindow released) {
                         }
 
                         @Override
-                        public void onReadsSettled(ColumnWindow released) {
+                        public void onReadsSettled(FileWindow released) {
                             throw CairoException.critical(0).put("owner failed");
                         }
                     }));
@@ -1463,7 +1627,7 @@ public class ColumnWindowTest extends AbstractCairoTest {
      * buffers the reads hand back and records what that raised, and has the window credit its tracker at the hand-off
      * when {@code isUntracking}.
      */
-    private static final class RecordingOwner implements ColumnWindow.Owner {
+    private static final class RecordingOwner implements FileWindow.Owner {
         private final AtomicInteger handOffs = new AtomicInteger();
         private final boolean isUntracking;
         private final CountDownLatch settled = new CountDownLatch(1);
@@ -1478,7 +1642,7 @@ public class ColumnWindowTest extends AbstractCairoTest {
         }
 
         @Override
-        public void onHandOff(ColumnWindow window) {
+        public void onHandOff(FileWindow window) {
             handOffThread = Thread.currentThread();
             handOffReadBytes = window.getReadBytes();
             handOffs.incrementAndGet();
@@ -1490,7 +1654,7 @@ public class ColumnWindowTest extends AbstractCairoTest {
         }
 
         @Override
-        public void onReadsSettled(ColumnWindow window) {
+        public void onReadsSettled(FileWindow window) {
             settleThread = Thread.currentThread();
             settles.incrementAndGet();
             try {

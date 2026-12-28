@@ -25,6 +25,7 @@
 package io.questdb.test.griffin;
 
 import io.questdb.PropertyKey;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.test.AbstractCairoTest;
 import org.junit.Before;
 import org.junit.Test;
@@ -78,6 +79,7 @@ public class WorkloadMemoryTrackerTest extends AbstractCairoTest {
         // node after super.setUp() keeps dev mode enabled for every test; the static
         // setProperty form does not stick across the class's tests.
         node1.setProperty(PropertyKey.DEV_MODE_ENABLED, true);
+        sqlExecutionContext.setQueryEngine(configuration.getSqlQueryEngine());
     }
 
     @Test
@@ -90,18 +92,23 @@ public class WorkloadMemoryTrackerTest extends AbstractCairoTest {
         node1.setProperty(PropertyKey.CAIRO_MAT_VIEW_MAX_REFRESH_RETRIES, 0);
         node1.setProperty(PropertyKey.CAIRO_MAT_VIEW_PARALLEL_SQL_ENABLED, false);
         assertMemoryLeak(() -> {
+            final QueryEngine previousEngine = configuration.getSqlQueryEngine();
             execute("CREATE TABLE base (k LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
             execute("INSERT INTO base SELECT x, timestamp_sequence('2024-01-01T00:00:00.000000Z', 1_000_000) FROM long_sequence(100_000)");
             final String view = "SELECT ts, lpad(k::VARCHAR, 100, '0')::symbol ks FROM (SELECT ts, last(k) k FROM base SAMPLE BY 1s)";
-            for (String engine : new String[]{"legacy", "batch"}) {
-                node1.setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, engine);
-                execute("CREATE MATERIALIZED VIEW mv_" + engine + " AS (" + view + ") PARTITION BY DAY");
-                drainWalAndMatViewQueues();
-                assertQuery("SELECT view_status, invalidation_reason FROM materialized_views WHERE view_name = 'mv_" + engine + "'")
-                        .noLeakCheck()
-                        .noRandomAccess()
-                        .returns("view_status\tinvalidation_reason\n" +
-                                "valid\t\n");
+            try {
+                for (String queryEngine : new String[]{"legacy", "batch"}) {
+                    node1.setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, queryEngine);
+                    execute("CREATE MATERIALIZED VIEW mv_" + queryEngine + " AS (" + view + ") PARTITION BY DAY");
+                    drainWalAndMatViewQueues();
+                    assertQuery("SELECT view_status, invalidation_reason FROM materialized_views WHERE view_name = 'mv_" + queryEngine + "'")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .returns("view_status\tinvalidation_reason\n" +
+                                    "valid\t\n");
+                }
+            } finally {
+                node1.setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, previousEngine.getName());
             }
             assertSqlCursors("SELECT ts, ks FROM mv_legacy", "SELECT ts, ks FROM mv_batch");
             assertQuery("SELECT count_distinct(ks) c, min(ks) = lpad('1', 100, '0') lo, max(ks) = lpad('100000', 100, '0') hi FROM mv_batch")
@@ -116,26 +123,35 @@ public class WorkloadMemoryTrackerTest extends AbstractCairoTest {
     @Test
     public void testMatViewRefreshFailsOnLargeKeySet() throws Exception {
         assertMemoryLeak(() -> {
+            final QueryEngine previousEngine = configuration.getSqlQueryEngine();
             execute("CREATE TABLE base (k SYMBOL, v DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
             // 50,000 distinct keys packed into a single 1h bucket, so the refresh's
-            // GROUP BY map holds all 50,000 groups at once and breaches 512 KiB.
+            // GROUP BY map holds all 50,000 groups at once and breaches 512 KiB on both engines.
             execute(
                     "INSERT INTO base SELECT ('k' || x)::symbol, x::double, " +
                             "timestamp_sequence('2024-01-01T00:00:00.000000Z', 1) FROM long_sequence(50_000)"
             );
-            execute("CREATE MATERIALIZED VIEW mv AS (SELECT k, last(v) AS v, ts FROM base SAMPLE BY 1h) PARTITION BY DAY");
-            drainWalAndMatViewQueues();
+            try {
+                for (String queryEngine : new String[]{"legacy", "batch"}) {
+                    node1.setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, queryEngine);
+                    final String mvName = "mv_" + queryEngine;
+                    execute("CREATE MATERIALIZED VIEW " + mvName + " AS (SELECT k, last(v) AS v, ts FROM base SAMPLE BY 1h) PARTITION BY DAY");
+                    drainWalAndMatViewQueues();
 
-            // The refresh breached the MAT_VIEW_REFRESH limit, so the view is invalid
-            // and its reason carries the per-query message tagged with the workload.
-            assertQuery("SELECT view_status, " +
-                    "invalidation_reason LIKE '%query memory limit exceeded%' AS oom, " +
-                    "invalidation_reason LIKE '%workload=MAT_VIEW_REFRESH%' AS workload " +
-                    "FROM materialized_views WHERE view_name = 'mv'")
-                    .noLeakCheck()
-                    .noRandomAccess()
-                    .returns("view_status\toom\tworkload\n" +
-                            "invalid\ttrue\ttrue\n");
+                    // The refresh breached the MAT_VIEW_REFRESH limit, so the view is invalid
+                    // and its reason carries the per-query message tagged with the workload.
+                    assertQuery("SELECT view_status, " +
+                            "invalidation_reason LIKE '%query memory limit exceeded%' AS oom, " +
+                            "invalidation_reason LIKE '%workload=MAT_VIEW_REFRESH%' AS workload " +
+                            "FROM materialized_views WHERE view_name = '" + mvName + "'")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .returns("view_status\toom\tworkload\n" +
+                                    "invalid\ttrue\ttrue\n");
+                }
+            } finally {
+                node1.setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, previousEngine.getName());
+            }
         });
     }
 
@@ -146,115 +162,172 @@ public class WorkloadMemoryTrackerTest extends AbstractCairoTest {
         // native allocation at the end, and recordPerQueryMemAlloc's assert mem >= 0
         // is live on every refresh map malloc/free under the default-bound tracker.
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE base (k SYMBOL, v DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
-            execute("CREATE MATERIALIZED VIEW mv AS (SELECT k, last(v) AS v, ts FROM base SAMPLE BY 1h) PARTITION BY DAY");
-            for (int i = 0; i < 5; i++) {
-                execute(
-                        "INSERT INTO base SELECT ('k' || (x % 5))::symbol, x::double, " +
-                                "timestamp_sequence('2024-01-0" + (i + 1) + "T00:00:00.000000Z', 1) FROM long_sequence(100)"
-                );
-                drainWalAndMatViewQueues();
+            final QueryEngine previousEngine = configuration.getSqlQueryEngine();
+            try {
+                for (String queryEngine : new String[]{"legacy", "batch"}) {
+                    node1.setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, queryEngine);
+                    final String baseName = "base_" + queryEngine;
+                    final String mvName = "mv_" + queryEngine;
+                    execute("CREATE TABLE " + baseName + " (k SYMBOL, v DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                    execute("CREATE MATERIALIZED VIEW " + mvName + " AS (SELECT k, last(v) AS v, ts FROM " + baseName + " SAMPLE BY 1h) PARTITION BY DAY");
+                    for (int i = 0; i < 5; i++) {
+                        execute(
+                                "INSERT INTO " + baseName + " SELECT ('k' || (x % 5))::symbol, x::double, " +
+                                        "timestamp_sequence('2024-01-0" + (i + 1) + "T00:00:00.000000Z', 1) FROM long_sequence(100)"
+                        );
+                        drainWalAndMatViewQueues();
+                    }
+                    assertQuery("SELECT view_status FROM materialized_views WHERE view_name = '" + mvName + "'")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .returns("view_status\n" +
+                                    "valid\n");
+                }
+            } finally {
+                node1.setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, previousEngine.getName());
             }
-            assertQuery("SELECT view_status FROM materialized_views WHERE view_name = 'mv'")
-                    .noLeakCheck()
-                    .noRandomAccess()
-                    .returns("view_status\n" +
-                            "valid\n");
+            assertSqlCursors("SELECT ts, k, v FROM mv_legacy ORDER BY ts, k", "SELECT ts, k, v FROM mv_batch ORDER BY ts, k");
         });
     }
 
     @Test
     public void testMatViewRefreshSucceedsOnSmallKeySet() throws Exception {
         assertMemoryLeak(() -> {
+            final QueryEngine previousEngine = configuration.getSqlQueryEngine();
             execute("CREATE TABLE base (k SYMBOL, v DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
             execute(
                     "INSERT INTO base SELECT ('k' || (x % 5))::symbol, x::double, " +
                             "timestamp_sequence('2024-01-01T00:00:00.000000Z', 1) FROM long_sequence(100)"
             );
-            execute("CREATE MATERIALIZED VIEW mv AS (SELECT k, last(v) AS v, ts FROM base SAMPLE BY 1h) PARTITION BY DAY");
-            drainWalAndMatViewQueues();
+            try {
+                for (String queryEngine : new String[]{"legacy", "batch"}) {
+                    node1.setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, queryEngine);
+                    final String mvName = "mv_" + queryEngine;
+                    execute("CREATE MATERIALIZED VIEW " + mvName + " AS (SELECT k, last(v) AS v, ts FROM base SAMPLE BY 1h) PARTITION BY DAY");
+                    drainWalAndMatViewQueues();
 
-            assertQuery("SELECT view_status FROM materialized_views WHERE view_name = 'mv'")
-                    .noLeakCheck()
-                    .noRandomAccess()
-                    .returns("view_status\n" +
-                            "valid\n");
+                    assertQuery("SELECT view_status FROM materialized_views WHERE view_name = '" + mvName + "'")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .returns("view_status\n" +
+                                    "valid\n");
+                }
+            } finally {
+                node1.setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, previousEngine.getName());
+            }
+            assertSqlCursors("SELECT ts, k, v FROM mv_legacy ORDER BY ts, k", "SELECT ts, k, v FROM mv_batch ORDER BY ts, k");
         });
     }
 
     @Test
     public void testWalApplyUpdateFailsOnTrackedAlloc() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t (k INT, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
-            execute("INSERT INTO t SELECT x::int, x::long, timestamp_sequence('2024-01-01', 1_000_000) FROM long_sequence(10)");
-            drainWalQueue();
+            final QueryEngine previousConfigEngine = configuration.getSqlQueryEngine();
+            final QueryEngine previousCtxEngine = sqlExecutionContext.getQueryEngine();
+            try {
+                for (QueryEngine queryEngine : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
+                    node1.setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, queryEngine.getName());
+                    sqlExecutionContext.setQueryEngine(queryEngine);
+                    final String tableName = "t_" + queryEngine.getName();
+                    execute("CREATE TABLE " + tableName + " (k INT, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                    execute("INSERT INTO " + tableName + " SELECT x::int, x::long, timestamp_sequence('2024-01-01', 1_000_000) FROM long_sequence(10)");
+                    drainWalQueue();
 
-            // alloc_tracked() allocates through the tracker bound while the UPDATE is
-            // applied: the WAL_APPLY one. 1 MiB exceeds the 512 KiB WAL_APPLY limit,
-            // so apply fails and the table is suspended with the per-query message.
-            execute("UPDATE t SET v = alloc_tracked(1_048_576)");
-            drainWalQueue();
+                    // alloc_tracked() allocates through the tracker bound while the UPDATE is
+                    // applied: the WAL_APPLY one. 1 MiB exceeds the 512 KiB WAL_APPLY limit,
+                    // so apply fails and the table is suspended with the per-query message.
+                    execute("UPDATE " + tableName + " SET v = alloc_tracked(1_048_576)");
+                    drainWalQueue();
 
-            assertQuery("SELECT name, suspended, " +
-                    "errorMessage LIKE '%query memory limit exceeded%' AS oom, " +
-                    "errorMessage LIKE '%workload=WAL_APPLY%' AS workload " +
-                    "FROM wal_tables() WHERE name = 't'")
-                    .noLeakCheck()
-                    .noRandomAccess()
-                    .returns("name\tsuspended\toom\tworkload\n" +
-                            "t\ttrue\ttrue\ttrue\n");
+                    assertQuery("SELECT name, suspended, " +
+                            "errorMessage LIKE '%query memory limit exceeded%' AS oom, " +
+                            "errorMessage LIKE '%workload=WAL_APPLY%' AS workload " +
+                            "FROM wal_tables() WHERE name = '" + tableName + "'")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .returns("name\tsuspended\toom\tworkload\n" +
+                                    tableName + "\ttrue\ttrue\ttrue\n");
+                }
+            } finally {
+                node1.setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, previousConfigEngine.getName());
+                sqlExecutionContext.setQueryEngine(previousCtxEngine);
+            }
         });
     }
 
     @Test
     public void testWalApplyUpdateRepeatedRunsReleaseAllocations() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t (k INT, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
-            execute("INSERT INTO t SELECT x::int, x::long, timestamp_sequence('2024-01-01', 1_000_000) FROM long_sequence(10)");
-            drainWalQueue();
+            final QueryEngine previousConfigEngine = configuration.getSqlQueryEngine();
+            final QueryEngine previousCtxEngine = sqlExecutionContext.getQueryEngine();
+            try {
+                for (QueryEngine queryEngine : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
+                    node1.setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, queryEngine.getName());
+                    sqlExecutionContext.setQueryEngine(queryEngine);
+                    final String tableName = "t_" + queryEngine.getName();
+                    execute("CREATE TABLE " + tableName + " (k INT, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                    execute("INSERT INTO " + tableName + " SELECT x::int, x::long, timestamp_sequence('2024-01-01', 1_000_000) FROM long_sequence(10)");
+                    drainWalQueue();
 
-            // Each apply charges a small alloc_tracked() allocation to that batch's
-            // WAL_APPLY tracker and frees it on cursor close. assertMemoryLeak (plus the
-            // live recordPerQueryMemAlloc assert) catches an unbalanced charge/free or a
-            // tracker leak across the repeated batches.
-            for (int i = 0; i < 5; i++) {
-                execute("UPDATE t SET v = alloc_tracked(1024)");
-                drainWalQueue();
+                    // Each apply charges a small alloc_tracked() allocation to that batch's
+                    // WAL_APPLY tracker and frees it on cursor close. assertMemoryLeak (plus the
+                    // live recordPerQueryMemAlloc assert) catches an unbalanced charge/free or a
+                    // tracker leak across the repeated batches.
+                    for (int i = 0; i < 5; i++) {
+                        execute("UPDATE " + tableName + " SET v = alloc_tracked(1024)");
+                        drainWalQueue();
+                    }
+                    assertQuery("SELECT suspended FROM wal_tables() WHERE name = '" + tableName + "'")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .returns("suspended\n" +
+                                    "false\n");
+                }
+            } finally {
+                node1.setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, previousConfigEngine.getName());
+                sqlExecutionContext.setQueryEngine(previousCtxEngine);
             }
-            assertQuery("SELECT suspended FROM wal_tables() WHERE name = 't'")
-                    .noLeakCheck()
-                    .noRandomAccess()
-                    .returns("suspended\n" +
-                            "false\n");
         });
     }
 
     @Test
     public void testWalApplyUpdateSucceedsUnderActiveLimit() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t (k INT, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
-            execute("INSERT INTO t SELECT x::int, x::long, timestamp_sequence('2024-01-01', 1_000_000) FROM long_sequence(10)");
-            drainWalQueue();
+            final QueryEngine previousConfigEngine = configuration.getSqlQueryEngine();
+            final QueryEngine previousCtxEngine = sqlExecutionContext.getQueryEngine();
+            try {
+                for (QueryEngine queryEngine : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
+                    node1.setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, queryEngine.getName());
+                    sqlExecutionContext.setQueryEngine(queryEngine);
+                    final String tableName = "t_" + queryEngine.getName();
+                    execute("CREATE TABLE " + tableName + " (k INT, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                    execute("INSERT INTO " + tableName + " SELECT x::int, x::long, timestamp_sequence('2024-01-01', 1_000_000) FROM long_sequence(10)");
+                    drainWalQueue();
 
-            // A small alloc_tracked() allocation stays under the WAL_APPLY limit, so the
-            // UPDATE applies cleanly: it charges and frees the bound tracker symmetrically
-            // and sets every row to 42.
-            execute("UPDATE t SET v = alloc_tracked(1024)");
-            drainWalQueue();
+                    // A small alloc_tracked() allocation stays under the WAL_APPLY limit, so the
+                    // UPDATE applies cleanly: it charges and frees the bound tracker symmetrically
+                    // and sets every row to 42.
+                    execute("UPDATE " + tableName + " SET v = alloc_tracked(1024)");
+                    drainWalQueue();
 
-            assertQuery("SELECT suspended FROM wal_tables() WHERE name = 't'")
-                    .noLeakCheck()
-                    .noRandomAccess()
-                    .returns("suspended\n" +
-                            "false\n");
-            // alloc_tracked() returns 42 for all 10 rows -> sum 420. The non-keyed
-            // aggregate cursor reports a fixed size of 1, hence the explicit expectSize.
-            assertQuery("SELECT sum(v) AS sum FROM t")
-                    .noLeakCheck()
-                    .noRandomAccess()
-                    .expectSize()
-                    .returns("sum\n" +
-                            "420\n");
+                    assertQuery("SELECT suspended FROM wal_tables() WHERE name = '" + tableName + "'")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .returns("suspended\n" +
+                                    "false\n");
+                    // alloc_tracked() returns 42 for all 10 rows -> sum 420. The non-keyed
+                    // aggregate cursor reports a fixed size of 1 on both LEGACY and BATCH.
+                    assertQuery("SELECT sum(v) AS sum FROM " + tableName)
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .returns("sum\n" +
+                                    "420\n");
+                }
+            } finally {
+                node1.setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, previousConfigEngine.getName());
+                sqlExecutionContext.setQueryEngine(previousCtxEngine);
+            }
         });
     }
 }

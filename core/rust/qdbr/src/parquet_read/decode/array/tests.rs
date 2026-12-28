@@ -63,6 +63,7 @@ fn with_encoded_page<R>(
         header: &header,
         descriptor: &descriptor,
         buffer: &bytes,
+        position: None,
     };
     test(&page)
 }
@@ -918,6 +919,7 @@ fn array_rejects_zero_max_rep_level_v2() {
         header: &header,
         descriptor: &descriptor,
         buffer: &[],
+        position: None,
     };
     for mode in [
         DecodeModeContext::unfiltered(0, 1),

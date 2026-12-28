@@ -50,7 +50,9 @@ public class QwpEgressLegacyPlannerTest extends AbstractReusedServerQwpEgressTes
 
     private static void assertEgressPlanner(String legacyPlannerEnabled, String expectedPlan, String otherPlan) throws Exception {
         TestUtils.assertMemoryLeak(() -> {
+            // Pin the legacy query engine so legacy-planner vs new-planner checks run even under -Dquestdb.test.query.engine=batch.
             try (TestServerMain serverMain = startServerWithRetry(
+                    PropertyKey.CAIRO_SQL_QUERY_ENGINE.getEnvVarName(), "legacy",
                     PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED.getEnvVarName(), legacyPlannerEnabled
             )) {
                 serverMain.execute("CREATE TABLE a (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");

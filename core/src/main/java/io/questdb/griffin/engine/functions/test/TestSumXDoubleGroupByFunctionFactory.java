@@ -27,26 +27,22 @@ package io.questdb.griffin.engine.functions.test;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
+import io.questdb.griffin.AggregateLowering;
 import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
-import io.questdb.griffin.FunctionInstantiator;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlUtil;
-import io.questdb.griffin.batch.AggregateKernel;
-import io.questdb.griffin.batch.AggregateKernelFactory;
 import io.questdb.griffin.engine.functions.GroupByFunction;
-import io.questdb.griffin.engine.groupby.GroupByAllocator;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
-import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 import org.jetbrains.annotations.Nullable;
 
-public class TestSumXDoubleGroupByFunctionFactory implements AggregateKernelFactory {
+public class TestSumXDoubleGroupByFunctionFactory implements FunctionFactory {
 
     @Override
     public @Nullable BoundExpression bindCall(
@@ -66,11 +62,21 @@ public class TestSumXDoubleGroupByFunctionFactory implements AggregateKernelFact
     }
 
     @Override
+    public AggregateLowering.Family getAggregateLowering() {
+        return AggregateLowering.Family.SUM;
+    }
+
+    @Override
     public int getSampleByFlags() {
         return GroupByFunction.SAMPLE_BY_FILL_VALUE
                 | GroupByFunction.SAMPLE_BY_FILL_NONE
                 | GroupByFunction.SAMPLE_BY_FILL_NULL
                 | GroupByFunction.SAMPLE_BY_FILL_PREVIOUS;
+    }
+
+    @Override
+    public boolean isGroupBy() {
+        return true;
     }
 
     @Override
@@ -86,11 +92,6 @@ public class TestSumXDoubleGroupByFunctionFactory implements AggregateKernelFact
     @Override
     public String getSignature() {
         return "sumx(DS)";
-    }
-
-    @Override
-    public AggregateKernel newAggregateKernel(FunctionExpression call, FunctionInstantiator.ChildCompiler arguments, GroupByAllocator allocator) {
-        return TestSumKernel.DOUBLE;
     }
 
     @Override

@@ -26,6 +26,7 @@ package io.questdb.cairo;
 
 import io.questdb.griffin.engine.table.ParquetRowGroupFilter;
 import io.questdb.griffin.engine.table.parquet.ParquetRowGroupSkipper;
+import io.questdb.std.DirectIntList;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.IntIntHashMap;
@@ -37,6 +38,7 @@ import io.questdb.std.Unsafe;
 import io.questdb.std.str.DirectUtf8String;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Utf8s;
+import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
 /**
@@ -109,11 +111,14 @@ public class ParquetMetaFileReader implements ParquetRowGroupSkipper {
 
     // No claim about dedup key order within equal designated timestamps; see getRowGroupDedupSortVersion.
     public static final long DEDUP_SORT_VERSION_UNSET = -1;
+    // Minimum rows per page-aligned intra-row-group parallel slice in BATCH mode.
+    public static final int DEFAULT_MIN_SLICE_ROWS = 65_536;
     public static final int HEADER_FIXED_SIZE = 32;
     // Header offsets (layout: parquet_meta_file_size(8) + feature_flags(8) + dts(4) + sorting(4) + col_count(4) + reserved(4))
     public static final int HEADER_PARQUET_META_FILE_SIZE_OFF = 0;
     // Row group block offsets are stored right-shifted by this amount
     private static final int BLOCK_ALIGNMENT_SHIFT = 3;
+    private static final int COLUMN_CHUNK_BYTE_RANGE_START_OFF = 16;
     private static final int COLUMN_CHUNK_MAX_STAT_OFF = 56;
     private static final int COLUMN_CHUNK_MIN_STAT_OFF = 48;
     private static final int COLUMN_CHUNK_NULL_COUNT_OFF = 32;
@@ -204,13 +209,41 @@ public class ParquetMetaFileReader implements ParquetRowGroupSkipper {
     // snapshot) or lazily by getOrCreateNativeReaderPtr (resolved
     // snapshot); invalidated when a resolve selects a different snapshot;
     // freed by clear().
-    private long nativeReaderPtr;
+    private volatile long nativeReaderPtr;
+    // Lazily attached Arc<FilePageIndex> pointer shared across worker copies of this reader.
+    // Retained via retainPageIndex0 in of(other), released via releasePageIndex0 in clear().
+    private volatile long pageIndexPtr;
+    private volatile boolean isPageIndexAttempted;
     // Committed _pm size of the MVCC snapshot whose footer resolveFooter
     // settled on. Equals fileSize when the latest footer is selected, and a
     // smaller value when the chain walk picks an older footer. Reset by
     // clear(). Lets seqTxn-by-version reads target the selected footer.
     private long resolvedFileSize;
     private int rowGroupCount;
+
+    /**
+     * Populates {@code out} with the Parquet column indexes corresponding to {@code columnIndexes},
+     * falling back to each column's original writer index so columns altered via
+     * {@code ALTER COLUMN TYPE} still resolve to their column chunks in older Parquet partitions.
+     */
+    public static void collectProjectedColumns(
+            ParquetMetaFileReader pm,
+            TableReaderMetadata readerMeta,
+            IntList columnIndexes,
+            DirectIntList out
+    ) {
+        out.clear();
+        for (int i = 0, n = columnIndexes.size(); i < n; i++) {
+            final int col = columnIndexes.getQuick(i);
+            int pqCol = pm.getColumnIndexById(readerMeta.getWriterIndex(col));
+            if (pqCol < 0) {
+                pqCol = pm.getColumnIndexById(readerMeta.getColumnMetadata(col).getOriginalWriterIndex());
+            }
+            if (pqCol >= 0) {
+                out.add(pqCol);
+            }
+        }
+    }
 
     /**
      * Single-open helper: opens the {@code _pm} file once, reads the
@@ -347,11 +380,18 @@ public class ParquetMetaFileReader implements ParquetRowGroupSkipper {
     }
 
     public void clear() {
-        if (nativeReaderPtr != 0) {
-            destroyNativeReader(nativeReaderPtr);
-            nativeReaderPtr = 0;
+        synchronized (this) {
+            if (nativeReaderPtr != 0) {
+                destroyNativeReader(nativeReaderPtr);
+                nativeReaderPtr = 0;
+                nativeReaderFileSize = 0;
+            }
+            if (pageIndexPtr != 0) {
+                releasePageIndex0(pageIndexPtr);
+                pageIndexPtr = 0;
+            }
+            isPageIndexAttempted = false;
         }
-        this.nativeReaderFileSize = 0;
         this.addr = 0;
         this.fileSize = 0;
         this.resolvedFileSize = 0;
@@ -451,15 +491,42 @@ public class ParquetMetaFileReader implements ParquetRowGroupSkipper {
         return Unsafe.getLong(chunkAddr + COLUMN_CHUNK_NULL_COUNT_OFF);
     }
 
+    /**
+     * The byte of the Parquet file that the column chunk starts at, with its dictionary page if it has one.
+     */
+    public long getChunkOffset(int rowGroupIndex, int columnIndex) {
+        assert rowGroupIndex >= 0 && rowGroupIndex < rowGroupCount;
+        assert columnIndex >= 0 && columnIndex < columnCount;
+        return Unsafe.getLong(columnChunkAddr(rowGroupIndex, columnIndex) + COLUMN_CHUNK_BYTE_RANGE_START_OFF);
+    }
+
+    /**
+     * The bytes that the pages of the column chunk take in the Parquet file, with their headers.
+     */
+    public long getChunkSize(int rowGroupIndex, int columnIndex) {
+        assert rowGroupIndex >= 0 && rowGroupIndex < rowGroupCount;
+        assert columnIndex >= 0 && columnIndex < columnCount;
+        return Unsafe.getLong(columnChunkAddr(rowGroupIndex, columnIndex) + COLUMN_CHUNK_TOTAL_COMPRESSED_OFF);
+    }
+
     public int getChunkStatFlags(int rowGroupIndex, int columnIndex) {
         assert rowGroupIndex >= 0 && rowGroupIndex < rowGroupCount;
         assert columnIndex >= 0 && columnIndex < columnCount;
         return Unsafe.getByte(columnChunkAddr(rowGroupIndex, columnIndex) + COLUMN_CHUNK_STAT_FLAGS_OFF) & 0xFF;
     }
 
-    boolean hasInlineMaxStat(int rowGroupIndex, int columnIndex) {
+    public boolean hasInlinedMaxStat(int rowGroupIndex, int columnIndex) {
         final int required = STAT_FLAG_MAX_PRESENT | STAT_FLAG_MAX_INLINED;
         return (getChunkStatFlags(rowGroupIndex, columnIndex) & required) == required;
+    }
+
+    public boolean hasInlinedMinStat(int rowGroupIndex, int columnIndex) {
+        final int required = STAT_FLAG_MIN_PRESENT | STAT_FLAG_MIN_INLINED;
+        return (getChunkStatFlags(rowGroupIndex, columnIndex) & required) == required;
+    }
+
+    boolean hasInlineMaxStat(int rowGroupIndex, int columnIndex) {
+        return hasInlinedMaxStat(rowGroupIndex, columnIndex);
     }
 
     public int getColumnCount() {
@@ -574,11 +641,18 @@ public class ParquetMetaFileReader implements ParquetRowGroupSkipper {
      */
     public long getOrCreateNativeReaderPtr() {
         assert isOpen();
-        if (nativeReaderPtr == 0) {
-            nativeReaderPtr = createNativeReader(addr, resolvedFileSize, false);
-            nativeReaderFileSize = resolvedFileSize;
+        long ptr = nativeReaderPtr;
+        if (ptr == 0) {
+            synchronized (this) {
+                ptr = nativeReaderPtr;
+                if (ptr == 0) {
+                    ptr = createNativeReader(addr, resolvedFileSize, false);
+                    nativeReaderFileSize = resolvedFileSize;
+                    nativeReaderPtr = ptr;
+                }
+            }
         }
-        return nativeReaderPtr;
+        return ptr;
     }
 
     /**
@@ -590,6 +664,278 @@ public class ParquetMetaFileReader implements ParquetRowGroupSkipper {
         long parquetFooterOffset = Unsafe.getLong(footerAddr + FOOTER_PARQUET_FOOTER_OFFSET_OFF);
         int parquetFooterLength = Unsafe.getInt(footerAddr + FOOTER_PARQUET_FOOTER_LENGTH_OFF);
         return parquetFooterOffset + Integer.toUnsignedLong(parquetFooterLength) + PARQUET_TRAILER_SIZE;
+    }
+
+    public long getParquetFooterLength() {
+        return Integer.toUnsignedLong(Unsafe.getInt(footerAddr + FOOTER_PARQUET_FOOTER_LENGTH_OFF));
+    }
+
+    public long getParquetFooterOffset() {
+        return Unsafe.getLong(footerAddr + FOOTER_PARQUET_FOOTER_OFFSET_OFF);
+    }
+
+    public long getPageIndexPtr() {
+        return pageIndexPtr;
+    }
+
+    public boolean hasAttemptedPageIndex() {
+        return isPageIndexAttempted;
+    }
+
+    public synchronized void attachPageIndex(long ptr) {
+        if (pageIndexPtr != 0) {
+            if (ptr != 0) {
+                releasePageIndex0(ptr);
+            }
+            isPageIndexAttempted = true;
+            return;
+        }
+        pageIndexPtr = ptr;
+        isPageIndexAttempted = true;
+    }
+
+    public synchronized void markPageIndexAttempted() {
+        isPageIndexAttempted = true;
+    }
+
+    public long createPageIndexFromFooter(long allocator, long footerPtr, long footerLen) {
+        if (!isOpen() || allocator == 0 || footerPtr == 0 || footerLen <= 0) {
+            return 0;
+        }
+        return createPageIndexFromFooter0(allocator, footerPtr, footerLen, rowGroupCount, columnCount);
+    }
+
+    public int planRgIndexRanges(
+            int rowGroupIndex,
+            @Nullable DirectLongList filters,
+            @Nullable DirectIntList offsetCols,
+            long parquetFileSize,
+            long gapBytes,
+            DirectLongList outRanges
+    ) {
+        final long pi = pageIndexPtr;
+        if (pi == 0) {
+            outRanges.clear();
+            return 0;
+        }
+        final long filtersPtr = filters != null && filters.size() > 0 ? filters.getAddress() : 0;
+        final int filterCount = filters != null ? (int) (filters.size() / ParquetRowGroupFilter.LONGS_PER_FILTER) : 0;
+        final long colsPtr = offsetCols != null && offsetCols.size() > 0 ? offsetCols.getAddress() : 0;
+        final int colsCount = offsetCols != null ? (int) offsetCols.size() : 0;
+        outRanges.clear();
+        if (outRanges.getCapacity() < 16) {
+            outRanges.ensureCapacity(16);
+        }
+        while (true) {
+            final int maxRanges = (int) (outRanges.getCapacity() >>> 1);
+            final int res = planRgIndexRanges0(
+                    pi,
+                    rowGroupIndex,
+                    filtersPtr,
+                    filterCount,
+                    colsPtr,
+                    colsCount,
+                    parquetFileSize,
+                    gapBytes,
+                    outRanges.getAddress(),
+                    maxRanges
+            );
+            if (res < 0) {
+                final int needed = -res;
+                outRanges.ensureCapacity(2L * needed);
+                continue;
+            }
+            outRanges.setPos(2L * res);
+            return res;
+        }
+    }
+
+    public void loadRgOffsetIndexes(
+            int rowGroupIndex,
+            long parquetFileSize,
+            DirectLongList bufMeta,
+            int bufCount,
+            @Nullable DirectIntList cols
+    ) {
+        final long pi = pageIndexPtr;
+        if (pi == 0 || bufCount <= 0 || cols == null || cols.size() == 0) {
+            return;
+        }
+        loadRgOffsetIndexes0(
+                pi,
+                getOrCreateNativeReaderPtr(),
+                rowGroupIndex,
+                parquetFileSize,
+                bufMeta.getAddress(),
+                bufCount,
+                cols.getAddress(),
+                (int) cols.size()
+        );
+    }
+
+    /**
+     * Evaluates page-level pruning for {@code rowGroupIndex}. Returns {@code -1} when all rows survive
+     * (or page indexes are absent), {@code 0} when the entire row group is pruned, or {@code N > 0}
+     * with {@code N} surviving {@code (rowLo, rowHi)} pairs written into {@code outRanges}.
+     */
+    public int pruneRowGroupPages(
+            int rowGroupIndex,
+            long parquetFileSize,
+            long filePtr,
+            @Nullable DirectLongList bufMeta,
+            int bufCount,
+            DirectLongList filters,
+            long filterBufEnd,
+            DirectLongList outRanges
+    ) {
+        return pruneRowGroupPagesWithRf(
+                rowGroupIndex,
+                parquetFileSize,
+                filePtr,
+                bufMeta,
+                bufCount,
+                filters,
+                filterBufEnd,
+                null,
+                null,
+                outRanges
+        );
+    }
+
+    /**
+     * Evaluates page-level pruning for {@code rowGroupIndex} using static {@code filters} and/or dynamic
+     * {@code rfFilters} ({@code [parquetColIdx | (qdbColType << 32), rfHandle]} pairs). Writes per-RF
+     * {@code [prunedPages, totalPages]} pairs into {@code outRfStats} when {@code rfFilters} is non-empty.
+     */
+    public int pruneRowGroupPagesWithRf(
+            int rowGroupIndex,
+            long parquetFileSize,
+            long filePtr,
+            @Nullable DirectLongList bufMeta,
+            int bufCount,
+            @Nullable DirectLongList filters,
+            long filterBufEnd,
+            @Nullable DirectLongList rfFilters,
+            @Nullable DirectLongList outRfStats,
+            DirectLongList outRanges
+    ) {
+        final long pi = pageIndexPtr;
+        final int filterCount = filters != null && filters.size() > 0
+                ? (int) (filters.size() / ParquetRowGroupFilter.LONGS_PER_FILTER)
+                : 0;
+        final int rfFilterCount = rfFilters != null && rfFilters.size() > 0
+                ? (int) (rfFilters.size() >>> 1)
+                : 0;
+        if (outRfStats != null) {
+            outRfStats.clear();
+        }
+        if (pi == 0 || (filterCount == 0 && rfFilterCount == 0)) {
+            return -1;
+        }
+        assert filters == null || filters.size() % ParquetRowGroupFilter.LONGS_PER_FILTER == 0;
+        assert rfFilters == null || (rfFilters.size() & 1L) == 0;
+        final long bufMetaPtr = bufMeta != null && bufCount > 0 ? bufMeta.getAddress() : 0;
+        final long filtersPtr = filterCount > 0 ? filters.getAddress() : 0;
+        final long rfFiltersPtr = rfFilterCount > 0 ? rfFilters.getAddress() : 0;
+        long outRfStatsPtr = 0;
+        if (rfFilterCount > 0) {
+            assert outRfStats != null;
+            outRfStats.ensureCapacity(2L * rfFilterCount);
+            outRfStatsPtr = outRfStats.getAddress();
+        }
+        outRanges.clear();
+        if (outRanges.getCapacity() < 16) {
+            outRanges.ensureCapacity(16);
+        }
+        while (true) {
+            final int maxRanges = (int) (outRanges.getCapacity() >>> 1);
+            final int res = pruneRowGroupPagesInMetaWithRf0(
+                    getOrCreateNativeReaderPtr(),
+                    pi,
+                    rowGroupIndex,
+                    parquetFileSize,
+                    filePtr,
+                    bufMetaPtr,
+                    bufCount,
+                    filtersPtr,
+                    filterCount,
+                    filterBufEnd,
+                    rfFiltersPtr,
+                    rfFilterCount,
+                    outRfStatsPtr,
+                    outRanges.getAddress(),
+                    maxRanges
+            );
+            if (res < -1) {
+                final int needed = -(res + 2);
+                outRanges.ensureCapacity(2L * needed);
+                continue;
+            }
+            if (rfFilterCount > 0 && outRfStats != null) {
+                outRfStats.setPos(2L * rfFilterCount);
+            }
+            if (res > 0) {
+                outRanges.setPos(2L * res);
+            }
+            return res;
+        }
+    }
+
+    /**
+     * Computes page-boundary-aligned intra-row-group slices over {@code [rowLo, rowHi)}.
+     * Writes {@code N} {@code (lo, hi)} pairs into {@code outRanges} and returns {@code N}.
+     */
+    public int computeRgPageSlices(
+            int rowGroupIndex,
+            long parquetFileSize,
+            long filePtr,
+            @Nullable DirectIntList projectedCols,
+            int rowLo,
+            int rowHi,
+            int targetSlices,
+            int minSliceRows,
+            DirectLongList outRanges
+    ) {
+        outRanges.clear();
+        if (rowLo >= rowHi) {
+            return 0;
+        }
+        final long pi = pageIndexPtr;
+        if (pi == 0 || targetSlices <= 1 || minSliceRows <= 0) {
+            outRanges.add(rowLo);
+            outRanges.add(rowHi);
+            return 1;
+        }
+        final long colsPtr = projectedCols != null && projectedCols.size() > 0 ? projectedCols.getAddress() : 0;
+        final int colsCount = projectedCols != null ? (int) projectedCols.size() : 0;
+        if (outRanges.getCapacity() < 16) {
+            outRanges.ensureCapacity(16);
+        }
+        while (true) {
+            final int maxRanges = (int) (outRanges.getCapacity() >>> 1);
+            final int res = computeRgPageSlicesInMeta0(
+                    getOrCreateNativeReaderPtr(),
+                    pi,
+                    rowGroupIndex,
+                    parquetFileSize,
+                    filePtr,
+                    colsPtr,
+                    colsCount,
+                    rowLo,
+                    rowHi,
+                    targetSlices,
+                    minSliceRows,
+                    outRanges.getAddress(),
+                    maxRanges
+            );
+            if (res < 0) {
+                final int needed = -res;
+                outRanges.ensureCapacity(2L * needed);
+                continue;
+            }
+            outRanges.setPos(2L * res);
+            return res;
+        }
     }
 
     /**
@@ -901,6 +1247,19 @@ public class ParquetMetaFileReader implements ParquetRowGroupSkipper {
         this.columnCount = other.columnCount;
         this.rowGroupCount = other.rowGroupCount;
         this.checksumVerified = other.checksumVerified;
+        final long sharedPageIndex;
+        final boolean attempted;
+        synchronized (other) {
+            sharedPageIndex = other.pageIndexPtr;
+            attempted = other.isPageIndexAttempted;
+            if (sharedPageIndex != 0) {
+                retainPageIndex0(sharedPageIndex);
+            }
+        }
+        synchronized (this) {
+            this.pageIndexPtr = sharedPageIndex;
+            this.isPageIndexAttempted = attempted;
+        }
     }
 
     /**
@@ -994,6 +1353,76 @@ public class ParquetMetaFileReader implements ParquetRowGroupSkipper {
         checkFooterOffset(currentOffset, currentFooterLength, currentSize);
         return validateAndCommitFooter(currentSize, currentOffset, currentFooterLength, isVerifyChecksum);
     }
+
+    private static native int computeRgPageSlicesInMeta0(
+            long pmReaderPtr,
+            long pageIndexPtr,
+            int rowGroupIndex,
+            long fileSize,
+            long filePtr,
+            long projectedColsPtr,
+            int projectedColsCount,
+            int rowLo,
+            int rowHi,
+            int targetSlices,
+            int minSliceRows,
+            long outRangesPtr,
+            int outMaxRanges
+    );
+
+    private static native long createPageIndexFromFooter0(
+            long allocator,
+            long footerPtr,
+            long footerLen,
+            int rowGroupCount,
+            int columnCount
+    );
+
+    private static native void loadRgOffsetIndexes0(
+            long pageIndexPtr,
+            long pmReaderPtr,
+            int rowGroupIndex,
+            long fileSize,
+            long bufMetaPtr,
+            int bufCount,
+            long colsPtr,
+            int colsCount
+    );
+
+    private static native int planRgIndexRanges0(
+            long pageIndexPtr,
+            int rowGroupIndex,
+            long filtersPtr,
+            int filterCount,
+            long offsetColsPtr,
+            int offsetColsCount,
+            long fileSize,
+            long gapBytes,
+            long outRangesPtr,
+            int outMaxRanges
+    );
+
+    private static native int pruneRowGroupPagesInMetaWithRf0(
+            long pmReaderPtr,
+            long pageIndexPtr,
+            int rowGroupIndex,
+            long fileSize,
+            long filePtr,
+            long bufMetaPtr,
+            int bufCount,
+            long filtersPtr,
+            int filterCount,
+            long filterBufEnd,
+            long rfFiltersPtr,
+            int rfFilterCount,
+            long outRfStatsPtr,
+            long outRangesPtr,
+            int outMaxRanges
+    );
+
+    private static native void releasePageIndex0(long pageIndexPtr);
+
+    private static native void retainPageIndex0(long pageIndexPtr);
 
     private static native boolean canSkipRowGroupInMeta0(
             long ptr,
@@ -1092,9 +1521,12 @@ public class ParquetMetaFileReader implements ParquetRowGroupSkipper {
         // parse is retained as the handle (createNativeReader throws on a
         // mismatch or bad file); callers clear this reader before re-resolving.
         if (isVerifyChecksum && !checksumVerified) {
-            assert nativeReaderPtr == 0; // of()/clear() reset the handle with the flag
-            nativeReaderPtr = createNativeReader(addr, currentSize, true);
-            nativeReaderFileSize = currentSize;
+            synchronized (this) {
+                assert nativeReaderPtr == 0; // of()/clear() reset the handle with the flag
+                final long ptr = createNativeReader(addr, currentSize, true);
+                nativeReaderFileSize = currentSize;
+                nativeReaderPtr = ptr;
+            }
             checksumVerified = true;
         }
 
@@ -1275,10 +1707,19 @@ public class ParquetMetaFileReader implements ParquetRowGroupSkipper {
         // snapshot; when the walk settled on a different one — an older
         // footer than the verified-parse handle, or a re-resolve that picked
         // another version — it must not keep serving the old parse.
-        if (nativeReaderPtr != 0 && nativeReaderFileSize != currentSize) {
-            destroyNativeReader(nativeReaderPtr);
-            nativeReaderPtr = 0;
-            nativeReaderFileSize = 0;
+        synchronized (this) {
+            if (nativeReaderPtr != 0 && nativeReaderFileSize != currentSize) {
+                destroyNativeReader(nativeReaderPtr);
+                nativeReaderPtr = 0;
+                nativeReaderFileSize = 0;
+            }
+            if (this.footerAddr != footerAddr) {
+                if (pageIndexPtr != 0) {
+                    releasePageIndex0(pageIndexPtr);
+                    pageIndexPtr = 0;
+                }
+                isPageIndexAttempted = false;
+            }
         }
         this.footerAddr = footerAddr;
         this.indexRowMapAddr = indexRowMapAddr;

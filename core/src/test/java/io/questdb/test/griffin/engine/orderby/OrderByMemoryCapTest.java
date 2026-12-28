@@ -26,8 +26,10 @@ package io.questdb.test.griffin.engine.orderby;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.mp.WorkerPool;
+import io.questdb.mp.WorkerPoolMode;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.mp.TestWorkerPool;
@@ -48,7 +50,8 @@ public class OrderByMemoryCapTest extends AbstractCairoTest {
         node1.setProperty(PropertyKey.CAIRO_SQL_SORT_KEY_MAX_BYTES, 64);
 
         assertMemoryLeak(() -> {
-            final WorkerPool pool = new TestWorkerPool(4, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)));
+            final WorkerPoolMode mode = TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG));
+            final WorkerPool pool = new TestWorkerPool(4, mode);
             TestUtils.execute(pool, (engine, _, sqlExecutionContext) -> {
                 engine.execute(
                         "CREATE TABLE tab AS (" +
@@ -60,19 +63,32 @@ public class OrderByMemoryCapTest extends AbstractCairoTest {
                 // Fixed-width INT keys take the encoded per-worker buffers rather than the tree chain.
                 final String query = "SELECT ts, g, v FROM tab ORDER BY g, v LIMIT 40000";
 
-                // Guard against a silent serial fallback: the plan must be the parallel top-K factory.
                 final StringSink sink = new StringSink();
-                TestUtils.printSql(engine, sqlExecutionContext, "EXPLAIN " + query, sink);
-                TestUtils.assertContains(sink, "Async");
-                TestUtils.assertContains(sink, "Top K");
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    // Guard against a silent serial fallback: the plan must be the parallel top-K factory.
+                    TestUtils.printSql(engine, sqlExecutionContext, "EXPLAIN " + query, sink);
+                    TestUtils.assertContains(sink, "Async");
+                    TestUtils.assertContains(sink, "Top K");
 
-                try {
-                    TestUtils.printSql(engine, sqlExecutionContext, query, sink);
-                    Assert.fail("expected LimitOverflowException from constrained sort.key budget");
-                } catch (CairoException ex) {
-                    TestUtils.assertContains(ex.getFlyweightMessage(),
-                            "memory exceeded in EncodedSort (raise cairo.sql.sort.key.max.bytes or cairo.sql.sort.light.value.max.bytes)");
+                    // LEGACY bounds per-worker EncodedTopKBuffer with cairo.sql.sort.key.max.bytes.
+                    try {
+                        TestUtils.printSql(engine, sqlExecutionContext, query, sink);
+                        Assert.fail("expected LimitOverflowException from constrained sort.key budget");
+                    } catch (CairoException ex) {
+                        TestUtils.assertContains(ex.getFlyweightMessage(),
+                                "memory exceeded in EncodedSort (raise cairo.sql.sort.key.max.bytes or cairo.sql.sort.light.value.max.bytes)");
+                    }
                 }
+                // BATCH uses Top K (Partial Top K under FIBER_HOST) and enforces the per-query memory limit.
+                final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+                sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+                try {
+                    TestUtils.printSql(engine, sqlExecutionContext, "EXPLAIN " + query, sink);
+                    TestUtils.assertContains(sink, mode == WorkerPoolMode.FIBER_HOST ? "Partial Top K" : "Top K");
+                } finally {
+                    sqlExecutionContext.setQueryEngine(previousEngine);
+                }
+                assertBatchMemoryLimit(engine, sqlExecutionContext, query, 256 * 1024);
             }, configuration, LOG);
         });
     }
@@ -89,7 +105,8 @@ public class OrderByMemoryCapTest extends AbstractCairoTest {
         node1.setProperty(PropertyKey.CAIRO_SQL_SORT_KEY_MAX_BYTES, 64);
 
         assertMemoryLeak(() -> {
-            final WorkerPool pool = new TestWorkerPool(4, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)));
+            final WorkerPoolMode mode = TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG));
+            final WorkerPool pool = new TestWorkerPool(4, mode);
             TestUtils.execute(pool, (engine, _, sqlExecutionContext) -> {
                 engine.execute(
                         "CREATE TABLE tab AS (" +
@@ -100,19 +117,32 @@ public class OrderByMemoryCapTest extends AbstractCairoTest {
 
                 final String query = "SELECT ts, s, v FROM tab ORDER BY s, v LIMIT 40000";
 
-                // Guard against a silent serial fallback: the plan must be the parallel top-K factory.
                 final StringSink sink = new StringSink();
-                TestUtils.printSql(engine, sqlExecutionContext, "EXPLAIN " + query, sink);
-                TestUtils.assertContains(sink, "Async");
-                TestUtils.assertContains(sink, "Top K");
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    // Guard against a silent serial fallback: the plan must be the parallel top-K factory.
+                    TestUtils.printSql(engine, sqlExecutionContext, "EXPLAIN " + query, sink);
+                    TestUtils.assertContains(sink, "Async");
+                    TestUtils.assertContains(sink, "Top K");
 
-                try {
-                    TestUtils.printSql(engine, sqlExecutionContext, query, sink);
-                    Assert.fail("expected LimitOverflowException from constrained sort.key budget");
-                } catch (CairoException ex) {
-                    TestUtils.assertContains(ex.getFlyweightMessage(),
-                            "memory exceeded in EncodedSort (raise cairo.sql.sort.key.max.bytes or cairo.sql.sort.light.value.max.bytes)");
+                    // LEGACY bounds per-worker EncodedTopKBuffer with cairo.sql.sort.key.max.bytes.
+                    try {
+                        TestUtils.printSql(engine, sqlExecutionContext, query, sink);
+                        Assert.fail("expected LimitOverflowException from constrained sort.key budget");
+                    } catch (CairoException ex) {
+                        TestUtils.assertContains(ex.getFlyweightMessage(),
+                                "memory exceeded in EncodedSort (raise cairo.sql.sort.key.max.bytes or cairo.sql.sort.light.value.max.bytes)");
+                    }
                 }
+                // BATCH uses Top K (Partial Top K under FIBER_HOST) and enforces the per-query memory limit.
+                final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+                sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+                try {
+                    TestUtils.printSql(engine, sqlExecutionContext, "EXPLAIN " + query, sink);
+                    TestUtils.assertContains(sink, mode == WorkerPoolMode.FIBER_HOST ? "Partial Top K" : "Top K");
+                } finally {
+                    sqlExecutionContext.setQueryEngine(previousEngine);
+                }
+                assertBatchMemoryLimit(engine, sqlExecutionContext, query, 256 * 1024);
             }, configuration, LOG);
         });
     }
@@ -134,11 +164,17 @@ public class OrderByMemoryCapTest extends AbstractCairoTest {
                         "SELECT (x % 1_000)::INT AS g, x::INT AS v" +
                         " FROM long_sequence(50_000))");
 
-                assertExceptionNoLeakCheck(
-                        "SELECT g, v FROM tab ORDER BY g, v LIMIT 40000",
-                        0,
-                        "memory exceeded in EncodedSort"
-                );
+                final String query = "SELECT g, v FROM tab ORDER BY g, v LIMIT 40000";
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    // LEGACY bounds EncodedSort with cairo.sql.sort.key.max.bytes.
+                    assertExceptionNoLeakCheck(
+                            query,
+                            0,
+                            "memory exceeded in EncodedSort"
+                    );
+                }
+                // BATCH enforces the per-query memory limit rather than LEGACY's sort.key cap.
+                assertBatchMemoryLimit(query, 128 * 1024);
             } finally {
                 context.setParallelTopKEnabled(wasParallelTopKEnabled);
             }
@@ -162,11 +198,17 @@ public class OrderByMemoryCapTest extends AbstractCairoTest {
                         "SELECT (x % 1_000)::INT AS g, x::INT AS v" +
                         " FROM long_sequence(50_000))");
 
-                assertExceptionNoLeakCheck(
-                        "SELECT g, v FROM tab ORDER BY g, v LIMIT 40000",
-                        0,
-                        "memory exceeded in EncodedSort"
-                );
+                final String query = "SELECT g, v FROM tab ORDER BY g, v LIMIT 40000";
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    // LEGACY bounds EncodedSort with cairo.sql.sort.key.max.bytes.
+                    assertExceptionNoLeakCheck(
+                            query,
+                            0,
+                            "memory exceeded in EncodedSort"
+                    );
+                }
+                // BATCH enforces the per-query memory limit rather than LEGACY's sort.key cap.
+                assertBatchMemoryLimit(query, 128 * 1024);
             } finally {
                 context.setParallelTopKEnabled(wasParallelTopKEnabled);
             }
@@ -194,11 +236,17 @@ public class OrderByMemoryCapTest extends AbstractCairoTest {
                         "SELECT (x % 1_000)::INT AS g, x::INT AS v" +
                         " FROM long_sequence(50_000))");
 
-                assertExceptionNoLeakCheck(
-                        "SELECT g, v FROM tab ORDER BY g, v LIMIT 40000",
-                        0,
-                        "memory exceeded in RedBlackTree (raise cairo.sql.sort.key.max.bytes)"
-                );
+                final String query = "SELECT g, v FROM tab ORDER BY g, v LIMIT 40000";
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    // LEGACY bounds LimitedSizeLongTreeChain with cairo.sql.sort.key.max.bytes.
+                    assertExceptionNoLeakCheck(
+                            query,
+                            0,
+                            "memory exceeded in RedBlackTree (raise cairo.sql.sort.key.max.bytes)"
+                    );
+                }
+                // BATCH enforces the per-query memory limit rather than LEGACY's sort.key cap.
+                assertBatchMemoryLimit(query, 128 * 1024);
             } finally {
                 context.setParallelTopKEnabled(wasParallelTopKEnabled);
             }

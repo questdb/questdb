@@ -3297,48 +3297,50 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
         try (
                 SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(engine);
                 SqlCompiler compiler = engine.getSqlCompiler();
-                RecordCursorFactory factory = compiler.compile("SELECT * FROM lv", ctx).getRecordCursorFactory();
-                LiveViewRecordCursor cursor = (LiveViewRecordCursor) unwrapLvFactory(factory).getCursor(ctx)
+                RecordCursorFactory factory = compiler.compile("SELECT * FROM lv", ctx).getRecordCursorFactory()
         ) {
-            if (routedReads != null && cursor.isRoutingEligible()) {
-                routedReads.incrementAndGet();
+            final RecordCursorFactory read = unwrapReadFactory(factory);
+            try (RecordCursor cursor = read.getCursor(ctx)) {
+                if (routedReads != null && isTierRead(read, cursor)) {
+                    routedReads.incrementAndGet();
+                }
+                if (whilePinned != null) {
+                    whilePinned.run();
+                }
+                final Record record = cursor.getRecord();
+                long prevTs = Long.MIN_VALUE;
+                long rows = 0;
+                while (cursor.hasNext()) {
+                    if (rows == pauseAtRow) {
+                        Os.sleep(pauseMillis);
+                    }
+                    final long ts = record.getTimestamp(0);
+                    if (ts <= prevTs) {
+                        throw new AssertionError("ts not strictly ascending: prevTs=" + prevTs + ", ts=" + ts);
+                    }
+                    final int k = Arrays.binarySearch(tsv, ts);
+                    if (k < 0) {
+                        throw new AssertionError("the view holds a row the dataset lacks: ts=" + ts);
+                    }
+                    final CharSequence sym = record.getSymA(1);
+                    final int s = symIdx[k];
+                    final String expectedSym = s < 0 ? null : symbols != null ? symbols.getQuick(s) : SYMBOLS[s];
+                    if (!Chars.equalsNullable(expectedSym, sym)) {
+                        throw new AssertionError("sym off its base row: ts=" + ts + ", expected=" + expectedSym + ", actual=" + sym);
+                    }
+                    final long i = record.getLong(2);
+                    if (i != iv[k]) {
+                        throw new AssertionError("i off its base row: ts=" + ts + ", expected=" + iv[k] + ", actual=" + i);
+                    }
+                    final long c = record.getLong(4);
+                    if (c < 1 || c > dayCounts[k]) {
+                        throw new AssertionError("count outside [1, " + dayCounts[k] + "]: ts=" + ts + ", sym=" + sym + ", c=" + c);
+                    }
+                    prevTs = ts;
+                    rows++;
+                }
+                return rows;
             }
-            if (whilePinned != null) {
-                whilePinned.run();
-            }
-            final Record record = cursor.getRecord();
-            long prevTs = Long.MIN_VALUE;
-            long rows = 0;
-            while (cursor.hasNext()) {
-                if (rows == pauseAtRow) {
-                    Os.sleep(pauseMillis);
-                }
-                final long ts = record.getTimestamp(0);
-                if (ts <= prevTs) {
-                    throw new AssertionError("ts not strictly ascending: prevTs=" + prevTs + ", ts=" + ts);
-                }
-                final int k = Arrays.binarySearch(tsv, ts);
-                if (k < 0) {
-                    throw new AssertionError("the view holds a row the dataset lacks: ts=" + ts);
-                }
-                final CharSequence sym = record.getSymA(1);
-                final int s = symIdx[k];
-                final String expectedSym = s < 0 ? null : symbols != null ? symbols.getQuick(s) : SYMBOLS[s];
-                if (!Chars.equalsNullable(expectedSym, sym)) {
-                    throw new AssertionError("sym off its base row: ts=" + ts + ", expected=" + expectedSym + ", actual=" + sym);
-                }
-                final long i = record.getLong(2);
-                if (i != iv[k]) {
-                    throw new AssertionError("i off its base row: ts=" + ts + ", expected=" + iv[k] + ", actual=" + i);
-                }
-                final long c = record.getLong(4);
-                if (c < 1 || c > dayCounts[k]) {
-                    throw new AssertionError("count outside [1, " + dayCounts[k] + "]: ts=" + ts + ", sym=" + sym + ", c=" + c);
-                }
-                prevTs = ts;
-                rows++;
-            }
-            return rows;
         }
     }
 
@@ -3389,33 +3391,35 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
         try (
                 SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(engine);
                 SqlCompiler compiler = engine.getSqlCompiler();
-                RecordCursorFactory factory = compiler.compile("SELECT * FROM lv", ctx).getRecordCursorFactory();
-                LiveViewRecordCursor cursor = (LiveViewRecordCursor) unwrapLvFactory(factory).getCursor(ctx)
+                RecordCursorFactory factory = compiler.compile("SELECT * FROM lv", ctx).getRecordCursorFactory()
         ) {
-            final Record record = cursor.getRecord();
-            long prevTs = Long.MIN_VALUE;
-            while (cursor.hasNext()) {
-                final long ts = record.getTimestamp(0);
-                if (ts <= prevTs) {
-                    throw new AssertionError("ts not strictly ascending: prevTs=" + prevTs + ", ts=" + ts);
+            final RecordCursorFactory read = unwrapReadFactory(factory);
+            try (RecordCursor cursor = read.getCursor(ctx)) {
+                final Record record = cursor.getRecord();
+                long prevTs = Long.MIN_VALUE;
+                while (cursor.hasNext()) {
+                    final long ts = record.getTimestamp(0);
+                    if (ts <= prevTs) {
+                        throw new AssertionError("ts not strictly ascending: prevTs=" + prevTs + ", ts=" + ts);
+                    }
+                    final int k = Arrays.binarySearch(tsv, ts);
+                    if (k < 0) {
+                        throw new AssertionError("the view holds a row the dataset lacks: ts=" + ts);
+                    }
+                    final CharSequence sym = record.getSymA(1);
+                    final String expectedSym = symIdx[k] < 0 ? null : SYMBOLS[symIdx[k]];
+                    if (!Chars.equalsNullable(expectedSym, sym)) {
+                        throw new AssertionError("sym off its base row: ts=" + ts + ", expected=" + expectedSym + ", actual=" + sym);
+                    }
+                    final long i = record.getLong(2);
+                    if (i != iv[k]) {
+                        throw new AssertionError("i off its base row: ts=" + ts + ", expected=" + iv[k] + ", actual=" + i);
+                    }
+                    record.getLong(3); // v, the sum aggregate
+                    prevTs = ts;
                 }
-                final int k = Arrays.binarySearch(tsv, ts);
-                if (k < 0) {
-                    throw new AssertionError("the view holds a row the dataset lacks: ts=" + ts);
-                }
-                final CharSequence sym = record.getSymA(1);
-                final String expectedSym = symIdx[k] < 0 ? null : SYMBOLS[symIdx[k]];
-                if (!Chars.equalsNullable(expectedSym, sym)) {
-                    throw new AssertionError("sym off its base row: ts=" + ts + ", expected=" + expectedSym + ", actual=" + sym);
-                }
-                final long i = record.getLong(2);
-                if (i != iv[k]) {
-                    throw new AssertionError("i off its base row: ts=" + ts + ", expected=" + iv[k] + ", actual=" + i);
-                }
-                record.getLong(3); // v, the sum aggregate
-                prevTs = ts;
+                return isTierRead(read, cursor);
             }
-            return cursor.isRoutingEligible();
         }
     }
 
@@ -5110,6 +5114,7 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
         // leave no worker to race.
         assertQuery(FILTERED_VIEW_SQL)
                 .noLeakCheck()
+                .withBatchPlanContaining("Table Scan", "in memory: true", "filter: rn > 0")
                 .assertsPlanContaining("Async", "Filter", "LiveView", "inMemory: true");
 
         execute("DROP LIVE VIEW lv");

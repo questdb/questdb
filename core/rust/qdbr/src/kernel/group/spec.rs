@@ -1,0 +1,399 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+//! What a GROUP BY is, as its plan knows it: the keys, the aggregates and where the parts
+//! of a group lie.
+
+use crate::allocator::{AcVec, QdbAllocator};
+use crate::kernel::agg::create::{aggregate, results, Call, Function};
+use crate::kernel::agg::types::Views;
+use crate::kernel::agg::{Aggregate, Finish, States};
+use crate::kernel::error::{KernelError, KernelResult};
+use crate::kernel::expr::input::is_lent_for;
+use crate::kernel::expr::types::{tag, SqlType};
+use crate::kernel::group::inputs::GroupInput;
+use crate::kernel::key_columns::KeyForm;
+use crate::kernel::key_spec::KeySpec;
+use crate::kernel::row_store::{ColumnReader, NULL_FLAG};
+use crate::kernel::simd::Tier;
+use std::ops::Range;
+
+/// A call of an aggregate function.
+#[derive(Copy, Clone)]
+pub struct AggregateCall<'a> {
+    pub function: Function,
+    /// The columns of a batch that hold the arguments, and their types, which are those
+    /// the kernel of the function reads.
+    pub args: &'a [(u32, SqlType)],
+    pub result: SqlType,
+    /// The constants of the call, see [`aggregate`].
+    pub params: &'a [i64],
+    /// The BOOLEAN column of a batch that has the condition of the FILTER, for a call with
+    /// one: it adds the rows where this is true.
+    pub condition: Option<u32>,
+    /// The place of the call in the text of the query, which its failures point at.
+    pub position: i32,
+}
+
+impl AggregateCall<'_> {
+    /// Whether the call reads the same values of the same rows as this one.
+    fn reads_as(&self, other: &AggregateCall) -> bool {
+        self.args == other.args && self.condition == other.condition
+    }
+}
+
+/// An aggregate, and where its state lies among those of a group. Several calls may read it.
+pub(super) struct Aggregation {
+    pub aggregate: Box<dyn Aggregate>,
+    /// The arguments, by their place in [`GroupSpec::inputs`].
+    pub args: AcVec<u32>,
+    /// The number of arguments and order tokens of the aggregates before.
+    pub first_arg: usize,
+    pub reads_tokens: bool,
+    /// See [`Call::end`].
+    pub end: Option<bool>,
+    /// Whether the first argument is a value of varying size.
+    pub has_variable_value: bool,
+    /// Whether this aggregation is an exact `COUNT(DISTINCT)` (`Function::CountDistinct`).
+    pub is_count_distinct: bool,
+    /// The condition, by its place in [`GroupSpec::conditions`].
+    pub condition: Option<u32>,
+    pub offset: u64,
+    /// The place of its first call in the text of the query.
+    pub position: i32,
+    /// See [`Call::shared_states`].
+    shared: Option<(Function, i64)>,
+}
+
+/// The results of a call.
+pub(super) struct Results {
+    /// The aggregation with the states of the call, by its place in [`GroupSpec::aggregations`].
+    pub aggregation: u32,
+    /// What makes them of the states, unless the aggregation itself does.
+    pub finish: Option<Box<dyn Finish>>,
+    pub ty: SqlType,
+    pub position: i32,
+}
+
+/// A column of a batch that aggregates read.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(super) struct InputColumn {
+    pub column: u32,
+    pub ty: SqlType,
+    /// Whether they only ask which values are NULL.
+    pub is_null_only: bool,
+    /// Whether every aggregate reading this column accepts compact 64-bit decimals.
+    pub is_compactable: bool,
+}
+
+impl InputColumn {
+    pub fn reader(&self, allocator: &QdbAllocator) -> KernelResult<ColumnReader> {
+        match (self.is_null_only, self.is_compactable) {
+            (true, _) => Ok(ColumnReader::of_nulls(self.ty, allocator)),
+            (false, true) => ColumnReader::compactable(self.ty, allocator),
+            (false, false) => ColumnReader::new(self.ty, allocator),
+        }
+    }
+
+    /// Whether the aggregates read its values where they are, without a copy.
+    pub fn is_lent(&self, input: &GroupInput) -> bool {
+        let (desc, width) = (
+            input.columns.get(self.column as usize),
+            self.ty.vector_width(),
+        );
+        match (desc, width, self.is_null_only) {
+            (Some(desc), Some(width), false) => {
+                is_lent_for(desc, self.ty, width, input.rows, self.is_compactable)
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Aggregation {
+    /// The places of the arguments and of the order tokens among those of all aggregates.
+    pub fn arg_range(&self) -> Range<usize> {
+        let count = self.args.len() + self.reads_tokens as usize;
+        self.first_arg..self.first_arg + count
+    }
+
+    /// Whether the aggregate adds up the rows of many groups in one call when those of each
+    /// follow each other.
+    pub fn takes_ranges(&self) -> bool {
+        self.aggregate.over_ranges().is_some() && !self.has_variable_value
+    }
+
+    /// Points the failure of a call of the aggregate at its place in the query.
+    pub fn located<T>(&self, result: KernelResult<T>) -> KernelResult<T> {
+        result.map_err(|error| error.at(self.position))
+    }
+}
+
+impl Results {
+    /// Points a failure of the call at its place in the query.
+    pub fn located<T>(&self, result: KernelResult<T>) -> KernelResult<T> {
+        result.map_err(|error| error.at(self.position))
+    }
+}
+
+/// The keys and the aggregates of a GROUP BY. One per plan, for any number of executions.
+pub struct GroupSpec {
+    /// None without a key: all rows are one group.
+    pub(super) keys: Option<KeySpec>,
+    /// The columns that aggregates read, each once.
+    pub(super) inputs: AcVec<InputColumn>,
+    /// The columns that have the conditions of a FILTER, each once.
+    pub(super) conditions: AcVec<u32>,
+    pub(super) aggregations: AcVec<Aggregation>,
+    /// Of each call.
+    pub(super) results: AcVec<Results>,
+    /// The places of the aggregations, those that read the same rows one after the other: first
+    /// the ones without a condition.
+    pub(super) by_condition: AcVec<u32>,
+    /// The bytes of the states of a group, a multiple of 8.
+    pub(super) state_size: usize,
+    /// The states of a group with no rows.
+    pub(super) empty: AcVec<u64>,
+    /// Whether states merge in the order of their rows alone, see [`Call::merges_in_order`].
+    pub(super) merges_in_order: bool,
+    /// Whether any aggregate can fail with a query error during row updates.
+    pub(super) can_fail_update: bool,
+}
+
+impl GroupSpec {
+    /// The groups of rows with equal values in the columns `keys`, where NULL equals NULL.
+    /// `calls` may be empty: the groups are then the distinct keys.
+    pub fn new(
+        keys: &[(u32, SqlType)],
+        calls: &[AggregateCall],
+        allocator: &QdbAllocator,
+    ) -> KernelResult<Self> {
+        Self::with_own(None, keys, calls, allocator)
+    }
+
+    /// Like [`GroupSpec::new`]. The states of a group begin with that of `own`, an aggregate over
+    /// the order tokens of all rows that the operator reads itself.
+    pub(super) fn with_own(
+        own: Option<Box<dyn Aggregate>>,
+        keys: &[(u32, SqlType)],
+        calls: &[AggregateCall],
+        allocator: &QdbAllocator,
+    ) -> KernelResult<Self> {
+        let keys = if keys.is_empty() {
+            None
+        } else {
+            Some(KeySpec::new(keys, allocator)?)
+        };
+        let mut spec = Self {
+            keys,
+            inputs: AcVec::new_in(allocator.clone()),
+            conditions: AcVec::new_in(allocator.clone()),
+            aggregations: AcVec::with_capacity_in(
+                calls.len() + own.is_some() as usize,
+                allocator.clone(),
+            )?,
+            results: AcVec::with_capacity_in(calls.len(), allocator.clone())?,
+            by_condition: AcVec::with_capacity_in(calls.len(), allocator.clone())?,
+            state_size: 0,
+            empty: AcVec::new_in(allocator.clone()),
+            merges_in_order: false,
+            can_fail_update: false,
+        };
+        if let Some(aggregate) = own {
+            spec.state_size = aggregate.state_size();
+            spec.aggregations.push(Aggregation {
+                aggregate,
+                args: AcVec::new_in(allocator.clone()),
+                first_arg: 0,
+                reads_tokens: true,
+                end: None,
+                has_variable_value: false,
+                is_count_distinct: false,
+                condition: None,
+                offset: 0,
+                position: 0,
+                shared: None,
+            })?;
+        }
+        for call in calls {
+            spec.add(call, calls, allocator)?;
+        }
+        for (index, input) in spec.inputs.iter_mut().enumerate() {
+            if input.is_null_only || !matches!(input.ty.tag(), tag::DECIMAL128 | tag::DECIMAL256) {
+                continue;
+            }
+            let mut is_used = false;
+            let mut all_take_compact = true;
+            for aggregation in spec.aggregations.iter() {
+                if aggregation.args.contains(&(index as u32)) {
+                    is_used = true;
+                    if !aggregation.aggregate.takes_compact() {
+                        all_take_compact = false;
+                        break;
+                    }
+                }
+            }
+            input.is_compactable = is_used && all_take_compact;
+        }
+        let Self { aggregations, by_condition, .. } = &mut spec;
+        by_condition.extend(0..aggregations.len() as u32)?;
+        by_condition.sort_unstable_by_key(|&at| (aggregations[at as usize].condition, at));
+        spec.state_size = spec.state_size.next_multiple_of(8);
+        spec.empty.resize(spec.state_size / 8, 0)?;
+        let empty = [spec.empty.as_mut_ptr() as u64];
+        for aggregation in spec.aggregations.iter() {
+            // SAFETY: the states lie in `empty`, which no one else uses.
+            let states = unsafe { States::new(&empty, aggregation.offset) };
+            aggregation.aggregate.init(states);
+        }
+        Ok(spec)
+    }
+
+    /// Adds `call`, one of `calls`. Those that can share states do.
+    fn add(
+        &mut self,
+        call: &AggregateCall,
+        calls: &[AggregateCall],
+        allocator: &QdbAllocator,
+    ) -> KernelResult<()> {
+        let mut args = AcVec::with_capacity_in(call.args.len(), allocator.clone())?;
+        let mut types = AcVec::with_capacity_in(call.args.len(), allocator.clone())?;
+        for &(column, ty) in call.args {
+            // a text takes much longer to read than to tell whether there is one
+            let is_null_only = call.function == Function::Count && ty.is_variable();
+            let input = InputColumn { column, ty, is_null_only, is_compactable: false };
+            let known = self.inputs.iter().position(|&known| known == input);
+            args.push(known.unwrap_or(self.inputs.len()) as u32)?;
+            if known.is_none() {
+                self.inputs.push(input)?;
+            }
+            types.push(if is_null_only { NULL_FLAG } else { ty })?;
+        }
+        let condition = match call.condition {
+            None => None,
+            Some(column) => {
+                let known = self.conditions.iter().position(|&known| known == column);
+                if known.is_none() {
+                    self.conditions.push(column)?;
+                }
+                Some(known.unwrap_or(self.conditions.len() - 1) as u32)
+            }
+        };
+        let kernel = Call {
+            function: call.function,
+            args: &types,
+            result: call.result,
+            params: call.params,
+            allocator,
+        };
+        let shared = kernel.shared_states(|function| {
+            let is_other = |other: &AggregateCall| other.function == function;
+            calls
+                .iter()
+                .any(|other| is_other(other) && other.reads_as(call))
+        });
+        let known = self.aggregations.iter().position(|known| {
+            shared.is_some()
+                && known.shared == shared
+                && known.condition == condition
+                && known.args[..] == args[..]
+        });
+        let states = shared.map_or(call.function, |(function, _)| function);
+        let finish = match known.is_none() && states == call.function {
+            true => None,
+            false => Some(results::<Views>(&kernel, states, Tier::detect())?),
+        };
+        self.results.push(Results {
+            aggregation: known.unwrap_or(self.aggregations.len()) as u32,
+            finish,
+            ty: call.result,
+            position: call.position,
+        })?;
+        if known.is_some() {
+            return Ok(());
+        }
+        let kernel = Call { function: states, ..kernel };
+        let aggregate = aggregate::<Views>(&kernel, Tier::detect())?;
+        let size = aggregate.state_size();
+        // a state at a multiple of its size, up to 8, rarely spans two cache lines
+        let offset = self
+            .state_size
+            .next_multiple_of(size.next_power_of_two().min(8));
+        self.state_size = offset + size;
+        self.merges_in_order |= kernel.merges_in_order();
+        self.can_fail_update |= aggregate.can_fail_update();
+        self.aggregations.push(Aggregation {
+            aggregate,
+            args,
+            first_arg: self.arg_count(),
+            reads_tokens: kernel.reads_tokens(),
+            end: kernel.end(),
+            has_variable_value: call.args.first().is_some_and(|(_, ty)| ty.is_variable()),
+            is_count_distinct: states == Function::CountDistinct,
+            condition,
+            offset: offset as u64,
+            position: call.position,
+            shared,
+        })?;
+        Ok(())
+    }
+
+    /// The number of arguments of all aggregates, see [`Aggregation::arg_range`].
+    pub(super) fn arg_count(&self) -> usize {
+        self.aggregations
+            .last()
+            .map_or(0, |last| last.arg_range().end)
+    }
+
+    /// The number of columns of the result: the keys, then the aggregates.
+    pub fn columns(&self) -> usize {
+        self.keys.as_ref().map_or(0, |key| key.columns.len()) + self.results.len()
+    }
+
+    /// The key, which the caller knows it has.
+    pub(super) fn key(&self) -> KernelResult<&KeySpec> {
+        let key = self.keys.as_ref();
+        key.ok_or_else(|| KernelError::invalid("groups by a key without one"))
+    }
+
+    /// The form of the words that tell groups apart.
+    pub(super) fn form(&self) -> KeyForm {
+        let keys = self.keys.as_ref();
+        keys.map_or(KeyForm::Word64, |key| key.shape.form())
+    }
+
+    /// The bytes of the key of a group in a table, 0 without one.
+    pub(super) fn key_size(&self) -> usize {
+        self.keys.as_ref().map_or(0, |key| key.layout.stride())
+    }
+
+    /// The bytes of a group on its way to its partition: the key, then the states.
+    pub(super) fn row_size(&self) -> usize {
+        self.key_size() + self.state_size
+    }
+
+    /// Whether it reads more of the rows than their number.
+    pub(super) fn reads_columns(&self) -> bool {
+        self.keys.is_some() || !self.inputs.is_empty() || !self.conditions.is_empty()
+    }
+}

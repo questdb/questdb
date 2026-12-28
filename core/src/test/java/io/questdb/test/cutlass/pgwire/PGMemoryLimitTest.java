@@ -26,6 +26,7 @@ package io.questdb.test.cutlass.pgwire;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.security.AllowAllSecurityContext;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.MemoryTrackerProvider;
 import io.questdb.std.MemoryTrackerWorkload;
@@ -57,14 +58,21 @@ public class PGMemoryLimitTest extends BasePGTest {
                     stat.execute("INSERT INTO f SELECT (x % 5_000 + 1)::INT, x FROM long_sequence(1_000)");
                 }
                 final String sql = "SELECT d.g, sum(f.v) v FROM f JOIN d ON f.k = d.k ORDER BY d.g";
-                // f has fewer rows than d, so the fused plan builds f.
+                final boolean isBatch = engine.getConfiguration().getSqlQueryEngine() == QueryEngine.BATCH;
+                // f has fewer rows than d, so the legacy fused plan builds f; batch executes Hash Join and Group By separately.
                 try (Statement stat = connection.createStatement(); ResultSet plan = stat.executeQuery("EXPLAIN " + sql)) {
                     sink.clear();
                     while (plan.next()) {
                         sink.put(plan.getString(1)).put('\n');
                     }
-                    assertContains(sink, "Async Hash Join Group By");
-                    assertContains(sink, "inputSwapped: true");
+                    if (isBatch) {
+                        assertContains(sink, "Group By");
+                        assertContains(sink, "Hash Join");
+                        assertContains(sink, "condition: f.k = d.k");
+                    } else {
+                        assertContains(sink, "Async Hash Join Group By");
+                        assertContains(sink, "inputSwapped: true");
+                    }
                 }
                 try (PreparedStatement select = connection.prepareStatement(sql)) {
                     try (ResultSet resultSet = select.executeQuery()) {
@@ -116,6 +124,39 @@ public class PGMemoryLimitTest extends BasePGTest {
                     } finally {
                         setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
                     }
+                    if (isBatch) {
+                        // Also verify batch enforces a tight per-query memory limit and leaves the connection usable.
+                        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 64 * 1024L);
+                        try {
+                            try (ResultSet ignored = select.executeQuery()) {
+                                Assert.fail("expected query memory limit exceeded on batch engine");
+                            }
+                        } catch (PSQLException e) {
+                            assertContains(e.getMessage(), "query memory limit exceeded");
+                        } finally {
+                            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
+                        }
+                        try (ResultSet resultSet = select.executeQuery()) {
+                            sink.clear();
+                            assertResultSet(
+                                    """
+                                            g[INTEGER],v[BIGINT]
+                                            0,2000130400
+                                            1,2000150500
+                                            2,1999969600
+                                            3,1999989700
+                                            4,2000009800
+                                            5,2000029900
+                                            6,2000050000
+                                            7,2000070100
+                                            8,2000090200
+                                            9,2000110300
+                                            """,
+                                    sink,
+                                    resultSet
+                            );
+                        }
+                    }
                 }
             });
         } finally {
@@ -153,8 +194,13 @@ public class PGMemoryLimitTest extends BasePGTest {
                     while (plan.next()) {
                         sink.put(plan.getString(1)).put('\n');
                     }
-                    assertContains(sink, "Async Window Fast Join");
-                    assertContains(sink, "join filter: p.x::symbol!='zzz'");
+                    if (engine.getConfiguration().getSqlQueryEngine() == QueryEngine.BATCH) {
+                        assertContains(sink, "Window Join");
+                        assertContains(sink, "filter: x::SYMBOL <> 'zzz'");
+                    } else {
+                        assertContains(sink, "Async Window Fast Join");
+                        assertContains(sink, "join filter: p.x::symbol!='zzz'");
+                    }
                 }
 
                 connection.setAutoCommit(false);

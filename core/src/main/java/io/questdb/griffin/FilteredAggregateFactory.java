@@ -110,15 +110,8 @@ public final class FilteredAggregateFactory implements FunctionFactory {
 
     @Override
     public int getGroupByFlags(@Transient ObjList<BoundExpression> args, BindCallContext bindContext) {
-        final int last = args.size() - 1;
-        final FunctionFactory delegate = base.getFactory();
-        int flags = delegate.getGroupByFlags(stripLast(args, last), bindContext)
+        return base.getFactory().getGroupByFlags(stripLast(args, args.size() - 1), bindContext)
                 & ~(BoundExpression.EARLY_EXIT | BoundExpression.SELF_CONTAINED_STATE | BoundExpression.BATCH_COMPUTATION);
-        if (delegate.ignoresArgParallelism()
-                && (args.getQuick(last).getFunctionFlags() & BoundExpression.NO_PARALLELISM) != 0) {
-            flags |= BoundExpression.NO_PARALLELISM;
-        }
-        return flags;
     }
 
     @Override

@@ -38,6 +38,8 @@ import io.questdb.std.ObjList;
 import io.questdb.std.str.StringSink;
 import org.jetbrains.annotations.Nullable;
 
+import java.util.function.IntPredicate;
+
 /**
  * Renders a bound logical plan as an indented tree. Each node prints its operator and the
  * attributes that decide its semantics; expressions refer to columns by name. Sub-query plans
@@ -46,6 +48,8 @@ import org.jetbrains.annotations.Nullable;
 public final class LogicalPlanPrinter {
     private final IntObjHashMap<CharSequence> columnNames = new IntObjHashMap<>();
     private final IntObjHashMap<CharSequence> columnQualifiers = new IntObjHashMap<>();
+    // the hidden columns that an input of a join computes, which the text of a join key spells out
+    private final IntObjHashMap<BoundExpression> computedKeys = new IntObjHashMap<>();
     private final ObjList<QueryModel> ownSubqueryNumbers = new ObjList<>();
     private final StringSink sink = new StringSink();
     private final ObjList<LogicalPlan> subqueries = new ObjList<>();
@@ -72,10 +76,10 @@ public final class LogicalPlanPrinter {
     }
 
     /**
-     * The columns of {@code schema}, each followed by {@code ::TYPE} where its type in {@code to} differs from its
-     * type in {@code from}.
+     * The columns of {@code schema}, each followed by {@code ::TYPE}, its type in {@code to}, where {@code isCast}
+     * accepts its index.
      */
-    public CharSequence castText(OutputSchema schema, ColumnTypes from, ColumnTypes to) {
+    public CharSequence castText(OutputSchema schema, ColumnTypes to, IntPredicate isCast) {
         sink.clear();
         sink.put('[');
         for (int i = 0, n = schema.getColumnCount(); i < n; i++) {
@@ -83,7 +87,7 @@ public final class LogicalPlanPrinter {
                 sink.put(", ");
             }
             column(schema.getColumnId(i));
-            if (from.getColumnType(i) != to.getColumnType(i)) {
+            if (isCast.test(i)) {
                 sink.put("::").put(ColumnType.nameOf(to.getColumnType(i)));
             }
         }
@@ -170,12 +174,18 @@ public final class LogicalPlanPrinter {
     public CharSequence joinKeysText(ObjList<JoinKey> keys) {
         sink.clear();
         for (int i = 0, n = keys.size(); i < n; i++) {
-            if (i > 0) {
-                sink.put(" AND ");
-            }
-            column(keys.getQuick(i).getMasterColumnId());
-            sink.put(" = ");
-            column(keys.getQuick(i).getSlaveColumnId());
+            joinKey(i, keys.getQuick(i).getMasterColumnId(), keys.getQuick(i).getSlaveColumnId());
+        }
+        return sink;
+    }
+
+    /**
+     * The equalities of the keys of a WINDOW JOIN step in the same way, see {@link WindowJoinStep#getMasterKeyColumnIds}.
+     */
+    public CharSequence joinKeysText(WindowJoinStep step) {
+        sink.clear();
+        for (int i = 0, n = step.getMasterKeyColumnIds().size(); i < n; i++) {
+            joinKey(i, step.getMasterKeyColumnIds().getQuick(i), step.getSlaveKeyColumnIds().getQuick(i));
         }
         return sink;
     }
@@ -192,6 +202,7 @@ public final class LogicalPlanPrinter {
         subqueries.clear();
         columnNames.clear();
         columnQualifiers.clear();
+        computedKeys.clear();
         if (enclosing != null) {
             subqueryNumbers = enclosing.subqueryNumbers;
         } else {
@@ -552,6 +563,24 @@ public final class LogicalPlanPrinter {
         }
     }
 
+    private void joinKey(int index, int masterColumnId, int slaveColumnId) {
+        if (index > 0) {
+            sink.put(" AND ");
+        }
+        joinKeySide(masterColumnId, false);
+        sink.put(" = ");
+        joinKeySide(slaveColumnId, true);
+    }
+
+    private void joinKeySide(int columnId, boolean isRight) {
+        final BoundExpression value = computedKeys.get(columnId);
+        if (value == null) {
+            column(columnId);
+        } else {
+            sqlOperand(value, OperatorExpression.getRegistry().getOperatorDefinition("=").precedence, isRight);
+        }
+    }
+
     private void keyPairs(ObjList<JoinKey> keys) {
         sink.put('[');
         for (int i = 0, n = keys.size(); i < n; i++) {
@@ -651,6 +680,12 @@ public final class LogicalPlanPrinter {
             case DistinctPlan _ -> sink.put("Distinct\n");
             case DomainReadPlan _ -> {
                 sink.put("DomainRead\n");
+                attribute(depth, "columns");
+                outputNames(plan.getOutput());
+                sink.put('\n');
+            }
+            case SharedReadPlan _ -> {
+                sink.put("SharedRead\n");
                 attribute(depth, "columns");
                 outputNames(plan.getOutput());
                 sink.put('\n');
@@ -891,6 +926,26 @@ public final class LogicalPlanPrinter {
         }
     }
 
+    private void register(OutputSchema output, @Nullable CharSequence qualifier) {
+        for (int i = 0, n = output.getColumnCount(); i < n; i++) {
+            columnNames.put(output.getColumnId(i), output.getColumnName(i));
+            columnQualifiers.put(output.getColumnId(i), qualifier);
+        }
+    }
+
+    private void registerComputedKeys(ProjectPlan project, CharSequence qualifier) {
+        final OutputSchema output = project.getOutput();
+        for (int i = 0, n = output.getColumnCount(); i < n; i++) {
+            final BoundExpression value = project.getExpressions().getQuick(i);
+            if (!output.isVisible(i) && (!(value instanceof ColumnExpression column) || computedKeys.get(column.getColumnId()) != null)) {
+                computedKeys.put(output.getColumnId(i), value);
+                if (qualifier != null) {
+                    register(project.getChild().getOutput(), qualifier);
+                }
+            }
+        }
+    }
+
     private void registerNames(LogicalPlan plan) {
         if (plan instanceof JoinPlan join) {
             final ObjList<JoinInput> inputs = join.getInputs();
@@ -898,6 +953,11 @@ public final class LogicalPlanPrinter {
                 final JoinInput input = inputs.getQuick(i);
                 if (input.getInput() != null) {
                     registerNames(input.getInput());
+                    if (isSqlForm && input.getInput() instanceof ProjectPlan project) {
+                        registerComputedKeys(project, input.getBindingAlias());
+                    }
+                    // a step reads columns that no output has after it
+                    register(input.getInput().getOutput(), input.getBindingAlias());
                 }
                 if (input.getUnnest() != null) {
                     register(input.getUnnest().getOutput());
@@ -909,7 +969,12 @@ public final class LogicalPlanPrinter {
         for (int i = 0, n = plan.inputCount(); i < n; i++) {
             registerNames(plan.inputAt(i));
         }
-        if (isSqlForm && plan instanceof HorizonJoinPlan) {
+        if (isSqlForm && plan instanceof HorizonJoinPlan horizon) {
+            for (int i = 0, n = horizon.getSlaves().size(); i < n; i++) {
+                // the join reads columns that its output does not have
+                final HorizonJoinSlave slave = horizon.getSlaves().getQuick(i);
+                register(slave.getInput().getOutput(), slave.getAlias());
+            }
             register(plan.getOutput());
             return;
         }
@@ -1016,14 +1081,20 @@ public final class LogicalPlanPrinter {
         sink.put(isNegated ? " NOT " : " ");
         switch (name) {
             case "in" -> {
-                sink.put("IN (");
+                sink.put("IN ");
+                final boolean isSubquery = predicate.argumentAt(1) instanceof CursorExpression;
+                if (!isSubquery) {
+                    sink.put('(');
+                }
                 for (int i = 1, n = predicate.getArgumentCount(); i < n; i++) {
                     if (i > 1) {
                         sink.put(", ");
                     }
                     expression(predicate.argumentAt(i));
                 }
-                sink.put(')');
+                if (!isSubquery) {
+                    sink.put(')');
+                }
             }
             case "between" -> {
                 sink.put("BETWEEN ");

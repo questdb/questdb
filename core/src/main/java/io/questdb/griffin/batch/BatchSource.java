@@ -24,11 +24,14 @@
 
 package io.questdb.griffin.batch;
 
+import io.questdb.griffin.batch.scan.ScanAccess;
+import io.questdb.griffin.batch.join.RuntimeFilter;
+import io.questdb.griffin.batch.scan.MorselScan;
+import io.questdb.griffin.batch.scan.TableScan;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.SqlException;
-import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.QuietCloseable;
 import org.jetbrains.annotations.Nullable;
@@ -54,9 +57,18 @@ public interface BatchSource extends SymbolTableSource, QuietCloseable {
 
     /**
      * Called before {@link #next()} with the rows of its batches the consumer still reads; a source whose evaluation
-     * the consumer could observe evaluates no row beyond them, see {@link BatchOperator#demand}.
+     * the consumer could observe evaluates no row beyond them, see {@link BatchOperator#demand}. The consumer reads no more
+     * than {@code enoughRows}, {@link Long#MAX_VALUE} unless a LIMIT tells: a source that collects its rows hands on what it
+     * has once it has as many, see {@link BatchOperator#enoughRows}.
      */
-    default void demand(long rows) {
+    default void demand(long rows, long enoughRows) {
+    }
+
+    /**
+     * The morsel ordinal of the last batch delivered by this source, or 0 for sources without morsel ordinals.
+     */
+    default int deliveredOrdinal() {
+        return 0;
     }
 
     default void drain(Consumer<BatchView> sink) {
@@ -89,6 +101,27 @@ public interface BatchSource extends SymbolTableSource, QuietCloseable {
     }
 
     /**
+     * Appends every still-unbuilt {@link RuntimeFilter} produced inside this source to {@code out}.
+     */
+    default void collectUnbuiltProducedFilters(io.questdb.std.ObjList<RuntimeFilter> out) {
+    }
+
+    /**
+     * Whether any still-unbuilt {@link RuntimeFilter} in {@code candidates} is consumed inside this source.
+     */
+    default boolean hasUnreadyRuntimeFilter(io.questdb.std.ObjList<RuntimeFilter> candidates) {
+        return false;
+    }
+
+    /**
+     * The rows this source reports before any attached dynamic runtime filter reduces them, or -1.
+     * Used solely by {@code BuildSide.SMALLER} side selection so adding a runtime filter hint never flips the chosen build side.
+     */
+    default long preDynamicFilterReportedSize() {
+        return reportedSize();
+    }
+
+    /**
      * Only SYMBOL columns have symbol tables, so a source without them is never asked for one.
      */
     @Override
@@ -101,7 +134,7 @@ public interface BatchSource extends SymbolTableSource, QuietCloseable {
         throw new UnsupportedOperationException("source has no SYMBOL columns");
     }
 
-    default boolean hasDeferredProjection() {
+    public default boolean hasDeferredProjection() {
         return false;
     }
 
@@ -131,21 +164,19 @@ public interface BatchSource extends SymbolTableSource, QuietCloseable {
     }
 
     /**
-     * Keeps the rows of the table scan whose rows the source delivers unchanged, so that a consumer can keep the
-     * locators of the rows and publish their output columns {@code columns} later, null for every output column, see
-     * {@link RowRetention#retainRows}, and returns them; null when the source does not deliver the rows of a scan that
-     * retains rows, or computes one of those columns.
-     */
-    default @Nullable RetainedRows retainScanRows(@Nullable IntList columns) {
-        return null;
-    }
-
-    /**
      * Whether each column the source delivers that is a native page of a table stays mapped until the source is
      * released, so a consumer can keep a reference to it instead of a copy.
      */
     default boolean retainsNativePages() {
         return false;
+    }
+
+    /**
+     * Tells the open source, before the first batch, that its consumer keeps the last rows, see
+     * {@link BatchOperator#resumeAfterErrors}. A source that goes on after the error of a row delivers the error in the place
+     * of the row, see {@link BatchView#getRowError()}.
+     */
+    default void resumeAfterErrors() {
     }
 
     /**
@@ -157,13 +188,28 @@ public interface BatchSource extends SymbolTableSource, QuietCloseable {
     }
 
     /**
+     * Marks whether a downstream consumer may retain output batches beyond the next {@link #next()} call.
+     * Composite sources propagate this to upstream sources whose batches they may expose zero-copy.
+     */
+    default void setOutputRetained(boolean retained) {
+    }
+
+    /**
+     * The consumer takes batches of up to {@link BatchRuntime#LONG_BATCH_ROW_COUNT} rows, see
+     * {@link BatchOperator#readsLongBatches}: a source that serves ranges of rows which it need neither copy nor gather
+     * makes them as long. Called before the first batch, for all executions.
+     */
+    default void serveLongBatches() {
+    }
+
+    /**
      * Lets a source that reads a table in parallel start before the first {@link #next()}; others ignore it.
      */
     default void startScanAhead() {
     }
 
     /** Releases the execution, preserving the primary failure and adding any cleanup failures to it. */
-    @Nullable Throwable release(@Nullable Throwable failure);
+    public @Nullable Throwable release(@Nullable Throwable failure);
 
     /**
      * The exact number of rows the source delivers when it knows them without delivering any, as legacy's cursor
@@ -179,6 +225,14 @@ public interface BatchSource extends SymbolTableSource, QuietCloseable {
      * {@link #beginOpen} and before the first {@link #next()}.
      */
     default long calculateSize() {
+        return reportedSize();
+    }
+
+    /**
+     * The rows the source delivers at most when it tells them without delivering any, or -1. Called as
+     * {@link #reportedSize()} is.
+     */
+    default long rowBound() {
         return reportedSize();
     }
 

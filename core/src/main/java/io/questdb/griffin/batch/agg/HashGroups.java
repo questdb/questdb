@@ -1,0 +1,552 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+
+
+package io.questdb.griffin.batch.agg;
+
+import io.questdb.griffin.batch.BatchOpen;
+import io.questdb.griffin.batch.BatchSource;
+import io.questdb.griffin.batch.BatchView;
+import io.questdb.griffin.batch.ExecutionMemory;
+import io.questdb.griffin.batch.PipelineSink;
+import io.questdb.griffin.batch.SharedOpen;
+import io.questdb.griffin.batch.join.BuildRowNumbers;
+import io.questdb.griffin.batch.join.JoinBuild;
+import io.questdb.griffin.batch.PlanAnalysis;
+import io.questdb.cairo.CairoException;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
+import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.batch.kernel.NativeExpressions;
+import io.questdb.griffin.batch.kernel.NativeGroups;
+import io.questdb.griffin.batch.kernel.NativeJoins;
+import io.questdb.griffin.batch.kernel.NativeRowBatch;
+import io.questdb.std.IntList;
+import io.questdb.std.LongList;
+import io.questdb.std.MemoryTag;
+import io.questdb.std.MemoryTracker;
+import io.questdb.std.Misc;
+import io.questdb.std.ObjList;
+import io.questdb.std.QuietCloseable;
+import org.jetbrains.annotations.Nullable;
+
+/**
+ * The groups of a GROUP BY that hashes its keys, in the Rust kernel, see {@link GroupSpec}: each driver finds the groups of
+ * the rows it produces, and once all rows are read they merge what they found, part by part. The groups are then read in
+ * parts, see {@link HashGroupsReader}. Every grouping set has groups of its own, which the drivers find in the same rows
+ * and merge at the same time. Over a join that numbers the rows of its build, see {@link BuildRowNumbers}, an execution
+ * finds the groups of one of two sets: by the number where the build has one row for each key, else by the keys.
+ * <p>
+ * The objects of the kernel stay for the next execution where they are small, see {@link ExecutionMemory}, but for those of
+ * the drivers and the readers after the first.
+ */
+final class HashGroups implements ExecutionMemory.Kept, PipelineSink, QuietCloseable {
+    private final ObjList<SharedOpen.Hold<BatchOpen>> buildHolds;
+    // those whose row numbers the rows may have, the one whose rows are the groups first
+    private final ObjList<JoinBuild> builds;
+    private final ObjList<AggregateCall> calls;
+    // each made by its own thread when it gets its first rows, or a task
+    private final ObjList<Driver> drivers = new ObjList<>();
+    private final boolean isMorselOrdered;
+    // whether the specifications of the kernel stay from one execution to the next
+    private final boolean isSpecFixed;
+    // of the groups, the drivers and the readers in the kernel, or null
+    private final @Nullable ExecutionMemory memory;
+    private final ObjList<HashGroupsReader> readers = new ObjList<>();
+    private final ObjList<KeyedGroups> sets = new ObjList<>();
+    private final GroupSpec spec;
+    // what the execution measures as EXPLAIN ANALYZE runs it, or null
+    private @Nullable PlanAnalysis analysis;
+    private int driverCount;
+    // whether every row is in its group
+    private boolean isComplete;
+    // whether the memory has the groups in its list
+    private boolean isKept;
+    // whether the groups are those of the numbers. The build is the same for every driver that asks.
+    private volatile boolean isNumbered;
+    // of all sets, once their groups are complete
+    private int partCount;
+    private boolean retainsPages;
+    private @Nullable MemoryTracker tracker;
+
+    /**
+     * Takes {@code calls}, those of {@code spec}. {@code builds}: those whose row numbers the rows may have, the one whose
+     * rows are the groups first. {@code memory}: that of the groups, which stay for the next execution then, or null.
+     */
+    HashGroups(GroupSpec spec, ObjList<AggregateCall> calls, ObjList<JoinBuild> builds, @Nullable ExecutionMemory memory) {
+        this.spec = spec;
+        this.calls = calls;
+        this.builds = builds;
+        this.buildHolds = new ObjList<>(builds.size());
+        for (int i = 0, n = builds.size(); i < n; i++) {
+            buildHolds.add(builds.getQuick(i).newHold());
+        }
+        this.memory = memory;
+        this.isMorselOrdered = spec.isMorselOrdered();
+        this.isSpecFixed = GroupSpec.hasFixedParams(calls);
+        for (int i = 0, n = spec.getSetCount(); i < n; i++) {
+            sets.add(new KeyedGroups());
+        }
+    }
+
+    @Override
+    public void close() {
+        destroy();
+        destroySpecs();
+        Misc.freeObjListAndKeepObjects(drivers);
+        Misc.freeObjList(calls);
+    }
+
+    @Override
+    public int combine() {
+        int taskCount = 0;
+        for (int i = getSetLo(), n = getSetHi(); i < n; i++) {
+            final KeyedGroups set = sets.getQuick(i);
+            set.firstPart = taskCount;
+            taskCount += NativeGroups.nextRound(set.address);
+        }
+        if (taskCount == 0) {
+            final int setLo = getSetLo();
+            final int setHi = getSetHi();
+            if (setHi - setLo > 1) {
+                // grouping sets share one limit per string_agg() call, as legacy's touchedMemorySize does
+                for (int c = 0, callCount = calls.size(); c < callCount; c++) {
+                    final AggregateCall call = calls.getQuick(c);
+                    if (call.limitsTexts()) {
+                        final long maxBytes = call.getParams().getQuick(1);
+                        long bytes = 0;
+                        for (int i = setLo; i < setHi; i++) {
+                            final long setBytes = NativeGroups.textBytes(sets.getQuick(i).address, c);
+                            if (bytes > maxBytes || setBytes > maxBytes - bytes) {
+                                throw CairoException.nonCritical().position(call.getPosition())
+                                        .put("string_agg() result exceeds max size of ").put(maxBytes).put(" bytes");
+                            }
+                            bytes += setBytes;
+                        }
+                    }
+                }
+            }
+            // the groups are complete
+            partCount = 0;
+            for (int i = setLo; i < setHi; i++) {
+                final KeyedGroups set = sets.getQuick(i);
+                set.firstPart = partCount;
+                partCount += NativeGroups.partCount(set.address);
+            }
+            isComplete = true;
+        }
+        return taskCount;
+    }
+
+    @Override
+    public boolean finish(int driver) {
+        final Driver own = drivers.getQuick(driver);
+        long groupCount = 0;
+        // a driver without a row has none
+        if (own.rows.isOpen()) {
+            for (int i = getSetLo(), n = getSetHi(); i < n; i++) {
+                groupCount += NativeGroups.finish(sets.getQuick(i).address, own.handles.getQuick(i));
+            }
+        }
+        if (analysis != null) {
+            analysis.addRows(this, groupCount);
+        }
+        return true;
+    }
+
+    @Override
+    public int getMemoryTag() {
+        return MemoryTag.NATIVE_GROUP_BY_FUNCTION;
+    }
+
+    @Override
+    public boolean merge(int part, int driver) {
+        final int set = getSet(part);
+        final KeyedGroups groups = sets.getQuick(set);
+        final Driver own = drivers.getQuick(driver);
+        own.open();
+        NativeGroups.merge(groups.address, own.handles.getQuick(set), part - groups.firstPart);
+        return true;
+    }
+
+    @Override
+    public void push(int driver, int ordinal, BatchView batch) {
+        final Driver own = drivers.getQuick(driver);
+        own.open();
+        own.beginMorsel(ordinal);
+        own.push(own.rows.describe(batch));
+    }
+
+    @Override
+    public boolean readsLongBatches() {
+        // the kernel cuts a batch into parts, each for less than a call of its own costs
+        return true;
+    }
+
+    /**
+     * Adds a reader of the groups, which keeps its readers in the kernel as long as the groups say.
+     */
+    void addReader(HashGroupsReader reader) {
+        readers.add(reader);
+    }
+
+    /**
+     * Completes the groups of an execution with a single driver.
+     */
+    void complete(SqlExecutionCircuitBreaker circuitBreaker) {
+        finish(0);
+        int parts;
+        while ((parts = combine()) > 0) {
+            for (int i = 0; i < parts; i++) {
+                circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+                merge(i, 0);
+            }
+        }
+    }
+
+    /**
+     * Adds to {@code handles}, by build whose rows have numbers, the reader in the kernel of the keys of numbered groups that
+     * {@code columns} takes of the build, or 0 when it takes none, for one of {@link #addReader our readers}.
+     */
+    void addNumberedReaders(GroupColumns columns, LongList handles) {
+        for (int i = 0, n = builds.size(); i < n; i++) {
+            handles.add(columns.hasNumberedKeys(i) ? builds.getQuick(i).createNumberedReader(columns.getNumberedKeys(i), allocator()) : 0);
+        }
+    }
+
+    /**
+     * A reader of the {@code picked} columns that the kernel has of the groups of set {@code set}, or of all for null, for one
+     * of {@link #addReader our readers}.
+     */
+    long createReader(int set, @Nullable IntList picked) {
+        return NativeGroups.createReader(sets.getQuick(set).spec, picked, allocator());
+    }
+
+    /**
+     * The address of the groups of set {@code set} in the open execution.
+     */
+    long getAddress(int set) {
+        return sets.getQuick(set).address;
+    }
+
+    /**
+     * The first of the parts of set {@code set}, those of a round while the drivers merge.
+     */
+    int getFirstPart(int set) {
+        return sets.getQuick(set).firstPart;
+    }
+
+    /**
+     * The parts in which readers take the groups, once they are complete.
+     */
+    int getPartCount() {
+        return partCount;
+    }
+
+    /**
+     * The set that part {@code part} belongs to.
+     */
+    int getSet(int part) {
+        int set = getSetHi() - 1;
+        while (sets.getQuick(set).firstPart > part) {
+            set--;
+        }
+        return set;
+    }
+
+    GroupSpec getSpec() {
+        return spec;
+    }
+
+    /**
+     * Whether the groups are those of the numbers of the build rows, see {@link BuildRowNumbers}, once a driver has rows.
+     */
+    boolean isNumbered() {
+        return isNumbered;
+    }
+
+    /**
+     * Tells what measures the execution, if anything does, whether {@code owner}, whose step is the GROUP BY, reads groups
+     * by number or by the keys. Called once the groups are complete.
+     */
+    void noteWay(Object owner) {
+        if (analysis != null && builds.size() > 0) {
+            analysis.addFact(owner, "grouped by", isNumbered ? "build row" : "keys");
+        }
+    }
+
+    /**
+     * Opens the groups for {@code driverCount} drivers of the execution that {@code open} opens. {@code retainsPages}:
+     * whether their input stays as long as the groups and {@link BatchSource#retainsNativePages retains its pages}.
+     */
+    void open(BatchOpen open, int driverCount, boolean retainsPages) throws SqlException {
+        final SqlExecutionContext context = open.getExecutionContext();
+        for (int i = 0, n = buildHolds.size(); i < n; i++) {
+            buildHolds.getQuick(i).attach(open);
+        }
+        isNumbered = false;
+        analysis = PlanAnalysis.of(context);
+        tracker = context.getMemoryTracker();
+        this.retainsPages = retainsPages;
+        for (int i = 0, n = sets.size(); i < n; i++) {
+            final KeyedGroups set = sets.getQuick(i);
+            if (set.spec == 0) {
+                set.spec = spec.createNative(calls, i, context);
+            }
+        }
+        while (drivers.size() < driverCount) {
+            drivers.add(new Driver(drivers.size() == 0 ? memory : null));
+        }
+        if (memory != null && !isKept) {
+            memory.add(this);
+            isKept = true;
+        }
+        for (int i = 0, n = sets.size(); i < n; i++) {
+            final KeyedGroups set = sets.getQuick(i);
+            if (set.address == 0) {
+                set.address = NativeGroups.create(set.spec, allocator(), driverCount, 0, 0);
+            } else if (driverCount != this.driverCount) {
+                NativeGroups.renew(set.address, driverCount, 0);
+            }
+        }
+        this.driverCount = driverCount;
+    }
+
+    /**
+     * Adds the keys of the numbered groups that the kernel wrote to {@code rows}, where {@code columns} begin at
+     * {@code firstColumn}, by the {@link #addNumberedReaders readers} {@code handles} of the calling thread.
+     */
+    void readKeys(GroupColumns columns, LongList handles, long rows, int firstColumn) {
+        for (int i = 0, n = handles.size(); i < n; i++) {
+            if (handles.getQuick(i) != 0) {
+                NativeJoins.readNumbered(handles.getQuick(i), builds.getQuick(i).getRows(), rows, firstColumn + columns.getNumberPlace(i));
+            }
+        }
+    }
+
+    /**
+     * Drops the groups of the single driver, which finds others next.
+     */
+    void restart() {
+        renew();
+    }
+
+    /**
+     * Ends the execution, whose drivers and readers stopped.
+     */
+    @Nullable Throwable release(@Nullable Throwable failure) {
+        if (memory != null && isComplete && isSpecFixed && failure == null) {
+            // the first driver runs a query of few rows alone
+            for (int i = drivers.size() - 1; i > 0; i--) {
+                drivers.getQuick(i).destroy();
+            }
+            for (int i = readers.size() - 1; i >= 0; i--) {
+                final HashGroupsReader reader = readers.getQuick(i);
+                if (!reader.isKept()) {
+                    reader.destroy();
+                }
+            }
+        } else {
+            // the objects may have stopped half way
+            destroy();
+        }
+        for (int i = 0, n = drivers.size(); i < n; i++) {
+            failure = drivers.getQuick(i).rows.release(failure);
+        }
+        if (!isSpecFixed) {
+            destroySpecs();
+        }
+        for (int i = 0, n = buildHolds.size(); i < n; i++) {
+            failure = buildHolds.getQuick(i).detach(failure);
+        }
+        return failure;
+    }
+
+    /**
+     * Drops the groups. All that the kernel has is as new then.
+     */
+    @Override
+    public void renew() {
+        for (int i = 0, n = sets.size(); i < n; i++) {
+            NativeGroups.renew(sets.getQuick(i).address, driverCount, excessBytes());
+        }
+        for (int i = drivers.size() - 1; i >= 0; i--) {
+            drivers.getQuick(i).renew();
+        }
+        for (int i = readers.size() - 1; i >= 0; i--) {
+            readers.getQuick(i).renew();
+        }
+        isComplete = false;
+    }
+
+    /**
+     * The bytes that the objects of the kernel have to free, see {@link ExecutionMemory#getExcessBytes}.
+     */
+    long excessBytes() {
+        return memory != null ? memory.getExcessBytes() : 0;
+    }
+
+    /**
+     * Destroys all that the kernel has of the groups.
+     */
+    @Override
+    public void destroy() {
+        for (int i = 0, n = readers.size(); i < n; i++) {
+            readers.getQuick(i).destroy();
+        }
+        for (int i = 0, n = drivers.size(); i < n; i++) {
+            drivers.getQuick(i).destroy();
+        }
+        for (int i = 0, n = sets.size(); i < n; i++) {
+            final KeyedGroups set = sets.getQuick(i);
+            if (set.address != 0) {
+                NativeGroups.destroy(set.address);
+                set.address = 0;
+            }
+        }
+        isComplete = false;
+        if (isKept) {
+            memory.remove(this);
+            isKept = false;
+        }
+    }
+
+    private long allocator() {
+        return ExecutionMemory.allocator(memory, getMemoryTag(), tracker);
+    }
+
+    private void destroySpecs() {
+        for (int i = 0, n = sets.size(); i < n; i++) {
+            final KeyedGroups set = sets.getQuick(i);
+            if (set.spec != 0) {
+                NativeGroups.destroySpec(set.spec);
+                set.spec = 0;
+            }
+        }
+        for (int i = 0, n = calls.size(); i < n; i++) {
+            calls.getQuick(i).release();
+        }
+    }
+
+    /**
+     * The sets of the execution are those from {@link #getSetLo} on and before this one.
+     */
+    private int getSetHi() {
+        return builds.size() == 0 ? sets.size() : getSetLo() + 1;
+    }
+
+    private int getSetLo() {
+        return isNumbered ? GroupSpec.NUMBER_SET : 0;
+    }
+
+    /**
+     * What one driver finds.
+     */
+    private final class Driver implements QuietCloseable {
+        // by set, 0 for one that found nothing yet
+        private final LongList handles = new LongList();
+        private final GroupRows rows;
+        private int morselCount;
+
+        private Driver(@Nullable ExecutionMemory memory) {
+            rows = new GroupRows(spec, memory);
+            handles.setAll(sets.size(), 0);
+        }
+
+        @Override
+        public void close() {
+            Misc.free(rows);
+        }
+
+        private void beginMorsel(int ordinal) {
+            if (ordinal != rows.getMorsel()) {
+                rows.beginMorsel(ordinal);
+                if (isMorselOrdered) {
+                    // A plan with one group has one set. A single driver, which gets every morsel, counts those with
+                    // rows, as it merges the states of a morsel once it knows that none can come before.
+                    NativeGroups.begin(handles.getQuick(0), driverCount == 1 ? morselCount++ : ordinal);
+                }
+            }
+        }
+
+        private void destroy() {
+            for (int i = 0, n = handles.size(); i < n; i++) {
+                if (handles.getQuick(i) != 0) {
+                    NativeGroups.destroyDriver(handles.getQuick(i));
+                    handles.setQuick(i, 0);
+                }
+            }
+            morselCount = 0;
+        }
+
+        /**
+         * Gets ready for the first rows of an execution.
+         */
+        private void open() {
+            if (!rows.isOpen()) {
+                if (builds.size() > 0) {
+                    // the first rows come once the builds are complete
+                    isNumbered = builds.getQuick(0).hasRowNumbers();
+                }
+                // the drivers of the kernel, unless the last execution left them
+                for (int i = getSetLo(), n = getSetHi(); i < n; i++) {
+                    if (handles.getQuick(i) == 0) {
+                        handles.setQuick(i, NativeGroups.createDriver(sets.getQuick(i).spec, allocator()));
+                    }
+                }
+                rows.open(tracker, retainsPages);
+            }
+        }
+
+        /**
+         * Groups the rows described at {@code input}.
+         */
+        private void push(long input) {
+            for (int i = getSetLo(), n = getSetHi(); i < n; i++) {
+                final long handle = handles.getQuick(i);
+                if (NativeGroups.push(sets.getQuick(i).address, handle, input) == NativeRowBatch.PROGRESS_FAILED) {
+                    throw NativeExpressions.cellError(NativeGroups.failure(handle));
+                }
+            }
+        }
+
+        private void renew() {
+            for (int i = 0, n = handles.size(); i < n; i++) {
+                if (handles.getQuick(i) != 0) {
+                    NativeGroups.renewDriver(handles.getQuick(i), sets.getQuick(i).address, excessBytes());
+                }
+            }
+            morselCount = 0;
+        }
+    }
+
+    /**
+     * The groups by one set of keys, in the kernel.
+     */
+    private static final class KeyedGroups {
+        private long address;
+        private int firstPart;
+        private long spec;
+    }
+}

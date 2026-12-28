@@ -71,6 +71,16 @@ public class SemiJoinReductionTest extends AbstractCairoTest {
             3\t8
             6\tnull
             """;
+    // the rows of key 3, whose q adds up to 8
+    private static final String[] ONE_KEY_INPUTS = {
+            "SELECT k, q FROM f WHERE k = 3 LIMIT 5",
+            "SELECT k, q FROM f WHERE k = 3 ORDER BY q, id LIMIT 5",
+            "SELECT f.k, f.q FROM f JOIN h ON h.id = f.id WHERE f.k = 3",
+            "SELECT f.k, f.q + h.id - f.id q FROM f JOIN h ON h.id = f.id WHERE f.k = 3",
+            "SELECT f.k, f.q FROM f LEFT JOIN h ON h.id = f.id WHERE f.k = 3 AND (h.flag OR f.q > 0)",
+            "SELECT k, q FROM f WHERE k = 3 AND id = 5 UNION ALL SELECT k, q FROM f WHERE id = 6 AND k = 3",
+            "SELECT k, 2 * q q FROM (SELECT k, q FROM f WHERE k = 3 AND id = 5 UNION ALL SELECT f.k, h.id - f.id FROM f JOIN h ON h.id = f.id WHERE f.k = 3)",
+    };
     private static final String UNCORRELATED_SUMS = """
             SELECT d.k, g.s FROM d JOIN (SELECT k, sum(q) s FROM f GROUP BY k) g ON g.k = d.k
             WHERE d.x = 'keep' ORDER BY d.k""";
@@ -185,6 +195,54 @@ public class SemiJoinReductionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFilteredInputAfterTheAggregate() throws Exception {
+        // the join reads the GROUP BY before the filtered input, which the SEMI step reads first then, from a copy of a
+        // table or from the shared rows of a Parquet file. DuckDB keeps 1 and 3: NULL equals nothing there
+        assertMemoryLeak(() -> {
+            createTables();
+            encodeTable("d", "d.parquet");
+            inputRoot = root;
+            execute("CREATE TABLE e (k INT)");
+            execute("INSERT INTO e VALUES (3), (5), (1), (NULL)");
+            for (String input : new String[]{"d", "read_parquet('d.parquet') d"}) {
+                final String sql = "SELECT e.k, g.s FROM e JOIN (SELECT k, sum(q) s FROM f GROUP BY k) g ON g.k = e.k JOIN " + input
+                        + " ON d.k = g.k WHERE d.x = 'keep' ORDER BY e.k";
+                assertReduced(sql, 1);
+                final String expected = """
+                        k\ts
+                        null\t10
+                        1\t9
+                        3\t8
+                        """;
+                assertRows(sql, expected);
+                assertLegacyRows(sql, expected);
+            }
+        });
+    }
+
+    @Test
+    public void testInputsWithSeveralKeys() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            final String[][] inputs = {
+                    // a range of keys
+                    {"SELECT k, q FROM f WHERE k > 0", "1\t9\n3\t8\n6\tnull\n"},
+                    // one branch has a single key, or each of them has another one
+                    {"SELECT k, q FROM f WHERE k = 1 UNION ALL SELECT k, q FROM f WHERE q > 1", "null\t10\n1\t17\n3\t8\n"},
+                    {"SELECT k, q FROM f WHERE q > 1 UNION ALL SELECT k, q FROM f WHERE k = 1", "null\t10\n1\t17\n3\t8\n"},
+                    {"SELECT k, q FROM f WHERE k = 1 UNION ALL SELECT k, q FROM f WHERE k = 3", "1\t9\n3\t8\n"},
+                    // the rows that the LEFT join extends have NULL
+                    {"SELECT g.k, f.q FROM f LEFT JOIN (SELECT id, k FROM f WHERE k = 3) g ON g.id = f.id", "null\t30\n3\t8\n"},
+            };
+            for (String[] input : inputs) {
+                final String sql = "SELECT d.k, g.s FROM d JOIN (SELECT k, sum(q) s FROM (" + input[0] + ") GROUP BY k) g ON g.k = d.k WHERE d.x = 'keep' ORDER BY d.k";
+                assertReduced(sql, 1);
+                assertRows(sql, "k\ts\n" + input[1]);
+            }
+        });
+    }
+
+    @Test
     public void testInsideSubqueryPredicate() throws Exception {
         // f.k IN a filtered d, and q above half the sum of its key; the reduction reads the input of the IN's SEMI step.
         // Row 8 has the NULL key, which the NULL of d holds, and 8 is above 10 / 2. DuckDB keeps 2 alone
@@ -200,6 +258,30 @@ public class SemiJoinReductionTest extends AbstractCairoTest {
                     2
                     8
                     """);
+        });
+    }
+
+    @Test
+    public void testJoinUnderProjections() throws Exception {
+        // the GROUP BY reads the join through a projection: that of a derived table, or one that leaves out the computed key
+        // of the join. The SEMI step drops the rows of f before the join reads them all the same
+        assertMemoryLeak(() -> {
+            createTables();
+            final String[][] inputs = {
+                    {"SELECT f.k, f.q FROM f JOIN h ON h.id * 2 = f.id", "null\t8\n1\t8\n3\t4\n6\tnull\n"},
+                    {"SELECT f.k, f.q + h.id q FROM f JOIN h ON h.id = f.id", "null\t25\n1\t22\n3\t19\n"},
+                    {"SELECT k, q + 1 q FROM (SELECT f.k, f.q + h.id q FROM f JOIN h ON h.id * 2 = f.id)", "null\t13\n1\t16\n3\t8\n6\tnull\n"},
+            };
+            for (String[] input : inputs) {
+                final String sql = "SELECT d.k, g.s FROM d JOIN (SELECT k, sum(q) s FROM (" + input[0] + ") GROUP BY k) g ON g.k = d.k WHERE d.x = 'keep' ORDER BY d.k";
+                final String plan = explainPlan(sql);
+                assertReduced(plan, sql, 1);
+                final int semiJoin = plan.indexOf("Hash Semi Join");
+                final int probe = plan.indexOf('\n', semiJoin) + 1;
+                TestUtils.assertContains(plan.substring(probe, plan.indexOf('\n', probe)), "Table Scan");
+                assertRows(sql, "k\ts\n" + input[1]);
+                assertLegacyRows(sql, "k\ts\n" + input[1]);
+            }
         });
     }
 
@@ -239,6 +321,26 @@ public class SemiJoinReductionTest extends AbstractCairoTest {
                     1\t9
                     6\t1
                     """);
+            // nor does it pay below a join whose key an input computes, which the GROUP BY reads through a projection
+            assertNotReduced("""
+                    SELECT d.k, g.s FROM d JOIN (SELECT s.k, sum(s.q) s FROM s JOIN h ON h.id * 2 = s.q GROUP BY s.k) g ON g.k = d.k
+                    WHERE d.x = 'keep' ORDER BY d.k""", """
+                    k\ts
+                    1\t4
+                    """);
+            // a filter leaves the GROUP BY one key, for which another read of d keeps all rows or none
+            assertNotReduced("""
+                    SELECT d.k, g.s FROM d JOIN (SELECT k, sum(q) s FROM f GROUP BY k) g ON g.k = d.k
+                    WHERE d.x = 'keep' AND d.k = 1""", """
+                    k\ts
+                    1\t9
+                    """);
+            for (String input : ONE_KEY_INPUTS) {
+                assertNotReduced("SELECT d.k, g.s FROM d JOIN (SELECT k, sum(q) s FROM (" + input + ") GROUP BY k) g ON g.k = d.k WHERE d.x = 'keep'", """
+                        k\ts
+                        3\t8
+                        """);
+            }
             // the LIMIT keeps the first three groups, NULL, 1 and 2, which a reduced input would change
             assertNotReduced("""
                     SELECT d.k, g.s FROM d JOIN (SELECT k, sum(q) s FROM f GROUP BY k ORDER BY k LIMIT 3) g ON g.k = d.k
@@ -359,12 +461,12 @@ public class SemiJoinReductionTest extends AbstractCairoTest {
         final StringSink plan = new StringSink();
         final StringSink expected = new StringSink();
         final StringSink actual = new StringSink();
-        context.setQueryEngine(QueryEngine.BATCH);
-        TestUtils.printSql(compiler, context, "EXPLAIN " + sql, plan);
-        TestUtils.assertContains(plan, "Hash Semi Join");
-        TestUtils.printSql(compiler, context, sql, actual);
-        context.setQueryEngine(QueryEngine.LEGACY);
-        TestUtils.printSql(compiler, context, sql, expected);
+        withQueryEngine(QueryEngine.BATCH, context, () -> {
+            TestUtils.printSql(compiler, context, "EXPLAIN " + sql, plan);
+            TestUtils.assertContains(plan, "Hash Semi Join");
+            TestUtils.printSql(compiler, context, sql, actual);
+        });
+        withQueryEngine(QueryEngine.LEGACY, context, () -> TestUtils.printSql(compiler, context, sql, expected));
         TestUtils.assertEquals(sql, expected, actual);
         Assert.assertNotEquals(sql, "n\ts\n0\tnull\n", actual.toString());
     }
@@ -410,11 +512,12 @@ public class SemiJoinReductionTest extends AbstractCairoTest {
     }
 
     private void assertLegacyRows(String sql, String expected) throws Exception {
+        final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
         sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
         try {
             assertQuery(sql).returns(expected);
         } finally {
-            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            sqlExecutionContext.setQueryEngine(previousEngine);
         }
     }
 

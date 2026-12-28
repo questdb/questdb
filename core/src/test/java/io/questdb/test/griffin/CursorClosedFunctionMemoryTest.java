@@ -28,6 +28,8 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.sql.InsertOperation;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.TableReferenceOutOfDateException;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.std.ObjList;
@@ -95,7 +97,19 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                         zabcz\tzabcz\t{"p":"abc"}\t2024-01-02T00:00:00.000000Z
                         \tzabcz\t{"p":"abc"}\t2024-01-02T00:00:00.000000Z
                         """,
-                q -> q.noRandomAccess().expectSize().withPlanContaining(asOfJoinPlan())
+                q -> q.noRandomAccess().expectSize().withPlanContaining(asOfJoinPlan()).withBatchPlan("""
+                        ---------------------------------------------------
+                        | Id | Operation                | Table | Workers |
+                        ---------------------------------------------------
+                        |  0 | Projection               |       |       1 |
+                        |  1 | └─Asof Join Frame Lookup |       |       1 |
+                        |  2 |   ├─Table Scan           | t     |       1 |
+                        |* 3 |   └─Table Scan           | t     |       1 |
+                        ---------------------------------------------------
+
+                          0 - columns: [a.s, b.s AS s1, b.v, b.ts]
+                          3 - filter: json_extract(v, '$.p') = 'abc'
+                        """)
         );
     }
 
@@ -110,7 +124,20 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                         zabcz\tzabcz\t{"p":"abc"}\t2024-01-02T00:00:00.000000Z
                         \t\t\t
                         """,
-                q -> q.noRandomAccess().expectSize().withPlanContaining(asOfJoinPlan())
+                q -> q.noRandomAccess().expectSize().withPlanContaining(asOfJoinPlan()).withBatchPlan("""
+                        ---------------------------------------------------
+                        | Id | Operation                | Table | Workers |
+                        ---------------------------------------------------
+                        |  0 | Projection               |       |       1 |
+                        |* 1 | └─Asof Join Frame Lookup |       |       1 |
+                        |  2 |   ├─Table Scan           | t     |       1 |
+                        |* 3 |   └─Table Scan           | t     |       1 |
+                        ---------------------------------------------------
+
+                          0 - columns: [a.s, b.s AS s1, b.v, b.ts]
+                          1 - condition: a.s = b.s
+                          3 - filter: json_extract(v, '$.p') = 'abc'
+                        """)
         );
     }
 
@@ -122,7 +149,21 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                         sc\tv
                         zabcz\t{"p":"abc"}
                         """,
-                q -> q.noRandomAccess().withPlanContaining("CoveringIndex op: latest")
+                q -> q.noRandomAccess().withPlanContaining("CoveringIndex op: latest").withBatchPlan("""
+                        ---------------------------------------
+                        | Id | Operation    | Table | Workers |
+                        ---------------------------------------
+                        |  0 | Latest By    |       |       1 |
+                        |* 1 | └─Index Scan | ti    |       1 |
+                        ---------------------------------------
+
+                          0 - keys: [sc]
+                              timestamp: ts
+                          1 - keys: sc IN ('zabcz', 'xyz')
+                              covering index: sc
+                              filter: json_extract(v, '$.p') = 'abc'
+                              order: ts desc
+                        """)
         );
     }
 
@@ -139,41 +180,86 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
 
     @Test
     public void testFilterInitFailsAfterExtractInitialized() throws Exception {
-        // Rebinding $2 as INT makes init() of the IN list fail after json_extract() allocated its
-        // buffers. The factory may keep those buffers until it runs again or closes, but a repeated
-        // failure reuses them instead of allocating more, the next successful cursor closes with
-        // nothing kept, and a factory that closes right after a failure frees everything.
+        // Rebinding $2 as INT makes init() of the IN list fail after json_extract()
+        // allocated its buffers (both LEGACY and BATCH treat dynamic IN bind variables
+        // identically without throwing TableReferenceOutOfDateException). BATCH also tests
+        // a same-type regex compilation failure in the second conjunct after json_extract() init().
+        // In every case, repeated failures do not grow kept memory, the next successful cursor
+        // closes with <= 64 KiB kept, and closing right after failure frees everything.
         final String query = "SELECT s FROM t WHERE v ~ json_extract($1, '$.p') AND s IN ($2, 'none')";
+        final String batchInitFailQuery = "SELECT s FROM t WHERE v ~ json_extract($1, '$.p') AND v ~ $2";
         assertMemoryLeak(() -> {
             createTable();
-            bindVariableService.setStr(0, JSON_ABC);
-            bindVariableService.setStr(1, "zabcz");
-            try (RecordCursorFactory factory = select(query)) {
-                assertFactoryRows(factory, "s\nzabcz\n");
-                final long memoryBeforeFailure = QueryAssertion.getMemUsedByFactories();
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+            try {
+                for (QueryEngine queryEngine : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
+                    sqlExecutionContext.setQueryEngine(queryEngine);
+                    bindVariableService.clear();
+                    bindVariableService.setStr(0, JSON_ABC);
+                    bindVariableService.setStr(1, "zabcz");
+                    try (RecordCursorFactory factory = select(query)) {
+                        assertFactoryRows(factory, "s\nzabcz\n");
+                        final long memoryBeforeFailure = QueryAssertion.getMemUsedByFactories();
 
-                assertInitFails(factory, query);
-                final long keptByFirstFailure = QueryAssertion.getMemUsedByFactories() - memoryBeforeFailure;
-                assertInitFails(factory, query);
-                final long keptBySecondFailure = QueryAssertion.getMemUsedByFactories() - memoryBeforeFailure;
-                Assert.assertTrue(
-                        "the second failure grows the kept memory from " + keptByFirstFailure + " to " + keptBySecondFailure + " bytes",
-                        keptBySecondFailure - keptByFirstFailure <= 64 * 1024
-                );
+                        assertInitFails(factory, query);
+                        final long keptByFirstFailure = QueryAssertion.getMemUsedByFactories() - memoryBeforeFailure;
+                        assertInitFails(factory, query);
+                        final long keptBySecondFailure = QueryAssertion.getMemUsedByFactories() - memoryBeforeFailure;
+                        Assert.assertTrue(
+                                "the second failure grows the kept memory from " + keptByFirstFailure + " to " + keptBySecondFailure + " bytes",
+                                keptBySecondFailure - keptByFirstFailure <= 64 * 1024
+                        );
+
+                        bindVariableService.clear();
+                        bindVariableService.setStr(0, JSON_ABC);
+                        bindVariableService.setStr(1, "abc");
+                        assertFactoryRows(factory, "s\nabc\n");
+                        final long kept = QueryAssertion.getMemUsedByFactories() - memoryBeforeFailure;
+                        Assert.assertTrue("the factory keeps " + kept + " bytes after the next execution", kept <= 64 * 1024);
+                    }
+
+                    bindVariableService.clear();
+                    bindVariableService.setStr(0, JSON_ABC);
+                    bindVariableService.setStr(1, "zabcz");
+                    try (RecordCursorFactory factory = select(query)) {
+                        assertInitFails(factory, query);
+                    }
+                }
+
+                // On BATCH, trigger a real post-json_extract() filter init() failure with unchanged bind types.
+                sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+                bindVariableService.clear();
+                bindVariableService.setStr(0, JSON_ABC);
+                bindVariableService.setStr(1, "abc");
+                try (RecordCursorFactory factory = select(batchInitFailQuery)) {
+                    assertFactoryRows(factory, "s\nabc\nzabcz\n");
+                    final long memoryBeforeFailure = QueryAssertion.getMemUsedByFactories();
+
+                    assertSecondPatternFails(factory, batchInitFailQuery);
+                    final long keptByFirstFailure = QueryAssertion.getMemUsedByFactories() - memoryBeforeFailure;
+                    assertSecondPatternFails(factory, batchInitFailQuery);
+                    final long keptBySecondFailure = QueryAssertion.getMemUsedByFactories() - memoryBeforeFailure;
+                    Assert.assertTrue(
+                            "the second BATCH failure grows the kept memory from " + keptByFirstFailure + " to " + keptBySecondFailure + " bytes",
+                            keptBySecondFailure - keptByFirstFailure <= 64 * 1024
+                    );
+
+                    bindVariableService.clear();
+                    bindVariableService.setStr(0, JSON_ABC);
+                    bindVariableService.setStr(1, "abc");
+                    assertFactoryRows(factory, "s\nabc\nzabcz\n");
+                    final long kept = QueryAssertion.getMemUsedByFactories() - memoryBeforeFailure;
+                    Assert.assertTrue("the BATCH factory keeps " + kept + " bytes after the next execution", kept <= 64 * 1024);
+                }
 
                 bindVariableService.clear();
                 bindVariableService.setStr(0, JSON_ABC);
                 bindVariableService.setStr(1, "abc");
-                assertFactoryRows(factory, "s\nabc\n");
-                final long kept = QueryAssertion.getMemUsedByFactories() - memoryBeforeFailure;
-                Assert.assertTrue("the factory keeps " + kept + " bytes after the next execution", kept <= 64 * 1024);
-            }
-
-            bindVariableService.clear();
-            bindVariableService.setStr(0, JSON_ABC);
-            bindVariableService.setStr(1, "zabcz");
-            try (RecordCursorFactory factory = select(query)) {
-                assertInitFails(factory, query);
+                try (RecordCursorFactory factory = select(batchInitFailQuery)) {
+                    assertSecondPatternFails(factory, batchInitFailQuery);
+                }
+            } finally {
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
         });
     }
@@ -188,7 +274,19 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                         abc
                         
                         """,
-                q -> q.withPlanContaining(isParallel ? "limit: 3" : "Limit value: length(json_extract())[3]")
+                q -> q.withPlanContaining(isParallel ? "limit: 3" : "Limit value: length(json_extract())[3]").withBatchPlan("""
+                        -----------------------------------------
+                        | Id | Operation      | Table | Workers |
+                        -----------------------------------------
+                        |  0 | Limit          |       |       1 |
+                        |  1 | └─Projection   |       |       1 |
+                        |* 2 |   └─Table Scan | t     |       1 |
+                        -----------------------------------------
+
+                          0 - limit: length(json_extract($1, '$.p'))
+                          1 - columns: [s]
+                          2 - filter: json_extract(v, '$.p') IS NULL
+                        """)
         );
     }
 
@@ -230,7 +328,19 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                         si
                         zabcz
                         """,
-                q -> q.withPlanContaining("FilterOnExcludedValues")
+                q -> q.withPlanContaining("FilterOnExcludedValues").withBatchPlan("""
+                        ---------------------------------------
+                        | Id | Operation    | Table | Workers |
+                        ---------------------------------------
+                        |  0 | Projection   |       |       1 |
+                        |* 1 | └─Frame Scan | ti    |       1 |
+                        ---------------------------------------
+
+                          0 - columns: [si]
+                          1 - key filter: si != 'xyz'
+                              filter: json_extract(v, '$.p') = 'abc'
+                              selectivity: at least 1 of 2 sampled rows, threshold 1/20
+                        """)
         );
     }
 
@@ -253,7 +363,23 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                         si
                         zabcz
                         """,
-                q -> q.withPlanContaining("FilterOnSubQuery")
+                q -> q.withPlanContaining("FilterOnSubQuery").withBatchPlan("""
+                        ---------------------------------------------
+                        | Id | Operation          | Table | Workers |
+                        ---------------------------------------------
+                        |  0 | Projection         |       |       1 |
+                        |* 1 | └─Index Scan       | ti    |       1 |
+                        |  2 |   └─Subquery #1    |       |       1 |
+                        |  3 |     └─Projection   |       |       1 |
+                        |* 4 |       └─Table Scan | ti    |       1 |
+                        ---------------------------------------------
+
+                          0 - columns: [si]
+                          1 - keys: si IN (subquery #1)
+                              filter: json_extract(v, '$.p') = 'abc'
+                          3 - columns: [si]
+                          4 - filter: json_extract(v, '$.p') = 'abc'
+                        """)
         );
     }
 
@@ -265,7 +391,17 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                         si\tv
                         zabcz\t{"p":"abc"}
                         """,
-                q -> q.withPlanContaining("FilterOnValues")
+                q -> q.withPlanContaining("FilterOnValues").withBatchPlan("""
+                        -------------------------------------
+                        | Id | Operation  | Table | Workers |
+                        -------------------------------------
+                        |* 0 | Frame Scan | ti    |       1 |
+                        -------------------------------------
+
+                          0 - key filter: si IN ('abc', 'zabcz')
+                              filter: json_extract(v, '$.p') = 'abc'
+                              selectivity: at least 1 of 2 sampled rows, threshold 1/20
+                        """)
         );
     }
 
@@ -398,7 +534,17 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                 a -> a.noRandomAccess().expectSize().withPlanContaining(
                         isParallel ? "Async Group By" : "GroupBy",
                         isParallel ? "filter: json_extract()='abc'" : "Filter filter: json_extract()='abc'"
-                )
+                ).withBatchPlan("""
+                        ---------------------------------------
+                        | Id | Operation    | Table | Workers |
+                        ---------------------------------------
+                        |  0 | Group By     |       |       1 |
+                        |* 1 | └─Table Scan | t     |       1 |
+                        ---------------------------------------
+
+                          0 - values: [count(v) AS c]
+                          1 - filter: json_extract(v, '$.p') = 'abc'
+                        """)
         );
     }
 
@@ -433,7 +579,20 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                         xyz\t\t1
                         xyz\txyz\t1
                         """,
-                q -> q.expectSize().withPlanContaining("groupingSets: true")
+                q -> q.expectSize().withPlanContaining("groupingSets: true").withBatchPlan("""
+                        -----------------------------------------
+                        | Id | Operation      | Table | Workers |
+                        -----------------------------------------
+                        |  0 | Sort           |       |       1 |
+                        |  1 | └─Group By     |       |       1 |
+                        |  2 |   └─Table Scan | t     |       1 |
+                        -----------------------------------------
+
+                          0 - keys: [k, s, c]
+                          1 - keys: [json_extract(v, '$.p') AS k, s]
+                              grouping sets: [(k, s), (k)]
+                              values: [count() AS c]
+                        """)
         );
     }
 
@@ -451,7 +610,25 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                         xyz\t
                         zabcz\tzabcz
                         """,
-                q -> q.withPlanContaining("Hash Full Outer Join Light", "filter: ")
+                q -> q.withPlanContaining("Hash Full Outer Join Light", "filter: ").withBatchPlan("""
+                        ---------------------------------------------
+                        | Id | Operation          | Table | Workers |
+                        ---------------------------------------------
+                        |  0 | Sort               |       |       1 |
+                        |  1 | └─Projection       |       |       1 |
+                        |* 2 |   └─Hash Full Join |       |       1 |
+                        |  3 |     ├─Table Scan   | t     |       1 |
+                        |  4 |     └─Table Scan   | t     |       1 |
+                        ---------------------------------------------
+
+                          0 - keys: [s, s1]
+                          1 - columns: [a.s, b.s AS s1]
+                          2 - condition: a.s = b.s
+                              filter: json_extract(b.v, '$.p') = 'abc'
+
+                        Note
+                          - operation 2 builds the input that reports fewer rows when it executes and probes the other
+                        """)
         );
     }
 
@@ -484,7 +661,21 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                         zabcz\tzabcz
                         \t
                         """,
-                q -> q.noRandomAccess().withPlanContaining("Hash Left Outer Join Light", "filter: ")
+                q -> q.noRandomAccess().withPlanContaining("Hash Left Outer Join Light", "filter: ").withBatchPlan("""
+                        -------------------------------------------
+                        | Id | Operation        | Table | Workers |
+                        -------------------------------------------
+                        |  0 | Projection       |       |       1 |
+                        |* 1 | └─Hash Left Join |       |       1 |
+                        |  2 |   ├─Table Scan   | t     |       1 |
+                        |  3 |   └─Hash Build   |       |       1 |
+                        |* 4 |     └─Table Scan | t     |       1 |
+                        -------------------------------------------
+
+                          0 - columns: [a.s, b.s AS s1]
+                          1 - condition: a.s = b.s
+                          4 - filter: json_extract(b.v, '$.p') = 'abc'
+                        """)
         );
     }
 
@@ -514,7 +705,23 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                         \txyz
                         zabcz\tzabcz
                         """,
-                q -> q.withPlanContaining("Hash Right Outer Join Light", "filter: ")
+                q -> q.withPlanContaining("Hash Right Outer Join Light", "filter: ").withBatchPlan("""
+                        ----------------------------------------------
+                        | Id | Operation           | Table | Workers |
+                        ----------------------------------------------
+                        |  0 | Sort                |       |       1 |
+                        |  1 | └─Projection        |       |       1 |
+                        |* 2 |   └─Hash Right Join |       |       1 |
+                        |* 3 |     ├─Table Scan    | t     |       1 |
+                        |  4 |     └─Hash Build    |       |       1 |
+                        |  5 |       └─Table Scan  | t     |       1 |
+                        ----------------------------------------------
+
+                          0 - keys: [s1]
+                          1 - columns: [a.s, b.s AS s1]
+                          2 - condition: a.s = b.s
+                          3 - filter: json_extract(a.v, '$.p') = 'abc'
+                        """)
         );
     }
 
@@ -595,7 +802,22 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                         si
                         zabcz
                         """,
-                q -> q.withPlanContaining("Index backward scan on: si")
+                q -> q.withPlanContaining("Index backward scan on: si").withBatchPlan("""
+                        -----------------------------------------
+                        | Id | Operation      | Table | Workers |
+                        -----------------------------------------
+                        |  0 | Projection     |       |       1 |
+                        |  1 | └─Projection   |       |       1 |
+                        |* 2 |   └─Frame Scan | ti    |       1 |
+                        -----------------------------------------
+
+                          0 - columns: [si]
+                          1 - columns: [si, ts]
+                          2 - key filter: si = 'zabcz'
+                              filter: json_extract(v, '$.p') = 'abc'
+                              order: ts desc
+                              selectivity: at least 1 of 2 sampled rows, threshold 1/4
+                        """)
         );
     }
 
@@ -607,7 +829,18 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                         si
                         zabcz
                         """,
-                q -> q.withPlanContaining("Index forward scan on: si")
+                q -> q.withPlanContaining("Index forward scan on: si").withBatchPlan("""
+                        ---------------------------------------
+                        | Id | Operation    | Table | Workers |
+                        ---------------------------------------
+                        |  0 | Projection   |       |       1 |
+                        |* 1 | └─Index Scan | ti    |       1 |
+                        ---------------------------------------
+
+                          0 - columns: [si]
+                          1 - keys: si = 'zabcz'
+                              filter: json_extract(v, '$.p') = 'abc'
+                        """)
         );
     }
 
@@ -619,7 +852,22 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                         si
                         abc
                         """,
-                q -> q.withPlanContaining("Index backward scan on: si")
+                q -> q.withPlanContaining("Index backward scan on: si").withBatchPlan("""
+                        -----------------------------------------
+                        | Id | Operation      | Table | Workers |
+                        -----------------------------------------
+                        |  0 | Projection     |       |       1 |
+                        |  1 | └─Latest By    |       |       1 |
+                        |* 2 |   └─Index Scan | ti    |       1 |
+                        -----------------------------------------
+
+                          0 - columns: [si]
+                          1 - keys: [si]
+                              timestamp: ts
+                          2 - keys: si = 'abc'
+                              filter: json_extract(v, '$.p') IS NULL
+                              order: ts desc
+                        """)
         );
     }
 
@@ -646,6 +894,26 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .timestamp("ts")
                     .withPlanContaining("SampleByFirstLast")
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Sample By    |       |       1 |
+                            |* 1 | └─Frame Scan | tsfl  |       1 |
+                            ---------------------------------------
+
+                              0 - stride: 1h
+                                  keys: [ts, si]
+                                  values: [first(x) AS f, last(x) AS l]
+                                  align: calendar
+                                  timezone: json_extract($1, '$.tz')
+                                  offset: coalesce(json_extract($1, '$.off'), '00:00')
+                              1 - filter: si = 'abc'
+                                  selectivity: at least 2 of 3 sampled rows, threshold 1/4
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns("""
                             ts\tsi\tf\tl
                             2024-01-01T00:00:00.000000Z\tabc\t10\t20
@@ -693,7 +961,17 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                         zabcz
                         
                         """,
-                q -> q.withPlanContaining("Interval forward scan")
+                q -> q.withPlanContaining("Interval forward scan").withBatchPlan("""
+                        ------------------------------------------
+                        | Id | Operation       | Table | Workers |
+                        ------------------------------------------
+                        |  0 | Projection      |       |       1 |
+                        |* 1 | └─Interval Scan | t     |       1 |
+                        ------------------------------------------
+
+                          0 - columns: [s]
+                          1 - intervals: ts >= to_timestamp(json_extract($1, '$.d'), 'yyyy-MM-dd')
+                        """)
         );
     }
 
@@ -706,9 +984,20 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                         abc
                         xyz
                         """,
-                q -> isParallel
+                q -> (isParallel
                         ? q.withPlanContaining("Async JIT Filter", "limit: 3")
-                        : q.withPlanContaining("Limit value: length(json_extract())[3]")
+                        : q.withPlanContaining("Limit value: length(json_extract())[3]"))
+                        .withBatchPlan("""
+                                ---------------------------------------
+                                | Id | Operation    | Table | Workers |
+                                ---------------------------------------
+                                |  0 | Limit        |       |       1 |
+                                |* 1 | └─Table Scan | t     |       1 |
+                                ---------------------------------------
+
+                                  0 - limit: length(json_extract($1, '$.p'))
+                                  1 - filter: s IN ('abc', 'xyz')
+                                """)
         );
     }
 
@@ -736,6 +1025,16 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                 "SELECT s FROM t LIMIT length(json_extract($1, '$.n'))",
                 "Limit value: length(json_extract())[2]",
                 """
+                        ---------------------------------------
+                        | Id | Operation    | Table | Workers |
+                        ---------------------------------------
+                        |  0 | Limit        |       |       1 |
+                        |  1 | └─Table Scan | t     |       1 |
+                        ---------------------------------------
+
+                          0 - limit: length(json_extract($1, '$.n'))
+                        """,
+                """
                         s
                         abc
                         xyz
@@ -760,6 +1059,16 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                 q -> q.expectSize()
                         .withPlanContaining("Limit value: nullif(length(json_extract()),-1)[null]")
                         .withPlanNotContaining("skip-rows")
+                        .withBatchPlan("""
+                                ---------------------------------------
+                                | Id | Operation    | Table | Workers |
+                                ---------------------------------------
+                                |  0 | Limit        |       |       1 |
+                                |  1 | └─Table Scan | t     |       1 |
+                                ---------------------------------------
+
+                                  0 - limit: nullif(length(json_extract($1, '$.n')), -1)
+                                """)
         );
     }
 
@@ -768,6 +1077,16 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
         assertLimit(
                 "SELECT s FROM t LIMIT length(json_extract($1, '$.lo')), length(json_extract($1, '$.hi'))",
                 "Limit left: length(json_extract())[1] right: length(json_extract())[3]",
+                """
+                        ---------------------------------------
+                        | Id | Operation    | Table | Workers |
+                        ---------------------------------------
+                        |  0 | Limit        |       |       1 |
+                        |  1 | └─Table Scan | t     |       1 |
+                        ---------------------------------------
+
+                          0 - limit: length(json_extract($1, '$.lo')), length(json_extract($1, '$.hi'))
+                        """,
                 """
                         s
                         xyz
@@ -792,13 +1111,53 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                     "Encode sort light lo: length(json_extract())",
                     "Encode sort lo: length(json_extract())"
             };
+            final String[] batchPlans = {
+                    """
+                    ---------------------------------------
+                    | Id | Operation    | Table | Workers |
+                    ---------------------------------------
+                    |  0 | Limit        |       |       1 |
+                    |  1 | └─Table Scan | t     |       1 |
+                    ---------------------------------------
+
+                      0 - limit: length(json_extract($1, '$.n'))
+                    """,
+                    """
+                    ---------------------------------------
+                    | Id | Operation    | Table | Workers |
+                    ---------------------------------------
+                    |  0 | Top K        |       |       1 |
+                    |  1 | └─Table Scan | t     |       1 |
+                    ---------------------------------------
+
+                      0 - keys: [s desc]
+                          limit: length(json_extract($1, '$.n'))
+                    """,
+                    """
+                    -------------------------------------------
+                    | Id | Operation        | Table | Workers |
+                    -------------------------------------------
+                    |  0 | Top K            |       |       1 |
+                    |  1 | └─Union All      |       |       1 |
+                    |  2 |   ├─Projection   |       |       1 |
+                    |  3 |   │ └─Table Scan | t     |       1 |
+                    |  4 |   └─Projection   |       |       1 |
+                    |  5 |     └─Table Scan | t     |       1 |
+                    -------------------------------------------
+
+                      0 - keys: [s desc]
+                          limit: length(json_extract($1, '$.n'))
+                      2 - columns: [s::SYMBOL]
+                      4 - columns: [s::SYMBOL]
+                    """
+            };
             final String[] expectedTwo = {"s\nabc\nxyz\n", "s\nzabcz\nxyz\n", "s\nzabcz\nzabcz\n"};
             final String[] expectedThree = {"s\nabc\nxyz\nzabcz\n", "s\nzabcz\nxyz\nabc\n", "s\nzabcz\nzabcz\nxyz\n"};
             for (int i = 0; i < queries.length; i++) {
-                assertLimitBinds(queries[i], plans[i], expectedTwo[i], expectedThree[i]);
+                assertLimitBinds(queries[i], plans[i], batchPlans[i], expectedTwo[i], expectedThree[i]);
             }
             node1.setProperty(PropertyKey.CAIRO_SQL_ORDER_BY_SORT_ENABLED, false);
-            assertLimitBinds(queries[1], "Sort light lo: length(json_extract())", expectedTwo[1], expectedThree[1]);
+            assertLimitBinds(queries[1], "Sort light lo: length(json_extract())", batchPlans[1], expectedTwo[1], expectedThree[1]);
         });
     }
 
@@ -854,7 +1213,28 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                         xyz\txyz
                         zabcz\tzabcz
                         """,
-                q -> q.withPlanContaining("Nested Loop Full Join")
+                q -> q.withPlanContaining("Nested Loop Full Join").withBatchPlan("""
+                        ---------------------------------------------
+                        | Id | Operation          | Table | Workers |
+                        ---------------------------------------------
+                        |  0 | Sort               |       |       1 |
+                        |  1 | └─Projection       |       |       1 |
+                        |* 2 |   └─Hash Full Join |       |       1 |
+                        |  3 |     ├─Projection   |       |       1 |
+                        |  4 |     │ └─Table Scan | t     |       1 |
+                        |  5 |     └─Projection   |       |       1 |
+                        |  6 |       └─Table Scan | t     |       1 |
+                        ---------------------------------------------
+
+                          0 - keys: [s, s1]
+                          1 - columns: [a.s, b.s AS s1]
+                          2 - condition: json_extract(a.v, '$.p') = json_extract(b.v, '$.p')
+                          3 - columns: [a.s, json_extract(a.v, '$.p') AS key]
+                          5 - columns: [b.s, json_extract(b.v, '$.p') AS key]
+
+                        Note
+                          - operation 2 builds the input that reports fewer rows when it executes and probes the other
+                        """)
         );
     }
 
@@ -873,7 +1253,24 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                         \tabc
                         \t
                         """,
-                q -> q.noRandomAccess().withPlanContaining("Nested Loop Left Join")
+                q -> q.noRandomAccess().withPlanContaining("Nested Loop Left Join").withBatchPlan("""
+                        ---------------------------------------------
+                        | Id | Operation          | Table | Workers |
+                        ---------------------------------------------
+                        |  0 | Projection         |       |       1 |
+                        |* 1 | └─Hash Left Join   |       |       1 |
+                        |  2 |   ├─Projection     |       |       1 |
+                        |  3 |   │ └─Table Scan   | t     |       1 |
+                        |  4 |   └─Hash Build     |       |       1 |
+                        |  5 |     └─Projection   |       |       1 |
+                        |  6 |       └─Table Scan | t     |       1 |
+                        ---------------------------------------------
+
+                          0 - columns: [a.s, b.s AS s1]
+                          1 - condition: json_extract(a.v, '$.p') = json_extract(b.v, '$.p')
+                          2 - columns: [a.s, json_extract(a.v, '$.p') AS key]
+                          5 - columns: [b.s, json_extract(b.v, '$.p') AS key]
+                        """)
         );
     }
 
@@ -884,6 +1281,7 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
         assertJoinFilterInitFails(
                 "SELECT a.%1$s, b.%1$s FROM %2$s a LEFT JOIN %2$s b ON a.%1$s = b.%1$s OR b.v ~ $1 WHERE a.%1$s = 'xyz' AND %3$s",
                 "Nested Loop Left Join\n      filter: (a.%1$s=b.%1$s or b.v ~ $0::string)",
+                "filter: a.%1$s = b.%1$s OR b.v ~ $1",
                 "abc",
                 "xyz\tabc\nxyz\txyz\nxyz\tzabcz\n",
                 "concat('[', a.v, ']') <> '[]'",
@@ -904,7 +1302,26 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                         xyz\txyz
                         zabcz\tzabcz
                         """,
-                q -> q.withPlanContaining("Nested Loop Right Join")
+                q -> q.withPlanContaining("Nested Loop Right Join").withBatchPlan("""
+                        -----------------------------------------------
+                        | Id | Operation            | Table | Workers |
+                        -----------------------------------------------
+                        |  0 | Sort                 |       |       1 |
+                        |  1 | └─Projection         |       |       1 |
+                        |* 2 |   └─Hash Right Join  |       |       1 |
+                        |  3 |     ├─Projection     |       |       1 |
+                        |  4 |     │ └─Table Scan   | t     |       1 |
+                        |  5 |     └─Hash Build     |       |       1 |
+                        |  6 |       └─Projection   |       |       1 |
+                        |  7 |         └─Table Scan | t     |       1 |
+                        -----------------------------------------------
+
+                          0 - keys: [s, s1]
+                          1 - columns: [a.s, b.s AS s1]
+                          2 - condition: json_extract(a.v, '$.p') = json_extract(b.v, '$.p')
+                          3 - columns: [a.s, json_extract(a.v, '$.p') AS key]
+                          6 - columns: [b.s, json_extract(b.v, '$.p') AS key]
+                        """)
         );
     }
 
@@ -915,6 +1332,7 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
         assertJoinFilterInitFails(
                 "SELECT a.%1$s, b.%1$s FROM (%2$s WHERE %1$s = 'xyz' AND %3$s) a RIGHT JOIN %2$s b ON a.%1$s = b.%1$s OR a.v ~ $1",
                 "Nested Loop Right Join\n      filter: (a.%1$s=b.%1$s or a.v ~ $0::string)",
+                "filter: a.%1$s = b.%1$s OR a.v ~ $1",
                 "xyz",
                 "xyz\tabc\nxyz\txyz\nxyz\tzabcz\nxyz\t\n",
                 // a filter over sc would add a projection that drops sc above the scan
@@ -928,6 +1346,17 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                 "SELECT s FROM t ORDER BY s DESC LIMIT length(json_extract($1, '$.n'))",
                 "Encode sort light lo: length(json_extract())",
                 """
+                        ---------------------------------------
+                        | Id | Operation    | Table | Workers |
+                        ---------------------------------------
+                        |  0 | Top K        |       |       1 |
+                        |  1 | └─Table Scan | t     |       1 |
+                        ---------------------------------------
+
+                          0 - keys: [s desc]
+                              limit: length(json_extract($1, '$.n'))
+                        """,
+                """
                         s
                         zabcz
                         xyz
@@ -940,6 +1369,23 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
         assertLimit(
                 "SELECT s FROM (SELECT s FROM t UNION ALL SELECT s FROM t) ORDER BY s DESC LIMIT length(json_extract($1, '$.n'))",
                 "Encode sort lo: length(json_extract())",
+                """
+                        -------------------------------------------
+                        | Id | Operation        | Table | Workers |
+                        -------------------------------------------
+                        |  0 | Top K            |       |       1 |
+                        |  1 | └─Union All      |       |       1 |
+                        |  2 |   ├─Projection   |       |       1 |
+                        |  3 |   │ └─Table Scan | t     |       1 |
+                        |  4 |   └─Projection   |       |       1 |
+                        |  5 |     └─Table Scan | t     |       1 |
+                        -------------------------------------------
+
+                          0 - keys: [s desc]
+                              limit: length(json_extract($1, '$.n'))
+                          2 - columns: [s::SYMBOL]
+                          4 - columns: [s::SYMBOL]
+                        """,
                 """
                         s
                         zabcz
@@ -957,6 +1403,23 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                 "SELECT s FROM (SELECT s FROM t UNION ALL SELECT s FROM t) ORDER BY s DESC LIMIT length(json_extract($1, '$.n'))",
                 "Limit value: length(json_extract())",
                 """
+                        -------------------------------------------
+                        | Id | Operation        | Table | Workers |
+                        -------------------------------------------
+                        |  0 | Top K            |       |       1 |
+                        |  1 | └─Union All      |       |       1 |
+                        |  2 |   ├─Projection   |       |       1 |
+                        |  3 |   │ └─Table Scan | t     |       1 |
+                        |  4 |   └─Projection   |       |       1 |
+                        |  5 |     └─Table Scan | t     |       1 |
+                        -------------------------------------------
+
+                          0 - keys: [s desc]
+                              limit: length(json_extract($1, '$.n'))
+                          2 - columns: [s::SYMBOL]
+                          4 - columns: [s::SYMBOL]
+                        """,
+                """
                         s
                         zabcz
                         zabcz
@@ -971,6 +1434,17 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                 "SELECT s FROM t ORDER BY s DESC LIMIT length(json_extract($1, '$.n'))",
                 "Sort light lo: length(json_extract())",
                 """
+                        ---------------------------------------
+                        | Id | Operation    | Table | Workers |
+                        ---------------------------------------
+                        |  0 | Top K        |       |       1 |
+                        |  1 | └─Table Scan | t     |       1 |
+                        ---------------------------------------
+
+                          0 - keys: [s desc]
+                              limit: length(json_extract($1, '$.n'))
+                        """,
+                """
                         s
                         zabcz
                         xyz
@@ -983,6 +1457,17 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
         assertLimit(
                 "SELECT s FROM t ORDER BY s DESC LIMIT length(json_extract($1, '$.lo')), length(json_extract($1, '$.hi'))",
                 "Encode sort light lo: length(json_extract()) hi: length(json_extract())",
+                """
+                        ---------------------------------------
+                        | Id | Operation    | Table | Workers |
+                        ---------------------------------------
+                        |  0 | Top K        |       |       1 |
+                        |  1 | └─Table Scan | t     |       1 |
+                        ---------------------------------------
+
+                          0 - keys: [s desc]
+                              limit: length(json_extract($1, '$.lo')), length(json_extract($1, '$.hi'))
+                        """,
                 """
                         s
                         xyz
@@ -997,6 +1482,17 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
         assertLimit(
                 "SELECT s FROM t ORDER BY s DESC LIMIT length(json_extract($1, '$.lo')), length(json_extract($1, '$.hi'))",
                 "Sort light lo: length(json_extract()) hi: length(json_extract())",
+                """
+                        ---------------------------------------
+                        | Id | Operation    | Table | Workers |
+                        ---------------------------------------
+                        |  0 | Top K        |       |       1 |
+                        |  1 | └─Table Scan | t     |       1 |
+                        ---------------------------------------
+
+                          0 - keys: [s desc]
+                              limit: length(json_extract($1, '$.lo')), length(json_extract($1, '$.hi'))
+                        """,
                 """
                         s
                         xyz
@@ -1249,7 +1745,19 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                 """
                         s\tx
                         """,
-                q -> q.noRandomAccess().withPlanContaining("Unnest")
+                q -> q.noRandomAccess().withPlanContaining("Unnest").withBatchPlan("""
+                        -----------------------------------------
+                        | Id | Operation      | Table | Workers |
+                        -----------------------------------------
+                        |  0 | Projection     |       |       1 |
+                        |  1 | └─Unnest       |       |       1 |
+                        |  2 |   └─Table Scan | t     |       1 |
+                        -----------------------------------------
+
+                          0 - columns: [t.s, u.x]
+                          1 - expressions: [json_extract(t.v, '$.a')]
+                              columns: [x]
+                        """)
         );
     }
 
@@ -1283,7 +1791,21 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                         zabcz\t2
                         \t3
                         """,
-                q -> q.noRandomAccess().expectSize(!isParallel).withPlanContaining("window lo: dynamic")
+                q -> q.noRandomAccess().expectSize(!isParallel).withPlanContaining("window lo: dynamic").withBatchPlan("""
+                        -----------------------------------------
+                        | Id | Operation      | Table | Workers |
+                        -----------------------------------------
+                        |  0 | Projection     |       |       1 |
+                        |  1 | └─Window Join  |       |       1 |
+                        |  2 |   ├─Table Scan | t     |       1 |
+                        |  3 |   └─Table Scan | t     |       1 |
+                        -----------------------------------------
+
+                          0 - columns: [s, c]
+                          1 - range: between length(json_extract($1, '$.p'))h preceding and current row
+                              prevailing: include
+                              values: [count() AS c]
+                        """)
         );
     }
 
@@ -1315,7 +1837,22 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                         """,
                 q -> q.noRandomAccess().withPlanContaining(
                         isParallel ? "master filter: json_extract()='abc'" : "Filter filter: json_extract()='abc'"
-                )
+                ).withBatchPlan("""
+                        -----------------------------------------
+                        | Id | Operation      | Table | Workers |
+                        -----------------------------------------
+                        |  0 | Projection     |       |       1 |
+                        |  1 | └─Window Join  |       |       1 |
+                        |* 2 |   ├─Table Scan | t     |       1 |
+                        |  3 |   └─Table Scan | t     |       1 |
+                        -----------------------------------------
+
+                          0 - columns: [s, c]
+                          1 - range: between 1h preceding and 1h following
+                              prevailing: include
+                              values: [count() AS c]
+                          2 - filter: json_extract(v, '$.p') = 'abc'
+                        """)
         );
     }
 
@@ -1338,6 +1875,18 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
         } catch (SqlException e) {
             Assert.assertEquals(query.indexOf("$2"), e.getPosition());
             TestUtils.assertContains(e.getFlyweightMessage(), "inconvertible types: INT -> SYMBOL");
+        }
+    }
+
+    private static void assertSecondPatternFails(RecordCursorFactory factory, String query) throws Exception {
+        bindVariableService.clear();
+        bindVariableService.setStr(0, JSON_ABC);
+        bindVariableService.setStr(1, "[");
+        try (RecordCursor ignore = factory.getCursor(sqlExecutionContext)) {
+            Assert.fail("the second regex pattern must not compile");
+        } catch (SqlException e) {
+            Assert.assertEquals(query.indexOf("$2") + 1, e.getPosition());
+            TestUtils.assertContains(e.getFlyweightMessage(), "Unclosed character class");
         }
     }
 
@@ -1405,6 +1954,7 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
     private void assertJoinFilterInitFails(
             String queryTemplate,
             String joinPlanTemplate,
+            String batchJoinFilterTemplate,
             String validPattern,
             String expectedRows,
             String... filters
@@ -1419,27 +1969,44 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
             }
             // the JIT compiles s = 'xyz' and the Java filter re-checks the rows it keeps
             cases.add(new String[]{"s", "t", filters[0], isParallel ? "Async JIT Filter" : "Filter filter: "});
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             for (int i = 0, n = cases.size(); i < n; i++) {
                 final String[] c = cases.getQuick(i);
                 final String query = String.format(queryTemplate, c[0], c[1], c[2]);
                 bindVariableService.clear();
                 bindVariableService.setStr(0, validPattern);
-                assertQuery(query).noLeakCheck().assertsPlanContaining(
-                        String.format(joinPlanTemplate, c[0]) + "\n        " + c[3]
-                );
-                try (RecordCursorFactory factory = select(query)) {
-                    assertPatternFails(factory, query);
-                    bindVariableService.setStr(0, validPattern);
-                    assertFactoryRows(factory, c[0] + '\t' + c[0] + "1\n" + expectedRows);
-                }
-                try (RecordCursorFactory factory = select(query)) {
-                    assertPatternFails(factory, query);
+                assertQuery(query)
+                        .noLeakCheck()
+                        .withBatchPlanContaining(
+                                "Nested Loop Left Join",
+                                "Build",
+                                String.format(batchJoinFilterTemplate, c[0]),
+                                c[1].equals("ti") ? "Frame Scan" : "Table Scan",
+                                c[1].equals("ti") ? "key filter: si = 'xyz'" : "s = 'xyz'"
+                        )
+                        .assertsPlanContaining(
+                                String.format(joinPlanTemplate, c[0]) + "\n        " + c[3]
+                        );
+                try {
+                    for (QueryEngine queryEngine : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
+                        sqlExecutionContext.setQueryEngine(queryEngine);
+                        try (RecordCursorFactory factory = select(query)) {
+                            assertPatternFails(factory, query);
+                            bindVariableService.setStr(0, validPattern);
+                            assertFactoryRows(factory, c[0] + '\t' + c[0] + "1\n" + expectedRows);
+                        }
+                        try (RecordCursorFactory factory = select(query)) {
+                            assertPatternFails(factory, query);
+                        }
+                    }
+                } finally {
+                    sqlExecutionContext.setQueryEngine(previousEngine);
                 }
             }
         });
     }
 
-    private void assertLimit(String query, String planFragment, String expected) throws Exception {
+    private void assertLimit(String query, String planFragment, String batchPlan, String expected) throws Exception {
         assertMemoryLeak(() -> {
             createTable();
             bindVariableService.setStr(0, JSON_LIMITS);
@@ -1447,15 +2014,16 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining(planFragment)
+                    .withBatchPlan(batchPlan)
                     .returns(expected);
         });
     }
 
     // runs the query through one factory with a limit of two, three and two again; the caller
     // creates the table
-    private void assertLimitBinds(String query, String planFragment, String expectedTwo, String expectedThree) throws Exception {
+    private void assertLimitBinds(String query, String planFragment, String batchPlan, String expectedTwo, String expectedThree) throws Exception {
         bindVariableService.setStr(0, "{\"n\":\"ab\"}");
-        assertQuery(query).noLeakCheck().assertsPlanContaining(planFragment);
+        assertQuery(query).noLeakCheck().withBatchPlan(batchPlan).assertsPlanContaining(planFragment);
         assertQuery(query).noLeakCheck().expectSize().assertBinds(new ObjList<>(
                 jsonCase("{\"n\":\"ab\"}", expectedTwo),
                 jsonCase("{\"n\":\"abc\"}", expectedThree),

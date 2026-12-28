@@ -1094,6 +1094,21 @@ public class TableFunctionOwnershipTest extends AbstractCairoTest {
                 factories.clear();
                 assertQuery("SELECT a, c FROM " + SUB_QUERIES)
                         .noLeakCheck()
+                        .withBatchPlan("""
+                                ----------------------------------------------------
+                                | Id | Operation         | Table         | Workers |
+                                ----------------------------------------------------
+                                |  0 | Projection        |               |       1 |
+                                |  1 | ├─Function Scan   | long_sequence |       1 |
+                                |  2 | └─Subquery #1     |               |       1 |
+                                |  3 |   └─Group By      |               |       1 |
+                                |  4 |     └─Empty table |               |       1 |
+                                ----------------------------------------------------
+
+                                  0 - columns: [x AS a, x = (subquery #1) AS c]
+                                  1 - count: 2
+                                  3 - values: [count()]
+                                """)
                         .assertsPlanContaining("long_sequence count: 2");
                 assertEachClosedOnce(factories, 2);
 

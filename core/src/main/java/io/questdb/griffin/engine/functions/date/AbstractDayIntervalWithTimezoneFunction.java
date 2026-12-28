@@ -81,6 +81,11 @@ public abstract class AbstractDayIntervalWithTimezoneFunction extends AbstractDa
     }
 
     @Override
+    public boolean isStableWithinExecution() {
+        return UnaryFunction.super.isStableWithinExecution();
+    }
+
+    @Override
     public boolean isThreadSafe() {
         return UnaryFunction.super.isThreadSafe();
     }

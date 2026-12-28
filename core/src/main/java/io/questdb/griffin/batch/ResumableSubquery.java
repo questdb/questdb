@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.batch;
 
+import io.questdb.griffin.batch.expr.ExpressionPlanData;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GenericRecordMetadata;
@@ -225,9 +226,9 @@ public final class ResumableSubquery extends CursorFunction {
         private void open(SqlExecutionContext context) throws SqlException {
             if (!isOpen) {
                 batch.open(context.getMemoryTracker());
-                isOpen = true;
                 cursor = factory.getCursor(context);
                 source = SubqueryRows.of(cursor);
+                isOpen = true;
             }
         }
 

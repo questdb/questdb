@@ -55,6 +55,7 @@ public class WaitWalFunction extends BooleanFunction implements RecordFreeFuncti
     private final TaskWalWait savedWait = new TaskWalWait();
     // without a target of the execution, the open whose waiting step bound the target this function captured
     private @Nullable BatchOpen boundOpen;
+    private long boundOpenGeneration;
     private boolean isSavedWaitEnabled;
     private boolean isSavedWaitPending;
     private Target target;
@@ -128,7 +129,7 @@ public class WaitWalFunction extends BooleanFunction implements RecordFreeFuncti
         // the waiting step of an open that bound the target also takes the wait of a function no instantiator binds,
         // such as a table function's argument, see init
         final TaskWait.Sink sink = TaskWait.current();
-        if (sink != null && (isSavedWaitEnabled || sink == boundOpen)) {
+        if (sink != null && (isSavedWaitEnabled || sink == boundOpen && boundOpen.getGeneration() == boundOpenGeneration)) {
             executionContext.getCircuitBreaker().statefulThrowExceptionIfTrippedNoThrottleOrYield();
             throwIfTerminated();
             savedWait.ofTarget(seqTxnTracker, seqTxn);
@@ -172,9 +173,10 @@ public class WaitWalFunction extends BooleanFunction implements RecordFreeFuncti
         } else {
             // the step that runs again after a wait keeps the target the open bound, as a target of the execution does
             final BatchOpen open = BatchOpen.current();
-            if (open == null || open != boundOpen) {
+            if (open == null || open != boundOpen || open.getGeneration() != boundOpenGeneration) {
                 bindTarget(executionContext);
                 boundOpen = open;
+                boundOpenGeneration = open != null ? open.getGeneration() : 0;
             }
         }
         super.init(symbolTableSource, executionContext);

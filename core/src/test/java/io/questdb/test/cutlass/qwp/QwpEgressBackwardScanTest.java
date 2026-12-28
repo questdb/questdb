@@ -1029,8 +1029,12 @@ public class QwpEgressBackwardScanTest extends AbstractReusedServerQwpEgressTest
                         "SELECT x FROM (SELECT * FROM t ORDER BY ts DESC)",
                         "SELECT x FROM t WHERE ts IN '1970-01-02' ORDER BY ts DESC"
                 }) {
-                    assertQuery(serverMain, sql).assertsPlanContaining("Row backward scan");
-                    assertQuery(serverMain, sql).assertsPlanNotContaining("Sort", "Limit");
+                    assertQuery(serverMain, sql)
+                            .withBatchPlanContaining("order: ts desc")
+                            .assertsPlanContaining("Row backward scan");
+                    assertQuery(serverMain, sql)
+                            .withBatchPlanNotContaining("Sort", "Limit")
+                            .assertsPlanNotContaining("Sort", "Limit");
                 }
             }
         });
@@ -1411,8 +1415,13 @@ public class QwpEgressBackwardScanTest extends AbstractReusedServerQwpEgressTest
     private void assertBackwardScan(TestServerMain serverMain, QwpQueryClient client, String table, String where) throws Exception {
         final String desc = "SELECT * FROM " + table + " " + where + " ORDER BY ts DESC";
         final String asc = "SELECT * FROM " + table + " " + where + " ORDER BY ts";
-        assertQuery(serverMain, desc).assertsPlanContaining("Row backward scan");
-        assertQuery(serverMain, asc).assertsPlanContaining("Row forward scan");
+        assertQuery(serverMain, desc)
+                .withBatchPlanContaining("order: ts desc")
+                .assertsPlanContaining("Row backward scan");
+        assertQuery(serverMain, asc)
+                .withBatchPlanContaining("output ordered by ts")
+                .withBatchPlanNotContaining("order: ts desc", "Sort")
+                .assertsPlanContaining("Row forward scan");
         final List<String> descRows = qwpRows(client, desc);
         // oracle 1: the forward stream, reversed
         Assert.assertEquals(desc, reversed(qwpRows(client, asc)), descRows);

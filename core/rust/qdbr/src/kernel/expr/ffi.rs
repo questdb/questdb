@@ -32,8 +32,11 @@
 //! - *Programs.* A program shares no memory with the bytes it is made from. The
 //!   states made from it may outlive its destruction.
 //! - *States.* One state per driver; the states of one program evaluate
-//!   concurrently. A state keeps no reference to the values its slots are set
-//!   from.
+//!   concurrently. The slots a state receives stay where they are, with the values
+//!   they describe, until it receives others or is renewed or destroyed.
+//! - *Dictionaries.* Those of the computed symbols of one execution, which its
+//!   states share: each of them keeps the dictionaries until it is renewed or
+//!   destroyed, so Java may let go of them while states go on.
 //! - *Values.* The outputs of an evaluation, of any program. The address of
 //!   their description never changes.
 //! - *Addresses into a state or values*, such as those of its errors, are valid
@@ -46,26 +49,27 @@
 
 use crate::allocator::QdbAllocator;
 use crate::kernel::boundary::{
-    free_handle, into_handle, live, live_mut, non_negative, returned, slice_at, slice_at_mut,
-    Handle,
+    call, free_handle, into_handle, live, live_mut, non_negative, slice_at, slice_at_mut, Handle,
 };
-use crate::kernel::error::KernelResult;
+use crate::kernel::dictionary::Dictionary;
+use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::errors::{CellError, CellErrors};
+use crate::kernel::expr::filter::{testable_columns, Candidates};
 use crate::kernel::expr::input::{ColumnDesc, COLUMN_DESC_SIZE};
 use crate::kernel::expr::ops::json;
 use crate::kernel::expr::ops::time::locale;
 use crate::kernel::expr::output::{Lifetime, Values, OUTPUT_DESC_SIZE, VALUES_DESC_SIZE};
 use crate::kernel::expr::program::Program;
-use crate::kernel::expr::state::{Options, State};
-use crate::kernel::expr::symbols::SymbolsDesc;
+use crate::kernel::expr::slots::{SlotDesc, SLOT_DESC_SIZE};
+use crate::kernel::expr::state::{Filtered, Known, Options, State};
+use crate::kernel::expr::symbols::{Dictionaries, LookupDesc, SymbolsDesc};
+use crate::kernel::held::excess_of;
+use crate::kernel::lists::Renew;
 use crate::kernel::simd::Tier;
 use std::mem::size_of;
 use std::sync::Arc;
 
 const CONTEXT: &str = "native expression";
-
-/// The length of a NULL value.
-const NULL_LENGTH: i32 = -1;
 
 /// The program Java holds. The states made from it share the program, which
 /// nothing changes once it is parsed, so their drivers read it concurrently.
@@ -76,6 +80,29 @@ pub struct ProgramHandle {
 impl Handle for ProgramHandle {
     fn allocator(&self) -> &QdbAllocator {
         Arc::allocator(&self.program)
+    }
+}
+
+/// The dictionaries Java holds, see [`State::share`].
+pub struct DictionariesHandle {
+    dictionaries: Arc<Dictionaries, QdbAllocator>,
+}
+
+impl Handle for DictionariesHandle {
+    fn allocator(&self) -> &QdbAllocator {
+        Arc::allocator(&self.dictionaries)
+    }
+}
+
+/// A dictionary Java holds, for the casts of several programs, see
+/// [`Dictionaries::give`].
+pub struct DictionaryHandle {
+    dictionary: Arc<Dictionary, QdbAllocator>,
+}
+
+impl Handle for DictionaryHandle {
+    fn allocator(&self) -> &QdbAllocator {
+        Arc::allocator(&self.dictionary)
     }
 }
 
@@ -125,7 +152,7 @@ unsafe fn create_program(
 
 /// # Safety
 /// `program` is null or a live handle; `allocator` is null or a live
-/// `QdbAllocator` that outlives the state, or its use until it is renewed.
+/// `QdbAllocator` that outlives the state.
 unsafe fn create_state(
     program: *const ProgramHandle,
     allocator: *const QdbAllocator,
@@ -140,42 +167,19 @@ unsafe fn create_state(
 }
 
 /// # Safety
-/// `state` is a live state no other call uses; `value` holds `length` bytes.
-unsafe fn set_bind(
-    state: *mut State,
-    slot: i32,
-    value: *const u8,
-    length: i32,
-) -> KernelResult<()> {
+/// `program` is null or a live handle; `allocator` is null or a live
+/// `QdbAllocator` that outlives the dictionaries.
+unsafe fn create_dictionaries(
+    program: *const ProgramHandle,
+    allocator: *const QdbAllocator,
+) -> KernelResult<*mut DictionariesHandle> {
     // SAFETY: forwarded to the caller.
-    let state = unsafe { live_mut(state, "state") }?;
-    let slot = non_negative(slot as i64, "slot")? as u32;
-    let value = if length == NULL_LENGTH {
-        None
-    } else {
-        // SAFETY: forwarded to the caller.
-        Some(unsafe { values_at(value, length, "value") }?)
-    };
-    state.set_bind(slot, value)
-}
-
-/// # Safety
-/// `state` is a live state no other call uses; `values` is null or describes
-/// a column of at least `count` rows that stays valid for the call.
-unsafe fn set_bind_list(
-    state: *mut State,
-    slot: i32,
-    values: *const ColumnDesc,
-    count: i32,
-) -> KernelResult<()> {
-    // SAFETY: forwarded to the caller.
-    let state = unsafe { live_mut(state, "state") }?;
-    let slot = non_negative(slot as i64, "slot")? as u32;
-    // SAFETY: forwarded to the caller.
-    let values = unsafe { live(values, "list") }?;
-    let count = non_negative(count as i64, "value count")? as usize;
-    // SAFETY: forwarded to the caller.
-    unsafe { state.set_bind_list(slot, values, count) }
+    let (program, allocator) =
+        unsafe { (live(program, "program")?, live(allocator, "allocator")?) };
+    let dictionaries = Dictionaries::new(&program.program, allocator)?;
+    into_handle(DictionariesHandle {
+        dictionaries: Arc::try_new_in(dictionaries, allocator.clone())?,
+    })
 }
 
 #[no_mangle]
@@ -185,23 +189,44 @@ pub extern "C" fn qdb_expr_create_program(
     length: i32,
 ) -> i64 {
     // SAFETY: Java passes a live allocator and `length` bytes at `program`.
-    let result = unsafe { create_program(allocator, program, length) };
-    returned(CONTEXT, result)
+    let run = || unsafe { create_program(allocator, program, length) };
+    call(CONTEXT, run)
 }
 
 #[no_mangle]
 pub extern "C" fn qdb_expr_can_fail(program: *const ProgramHandle) -> i64 {
     // SAFETY: Java passes a live program.
-    let result = unsafe { live(program, "program") }.map(|handle| handle.program.can_fail());
-    returned(CONTEXT, result)
+    let run = || unsafe { live(program, "program") }.map(|handle| handle.program.can_fail());
+    call(CONTEXT, run)
 }
 
 #[no_mangle]
-pub extern "C" fn qdb_expr_idle_state_size(program: *const ProgramHandle) -> i64 {
+pub extern "C" fn qdb_expr_can_fail_row(program: *const ProgramHandle) -> i64 {
     // SAFETY: Java passes a live program.
-    let result =
-        unsafe { live(program, "program") }.map(|handle| State::idle_size(&handle.program));
-    returned(CONTEXT, result)
+    let run = || unsafe { live(program, "program") }.map(|handle| handle.program.can_fail_row());
+    call(CONTEXT, run)
+}
+
+/// Writes the column of the scan whose distinct values decide each operand of the ANDs at
+/// the top of the program, or -1, see [`testable_columns`], to `target`, `count` operands.
+#[no_mangle]
+pub extern "C" fn qdb_expr_testable_columns(
+    program: *const ProgramHandle,
+    columns: i32,
+    target: *mut i32,
+    count: i32,
+) -> i64 {
+    let run = || {
+        // SAFETY: Java passes a live program.
+        let handle = unsafe { live(program, "program") }?;
+        let columns = non_negative(columns as i64, "column count")? as u32;
+        let count = non_negative(count as i64, "operand count")? as usize;
+        // SAFETY: Java passes room for `count` operands, which nothing else uses;
+        // an INT holds anything.
+        let target = unsafe { slice_at_mut(target, count, "columns") }?;
+        testable_columns(&handle.program, columns, target).map(|()| 0i32)
+    };
+    call(CONTEXT, run)
 }
 
 #[no_mangle]
@@ -216,21 +241,20 @@ pub extern "C" fn qdb_expr_create_state(
     allocator: *const QdbAllocator,
 ) -> i64 {
     // SAFETY: Java passes a live program and allocator.
-    let result = unsafe { create_state(program, allocator) };
-    returned(CONTEXT, result)
+    let run = || unsafe { create_state(program, allocator) };
+    call(CONTEXT, run)
 }
 
+/// Ends the execution of a state, which is to free `excess` bytes, see [`Renew`].
 #[no_mangle]
-pub extern "C" fn qdb_expr_renew_state(state: *mut State, allocator: *const QdbAllocator) -> i64 {
+pub extern "C" fn qdb_expr_renew_state(state: *mut State, excess: i64) -> i64 {
     let run = || -> KernelResult<()> {
-        // SAFETY: Java's driver owns the state, and passes a live allocator, which
-        // outlives the state or its next execution.
-        let (state, allocator) =
-            unsafe { (live_mut(state, "state")?, live(allocator, "allocator")?) };
-        state.renew(allocator.clone());
+        // SAFETY: Java's driver owns the state.
+        let state = unsafe { live_mut(state, "state") }?;
+        state.renew(&mut excess_of(excess)?);
         Ok(())
     };
-    returned(CONTEXT, run())
+    call(CONTEXT, run)
 }
 
 #[no_mangle]
@@ -240,27 +264,108 @@ pub extern "C" fn qdb_expr_destroy_state(state: *mut State) {
 }
 
 #[no_mangle]
-pub extern "C" fn qdb_expr_set_bind(
-    state: *mut State,
-    slot: i32,
-    value: *const u8,
-    length: i32,
+pub extern "C" fn qdb_expr_create_dictionaries(
+    program: *const ProgramHandle,
+    allocator: *const QdbAllocator,
 ) -> i64 {
-    // SAFETY: Java's driver owns the state and passes `length` bytes.
-    let result = unsafe { set_bind(state, slot, value, length) };
-    returned(CONTEXT, result)
+    // SAFETY: Java passes a live program and allocator.
+    let run = || unsafe { create_dictionaries(program, allocator) };
+    call(CONTEXT, run)
 }
 
 #[no_mangle]
-pub extern "C" fn qdb_expr_set_bind_list(
-    state: *mut State,
-    slot: i32,
-    values: *const ColumnDesc,
-    count: i32,
+pub extern "C" fn qdb_expr_destroy_dictionaries(dictionaries: *mut DictionariesHandle) {
+    // SAFETY: Java destroys dictionaries once.
+    unsafe { free_handle(dictionaries) }
+}
+
+/// A dictionary without a text, for [`qdb_expr_give_dictionary`].
+#[no_mangle]
+pub extern "C" fn qdb_expr_create_dictionary(allocator: *const QdbAllocator) -> i64 {
+    let run = || -> KernelResult<*mut DictionaryHandle> {
+        // SAFETY: Java passes a live allocator, which outlives the dictionary.
+        let allocator = unsafe { live(allocator, "allocator") }?;
+        into_handle(DictionaryHandle { dictionary: Dictionary::new(allocator)? })
+    };
+    call(CONTEXT, run)
+}
+
+#[no_mangle]
+pub extern "C" fn qdb_expr_destroy_dictionary(dictionary: *mut DictionaryHandle) {
+    // SAFETY: Java destroys a dictionary once.
+    unsafe { free_handle(dictionary) }
+}
+
+/// Has root `root`, a cast to SYMBOL, take its keys from `dictionary`. Java calls
+/// this before any state shares the dictionaries.
+#[no_mangle]
+pub extern "C" fn qdb_expr_give_dictionary(
+    dictionaries: *mut DictionariesHandle,
+    root: i32,
+    dictionary: *const DictionaryHandle,
 ) -> i64 {
-    // SAFETY: Java's driver owns the state and the column it describes.
-    let result = unsafe { set_bind_list(state, slot, values, count) };
-    returned(CONTEXT, result)
+    let run = || -> KernelResult<()> {
+        // SAFETY: Java passes live handles, and no other call uses the dictionaries.
+        let (handle, given) = unsafe {
+            (
+                live_mut(dictionaries, "dictionaries")?,
+                live(dictionary, "dictionary")?,
+            )
+        };
+        let root = non_negative(root as i64, "root")? as usize;
+        Arc::get_mut(&mut handle.dictionaries)
+            .ok_or_else(|| KernelError::invalid("the dictionaries are in use"))?
+            .give(root, Arc::clone(&given.dictionary))
+    };
+    call(CONTEXT, run)
+}
+
+/// The address of the [`SymbolsDesc`] of root `root`, which stays valid as long
+/// as the dictionaries live, or 0 for a root without a dictionary there.
+#[no_mangle]
+pub extern "C" fn qdb_expr_dictionary(dictionaries: *const DictionariesHandle, root: i32) -> i64 {
+    let run = || -> KernelResult<*const SymbolsDesc> {
+        // SAFETY: Java passes live dictionaries.
+        let handle = unsafe { live(dictionaries, "dictionaries") }?;
+        let root = non_negative(root as i64, "root")? as usize;
+        let desc = handle.dictionaries.of_root(root);
+        Ok(desc.map_or(std::ptr::null(), std::ptr::from_ref))
+    };
+    call(CONTEXT, run)
+}
+
+#[no_mangle]
+pub extern "C" fn qdb_expr_share_dictionaries(
+    state: *mut State,
+    dictionaries: *const DictionariesHandle,
+) -> i64 {
+    let run = || -> KernelResult<()> {
+        // SAFETY: Java's driver owns the state, and passes live dictionaries.
+        let (state, handle) = unsafe {
+            (
+                live_mut(state, "state")?,
+                live(dictionaries, "dictionaries")?,
+            )
+        };
+        state.share(Arc::clone(&handle.dictionaries));
+        Ok(())
+    };
+    call(CONTEXT, run)
+}
+
+/// Gives the state the `count` slots of its execution.
+#[no_mangle]
+pub extern "C" fn qdb_expr_bind(state: *mut State, slots: *const SlotDesc, count: i32) -> i64 {
+    let run = || -> KernelResult<()> {
+        // SAFETY: Java's driver owns the state, and `count` slots, which last as long
+        // as their execution.
+        unsafe {
+            let state = live_mut(state, "state")?;
+            state.bind(values_at(slots, count, "slot")?);
+        }
+        Ok(())
+    };
+    call(CONTEXT, run)
 }
 
 /// Gives the patterns of the state the character of a name, `length` UTF-16
@@ -281,14 +386,14 @@ pub extern "C" fn qdb_expr_name_character(
         state.name_character(name, u32::try_from(character).ok());
         Ok(())
     };
-    returned(CONTEXT, run())
+    call(CONTEXT, run)
 }
 
 #[no_mangle]
 pub extern "C" fn qdb_expr_open(state: *mut State) -> i64 {
     // SAFETY: Java's driver owns the state.
-    let result = unsafe { live_mut(state, "state") }.and_then(State::open);
-    returned(CONTEXT, result)
+    let run = || unsafe { live_mut(state, "state") }.and_then(State::open);
+    call(CONTEXT, run)
 }
 
 #[no_mangle]
@@ -298,15 +403,22 @@ pub extern "C" fn qdb_expr_evaluate(
     columns: *const ColumnDesc,
     column_count: i32,
     rows: i32,
+    first: i32,
     is_kept: i8,
     share: i64,
 ) -> i64 {
-    let run = || -> KernelResult<i32> {
+    let run = || -> KernelResult<i64> {
         // SAFETY: Java's driver owns the state.
         let state = unsafe { live_mut(state, "state") }?;
         // SAFETY: Java describes the columns of its batch, `column_count`.
         let columns = unsafe { values_at(columns, column_count, "column") }?;
         let rows = non_negative(rows as i64, "row count")? as usize;
+        let first = non_negative(first as i64, "first row")? as usize;
+        if first > rows {
+            return Err(KernelError::invalid(format!(
+                "first row {first} is past the batch [rows={rows}]"
+            )));
+        }
         let options = Options {
             share: non_negative(share, "share")? as usize,
             lifetime: if is_kept != 0 {
@@ -314,39 +426,119 @@ pub extern "C" fn qdb_expr_evaluate(
             } else {
                 Lifetime::Batch
             },
+            first,
         };
         // SAFETY: Java's driver owns the values, if any, which no batch reads,
         // and the batch the columns describe.
-        let values = unsafe {
-            match values.as_mut() {
-                Some(values) => {
-                    state.evaluate_into(values, columns, rows, options)?;
-                    &*values
-                }
-                None => {
-                    state.evaluate_own(columns, rows, options)?;
-                    state.values()
-                }
+        let (next, values) = unsafe {
+            if values.is_null() {
+                let next = state.evaluate_own(columns, rows, options)?;
+                (next, state.values())
+            } else {
+                let values = live_mut(values, "values")?;
+                let next = state.evaluate_into(values, columns, rows, options)?;
+                (next, &*values)
             }
         };
-        Ok(values.completed_rows(rows) as i32)
+        Ok(if next < rows {
+            // the complement tells it from the rows that completed
+            !(next as i64)
+        } else {
+            values.completed_rows(rows) as i64
+        })
     };
-    let result = run();
-    returned(CONTEXT, result)
+    let run = || run();
+    call(CONTEXT, run)
+}
+
+#[no_mangle]
+pub extern "C" fn qdb_expr_filter(
+    state: *mut State,
+    columns: *const ColumnDesc,
+    column_count: i32,
+    rows: i32,
+    share: i64,
+    proven: i64,
+    candidates: *const u64,
+    first_candidate: i64,
+    is_backward: i8,
+    is_from_tail: i8,
+    tested: i32,
+    passed: i32,
+    target: *mut u32,
+) -> i64 {
+    let run = || -> KernelResult<i64> {
+        // SAFETY: Java's driver owns the state.
+        let state = unsafe { live_mut(state, "state") }?;
+        // SAFETY: Java describes the columns of its batch, `column_count`.
+        let columns = unsafe { values_at(columns, column_count, "column") }?;
+        let rows = non_negative(rows as i64, "row count")? as usize;
+        let share = non_negative(share, "share")? as usize;
+        let candidates = if candidates.is_null() {
+            None
+        } else {
+            let first = non_negative(first_candidate, "first candidate")? as usize;
+            let is_backward = is_backward != 0;
+            if is_backward && rows > 0 && first < rows - 1 {
+                return Err(KernelError::invalid(format!(
+                    "first candidate {first} is before a backward batch [rows={rows}]"
+                )));
+            }
+            let bits = first
+                .checked_add(if is_backward { 1 } else { rows })
+                .ok_or_else(|| KernelError::invalid("candidates bit count overflows"))?;
+            // SAFETY: Java passes the bits of the rows of the batch, which no call
+            // writes meanwhile.
+            let words = unsafe { slice_at(candidates, bits.div_ceil(64), "candidates") }?;
+            Some(Candidates::new(words, first, is_backward))
+        };
+        let known = Known { proven: proven as u64, candidates, first: 0 };
+        let done = Filtered {
+            tested: non_negative(tested as i64, "tested rows")? as usize,
+            passed: non_negative(passed as i64, "passed rows")? as usize,
+        };
+        if done.passed > done.tested || done.tested > rows {
+            return Err(KernelError::invalid(format!(
+                "invalid filter progress [tested={}, passed={}, rows={rows}]",
+                done.tested, done.passed
+            )));
+        }
+        // SAFETY: Java passes room for `rows` rows, which nothing else uses;
+        // an INT holds anything.
+        let target = unsafe { slice_at_mut(target, rows, "selected rows") }?;
+        // SAFETY: the columns describe the batch of Java's driver.
+        let Filtered { tested, passed } = unsafe {
+            if is_from_tail == 0 {
+                state.filter_next::<false>(columns, rows, share, known, done, target)
+            } else {
+                state.filter_next::<true>(columns, rows, share, known, done, target)
+            }
+        }?;
+        Ok((tested as i64) << 32 | passed as i64)
+    };
+    call(CONTEXT, run)
 }
 
 #[no_mangle]
 pub extern "C" fn qdb_expr_to_top(state: *mut State) -> i64 {
     // SAFETY: Java's driver owns the state.
-    let result = unsafe { live_mut(state, "state") }.and_then(State::to_top);
-    returned(CONTEXT, result)
+    let run = || unsafe { live_mut(state, "state") }.and_then(State::to_top);
+    call(CONTEXT, run)
 }
 
 #[no_mangle]
 pub extern "C" fn qdb_expr_random(state: *const State) -> i64 {
     // SAFETY: Java's driver owns the state, which never moves.
-    let result = unsafe { live(state, "state") }.map(State::random_ptr);
-    returned(CONTEXT, result)
+    let run = || unsafe { live(state, "state") }.map(State::random_ptr);
+    call(CONTEXT, run)
+}
+
+/// See [`State::is_by_row`].
+#[no_mangle]
+pub extern "C" fn qdb_expr_is_by_row(state: *const State) -> i64 {
+    // SAFETY: Java's driver owns the state.
+    let run = || unsafe { live(state, "state") }.map(|state| state.is_by_row() as i64);
+    call(CONTEXT, run)
 }
 
 /// The values of the state, which its evaluations without values write. They
@@ -354,42 +546,34 @@ pub extern "C" fn qdb_expr_random(state: *const State) -> i64 {
 #[no_mangle]
 pub extern "C" fn qdb_expr_values(state: *const State) -> i64 {
     // SAFETY: Java's driver owns the state, which never moves.
-    let result = unsafe { live(state, "state") }.map(|state| &raw const *state.values());
-    returned(CONTEXT, result)
-}
-
-#[no_mangle]
-pub extern "C" fn qdb_expr_select(
-    state: *const State,
-    root: i32,
-    rows: i32,
-    target: *mut u32,
-) -> i64 {
-    let run = || -> KernelResult<i32> {
-        // SAFETY: Java's driver owns the state.
-        let state = unsafe { live(state, "state") }?;
-        let rows = non_negative(rows as i64, "row count")? as usize;
-        // SAFETY: Java passes room for `rows` rows, which nothing else uses;
-        // an INT holds anything.
-        let target = unsafe { slice_at_mut(target, rows, "selected rows") }?;
-        let root = non_negative(root as i64, "root")? as usize;
-        Ok(state.select(root, target)? as i32)
-    };
-    returned(CONTEXT, run())
+    let run = || unsafe { live(state, "state") }.map(|state| &raw const *state.values());
+    call(CONTEXT, run)
 }
 
 #[no_mangle]
 pub extern "C" fn qdb_expr_variable_bytes(state: *const State) -> i64 {
     // SAFETY: Java's driver owns the state.
-    let result = unsafe { live(state, "state") }.map(|state| state.variable_bytes() as i64);
-    returned(CONTEXT, result)
+    let run = || unsafe { live(state, "state") }.map(|state| state.variable_bytes() as i64);
+    call(CONTEXT, run)
 }
 
 #[no_mangle]
 pub extern "C" fn qdb_expr_create_values(allocator: *const QdbAllocator) -> i64 {
     // SAFETY: Java passes a live allocator, which outlives the values.
-    let result = unsafe { live(allocator, "allocator") }.and_then(|a| into_handle(Values::new(a)));
-    returned(CONTEXT, result)
+    let run = || unsafe { live(allocator, "allocator") }.and_then(|a| into_handle(Values::new(a)));
+    call(CONTEXT, run)
+}
+
+/// Forgets values, which are to free `excess` bytes, see [`Renew`].
+#[no_mangle]
+pub extern "C" fn qdb_expr_renew_values(values: *mut Values, excess: i64) -> i64 {
+    let run = || -> KernelResult<()> {
+        // SAFETY: Java's driver owns the values, which no one reads any more.
+        let values = unsafe { live_mut(values, "values") }?;
+        values.renew(&mut excess_of(excess)?);
+        Ok(())
+    };
+    call(CONTEXT, run)
 }
 
 #[no_mangle]
@@ -401,9 +585,11 @@ pub extern "C" fn qdb_expr_destroy_values(values: *mut Values) {
 #[no_mangle]
 pub extern "C" fn qdb_expr_create_errors(allocator: *const QdbAllocator) -> i64 {
     // SAFETY: Java passes a live allocator, which outlives the errors.
-    let result = unsafe { live(allocator, "allocator") }
-        .and_then(|allocator| into_handle(CellErrors::new(allocator.clone())));
-    returned(CONTEXT, result)
+    let run = || {
+        unsafe { live(allocator, "allocator") }
+            .and_then(|allocator| into_handle(CellErrors::new(allocator.clone())))
+    };
+    call(CONTEXT, run)
 }
 
 #[no_mangle]
@@ -436,7 +622,7 @@ pub extern "C" fn qdb_expr_add_error(
         })?;
         Ok(data as i64)
     };
-    returned(CONTEXT, run())
+    call(CONTEXT, run)
 }
 
 /// Adds a copy of `error` as that of `row`, which follows the rows of the other
@@ -456,7 +642,7 @@ pub extern "C" fn qdb_expr_copy_error(
         // SAFETY: the data of an error lasts as long as its column.
         unsafe { errors.push(CellError { row, root: 0, ..error }) }
     };
-    returned(CONTEXT, run())
+    call(CONTEXT, run)
 }
 
 /// Forgets the errors of the rows from `row` on.
@@ -468,19 +654,24 @@ pub extern "C" fn qdb_expr_truncate_errors(errors: *mut CellErrors, row: i32) ->
         errors.truncate(non_negative(row as i64, "row")? as u32);
         Ok(())
     };
-    returned(CONTEXT, run())
+    call(CONTEXT, run)
 }
 
 #[no_mangle]
 pub extern "C" fn qdb_expr_link_json(api: *const json::ParserApi) -> i64 {
     // SAFETY: Java passes the address `SimdJsonParser.getNativeApi` returned.
-    let result = unsafe { json::link(api) };
-    returned(CONTEXT, result)
+    let run = || unsafe { json::link(api) };
+    call(CONTEXT, run)
 }
 
 #[no_mangle]
 pub extern "C" fn qdb_expr_column_desc_size() -> i64 {
     COLUMN_DESC_SIZE as i64
+}
+
+#[no_mangle]
+pub extern "C" fn qdb_expr_slot_desc_size() -> i64 {
+    SLOT_DESC_SIZE as i64
 }
 
 #[no_mangle]
@@ -503,6 +694,11 @@ pub extern "C" fn qdb_expr_symbols_desc_size() -> i64 {
     size_of::<SymbolsDesc>() as i64
 }
 
+#[no_mangle]
+pub extern "C" fn qdb_expr_lookup_desc_size() -> i64 {
+    size_of::<LookupDesc>() as i64
+}
+
 /// The `size` bytes of a registration.
 ///
 /// # Safety
@@ -516,20 +712,20 @@ unsafe fn registration<'a>(address: *const u8, size: i64) -> KernelResult<&'a [u
 #[no_mangle]
 pub extern "C" fn qdb_expr_register_time_zones(address: *const u8, size: i64) -> i64 {
     // SAFETY: Java passes `size` bytes.
-    let result = unsafe { registration(address, size) }.and_then(locale::register_time_zones);
-    returned(CONTEXT, result)
+    let run = || unsafe { registration(address, size) }.and_then(locale::register_time_zones);
+    call(CONTEXT, run)
 }
 
 #[no_mangle]
 pub extern "C" fn qdb_expr_register_date_locale(address: *const u8, size: i64) -> i64 {
     // SAFETY: Java passes `size` bytes.
-    let result = unsafe { registration(address, size) }.and_then(locale::register_date_locale);
-    returned(CONTEXT, result)
+    let run = || unsafe { registration(address, size) }.and_then(locale::register_date_locale);
+    call(CONTEXT, run)
 }
 
 #[no_mangle]
 pub extern "C" fn qdb_expr_register_tick_calendars(address: *const u8, size: i64) -> i64 {
     // SAFETY: Java passes `size` bytes.
-    let result = unsafe { registration(address, size) }.and_then(locale::register_tick_calendars);
-    returned(CONTEXT, result)
+    let run = || unsafe { registration(address, size) }.and_then(locale::register_tick_calendars);
+    call(CONTEXT, run)
 }

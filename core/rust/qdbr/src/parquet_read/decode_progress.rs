@@ -24,33 +24,71 @@
 
 //! Where the decode of the column chunks of a row group stands between row windows, which
 //! ascend or descend and decode the rows of a range or those a filter keeps. Each window finds
-//! its pages in a directory of the chunk's pages, read once from their headers; the dictionary
-//! and the page of the window's edge row whose rows continue past it, in the direction of the
-//! windows, stay decompressed. So every page of the row group is decompressed once whatever the
-//! number of windows. A kept page is a [`SharedPage`], which the windows whose VarcharSlice
-//! values point into it share with the progress.
+//! its pages in a directory of the chunk's pages, read once from their headers. The dictionary
+//! stays decompressed, and so does a page whose rows continue past the window, in the direction
+//! of the windows, or which a test on the dictionary read before them. So the header of every page
+//! of the row group is parsed once, and the page decompressed once, whatever the number of windows.
+//! A kept page is a [`SharedPage`],
+//! which the windows whose VarcharSlice values point into it share with the progress.
+//!
+//! The bytes of a chunk that is read rather than mapped come in rounds: the directory goes as far
+//! as the headers that are there, and [`ChunkState::list_missing`] tells what the next round has
+//! to read for the rows that a decode wants.
 
+use std::cell::Cell;
+use std::ops::Range;
 use std::sync::Arc;
 
-use crate::allocator::{AcVec, QdbAllocator};
-use crate::parquet::error::{fmt_err, ParquetResult};
-use qdb_core::col_type::ColumnType;
+use parquet2::compression::Compression;
+use parquet2::encoding::Encoding;
+use parquet2::page::DataPageHeader;
+use parquet2::read::{SlicedDataPage, SlicedPage};
 
-/// The progress of each decoded column of one row group, by the decode slot of the column.
+use crate::allocator::{AcVec, QdbAllocator};
+use crate::kernel::expr::filter::word_at;
+use crate::parquet::error::{fmt_err, ParquetResult};
+use crate::parquet_read::column_chunk::{ByteRange, ColumnChunk};
+use crate::parquet_read::decode::{
+    copy_page, decompress_page, decompress_sliced_data, decompress_stored, decompress_stored_into,
+    page_row_count, sliced_data_requires_decompression, sliced_page_row_count,
+};
+use crate::parquet_read::decode_column::page_value_bytes;
+use crate::parquet_read::page::{DataPage, DictPage, PagePosition, StoredPage};
+use crate::parquet_read::page_index::ValidatedOffsetIndex;
+use crate::parquet_read::row_groups::{varchar_slices_point_into, ParquetColumnIndex};
+use qdb_core::col_type::{ColumnType, ColumnTypeTag};
+
+/// The bytes to read where the header of a page starts: they hold all but the header of a page
+/// with long statistics, and a disk reads no less.
+const HEADER_BYTES: usize = 4096;
+
+/// The progress of each column of one row group, by the index of the column in the file.
 #[derive(Default)]
 pub struct DecodeProgress {
     chunks: Vec<ChunkProgress>,
+    generation: u64,
     is_descending: bool,
+    /// Whether a window keeps no page for the next one, see [`Self::keep_no_pages`].
+    is_frugal: bool,
+    /// Whether the next decode is the last one of its columns, see [`Self::set_last`].
+    is_last: bool,
 }
 
 impl DecodeProgress {
-    pub fn chunk(&mut self, slot: usize) -> &mut ChunkProgress {
-        if self.chunks.len() <= slot {
-            self.chunks.resize_with(slot + 1, ChunkProgress::default);
+    pub fn chunk(&mut self, column: ParquetColumnIndex) -> &mut ChunkProgress {
+        let column = column.max(0) as usize;
+        if self.chunks.len() <= column {
+            self.chunks.resize_with(column + 1, ChunkProgress::default);
         }
-        let chunk = &mut self.chunks[slot];
+        let chunk = &mut self.chunks[column];
+        chunk.generation = self.generation;
         chunk.is_descending = self.is_descending;
+        chunk.is_frugal = self.is_frugal || self.is_last;
         chunk
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// Forgets where the decodes stand, as [`Self::forget`] does, for windows that ascend, or
@@ -58,6 +96,22 @@ impl DecodeProgress {
     pub fn begin(&mut self, is_descending: bool) {
         self.forget();
         self.is_descending = is_descending;
+        self.is_frugal = false;
+    }
+
+    /// Lets go of the kept pages, as [`Self::forget`] does, and keeps none until the windows begin
+    /// again: for a query whose memory holds a window but not a page of each column beside it.
+    /// Each window then decompresses its pages, one at a time.
+    pub fn keep_no_pages(&mut self) {
+        self.forget();
+        self.is_frugal = true;
+    }
+
+    /// Tells whether the decodes that follow are the last ones of their columns in the row group.
+    /// Such a decode keeps no page, whichever rows behind its own the page has. So one page after
+    /// the other takes the same memory, where a page that stays takes some of its own.
+    pub fn set_last(&mut self, is_last: bool) {
+        self.is_last = is_last;
     }
 
     /// The data and dictionary pages the decodes through this progress have decompressed.
@@ -68,8 +122,26 @@ impl DecodeProgress {
     /// Forgets where the decodes stand and lets go of the pages kept for them, keeping the
     /// counter: the next decode of each chunk starts at its first page.
     pub fn forget(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
         for chunk in self.chunks.iter_mut() {
             chunk.discard();
+        }
+    }
+
+    /// Lets go of the decompressed dictionary and data pages kept for `column`, keeping its
+    /// page directory and decompressed-page counter.
+    pub fn discard_pages(&mut self, column: ParquetColumnIndex) {
+        if let Some(chunk) = usize::try_from(column)
+            .ok()
+            .and_then(|idx| self.chunks.get_mut(idx))
+        {
+            if let Some(state) = chunk.state.as_mut() {
+                for dict in state.dicts.iter_mut() {
+                    dict.shared = None;
+                    dict.dict_aux = None;
+                }
+                state.release_pages(|_| false);
+            }
         }
     }
 }
@@ -78,7 +150,9 @@ impl DecodeProgress {
 pub struct ChunkProgress {
     state: Option<ChunkState>,
     decompressed_pages: u64,
+    generation: u64,
     is_descending: bool,
+    is_frugal: bool,
 }
 
 impl ChunkProgress {
@@ -89,45 +163,118 @@ impl ChunkProgress {
 
     /// Begins the decode of a window of `chunk`: it resumes with the directory of the chunk's
     /// pages and the pages kept, unless the previous decode through the progress read another
-    /// chunk, row group or type, when it reads the chunk's directory first, into memory of
-    /// `allocator`.
+    /// chunk, row group or type. The directory, in memory of `allocator`, then goes as far as
+    /// the bytes of the chunk that are there; a page whose header does not count its rows
+    /// decompresses into `buffer` to count them.
+    #[cfg(test)]
     pub(crate) fn begin(
         &mut self,
-        chunk: &[u8],
+        chunk: &ColumnChunk,
         row_group: usize,
         column_type: ColumnType,
         allocator: &QdbAllocator,
+        buffer: &mut Vec<u8>,
     ) -> ParquetResult<ProgressParts<'_>> {
-        let identity = ChunkIdentity {
-            addr: chunk.as_ptr() as usize,
-            len: chunk.len(),
-            row_group,
-            column_type,
+        self.begin_with_offset_index(chunk, row_group, column_type, allocator, buffer, None)
+    }
+
+    /// Like [`Self::begin`], seeding the page directory in O(P) from a strictly validated
+    /// `OffsetIndex` when present, without reading any data page headers up front.
+    pub(crate) fn begin_with_offset_index(
+        &mut self,
+        chunk: &ColumnChunk,
+        row_group: usize,
+        column_type: ColumnType,
+        allocator: &QdbAllocator,
+        buffer: &mut Vec<u8>,
+        offset_index: Option<&ValidatedOffsetIndex>,
+    ) -> ParquetResult<ProgressParts<'_>> {
+        let identity = ChunkIdentity::of(chunk, row_group, column_type, self.generation);
+        let mut state = match self.state.take() {
+            Some(mut state) if state.identity == identity => {
+                if !state.pages.allocator().shares_accounts(allocator) {
+                    move_to(&mut state.pages, allocator)?;
+                    move_to(&mut state.dicts.later, allocator)?;
+                }
+                state
+            }
+            other => {
+                let mut dicts = Dictionaries::new(allocator);
+                // Only reuse the previous directory allocation when it shares allocator accounting.
+                let mut pages = match other {
+                    Some(state) if state.pages.allocator().shares_accounts(allocator) => {
+                        let mut pages = state.pages;
+                        pages.clear();
+                        pages
+                    }
+                    _ => AcVec::new_in(allocator.clone()),
+                };
+                if let Some(oi) = offset_index.filter(|oi| {
+                    (chunk.descriptor.max_rep_level > 0
+                        || oi.rg_row_count as i64 == chunk.num_values)
+                        && oi
+                            .pages
+                            .last()
+                            .is_some_and(|p| p.byte_range().end <= chunk.bytes.len())
+                }) {
+                    let is_varchar_slice = column_type.tag() == ColumnTypeTag::VarcharSlice;
+                    let has_dict = oi.dict_range.is_some();
+                    pages.reserve(oi.pages.len())?;
+                    for loc in oi.pages.iter() {
+                        pages.push(PageEntry {
+                            range: loc.byte_range(),
+                            row: loc.first_row_index,
+                            rows: loc.row_count,
+                            header: None,
+                            is_referenced: is_varchar_slice,
+                            is_dictionary: has_dict,
+                            dicts: usize::from(has_dict),
+                            shared: None,
+                            position: Cell::default(),
+                        })?;
+                    }
+                    dicts.first = oi.dict_range.clone().map(|range| Dictionary {
+                        body: range.end,
+                        range,
+                        num_values: 0,
+                        is_sorted: false,
+                        bytes: 0,
+                        shared: None,
+                        dict_aux: None,
+                        is_header_parsed: false,
+                    });
+                    ChunkState {
+                        identity,
+                        dicts,
+                        pages,
+                        kept: 0..0,
+                        next: Position {
+                            offset: chunk.bytes.len(),
+                            seen_values: chunk.num_values,
+                            row: oi.rg_row_count,
+                        },
+                        has_offset_index: true,
+                    }
+                } else {
+                    ChunkState {
+                        identity,
+                        dicts,
+                        pages,
+                        kept: 0..0,
+                        next: Position::default(),
+                        has_offset_index: false,
+                    }
+                }
+            }
         };
-        let ChunkProgress { state, decompressed_pages, is_descending } = self;
-        let is_resumed = state.as_ref().is_some_and(|s| s.identity == identity);
-        if !is_resumed {
-            // the directory of the previous chunk keeps its capacity for this one's
-            let mut pages = state
-                .take()
-                .map_or_else(|| AcVec::new_in(allocator.clone()), |s| s.pages);
-            pages.clear();
-            *state = Some(ChunkState {
-                identity,
-                dict: None,
-                is_dict_counted: false,
-                page: None,
-                pages,
-            });
+        if !state.has_offset_index {
+            state.read_directory(chunk, column_type, buffer, &mut self.decompressed_pages)?;
         }
-        let state = state
-            .as_mut()
-            .ok_or_else(|| fmt_err!(InvalidLayout, "decode progress without a state"))?;
         Ok(ProgressParts {
-            state,
-            is_resumed,
-            is_descending: *is_descending,
-            decompressed_pages,
+            state: self.state.insert(state),
+            is_descending: self.is_descending,
+            is_frugal: self.is_frugal,
+            decompressed_pages: &mut self.decompressed_pages,
         })
     }
 }
@@ -135,123 +282,1231 @@ impl ChunkProgress {
 /// The parts of a [`ChunkProgress`] a decode reads and writes, borrowed apart.
 pub(crate) struct ProgressParts<'a> {
     pub(crate) state: &'a mut ChunkState,
-    pub(crate) is_resumed: bool,
     pub(crate) is_descending: bool,
+    pub(crate) is_frugal: bool,
     pub(crate) decompressed_pages: &'a mut u64,
 }
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) struct ChunkIdentity {
     addr: usize,
+    extents_addr: usize,
+    file_offset: u64,
     len: usize,
+    num_values: i64,
     row_group: usize,
     column_type: ColumnType,
+    generation: u64,
 }
 
-pub(crate) struct ChunkState {
-    identity: ChunkIdentity,
-    pub(crate) dict: Option<KeptDict>,
-    /// Whether the buffers of a window have counted the decompressed dictionary as created, which
-    /// the window that first holds it does.
-    pub(crate) is_dict_counted: bool,
-    /// The page of the edge row of the last decoded window whose rows continue past it, in the
-    /// direction of the windows.
-    pub(crate) page: Option<KeptPage>,
-    /// The data pages of the chunk in row order, which the first window reads from the page
-    /// headers.
-    pub(crate) pages: AcVec<PageEntry>,
-}
-
-impl ChunkState {
-    /// The bytes of the decompressed pages that a decode of rows `[first_row, end_row)` through
-    /// the progress holds: the dictionary, the pages of those rows that the decoded values point
-    /// into, and the largest of their other pages, which the decode keeps while its rows continue
-    /// past the window.
-    pub(crate) fn window_bytes(&self, first_row: usize, end_row: usize) -> usize {
-        let dict = match self.dict.as_ref().map(|d| &d.bytes) {
-            Some(KeptBytes::Shared(page)) => page.capacity(),
-            _ => 0,
-        };
-        dict + PageEntry::window_bytes(&self.pages, first_row, end_row)
-    }
-}
-
-/// Where a data page of a chunk is and the rows it holds.
-#[derive(Clone, Copy)]
-pub(crate) struct PageEntry {
-    /// The byte offset in the chunk of the page header.
-    pub(crate) offset: usize,
-    /// The values of the data pages before the page.
-    pub(crate) seen_values: i64,
-    pub(crate) row: usize,
-    pub(crate) rows: usize,
-    /// The bytes the page takes decompressed while a decode keeps it or its values point into
-    /// it; 0 for a page the decode reads where it lies in the chunk.
-    pub(crate) bytes: usize,
-    /// Whether the decoded values point into the page: VarcharSlice values of a plain or
-    /// delta-length page.
-    pub(crate) is_referenced: bool,
-}
-
-impl PageEntry {
-    /// The bytes of the pages among `pages`, in row order, of rows `[first_row, end_row)` that a
-    /// decode of those rows holds at once: those its values point into and the largest other.
-    pub(crate) fn window_bytes(pages: &[PageEntry], first_row: usize, end_row: usize) -> usize {
-        let pages = &pages[pages.partition_point(|p| p.row + p.rows <= first_row)..];
-        let (referenced, other) = pages[..pages.partition_point(|p| p.row < end_row)]
-            .iter()
-            .fold((0usize, 0usize), |(referenced, other), page| {
-                if page.is_referenced {
-                    (referenced.saturating_add(page.bytes), other)
-                } else {
-                    (referenced, other.max(page.bytes))
-                }
-            });
-        referenced.saturating_add(other)
-    }
-}
-
-/// Where the bytes of a kept page are.
-#[derive(Clone)]
-pub(crate) enum KeptBytes {
-    /// In the chunk itself, at this offset and length: the page needed no decompression.
-    Chunk(usize, usize),
-    /// Decompressed, in a page the progress shares with the windows that point into it.
-    Shared(Arc<SharedPage>),
-}
-
-impl KeptBytes {
-    pub(crate) fn bytes<'a>(&'a self, chunk: &'a [u8]) -> ParquetResult<&'a [u8]> {
-        match self {
-            KeptBytes::Chunk(start, len) => start
-                .checked_add(*len)
-                .and_then(|end| chunk.get(*start..end))
-                .ok_or_else(|| fmt_err!(InvalidLayout, "kept page outside its column chunk")),
-            KeptBytes::Shared(page) => Ok(page.bytes()),
+impl ChunkIdentity {
+    pub(crate) fn of(
+        chunk: &ColumnChunk,
+        row_group: usize,
+        column_type: ColumnType,
+        generation: u64,
+    ) -> Self {
+        ChunkIdentity {
+            addr: chunk.bytes.address(),
+            extents_addr: chunk.bytes.extents_addr(),
+            file_offset: chunk.bytes.file_offset(),
+            len: chunk.bytes.len(),
+            num_values: chunk.num_values,
+            row_group,
+            column_type,
+            generation,
         }
     }
 }
 
-pub(crate) struct KeptDict {
-    pub(crate) bytes: KeptBytes,
+/// Moves the entries of `list` to memory of `allocator`.
+fn move_to<T>(list: &mut AcVec<T>, allocator: &QdbAllocator) -> ParquetResult<()> {
+    let mut moved = AcVec::new_in(allocator.clone());
+    moved.reserve(list.len())?;
+    while let Some(entry) = crate::kernel::lists::pop(list) {
+        moved.push(entry)?;
+    }
+    moved.reverse();
+    *list = moved;
+    Ok(())
+}
+
+/// The dictionary pages of a chunk in its order. The format allows one, the first page, but
+/// QuestDB 9.3.1 wrote one for each partition whose rows a row group holds.
+pub(crate) struct Dictionaries {
+    pub(crate) first: Option<Dictionary>,
+    later: AcVec<Dictionary>,
+}
+
+impl Dictionaries {
+    fn new(allocator: &QdbAllocator) -> Self {
+        Self {
+            first: None,
+            later: AcVec::new_in(allocator.clone()),
+        }
+    }
+
+    fn len(&self) -> usize {
+        usize::from(self.first.is_some()) + self.later.len()
+    }
+
+    fn push(&mut self, dict: Dictionary) -> ParquetResult<()> {
+        match self.first {
+            None => self.first = Some(dict),
+            Some(_) => self.later.push(dict)?,
+        }
+        Ok(())
+    }
+
+    fn clear(&mut self) {
+        self.first = None;
+        self.later.clear();
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &Dictionary> {
+        self.first.iter().chain(self.later.iter())
+    }
+
+    fn iter_mut(&mut self) -> impl Iterator<Item = &mut Dictionary> {
+        self.first.iter_mut().chain(self.later.iter_mut())
+    }
+
+    /// The dictionary of the pages that `dicts` dictionaries precede, see `PageEntry::dicts`.
+    pub(crate) fn before(&mut self, dicts: usize) -> Option<&mut Dictionary> {
+        match dicts {
+            0 => None,
+            1 => self.first.as_mut(),
+            _ => self.later.get_mut(dicts - 2),
+        }
+    }
+}
+
+pub(crate) struct ChunkState {
+    identity: ChunkIdentity,
+    pub(crate) dicts: Dictionaries,
+    /// The data pages of the chunk in row order, as far as their headers were there (or all
+    /// pages when seeded from a validated `OffsetIndex`).
+    pub(crate) pages: AcVec<PageEntry>,
+    /// The part of `pages` that holds all those that stay decompressed, see `keep_page`.
+    pub(crate) kept: Range<usize>,
+    next: Position,
+    /// Whether `pages` and `dicts` were seeded from a validated `OffsetIndex` (so individual
+    /// page headers are hydrated lazily only for touched pages).
+    pub(crate) has_offset_index: bool,
+}
+
+/// Where the first page of a chunk is that its directory lacks.
+#[derive(Clone, Copy, Default)]
+struct Position {
+    /// The byte offset in the chunk of the page header.
+    offset: usize,
+    /// The values and the rows of the data pages before the page.
+    seen_values: i64,
+    row: usize,
+}
+
+/// Widens `kept`, a part of the pages of a chunk, to take in the page `at`, which stays decompressed.
+pub(crate) fn keep_page(kept: &mut Range<usize>, at: usize) {
+    *kept = if kept.start == kept.end {
+        at..at + 1
+    } else {
+        kept.start.min(at)..kept.end.max(at + 1)
+    };
+}
+
+impl ChunkState {
+    /// Lets go of the pages that stay decompressed, but for those whose rows are `ahead`.
+    pub(crate) fn release_pages(&mut self, is_ahead: impl Fn(Range<usize>) -> bool) {
+        for at in std::mem::take(&mut self.kept) {
+            let page = &mut self.pages[at];
+            if page.shared.is_some() {
+                if is_ahead(page.rows()) {
+                    keep_page(&mut self.kept, at);
+                } else {
+                    page.shared = None;
+                }
+            }
+        }
+    }
+
+    /// Whether the directory has all pages of the chunk.
+    fn is_complete(&self, chunk: &ColumnChunk) -> bool {
+        self.next.seen_values >= chunk.num_values
+    }
+
+    /// Whether the directory tells if the chunk has a dictionary, which is its first page.
+    pub(crate) fn has_first_page(&self, chunk: &ColumnChunk) -> bool {
+        if self
+            .dicts
+            .first
+            .as_ref()
+            .is_some_and(|d| !d.is_header_parsed)
+        {
+            return false;
+        }
+        self.next.offset > 0 || self.is_complete(chunk)
+    }
+
+    /// Resets a chunk seeded from a corrupt `OffsetIndex` and falls back silently to
+    /// sequential `read_directory()`.
+    fn fallback_to_read_directory(
+        &mut self,
+        chunk: &ColumnChunk,
+        column_type: ColumnType,
+        buffer: &mut Vec<u8>,
+        decompressed_pages: &mut u64,
+    ) -> ParquetResult<()> {
+        self.dicts.clear();
+        self.pages.clear();
+        self.kept = 0..0;
+        self.next = Position::default();
+        self.has_offset_index = false;
+        self.read_directory(chunk, column_type, buffer, decompressed_pages)
+    }
+
+    /// Lazily parses the dictionary page header when seeded from `OffsetIndex` and its bytes
+    /// are ready. Returns `Ok(true)` if the dictionary metadata is ready (or no dictionary
+    /// exists), `Ok(false)` if bytes are not yet read or fallback occurred (callers check
+    /// `self.has_offset_index` to detect fallback). The index tells where the first data page is and
+    /// not what precedes it: a dictionary page that ends short of it leaves room for a page that only
+    /// the headers read in order show, such as another dictionary.
+    pub(crate) fn ensure_dict_header(
+        &mut self,
+        chunk: &ColumnChunk,
+        column_type: ColumnType,
+        buffer: &mut Vec<u8>,
+        decompressed_pages: &mut u64,
+    ) -> ParquetResult<bool> {
+        let Some(dict) = self.dicts.first.as_mut() else {
+            return Ok(true);
+        };
+        if dict.is_header_parsed {
+            return Ok(true);
+        }
+        let ready = chunk.bytes.ready(dict.range.start);
+        if ready == 0 {
+            return Ok(false);
+        }
+        match chunk.read_header_at(dict.range.start) {
+            Ok(Some((SlicedPage::Dict(page), body))) if body.end == dict.range.end => {
+                dict.body = body.start;
+                dict.num_values = page.num_values;
+                dict.is_sorted = page.is_sorted;
+                dict.bytes = if page.compression == Compression::Uncompressed {
+                    0
+                } else {
+                    page.uncompressed_size
+                };
+                dict.is_header_parsed = true;
+                Ok(true)
+            }
+            Ok(None) if ready < dict.range.len() => Ok(false),
+            _ => {
+                // Hostile/corrupt OffsetIndex pointed past a non-dict page, truncated header,
+                // or bad header bytes, or more than the dictionary precedes the data pages.
+                self.fallback_to_read_directory(chunk, column_type, buffer, decompressed_pages)?;
+                Ok(false)
+            }
+        }
+    }
+
+    /// Validates and hydrates the header of `self.pages[idx]` when seeded from `OffsetIndex`.
+    /// Returns `Ok(true)` if valid (or waiting for more bytes), or `Ok(false)` if a corrupt
+    /// `OffsetIndex` forced a silent fallback to sequential `read_directory()`.
+    fn ensure_page_header_at(
+        &mut self,
+        idx: usize,
+        chunk: &ColumnChunk,
+        column_type: ColumnType,
+        is_varchar_slice: bool,
+        buffer: &mut Vec<u8>,
+        decompressed_pages: &mut u64,
+    ) -> ParquetResult<bool> {
+        let (range, expected_rows) = {
+            let entry = &self.pages[idx];
+            if entry.header.is_some() {
+                return Ok(true);
+            }
+            (entry.range.clone(), entry.rows)
+        };
+        let ready = chunk.bytes.ready(range.start);
+        if ready == 0 {
+            return Ok(true);
+        }
+        match chunk.read_header_at(range.start) {
+            Ok(Some((SlicedPage::Data(page), body))) if body.end == range.end => {
+                match sliced_page_row_count(&page, column_type) {
+                    Some(hdr_rows) if hdr_rows != expected_rows => {
+                        self.fallback_to_read_directory(
+                            chunk,
+                            column_type,
+                            buffer,
+                            decompressed_pages,
+                        )?;
+                        return Ok(false);
+                    }
+                    Some(_) => {}
+                    None => {
+                        // ARRAY V1 page header does not carry row count; verify once page bytes are ready.
+                        if !chunk.bytes.is_ready(range.clone()) {
+                            return Ok(true);
+                        }
+                        let ok = decompress_sliced_data(&page, buffer)
+                            .and_then(|data_page| page_row_count(&data_page, column_type))
+                            .is_ok_and(|actual_rows| actual_rows == expected_rows);
+                        if !ok {
+                            self.fallback_to_read_directory(
+                                chunk,
+                                column_type,
+                                buffer,
+                                decompressed_pages,
+                            )?;
+                            return Ok(false);
+                        }
+                    }
+                }
+                self.pages[idx].keep_header(page, body.start, is_varchar_slice);
+                Ok(true)
+            }
+            Ok(None) if ready < range.len() => {
+                // Partial header read (explicit IO will fetch more bytes if needed).
+                Ok(true)
+            }
+            _ => {
+                self.fallback_to_read_directory(chunk, column_type, buffer, decompressed_pages)?;
+                Ok(false)
+            }
+        }
+    }
+
+    /// Lazily parses headers only for `self.pages[range]` whose headers have not yet been
+    /// hydrated from an `OffsetIndex`-seeded directory. Returns `Ok(true)` when the directory
+    /// stayed intact, or `Ok(false)` if a corrupt `OffsetIndex` forced a silent fallback to
+    /// sequential `read_directory()` (callers must recompute page indices in that case).
+    pub(crate) fn ensure_page_headers(
+        &mut self,
+        chunk: &ColumnChunk,
+        column_type: ColumnType,
+        range: Range<usize>,
+        buffer: &mut Vec<u8>,
+        decompressed_pages: &mut u64,
+    ) -> ParquetResult<bool> {
+        if !self.has_offset_index {
+            return Ok(true);
+        }
+        let is_varchar_slice = column_type.tag() == ColumnTypeTag::VarcharSlice;
+        let end = range.end.min(self.pages.len());
+        let start = range.start.min(end);
+        for idx in start..end {
+            if !self.ensure_page_header_at(
+                idx,
+                chunk,
+                column_type,
+                is_varchar_slice,
+                buffer,
+                decompressed_pages,
+            )? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Hydrates and validates already-ready dictionary and data page headers for every page
+    /// overlapping `wanted` when seeded from `OffsetIndex`. Returns `Ok(true)` if the directory
+    /// remained valid, or `Ok(false)` if a corrupt `OffsetIndex` triggered fallback to
+    /// sequential `read_directory()`.
+    pub(crate) fn validate_ready_wanted_headers(
+        &mut self,
+        chunk: &ColumnChunk,
+        column_type: ColumnType,
+        wanted: &WantedRows,
+        buffer: &mut Vec<u8>,
+        decompressed_pages: &mut u64,
+    ) -> ParquetResult<bool> {
+        if !self.has_offset_index {
+            return Ok(true);
+        }
+        if self.dicts.first.is_some() {
+            let _ = self.ensure_dict_header(chunk, column_type, buffer, decompressed_pages)?;
+            if !self.has_offset_index {
+                return Ok(false);
+            }
+        }
+        self.ensure_wanted_page_headers(chunk, column_type, wanted, buffer, decompressed_pages)
+    }
+
+    /// Hydrates and validates already-ready data page headers strictly for pages overlapping
+    /// `wanted` when seeded from `OffsetIndex`, without touching skipped intermediate pages or
+    /// the dictionary page. Returns `Ok(true)` if the directory remained valid, or `Ok(false)`
+    /// if a corrupt `OffsetIndex` triggered fallback to sequential `read_directory()`.
+    pub(crate) fn ensure_wanted_page_headers(
+        &mut self,
+        chunk: &ColumnChunk,
+        column_type: ColumnType,
+        wanted: &WantedRows,
+        buffer: &mut Vec<u8>,
+        decompressed_pages: &mut u64,
+    ) -> ParquetResult<bool> {
+        if !self.has_offset_index {
+            return Ok(true);
+        }
+        let is_varchar_slice = column_type.tag() == ColumnTypeTag::VarcharSlice;
+        match wanted {
+            WantedRows::Range(range) => {
+                if range.start >= range.end || self.pages.is_empty() {
+                    return Ok(true);
+                }
+                let from = self.pages.partition_point(|p| p.rows().end <= range.start);
+                let to = self.pages[from..].partition_point(|p| p.row < range.end) + from;
+                self.ensure_page_headers(chunk, column_type, from..to, buffer, decompressed_pages)
+            }
+            WantedRows::List { first, offsets } => {
+                if offsets.is_empty() || self.pages.is_empty() {
+                    return Ok(true);
+                }
+                let mut p = 0usize;
+                let mut i = 0usize;
+                while i < offsets.len() && p < self.pages.len() {
+                    let target = first.saturating_add(offsets[i] as usize);
+                    if self.pages[p].rows().end <= target {
+                        let mut step = 1usize;
+                        let mut lo = p;
+                        while lo + step < self.pages.len()
+                            && self.pages[lo + step].rows().end <= target
+                        {
+                            lo += step;
+                            step <<= 1;
+                        }
+                        let hi = (lo + step).min(self.pages.len());
+                        p = lo + self.pages[lo..hi].partition_point(|pg| pg.rows().end <= target);
+                        if p >= self.pages.len() {
+                            break;
+                        }
+                    }
+                    let page_row = self.pages[p].row;
+                    let page_end = self.pages[p].rows().end;
+                    if target >= page_row {
+                        if !self.ensure_page_header_at(
+                            p,
+                            chunk,
+                            column_type,
+                            is_varchar_slice,
+                            buffer,
+                            decompressed_pages,
+                        )? {
+                            return Ok(false);
+                        }
+                        let mut step = 1usize;
+                        let mut lo = i;
+                        while lo + step < offsets.len()
+                            && first.saturating_add(offsets[lo + step] as usize) < page_end
+                        {
+                            lo += step;
+                            step <<= 1;
+                        }
+                        let hi = (lo + step).min(offsets.len());
+                        i = lo
+                            + offsets[lo..hi]
+                                .partition_point(|&r| first.saturating_add(r as usize) < page_end);
+                        p += 1;
+                    } else {
+                        i += 1;
+                    }
+                }
+                Ok(true)
+            }
+            WantedRows::Bits { first, words } => {
+                if words.is_empty() || self.pages.is_empty() {
+                    return Ok(true);
+                }
+                let Some(first_word) = words.iter().position(|&w| w != 0) else {
+                    return Ok(true);
+                };
+                let start_row = first
+                    .saturating_add(64usize.saturating_mul(first_word))
+                    .saturating_add(words[first_word].trailing_zeros() as usize);
+                let end_row = wanted.end();
+                if start_row >= end_row {
+                    return Ok(true);
+                }
+                let from = self.pages.partition_point(|p| p.rows().end <= start_row);
+                let to = self.pages[from..].partition_point(|p| p.row < end_row) + from;
+                for idx in from..to {
+                    if wanted.has_any(self.pages[idx].rows())
+                        && !self.ensure_page_header_at(
+                            idx,
+                            chunk,
+                            column_type,
+                            is_varchar_slice,
+                            buffer,
+                            decompressed_pages,
+                        )?
+                    {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+        }
+    }
+
+    /// Adds to `missing` what the directory needs to get to the page of row `end_row - 1`: the
+    /// next header, and `bytes` past it. Bytes at the end of the chunk that cost no more than
+    /// another read, `gap_bytes`, come along. Returns whether anything is missing.
+    pub(crate) fn list_missing_pages(
+        &self,
+        chunk: &ColumnChunk,
+        end_row: usize,
+        bytes: usize,
+        gap_bytes: usize,
+        missing: &mut Vec<ByteRange>,
+    ) -> bool {
+        if let Some(dict) = self.dicts.first.as_ref().filter(|d| !d.is_header_parsed) {
+            return dict.list_missing(chunk, missing);
+        }
+        if self.is_complete(chunk) || self.next.row >= end_row {
+            return false;
+        }
+        let offset = self.next.offset;
+        let rest = chunk.bytes.len().saturating_sub(offset);
+        // a header that the bytes there do not end needs more of them
+        let header = HEADER_BYTES.max(chunk.bytes.ready(offset).saturating_mul(2));
+        let mut wanted = bytes.saturating_add(header).min(rest);
+        if rest - wanted <= gap_bytes {
+            wanted = rest;
+        }
+        chunk.bytes.list_unread(offset..offset + wanted, missing);
+        true
+    }
+
+    /// Adds to `missing` only the header bytes of pages overlapping `wanted` whose headers
+    /// have not yet been parsed (used by dictionary filtering when every dictionary entry has
+    /// the same outcome and only page encodings must be checked).
+    pub(crate) fn list_missing_headers_for(
+        &self,
+        chunk: &ColumnChunk,
+        wanted: &WantedRows,
+        gap_bytes: usize,
+        missing: &mut Vec<ByteRange>,
+    ) {
+        if !self.has_offset_index {
+            self.list_missing_pages(chunk, wanted.end(), 0, gap_bytes, missing);
+            return;
+        }
+        self.visit_wanted_pages(wanted, |page| {
+            if page.header.is_none() {
+                let offset = page.range.start;
+                let ready = chunk.bytes.ready(offset);
+                let needs_header = if ready == 0 {
+                    true
+                } else {
+                    matches!(chunk.read_header_at(offset), Ok(None))
+                };
+                if needs_header {
+                    let header = HEADER_BYTES.max(ready.saturating_mul(2));
+                    let end = (offset.saturating_add(header)).min(page.range.end);
+                    chunk.bytes.list_unread(offset..end, missing);
+                }
+            }
+        });
+    }
+
+    /// Visits every page in `self.pages` overlapping `wanted` in O(log P + K) for ranges
+    /// and O(K log P) via binary search / galloping for sparse row lists and bitsets.
+    pub(crate) fn visit_wanted_pages(
+        &self,
+        wanted: &WantedRows,
+        mut visit: impl FnMut(&PageEntry),
+    ) {
+        match wanted {
+            WantedRows::Range(range) => {
+                if range.start >= range.end || self.pages.is_empty() {
+                    return;
+                }
+                let from = self.pages.partition_point(|p| p.rows().end <= range.start);
+                let to = self.pages[from..].partition_point(|p| p.row < range.end) + from;
+                for page in &self.pages[from..to] {
+                    visit(page);
+                }
+            }
+            WantedRows::List { first, offsets } => {
+                if offsets.is_empty() || self.pages.is_empty() {
+                    return;
+                }
+                let pages = self.pages.as_slice();
+                let mut p = 0usize;
+                let mut i = 0usize;
+                while i < offsets.len() && p < pages.len() {
+                    let target = first.saturating_add(offsets[i] as usize);
+                    if pages[p].rows().end <= target {
+                        // Gallop forward from `p`, then binary search the bracket.
+                        let mut step = 1usize;
+                        let mut lo = p;
+                        while lo + step < pages.len() && pages[lo + step].rows().end <= target {
+                            lo += step;
+                            step <<= 1;
+                        }
+                        let hi = (lo + step).min(pages.len());
+                        p = lo + pages[lo..hi].partition_point(|pg| pg.rows().end <= target);
+                        if p >= pages.len() {
+                            break;
+                        }
+                    }
+                    let page = &pages[p];
+                    let page_end = page.rows().end;
+                    if target >= page.row {
+                        visit(page);
+                        // Gallop `i` past all offsets covered by this page.
+                        let mut step = 1usize;
+                        let mut lo = i;
+                        while lo + step < offsets.len()
+                            && first.saturating_add(offsets[lo + step] as usize) < page_end
+                        {
+                            lo += step;
+                            step <<= 1;
+                        }
+                        let hi = (lo + step).min(offsets.len());
+                        i = lo
+                            + offsets[lo..hi]
+                                .partition_point(|&r| first.saturating_add(r as usize) < page_end);
+                        p += 1;
+                    } else {
+                        // `target < page.row` (defensive guard against gaps).
+                        i += 1;
+                    }
+                }
+            }
+            WantedRows::Bits { first, words } => {
+                if words.is_empty() || self.pages.is_empty() {
+                    return;
+                }
+                let Some(first_word) = words.iter().position(|&w| w != 0) else {
+                    return;
+                };
+                let start_row = first
+                    .saturating_add(64usize.saturating_mul(first_word))
+                    .saturating_add(words[first_word].trailing_zeros() as usize);
+                let end_row = wanted.end();
+                if start_row >= end_row {
+                    return;
+                }
+                let from = self.pages.partition_point(|p| p.rows().end <= start_row);
+                let to = self.pages[from..].partition_point(|p| p.row < end_row) + from;
+                for page in &self.pages[from..to] {
+                    if wanted.has_any(page.rows()) {
+                        visit(page);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The bytes that the values of the pages with rows `wanted` take in `data_vec`, see
+    /// `PageEntry::value_bytes`.
+    pub(crate) fn value_bytes(&self, wanted: &WantedRows, tag: ColumnTypeTag) -> usize {
+        let mut bytes = 0usize;
+        if tag.fixed_size().is_none() {
+            self.visit_wanted_pages(wanted, |page| {
+                bytes = bytes.saturating_add(page.value_bytes(tag));
+            });
+        }
+        bytes
+    }
+
+    /// Adds to `missing` the bytes of the chunk that a decode of the rows `wanted` needs next and
+    /// that are not there: those of the pages that hold such rows, of the dictionary, and of the
+    /// headers that tell where the pages are. The decode has all it needs once nothing is missing.
+    /// Pages that hold no such row are left out, unless they take no more than `gap_bytes`.
+    pub(crate) fn list_missing(
+        &self,
+        chunk: &ColumnChunk,
+        wanted: &WantedRows,
+        gap_bytes: usize,
+        missing: &mut Vec<ByteRange>,
+    ) {
+        let end_row = wanted.end();
+        let next_row = self.next.row;
+        // the pages past the directory most likely index the last dictionary too
+        let mut needs_last_dictionary = false;
+        if !self.is_complete(chunk) && next_row < end_row {
+            let rest = chunk.bytes.len().saturating_sub(self.next.offset);
+            let bytes = if chunk.descriptor.max_rep_level > 0 {
+                // a header may not tell how many rows the values of its page make
+                rest
+            } else {
+                let rows = (chunk.num_values - self.next.seen_values) as u128;
+                let bytes_of = |count: usize| (rest as u128 * count as u128 / rows) as usize;
+                if bytes_of(wanted.longest_gap(next_row)) <= gap_bytes {
+                    bytes_of(end_row - next_row)
+                } else {
+                    0
+                }
+            };
+            self.list_missing_pages(chunk, end_row, bytes, gap_bytes, missing);
+            needs_last_dictionary = true;
+        }
+        let mut dicts = self.dicts.iter();
+        let mut dicts_passed = 0;
+        self.visit_wanted_pages(wanted, |page| {
+            if page.is_dictionary && page.dicts > dicts_passed {
+                if let Some(dict) = dicts.nth(page.dicts - dicts_passed - 1) {
+                    dict.list_missing(chunk, missing);
+                }
+                dicts_passed = page.dicts;
+            }
+            if page.shared.is_none() {
+                chunk.bytes.list_unread(page.range.clone(), missing);
+            }
+        });
+        if let Some(dict) = dicts.last().filter(|_| needs_last_dictionary) {
+            dict.list_missing(chunk, missing);
+        }
+    }
+
+    /// Reads the directory on, as far as the headers of the pages are there. A page whose header
+    /// does not count its rows has to be there itself and decompresses into `buffer`.
+    fn read_directory(
+        &mut self,
+        chunk: &ColumnChunk,
+        column_type: ColumnType,
+        buffer: &mut Vec<u8>,
+        decompressed_pages: &mut u64,
+    ) -> ParquetResult<()> {
+        while !self.is_complete(chunk) {
+            let offset = self.next.offset;
+            let Some((page, body)) = chunk.read_header_at(offset)? else {
+                break;
+            };
+            let range = offset..body.end;
+            match page {
+                SlicedPage::Dict(page) => self.dicts.push(Dictionary {
+                    range: range.clone(),
+                    body: body.start,
+                    num_values: page.num_values,
+                    is_sorted: page.is_sorted,
+                    bytes: if page.compression == Compression::Uncompressed {
+                        0
+                    } else {
+                        page.uncompressed_size
+                    },
+                    shared: None,
+                    dict_aux: None,
+                    is_header_parsed: true,
+                })?,
+                SlicedPage::Data(page) => {
+                    let rows = match sliced_page_row_count(&page, column_type) {
+                        Some(rows) => rows,
+                        None if !chunk.bytes.is_ready(range.clone()) => break,
+                        None => {
+                            *decompressed_pages +=
+                                u64::from(sliced_data_requires_decompression(&page));
+                            page_row_count(&decompress_sliced_data(&page, buffer)?, column_type)?
+                        }
+                    };
+                    let row = self.next.row;
+                    self.next.row = row.checked_add(rows).ok_or_else(|| {
+                        fmt_err!(
+                            InvalidLayout,
+                            "row count overflow: {row} + page rows {rows}"
+                        )
+                    })?;
+                    self.next.seen_values += page.num_values() as i64;
+                    let mut entry = PageEntry {
+                        range: range.clone(),
+                        row,
+                        rows,
+                        header: None,
+                        is_referenced: false,
+                        is_dictionary: false,
+                        dicts: self.dicts.len(),
+                        shared: None,
+                        position: Cell::default(),
+                    };
+                    let is_varchar_slice = column_type.tag() == ColumnTypeTag::VarcharSlice;
+                    entry.keep_header(page, body.start, is_varchar_slice);
+                    self.pages.push(entry)?;
+                }
+            }
+            self.next.offset = range.end;
+        }
+        Ok(())
+    }
+
+    /// An error unless the directory has the pages of the rows before `end_row`.
+    pub(crate) fn require_rows(&self, chunk: &ColumnChunk, end_row: usize) -> ParquetResult<()> {
+        if self.is_complete(chunk) || self.next.row >= end_row {
+            return Ok(());
+        }
+        Err(fmt_err!(
+            InvalidLayout,
+            "the headers of the pages of rows {}..{end_row} were not read",
+            self.next.row
+        ))
+    }
+
+    /// The rows of the chunk.
+    pub(crate) fn rows(&self, chunk: &ColumnChunk) -> usize {
+        if self.is_complete(chunk) {
+            self.next.row
+        } else {
+            // a directory with pages to come is that of a flat chunk, whose values are its rows
+            chunk.num_values as usize
+        }
+    }
+
+    /// The bytes of the decompressed pages that a decode of rows `[first_row, end_row)` through
+    /// the progress holds: the dictionaries, the pages of those rows that the decoded values point
+    /// into, and the largest of their other pages, which the decode keeps while its rows continue
+    /// past the window.
+    pub(crate) fn window_bytes(
+        &mut self,
+        chunk: &ColumnChunk,
+        column_type: ColumnType,
+        first_row: usize,
+        end_row: usize,
+        buffer: &mut Vec<u8>,
+        decompressed_pages: &mut u64,
+    ) -> ParquetResult<usize> {
+        if self.has_offset_index {
+            let from = self.pages.partition_point(|p| p.rows().end <= first_row);
+            let to = self.pages[from..].partition_point(|p| p.row < end_row) + from;
+            let _ =
+                self.ensure_page_headers(chunk, column_type, from..to, buffer, decompressed_pages)?;
+            let needs_dict = self.pages[from.min(self.pages.len())..to.min(self.pages.len())]
+                .iter()
+                .any(|p| p.is_dictionary);
+            if needs_dict {
+                let _ = self.ensure_dict_header(chunk, column_type, buffer, decompressed_pages)?;
+            }
+        }
+        let from = self.pages.partition_point(|p| p.rows().end <= first_row);
+        let pages = &self.pages[from..];
+        let (referenced, other) = pages[..pages.partition_point(|p| p.row < end_row)]
+            .iter()
+            .fold((0usize, 0usize), |(referenced, other), page| {
+                let sz = page.decompressed_bytes();
+                if page.is_referenced {
+                    (referenced.saturating_add(sz), other)
+                } else {
+                    (referenced, other.max(sz))
+                }
+            });
+        let dict = self.dicts.iter().fold(0usize, |bytes, dict| {
+            bytes.saturating_add(if dict.is_header_parsed {
+                dict.bytes
+            } else {
+                dict.range.len()
+            })
+        });
+        Ok(dict.saturating_add(referenced).saturating_add(other))
+    }
+}
+
+/// The rows of a row group that a decode wants.
+pub(crate) enum WantedRows<'a> {
+    Range(Range<usize>),
+    /// The rows at these ascending offsets from `first`.
+    List {
+        first: usize,
+        offsets: &'a [i64],
+    },
+    /// The rows whose bits are set, the first of which is that of row `first`.
+    Bits {
+        first: usize,
+        words: &'a [u64],
+    },
+}
+
+impl WantedRows<'_> {
+    /// The row past the last one.
+    pub(crate) fn end(&self) -> usize {
+        match self {
+            WantedRows::Range(rows) => rows.end,
+            WantedRows::List { first, offsets } => offsets.last().map_or(0, |&last| {
+                first.saturating_add(last as usize).saturating_add(1)
+            }),
+            WantedRows::Bits { first, words } => {
+                let last = words.iter().rposition(|&word| word != 0);
+                last.map_or(0, |at| {
+                    first
+                        .saturating_add(64usize.saturating_mul(at))
+                        .saturating_add(64 - words[at].leading_zeros() as usize)
+                })
+            }
+        }
+    }
+
+    /// Whether any of `rows` is wanted.
+    pub(crate) fn has_any(&self, rows: Range<usize>) -> bool {
+        match self {
+            WantedRows::Range(wanted) => wanted.start < rows.end && rows.start < wanted.end,
+            WantedRows::List { first, offsets } => {
+                let at =
+                    offsets.partition_point(|&row| first.saturating_add(row as usize) < rows.start);
+                offsets
+                    .get(at)
+                    .is_some_and(|&row| first.saturating_add(row as usize) < rows.end)
+            }
+            WantedRows::Bits { first, words } => {
+                let end = rows
+                    .end
+                    .min(first.saturating_add(64usize.saturating_mul(words.len())));
+                (rows.start.max(*first)..end).step_by(64).any(|row| {
+                    let taken = u64::MAX >> (64 - (end - row).min(64));
+                    word_at(words, row - first) & taken != 0
+                })
+            }
+        }
+    }
+
+    /// The most neighbouring rows from `from` on, and before the last wanted row, of which none is
+    /// wanted. Those between two bits of one word do not count.
+    fn longest_gap(&self, from: usize) -> usize {
+        match self {
+            WantedRows::Range(rows) => rows.start.saturating_sub(from),
+            WantedRows::List { first, offsets } => {
+                let rest = &offsets
+                    [offsets.partition_point(|&row| first.saturating_add(row as usize) < from)..];
+                let lead = rest
+                    .first()
+                    .map_or(0, |&row| first.saturating_add(row as usize) - from);
+                let pairs = rest.iter().zip(rest.iter().skip(1));
+                let gap = pairs
+                    .map(|(&row, &next)| next.saturating_sub(row).saturating_sub(1).max(0) as usize)
+                    .max()
+                    .unwrap_or(0);
+                lead.max(gap)
+            }
+            WantedRows::Bits { first, words } => {
+                let mut end = from;
+                let mut gap = 0;
+                for (at, &word) in words.iter().enumerate().filter(|(_, &word)| word != 0) {
+                    let row = first.saturating_add(64usize.saturating_mul(at));
+                    gap = gap.max(
+                        row.saturating_add(word.trailing_zeros() as usize)
+                            .saturating_sub(end),
+                    );
+                    end = end.max(row.saturating_add(64 - word.leading_zeros() as usize));
+                }
+                gap
+            }
+        }
+    }
+}
+
+/// Cached `LAYOUT_DICT` aux table for a row group's dictionary page, shared across all
+/// decoded windows of that row group so every window keeps the same `dict_id`.
+pub(crate) struct CachedDictAux {
+    pub(crate) page: Arc<SharedPage>,
+    pub(crate) dict_id: u64,
+    pub(crate) dict_len: u32,
+    pub(crate) ascii: bool,
+    source_ptr: usize,
+    source_len: usize,
+}
+
+/// A dictionary page of a chunk, whose entries the pages up to the next one index.
+pub(crate) struct Dictionary {
+    /// The bytes of the page in the chunk, with its header.
+    range: Range<usize>,
+    /// Where the bytes past its header begin in the chunk.
+    body: usize,
     pub(crate) num_values: usize,
-    pub(crate) is_sorted: bool,
+    is_sorted: bool,
+    /// The bytes that it takes decompressed; 0 when a decode reads it where it lies in the chunk.
+    bytes: usize,
+    /// The page once a decode decompressed it.
+    pub(crate) shared: Option<Arc<SharedPage>>,
+    /// Cached `LAYOUT_DICT` aux table + stable `dict_id` across windows of this row group.
+    pub(crate) dict_aux: Option<CachedDictAux>,
+    /// Whether `body`, `num_values`, `is_sorted`, `bytes`, and exact `range` were parsed from its
+    /// header.
+    pub(crate) is_header_parsed: bool,
 }
 
-pub(crate) struct KeptPage {
-    pub(crate) bytes: KeptBytes,
-    /// Whether the decoded values point into the page bytes, which each window then holds:
-    /// VarcharSlice values of a plain or delta-length page.
-    pub(crate) is_referenced: bool,
+impl Dictionary {
+    /// Adds the bytes of the page to `missing` that are not there, unless a decode has done with
+    /// them. Returns whether there are any.
+    pub(crate) fn list_missing(&self, chunk: &ColumnChunk, missing: &mut Vec<ByteRange>) -> bool {
+        let is_missing = self.shared.is_none() && !chunk.bytes.is_ready(self.range.clone());
+        if is_missing {
+            chunk.bytes.list_unread(self.range.clone(), missing);
+        }
+        is_missing
+    }
+
+    /// Decompresses the page, which has to be there, unless it lies in the chunk as it is or a
+    /// decode has decompressed it.
+    pub(crate) fn decompress(
+        &mut self,
+        chunk: &ColumnChunk,
+        allocator: &QdbAllocator,
+        decompressed_pages: &mut u64,
+    ) -> ParquetResult<()> {
+        self.decompress_for_dict_codes(chunk, allocator, decompressed_pages, true)
+    }
+
+    /// Ensures the dictionary page bytes live in an owned [`SharedPage`] whenever compressed, or
+    /// when uncompressed and borrowing directly from `chunk.bytes` is disallowed.
+    pub(crate) fn decompress_for_dict_codes(
+        &mut self,
+        chunk: &ColumnChunk,
+        allocator: &QdbAllocator,
+        decompressed_pages: &mut u64,
+        allow_borrowed_dict: bool,
+    ) -> ParquetResult<()> {
+        if self.shared.is_some() {
+            return Ok(());
+        }
+        let stored = self.stored(chunk)?;
+        if chunk.compression != Compression::Uncompressed {
+            *decompressed_pages += 1;
+            let size = self.bytes;
+            self.shared = Some(SharedPage::fill(size, allocator, |buf| {
+                decompress_page(chunk.compression, &[], stored, size, buf)
+            })?);
+        } else if !allow_borrowed_dict {
+            self.shared = Some(SharedPage::fill(stored.len(), allocator, |buf| {
+                copy_page(stored, buf)
+            })?);
+        }
+        Ok(())
+    }
+
+    /// The page of the entries, once decompressed.
+    pub(crate) fn page<'a>(&'a self, chunk: &ColumnChunk<'a>) -> ParquetResult<DictPage<'a>> {
+        Ok(DictPage {
+            buffer: match self.shared.as_ref() {
+                Some(shared) => shared.bytes(),
+                None => self.stored(chunk)?,
+            },
+            num_values: self.num_values,
+            is_sorted: self.is_sorted,
+        })
+    }
+
+    /// Returns the cached `LAYOUT_DICT` aux table and monotonic `dict_id` for this row group's
+    /// dictionary, building and caching it once per row group so all decode windows share the
+    /// exact same `dict_id` and aux allocation.
+    pub(crate) fn get_or_build_dict_aux(
+        &mut self,
+        chunk: &ColumnChunk<'_>,
+        ascii: bool,
+        allocator: &QdbAllocator,
+    ) -> ParquetResult<(Arc<SharedPage>, u64, u32)> {
+        let dict_page = self.page(chunk)?;
+        let source_ptr = dict_page.buffer.as_ptr() as usize;
+        let source_len = dict_page.buffer.len();
+        if let Some(cached) = self.dict_aux.as_ref() {
+            if cached.ascii == ascii
+                && cached.source_ptr == source_ptr
+                && cached.source_len == source_len
+            {
+                return Ok((cached.page.clone(), cached.dict_id, cached.dict_len));
+            }
+        }
+        let (page, dict_len) = SharedPage::new_dict_aux(&dict_page, ascii, allocator)?;
+        let dict_id = crate::parquet_read::decoders::next_dict_id();
+        self.dict_aux = Some(CachedDictAux {
+            page: page.clone(),
+            dict_id,
+            dict_len,
+            ascii,
+            source_ptr,
+            source_len,
+        });
+        Ok((page, dict_id, dict_len))
+    }
+
+    /// The entries as the chunk stores them, which have to be there.
+    fn stored<'a>(&self, chunk: &ColumnChunk<'a>) -> ParquetResult<&'a [u8]> {
+        if !self.is_header_parsed {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "the header of a dictionary page was not read"
+            ));
+        }
+        chunk.bytes.slice(self.body..self.range.end)
+    }
+}
+
+/// What the header of a data page tells a decode, but for its least and greatest values.
+pub(crate) struct ParsedHeader {
+    header: DataPageHeader,
+    /// Where the bytes of the page past its header begin in the chunk.
+    body: usize,
+    uncompressed_size: usize,
+    /// Whether a decode has to decompress the page, or reads it where it lies in the chunk.
+    is_compressed: bool,
+}
+
+/// Where a data page of a chunk is and the rows it holds.
+pub(crate) struct PageEntry {
+    /// The bytes of the page in the chunk, with its header.
+    pub(crate) range: Range<usize>,
     pub(crate) row: usize,
+    pub(crate) rows: usize,
+    /// What its header tells, once it was parsed, and `is_referenced` and `is_dictionary` with it.
+    pub(crate) header: Option<ParsedHeader>,
+    /// Whether the decoded values point into the page: VarcharSlice values of a plain or
+    /// delta-length page.
+    pub(crate) is_referenced: bool,
+    /// Whether the page holds indexes into a dictionary: the last one before it in the chunk.
+    pub(crate) is_dictionary: bool,
+    /// How many dictionary pages of the chunk precede the page.
+    pub(crate) dicts: usize,
+    /// The page while it stays decompressed for a decode to come.
+    pub(crate) shared: Option<Arc<SharedPage>>,
+    /// Where the last window that decoded rows of the page stopped in it.
+    position: Cell<PagePosition>,
 }
 
-/// Decompressed page bytes that a decode progress and the buffers of the windows whose
-/// VarcharSlice values point into them share; the query is charged their capacity until the
-/// last of them lets go.
+impl PageEntry {
+    /// Keeps what the header of the page tells for all windows to come. `page` is that of this
+    /// entry, whose bytes past the header begin at `body` in the chunk.
+    fn keep_header(&mut self, page: SlicedDataPage, body: usize, is_varchar_slice: bool) {
+        self.is_referenced = is_varchar_slice && varchar_slices_point_into(&page);
+        self.is_dictionary = matches!(
+            page.encoding(),
+            Encoding::RleDictionary | Encoding::PlainDictionary
+        );
+        let is_compressed = sliced_data_requires_decompression(&page);
+        let mut header = page.header;
+        let statistics = match &mut header {
+            DataPageHeader::V1(header) => &mut header.statistics,
+            DataPageHeader::V2(header) => &mut header.statistics,
+        };
+        if let Some(statistics) = statistics {
+            (statistics.min, statistics.max) = (None, None);
+            (statistics.min_value, statistics.max_value) = (None, None);
+        }
+        self.header = Some(ParsedHeader {
+            header,
+            body,
+            uncompressed_size: page.uncompressed_size,
+            is_compressed,
+        });
+    }
+
+    fn header(&self) -> ParquetResult<&ParsedHeader> {
+        self.header.as_ref().ok_or_else(|| {
+            fmt_err!(
+                InvalidLayout,
+                "the header of the page of rows {}..{} was not read",
+                self.row,
+                self.row + self.rows
+            )
+        })
+    }
+
+    /// Whether the chunk stores the page compressed.
+    pub(crate) fn is_compressed(&self) -> bool {
+        self.header.as_ref().is_some_and(|h| h.is_compressed)
+    }
+
+    /// The bytes that the page takes decompressed, 0 when a decode reads it where it lies in the
+    /// chunk; as many as it takes in the chunk as long as its header is not parsed.
+    fn decompressed_bytes(&self) -> usize {
+        match &self.header {
+            Some(header) if header.is_compressed => header.uncompressed_size,
+            Some(_) => 0,
+            None => self.range.len(),
+        }
+    }
+
+    /// The page as the chunk stores it, which has to be there.
+    pub(crate) fn stored<'a>(
+        &'a self,
+        chunk: &'a ColumnChunk<'_>,
+    ) -> ParquetResult<StoredPage<'a>> {
+        let header = self.header()?;
+        Ok(StoredPage {
+            page: DataPage {
+                header: &header.header,
+                descriptor: &chunk.descriptor,
+                buffer: chunk.bytes.slice(header.body..self.range.end)?,
+                position: Some(&self.position),
+            },
+            compression: chunk.compression,
+            uncompressed_size: header.uncompressed_size,
+        })
+    }
+
+    /// The page whose bytes are `buffer`.
+    pub(crate) fn with_bytes<'a>(
+        &'a self,
+        chunk: &'a ColumnChunk<'_>,
+        buffer: &'a [u8],
+    ) -> ParquetResult<DataPage<'a>> {
+        Ok(DataPage {
+            header: &self.header()?.header,
+            descriptor: &chunk.descriptor,
+            buffer,
+            position: Some(&self.position),
+        })
+    }
+
+    pub(crate) fn rows(&self) -> Range<usize> {
+        self.row..self.row + self.rows
+    }
+
+    /// The bytes that the values of the page take in the `data_vec` of a decode to `tag`, see
+    /// `page_value_bytes`.
+    pub(crate) fn value_bytes(&self, tag: ColumnTypeTag) -> usize {
+        let stored = self.range.len();
+        page_value_bytes(
+            tag,
+            self.is_dictionary,
+            self.is_referenced,
+            self.decompressed_bytes().max(stored),
+            stored,
+        )
+    }
+
+    /// Whether the page holds indexes into the first dictionary of the chunk.
+    pub(crate) fn indexes_first_dictionary(&self) -> bool {
+        self.is_dictionary && self.dicts == 1
+    }
+
+    /// The page decompressed: as it stays so, or else into `buffer`.
+    pub(crate) fn data<'a>(
+        &'a self,
+        chunk: &'a ColumnChunk<'_>,
+        buffer: &'a mut Vec<u8>,
+    ) -> ParquetResult<DataPage<'a>> {
+        match self.shared.as_ref() {
+            Some(shared) => self.with_bytes(chunk, shared.bytes()),
+            None => decompress_stored(&self.stored(chunk)?, buffer),
+        }
+    }
+
+    /// Decompresses the page, to stay so until a decode lets go of it.
+    pub(crate) fn share(
+        &mut self,
+        chunk: &ColumnChunk<'_>,
+        allocator: &QdbAllocator,
+    ) -> ParquetResult<()> {
+        let page = self.stored(chunk)?;
+        let shared = SharedPage::fill(page.uncompressed_size, allocator, |buf| {
+            decompress_stored_into(&page, buf)
+        })?;
+        self.shared = Some(shared);
+        Ok(())
+    }
+}
+
+enum SharedPayload {
+    Bytes(Vec<u8>),
+    DictAux(Vec<[u64; 2]>),
+}
+
+/// Decompressed page bytes or cached `LAYOUT_DICT` aux entries that a decode progress and the
+/// buffers of the windows whose values point into them share; the query is charged their capacity
+/// until the last of them lets go.
 pub struct SharedPage {
     allocator: QdbAllocator,
-    bytes: Vec<u8>,
+    payload: SharedPayload,
 }
 
 impl SharedPage {
@@ -277,26 +1532,93 @@ impl SharedPage {
         // the reservation covers the capacity the fill ends with
         let capacity = bytes.capacity();
         if let Err(error) = filled {
+            drop(bytes);
             allocator.credit_tracked(size);
             return Err(error);
         }
         if capacity > size {
             if let Err(error) = allocator.charge_tracked(capacity - size) {
+                drop(bytes);
                 allocator.credit_tracked(size);
                 return Err(error.into());
             }
         } else {
             allocator.credit_tracked(size - capacity);
         }
-        Ok(Arc::new(SharedPage { allocator: allocator.clone(), bytes }))
+        Ok(Arc::new(SharedPage {
+            allocator: allocator.clone(),
+            payload: SharedPayload::Bytes(bytes),
+        }))
+    }
+
+    /// Reserves space for `dict_page.num_values` 16-byte `VarcharSlice` dictionary aux entries
+    /// against `allocator` and builds them in an 8-byte-aligned [`SharedPage`].
+    pub(crate) fn new_dict_aux(
+        dict_page: &DictPage<'_>,
+        ascii: bool,
+        allocator: &QdbAllocator,
+    ) -> ParquetResult<(Arc<SharedPage>, u32)> {
+        let count = dict_page.num_values;
+        if !crate::parquet_read::decoders::is_eligible_dict_len(count) {
+            return Err(fmt_err!(
+                Layout,
+                "dictionary length {} is outside LAYOUT_DICT bounds",
+                count
+            ));
+        }
+        let est_bytes = count
+            .checked_mul(std::mem::size_of::<[u64; 2]>())
+            .ok_or_else(|| {
+                fmt_err!(Layout, "dictionary aux size overflow for {} entries", count)
+            })?;
+        allocator.charge_tracked(est_bytes)?;
+        let mut entries: Vec<[u64; 2]> = Vec::new();
+        let built =
+            crate::parquet_read::decoders::build_dict_aux_entries(dict_page, ascii, &mut entries);
+        let cap_bytes = entries.capacity() * std::mem::size_of::<[u64; 2]>();
+        match built {
+            Err(error) => {
+                drop(entries);
+                allocator.credit_tracked(est_bytes);
+                Err(error)
+            }
+            Ok(dict_len) => {
+                if cap_bytes > est_bytes {
+                    if let Err(error) = allocator.charge_tracked(cap_bytes - est_bytes) {
+                        drop(entries);
+                        allocator.credit_tracked(est_bytes);
+                        return Err(error.into());
+                    }
+                } else {
+                    allocator.credit_tracked(est_bytes - cap_bytes);
+                }
+                Ok((
+                    Arc::new(SharedPage {
+                        allocator: allocator.clone(),
+                        payload: SharedPayload::DictAux(entries),
+                    }),
+                    dict_len,
+                ))
+            }
+        }
     }
 
     pub(crate) fn bytes(&self) -> &[u8] {
-        &self.bytes
+        match &self.payload {
+            SharedPayload::Bytes(bytes) => bytes,
+            SharedPayload::DictAux(entries) => {
+                let len = entries.len() * std::mem::size_of::<[u64; 2]>();
+                // SAFETY: `[u64; 2]` has no padding and is valid for byte reads of `len` bytes.
+                unsafe { std::slice::from_raw_parts(entries.as_ptr().cast::<u8>(), len) }
+            }
+        }
     }
 
     pub(crate) fn capacity(&self) -> usize {
-        self.bytes.capacity()
+        match &self.payload {
+            SharedPayload::Bytes(bytes) => bytes.capacity(),
+            SharedPayload::DictAux(entries) => entries.capacity() * std::mem::size_of::<[u64; 2]>(),
+        }
     }
 }
 
@@ -308,7 +1630,7 @@ unsafe impl Sync for SharedPage {}
 
 impl Drop for SharedPage {
     fn drop(&mut self) {
-        self.allocator.credit_tracked(self.bytes.capacity());
+        self.allocator.credit_tracked(self.capacity());
     }
 }
 
@@ -323,19 +1645,11 @@ pub struct WindowPages {
     /// values take for each decoded row, whatever the sizes of the pages and however many windows
     /// share them.
     row_bytes: usize,
-    /// The capacity of the pages the chunk's decode decompressed, which the retained capacity of
-    /// the buffers counts: a page that later windows also hold counts once, in the window that
-    /// decompressed it.
-    created_capacity: usize,
 }
 
 impl WindowPages {
-    /// Holds `page`; `is_created` when this decode decompressed it, so that the buffers count its
-    /// capacity.
-    pub(crate) fn share(&mut self, page: &Arc<SharedPage>, is_created: bool) {
-        if is_created {
-            self.created_capacity += page.capacity();
-        }
+    /// Holds `page`.
+    pub(crate) fn share(&mut self, page: &Arc<SharedPage>) {
         self.pages.push(page.clone());
     }
 
@@ -351,18 +1665,12 @@ impl WindowPages {
     pub(crate) fn release(&mut self) {
         self.pages.clear();
         self.row_bytes = 0;
-        self.created_capacity = 0;
     }
 
     pub(crate) fn row_bytes(&self) -> usize {
         self.row_bytes
     }
 
-    pub(crate) fn created_capacity(&self) -> usize {
-        self.created_capacity
-    }
-
-    #[cfg(test)]
     pub(crate) fn pages(&self) -> &[Arc<SharedPage>] {
         &self.pages
     }
@@ -375,39 +1683,44 @@ pub struct WindowDecode<'a> {
     pub pages: &'a mut WindowPages,
 }
 
-pub(crate) fn chunk_bytes(chunk: &[u8], bytes: &[u8]) -> Option<(usize, usize)> {
-    let start = chunk.as_ptr() as usize;
-    let addr = bytes.as_ptr() as usize;
-    if addr >= start && addr + bytes.len() <= start + chunk.len() {
-        Some((addr - start, bytes.len()))
-    } else {
-        None
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{DecodeProgress, SharedPage, WindowPages};
+    use super::{DecodeProgress, SharedPage, WantedRows, WindowDecode, WindowPages, HEADER_BYTES};
     use crate::allocator::TestAllocatorState;
     use crate::parquet::error::ParquetResult;
     use crate::parquet::qdb_metadata::{QdbMeta, QdbMetaCol, QDB_META_KEY};
     use crate::parquet::tests::ColumnTypeTagExt;
     use crate::parquet_metadata::convert::{convert_from_parquet, NoBloomFilterSource};
     use crate::parquet_metadata::ParquetMetaReader;
-    use crate::parquet_read::parquet_meta_decode::{
-        decode_row_group, decode_row_group_filtered, window_page_bytes, ColumnChunkSource,
+    use crate::parquet_read::column_chunk::tests::ReadFile;
+    use crate::parquet_read::column_chunk::{ChunkBytes, ColumnChunk};
+    use crate::parquet_read::decode_column::{
+        decode_column_chunk_filtered_with_options, decode_column_chunk_with_options,
+        reconstruct_descriptor, DecodeColumnOptions,
     };
-    use crate::parquet_read::{DecodeContext, ParquetDecoder, RowGroupBuffers};
+    use crate::parquet_read::page_index::parse_and_validate_offset_index;
+    use crate::parquet_read::page_index::tests::serialize_offset_index;
+    use crate::parquet_read::parquet_meta_decode::{
+        decode_row_group, decode_row_group_filtered, list_missing, window_page_bytes,
+        ColumnChunkSource,
+    };
+    use crate::parquet_read::row_groups::ParquetColumnIndex;
+    use crate::parquet_read::{ColumnChunkBuffers, DecodeContext, ParquetDecoder, RowGroupBuffers};
     use parquet::basic::{Compression, Encoding, Repetition, Type as PhysicalType};
     use parquet::column::page::Page;
     use parquet::data_type::{ByteArray, ByteArrayType, Int64Type};
-    use parquet::file::properties::{WriterProperties, WriterVersion};
+    use parquet::file::properties::{WriterProperties, WriterPropertiesBuilder, WriterVersion};
     use parquet::file::reader::{FileReader, SerializedFileReader};
+    use parquet::file::serialized_reader::ReadOptionsBuilder;
     use parquet::file::writer::SerializedFileWriter;
     use parquet::format::KeyValue;
     use parquet::schema::types::Type;
+    use parquet2::compression::Compression::Uncompressed;
+    use parquet2::page::DataPageHeader;
     use parquet2::read::read_metadata_with_size;
-    use qdb_core::col_type::ColumnTypeTag;
+    use parquet2::schema::Repetition::Required;
+    use parquet_format_safe::PageLocation;
+    use qdb_core::col_type::{ColumnType, ColumnTypeTag};
     use std::io::Cursor;
     use std::sync::Arc;
 
@@ -422,6 +1735,32 @@ mod tests {
         parquet_meta: Vec<u8>,
         parquet_meta_size: u64,
         is_repeated: bool,
+        rows: usize,
+    }
+
+    /// The columns of a file as the decodes read them.
+    fn columns() -> [(ParquetColumnIndex, ColumnType); 2] {
+        [
+            (0, ColumnTypeTag::Long.into_type()),
+            (1, ColumnTypeTag::VarcharSlice.into_type()),
+        ]
+    }
+
+    /// The memory that the buffers of some windows hold: a page that several share counts once.
+    fn held_by(decoded: &[RowGroupBuffers]) -> usize {
+        let mut pages: Vec<*const SharedPage> = vec![];
+        let mut bytes = 0;
+        for buffers in decoded {
+            bytes += buffers.retained_capacity(true);
+            for page in buffers.pages() {
+                if pages.contains(&(page as *const _)) {
+                    bytes -= page.capacity();
+                } else {
+                    pages.push(page);
+                }
+            }
+        }
+        bytes
     }
 
     impl File {
@@ -447,6 +1786,21 @@ mod tests {
             varchar_encoding: Option<Encoding>,
             is_repeated: bool,
             page_rows: usize,
+        ) -> File {
+            let props = WriterProperties::builder()
+                .set_writer_version(version)
+                .set_compression(compression)
+                .set_data_page_row_count_limit(page_rows)
+                .set_write_batch_size(page_rows);
+            File::write_rows(ROWS, props, varchar_encoding, is_repeated)
+        }
+
+        /// A file like [`File::write`] of `rows` rows with the properties `props`.
+        fn write_rows(
+            rows: usize,
+            props: WriterPropertiesBuilder,
+            varchar_encoding: Option<Encoding>,
+            is_repeated: bool,
         ) -> File {
             let mut qdb_meta = QdbMeta::new(2);
             for tag in [ColumnTypeTag::Long, ColumnTypeTag::Varchar] {
@@ -479,11 +1833,7 @@ mod tests {
                     .build()
                     .unwrap(),
             );
-            let mut props = WriterProperties::builder()
-                .set_writer_version(version)
-                .set_compression(compression)
-                .set_data_page_row_count_limit(page_rows)
-                .set_write_batch_size(page_rows)
+            let mut props = props
                 .set_dictionary_enabled(varchar_encoding.is_none())
                 .set_key_value_metadata(Some(vec![KeyValue::new(
                     QDB_META_KEY.to_string(),
@@ -496,19 +1846,19 @@ mod tests {
             let mut writer =
                 SerializedFileWriter::new(&mut cursor, schema, Arc::new(props.build())).unwrap();
             let mut rg = writer.next_row_group().unwrap();
-            let longs: Vec<i64> = (0..ROWS).filter(|r| r % 7 != 0).map(|r| r as i64).collect();
-            let long_defs: Vec<i16> = (0..ROWS).map(|r| i16::from(r % 7 != 0)).collect();
+            let longs: Vec<i64> = (0..rows).filter(|r| r % 7 != 0).map(|r| r as i64).collect();
+            let long_defs: Vec<i16> = (0..rows).map(|r| i16::from(r % 7 != 0)).collect();
             let mut column = rg.next_column().unwrap().unwrap();
             column
                 .typed::<Int64Type>()
                 .write_batch(&longs, Some(&long_defs), None)
                 .unwrap();
             column.close().unwrap();
-            let varchars: Vec<ByteArray> = (0..ROWS)
+            let varchars: Vec<ByteArray> = (0..rows)
                 .filter(|r| r % 5 != 0)
                 .map(|r| ByteArray::from(varchar(r, is_repeated).as_str()))
                 .collect();
-            let varchar_defs: Vec<i16> = (0..ROWS).map(|r| i16::from(r % 5 != 0)).collect();
+            let varchar_defs: Vec<i16> = (0..rows).map(|r| i16::from(r % 5 != 0)).collect();
             let mut column = rg.next_column().unwrap().unwrap();
             column
                 .typed::<ByteArrayType>()
@@ -528,6 +1878,7 @@ mod tests {
                 parquet_meta,
                 parquet_meta_size,
                 is_repeated,
+                rows,
             }
         }
 
@@ -553,10 +1904,7 @@ mod tests {
         ) -> ParquetResult<Vec<RowGroupBuffers>> {
             let reader =
                 ParquetMetaReader::from_file_size(&self.parquet_meta, self.parquet_meta_size)?;
-            let columns = [
-                (0, ColumnTypeTag::Long.into_type()),
-                (1, ColumnTypeTag::VarcharSlice.into_type()),
-            ];
+            let columns = columns();
             let progress_ptr = progress.map_or(std::ptr::null_mut(), |p| p as *mut DecodeProgress);
             let mut decoded = Vec::new();
             for &(lo, hi) in windows {
@@ -588,10 +1936,7 @@ mod tests {
             hi: usize,
             progress: &mut DecodeProgress,
         ) -> ParquetResult<(usize, usize)> {
-            let columns = [
-                (0, ColumnTypeTag::Long.into_type()),
-                (1, ColumnTypeTag::VarcharSlice.into_type()),
-            ];
+            let columns = columns();
             let allocator = tas.allocator();
             let mut ctx = DecodeContext::new(self.parquet.as_ptr(), self.parquet.len() as u64);
             ctx.progress = progress as *mut DecodeProgress;
@@ -757,56 +2102,185 @@ mod tests {
     }
 
     #[test]
+    fn a_progress_short_of_memory_keeps_only_the_pages_that_values_point_into() -> ParquetResult<()>
+    {
+        for (name, file) in files() {
+            for is_descending in [false, true] {
+                let windows = match is_descending {
+                    true => descending_windows(250),
+                    false => windows(250),
+                };
+                let mut progress = DecodeProgress::default();
+                progress.begin(is_descending);
+                file.decode(&windows, Some(&mut progress))?;
+                let pages = progress.decompressed_pages();
+                progress.keep_no_pages();
+                for window in &windows {
+                    file.decode(std::slice::from_ref(window), Some(&mut progress))?;
+                    let states = progress.chunks.iter().filter_map(|c| c.state.as_ref());
+                    let mut kept = states.flat_map(|state| state.pages.iter());
+                    assert!(
+                        kept.all(|page| page.shared.is_none() || page.is_referenced),
+                        "{name}"
+                    );
+                }
+                let is_compressed = !name.contains("UNCOMPRESSED");
+                let again = progress.decompressed_pages() - pages;
+                assert_eq!(is_compressed, again > pages, "{name}");
+                // the windows of the next row group keep pages
+                progress.begin(is_descending);
+                file.decode(&windows, Some(&mut progress))?;
+                assert_eq!(2 * pages + again, progress.decompressed_pages(), "{name}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_last_decode_of_a_column_takes_no_memory_for_a_page_of_its_own() -> ParquetResult<()> {
+        for (name, file) in files() {
+            let is_compressed = !name.contains("UNCOMPRESSED");
+            let reader =
+                ParquetMetaReader::from_file_size(&file.parquet_meta, file.parquet_meta_size)?;
+            // the page of rows [100, 200) has rows on either side of those that the filter keeps
+            let rows = [110, 120];
+            for (is_descending, is_last) in
+                [(false, false), (false, true), (true, false), (true, true)]
+            {
+                let tas = TestAllocatorState::new();
+                let mut bufs = RowGroupBuffers::new(tas.allocator());
+                let mut progress = DecodeProgress::default();
+                progress.begin(is_descending);
+                progress.set_last(is_last);
+                let mut ctx = DecodeContext::new(file.parquet.as_ptr(), file.parquet.len() as u64);
+                ctx.progress = &mut progress as *mut DecodeProgress;
+                decode_row_group_filtered::<false>(
+                    &mut ctx,
+                    &mut bufs,
+                    ColumnChunkSource::File(&file.parquet),
+                    &reader,
+                    0,
+                    &columns()[..1],
+                    0,
+                    0,
+                    ROWS,
+                    &rows,
+                )?;
+                let longs = bufs.column_bufs[0].data_vec.as_chunks::<8>().0;
+                let longs = longs.iter().map(|bytes| i64::from_le_bytes(*bytes));
+                assert_eq!(rows.to_vec(), longs.collect::<Vec<_>>(), "{name}");
+                let state = progress.chunks[0].state.as_ref().unwrap();
+                let is_kept = state.pages.iter().any(|page| page.shared.is_some());
+                assert_eq!(is_compressed && !is_last, is_kept, "{name}");
+                let has_buffer = ctx.decompress_buffer.capacity() > 0;
+                assert_eq!(is_compressed && is_last, has_buffer, "{name}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn descending_windows_keep_one_page_below_the_window() -> ParquetResult<()> {
         for (name, file) in files() {
             let mut progress = DecodeProgress::default();
             progress.begin(true);
             // the window ends inside the page of rows [400, 500), which stays for the window below
             file.decode(&[(450, ROWS)], Some(&mut progress))?;
-            for chunk in progress.chunks.iter() {
-                let state = chunk.state.as_ref().unwrap();
-                let page = state.page.as_ref().unwrap();
-                assert_eq!(400, page.row, "{name}");
-                assert_eq!(ROWS / PAGE_ROWS, state.pages.len(), "{name}");
-            }
+            let kept = |progress: &DecodeProgress| {
+                let mut rows = Vec::new();
+                for chunk in progress.chunks.iter() {
+                    let state = chunk.state.as_ref().unwrap();
+                    assert_eq!(ROWS / PAGE_ROWS, state.pages.len(), "{name}");
+                    let shared = state.pages.iter().filter(|page| page.shared.is_some());
+                    rows.extend(shared.map(|page| page.row));
+                }
+                rows
+            };
+            // Compressed pages stay for both columns; when `allow_borrowed_data == false`,
+            // an uncompressed non-dict VarcharSlice page copies once into `entry.shared` so the
+            // next window reuses the copy instead of re-copying on every window.
+            let is_compressed = !name.contains("UNCOMPRESSED");
+            let expected_kept = if is_compressed {
+                2
+            } else if !name.contains("None") {
+                1
+            } else {
+                0
+            };
+            assert_eq!(vec![400; expected_kept], kept(&progress), "{name}");
             // a window on a page boundary keeps no page
             file.decode(&[(300, 450)], Some(&mut progress))?;
-            assert!(
-                progress
-                    .chunks
-                    .iter()
-                    .all(|c| c.state.as_ref().unwrap().page.is_none()),
-                "{name}"
-            );
+            assert!(kept(&progress).is_empty(), "{name}");
             // a window that skips rows reads its pages from the directory
             file.decode(&[(0, 120)], Some(&mut progress))?;
         }
         Ok(())
     }
 
+    #[test]
+    fn a_window_lets_go_of_the_kept_page_that_it_skips() -> ParquetResult<()> {
+        for (name, file) in files() {
+            // rows [400, 500) and those of the page where the second window ends
+            for (is_descending, first, second, second_page) in [
+                (false, (0, 450), (720, 750), 700),
+                (true, (450, ROWS), (150, 180), 100),
+            ] {
+                let mut progress = DecodeProgress::default();
+                progress.begin(is_descending);
+                for (window, page) in [(first, 400), (second, second_page)] {
+                    file.decode(&[window], Some(&mut progress))?;
+                    for chunk in progress.chunks.iter() {
+                        let state = chunk.state.as_ref().unwrap();
+                        let shared = state.pages.iter().filter(|page| page.shared.is_some());
+                        let kept: Vec<_> = shared.map(|page| page.row).collect();
+                        assert!(kept.is_empty() || kept == [page], "{name}: {kept:?}");
+                        let is_compressed = !name.contains("UNCOMPRESSED");
+                        assert!(!is_compressed || !kept.is_empty(), "{name}, {window:?}");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Decodes the rows of each window, packed, each window into buffers of its own and through
-    /// `progress`, copying the VarcharSlice values out of their pages when `copies`, and checks
-    /// the rows each window holds.
+    /// `progress`, copying the VarcharSlice values out of their pages when `copies`, by the footer
+    /// of the file when `is_footer` and by its `_pm` metadata otherwise, and checks the rows each
+    /// window holds.
     fn decode_filtered_windows(
         file: &File,
         windows: &[Vec<i64>],
         progress: &mut DecodeProgress,
         copies: bool,
+        is_footer: bool,
     ) -> ParquetResult<()> {
         let tas = TestAllocatorState::new().with_memory_tracker();
         let reader = ParquetMetaReader::from_file_size(&file.parquet_meta, file.parquet_meta_size)?;
-        let columns = [
-            (0, ColumnTypeTag::Long.into_type()),
-            (1, ColumnTypeTag::VarcharSlice.into_type()),
-        ];
+        let footer_tas = TestAllocatorState::new();
+        let decoder = ParquetDecoder::read(
+            footer_tas.allocator(),
+            &mut Cursor::new(&file.parquet),
+            file.parquet.len() as u64,
+        )?;
+        let columns = columns();
         let mut decoded = Vec::new();
         for rows in windows {
             let mut bufs = RowGroupBuffers::new(tas.allocator());
             let mut ctx = DecodeContext::new(file.parquet.as_ptr(), file.parquet.len() as u64);
             ctx.progress = progress as *mut DecodeProgress;
             ctx.copies_varchar_slices = copies;
-            assert_eq!(
-                rows.len(),
+            let decoded_rows = if is_footer {
+                decoder.decode_row_group_filtered::<false>(
+                    &mut ctx,
+                    &mut bufs,
+                    0,
+                    &columns,
+                    0,
+                    0,
+                    ROWS as u32,
+                    rows,
+                )?
+            } else {
                 decode_row_group_filtered::<false>(
                     &mut ctx,
                     &mut bufs,
@@ -819,7 +2293,8 @@ mod tests {
                     ROWS,
                     rows,
                 )?
-            );
+            };
+            assert_eq!(rows.len(), decoded_rows);
             decoded.push(bufs);
         }
         progress.forget();
@@ -852,8 +2327,7 @@ mod tests {
             }
         }
         // each window pays for what it keeps, the pages its values point into included
-        let retained: usize = decoded.iter().map(|b| b.retained_capacity(true)).sum();
-        assert_eq!(retained, tas.tracker_used());
+        assert_eq!(held_by(&decoded), tas.tracker_used());
         drop(decoded);
         assert_eq!(0, tas.tracker_used());
         Ok(())
@@ -868,41 +2342,30 @@ mod tests {
             .chain((640..ROWS as i64).step_by(41))
             .collect();
         for (name, file) in files() {
-            for copies in [false, true] {
-                let mut whole = DecodeProgress::default();
-                decode_filtered_windows(&file, std::slice::from_ref(&rows), &mut whole, copies)?;
-                let pages = whole.decompressed_pages();
-                let windows: Vec<Vec<i64>> = rows.chunks(25).map(<[i64]>::to_vec).collect();
-                let mut progress = DecodeProgress::default();
-                progress.begin(false);
-                decode_filtered_windows(&file, &windows, &mut progress, copies)?;
+            let is_compressed = !name.contains("UNCOMPRESSED");
+            for (copies, is_footer) in [(false, false), (true, false), (false, true), (true, true)]
+            {
+                let case = format!("{name}, copies {copies}, footer {is_footer}");
+                let decode = |windows: &[Vec<i64>], is_descending: bool| {
+                    let mut progress = DecodeProgress::default();
+                    progress.begin(is_descending);
+                    decode_filtered_windows(&file, windows, &mut progress, copies, is_footer)
+                        .map(|()| progress.decompressed_pages())
+                };
+                let pages = decode(std::slice::from_ref(&rows), false)?;
+                // ten data pages of each column, and the dictionary of a repeated VARCHAR
+                assert_eq!(pages >= 20, is_compressed, "{case}: {pages} pages");
+                let mut windows: Vec<Vec<i64>> = rows.chunks(25).map(<[i64]>::to_vec).collect();
+                assert_eq!(pages, decode(&windows, false)?, "{case}");
+                windows.reverse();
+                assert_eq!(pages, decode(&windows, true)?, "{case}, descending");
+                // the page of rows [900, 1000) holds no selected row and none decompresses
                 assert_eq!(
-                    pages,
-                    progress.decompressed_pages(),
-                    "{name}, copies {copies}"
-                );
-                let mut descending = windows.clone();
-                descending.reverse();
-                let mut progress = DecodeProgress::default();
-                progress.begin(true);
-                decode_filtered_windows(&file, &descending, &mut progress, copies)?;
-                assert_eq!(
-                    pages,
-                    progress.decompressed_pages(),
-                    "{name}, descending, copies {copies}"
+                    decode(&[vec![5, 850], vec![851]], false)?,
+                    decode(&[vec![5], vec![850, 851]], false)?,
+                    "{case}, sparse"
                 );
             }
-            // the page of rows [900, 1000) holds no selected row and none decompresses
-            let mut sparse = DecodeProgress::default();
-            sparse.begin(false);
-            decode_filtered_windows(&file, &[vec![5, 850], vec![851]], &mut sparse, false)?;
-            let mut window = DecodeProgress::default();
-            decode_filtered_windows(&file, &[vec![5], vec![850, 851]], &mut window, false)?;
-            assert_eq!(
-                sparse.decompressed_pages(),
-                window.decompressed_pages(),
-                "{name}"
-            );
         }
         Ok(())
     }
@@ -925,6 +2388,41 @@ mod tests {
             // a forgotten progress starts over at the same window
             progress.forget();
             file.decode(&[(130, 600), (600, ROWS)], Some(&mut progress))?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_filtered_window_that_fails_starts_the_chunk_over() -> ParquetResult<()> {
+        let file = File::write(WriterVersion::PARQUET_2_0, Compression::LZ4_RAW, None, true);
+        for is_footer in [false, true] {
+            let mut progress = DecodeProgress::default();
+            // row 150 twice: the page of the first rows is decoded before the error
+            let rows = [vec![5, 150, 150]];
+            let error = decode_filtered_windows(&file, &rows, &mut progress, false, is_footer)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("ascending"), "footer {is_footer}: {error}");
+            assert!(progress.chunk(0).state.is_none(), "footer {is_footer}");
+            decode_filtered_windows(&file, &[vec![5, 150]], &mut progress, false, is_footer)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_page_keeps_where_its_last_window_stopped() -> ParquetResult<()> {
+        for (name, file) in files() {
+            let mut progress = DecodeProgress::default();
+            // each window ends inside a page: the one that holds the row before its end
+            for (lo, hi) in [(0, 40), (40, 70), (70, 230), (230, 299), (420, 505)] {
+                file.decode(&[(lo, hi)], Some(&mut progress))?;
+                for column in 0..2 {
+                    let state = progress.chunk(column).state.as_ref().unwrap();
+                    let page = &state.pages[(hi - 1) / PAGE_ROWS];
+                    let row = page.row + page.position.get().row;
+                    assert_eq!(hi, row, "{name}, column {column}, rows {lo}..{hi}");
+                }
+            }
         }
         Ok(())
     }
@@ -960,16 +2458,28 @@ mod tests {
                 };
                 let decoded = file.decode_into(&tas, &windows, Some(&mut progress))?;
                 // the windows keep their pages after the progress let go of them, and the query pays
-                // for each page once: the retained capacity of the windows counts it in the window
-                // that decompressed it
+                // for each page once, whichever of its windows are left
                 progress.forget();
                 file.check(&windows, &decoded);
-                let retained: usize = decoded.iter().map(|b| b.retained_capacity(true)).sum();
                 assert_eq!(
-                    retained,
+                    held_by(&decoded),
                     tas.tracker_used(),
                     "{name}, descending {is_descending}"
                 );
+                let mut decoded = decoded;
+                for parts in [2, 3] {
+                    let mut at = 0;
+                    decoded.retain(|_| {
+                        at += 1;
+                        at % parts == 0
+                    });
+                    assert_eq!(
+                        held_by(&decoded),
+                        tas.tracker_used(),
+                        "{name}, descending {is_descending}, {} windows left",
+                        decoded.len()
+                    );
+                }
                 drop(decoded);
                 assert_eq!(0, tas.tracker_used(), "{name}, descending {is_descending}");
             }
@@ -1014,7 +2524,7 @@ mod tests {
                     "{name}"
                 );
             }
-            let retained: usize = decoded.iter().map(|b| b.retained_capacity(true)).sum();
+            let retained = held_by(&decoded);
             let values: usize = capacities.iter().map(|(data, aux)| data + aux).sum();
             assert_eq!(retained, tas.tracker_used(), "{name}");
             assert!(retained >= values, "{name}");
@@ -1022,10 +2532,7 @@ mod tests {
             let used = tas.tracker_used();
             let reader =
                 ParquetMetaReader::from_file_size(&file.parquet_meta, file.parquet_meta_size)?;
-            let columns = [
-                (0, ColumnTypeTag::Long.into_type()),
-                (1, ColumnTypeTag::VarcharSlice.into_type()),
-            ];
+            let columns = columns();
             let mut ctx = DecodeContext::new(file.parquet.as_ptr(), file.parquet.len() as u64);
             let (lo, hi) = windows[0];
             decode_row_group(
@@ -1043,12 +2550,7 @@ mod tests {
                 .column_bufs
                 .iter()
                 .map(|c| c.page_buffers_charged)
-                .chain(
-                    decoded[0]
-                        .window_pages
-                        .iter()
-                        .map(WindowPages::created_capacity),
-                )
+                .chain(decoded[0].pages().map(SharedPage::capacity))
                 .sum::<usize>();
             assert_eq!(used + pages, tas.tracker_used(), "{name}");
             drop(decoded);
@@ -1091,10 +2593,7 @@ mod tests {
     /// the `_pm` decoder and in the footer decoder alike.
     #[test]
     fn decode_without_progress_keeps_no_window_pages() -> ParquetResult<()> {
-        let columns = [
-            (0, ColumnTypeTag::Long.into_type()),
-            (1, ColumnTypeTag::VarcharSlice.into_type()),
-        ];
+        let columns = columns();
         let (lo, hi) = (150, 650);
         let mut released = 0;
         for (name, file) in files() {
@@ -1148,7 +2647,6 @@ mod tests {
                 for pages in bufs.window_pages.iter() {
                     assert!(pages.pages().is_empty(), "{name} {is_footer}");
                     assert_eq!(0, pages.row_bytes(), "{name} {is_footer}");
-                    assert_eq!(0, pages.created_capacity(), "{name} {is_footer}");
                 }
                 assert_eq!(plain.row_bytes(), bufs.row_bytes(), "{name} {is_footer}");
             }
@@ -1198,14 +2696,13 @@ mod tests {
             shares <= page_bytes && shares + decoded.len() * 2 >= page_bytes,
             "{shares} of {page_bytes}"
         );
-        let counted: usize = decoded
+        // each window tells the pages that it holds, and counts them in full
+        let own: usize = decoded
             .iter()
-            .map(|b| b.window_pages[1].created_capacity())
+            .map(|b| b.retained_capacity(true) - b.pages().map(SharedPage::capacity).sum::<usize>())
             .sum();
-        assert_eq!(
-            pages.iter().map(|(_, capacity)| capacity).sum::<usize>(),
-            counted
-        );
+        let counted: usize = pages.iter().map(|(_, capacity)| capacity).sum();
+        assert_eq!(own + counted, held_by(&decoded));
         Ok(())
     }
 
@@ -1439,12 +2936,8 @@ mod tests {
                     let decoded = file.decode_into(&tas, &[(lo, hi)], Some(&mut progress))?;
                     // what the decode charged beyond the buffers of the window's values, offsets and
                     // descriptors: the pages it decompressed into the buffers and into the progress
-                    let created: usize = decoded[0]
-                        .window_pages
-                        .iter()
-                        .map(WindowPages::created_capacity)
-                        .sum();
-                    let buffers = decoded[0].retained_capacity(true) - created;
+                    let pages: usize = decoded[0].pages().map(SharedPage::capacity).sum();
+                    let buffers = decoded[0].retained_capacity(true) - pages;
                     let used = tas.tracker_used();
                     assert!(
                         used <= before + buffers + measured,
@@ -1454,5 +2947,1465 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    /// Reads what a decode of `wanted` rows of `file` asks for.
+    fn read_wanted(
+        file: &File,
+        read: &mut ReadFile,
+        progress: &mut DecodeProgress,
+        wanted: &WantedRows,
+    ) -> ParquetResult<()> {
+        let tas = TestAllocatorState::new();
+        let reader = ParquetMetaReader::from_file_size(&file.parquet_meta, file.parquet_meta_size)?;
+        let mut ctx = DecodeContext::new(std::ptr::null(), 0);
+        ctx.progress = progress as *mut DecodeProgress;
+        loop {
+            list_missing(
+                &mut ctx,
+                &tas.allocator(),
+                read.extents(),
+                &reader,
+                &columns(),
+                0,
+                wanted,
+            )?;
+            if !read.read_missing() {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Decodes rows `[lo, hi)` from the ranges of the file that were read, and checks them.
+    fn decode_read(
+        file: &File,
+        read: &ReadFile,
+        progress: &mut DecodeProgress,
+        (lo, hi): (usize, usize),
+    ) -> ParquetResult<()> {
+        let tas = TestAllocatorState::new();
+        let reader = ParquetMetaReader::from_file_size(&file.parquet_meta, file.parquet_meta_size)?;
+        let mut bufs = RowGroupBuffers::new(tas.allocator());
+        let mut ctx = DecodeContext::new(std::ptr::null(), 0);
+        ctx.progress = progress as *mut DecodeProgress;
+        let source = ColumnChunkSource::Extents(read.extents());
+        assert_eq!(
+            file.rows,
+            decode_row_group(&mut ctx, &mut bufs, source, &reader, &columns(), 0, lo, hi)?
+        );
+        file.check(&[(lo, hi)], std::slice::from_ref(&bufs));
+        Ok(())
+    }
+
+    /// The bytes of the column chunks of `file`.
+    fn chunk_range(file: &File) -> (u64, u64) {
+        let reader = SerializedFileReader::new(bytes::Bytes::from(file.parquet.clone())).unwrap();
+        let group = reader.metadata().row_group(0);
+        let ((start, _), (last, length)) =
+            (group.column(0).byte_range(), group.column(1).byte_range());
+        (start, last + length)
+    }
+
+    /// The windows of a file that is read ask for each byte of its chunks once, and decode the
+    /// rows and decompress the pages of the mapped file.
+    #[test]
+    fn windows_read_each_byte_once() -> ParquetResult<()> {
+        for (name, file) in files() {
+            let (start, end) = chunk_range(&file);
+            let mut whole = DecodeProgress::default();
+            file.decode(&[(0, ROWS)], Some(&mut whole))?;
+            for (size, is_claimed) in [(37, false), (100, false), (250, true), (ROWS, false)] {
+                for is_descending in [false, true] {
+                    for gap_bytes in [0, 300, 1 << 20] {
+                        let mut read = ReadFile::new(&file.parquet, gap_bytes);
+                        let mut progress = DecodeProgress::default();
+                        progress.begin(is_descending);
+                        if is_claimed {
+                            let claim = WantedRows::Range(0..ROWS);
+                            read_wanted(&file, &mut read, &mut progress, &claim)?;
+                            assert_eq!(1, read.rounds(), "{name}");
+                        }
+                        let windows = if is_descending {
+                            descending_windows(size)
+                        } else {
+                            windows(size)
+                        };
+                        for (lo, hi) in windows {
+                            read_wanted(
+                                &file,
+                                &mut read,
+                                &mut progress,
+                                &WantedRows::Range(lo..hi),
+                            )?;
+                            decode_read(&file, &read, &mut progress, (lo, hi))?;
+                        }
+                        assert_eq!(vec![(start, end)], read.reads(), "{name}");
+                        // the windows of a claim read nothing, and those of none read on their own
+                        // unless the rest of a chunk is no more than a gap
+                        if is_claimed || size == ROWS {
+                            assert_eq!(1, read.rounds(), "{name}");
+                        } else if gap_bytes == 0 {
+                            assert!(read.rounds() > 1, "{name}");
+                        }
+                        assert_eq!(
+                            whole.decompressed_pages(),
+                            progress.decompressed_pages(),
+                            "{name}, windows of {size}, descending {is_descending}"
+                        );
+                        // the values of pages that are not compressed point into what was read
+                        assert_eq!(
+                            name.contains("UNCOMPRESSED"),
+                            read.is_referenced(),
+                            "{name}"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A decode that some pages of a file suffice for reads those, the dictionary, and the headers
+    /// that lead to them.
+    #[test]
+    fn sparse_rows_read_their_pages_alone() -> ParquetResult<()> {
+        const LARGE: usize = 60_000;
+        const LARGE_PAGE: usize = 6_000;
+        for compression in [Compression::UNCOMPRESSED, Compression::LZ4_RAW] {
+            for (encoding, is_repeated) in [(None, true), (Some(Encoding::PLAIN), false)] {
+                let props = WriterProperties::builder()
+                    .set_compression(compression)
+                    .set_dictionary_page_size_limit(1 << 20)
+                    .set_data_page_row_count_limit(LARGE_PAGE)
+                    .set_write_batch_size(LARGE_PAGE);
+                let file = File::write_rows(LARGE, props, encoding, is_repeated);
+                let options = ReadOptionsBuilder::new().with_page_index().build();
+                let bytes = bytes::Bytes::from(file.parquet.clone());
+                let reader = SerializedFileReader::new_with_options(bytes, options).unwrap();
+                let index = &reader.metadata().offset_index().unwrap()[0];
+                let kept = |rows: &[i64]| {
+                    let mut words = vec![0u64; LARGE.div_ceil(64)];
+                    for &row in rows {
+                        words[row as usize / 64] |= 1 << (row % 64);
+                    }
+                    words
+                };
+                let sparse = [18_010, 18_300, 44_000];
+                let first = [17, 5_000];
+                let (sparse_bits, first_bits) = (kept(&sparse), kept(&first));
+                for (wanted, pages) in [
+                    (WantedRows::List { first: 0, offsets: &sparse }, &[3, 7][..]),
+                    (WantedRows::Bits { first: 0, words: &sparse_bits }, &[3, 7]),
+                    (WantedRows::List { first: 0, offsets: &first }, &[0]),
+                    (WantedRows::Bits { first: 0, words: &first_bits }, &[0]),
+                    (WantedRows::Range(12_345..13_000), &[2]),
+                    (WantedRows::Range(12_345..18_001), &[2, 3]),
+                    (WantedRows::List { first: 0, offsets: &[] }, &[]),
+                ] {
+                    let mut expected = vec![false; file.parquet.len()];
+                    // the bytes read for the headers of the pages that are left out
+                    let mut header_bytes = 0;
+                    let mut mark = |from: i64, length: usize| {
+                        let from = from as usize;
+                        expected[from..from + length].fill(true);
+                    };
+                    for (column, index) in index.iter().enumerate() {
+                        let locations = index.page_locations();
+                        assert_eq!(LARGE / LARGE_PAGE, locations.len());
+                        let chunk = reader.metadata().row_group(0).column(column);
+                        if pages.is_empty() {
+                            continue;
+                        }
+                        if let Some(offset) = chunk.dictionary_page_offset() {
+                            mark(offset, (locations[0].offset - offset) as usize);
+                        }
+                        for (at, page) in locations.iter().enumerate() {
+                            let size = page.compressed_page_size as usize;
+                            if pages.contains(&at) {
+                                mark(page.offset, size);
+                            } else if Some(&at) < pages.last() {
+                                mark(page.offset, 1);
+                                header_bytes += HEADER_BYTES;
+                            }
+                        }
+                    }
+                    let mut read = ReadFile::new(&file.parquet, 0);
+                    let mut progress = DecodeProgress::default();
+                    read_wanted(&file, &mut read, &mut progress, &wanted)?;
+                    let mut actual = vec![false; file.parquet.len()];
+                    for (lo, hi) in read.reads() {
+                        actual[lo as usize..hi as usize].fill(true);
+                    }
+                    let (missing, unused) = expected.iter().zip(actual.iter()).fold(
+                        (0, 0),
+                        |(missing, unused), (&expected, &actual)| {
+                            (
+                                missing + usize::from(expected && !actual),
+                                unused + usize::from(actual && !expected),
+                            )
+                        },
+                    );
+                    let context = format!("{compression:?} {encoding:?} {pages:?}");
+                    assert_eq!(0, missing, "{context}");
+                    // the length of a range of rows is an estimate, and a small page with the next
+                    // header is what a read of a header takes
+                    let is_range = matches!(wanted, WantedRows::Range(_));
+                    let slack = if is_range { 20_000 } else { 2 * HEADER_BYTES };
+                    assert!(unused <= header_bytes + slack, "{context}: {unused}");
+                    if let WantedRows::Range(rows) = &wanted {
+                        let rows = (rows.start, rows.end);
+                        decode_read(&file, &read, &mut progress, rows)?;
+                    }
+                    // a decode of other rows is an error, not garbage
+                    let other =
+                        decode_read(&file, &read, &mut DecodeProgress::default(), (0, LARGE));
+                    assert!(other.is_err(), "{context}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A header that goes on past the bytes that were read is read in more rounds.
+    #[test]
+    fn long_headers_are_read_in_rounds() -> ParquetResult<()> {
+        let schema = Type::group_type_builder("schema")
+            .with_fields(vec![Arc::new(
+                Type::primitive_type_builder("v", PhysicalType::BYTE_ARRAY)
+                    .with_repetition(Repetition::REQUIRED)
+                    .build()
+                    .unwrap(),
+            )])
+            .build()
+            .unwrap();
+        // the header of a page has the least and the greatest of its values
+        let props = WriterProperties::builder()
+            .set_write_page_header_statistics(true)
+            .set_statistics_truncate_length(None)
+            .set_data_page_row_count_limit(1)
+            .set_write_batch_size(1)
+            .set_dictionary_enabled(false)
+            .build();
+        let mut cursor = Cursor::new(Vec::new());
+        let mut writer =
+            SerializedFileWriter::new(&mut cursor, Arc::new(schema), Arc::new(props)).unwrap();
+        let mut group = writer.next_row_group().unwrap();
+        let mut column = group.next_column().unwrap().unwrap();
+        let values = ["a", "b"].map(|v| ByteArray::from(v.repeat(3 * HEADER_BYTES).as_str()));
+        column
+            .typed::<ByteArrayType>()
+            .write_batch(&values, None, None)
+            .unwrap();
+        column.close().unwrap();
+        let group = group.close().unwrap();
+        writer.close().unwrap();
+        let (start, length) = group.column(0).byte_range();
+        let mut read = ReadFile::new(&cursor.into_inner(), 0);
+        let tas = TestAllocatorState::new();
+        let mut progress = DecodeProgress::default();
+        let mut pages = 0;
+        for (wanted, rounds) in [(0..1, 4), (1..2, 8)] {
+            loop {
+                let chunk = ColumnChunk {
+                    bytes: ChunkBytes::read(read.extents(), start as usize, length as usize)?,
+                    compression: Uncompressed,
+                    descriptor: reconstruct_descriptor(6, 0, 0, 0, Required),
+                    num_values: 2,
+                };
+                let column_type = ColumnTypeTag::VarcharSlice.into_type();
+                let parts = progress.chunk(0).begin(
+                    &chunk,
+                    0,
+                    column_type,
+                    &tas.allocator(),
+                    &mut Vec::new(),
+                )?;
+                pages = parts.state.pages.len();
+                let mut missing = Vec::new();
+                let wanted = WantedRows::Range(wanted.clone());
+                parts.state.list_missing(&chunk, &wanted, 0, &mut missing);
+                read.extents().set_missing(&mut missing);
+                if !read.read_missing() {
+                    break;
+                }
+            }
+            assert!(read.rounds() <= rounds, "{} rounds", read.rounds());
+        }
+        assert_eq!(2, pages);
+        assert_eq!(vec![(start, start + length)], read.reads());
+        // the pages keep the count of their NULLs, which spares a decode their levels, and not the
+        // long values
+        for page in progress.chunk(0).state.as_ref().unwrap().pages.iter() {
+            let DataPageHeader::V1(header) = &page.header()?.header else {
+                panic!("not a V1 page");
+            };
+            let statistics = header.statistics.as_ref().unwrap();
+            assert_eq!(Some(0), statistics.null_count);
+            assert_eq!(
+                (None, None),
+                (statistics.min.as_ref(), statistics.max.as_ref())
+            );
+            assert_eq!(None, statistics.min_value);
+            assert_eq!(None, statistics.max_value);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn wanted_rows_tell_their_gaps() {
+        let mut words = [0u64; 5];
+        for row in [3usize, 70, 71, 200] {
+            words[row / 64] |= 1 << (row % 64);
+        }
+        for wanted in [
+            WantedRows::List { first: 10, offsets: &[3, 70, 71, 200] },
+            WantedRows::Bits { first: 10, words: &words },
+        ] {
+            assert_eq!(211, wanted.end());
+            for (rows, expected) in [
+                (0..13, false),
+                (0..14, true),
+                (13..14, true),
+                (14..80, false),
+                (81..82, true),
+                (82..210, false),
+                (82..1_000, true),
+                (211..1_000, false),
+            ] {
+                assert_eq!(expected, wanted.has_any(rows.clone()), "{rows:?}");
+            }
+            assert_eq!(128, wanted.longest_gap(0));
+            assert_eq!(110, wanted.longest_gap(100));
+            assert_eq!(0, wanted.longest_gap(210));
+        }
+        let none: [WantedRows; 2] = [
+            WantedRows::List { first: 10, offsets: &[] },
+            WantedRows::Bits { first: 10, words: &[0; 2] },
+        ];
+        for wanted in none {
+            assert_eq!(0, wanted.end());
+            assert!(!wanted.has_any(0..100));
+        }
+        assert_eq!(5, WantedRows::Range(15..20).longest_gap(10));
+        // Duplicate or non-ascending offsets must not underflow.
+        assert_eq!(
+            14,
+            WantedRows::List { first: 0, offsets: &[10, 10, 5, 20] }.longest_gap(0)
+        );
+    }
+
+    #[test]
+    fn chunk_progress_switches_allocator_and_generation_cleanly() -> ParquetResult<()> {
+        let file = File::write(WriterVersion::PARQUET_1_0, Compression::SNAPPY, None, true);
+        let reader = SerializedFileReader::new(bytes::Bytes::from(file.parquet.clone())).unwrap();
+        let (start, len) = reader.metadata().row_group(0).column(0).byte_range();
+        let chunk = ColumnChunk {
+            bytes: ChunkBytes::from(&file.parquet[start as usize..(start + len) as usize]),
+            compression: parquet2::compression::Compression::Snappy,
+            descriptor: reconstruct_descriptor(2, 0, 0, 1, parquet2::schema::Repetition::Optional),
+            num_values: ROWS as i64,
+        };
+        let col_type = ColumnTypeTag::Long.into_type();
+        let tas1 = TestAllocatorState::new().with_memory_tracker();
+        let tas2 = TestAllocatorState::new().with_memory_tracker();
+        let mut progress = DecodeProgress::default();
+        let gen0 = progress.generation();
+        {
+            let parts =
+                progress
+                    .chunk(0)
+                    .begin(&chunk, 0, col_type, &tas1.allocator(), &mut Vec::new())?;
+            assert!(!parts.state.pages.is_empty());
+        }
+        assert!(tas1.tracker_used() > 0);
+        // Switching to a different allocator must drop the old AcVec (crediting tas1 to 0)
+        // and allocate fresh directory memory on tas2.
+        {
+            let parts =
+                progress
+                    .chunk(0)
+                    .begin(&chunk, 0, col_type, &tas2.allocator(), &mut Vec::new())?;
+            assert!(!parts.state.pages.is_empty());
+        }
+        assert_eq!(tas1.tracker_used(), 0);
+        assert!(tas2.tracker_used() > 0);
+        // forget() bumps generation so ChunkIdentity changes even for identical addresses.
+        progress.forget();
+        assert_ne!(progress.generation(), gen0);
+        assert_eq!(tas2.tracker_used(), 0);
+        Ok(())
+    }
+
+    fn build_page_index_for_file(
+        file: &File,
+    ) -> Arc<crate::parquet_read::page_index::FilePageIndex> {
+        let tas = TestAllocatorState::new();
+        let meta =
+            read_metadata_with_size(&mut Cursor::new(&file.parquet), file.parquet.len() as u64)
+                .unwrap();
+        let pi = crate::parquet_read::page_index::FilePageIndex::from_file_metadata(
+            &meta,
+            tas.allocator(),
+        )
+        .unwrap();
+        let reader =
+            ParquetMetaReader::from_file_size(&file.parquet_meta, file.parquet_meta_size).unwrap();
+        let rg = reader.row_group(0).unwrap();
+        let rg_rows = rg.num_rows() as usize;
+        for col in 0..2 {
+            let c = rg.column_chunk(col).unwrap();
+            let idx = pi.get_or_load_offset_index_from_file(
+                0,
+                col,
+                &file.parquet,
+                c.byte_range_start,
+                c.total_compressed,
+                rg_rows,
+            );
+            assert!(idx.is_some(), "expected OffsetIndex for col {col}");
+        }
+        pi
+    }
+
+    /// With OffsetIndex cached, both sub-range and sparse late-materialized packed rows
+    /// fetch ONLY dict + touched pages in 1 single IO round with 0 wasted skipped-page bytes.
+    #[test]
+    fn offset_index_single_round_io_for_range_and_sparse_rows() -> ParquetResult<()> {
+        const LARGE: usize = 60_000;
+        const LARGE_PAGE: usize = 6_000;
+        for compression in [Compression::UNCOMPRESSED, Compression::LZ4_RAW] {
+            for (encoding, is_repeated) in [(None, true), (Some(Encoding::PLAIN), false)] {
+                let props = WriterProperties::builder()
+                    .set_compression(compression)
+                    .set_dictionary_page_size_limit(1 << 20)
+                    .set_data_page_row_count_limit(LARGE_PAGE)
+                    .set_write_batch_size(LARGE_PAGE);
+                let file = File::write_rows(LARGE, props, encoding, is_repeated);
+                let pi = build_page_index_for_file(&file);
+                let options = ReadOptionsBuilder::new().with_page_index().build();
+                let reader = SerializedFileReader::new_with_options(
+                    bytes::Bytes::from(file.parquet.clone()),
+                    options,
+                )
+                .unwrap();
+                let index = &reader.metadata().offset_index().unwrap()[0];
+                let sparse = [18_010i64, 18_300, 44_000];
+                let mut sparse_bits = vec![0u64; LARGE.div_ceil(64)];
+                for &r in &sparse {
+                    sparse_bits[r as usize / 64] |= 1 << (r % 64);
+                }
+                for (wanted, pages) in [
+                    (WantedRows::Range(12_345..13_000), &[2usize][..]),
+                    (WantedRows::Range(12_345..18_001), &[2, 3]),
+                    (WantedRows::List { first: 0, offsets: &sparse }, &[3, 7]),
+                    (WantedRows::Bits { first: 0, words: &sparse_bits }, &[3, 7]),
+                ] {
+                    let mut expected = vec![false; file.parquet.len()];
+                    for (col, col_idx) in index.iter().enumerate() {
+                        let locs = col_idx.page_locations();
+                        let chunk = reader.metadata().row_group(0).column(col);
+                        if let Some(dict_off) = chunk.dictionary_page_offset() {
+                            let from = dict_off as usize;
+                            let to = locs[0].offset as usize;
+                            expected[from..to].fill(true);
+                        }
+                        for &p in pages {
+                            let from = locs[p].offset as usize;
+                            let to = from + locs[p].compressed_page_size as usize;
+                            expected[from..to].fill(true);
+                        }
+                    }
+
+                    let tas = TestAllocatorState::new();
+                    let pm_reader = ParquetMetaReader::from_file_size(
+                        &file.parquet_meta,
+                        file.parquet_meta_size,
+                    )?;
+                    let mut read = ReadFile::new(&file.parquet, 0);
+                    let mut progress = DecodeProgress::default();
+                    let mut ctx = DecodeContext::new(std::ptr::null(), 0);
+                    ctx.progress = &mut progress as *mut DecodeProgress;
+                    ctx.page_index = Arc::as_ptr(&pi);
+                    loop {
+                        list_missing(
+                            &mut ctx,
+                            &tas.allocator(),
+                            read.extents(),
+                            &pm_reader,
+                            &columns(),
+                            0,
+                            &wanted,
+                        )?;
+                        if !read.read_missing() {
+                            break;
+                        }
+                    }
+                    let label = format!("{compression:?} {encoding:?} {pages:?}");
+                    assert_eq!(1, read.rounds(), "expected single IO round for {label}");
+                    let mut actual = vec![false; file.parquet.len()];
+                    for (lo, hi) in read.reads() {
+                        actual[lo as usize..hi as usize].fill(true);
+                    }
+                    assert_eq!(
+                        expected, actual,
+                        "exact byte-for-byte minimal read expected for {label}"
+                    );
+                    if let WantedRows::Range(range) = &wanted {
+                        let mut bufs = RowGroupBuffers::new(tas.allocator());
+                        let mut dctx = DecodeContext::new(std::ptr::null(), 0);
+                        dctx.progress = &mut progress as *mut DecodeProgress;
+                        dctx.page_index = Arc::as_ptr(&pi);
+                        decode_row_group(
+                            &mut dctx,
+                            &mut bufs,
+                            ColumnChunkSource::Extents(read.extents()),
+                            &pm_reader,
+                            &columns(),
+                            0,
+                            range.start,
+                            range.end,
+                        )?;
+                        file.check(&[(range.start, range.end)], std::slice::from_ref(&bufs));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Poisoning skipped prior pages proves O(1) seek jumps straight to target page offsets
+    /// in BOTH non-windowed (no DecodeProgress) and windowed (DecodeProgress) decode paths.
+    #[test]
+    fn offset_index_direct_seek_skips_poisoned_prior_pages() -> ParquetResult<()> {
+        for compression in [Compression::UNCOMPRESSED, Compression::LZ4_RAW] {
+            for (encoding, is_repeated) in [(None, true), (Some(Encoding::PLAIN), false)] {
+                let file = File::write(
+                    WriterVersion::PARQUET_1_0,
+                    compression,
+                    encoding,
+                    is_repeated,
+                );
+                let pi = build_page_index_for_file(&file);
+                let mut poisoned = file.parquet.clone();
+                // Poison pages 0..5 of both columns (leaving dict pages and pages 5..10 intact).
+                let pm_reader =
+                    ParquetMetaReader::from_file_size(&file.parquet_meta, file.parquet_meta_size)?;
+                let rg = pm_reader.row_group(0)?;
+                for col in 0..2 {
+                    let c = rg.column_chunk(col)?;
+                    let oi = pi.get_cached_offset_index(0, col).unwrap();
+                    assert!(oi.pages.len() >= 10);
+                    for p in 0..5 {
+                        let start = c.byte_range_start as usize + oi.pages[p].rel_offset;
+                        let end = start + oi.pages[p].compressed_size;
+                        poisoned[start..end].fill(0xEE);
+                    }
+                }
+                let tas = TestAllocatorState::new();
+
+                // 1. Non-windowed path (ctx.progress == null)
+                {
+                    let mut bufs = RowGroupBuffers::new(tas.allocator());
+                    let mut ctx = DecodeContext::new(poisoned.as_ptr(), poisoned.len() as u64);
+                    ctx.page_index = Arc::as_ptr(&pi);
+                    decode_row_group(
+                        &mut ctx,
+                        &mut bufs,
+                        ColumnChunkSource::File(&poisoned),
+                        &pm_reader,
+                        &columns(),
+                        0,
+                        550,
+                        750,
+                    )?;
+                    file.check(&[(550, 750)], std::slice::from_ref(&bufs));
+                }
+
+                // 2. Windowed path (with DecodeProgress)
+                {
+                    let mut progress = DecodeProgress::default();
+                    let mut bufs = RowGroupBuffers::new(tas.allocator());
+                    let mut ctx = DecodeContext::new(poisoned.as_ptr(), poisoned.len() as u64);
+                    ctx.progress = &mut progress as *mut DecodeProgress;
+                    ctx.page_index = Arc::as_ptr(&pi);
+                    decode_row_group(
+                        &mut ctx,
+                        &mut bufs,
+                        ColumnChunkSource::File(&poisoned),
+                        &pm_reader,
+                        &columns(),
+                        0,
+                        550,
+                        750,
+                    )?;
+                    file.check(&[(550, 750)], std::slice::from_ref(&bufs));
+                    assert!(
+                        progress.decompressed_pages() <= 8,
+                        "only pages overlapping [550, 750) (+ dicts) should decompress, got {}",
+                        progress.decompressed_pages()
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A crafted OffsetIndex whose byte ranges sit inside chunk bounds but point at invalid
+    /// Thrift page headers must fall back silently to read_directory() and decode exact values.
+    #[test]
+    fn corrupt_offset_index_falls_back_silently_to_read_directory() -> ParquetResult<()> {
+        let file = File::write(WriterVersion::PARQUET_1_0, Compression::LZ4_RAW, None, true);
+        let tas = TestAllocatorState::new();
+        let reader = SerializedFileReader::new(bytes::Bytes::from(file.parquet.clone())).unwrap();
+        let (start, len) = reader.metadata().row_group(0).column(0).byte_range();
+        let chunk = ColumnChunk {
+            bytes: ChunkBytes::from(&file.parquet[start as usize..(start + len) as usize]),
+            compression: parquet2::compression::Compression::Lz4Raw,
+            descriptor: reconstruct_descriptor(2, 0, 0, 1, parquet2::schema::Repetition::Optional),
+            num_values: ROWS as i64,
+        };
+        let col_type = ColumnTypeTag::Long.into_type();
+        // Shift offset by +5 bytes so header parsing fails at page 0.
+        let mut pages = crate::allocator::AcVec::new_in(tas.allocator());
+        pages.push(crate::parquet_read::page_index::ValidatedPageLocation {
+            rel_offset: 5,
+            compressed_size: (len as usize).saturating_sub(5),
+            first_row_index: 0,
+            row_count: ROWS,
+        })?;
+        let bad_oi = crate::parquet_read::page_index::ValidatedOffsetIndex {
+            pages,
+            dict_range: None,
+            rg_row_count: ROWS,
+        };
+        let mut progress = DecodeProgress::default();
+        let parts = progress.chunk(0).begin_with_offset_index(
+            &chunk,
+            0,
+            col_type,
+            &tas.allocator(),
+            &mut Vec::new(),
+            Some(&bad_oi),
+        )?;
+        assert!(parts.state.has_offset_index);
+        let mut decompressed = 0u64;
+        let ok = parts.state.ensure_page_headers(
+            &chunk,
+            col_type,
+            0..1,
+            &mut Vec::new(),
+            &mut decompressed,
+        )?;
+        assert!(!ok, "corrupt offset index must trigger fallback");
+        assert!(
+            !parts.state.has_offset_index,
+            "fallback must clear has_offset_index"
+        );
+        assert!(
+            parts.state.pages.len() >= 10,
+            "fallback read_directory must populate all real pages"
+        );
+        Ok(())
+    }
+
+    /// Finding #2 & #4: A syntactically valid OffsetIndex with shifted `first_row_index` or
+    /// mismatched page header in explicit-IO (`FileExtents`) mode must trigger fallback inside
+    /// `list_missing`, mark the column's OffsetIndex absent, fetch sequential bytes cleanly,
+    /// and decode exact rows without failing with InvalidLayout.
+    #[test]
+    fn corrupt_offset_index_in_explicit_io_falls_back_and_decodes_exact_rows() -> ParquetResult<()>
+    {
+        use crate::parquet_read::decode_progress::{sliced_page_row_count, SlicedPage};
+        use crate::parquet_read::page_index::{
+            FilePageIndex, ValidatedOffsetIndex, ValidatedPageLocation,
+        };
+        use parquet_format_safe::thrift::protocol::TCompactOutputProtocol;
+        use parquet_format_safe::{
+            ColumnChunk as TColumnChunk, FileMetaData as TFileMetaData,
+            OffsetIndex as TOffsetIndex, PageLocation, RowGroup as TRowGroup,
+        };
+
+        let file = File::write(WriterVersion::PARQUET_1_0, Compression::LZ4_RAW, None, true);
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+        let pm_reader =
+            ParquetMetaReader::from_file_size(&file.parquet_meta, file.parquet_meta_size)?;
+        let rg = pm_reader.row_group(0)?;
+        let c0 = rg.column_chunk(0)?;
+        let chunk_start = c0.byte_range_start;
+        let chunk_len = c0.total_compressed;
+
+        let chunk_slice = &file.parquet[chunk_start as usize..(chunk_start + chunk_len) as usize];
+        let real_chunk = ColumnChunk {
+            bytes: ChunkBytes::from(chunk_slice),
+            compression: parquet2::compression::Compression::Lz4Raw,
+            descriptor: reconstruct_descriptor(2, 0, 0, 1, parquet2::schema::Repetition::Optional),
+            num_values: ROWS as i64,
+        };
+        let mut real_locs: Vec<(usize, usize, usize)> = Vec::new();
+        let mut off = 0usize;
+        let mut row_cursor = 0usize;
+        while off < chunk_slice.len() {
+            let Some((page, body)) = real_chunk.read_header_at(off)? else {
+                break;
+            };
+            if let SlicedPage::Data(dp) = page {
+                let rc = sliced_page_row_count(&dp, ColumnTypeTag::Long.into_type()).unwrap();
+                real_locs.push((off, body.end - off, row_cursor));
+                row_cursor += rc;
+            }
+            off = body.end;
+        }
+        assert!(real_locs.len() >= 4, "need multi-page column");
+
+        // Case A: shifted offset (+3 bytes) so header parsing fails when page bytes arrive.
+        let shifted_offset_locs = vec![PageLocation::new(
+            (chunk_start + 3) as i64,
+            (chunk_len - 3) as i32,
+            0,
+        )];
+
+        // Case B: valid page offsets & compressed sizes, but shifted first_row_index (+1 row
+        // on a page overlapping the requested 400..700 range) so hdr_rows != loc.row_count
+        // (Finding #4).
+        let overlap_idx = real_locs
+            .iter()
+            .position(|&(_, _, first_row)| first_row >= 400)
+            .unwrap_or(1)
+            .max(1);
+        let mut shifted_row_locs = Vec::new();
+        for (idx, &(rel_off, plen, first_row)) in real_locs.iter().enumerate() {
+            let bad_first_row = if idx == overlap_idx {
+                first_row + 1
+            } else {
+                first_row
+            };
+            shifted_row_locs.push(PageLocation::new(
+                (chunk_start + rel_off as u64) as i64,
+                plen as i32,
+                bad_first_row as i64,
+            ));
+        }
+
+        // Case C: valid page offsets & first_row_index, but wrong compressed_page_size (-4 bytes
+        // on a page overlapping 400..700), which leaves a gap before the next page: the index is
+        // rejected as a whole.
+        let mut bad_size_locs = Vec::new();
+        for (idx, &(rel_off, plen, first_row)) in real_locs.iter().enumerate() {
+            let bad_len = if idx == overlap_idx && plen > 4 {
+                plen - 4
+            } else {
+                plen
+            };
+            bad_size_locs.push(PageLocation::new(
+                (chunk_start + rel_off as u64) as i64,
+                bad_len as i32,
+                first_row as i64,
+            ));
+        }
+
+        // Case D: as case C, but the next page starts 4 bytes early and closes the gap, so only
+        // page_len != range.len() triggers fallback.
+        let mut early_locs = bad_size_locs.clone();
+        early_locs[overlap_idx + 1].offset -= 4;
+        early_locs[overlap_idx + 1].compressed_page_size += 4;
+
+        for (case_name, locs, is_contiguous) in [
+            ("bad_offset", shifted_offset_locs, true),
+            ("shifted_first_row_index", shifted_row_locs, true),
+            ("bad_compressed_size", bad_size_locs, false),
+            ("early_page", early_locs, true),
+        ] {
+            let mut oi_bytes = Vec::new();
+            {
+                let mut proto = TCompactOutputProtocol::new(&mut oi_bytes);
+                TOffsetIndex::new(locs)
+                    .write_to_out_protocol(&mut proto)
+                    .unwrap();
+            }
+            let oi_off = file.parquet.len() as u64;
+            let fake_meta = TFileMetaData {
+                version: 1,
+                schema: vec![],
+                num_rows: ROWS as i64,
+                row_groups: vec![TRowGroup {
+                    columns: vec![
+                        TColumnChunk {
+                            file_path: None,
+                            file_offset: 0,
+                            meta_data: None,
+                            offset_index_offset: Some(oi_off as i64),
+                            offset_index_length: Some(oi_bytes.len() as i32),
+                            column_index_offset: None,
+                            column_index_length: None,
+                            crypto_metadata: None,
+                            encrypted_column_metadata: None,
+                        },
+                        TColumnChunk {
+                            file_path: None,
+                            file_offset: 0,
+                            meta_data: None,
+                            offset_index_offset: None,
+                            offset_index_length: None,
+                            column_index_offset: None,
+                            column_index_length: None,
+                            crypto_metadata: None,
+                            encrypted_column_metadata: None,
+                        },
+                    ],
+                    total_byte_size: file.parquet.len() as i64,
+                    num_rows: ROWS as i64,
+                    sorting_columns: None,
+                    file_offset: None,
+                    total_compressed_size: None,
+                    ordinal: None,
+                }],
+                key_value_metadata: None,
+                created_by: None,
+                column_orders: None,
+                encryption_algorithm: None,
+                footer_signing_key_metadata: None,
+            };
+            let mut footer_bytes = Vec::new();
+            {
+                let mut proto = TCompactOutputProtocol::new(&mut footer_bytes);
+                fake_meta.write_to_out_protocol(&mut proto).unwrap();
+            }
+            let pi = FilePageIndex::from_thrift_footer(&footer_bytes, 1, 2, alloc.clone()).unwrap();
+            pi.load_offset_indexes_from_buffers(
+                0,
+                &[0],
+                oi_off + oi_bytes.len() as u64,
+                ROWS,
+                &[(oi_off, oi_bytes.as_slice())],
+                |_| Some((chunk_start, chunk_len)),
+            );
+            assert_eq!(
+                pi.get_cached_offset_index(0, 0).is_some(),
+                is_contiguous,
+                "{case_name}: a corrupt OffsetIndex whose pages follow each other should pass \
+                 the initial structural check"
+            );
+
+            let mut read = ReadFile::new(&file.parquet, 0);
+            let mut progress = DecodeProgress::default();
+            progress.begin(false);
+            let mut ctx = DecodeContext::new(std::ptr::null(), 0);
+            ctx.progress = &mut progress as *mut DecodeProgress;
+            ctx.page_index = Arc::as_ptr(&pi);
+            let wanted = WantedRows::Range(400..700);
+            let mut rounds = 0usize;
+            loop {
+                rounds += 1;
+                assert!(rounds < 64, "{case_name}: list_missing failed to converge");
+                list_missing(
+                    &mut ctx,
+                    &alloc,
+                    read.extents(),
+                    &pm_reader,
+                    &columns(),
+                    0,
+                    &wanted,
+                )?;
+                if !read.read_missing() {
+                    break;
+                }
+            }
+            assert!(
+                pi.get_cached_offset_index(0, 0).is_none(),
+                "{case_name}: corrupt OffsetIndex must be marked permanently absent"
+            );
+
+            let mut bufs = RowGroupBuffers::new(alloc.clone());
+            let decoded = decode_row_group(
+                &mut ctx,
+                &mut bufs,
+                ColumnChunkSource::Extents(read.extents()),
+                &pm_reader,
+                &columns(),
+                0,
+                400,
+                700,
+            )?;
+            assert_eq!(decoded, ROWS);
+            file.check(&[(400, 700)], std::slice::from_ref(&bufs));
+        }
+
+        // Also verify direct-seek path rejects shifted_first_row_index and falls back cleanly.
+        let mut bad_pages = crate::allocator::AcVec::new_in(alloc.clone());
+        for (idx, &(rel_off, plen, first_row)) in real_locs.iter().enumerate() {
+            let bad_first_row = if idx == 1 { first_row + 1 } else { first_row };
+            let next_first_row = if idx + 1 < real_locs.len() {
+                if idx + 1 == 1 {
+                    real_locs[idx + 1].2 + 1
+                } else {
+                    real_locs[idx + 1].2
+                }
+            } else {
+                ROWS
+            };
+            bad_pages.push(ValidatedPageLocation {
+                rel_offset: rel_off,
+                compressed_size: plen,
+                first_row_index: bad_first_row,
+                row_count: next_first_row - bad_first_row,
+            })?;
+        }
+        let bad_oi = ValidatedOffsetIndex {
+            pages: bad_pages,
+            dict_range: None,
+            rg_row_count: ROWS,
+        };
+        let mut ctx = DecodeContext::new(file.parquet.as_ptr(), file.parquet.len() as u64);
+        let mut bufs = crate::parquet_read::ColumnChunkBuffers::new(alloc.clone());
+        let col_info = crate::parquet::qdb_metadata::QdbMetaCol {
+            id: Some(0),
+            column_type: ColumnTypeTag::Long.into_type(),
+            column_top: 0,
+            format: None,
+            ascii: None,
+        };
+        let decoded = crate::parquet_read::decode_column::decode_column_chunk_with_options(
+            &mut ctx,
+            &mut bufs,
+            real_chunk,
+            col_info,
+            crate::parquet_read::decode_column::DecodeColumnOptions {
+                row_lo: 0,
+                row_hi: 250,
+                column_name: "l",
+                row_group_index: 0,
+                reset_bufs: true,
+                records_top_rows: false,
+                window: None,
+                offset_index: Some(&bad_oi),
+                page_index: None,
+                col_index: 0,
+                allow_borrowed_data: false,
+                allow_borrowed_varchar: false,
+                want_dict_codes: false,
+                defer_varchar_slice_fixup: false,
+            },
+        )?;
+        assert_eq!(decoded, ROWS);
+        let vals = unsafe { std::slice::from_raw_parts(bufs.data_ptr as *const i64, 250) };
+        for (idx, &v) in vals.iter().enumerate() {
+            let expected = if idx % 7 == 0 { i64::MIN } else { idx as i64 };
+            assert_eq!(v, expected, "direct-seek fallback row {idx} mismatch");
+        }
+        Ok(())
+    }
+
+    /// A column chunk with mixed dictionary-encoded pages and PLAIN fallback pages
+    /// decoded in explicit-IO (`FileExtents`) mode with a sparse filtered window skipping
+    /// intermediate pages must:
+    /// 1) hydrate headers ONLY for pages overlapping `wanted` (no `InvalidLayout` on unread pages),
+    /// 2) preserve the cached `OffsetIndex` (do NOT mark it permanently absent when `ready == 0`),
+    /// 3) check `is_dictionary` / `can_dict_codes` strictly against pages overlapping `wanted`.
+    #[test]
+    fn mixed_dict_and_plain_pages_in_extents_preserve_offset_index() -> ParquetResult<()> {
+        use crate::parquet_read::decode_progress::{sliced_page_row_count, SlicedPage};
+        use std::ops::Range;
+        let props = WriterProperties::builder()
+            .set_writer_version(WriterVersion::PARQUET_1_0)
+            .set_compression(Compression::LZ4_RAW)
+            .set_data_page_row_count_limit(50)
+            .set_write_batch_size(50)
+            .set_dictionary_page_size_limit(256);
+        let file = File::write_rows(ROWS, props, None, false);
+        let pi = build_page_index_for_file(&file);
+        let pm_reader =
+            ParquetMetaReader::from_file_size(&file.parquet_meta, file.parquet_meta_size)?;
+        let rg = pm_reader.row_group(0)?;
+        let v_chunk_raw = rg.column_chunk(1)?;
+        let v_start = v_chunk_raw.byte_range_start as usize;
+        let v_len = v_chunk_raw.total_compressed as usize;
+        let v_slice = &file.parquet[v_start..v_start + v_len];
+
+        // Confirm the generated varchar chunk genuinely has a dictionary page, >=1 dict data page,
+        // and >=2 PLAIN fallback data pages.
+        let v_full_chunk = ColumnChunk {
+            bytes: ChunkBytes::from(v_slice),
+            compression: parquet2::compression::Compression::Lz4Raw,
+            descriptor: reconstruct_descriptor(6, 0, 0, 1, parquet2::schema::Repetition::Optional),
+            num_values: ROWS as i64,
+        };
+        let mut dict_pages = 0usize;
+        let mut rle_dict_data_pages: Vec<Range<usize>> = Vec::new();
+        let mut plain_data_pages: Vec<Range<usize>> = Vec::new();
+        let mut off = 0usize;
+        let mut row_cursor = 0usize;
+        while off < v_slice.len() {
+            let Some((page, body)) = v_full_chunk.read_header_at(off)? else {
+                break;
+            };
+            match page {
+                SlicedPage::Dict(_) => dict_pages += 1,
+                SlicedPage::Data(dp) => {
+                    let rc = sliced_page_row_count(&dp, ColumnTypeTag::VarcharSlice.into_type())
+                        .unwrap();
+                    let range = row_cursor..row_cursor + rc;
+                    if matches!(
+                        dp.encoding(),
+                        parquet2::encoding::Encoding::RleDictionary
+                            | parquet2::encoding::Encoding::PlainDictionary
+                    ) {
+                        rle_dict_data_pages.push(range);
+                    } else {
+                        plain_data_pages.push(range);
+                    }
+                    row_cursor += rc;
+                }
+            }
+            off = body.end;
+        }
+        assert_eq!(dict_pages, 1, "expected 1 dictionary page");
+        assert!(
+            !rle_dict_data_pages.is_empty(),
+            "expected >= 1 dict-encoded data page"
+        );
+        assert!(
+            plain_data_pages.len() >= 3,
+            "expected >= 3 PLAIN fallback data pages, got {}",
+            plain_data_pages.len()
+        );
+        assert!(
+            pi.get_cached_offset_index(0, 1).is_some(),
+            "expected valid cached OffsetIndex for column 1"
+        );
+
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+        let v_cols = [(1i32, ColumnTypeTag::VarcharSlice.into_type())];
+
+        // Subtest A: sparse filter hitting first dict page AND last PLAIN page, skipping
+        // middle unread pages completely.
+        let hit_dict_row = rle_dict_data_pages[0].start as i64 + 1;
+        let hit_last_plain_row = plain_data_pages.last().unwrap().start as i64 + 1;
+        let sparse_rows = [hit_dict_row, hit_last_plain_row];
+        {
+            let mut read = ReadFile::new(&file.parquet, 0);
+            let mut progress = DecodeProgress::default();
+            progress.begin(false);
+            let mut ctx = DecodeContext::new(std::ptr::null(), 0);
+            ctx.progress = &mut progress as *mut DecodeProgress;
+            ctx.page_index = Arc::as_ptr(&pi);
+            ctx.allow_borrowed_data = true;
+            let wanted = WantedRows::List { first: 0, offsets: &sparse_rows };
+            loop {
+                list_missing(
+                    &mut ctx,
+                    &alloc,
+                    read.extents(),
+                    &pm_reader,
+                    &v_cols,
+                    0,
+                    &wanted,
+                )?;
+                if !read.read_missing() {
+                    break;
+                }
+            }
+            let mut bufs = RowGroupBuffers::new(alloc.clone());
+            let decoded = decode_row_group_filtered::<false>(
+                &mut ctx,
+                &mut bufs,
+                ColumnChunkSource::Extents(read.extents()),
+                &pm_reader,
+                0,
+                &v_cols,
+                0,
+                0,
+                ROWS,
+                &sparse_rows,
+            )?;
+            assert_eq!(decoded, sparse_rows.len());
+            assert!(
+                pi.get_cached_offset_index(0, 1).is_some(),
+                "OffsetIndex must remain cached when skipping unread pages"
+            );
+            let actual: Vec<Option<String>> = bufs.column_bufs[0]
+                .aux_vec
+                .as_chunks::<16>()
+                .0
+                .iter()
+                .map(|entry| read_varchar_slice(entry))
+                .collect();
+            let expected: Vec<Option<String>> = sparse_rows
+                .iter()
+                .map(|&r| (r % 5 != 0).then(|| varchar(r as usize, false)))
+                .collect();
+            assert_eq!(actual, expected);
+        }
+
+        // Subtest B: filter hitting ONLY a PLAIN fallback page with `dict_columns` requested.
+        // Neither the dictionary page nor the earlier dict/PLAIN pages are fetched or needed;
+        // decode must succeed without InvalidLayout and keep OffsetIndex intact.
+        let plain_only_row = plain_data_pages.last().unwrap().start as i64 + 2;
+        let plain_rows = [plain_only_row];
+        {
+            let mut read = ReadFile::new(&file.parquet, 0);
+            let mut progress = DecodeProgress::default();
+            progress.begin(false);
+            let mut ctx = DecodeContext::new(std::ptr::null(), 0);
+            ctx.progress = &mut progress as *mut DecodeProgress;
+            ctx.page_index = Arc::as_ptr(&pi);
+            ctx.allow_borrowed_data = true;
+            let dict_word = [1u64];
+            ctx.dict_columns_ptr = dict_word.as_ptr();
+            ctx.dict_columns_words = 1;
+            let wanted = WantedRows::List { first: 0, offsets: &plain_rows };
+            loop {
+                list_missing(
+                    &mut ctx,
+                    &alloc,
+                    read.extents(),
+                    &pm_reader,
+                    &v_cols,
+                    0,
+                    &wanted,
+                )?;
+                if !read.read_missing() {
+                    break;
+                }
+            }
+            let mut bufs = RowGroupBuffers::new(alloc.clone());
+            let decoded = decode_row_group_filtered::<false>(
+                &mut ctx,
+                &mut bufs,
+                ColumnChunkSource::Extents(read.extents()),
+                &pm_reader,
+                0,
+                &v_cols,
+                0,
+                0,
+                ROWS,
+                &plain_rows,
+            )?;
+            assert_eq!(decoded, 1);
+            assert!(
+                pi.get_cached_offset_index(0, 1).is_some(),
+                "OffsetIndex must remain cached on PLAIN-only window"
+            );
+            assert_eq!(
+                bufs.column_bufs[0].dict_id, 0,
+                "PLAIN-only window must not emit dict codes"
+            );
+            let actual = read_varchar_slice(&bufs.column_bufs[0].aux_vec[0..16]);
+            let expected =
+                (plain_only_row % 5 != 0).then(|| varchar(plain_only_row as usize, false));
+            assert_eq!(actual, expected);
+        }
+        Ok(())
+    }
+
+    /// `ensure_dict_header` must compare `page_len <= dict.range.len()`, NOT
+    /// `dict.range.end`, so a dict page starting at a non-zero offset whose header reports a
+    /// page length exceeding `dict.range.len()` (yet `<= dict.range.end`) is rejected.
+    #[test]
+    fn ensure_dict_header_checks_dict_range_len_not_end() -> ParquetResult<()> {
+        use crate::parquet_read::decode_progress::SlicedPage;
+        use crate::parquet_read::page_index::{ValidatedOffsetIndex, ValidatedPageLocation};
+
+        let file = File::write(WriterVersion::PARQUET_1_0, Compression::LZ4_RAW, None, true);
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+        let pm_reader =
+            ParquetMetaReader::from_file_size(&file.parquet_meta, file.parquet_meta_size)?;
+        let c1 = pm_reader.row_group(0)?.column_chunk(1)?;
+        let v_start = c1.byte_range_start as usize;
+        let v_len = c1.total_compressed as usize;
+        let v_slice = &file.parquet[v_start..v_start + v_len];
+
+        // Find exact dictionary page length at offset 0 of v_slice.
+        let v_chunk_orig = ColumnChunk {
+            bytes: ChunkBytes::from(v_slice),
+            compression: parquet2::compression::Compression::Lz4Raw,
+            descriptor: reconstruct_descriptor(6, 0, 0, 1, parquet2::schema::Repetition::Optional),
+            num_values: ROWS as i64,
+        };
+        let (SlicedPage::Dict(_), dict_body) = v_chunk_orig.read_header_at(0)?.unwrap() else {
+            panic!("expected dict page at offset 0");
+        };
+        let real_dict_len = dict_body.end;
+        assert!(real_dict_len > 16);
+        let (SlicedPage::Data(_), data_body) = v_chunk_orig.read_header_at(real_dict_len)?.unwrap()
+        else {
+            panic!("expected data page after dict page");
+        };
+        let first_data_len = data_body.end - real_dict_len;
+        assert!(first_data_len >= 4);
+
+        // Prepend a valid data page (`first_data_len` bytes) before `v_slice` so offset 0
+        // holds valid Thrift pages with a single dictionary page when `fallback_to_read_directory`
+        // runs, then claim `dict_range = prefix .. prefix + (real_dict_len - 4)`.
+        // Here `real_dict_len > dict.range.len()` (real_dict_len - 4),
+        // yet `real_dict_len <= dict.range.end` (first_data_len + real_dict_len - 4)!
+        let prefix = first_data_len;
+        let mut padded = Vec::with_capacity(prefix + v_slice.len());
+        padded.extend_from_slice(&v_slice[real_dict_len..real_dict_len + first_data_len]);
+        padded.extend_from_slice(v_slice);
+        let padded_chunk = ColumnChunk {
+            bytes: ChunkBytes::from(padded.as_slice()),
+            compression: parquet2::compression::Compression::Lz4Raw,
+            descriptor: reconstruct_descriptor(6, 0, 0, 1, parquet2::schema::Repetition::Optional),
+            num_values: ROWS as i64,
+        };
+
+        let bad_dict_end = prefix + real_dict_len - 4;
+        assert!(real_dict_len > bad_dict_end - prefix);
+        assert!(real_dict_len <= bad_dict_end);
+
+        let mut pages = crate::allocator::AcVec::new_in(alloc.clone());
+        pages.push(ValidatedPageLocation {
+            rel_offset: bad_dict_end,
+            compressed_size: padded.len() - bad_dict_end,
+            first_row_index: 0,
+            row_count: ROWS,
+        })?;
+        let bad_oi = ValidatedOffsetIndex {
+            pages,
+            dict_range: Some(prefix..bad_dict_end),
+            rg_row_count: ROWS,
+        };
+
+        let mut progress = DecodeProgress::default();
+        let col_type = ColumnTypeTag::VarcharSlice.into_type();
+        let parts = progress.chunk(1).begin_with_offset_index(
+            &padded_chunk,
+            0,
+            col_type,
+            &alloc,
+            &mut Vec::new(),
+            Some(&bad_oi),
+        )?;
+        assert!(parts.state.has_offset_index);
+        let mut decompressed = 0u64;
+        let ok = parts.state.ensure_dict_header(
+            &padded_chunk,
+            col_type,
+            &mut Vec::new(),
+            &mut decompressed,
+        )?;
+        assert!(
+            !ok,
+            "ensure_dict_header must reject page_len ({real_dict_len}) > dict.range.len() ({})",
+            bad_dict_end - prefix
+        );
+        assert!(
+            !parts.state.has_offset_index,
+            "rejection must trigger fallback clearing has_offset_index"
+        );
+        Ok(())
+    }
+
+    /// The pages of a chunk that holds `parts` one after the other, each a dictionary page and data
+    /// pages of `PAGE_ROWS` rows, or that dictionary page alone when the part has no rows: what
+    /// QuestDB 9.3.1 wrote for a row group with the rows of several partitions. Returns the bytes
+    /// and the index of the data pages that such a file has.
+    fn chunk_of_parts(
+        parts: &[(&str, usize)],
+        compression: Compression,
+    ) -> (Vec<u8>, Vec<PageLocation>) {
+        let schema = Arc::new(
+            Type::group_type_builder("schema")
+                .with_fields(vec![Arc::new(
+                    Type::primitive_type_builder("v", PhysicalType::BYTE_ARRAY)
+                        .with_repetition(Repetition::OPTIONAL)
+                        .build()
+                        .unwrap(),
+                )])
+                .build()
+                .unwrap(),
+        );
+        let (mut chunk, mut pages, mut rows) = (Vec::new(), Vec::new(), 0);
+        for &(name, part_rows) in parts {
+            let props = WriterProperties::builder()
+                .set_writer_version(WriterVersion::PARQUET_1_0)
+                .set_compression(compression)
+                .set_data_page_row_count_limit(PAGE_ROWS)
+                .set_write_batch_size(PAGE_ROWS);
+            let mut cursor = Cursor::new(Vec::new());
+            let mut writer =
+                SerializedFileWriter::new(&mut cursor, schema.clone(), Arc::new(props.build()))
+                    .unwrap();
+            let mut rg = writer.next_row_group().unwrap();
+            let mut column = rg.next_column().unwrap().unwrap();
+            let values: Vec<ByteArray> = (0..part_rows.max(1))
+                .filter_map(|row| part_value(name, row))
+                .map(|value| ByteArray::from(value.as_str()))
+                .collect();
+            let defs: Vec<i16> = (0..part_rows.max(1))
+                .map(|row| i16::from(part_value(name, row).is_some()))
+                .collect();
+            column
+                .typed::<ByteArrayType>()
+                .write_batch(&values, Some(&defs), None)
+                .unwrap();
+            column.close().unwrap();
+            rg.close().unwrap();
+            writer.close().unwrap();
+            let file = cursor.into_inner();
+            let options = ReadOptionsBuilder::new().with_page_index().build();
+            let reader =
+                SerializedFileReader::new_with_options(bytes::Bytes::from(file.clone()), options)
+                    .unwrap();
+            let index = &reader.metadata().offset_index().unwrap()[0][0].page_locations;
+            let (start, len) = reader.metadata().row_group(0).column(0).byte_range();
+            let first_page = index[0].offset as usize;
+            let end = match part_rows {
+                0 => first_page,
+                _ => (start + len) as usize,
+            };
+            if part_rows > 0 {
+                pages.extend(index.iter().map(|page| PageLocation {
+                    offset: page.offset - start as i64 + chunk.len() as i64,
+                    compressed_page_size: page.compressed_page_size,
+                    first_row_index: page.first_row_index + rows as i64,
+                }));
+            }
+            chunk.extend_from_slice(&file[start as usize..end]);
+            rows += part_rows;
+        }
+        (chunk, pages)
+    }
+
+    /// The value of row `row` of the part `name`: NULL in every 5th row, and one of 13.
+    fn part_value(name: &str, row: usize) -> Option<String> {
+        (!row.is_multiple_of(5)).then(|| format!("{name}-{:03}", row % 13))
+    }
+
+    /// A page indexes the dictionary before it, whatever the path that reads the chunk and whatever
+    /// the index of the file tells of its pages: a decode in windows or not, of a range or of the
+    /// rows of a filter, of values or of dictionary codes.
+    #[test]
+    fn a_page_reads_the_dictionary_before_it() -> ParquetResult<()> {
+        let column_type = ColumnTypeTag::VarcharSlice.into_type();
+        for (name, parts) in [
+            (
+                "a dictionary for each partition",
+                &[("alpha", 300), ("beta", 250), ("gamma", 200)][..],
+            ),
+            ("two dictionaries first", &[("alpha", 0), ("beta", 400)][..]),
+            (
+                "two dictionaries between pages",
+                &[("alpha", 200), ("beta", 0), ("gamma", 200)][..],
+            ),
+        ] {
+            let values: Vec<Option<String>> = parts
+                .iter()
+                .flat_map(|&(name, rows)| (0..rows).map(move |row| part_value(name, row)))
+                .collect();
+            let rows = values.len();
+            for compression in [Compression::UNCOMPRESSED, Compression::LZ4_RAW] {
+                let (bytes, pages) = chunk_of_parts(parts, compression);
+                let index = serialize_offset_index(pages);
+                let tas = TestAllocatorState::new();
+                // what a reader takes from the index of such a file
+                let offset_index = parse_and_validate_offset_index(
+                    &index,
+                    0,
+                    bytes.len() as u64,
+                    rows,
+                    &tas.allocator(),
+                );
+                let chunk = || ColumnChunk {
+                    bytes: ChunkBytes::from(bytes.as_slice()),
+                    compression: match compression {
+                        Compression::UNCOMPRESSED => Uncompressed,
+                        _ => parquet2::compression::Compression::Lz4Raw,
+                    },
+                    descriptor: reconstruct_descriptor(
+                        6,
+                        0,
+                        0,
+                        1,
+                        parquet2::schema::Repetition::Optional,
+                    ),
+                    num_values: rows as i64,
+                };
+                let col_info = QdbMetaCol {
+                    column_type,
+                    column_top: 0,
+                    format: None,
+                    ascii: Some(true),
+                    id: None,
+                };
+                // the rows a window reads: all, those of one page, those of two dictionaries
+                for (lo, hi) in [(0, rows), (220, 280), (150, 350), (rows - 20, rows)] {
+                    let every_third: Vec<i64> = (0..(hi - lo) as i64).step_by(3).collect();
+                    for (has_index, is_windowed, is_filtered, want_dict_codes) in
+                        (0..16).map(|at| (at & 1 != 0, at & 2 != 0, at & 4 != 0, at & 8 != 0))
+                    {
+                        let case = format!(
+                            "{name}, {compression:?}, rows {lo}..{hi}, index {has_index}, \
+                             window {is_windowed}, filter {is_filtered}, codes {want_dict_codes}"
+                        );
+                        let mut ctx = DecodeContext::new(bytes.as_ptr(), bytes.len() as u64);
+                        let mut bufs = ColumnChunkBuffers::new(tas.allocator());
+                        let mut progress = DecodeProgress::default();
+                        let mut window_pages = WindowPages::default();
+                        let opts = DecodeColumnOptions {
+                            row_lo: lo,
+                            row_hi: hi,
+                            column_name: "v",
+                            row_group_index: 0,
+                            reset_bufs: true,
+                            records_top_rows: false,
+                            window: is_windowed.then(|| WindowDecode {
+                                progress: progress.chunk(0),
+                                pages: &mut window_pages,
+                            }),
+                            offset_index: offset_index.as_ref().filter(|_| has_index),
+                            page_index: None,
+                            col_index: 0,
+                            allow_borrowed_data: false,
+                            allow_borrowed_varchar: true,
+                            want_dict_codes,
+                            defer_varchar_slice_fixup: false,
+                        };
+                        let expected: Vec<Option<String>> = if is_filtered {
+                            decode_column_chunk_filtered_with_options::<false>(
+                                &mut ctx,
+                                &mut bufs,
+                                chunk(),
+                                col_info,
+                                &every_third,
+                                opts,
+                            )
+                            .unwrap_or_else(|error| panic!("{case}: {error}"));
+                            values[lo..hi].iter().step_by(3).cloned().collect()
+                        } else {
+                            decode_column_chunk_with_options(
+                                &mut ctx,
+                                &mut bufs,
+                                chunk(),
+                                col_info,
+                                opts,
+                            )
+                            .unwrap_or_else(|error| panic!("{case}: {error}"));
+                            values[lo..hi].to_vec()
+                        };
+                        assert_eq!(expected, read_varchars(&bufs), "{case}");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The values of the rows of `bufs`, decoded to VarcharSlice entries or to dictionary codes.
+    fn read_varchars(bufs: &ColumnChunkBuffers) -> Vec<Option<String>> {
+        // SAFETY: a decode leaves the address and the size of the entries, which the buffers keep.
+        let aux = unsafe { std::slice::from_raw_parts(bufs.aux_ptr, bufs.aux_size) };
+        let entries = aux.as_chunks::<16>().0;
+        if bufs.dict_id == 0 {
+            return entries.iter().map(|e| read_varchar_slice(e)).collect();
+        }
+        let codes = bufs.data_vec.as_chunks::<4>().0.iter();
+        codes
+            .map(|code| usize::try_from(i32::from_le_bytes(*code)).ok())
+            .map(|code| code.and_then(|code| read_varchar_slice(&entries[code])))
+            .collect()
     }
 }

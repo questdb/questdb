@@ -28,7 +28,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.sql.Function;
 import io.questdb.griffin.SqlException;
-import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.functions.table.ArithmeticSeries;
 import io.questdb.std.IntList;
 
 /**
@@ -43,14 +43,12 @@ public class GenerateSeriesTimestampRecordCursorFactory extends GenerateSeriesLo
     }
 
     @Override
-    void openSeries(SqlExecutionContext executionContext, ArithmeticSeries series) throws SqlException {
-        try (var ignored = arguments.open(executionContext)) {
-            series.of(
-                    timestampDriver.from(startFunc.getTimestamp(null), ColumnType.getTimestampType(startFunc.getType())),
-                    timestampDriver.from(endFunc.getTimestamp(null), ColumnType.getTimestampType(endFunc.getType())),
-                    stepFunc.getLong(null),
-                    stepPosition
-            );
-        }
+    void readArguments(ArithmeticSeries series) throws SqlException {
+        series.of(
+                timestampDriver.from(startFunc.getTimestamp(null), ColumnType.getTimestampType(startFunc.getType())),
+                timestampDriver.from(endFunc.getTimestamp(null), ColumnType.getTimestampType(endFunc.getType())),
+                stepFunc.getLong(null),
+                stepPosition
+        );
     }
 }

@@ -203,6 +203,7 @@ public class SqlParser {
     private final ObjectPool<ExpressionNode> expressionNodePool;
     private final ExpressionParser expressionParser;
     private final ExpressionTreeBuilder expressionTreeBuilder;
+    private final SqlHintParser hintParser;
     // The lexers from viewLexers that have parsed a view body or a copy of a declared sub-query
     // and are not reading now, each still set to the text it parsed. borrowViewLexer() hands them
     // out to parse that text again.
@@ -404,6 +405,7 @@ public class SqlParser {
         this.pivotAliasPositions = tableNamePositions;
         this.tableNamePositions = tableNamePositions;
         this.characterStore = characterStore;
+        this.hintParser = new SqlHintParser(characterStore);
         final int viewLexerPoolCapacity = configuration.getViewLexerPoolCapacity();
         this.viewAuditModelPool = new ObjectPool<>(ViewAuditModel.FACTORY, viewLexerPoolCapacity, viewLexerPoolCapacity);
         this.viewLexers = new ObjectPool<>(this::createLexer, viewLexerPoolCapacity, viewLexerPoolCapacity);
@@ -1102,6 +1104,10 @@ public class SqlParser {
         return SqlException.parserErr(lexer.lastTokenPosition(), tok, msg);
     }
 
+    private static SqlException errAnalyzedStatement(GenericLexer lexer) {
+        return SqlException.$(lexer.lastTokenPosition(), "EXPLAIN ANALYZE runs the statement and supports SELECT queries only");
+    }
+
     private static SqlException errUnexpected(GenericLexer lexer, CharSequence token) {
         return SqlException.unexpectedToken(lexer.lastTokenPosition(), token);
     }
@@ -1296,6 +1302,13 @@ public class SqlParser {
             t++;
         }
         return t == tokenLen;
+    }
+
+    /**
+     * Whether {@code tok} opens a statement that changes data or tables. The words are names only in quotes.
+     */
+    private static boolean isStatementKeyword(CharSequence tok) {
+        return isCreateKeyword(tok) || isInsertKeyword(tok) || isUpdateKeyword(tok) || isDropKeyword(tok) || isAlterKeyword(tok);
     }
 
     private static boolean isValidSampleByPeriodLetter(CharSequence token) {
@@ -3092,10 +3105,12 @@ public class SqlParser {
         final CharSequence tok = tok(lexer, "'create', 'rename' or 'select'");
 
         if (isExplainKeyword(tok)) {
-            int format = parseExplainOptions(lexer, tok);
-            ExecutionModel model = parseExplain(lexer, executionContext, sqlParserCallback);
             ExplainModel explainModel = explainModelPool.next();
-            explainModel.setFormat(format);
+            final int analyzePosition = parseAnalyze(lexer);
+            explainModel.setAnalyzePosition(analyzePosition);
+            explainModel.setFormat(ExplainModel.FORMAT_TEXT);
+            parseExplainOptions(lexer, analyzePosition >= 0 ? "analyze" : tok, explainModel);
+            ExecutionModel model = parseExplain(lexer, executionContext, sqlParserCallback, explainModel.isAnalyze());
             explainModel.setModel(model);
             return explainModel;
         }
@@ -3125,7 +3140,7 @@ public class SqlParser {
         }
 
         if (isWithKeyword(tok)) {
-            return parseWith(lexer, executionContext, sqlParserCallback);
+            return parseWith(lexer, executionContext, sqlParserCallback, false);
         }
 
         if (isCompileKeyword(tok)) {
@@ -3137,6 +3152,33 @@ public class SqlParser {
         }
 
         return parseSelect(lexer, sqlParserCallback, parseQueryVariables(lexer, executionContext, sqlParserCallback));
+    }
+
+    /**
+     * Reads ANALYZE after EXPLAIN and returns its position, or reads nothing and returns -1. The word is a plain name
+     * elsewhere: EXPLAIN of the implicit SELECT over a table or a view of that name, as in EXPLAIN analyze WHERE x = 1,
+     * keeps its meaning, unless what follows can only open a statement.
+     */
+    private int parseAnalyze(GenericLexer lexer) throws SqlException {
+        final GenericLexer lookahead = borrowLookaheadLexer(lexer.getContent(), lexer.lastTokenPosition() + "explain".length());
+        try {
+            CharSequence tok = SqlUtil.fetchNext(lookahead);
+            if (tok == null || !isAnalyzeKeyword(tok)) {
+                return -1;
+            }
+            if (getVisibleTableTokenIfExists("analyze") != null) {
+                tok = SqlUtil.fetchNext(lookahead);
+                final boolean isStatementAhead = tok != null && (isSelectKeyword(tok) || isWithKeyword(tok) || isStatementKeyword(tok) || isRefreshKeyword(tok) || Chars.equals(tok, '(')
+                        || isDeclareKeyword(tok) && isMarkedDeclarationAhead(lexer.getContent(), lookahead.lastTokenPosition() + tok.length()));
+                if (!isStatementAhead) {
+                    return -1;
+                }
+            }
+        } finally {
+            viewLexers.release(lookahead);
+        }
+        tok(lexer, "'analyze'");
+        return lexer.lastTokenPosition();
     }
 
     /**
@@ -5461,6 +5503,7 @@ public class SqlParser {
         select.setModelPosition(model.getModelPosition());
         SqlUtil.addSelectStar(select, queryColumnPool, expressionNodePool);
         select.setArtificialStar(false);
+        select.setComputedSetOrderWrapper(true);
         select.setSelectModelType(QueryModel.SELECT_MODEL_CHOOSE);
         select.setNestedModel(from);
         select.setLimit(last.getLimitLo(), last.getLimitHi());
@@ -5751,13 +5794,17 @@ public class SqlParser {
         return updateQueryModel;
     }
 
-    // doesn't allow copy, rename
+    // doesn't allow copy, rename; EXPLAIN ANALYZE, which runs the statement, allows a query alone
     private ExecutionModel parseExplain(
             GenericLexer lexer,
             SqlExecutionContext executionContext,
-            SqlParserCallback sqlParserCallback
+            SqlParserCallback sqlParserCallback,
+            boolean isAnalyze
     ) throws SqlException {
-        final CharSequence tok = tok(lexer, "'create', 'format', 'insert', 'update', 'select' or 'with'");
+        final CharSequence tok = tok(lexer, isAnalyze ? "'select' or 'with'" : "'create', 'format', 'insert', 'update', 'select' or 'with'");
+        if (isAnalyze && (isStatementKeyword(tok) || isRefreshKeyword(tok))) {
+            throw errAnalyzedStatement(lexer);
+        }
 
         // the client's variables reach the statements parse0() lets read them, see there
         if (isSelectKeyword(tok)) {
@@ -5777,7 +5824,7 @@ public class SqlParser {
         }
 
         if (isWithKeyword(tok)) {
-            return parseWith(lexer, executionContext, sqlParserCallback);
+            return parseWith(lexer, executionContext, sqlParserCallback, isAnalyze);
         }
 
         if (isDropKeyword(tok) || isAlterKeyword(tok) || isRefreshKeyword(tok)) {
@@ -5789,31 +5836,71 @@ public class SqlParser {
         return parseSelect(lexer, sqlParserCallback, parseQueryVariables(lexer, executionContext, sqlParserCallback));
     }
 
-    private int parseExplainOptions(GenericLexer lexer, CharSequence prevTok) throws SqlException {
-        int parenthesisPos = lexer.getPosition();
-        CharSequence explainTok = GenericLexer.immutableOf(prevTok);
-        CharSequence tok = tok(lexer, "'create', 'insert', 'update', 'select', 'with' or '('");
-        if (Chars.equals(tok, '(')) {
-            tok = tok(lexer, "'format'");
+    private void parseExplainOptions(GenericLexer lexer, CharSequence prevTok, ExplainModel explainModel) throws SqlException {
+        final int parenthesisPos = lexer.getPosition();
+        final CharSequence explainTok = GenericLexer.immutableOf(prevTok);
+        final boolean hasPrefixAnalyze = explainModel.isAnalyze();
+        CharSequence tok = tok(lexer, hasPrefixAnalyze ? "'select', 'with' or '('" : "'create', 'insert', 'update', 'select', 'with' or '('");
+        if (!Chars.equals(tok, '(')) {
+            lexer.unparseLast();
+            return;
+        }
+        tok = tok(lexer, "'analyze' or 'format'");
+        if (!isFormatKeyword(tok) && !isAnalyzeKeyword(tok)) {
+            lexer.backTo(parenthesisPos, explainTok);
+            return;
+        }
+        // Preserve EXPLAIN (analyze) when a table named "analyze" exists and nothing follows ')' as a statement.
+        if (!hasPrefixAnalyze && isAnalyzeKeyword(tok) && getVisibleTableTokenIfExists("analyze") != null) {
+            final GenericLexer lookahead = borrowLookaheadLexer(lexer.getContent(), lexer.lastTokenPosition() + tok.length());
+            try {
+                final CharSequence afterAnalyze = SqlUtil.fetchNext(lookahead);
+                if (afterAnalyze != null && Chars.equals(afterAnalyze, ')')) {
+                    final CharSequence afterParen = SqlUtil.fetchNext(lookahead);
+                    final boolean isStatementAhead = afterParen != null && (isSelectKeyword(afterParen)
+                            || isWithKeyword(afterParen) || isStatementKeyword(afterParen) || isRefreshKeyword(afterParen)
+                            || Chars.equals(afterParen, '(')
+                            || isDeclareKeyword(afterParen) && isMarkedDeclarationAhead(lexer.getContent(), lookahead.lastTokenPosition() + afterParen.length()));
+                    if (!isStatementAhead) {
+                        lexer.backTo(parenthesisPos, explainTok);
+                        return;
+                    }
+                }
+            } finally {
+                viewLexers.release(lookahead);
+            }
+        }
+        boolean hasFormat = false;
+        boolean hasAnalyze = hasPrefixAnalyze;
+        while (true) {
             if (isFormatKeyword(tok)) {
+                if (hasFormat) {
+                    throw SqlException.$(lexer.lastTokenPosition(), "duplicate explain option: format");
+                }
                 tok = tok(lexer, "'text', 'json', 'basic', 'typical' or 'all'");
                 final int format = explainFormat(tok);
-                if (format != 0) {
-                    tok = tok(lexer, "')'");
-                    if (!Chars.equals(tok, ')')) {
-                        throw SqlException.$((lexer.lastTokenPosition()), "unexpected explain option found");
-                    }
-                    return format;
-                } else {
-                    throw SqlException.$((lexer.lastTokenPosition()), "unexpected explain format found");
+                if (format == 0) {
+                    throw SqlException.$(lexer.lastTokenPosition(), "unexpected explain format found");
                 }
+                explainModel.setFormat(format);
+                hasFormat = true;
+            } else if (isAnalyzeKeyword(tok)) {
+                if (hasAnalyze) {
+                    throw SqlException.$(lexer.lastTokenPosition(), "duplicate explain option: analyze");
+                }
+                explainModel.setAnalyzePosition(lexer.lastTokenPosition());
+                hasAnalyze = true;
             } else {
-                lexer.backTo(parenthesisPos, explainTok);
-                return ExplainModel.FORMAT_TEXT;
+                throw SqlException.$(lexer.lastTokenPosition(), "unexpected explain option found");
             }
-        } else {
-            lexer.unparseLast();
-            return ExplainModel.FORMAT_TEXT;
+            tok = tok(lexer, "',' or ')'");
+            if (Chars.equals(tok, ')')) {
+                return;
+            }
+            if (!Chars.equals(tok, ',')) {
+                throw SqlException.$(lexer.lastTokenPosition(), "unexpected explain option found");
+            }
+            tok = tok(lexer, "'analyze' or 'format'");
         }
     }
 
@@ -6425,80 +6512,6 @@ public class SqlParser {
             throw SqlException.position(lexer.lastTokenPosition()).put("expected 'from'");
         }
         parseTableName(lexer, model);
-    }
-
-    private void parseHints(GenericLexer lexer, QueryModel model) {
-        CharSequence hintToken;
-        boolean parsingParams = false;
-        CharSequence hintKey = null;
-        CharacterStoreEntry hintValuesEntry = null;
-        boolean error = false;
-        while ((hintToken = SqlUtil.fetchNextHintToken(lexer)) != null) {
-            if (error) {
-                // if in error state, just consume the rest of hints, but ignore them
-                // since in error state we cannot reliably parse them
-                continue;
-            }
-
-            if (Chars.equals(hintToken, '(')) {
-                if (parsingParams) {
-                    // hints cannot be nested
-                    error = true;
-                    continue;
-                }
-                if (hintKey == null) {
-                    // missing key
-                    error = true;
-                    continue;
-                }
-                parsingParams = true;
-                continue;
-            }
-
-            if (Chars.equals(hintToken, ')')) {
-                if (!parsingParams) {
-                    // unexpected closing parenthesis
-                    error = true;
-                    continue;
-                }
-                if (hintValuesEntry == null) {
-                    // store last parameter-less hint, e.g. KEY()
-                    model.addHint(hintKey, null);
-                } else {
-                    // ok, there are some parameters
-                    model.addHint(hintKey, hintValuesEntry.toImmutable());
-                    hintValuesEntry = null;
-                }
-                hintKey = null;
-                parsingParams = false;
-                continue;
-            }
-
-            if (parsingParams) {
-                if (hintValuesEntry == null) {
-                    // store first parameter
-                    hintValuesEntry = characterStore.newEntry();
-                } else {
-                    hintValuesEntry.put(SqlHints.HINTS_PARAMS_DELIMITER);
-                }
-                hintValuesEntry.put(GenericLexer.unquote(hintToken));
-                continue;
-            }
-
-            if (hintKey != null) {
-                // store previous parameter-less hint
-                model.addHint(hintKey, null);
-            }
-            CharacterStoreEntry entry = characterStore.newEntry();
-            entry.put(hintToken);
-            hintKey = entry.toImmutable();
-        }
-        if (!error && !parsingParams && hintKey != null) {
-            // store the last parameter-less hint
-            // why only when not parsingParams? dangling parsingParams indicates a syntax error and in this case
-            // we don't want to store the hint
-            model.addHint(hintKey, null);
-        }
     }
 
     private void parseInVolume(GenericLexer lexer, CreateTableOperationBuilderImpl tableOpBuilder) throws SqlException {
@@ -7751,7 +7764,7 @@ public class SqlParser {
         }
 
         if (Chars.equals(tok, "/*+")) {
-            parseHints(lexer, model);
+            hintParser.parse(lexer, model);
             tok = tok(lexer, "[distinct] column");
         }
 
@@ -8422,7 +8435,8 @@ public class SqlParser {
     private ExecutionModel parseWith(
             GenericLexer lexer,
             SqlExecutionContext executionContext,
-            SqlParserCallback sqlParserCallback
+            SqlParserCallback sqlParserCallback,
+            boolean isAnalyze
     ) throws SqlException {
         // The WAL applies an UPDATE by parsing its text again, without the client's variables,
         // and an INSERT of the rows VALUES lists reads no query, so neither statement, nor its
@@ -8437,6 +8451,10 @@ public class SqlParser {
         CharSequence tok = tok(lexer, "'select', 'update' or 'insert'");
         if (isSelectKeyword(tok)) {
             return parseSelect(lexer, sqlParserCallback, decls);
+        }
+
+        if (isAnalyze) {
+            throw errAnalyzedStatement(lexer);
         }
 
         if (isUpdateKeyword(tok)) {

@@ -24,6 +24,7 @@
 
 package io.questdb.test.cutlass.pgwire;
 
+import io.questdb.griffin.QueryEngine;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.tools.LogCapture;
@@ -365,8 +366,9 @@ public class PGLargeBindParameterCountTest extends BasePGTest {
                 assertCacheHit(capture, true);
 
                 // 5. Repopulate tasCache with 32_768 OIDs (portal_32k_cache consumed the previous entry
-                //    and portals are not returned to tasCache), then re-parse with 0 OIDs so
-                //    msgParseReconcileParameterTypes rejects the cached plan (cache=false).
+                //    and portals are not returned to tasCache), then re-parse with 0 OIDs. Because
+                //    SelectCacheKey qualifies PGWire select-cache keys by parameter OIDs, the 0-OID
+                //    parse misses (cache=false) without evicting the 32_768-OID entry.
                 client.sendParse("", shortSql, paramCount, paramCount, RawPGClient.PG_OID_INT4);
                 client.sendBindIntParams("", "", 1, RawPGClient.FORMAT_BINARY, 1, true);
                 client.execute("");
@@ -381,15 +383,24 @@ public class PGLargeBindParameterCountTest extends BasePGTest {
                 assertIntRows(client.readRowsToReadyForQuery(), 1);
                 assertCacheHit(capture, false);
 
-                // 5b. tasCache now holds shortSql with 0 OIDs (from step 5 above). Creating a named
-                //     portal from stmt_32k_cache (32_768 OIDs) hits tasCache, rejects the cached plan
-                //     in processBind's msgParseReconcileParameterTypes(TypeContainer), and recompiles.
+                // 5b. Both OID-qualified entries coexist in tasCache: on LEGACY, the first portal from
+                //     stmt_32k_cache (32_768 OIDs) hits and consumes the 32_768-OID entry (cache=true),
+                //     and a second portal misses even though the 0-OID entry stays cached (cache=false).
+                //     On BATCH, shared plans stay in tasCache across concurrent portals, so the second
+                //     portal also hits the shared 32_768-OID plan (cache=true).
+                capture.start();
+                client.sendBindIntParams("portal_32k_coexist", "stmt_32k_cache", 1, RawPGClient.FORMAT_BINARY, 1, true);
+                client.execute("portal_32k_coexist");
+                client.sync();
+                assertIntRows(client.readRowsToReadyForQuery(), 1);
+                assertCacheHit(capture, true);
+
                 capture.start();
                 client.sendBindIntParams("portal_32k_mismatch", "stmt_32k_cache", 1, RawPGClient.FORMAT_BINARY, 1, true);
                 client.execute("portal_32k_mismatch");
                 client.sync();
                 assertIntRows(client.readRowsToReadyForQuery(), 1);
-                assertCacheHit(capture, false);
+                assertCacheHit(capture, engine.getConfiguration().getSqlQueryEngine() == QueryEngine.BATCH);
 
                 // 6. Full 32_768-parameter query through a named statement and named portal.
                 client.sendParse("stmt_32k", sql, paramCount, paramCount, RawPGClient.PG_OID_INT4);

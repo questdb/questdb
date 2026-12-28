@@ -55,6 +55,7 @@ public final class ScalarSubQueryDecimalFunction extends DecimalFunction {
     private boolean isStateInherited;
     // the batch open whose waiting step read the value, which keeps it for the step that runs again after a wait
     private @Nullable BatchOpen readOpen;
+    private long readOpenGeneration;
     // the value of a DECIMAL that fits a long, that is DECIMAL8 to DECIMAL64
     private long value64;
 
@@ -74,6 +75,7 @@ public final class ScalarSubQueryDecimalFunction extends DecimalFunction {
 
     @Override
     public void cursorClosed() {
+        readOpen = null;
         cursorFunction.cursorClosed();
     }
 
@@ -115,7 +117,7 @@ public final class ScalarSubQueryDecimalFunction extends DecimalFunction {
     @Override
     public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
         final BatchOpen open = BatchOpen.current();
-        if (isStateInherited || open != null && open == readOpen) {
+        if (isStateInherited || open != null && open == readOpen && open.getGeneration() == readOpenGeneration) {
             return;
         }
         cursorFunction.init(symbolTableSource, executionContext);
@@ -129,6 +131,7 @@ public final class ScalarSubQueryDecimalFunction extends DecimalFunction {
             }
         }
         readOpen = open;
+        readOpenGeneration = open != null ? open.getGeneration() : 0;
     }
 
     @Override

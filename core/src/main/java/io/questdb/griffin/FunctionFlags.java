@@ -52,7 +52,7 @@ public final class FunctionFlags {
                 | (function.isRandom() ? BoundExpression.RANDOM : 0)
                 | (function.supportsRandomAccess() ? 0 : BoundExpression.NO_RANDOM_ACCESS)
                 | (function instanceof WindowFunction window ? windowFlags(window) : 0)
-                | (function.supportsParallelism() ? 0 : BoundExpression.NO_PARALLELISM)
+                | (function.supportsParallelism() ? 0 : BoundExpression.NO_PARALLELISM | BoundExpression.SERIAL)
                 | (function instanceof GroupByFunction aggregate ? aggregateFlags(aggregate) : 0);
     }
 

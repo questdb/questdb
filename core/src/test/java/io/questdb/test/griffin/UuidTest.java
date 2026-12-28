@@ -236,6 +236,17 @@ public class UuidTest extends AbstractCairoTest {
         // EXPLAIN prints a UUID constant as the query prints it
         assertMemoryLeak(() -> assertQuery("SELECT '11111111-2222-3333-4444-555555555555'::uuid u, NULL::uuid n FROM long_sequence(1)")
                 .noLeakCheck()
+                .withBatchPlan("""
+                        --------------------------------------------------
+                        | Id | Operation       | Table         | Workers |
+                        --------------------------------------------------
+                        |  0 | Projection      |               |       1 |
+                        |  1 | └─Function Scan | long_sequence |       1 |
+                        --------------------------------------------------
+
+                          0 - columns: [UUID constant AS u, UUID constant AS n]
+                          1 - count: 1
+                        """)
                 .withPlan("""
                         VirtualRecord
                           functions: [11111111-2222-3333-4444-555555555555,null]

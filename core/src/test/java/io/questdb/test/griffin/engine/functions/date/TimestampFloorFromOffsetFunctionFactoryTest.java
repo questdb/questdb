@@ -231,6 +231,16 @@ public class TimestampFloorFromOffsetFunctionFactoryTest extends AbstractCairoTe
 
             assertQuery("select timestamp_floor('3d', ts, null, '00:00', null) from x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [timestamp_floor('3d', ts, null, '00:00', null)]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [timestamp_floor('3d',ts)]
@@ -241,6 +251,16 @@ public class TimestampFloorFromOffsetFunctionFactoryTest extends AbstractCairoTe
 
             assertQuery("select timestamp_floor('3d', ts, null, '00:00', 'UTC+01:00') from x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [timestamp_floor('3d', ts, null, '00:00', 'UTC+01:00')]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [timestamp_floor('3d',ts,null,'00:00','UTC+01:00')]
@@ -251,6 +271,16 @@ public class TimestampFloorFromOffsetFunctionFactoryTest extends AbstractCairoTe
 
             assertQuery("select timestamp_floor('3d', ts, '1980-01-01T16:00:00.000000001Z', null, 'UTC+12:00') from x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [timestamp_floor('3d', ts, '1980-01-01T16:00:00.000000001Z'::TIMESTAMP_NS, null, 'UTC+12:00')]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [timestamp_floor('3d',ts,'1980-01-01T16:00:00.000Z','00:00','UTC+12:00')]
@@ -261,6 +291,16 @@ public class TimestampFloorFromOffsetFunctionFactoryTest extends AbstractCairoTe
 
             assertQuery("select timestamp_floor('3d', ts, '1980-01-01T16:00:00.000000Z', '00:15', null) from x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [timestamp_floor('3d', ts, '1980-01-01T16:00:00.000000Z'::TIMESTAMP, '00:15', null)]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [timestamp_floor('3d',ts,'1980-01-01T16:15:00.000Z')]
@@ -271,6 +311,16 @@ public class TimestampFloorFromOffsetFunctionFactoryTest extends AbstractCairoTe
 
             assertQuery("select timestamp_floor('3d', ts, null, '00:00', 'Europe/Berlin') from x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [timestamp_floor('3d', ts, null, '00:00', 'Europe/Berlin')]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [timestamp_floor('3d',ts,null,'00:00','Europe/Berlin')]
@@ -281,6 +331,16 @@ public class TimestampFloorFromOffsetFunctionFactoryTest extends AbstractCairoTe
 
             assertQuery("select timestamp_floor('3d', ts, '1980-01-01T00:00:00.000000Z', null, 'Europe/Berlin') from x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [timestamp_floor('3d', ts, '1980-01-01T00:00:00.000000Z'::TIMESTAMP, null, 'Europe/Berlin')]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [timestamp_floor('3d',ts,'1980-01-01T00:00:00.000Z','00:00','Europe/Berlin')]
@@ -291,6 +351,16 @@ public class TimestampFloorFromOffsetFunctionFactoryTest extends AbstractCairoTe
 
             assertQuery("select timestamp_floor('33m', ts, '1980-01-01T16:00:00.000000Z', null, 'Europe/Berlin') from x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [timestamp_floor('33m', ts, '1980-01-01T16:00:00.000000Z'::TIMESTAMP, null, 'Europe/Berlin')]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [timestamp_floor('33m',ts,'1980-01-01T16:00:00.000Z','00:00','Europe/Berlin')]
@@ -301,6 +371,16 @@ public class TimestampFloorFromOffsetFunctionFactoryTest extends AbstractCairoTe
 
             assertQuery("select timestamp_floor('33m', ts, null, '00:00', 'Europe/Berlin') from x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [timestamp_floor('33m', ts, null, '00:00', 'Europe/Berlin')]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [timestamp_floor('33m',ts,null,'00:00','Europe/Berlin')]
@@ -311,6 +391,16 @@ public class TimestampFloorFromOffsetFunctionFactoryTest extends AbstractCairoTe
 
             assertQuery("select timestamp_floor('3d', ts, null, '12:00', 'Europe/Berlin') from x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [timestamp_floor('3d', ts, null, '12:00', 'Europe/Berlin')]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [timestamp_floor('3d',ts,null,'12:00','Europe/Berlin')]
@@ -321,6 +411,16 @@ public class TimestampFloorFromOffsetFunctionFactoryTest extends AbstractCairoTe
 
             assertQuery("select timestamp_floor('1d', ts, null, '00:01', null) from x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [timestamp_floor('1d', ts, null, '00:01', null)]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [timestamp_floor('1d',ts,'1970-01-01T00:01:00.000Z')]
@@ -333,6 +433,16 @@ public class TimestampFloorFromOffsetFunctionFactoryTest extends AbstractCairoTe
             bindVariableService.setStr("offset", "00:00");
             assertQuery("select timestamp_floor('d', ts, null, :offset, null) from x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [timestamp_floor('d', ts, null, :offset, null)]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [timestamp_floor('1d',ts,null,:offset::string,null)]
@@ -345,6 +455,16 @@ public class TimestampFloorFromOffsetFunctionFactoryTest extends AbstractCairoTe
             bindVariableService.setStr("offset", "00:00");
             assertQuery("select timestamp_floor('d', ts, '2016-02-10T16:00:00.000Z', :offset, 'UTC+00:00') from x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [timestamp_floor('d', ts, '2016-02-10T16:00:00.000Z'::TIMESTAMP, :offset, 'UTC+00:00')]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [timestamp_floor('1d',ts,'2016-02-10T16:00:00.000Z',:offset::string,'UTC+00:00')]
@@ -357,6 +477,16 @@ public class TimestampFloorFromOffsetFunctionFactoryTest extends AbstractCairoTe
             bindVariableService.setStr("offset", "00:00");
             assertQuery("select timestamp_floor('d', ts, null, :offset, 'Europe/London') from x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [timestamp_floor('d', ts, null, :offset, 'Europe/London')]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [timestamp_floor('1d',ts,null,:offset::string,'Europe/London')]
@@ -369,6 +499,16 @@ public class TimestampFloorFromOffsetFunctionFactoryTest extends AbstractCairoTe
             bindVariableService.setStr("offset", "00:00");
             assertQuery("select timestamp_floor('d', ts, '2022-02-02T01:00:00.000Z', :offset, 'Europe/London') from x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [timestamp_floor('d', ts, '2022-02-02T01:00:00.000Z'::TIMESTAMP, :offset, 'Europe/London')]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [timestamp_floor('1d',ts,'2022-02-02T01:00:00.000Z',:offset::string,'Europe/London')]
@@ -381,6 +521,16 @@ public class TimestampFloorFromOffsetFunctionFactoryTest extends AbstractCairoTe
             bindVariableService.setStr("tz", "UTC");
             assertQuery("select timestamp_floor('d', ts, null, '00:00', :tz) from x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [timestamp_floor('d', ts, null, '00:00', :tz)]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [timestamp_floor('1d',ts,null,'00:00',:tz::string)]
@@ -393,6 +543,16 @@ public class TimestampFloorFromOffsetFunctionFactoryTest extends AbstractCairoTe
             bindVariableService.setStr("tz", "UTC");
             assertQuery("select timestamp_floor('d', ts, '1980-01-01T00:00:00.000000Z', null, :tz) from x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [timestamp_floor('d', ts, '1980-01-01T00:00:00.000000Z'::TIMESTAMP, null, :tz)]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [timestamp_floor('1d',ts,'1980-01-01T00:00:00.000Z','00:00',:tz::string)]
@@ -405,6 +565,16 @@ public class TimestampFloorFromOffsetFunctionFactoryTest extends AbstractCairoTe
             bindVariableService.setStr("tz", "Europe/Paris");
             assertQuery("select timestamp_floor('d', ts, null, '03:00', :tz) from x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [timestamp_floor('d', ts, null, '03:00', :tz)]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [timestamp_floor('1d',ts,null,'03:00',:tz::string)]
@@ -418,6 +588,16 @@ public class TimestampFloorFromOffsetFunctionFactoryTest extends AbstractCairoTe
             bindVariableService.setStr("tz", "UTC");
             assertQuery("select timestamp_floor('1d', ts, null, :offset, :tz) from x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [timestamp_floor('1d', ts, null, :offset, :tz)]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [timestamp_floor('1d',ts,null,:offset::string,:tz::string)]
@@ -431,6 +611,16 @@ public class TimestampFloorFromOffsetFunctionFactoryTest extends AbstractCairoTe
             bindVariableService.setStr("tz", "UTC");
             assertQuery("select timestamp_floor('1d', ts, '2016-02-10T16:18:22.862Z', :offset, :tz) from x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [timestamp_floor('1d', ts, '2016-02-10T16:18:22.862Z'::TIMESTAMP, :offset, :tz)]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [timestamp_floor('1d',ts,'2016-02-10T16:18:22.862Z',:offset::string,:tz::string)]
@@ -448,6 +638,16 @@ public class TimestampFloorFromOffsetFunctionFactoryTest extends AbstractCairoTe
 
             assertQuery("select timestamp_floor('3d', ts, null, '00:00', null) from x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [timestamp_floor('3d', ts, null, '00:00', null)]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [timestamp_floor('3d',ts)]
@@ -458,6 +658,16 @@ public class TimestampFloorFromOffsetFunctionFactoryTest extends AbstractCairoTe
 
             assertQuery("select timestamp_floor('3d', ts, null, '00:00', 'UTC+01:00') from x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [timestamp_floor('3d', ts, null, '00:00', 'UTC+01:00')]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [timestamp_floor('3d',ts,null,'00:00','UTC+01:00')]
@@ -468,6 +678,16 @@ public class TimestampFloorFromOffsetFunctionFactoryTest extends AbstractCairoTe
 
             assertQuery("select timestamp_floor('3d', ts, '1980-01-01T16:00:00.000000123Z', null, 'UTC+12:00') from x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [timestamp_floor('3d', ts, '1980-01-01T16:00:00.000000123Z'::TIMESTAMP_NS, null, 'UTC+12:00')]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [timestamp_floor('3d',ts,'1980-01-01T16:00:00.000Z','00:00','UTC+12:00')]
@@ -478,6 +698,16 @@ public class TimestampFloorFromOffsetFunctionFactoryTest extends AbstractCairoTe
 
             assertQuery("select timestamp_floor('3d', ts, '1980-01-01T16:00:00.000000Z', '00:15', null) from x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [timestamp_floor('3d', ts, '1980-01-01T16:00:00.000000Z'::TIMESTAMP, '00:15', null)]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [timestamp_floor('3d',ts,'1980-01-01T16:15:00.000Z')]
@@ -488,6 +718,16 @@ public class TimestampFloorFromOffsetFunctionFactoryTest extends AbstractCairoTe
 
             assertQuery("select timestamp_floor('3d', ts, null, '00:00', 'Europe/Berlin') from x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [timestamp_floor('3d', ts, null, '00:00', 'Europe/Berlin')]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [timestamp_floor('3d',ts,null,'00:00','Europe/Berlin')]
@@ -498,6 +738,16 @@ public class TimestampFloorFromOffsetFunctionFactoryTest extends AbstractCairoTe
 
             assertQuery("select timestamp_floor('3d', ts, '1980-01-01T00:00:00.000000000Z', null, 'Europe/Berlin') from x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [timestamp_floor('3d', ts, '1980-01-01T00:00:00.000000000Z'::TIMESTAMP_NS, null, 'Europe/Berlin')]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [timestamp_floor('3d',ts,'1980-01-01T00:00:00.000Z','00:00','Europe/Berlin')]
@@ -508,6 +758,16 @@ public class TimestampFloorFromOffsetFunctionFactoryTest extends AbstractCairoTe
 
             assertQuery("select timestamp_floor('33m', ts, '1980-01-01T16:00:00.000000098Z', null, 'Europe/Berlin') from x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [timestamp_floor('33m', ts, '1980-01-01T16:00:00.000000098Z'::TIMESTAMP_NS, null, 'Europe/Berlin')]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [timestamp_floor('33m',ts,'1980-01-01T16:00:00.000Z','00:00','Europe/Berlin')]
@@ -518,6 +778,16 @@ public class TimestampFloorFromOffsetFunctionFactoryTest extends AbstractCairoTe
 
             assertQuery("select timestamp_floor('33m', ts, null, '00:00', 'Europe/Berlin') from x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [timestamp_floor('33m', ts, null, '00:00', 'Europe/Berlin')]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [timestamp_floor('33m',ts,null,'00:00','Europe/Berlin')]
@@ -528,6 +798,16 @@ public class TimestampFloorFromOffsetFunctionFactoryTest extends AbstractCairoTe
 
             assertQuery("select timestamp_floor('3d', ts, null, '12:00', 'Europe/Berlin') from x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [timestamp_floor('3d', ts, null, '12:00', 'Europe/Berlin')]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [timestamp_floor('3d',ts,null,'12:00','Europe/Berlin')]
@@ -538,6 +818,16 @@ public class TimestampFloorFromOffsetFunctionFactoryTest extends AbstractCairoTe
 
             assertQuery("select timestamp_floor('1d', ts, null, '00:01', null) from x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [timestamp_floor('1d', ts, null, '00:01', null)]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [timestamp_floor('1d',ts,'1970-01-01T00:01:00.000Z')]
@@ -550,6 +840,16 @@ public class TimestampFloorFromOffsetFunctionFactoryTest extends AbstractCairoTe
             bindVariableService.setStr("offset", "00:00");
             assertQuery("select timestamp_floor('d', ts, null, :offset, null) from x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [timestamp_floor('d', ts, null, :offset, null)]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [timestamp_floor('1d',ts,null,:offset::string,null)]
@@ -562,6 +862,16 @@ public class TimestampFloorFromOffsetFunctionFactoryTest extends AbstractCairoTe
             bindVariableService.setStr("offset", "00:00");
             assertQuery("select timestamp_floor('d', ts, '2016-02-10T16:00:00.000000Z', :offset, 'UTC+00:00') from x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [timestamp_floor('d', ts, '2016-02-10T16:00:00.000000Z'::TIMESTAMP, :offset, 'UTC+00:00')]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [timestamp_floor('1d',ts,'2016-02-10T16:00:00.000Z',:offset::string,'UTC+00:00')]
@@ -574,6 +884,16 @@ public class TimestampFloorFromOffsetFunctionFactoryTest extends AbstractCairoTe
             bindVariableService.setStr("offset", "00:00");
             assertQuery("select timestamp_floor('d', ts, null, :offset, 'Europe/London') from x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [timestamp_floor('d', ts, null, :offset, 'Europe/London')]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [timestamp_floor('1d',ts,null,:offset::string,'Europe/London')]
@@ -586,6 +906,16 @@ public class TimestampFloorFromOffsetFunctionFactoryTest extends AbstractCairoTe
             bindVariableService.setStr("offset", "00:00");
             assertQuery("select timestamp_floor('d', ts, '2022-02-02T01:00:00.000Z', :offset, 'Europe/London') from x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [timestamp_floor('d', ts, '2022-02-02T01:00:00.000Z'::TIMESTAMP, :offset, 'Europe/London')]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [timestamp_floor('1d',ts,'2022-02-02T01:00:00.000Z',:offset::string,'Europe/London')]
@@ -598,6 +928,16 @@ public class TimestampFloorFromOffsetFunctionFactoryTest extends AbstractCairoTe
             bindVariableService.setStr("tz", "UTC");
             assertQuery("select timestamp_floor('d', ts, null, '00:00', :tz) from x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [timestamp_floor('d', ts, null, '00:00', :tz)]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [timestamp_floor('1d',ts,null,'00:00',:tz::string)]
@@ -610,6 +950,16 @@ public class TimestampFloorFromOffsetFunctionFactoryTest extends AbstractCairoTe
             bindVariableService.setStr("tz", "UTC");
             assertQuery("select timestamp_floor('d', ts, '1980-01-01T00:00:00.000000Z', null, :tz) from x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [timestamp_floor('d', ts, '1980-01-01T00:00:00.000000Z'::TIMESTAMP, null, :tz)]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [timestamp_floor('1d',ts,'1980-01-01T00:00:00.000Z','00:00',:tz::string)]
@@ -622,6 +972,16 @@ public class TimestampFloorFromOffsetFunctionFactoryTest extends AbstractCairoTe
             bindVariableService.setStr("tz", "Europe/Paris");
             assertQuery("select timestamp_floor('d', ts, null, '03:00', :tz) from x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [timestamp_floor('d', ts, null, '03:00', :tz)]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [timestamp_floor('1d',ts,null,'03:00',:tz::string)]
@@ -635,6 +995,16 @@ public class TimestampFloorFromOffsetFunctionFactoryTest extends AbstractCairoTe
             bindVariableService.setStr("tz", "UTC");
             assertQuery("select timestamp_floor('1d', ts, null, :offset, :tz) from x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [timestamp_floor('1d', ts, null, :offset, :tz)]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [timestamp_floor('1d',ts,null,:offset::string,:tz::string)]
@@ -648,6 +1018,16 @@ public class TimestampFloorFromOffsetFunctionFactoryTest extends AbstractCairoTe
             bindVariableService.setStr("tz", "UTC");
             assertQuery("select timestamp_floor('1d', ts, '2016-02-10T16:18:22.862123123Z', :offset, :tz) from x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Projection   |       |       1 |
+                            |  1 | └─Table Scan | x     |       1 |
+                            ---------------------------------------
+
+                              0 - columns: [timestamp_floor('1d', ts, '2016-02-10T16:18:22.862123123Z'::TIMESTAMP_NS, :offset, :tz)]
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [timestamp_floor('1d',ts,'2016-02-10T16:18:22.862Z',:offset::string,:tz::string)]

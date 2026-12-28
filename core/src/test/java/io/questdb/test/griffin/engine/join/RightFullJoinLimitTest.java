@@ -106,6 +106,7 @@ public class RightFullJoinLimitTest extends AbstractCairoTest {
                     .sizeMayVary()
                     .withPlanContaining("CoveringIndex on: sym", "filter: 1<x")
                     .withPlanNotContaining("limit:")
+                    .withBatchPlanContaining("Index Scan", "covering index: sym", "filter: t.x > 1", "0 - limit: 2")
                     .returns("id\tsym\n4\tp\n6\tq\n");
             assertQuery(sql + " LIMIT -2")
                     .noLeakCheck()
@@ -165,6 +166,7 @@ public class RightFullJoinLimitTest extends AbstractCairoTest {
             assertRows(sql + " LIMIT 3, 6", "4\t10\n6\t11\n7\t10\n");
             assertQuery(sql + " LIMIT 2")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Left Join", "filter: t.x > 1", "0 - limit: 2")
                     .assertsPlanContaining("Hash Left Outer Join Light", "filter: 1<x", "limit: 2\n");
         });
     }
@@ -199,6 +201,7 @@ public class RightFullJoinLimitTest extends AbstractCairoTest {
                     .expectSize()
                     .sizeMayVary()
                     .withPlanContaining("limit: 2")
+                    .withBatchPlanContaining("Hash Left Join", "filter: t.x > 1", "0 - limit: 2")
                     .returns("id\tk\n1\tnull\n2\tnull\n");
             assertQuery("SELECT t.id, q.v FROM t ASOF JOIN q WHERE t.x > 1 LIMIT -2")
                     .noLeakCheck()
@@ -206,6 +209,7 @@ public class RightFullJoinLimitTest extends AbstractCairoTest {
                     .expectSize()
                     .sizeMayVary()
                     .withPlanContaining("limit: 2")
+                    .withBatchPlanContaining("Asof Join Frame Lookup", "filter: t.x > 1", "0 - limit: -2")
                     .returns("id\tv\n9\t1\n10\t1\n");
         });
     }
@@ -310,6 +314,7 @@ public class RightFullJoinLimitTest extends AbstractCairoTest {
                     .expectSize()
                     .sizeMayVary()
                     .withPlanContaining("filter: sym ~ .", "limit: 2\n", "Row backward scan")
+                    .withBatchPlanContaining("Table Scan", "filter: t.sym LIKE '_'", "0 - limit: -2")
                     .returns("id\tsym\n7\tp\n8\tr\n");
             assertQuery(sql + " LIMIT 2")
                     .noLeakCheck()
@@ -318,6 +323,7 @@ public class RightFullJoinLimitTest extends AbstractCairoTest {
                     .sizeMayVary()
                     .withPlanContaining("AdaptiveSymbolPattern")
                     .withPlanNotContaining("limit:")
+                    .withBatchPlanContaining("Frame Scan", "key filter: t.sym LIKE '_'", "selectivity:", "0 - limit: 2")
                     .returns("id\tsym\n4\tp\n5\tq\n");
         });
     }
@@ -394,6 +400,7 @@ public class RightFullJoinLimitTest extends AbstractCairoTest {
     private void assertLastRowsRead(String sql, int limit, String planFragment) throws Exception {
         assertQuery(sql)
                 .noLeakCheck()
+                .withBatchPlanContaining(toBatchFragment(planFragment), "filter: t.x > 1", "0 - limit: -" + limit)
                 .assertsPlanContaining(planFragment, "filter: 1<x", "limit: " + limit + "\n", "Row backward scan");
     }
 
@@ -401,10 +408,24 @@ public class RightFullJoinLimitTest extends AbstractCairoTest {
     private void assertNoScanLimit(String sql, String planFragment) throws Exception {
         assertQuery(sql)
                 .noLeakCheck()
+                .withBatchPlanContaining("Limit", toBatchFragment(planFragment))
                 .assertsPlanContaining(planFragment);
-        assertQuery(sql)
-                .noLeakCheck()
-                .assertsPlanNotContaining("limit:");
+        if (!isBatchEngine()) {
+            // Batch uses an explicit Limit operator (verified above) rather than legacy's inline scan "limit:" attribute.
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .assertsPlanNotContaining("limit:");
+        }
+    }
+
+    private static String toBatchFragment(String legacyFragment) {
+        return switch (legacyFragment) {
+            case "AsOf Join" -> "Asof Join";
+            case "filter: 1<x" -> "filter: t.x > 1";
+            case "filter: k=k2" -> "filter: t.k = t.k2";
+            case "Async JIT Filter", "Async Filter" -> "Table Scan";
+            default -> legacyFragment;
+        };
     }
 
     private void assertRows(String sql, String expectedRows) throws Exception {

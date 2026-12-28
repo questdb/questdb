@@ -46,6 +46,7 @@ import io.questdb.cairo.sql.async.PageFrameReduceTask;
 import io.questdb.cairo.sql.async.PageFrameSequence;
 import io.questdb.cairo.sql.async.UnorderedPageFrameSequence;
 import io.questdb.cairo.sql.async.WorkStealingStrategy;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.QueryRegistry;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -319,6 +320,12 @@ public class ParallelQueryCleanupTest extends AbstractCairoTest {
                     public int getSqlParallelWorkStealingThreshold() {
                         return Integer.MAX_VALUE;
                     }
+
+                    @Override
+                    public QueryEngine getSqlQueryEngine() {
+                        // White-box test feeds a LEGACY page-frame-capable table factory into PageFrameSequence.
+                        return QueryEngine.LEGACY;
+                    }
                 };
                 final WorkerPool pool = new TestWorkerPool(4, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)));
                 TestUtils.execute(pool, (db, compiler, ctx) -> {
@@ -475,6 +482,12 @@ public class ParallelQueryCleanupTest extends AbstractCairoTest {
                 @Override
                 public int getSqlPageFrameMinRows() {
                     return 64;
+                }
+
+                @Override
+                public QueryEngine getSqlQueryEngine() {
+                    // White-box test feeds a LEGACY page-frame-capable table factory into UnorderedPageFrameSequence.
+                    return QueryEngine.LEGACY;
                 }
 
                 @Override
@@ -666,6 +679,13 @@ public class ParallelQueryCleanupTest extends AbstractCairoTest {
                     public int getSqlPageFrameMinRows() {
                         return 256;
                     }
+
+                    @Override
+                    public QueryEngine getSqlQueryEngine() {
+                        // Exercises LEGACY AsyncFilter slave-worker drain on master TableReader.goPassive() ENOMEM
+                        // during cursor.close(); BATCH plan shape is verified separately via withBatchPlanContaining().
+                        return QueryEngine.LEGACY;
+                    }
                 };
                 final WorkerPool pool = new TestWorkerPool(4, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)));
                 TestUtils.execute(pool, (db, compiler, ctx) -> {
@@ -717,6 +737,7 @@ public class ParallelQueryCleanupTest extends AbstractCairoTest {
                                     .withEngine(db)
                                     .withContext(ctx)
                                     .noLeakCheck()
+                                    .withBatchPlanContaining("Limit", "Table Scan", "slave_t", "filter:")
                                     .assertsPlanContaining("Async Filter");
 
                             final long leaksBefore = db.getMetrics().healthMetrics().readerLeakCounter();
@@ -781,6 +802,12 @@ public class ParallelQueryCleanupTest extends AbstractCairoTest {
                 @Override
                 public int getSqlPageFrameMinRows() {
                     return 256;
+                }
+
+                @Override
+                public QueryEngine getSqlQueryEngine() {
+                    // White-box test asserts LEGACY SqlExecutionResources.activePageFrameSequenceCount() per portal.
+                    return QueryEngine.LEGACY;
                 }
             };
             final WorkerPool pool = new TestWorkerPool(4, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)));
@@ -876,6 +903,12 @@ public class ParallelQueryCleanupTest extends AbstractCairoTest {
                             @Override
                             public int getSqlPageFrameMinRows() {
                                 return 256;
+                            }
+
+                            @Override
+                            public QueryEngine getSqlQueryEngine() {
+                                // White-box test asserts LEGACY AsyncFilteredRecordCursor PageFrameSequence drain and expulsion.
+                                return QueryEngine.LEGACY;
                             }
                         };
                         final WorkerPool pool = new TestWorkerPool(4, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)));

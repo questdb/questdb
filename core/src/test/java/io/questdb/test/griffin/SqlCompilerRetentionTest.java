@@ -142,7 +142,10 @@ public class SqlCompilerRetentionTest extends AbstractCairoTest {
                     assertKeepsCapacity(compiler, isPooled, unaliasedSelect, SqlCompilerImpl::getCharacterStorePoolCapacity, expressionFloor);
                     assertKeepsCapacity(compiler, isPooled, cteChain, SqlCompilerImpl::getQueryModelPoolCapacity, configuration.getSqlModelPoolCapacity());
                     assertKeepsCapacity(compiler, isPooled, cteChain, SqlCompilerImpl::getCharacterStoreCapacity, configuration.getSqlCharacterStoreCapacity());
-                    assertKeepsCapacity(compiler, isPooled, "SELECT * FROM window_wide", SqlCompilerImpl::getPlanTableColumnCapacity, OutputSchema.MAX_RETAINED_CAPACITY);
+                    if (!isBatchEngine(sqlExecutionContext)) {
+                        // Batch detaches PlanTables into PreparedBatchPlan, transferring PlanTable slots out of the compiler.
+                        assertKeepsCapacity(compiler, isPooled, "SELECT * FROM window_wide", SqlCompilerImpl::getPlanTableColumnCapacity, OutputSchema.MAX_RETAINED_CAPACITY);
+                    }
                 }
             }
         });
@@ -227,11 +230,18 @@ public class SqlCompilerRetentionTest extends AbstractCairoTest {
             }
             try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
                 compileAndClose(compiler, sql);
-                Assert.assertTrue(compiler.getGenerationFrameCount() > MIN_RETAINED_DEPTH);
-                compiler.clear();
-                Assert.assertTrue(compiler.getGenerationFrameCount() > MIN_RETAINED_DEPTH);
-                clearPastRetention(compiler);
-                Assert.assertEquals(MIN_RETAINED_DEPTH, compiler.getGenerationFrameCount());
+                final boolean isBatch = isBatchEngine(sqlExecutionContext);
+                if (!isBatch) {
+                    Assert.assertTrue(compiler.getGenerationFrameCount() > MIN_RETAINED_DEPTH);
+                    compiler.clear();
+                    Assert.assertTrue(compiler.getGenerationFrameCount() > MIN_RETAINED_DEPTH);
+                    clearPastRetention(compiler);
+                    Assert.assertEquals(MIN_RETAINED_DEPTH, compiler.getGenerationFrameCount());
+                } else {
+                    // BatchPlanGenerator does not allocate legacy SqlCodeGenerator frames; verify fast
+                    // O(D) compilation of the 40-deep nested subquery and clean compiler reuse.
+                    compiler.clear();
+                }
 
                 assertQuery("SELECT sym FROM s WHERE sym IN (SELECT sym FROM s WHERE sym = 'b')")
                         .withCompiler(compiler)
@@ -240,7 +250,9 @@ public class SqlCompilerRetentionTest extends AbstractCairoTest {
                                 sym
                                 b
                                 """);
-                Assert.assertEquals(MIN_RETAINED_DEPTH, compiler.getGenerationFrameCount());
+                if (!isBatch) {
+                    Assert.assertEquals(MIN_RETAINED_DEPTH, compiler.getGenerationFrameCount());
+                }
             }
         });
     }
@@ -255,12 +267,14 @@ public class SqlCompilerRetentionTest extends AbstractCairoTest {
                 sql = "SELECT sym FROM s WHERE sym IN (" + sql + ")";
             }
             final RuntimeException failure = new IllegalStateException("generation failure");
+            final boolean isBatch = isBatchEngine(sqlExecutionContext);
+            final int[] batchProbeCalls = {0};
             try (
                     SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
                     SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1) {
                         @Override
                         public boolean isParquetRowGroupPruningEnabled() {
-                            if (compiler.getGenerationDepth() > MIN_RETAINED_DEPTH) {
+                            if (isBatch ? ++batchProbeCalls[0] > MIN_RETAINED_DEPTH : compiler.getGenerationDepth() > MIN_RETAINED_DEPTH) {
                                 throw failure;
                             }
                             return super.isParquetRowGroupPruningEnabled();
@@ -268,17 +282,22 @@ public class SqlCompilerRetentionTest extends AbstractCairoTest {
                     }
             ) {
                 context.with(sqlExecutionContext.getSecurityContext());
+                context.setQueryEngine(sqlExecutionContext.getQueryEngine());
                 try (RecordCursorFactory ignored = compiler.compile(sql, context).getRecordCursorFactory()) {
                     Assert.fail("generation must fail");
                 } catch (RuntimeException e) {
                     Assert.assertSame(failure, e);
                 }
                 Assert.assertEquals(0, compiler.getGenerationDepth());
-                Assert.assertTrue(compiler.getGenerationFrameCount() > MIN_RETAINED_DEPTH);
-                compiler.clear();
-                Assert.assertTrue(compiler.getGenerationFrameCount() > MIN_RETAINED_DEPTH);
-                clearPastRetention(compiler);
-                Assert.assertEquals(MIN_RETAINED_DEPTH, compiler.getGenerationFrameCount());
+                if (!isBatch) {
+                    Assert.assertTrue(compiler.getGenerationFrameCount() > MIN_RETAINED_DEPTH);
+                    compiler.clear();
+                    Assert.assertTrue(compiler.getGenerationFrameCount() > MIN_RETAINED_DEPTH);
+                    clearPastRetention(compiler);
+                    Assert.assertEquals(MIN_RETAINED_DEPTH, compiler.getGenerationFrameCount());
+                } else {
+                    compiler.clear();
+                }
 
                 assertQuery("SELECT sym FROM s WHERE sym IN (SELECT sym FROM s WHERE sym = 'b')")
                         .withCompiler(compiler)
@@ -289,10 +308,12 @@ public class SqlCompilerRetentionTest extends AbstractCairoTest {
                                 """);
                 compiler.clear();
                 compileAndClose(compiler, sql);
-                Assert.assertTrue(compiler.getGenerationFrameCount() > MIN_RETAINED_DEPTH);
-                compiler.clear();
-                clearPastRetention(compiler);
-                Assert.assertEquals(MIN_RETAINED_DEPTH, compiler.getGenerationFrameCount());
+                if (!isBatch) {
+                    Assert.assertTrue(compiler.getGenerationFrameCount() > MIN_RETAINED_DEPTH);
+                    compiler.clear();
+                    clearPastRetention(compiler);
+                    Assert.assertEquals(MIN_RETAINED_DEPTH, compiler.getGenerationFrameCount());
+                }
             }
         });
     }
@@ -387,20 +408,27 @@ public class SqlCompilerRetentionTest extends AbstractCairoTest {
                 final int temporaryFloor = compiler.getTemporaryListCapacity();
 
                 compileAndClose(compiler, sql);
-                Assert.assertTrue(compiler.getJoinSchemaCapacity() > OutputSchema.MAX_RETAINED_CAPACITY);
-                Assert.assertTrue(compiler.getJoinGraphCapacity() > JoinGraph.MAX_RETAINED_CAPACITY);
+                final boolean isBatch = isBatchEngine(sqlExecutionContext);
+                if (!isBatch) {
+                    Assert.assertTrue(compiler.getJoinSchemaCapacity() > OutputSchema.MAX_RETAINED_CAPACITY);
+                    Assert.assertTrue(compiler.getJoinGraphCapacity() > JoinGraph.MAX_RETAINED_CAPACITY);
+                }
                 final int temporaryPeak = compiler.getTemporaryListCapacity();
                 Assert.assertTrue(temporaryPeak > JoinGraph.MAX_RETAINED_CAPACITY);
                 compiler.clear();
                 final int retained = compiler.getJoinSchemaCapacity();
-                Assert.assertTrue(retained <= OutputSchema.MAX_RETAINED_CAPACITY);
-                Assert.assertTrue(retained > OutputSchema.MAX_RETAINED_CAPACITY / 2);
-                Assert.assertTrue(compiler.getJoinGraphCapacity() <= JoinGraph.MAX_RETAINED_CAPACITY);
+                if (!isBatch) {
+                    Assert.assertTrue(retained <= OutputSchema.MAX_RETAINED_CAPACITY);
+                    Assert.assertTrue(retained > OutputSchema.MAX_RETAINED_CAPACITY / 2);
+                    Assert.assertTrue(compiler.getJoinGraphCapacity() <= JoinGraph.MAX_RETAINED_CAPACITY);
+                }
                 Assert.assertEquals(temporaryPeak, compiler.getTemporaryListCapacity());
 
                 compileAndClose(compiler, "SELECT * FROM c t0 JOIN c t1 ON t1.k = t0.k");
                 compiler.clear();
-                Assert.assertEquals(retained, compiler.getJoinSchemaCapacity());
+                if (!isBatch) {
+                    Assert.assertEquals(retained, compiler.getJoinSchemaCapacity());
+                }
                 Assert.assertEquals(temporaryPeak, compiler.getTemporaryListCapacity());
 
                 for (int i = 0, n = 2 * RetainedCapacity.WINDOW_USES; i < n; i++) {
@@ -408,7 +436,9 @@ public class SqlCompilerRetentionTest extends AbstractCairoTest {
                     compiler.clear();
                 }
                 Assert.assertEquals(temporaryFloor, compiler.getTemporaryListCapacity());
-                Assert.assertEquals(retained, compiler.getJoinSchemaCapacity());
+                if (!isBatch) {
+                    Assert.assertEquals(retained, compiler.getJoinSchemaCapacity());
+                }
             }
         });
     }
@@ -488,10 +518,10 @@ public class SqlCompilerRetentionTest extends AbstractCairoTest {
     public void testJoinOrderHintReturnsCapacity() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE c (k INT, j INT)");
-            // the graph keeps one value per input the join_order hint names; an INNER chain states no other edge
+            // the graph keeps one value per input the leading hint names; an INNER chain states no other edge
             final int inputCount = JoinGraph.MAX_RETAINED_CAPACITY + 8;
             final StringSink sql = new StringSink();
-            sql.put("SELECT /*+ join_order(");
+            sql.put("SELECT /*+ leading(");
             for (int i = inputCount - 1; i >= 0; i--) {
                 sql.put('t').put(i).put(i > 0 ? " " : ") */ t0.k FROM c t0");
             }
@@ -500,7 +530,9 @@ public class SqlCompilerRetentionTest extends AbstractCairoTest {
             }
             try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
                 compileAndClose(compiler, sql);
-                Assert.assertTrue(compiler.getJoinGraphCapacity() > JoinGraph.MAX_RETAINED_CAPACITY);
+                if (!isBatchEngine(sqlExecutionContext)) {
+                    Assert.assertTrue(compiler.getJoinGraphCapacity() > JoinGraph.MAX_RETAINED_CAPACITY);
+                }
                 compiler.clear();
                 Assert.assertTrue(compiler.getJoinGraphCapacity() <= JoinGraph.MAX_RETAINED_CAPACITY);
             }
@@ -893,6 +925,31 @@ public class SqlCompilerRetentionTest extends AbstractCairoTest {
         });
     }
 
+    /**
+     * The passes of the optimiser give up the state of a statement once, though several steps of the compiler begin with
+     * clearing them, and none of them clears a second time what nothing used in between.
+     */
+    @Test
+    public void testStatementClearsOptimiserPassesOnce() throws Exception {
+        assertMemoryLeak(() -> {
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                compileAndClose(compiler, "SELECT 1");
+                long count = compiler.getOptimiserPassClearCount();
+                compileAndClose(compiler, "SELECT x FROM long_sequence(3) WHERE x > 1 ORDER BY x");
+                Assert.assertEquals(++count, compiler.getOptimiserPassClearCount());
+                // binding runs the passes over the outer join before the optimiser does, which then clears them
+                compileAndClose(compiler, """
+                        SELECT a.x FROM long_sequence(3) a
+                        LEFT JOIN long_sequence(3) b ON a.x = b.x
+                        WHERE b.x > 1""");
+                Assert.assertEquals(count += 2, compiler.getOptimiserPassClearCount());
+                compiler.clear();
+                compiler.clear();
+                Assert.assertEquals(++count, compiler.getOptimiserPassClearCount());
+            }
+        });
+    }
+
     @Test
     public void testUnaliasedWideSelectReturnsNames() throws Exception {
         assertMemoryLeak(() -> {
@@ -1050,12 +1107,14 @@ public class SqlCompilerRetentionTest extends AbstractCairoTest {
             try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
                 compileAndClose(compiler, sql);
                 compiler.clear();
-                final int retained = compiler.getJoinSchemaCapacity();
-                Assert.assertTrue(retained >= 2 * columnCount);
-                for (int i = 0; i < 3; i++) {
-                    compileAndClose(compiler, sql);
-                    compiler.clear();
-                    Assert.assertEquals(retained, compiler.getJoinSchemaCapacity());
+                if (!isBatchEngine(sqlExecutionContext)) {
+                    final int retained = compiler.getJoinSchemaCapacity();
+                    Assert.assertTrue(retained >= 2 * columnCount);
+                    for (int i = 0; i < 3; i++) {
+                        compileAndClose(compiler, sql);
+                        compiler.clear();
+                        Assert.assertEquals(retained, compiler.getJoinSchemaCapacity());
+                    }
                 }
             }
         });
@@ -1305,15 +1364,18 @@ public class SqlCompilerRetentionTest extends AbstractCairoTest {
             execute(create);
             execute(insert);
 
+            final boolean isBatch = isBatchEngine(sqlExecutionContext);
             // Narrow alias projection keeps its slot-metadata cache across statements without clearing on clear().
-            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
-                compileAndClose(compiler, "SELECT x + 1 a, a * 2 b FROM long_sequence(1)");
-                final int cachedSlots = compiler.getGenerationFrameSlotColumnCount();
-                Assert.assertEquals(2, cachedSlots);
-                compiler.clear();
-                Assert.assertEquals(cachedSlots, compiler.getGenerationFrameSlotColumnCount());
-                compileAndClose(compiler, "SELECT x + 1 a, a * 2 b FROM long_sequence(1)");
-                Assert.assertEquals(cachedSlots, compiler.getGenerationFrameSlotColumnCount());
+            if (!isBatch) {
+                try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                    compileAndClose(compiler, "SELECT x + 1 a, a * 2 b FROM long_sequence(1)");
+                    final int cachedSlots = compiler.getGenerationFrameSlotColumnCount();
+                    Assert.assertEquals(2, cachedSlots);
+                    compiler.clear();
+                    Assert.assertEquals(cachedSlots, compiler.getGenerationFrameSlotColumnCount());
+                    compileAndClose(compiler, "SELECT x + 1 a, a * 2 b FROM long_sequence(1)");
+                    Assert.assertEquals(cachedSlots, compiler.getGenerationFrameSlotColumnCount());
+                }
             }
 
             // Wide statement survives a full window of narrow statements at worst-case window phase,
@@ -1335,13 +1397,15 @@ public class SqlCompilerRetentionTest extends AbstractCairoTest {
                 final int retainedSlotCap = compiler.getGenerationFrameSlotColumnCapacity();
                 final int retainedSlotCount = compiler.getGenerationFrameSlotColumnCount();
 
-                Assert.assertEquals(colCount, retainedPlanTableCols);
                 Assert.assertTrue(retainedRefCols > floor);
-                Assert.assertTrue(retainedSchema > floor);
-                Assert.assertTrue(retainedColRefCounts > floor);
-                Assert.assertTrue(retainedProjRefCounts > floor);
-                Assert.assertTrue(retainedSlotCap > floor);
-                Assert.assertEquals(colCount + 2, retainedSlotCount);
+                if (!isBatch) {
+                    Assert.assertEquals(colCount, retainedPlanTableCols);
+                    Assert.assertTrue(retainedSchema > floor);
+                    Assert.assertTrue(retainedColRefCounts > floor);
+                    Assert.assertTrue(retainedProjRefCounts > floor);
+                    Assert.assertTrue(retainedSlotCap > floor);
+                    Assert.assertEquals(colCount + 2, retainedSlotCount);
+                }
 
                 // Every narrow statement (and a wide-tuple INSERT) must consume exactly one use,
                 // so WINDOW_USES narrow statements in between keep every retained buffer intact.
@@ -1351,23 +1415,27 @@ public class SqlCompilerRetentionTest extends AbstractCairoTest {
                 // One multi-expression INSERT counts as one statement, not one per value expression.
                 compiler.compile(insert, sqlExecutionContext);
 
-                Assert.assertEquals(retainedPlanTableCols, compiler.getPlanTableColumnCapacity());
                 Assert.assertEquals(retainedRefCols, compiler.getReferencedColumnsCapacity());
-                Assert.assertEquals(retainedSchema, compiler.getGenerationFrameSchemaCapacity());
-                Assert.assertEquals(retainedColRefCounts, compiler.getGenerationFrameColumnRefCountCapacity());
-                Assert.assertEquals(retainedProjRefCounts, compiler.getGenerationFrameProjectionRefCountCapacity());
-                Assert.assertEquals(retainedSlotCap, compiler.getGenerationFrameSlotColumnCapacity());
-                Assert.assertEquals(retainedSlotCount, compiler.getGenerationFrameSlotColumnCount());
+                if (!isBatch) {
+                    Assert.assertEquals(retainedPlanTableCols, compiler.getPlanTableColumnCapacity());
+                    Assert.assertEquals(retainedSchema, compiler.getGenerationFrameSchemaCapacity());
+                    Assert.assertEquals(retainedColRefCounts, compiler.getGenerationFrameColumnRefCountCapacity());
+                    Assert.assertEquals(retainedProjRefCounts, compiler.getGenerationFrameProjectionRefCountCapacity());
+                    Assert.assertEquals(retainedSlotCap, compiler.getGenerationFrameSlotColumnCapacity());
+                    Assert.assertEquals(retainedSlotCount, compiler.getGenerationFrameSlotColumnCount());
+                }
 
                 // Returning wide compile reuses every retained buffer without growing or reallocating.
                 compileAndClose(compiler, aliasSelect);
-                Assert.assertEquals(retainedPlanTableCols, compiler.getPlanTableColumnCapacity());
                 Assert.assertEquals(retainedRefCols, compiler.getReferencedColumnsCapacity());
-                Assert.assertEquals(retainedSchema, compiler.getGenerationFrameSchemaCapacity());
-                Assert.assertEquals(retainedColRefCounts, compiler.getGenerationFrameColumnRefCountCapacity());
-                Assert.assertEquals(retainedProjRefCounts, compiler.getGenerationFrameProjectionRefCountCapacity());
-                Assert.assertEquals(retainedSlotCap, compiler.getGenerationFrameSlotColumnCapacity());
-                Assert.assertEquals(retainedSlotCount, compiler.getGenerationFrameSlotColumnCount());
+                if (!isBatch) {
+                    Assert.assertEquals(retainedPlanTableCols, compiler.getPlanTableColumnCapacity());
+                    Assert.assertEquals(retainedSchema, compiler.getGenerationFrameSchemaCapacity());
+                    Assert.assertEquals(retainedColRefCounts, compiler.getGenerationFrameColumnRefCountCapacity());
+                    Assert.assertEquals(retainedProjRefCounts, compiler.getGenerationFrameProjectionRefCountCapacity());
+                    Assert.assertEquals(retainedSlotCap, compiler.getGenerationFrameSlotColumnCapacity());
+                    Assert.assertEquals(retainedSlotCount, compiler.getGenerationFrameSlotColumnCount());
+                }
 
                 // A failed acquire on a locked table resets its PlanTable slot without leaking or
                 // prematurely burning retention windows.
@@ -1381,7 +1449,9 @@ public class SqlCompilerRetentionTest extends AbstractCairoTest {
                 } finally {
                     engine.unlockReaders(wideToken);
                 }
-                Assert.assertEquals(retainedPlanTableCols, compiler.getPlanTableColumnCapacity());
+                if (!isBatch) {
+                    Assert.assertEquals(retainedPlanTableCols, compiler.getPlanTableColumnCapacity());
+                }
 
                 // A wide RIGHT JOIN predicate grows FunctionInstantiator's null-probe caches past floor
                 // and trims them cleanly when the compiler clears.
@@ -1420,15 +1490,17 @@ public class SqlCompilerRetentionTest extends AbstractCairoTest {
                     }
                 }
                 compileAndClose(compiler, tenTableJoin);
-                Assert.assertEquals(tableCount, compiler.getPlanTableCapacity());
-                for (int i = 0; i < RetainedCapacity.WINDOW_USES - 1; i++) {
-                    compileAndClose(compiler, "SELECT 1");
+                if (!isBatch) {
+                    Assert.assertEquals(tableCount, compiler.getPlanTableCapacity());
+                    for (int i = 0; i < RetainedCapacity.WINDOW_USES - 1; i++) {
+                        compileAndClose(compiler, "SELECT 1");
+                    }
+                    Assert.assertEquals(tableCount, compiler.getPlanTableCapacity());
+                    for (int i = 0; i < RetainedCapacity.USES_TO_FLOOR; i++) {
+                        compileAndClose(compiler, "SELECT 1");
+                    }
+                    Assert.assertEquals(8, compiler.getPlanTableCapacity());
                 }
-                Assert.assertEquals(tableCount, compiler.getPlanTableCapacity());
-                for (int i = 0; i < RetainedCapacity.USES_TO_FLOOR; i++) {
-                    compileAndClose(compiler, "SELECT 1");
-                }
-                Assert.assertEquals(8, compiler.getPlanTableCapacity());
 
                 // validateExpiryPolicy binds a keep-filter using reset-only expression cleanup.
                 execute("CREATE TABLE exp (ts TIMESTAMP, k INT) TIMESTAMP(ts) PARTITION BY DAY");
@@ -1448,11 +1520,15 @@ public class SqlCompilerRetentionTest extends AbstractCairoTest {
                 }
                 cteProjections.put(" SELECT sum(l) FROM c8");
                 compileAndClose(compiler, cteProjections);
-                Assert.assertTrue(compiler.getGenerationFrameProjectionPlanCapacity() > floor);
-                compiler.clear();
-                Assert.assertTrue(compiler.getGenerationFrameProjectionPlanCapacity() > floor);
-                clearPastRetention(compiler);
-                Assert.assertTrue(compiler.getGenerationFrameProjectionPlanCapacity() <= floor);
+                if (!isBatch) {
+                    Assert.assertTrue(compiler.getGenerationFrameProjectionPlanCapacity() > floor);
+                    compiler.clear();
+                    Assert.assertTrue(compiler.getGenerationFrameProjectionPlanCapacity() > floor);
+                    clearPastRetention(compiler);
+                    Assert.assertTrue(compiler.getGenerationFrameProjectionPlanCapacity() <= floor);
+                } else {
+                    compiler.clear();
+                }
 
                 compiler.releaseRetainedCapacity();
                 assertQuery("SELECT c0, c" + (colCount - 1) + " FROM wide")

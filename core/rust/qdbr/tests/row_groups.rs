@@ -11,7 +11,7 @@ use parquet::{
 };
 use qdb_core::col_type::{nulls, ColumnType, ColumnTypeTag};
 use questdbr::{
-    allocator::{MemTracking, QdbAllocator},
+    allocator::{Accounts, MemTracking, QdbAllocator},
     parquet_read::{DecodeContext, ParquetDecoder, RowGroupBuffers},
 };
 
@@ -22,11 +22,22 @@ use common::{
 
 use std::sync::atomic::AtomicUsize;
 
-fn make_allocator() -> (Box<MemTracking>, Box<AtomicUsize>, QdbAllocator) {
+fn make_allocator() -> (
+    Box<MemTracking>,
+    Box<AtomicUsize>,
+    Box<Accounts>,
+    QdbAllocator,
+) {
     let mem_tracking = Box::new(MemTracking::new());
     let tagged_used = Box::new(AtomicUsize::new(0));
-    let allocator = QdbAllocator::new(&*mem_tracking, std::ptr::null(), &*tagged_used, 65);
-    (mem_tracking, tagged_used, allocator)
+    let accounts = Box::new(Accounts::new(
+        &*mem_tracking,
+        std::ptr::null(),
+        &*tagged_used,
+        65,
+    ));
+    let allocator = accounts.allocator();
+    (mem_tracking, tagged_used, accounts, allocator)
 }
 
 fn write_i64_parquet(count: usize, version: WriterVersion, encoding: Encoding) -> Vec<u8> {
@@ -99,7 +110,7 @@ fn test_empty_filter_returns_zero() {
 fn test_row_group_index_out_of_range() {
     let buf = write_i64_parquet(10, WriterVersion::PARQUET_2_0, Encoding::Plain);
 
-    let (_mt, _tu, allocator) = make_allocator();
+    let (_mt, _tu, _accounts, allocator) = make_allocator();
     let buf_len = buf.len() as u64;
     let mut reader = Cursor::new(&buf);
     let decoder = ParquetDecoder::read(allocator.clone(), &mut reader, buf_len)
@@ -145,7 +156,7 @@ fn test_column_type_mismatch() {
     // Write a Long (Int64) column
     let buf = write_i64_parquet(10, WriterVersion::PARQUET_2_0, Encoding::Plain);
 
-    let (_mt, _tu, allocator) = make_allocator();
+    let (_mt, _tu, _accounts, allocator) = make_allocator();
     let buf_len = buf.len() as u64;
     let mut reader = Cursor::new(&buf);
     let decoder = ParquetDecoder::read(allocator.clone(), &mut reader, buf_len)

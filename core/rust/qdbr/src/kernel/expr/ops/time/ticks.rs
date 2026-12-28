@@ -1982,11 +1982,12 @@ fn resolve(
     conversions: &mut AcVec<Option<Conversion>>,
 ) -> KernelResult<Option<Op>> {
     let count = raw.args.len();
-    let name = match (raw.name, count) {
-        ("IN_INTERVAL_TEXT", 3) => "IN_INTERVAL_TEXT",
-        ("IN_ELEMENT_TEXT", 2) => "IN_ELEMENT_TEXT",
-        _ => return Ok(None),
-    };
+    if !matches!(
+        (raw.name, count),
+        ("IN_INTERVAL_TEXT", 3) | ("IN_ELEMENT_TEXT", 2)
+    ) {
+        return Ok(None);
+    }
     if raw.imms.len() < count + IMMEDIATES {
         return Ok(None);
     }
@@ -2022,10 +2023,8 @@ fn resolve(
         SetupArgs::NONE
     };
     Ok(Some(Op::Prepared(Preparer {
-        name,
-        prepare,
-        setup,
         can_fail,
+        ..Preparer::new(prepare, setup)
     })))
 }
 

@@ -1804,7 +1804,10 @@ public class ParquetReplaceCommitTest extends AbstractCairoTest {
     private void assertCoveringLookupsEqualTwin() throws Exception {
         for (String sym : new String[]{"s0", "s1", "s2"}) {
             final String lookup = "SELECT sym, d, ts FROM %s WHERE sym = '" + sym + "'";
-            assertQuery(String.format(lookup, "pq")).noLeakCheck().assertsPlanContaining("CoveringIndex");
+            assertQuery(String.format(lookup, "pq"))
+                    .noLeakCheck()
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
+                    .assertsPlanContaining("CoveringIndex");
             assertSqlCursors(String.format(lookup, "nat"), String.format(lookup, "pq"));
         }
     }

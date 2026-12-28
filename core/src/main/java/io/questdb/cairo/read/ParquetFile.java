@@ -1,0 +1,888 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+
+package io.questdb.cairo.read;
+
+import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ParquetMetaFileReader;
+import io.questdb.cairo.TableUtils;
+import io.questdb.std.DirectIntList;
+import io.questdb.std.DirectLongList;
+import io.questdb.std.Files;
+import io.questdb.std.FilesFacade;
+import io.questdb.std.MemoryTag;
+import io.questdb.std.MemoryTracker;
+import io.questdb.std.Misc;
+import io.questdb.std.QuietCloseable;
+import io.questdb.std.Unsafe;
+import io.questdb.std.str.LPSZ;
+import io.questdb.std.str.Path;
+import org.jetbrains.annotations.Nullable;
+
+import java.util.concurrent.atomic.AtomicLong;
+
+/**
+ * The file of a Parquet partition that an {@link IoPartition} opened for explicit reads: its descriptor, and its
+ * metadata as of the snapshot, which the open reads into memory from the metadata file beside it.
+ */
+public final class ParquetFile {
+    // Coalesce all page indexes + Thrift footer into one tail read when the tail fits in 1 MiB.
+    private static final long MAX_SINGLE_TAIL_READ_BYTES = 1L << 20;
+    // Upper bound on a Parquet Thrift footer read to reject hostile/corrupt _pm lengths before malloc.
+    private static final long MAX_THRIFT_FOOTER_BYTES = 128L << 20;
+    private static final AtomicLong NEXT_OPEN_ID = new AtomicLong();
+    // Most partition metadata files fit in a single small pread, avoiding an extra header pread syscall.
+    private static final long SMALL_METADATA_BYTES = 64L << 10;
+    private final FilesFacade ff;
+    private final ParquetMetaFileReader metadata = new ParquetMetaFileReader();
+    private long cachedTailAddr;
+    private long cachedTailLen;
+    private long cachedTailOffset;
+    private long cachedTailRaw;
+    private long cachedTailRawSize;
+    private long fd = -1;
+    private boolean isDirect;
+    private long metadataAddress;
+    private long metadataSize;
+    private long openId;
+
+    public ParquetFile(FilesFacade ff) {
+        this.ff = ff;
+    }
+
+    /**
+     * Frees the metadata and closes the file, and returns the failure of the close.
+     */
+    public @Nullable CairoException close() {
+        // the native reader of the metadata reads the memory
+        metadata.clear();
+        freeCachedTail();
+        if (metadataAddress != 0) {
+            metadataAddress = Unsafe.free(metadataAddress, metadataSize, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+        }
+        final long closed = fd;
+        fd = -1;
+        isDirect = false;
+        openId = 0;
+        if (closed != -1 && !ff.close(closed)) {
+            return CairoException.critical(ff.errno()).put("could not close parquet file [fd=").put(closed).put(']');
+        }
+        return null;
+    }
+
+    public long getFd() {
+        return fd;
+    }
+
+    public long getOpenId() {
+        return openId;
+    }
+
+    public boolean isDirect() {
+        return isDirect;
+    }
+
+    /**
+     * Lazily reads the Parquet Thrift footer (coalesced with the contiguous page-index tail when
+     * the tail fits within {@link #MAX_SINGLE_TAIL_READ_BYTES}) once for this open file and
+     * attaches the parsed {@code FilePageIndex} directory to {@link #metadata}.
+     * Returns the native page index pointer, or {@code 0} when page indexes are absent or invalid.
+     */
+    synchronized long ensurePageIndex(
+            long allocator,
+            String tableName,
+            int partitionIndex,
+            long[] outReadBytes,
+            @Nullable PageIndexTask task
+    ) {
+        if (metadata.hasAttemptedPageIndex()) {
+            return metadata.getPageIndexPtr();
+        }
+        if (fd < 0 || !metadata.isOpen()) {
+            return 0;
+        }
+        final long fileSize = metadata.getParquetFileSize();
+        final long footerOffset = metadata.getParquetFooterOffset();
+        final long footerLen = metadata.getParquetFooterLength();
+        if (footerOffset < 0 || footerLen <= 0 || footerLen > MAX_THRIFT_FOOTER_BYTES || footerOffset > fileSize - footerLen) {
+            metadata.markPageIndexAttempted();
+            return 0;
+        }
+        final long footerEnd = footerOffset + footerLen;
+        long maxChunkEnd = 0;
+        final int rgCount = metadata.getRowGroupCount();
+        final int colCount = metadata.getColumnCount();
+        for (int rg = 0; rg < rgCount; rg++) {
+            for (int c = 0; c < colCount; c++) {
+                final long off = metadata.getChunkOffset(rg, c);
+                final long sz = metadata.getChunkSize(rg, c);
+                if (off > 0 && sz > 0 && off <= footerOffset && sz <= footerOffset - off) {
+                    final long end = off + sz;
+                    if (end > maxChunkEnd) {
+                        maxChunkEnd = end;
+                    }
+                }
+            }
+        }
+        final boolean includeIndexTail = maxChunkEnd > 0
+                && maxChunkEnd <= footerOffset
+                && (footerEnd - maxChunkEnd) <= MAX_SINGLE_TAIL_READ_BYTES;
+        final long readStart = includeIndexTail ? maxChunkEnd : footerOffset;
+        final long alignment = isDirect ? Files.DIRECT_IO_ALIGNMENT : Long.BYTES;
+        final long alignedLo = alignment > 1 ? (readStart & -alignment) : readStart;
+        if (alignment > 1 && footerEnd > Long.MAX_VALUE - (alignment - 1)) {
+            metadata.markPageIndexAttempted();
+            return 0;
+        }
+        final long alignedHi = alignment > 1 ? ((footerEnd + alignment - 1) & -alignment) : footerEnd;
+        final long readLen = alignedHi - alignedLo;
+        final long slack = alignment > 1 ? alignment : 0;
+        if (readLen <= 0 || readLen > Long.MAX_VALUE - slack) {
+            metadata.markPageIndexAttempted();
+            return 0;
+        }
+        final long rawSize = readLen + slack;
+        long raw = 0;
+        boolean cached = false;
+        try {
+            if (task != null) {
+                raw = task.allocTailBuffer(rawSize);
+                if (raw == 0) {
+                    // Task was handed off / untracked before allocating.
+                    return 0;
+                }
+            } else {
+                raw = Unsafe.malloc(rawSize, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+            }
+            final long bufAddr = alignment > 1 ? ((raw + alignment - 1) & -alignment) : raw;
+            final long bytesRead = ff.read(fd, bufAddr, readLen, alignedLo);
+            final long expectedHi = Math.max(footerEnd, Math.min(alignedLo + readLen, fileSize));
+            if (bytesRead < 0 || alignedLo + bytesRead < expectedHi) {
+                throw CairoException.critical(bytesRead < 0 ? ff.errno() : 0)
+                        .put("could not read parquet file [table=").put(tableName)
+                        .put(", partitionIndex=").put(partitionIndex)
+                        .put(", offset=").put(alignedLo)
+                        .put(", size=").put(expectedHi - alignedLo)
+                        .put(", read=").put(bytesRead)
+                        .put(']');
+            }
+            if (outReadBytes != null) {
+                outReadBytes[0] += bytesRead;
+            }
+            final long ptr = metadata.createPageIndexFromFooter(allocator, bufAddr + (footerOffset - alignedLo), footerLen);
+            if (ptr != 0) {
+                metadata.attachPageIndex(ptr);
+                if (includeIndexTail && readStart < footerOffset) {
+                    freeCachedTail();
+                    if (task != null) {
+                        task.detachTailBuffer();
+                    }
+                    cachedTailRaw = raw;
+                    cachedTailRawSize = rawSize;
+                    cachedTailAddr = bufAddr;
+                    cachedTailOffset = alignedLo;
+                    cachedTailLen = Math.min(bytesRead, fileSize - alignedLo);
+                    cached = true;
+                }
+            } else {
+                metadata.markPageIndexAttempted();
+            }
+            return metadata.getPageIndexPtr();
+        } catch (Throwable th) {
+            if (th instanceof CairoException e && e.isOutOfMemory()) {
+                if (task != null) {
+                    task.markOom();
+                } else {
+                    metadata.markPageIndexAttempted();
+                }
+                return 0;
+            }
+            throw th;
+        } finally {
+            if (!cached && raw != 0) {
+                if (task != null) {
+                    task.freeTailBuffer(raw, rawSize);
+                } else {
+                    Unsafe.free(raw, rawSize, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+                }
+            }
+        }
+    }
+
+    /**
+     * Coalesces and reads the {@code ColumnIndex} and unloaded {@code OffsetIndex} byte ranges for
+     * {@code rowGroup} (reusing the cached single-read file tail whenever it covers the planned
+     * ranges so zero extra syscalls or overlapping reads occur), caches the validated
+     * {@code OffsetIndex}es on {@link #metadata}, and optionally retains {@code readMemory} /
+     * {@code outBufMeta} for the caller's subsequent in-memory {@code pruneRowGroupPages} call.
+     *
+     * @return the number of valid buffer entries populated in {@code outBufMeta} (always {@code 0}
+     * when {@code keepBuffersForPrune} is {@code false} or page indexes are absent/unreadable).
+     */
+    int loadRgIndexBuffers(
+            int rowGroup,
+            String tableName,
+            int partitionIndex,
+            @Nullable DirectLongList filterStubs,
+            @Nullable DirectIntList offsetCols,
+            long gapBytes,
+            long allocator,
+            boolean keepBuffersForPrune,
+            DirectLongList tmpPlannedRanges,
+            PlannedRanges tmpPlannedRangesView,
+            ExtentPlan tmpPlan,
+            ReadMemory readMemory,
+            DirectLongList outBufMeta,
+            long[] outReadBytes,
+            PageIndexTask task
+    ) {
+        synchronized (task.memLock) {
+            if (task.isUntracked) {
+                return 0;
+            }
+            outBufMeta.clear();
+        }
+        final long pageIndexPtr = ensurePageIndex(allocator, tableName, partitionIndex, outReadBytes, task);
+        if (pageIndexPtr == 0) {
+            return 0;
+        }
+        final long fileSize = metadata.getParquetFileSize();
+        final DirectLongList activeFilters = filterStubs != null && filterStubs.size() > 0 ? filterStubs : null;
+        final int plannedCount;
+        try {
+            synchronized (task.memLock) {
+                if (task.isUntracked) {
+                    return 0;
+                }
+                plannedCount = metadata.planRgIndexRanges(
+                        rowGroup,
+                        activeFilters,
+                        offsetCols,
+                        fileSize,
+                        gapBytes,
+                        tmpPlannedRanges
+                );
+            }
+        } catch (CairoException e) {
+            if (e.isOutOfMemory()) {
+                task.markOom();
+                return 0;
+            }
+            throw e;
+        }
+        if (plannedCount == 0) {
+            return 0;
+        }
+        // Fast path: serve all planned index ranges directly from the cached single-read file tail
+        // with zero additional syscalls and zero overlapping block reads across row groups.
+        final long tailAddr = cachedTailAddr;
+        final long tailOff = cachedTailOffset;
+        final long tailLen = cachedTailLen;
+        if (tailAddr != 0 && tailLen > 0) {
+            final long tailHi = tailOff + tailLen;
+            boolean allCovered = true;
+            for (int i = 0; i < plannedCount; i++) {
+                final long lo = tmpPlannedRanges.get(2L * i);
+                final long hi = tmpPlannedRanges.get(2L * i + 1);
+                if (lo < tailOff || hi > tailHi) {
+                    allCovered = false;
+                    break;
+                }
+            }
+            if (allCovered) {
+                try {
+                    synchronized (task.memLock) {
+                        if (task.isUntracked) {
+                            return 0;
+                        }
+                        outBufMeta.add(tailOff);
+                        outBufMeta.add(tailAddr);
+                        outBufMeta.add(tailLen);
+                    }
+                } catch (CairoException e) {
+                    if (e.isOutOfMemory()) {
+                        task.markOom();
+                        synchronized (task.memLock) {
+                            outBufMeta.clear();
+                        }
+                        return 0;
+                    }
+                    throw e;
+                }
+                if (offsetCols != null && offsetCols.size() > 0) {
+                    metadata.loadRgOffsetIndexes(rowGroup, fileSize, outBufMeta, 1, offsetCols);
+                }
+                if (keepBuffersForPrune && activeFilters != null) {
+                    return 1;
+                }
+                synchronized (task.memLock) {
+                    outBufMeta.clear();
+                }
+                return 0;
+            }
+        }
+
+        final long alignment = isDirect ? Files.DIRECT_IO_ALIGNMENT : Long.BYTES;
+        tmpPlannedRangesView.of(tmpPlannedRanges, plannedCount);
+        tmpPlan.of(tmpPlannedRangesView, alignment, gapBytes);
+        final int extentCount = tmpPlan.getExtentCount();
+        if (extentCount == 0) {
+            return 0;
+        }
+        boolean keepMemory = false;
+        try {
+            long dstAddr;
+            synchronized (task.memLock) {
+                if (task.isUntracked) {
+                    return 0;
+                }
+                readMemory.allocate(tmpPlan.getReadBytes(), alignment);
+                dstAddr = readMemory.getAddress();
+            }
+            int validBufs = 0;
+            for (int i = 0; i < extentCount; i++) {
+                final long alignedLo = tmpPlan.getAlignedLo(i);
+                final long alignedHi = tmpPlan.getAlignedHi(i);
+                final long readLen = alignedHi - alignedLo;
+                final long bytesRead = ff.read(fd, dstAddr, readLen, alignedLo);
+                final long neededHi = tmpPlan.getNeededHi(i);
+                final long expectedHi = Math.max(neededHi, Math.min(alignedLo + readLen, fileSize));
+                if (bytesRead < 0 || alignedLo + bytesRead < expectedHi) {
+                    throw CairoException.critical(bytesRead < 0 ? ff.errno() : 0)
+                            .put("could not read parquet file [table=").put(tableName)
+                            .put(", partitionIndex=").put(partitionIndex)
+                            .put(", rowGroup=").put(rowGroup)
+                            .put(", offset=").put(alignedLo)
+                            .put(", size=").put(expectedHi - alignedLo)
+                            .put(", read=").put(bytesRead)
+                            .put(']');
+                }
+                if (outReadBytes != null) {
+                    outReadBytes[0] += bytesRead;
+                }
+                final long clampedLen = Math.min(bytesRead, fileSize - alignedLo);
+                synchronized (task.memLock) {
+                    if (task.isUntracked) {
+                        return 0;
+                    }
+                    outBufMeta.add(alignedLo);
+                    outBufMeta.add(dstAddr);
+                    outBufMeta.add(clampedLen);
+                }
+                validBufs++;
+                dstAddr += readLen;
+            }
+            if (offsetCols != null && offsetCols.size() > 0) {
+                metadata.loadRgOffsetIndexes(rowGroup, fileSize, outBufMeta, validBufs, offsetCols);
+            }
+            if (keepBuffersForPrune && activeFilters != null && validBufs > 0) {
+                keepMemory = true;
+                return validBufs;
+            }
+            synchronized (task.memLock) {
+                outBufMeta.clear();
+            }
+            return 0;
+        } catch (Throwable th) {
+            synchronized (task.memLock) {
+                outBufMeta.clear();
+            }
+            if (th instanceof CairoException e && e.isOutOfMemory()) {
+                task.markOom();
+                return 0;
+            }
+            throw th;
+        } finally {
+            if (!keepMemory) {
+                synchronized (task.memLock) {
+                    readMemory.free();
+                }
+            }
+        }
+    }
+
+    private void freeCachedTail() {
+        if (cachedTailRaw != 0) {
+            cachedTailRaw = Unsafe.free(cachedTailRaw, cachedTailRawSize, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+            cachedTailRawSize = 0;
+            cachedTailAddr = 0;
+            cachedTailOffset = 0;
+            cachedTailLen = 0;
+        }
+    }
+
+    /**
+     * The metadata of the file as of the snapshot. One thread at a time may read it.
+     */
+    public ParquetMetaFileReader getMetadata() {
+        return metadata;
+    }
+
+    /**
+     * Reads the metadata file {@code file} as of the snapshot in which the Parquet file beside it, which stays closed, has
+     * {@code committedSize} bytes.
+     */
+    public void readMetadata(LPSZ file, long committedSize) {
+        assert metadataAddress == 0 : "metadata already read";
+        if (metadataAddress != 0) {
+            metadataAddress = Unsafe.free(metadataAddress, metadataSize, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+            metadataSize = 0;
+        }
+        final long metadataFd = IoTableReader.open(ff, file, false);
+        final long size;
+        try {
+            final long fileLen = ff.length(metadataFd);
+            if (fileLen < 0) {
+                throw CairoException.critical(ff.errno()).put("could not stat _pm file [path=").put(file).put(']');
+            }
+            if (fileLen < ParquetMetaFileReader.HEADER_FIXED_SIZE) {
+                throw CairoException.critical(0).put("invalid _pm file: size [path=").put(file).put(", size=").put(fileLen).put(']');
+            }
+            if (fileLen <= SMALL_METADATA_BYTES) {
+                metadataSize = fileLen;
+                metadataAddress = Unsafe.malloc(fileLen, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+                final long bytes = ff.read(metadataFd, metadataAddress, fileLen, 0);
+                if (bytes != fileLen) {
+                    throw CairoException.critical(bytes < 0 ? ff.errno() : 0).put("could not read _pm file [path=").put(file)
+                            .put(", size=").put(fileLen)
+                            .put(", read=").put(bytes)
+                            .put(']');
+                }
+                // the file may hold bytes past those of its header, which an append has not committed;
+                // conversely, a concurrent MVCC append may grow the file between ff.length() and ff.read()
+                size = Unsafe.getLong(metadataAddress + ParquetMetaFileReader.HEADER_PARQUET_META_FILE_SIZE_OFF);
+                if (size < ParquetMetaFileReader.HEADER_FIXED_SIZE) {
+                    throw CairoException.critical(0).put("invalid _pm file: size [path=").put(file).put(", size=").put(size).put(']');
+                }
+                if (size > fileLen) {
+                    final long actualLen = ff.length(metadataFd);
+                    if (actualLen < 0) {
+                        throw CairoException.critical(ff.errno()).put("could not stat _pm file [path=").put(file).put(']');
+                    }
+                    if (size > actualLen) {
+                        throw CairoException.critical(0).put("invalid _pm file: size [path=").put(file).put(", size=").put(size).put(']');
+                    }
+                    metadataAddress = Unsafe.free(metadataAddress, metadataSize, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+                    metadataSize = 0;
+                    metadataSize = size;
+                    metadataAddress = Unsafe.malloc(size, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+                    final long fullBytes = ff.read(metadataFd, metadataAddress, size, 0);
+                    if (fullBytes != size) {
+                        throw CairoException.critical(fullBytes < 0 ? ff.errno() : 0).put("could not read _pm file [path=").put(file)
+                                .put(", size=").put(size)
+                                .put(", read=").put(fullBytes)
+                                .put(']');
+                    }
+                }
+            } else {
+                // the file may hold bytes past those of its header, which an append has not committed
+                size = ff.readNonNegativeLong(metadataFd, ParquetMetaFileReader.HEADER_PARQUET_META_FILE_SIZE_OFF);
+                if (size < ParquetMetaFileReader.HEADER_FIXED_SIZE) {
+                    throw CairoException.critical(0).put("invalid _pm file: size [path=").put(file).put(", size=").put(size).put(']');
+                }
+                if (size > fileLen) {
+                    final long actualLen = ff.length(metadataFd);
+                    if (actualLen < 0) {
+                        throw CairoException.critical(ff.errno()).put("could not stat _pm file [path=").put(file).put(']');
+                    }
+                    if (size > actualLen) {
+                        throw CairoException.critical(0).put("invalid _pm file: size [path=").put(file).put(", size=").put(size).put(']');
+                    }
+                }
+                metadataSize = size;
+                metadataAddress = Unsafe.malloc(size, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+                final long bytes = ff.read(metadataFd, metadataAddress, size, 0);
+                if (bytes != size) {
+                    throw CairoException.critical(bytes < 0 ? ff.errno() : 0).put("could not read _pm file [path=").put(file)
+                            .put(", size=").put(size)
+                            .put(", read=").put(bytes)
+                            .put(']');
+                }
+            }
+        } finally {
+            ff.close(metadataFd);
+        }
+        metadata.of(metadataAddress, size);
+        if (!metadata.resolveFooter(committedSize)) {
+            throw CairoException.critical(0).put("invalid _pm file: failed to resolve footer [path=").put(file).put(']');
+        }
+    }
+
+    /**
+     * Opens the file in the partition directory {@code path}, through the page cache or, when {@code isDirect}, past it,
+     * and reads its metadata as of the snapshot, in which the file has {@code committedSize} bytes. What it opened stays
+     * with the partition when it fails, see {@link #close()}.
+     */
+    void open(Path path, long committedSize, boolean isDirect) {
+        open(path, committedSize, isDirect, 0);
+    }
+
+    void open(Path path, long committedSize, boolean isDirect, int metadataSlot) {
+        final int partitionPathLen = path.size();
+        final CharSequence metadataFile = metadataSlot == 0
+                ? TableUtils.PARQUET_METADATA_FILE_NAME
+                : TableUtils.PARQUET_METADATA_B_FILE_NAME;
+        readMetadata(path.concat(metadataFile).$(), committedSize);
+        final LPSZ file = path.trimTo(partitionPathLen).concat(TableUtils.PARQUET_PARTITION_NAME).$();
+        final long actualSize = ff.length(file);
+        if (actualSize < 0) {
+            throw CairoException.critical(ff.errno()).put("parquet partition data file missing [path=").put(file).put(']');
+        }
+        final long size = metadata.getParquetFileSize();
+        if (size > actualSize) {
+            throw CairoException.critical(0).put("parquet partition file too short [expected=").put(size)
+                    .put(", actual=").put(actualSize).put(", path=").put(file).put(']');
+        }
+        fd = IoTableReader.open(ff, file, isDirect);
+        this.isDirect = isDirect;
+        this.openId = NEXT_OPEN_ID.incrementAndGet();
+    }
+
+    /**
+     * Reusable asynchronous {@link FileTask} that reads the Parquet Thrift footer (once) and the
+     * coalesced {@code ColumnIndex} / {@code OffsetIndex} extents for a row group on the
+     * {@link FileReadPool} worker thread so drivers never block on disk IO while claiming morsels.
+     * <p>
+     * Holds its own read-reference on {@link IoPartition} ({@link IoPartition#acquireForReads()})
+     * while in flight and follows the same cancel / hand-off lifecycle as {@link IoTableReader}'s
+     * interval search task: if the owner releases the task while it is running on a worker, the
+     * task closes its buffers and releases the partition when {@link #complete()} runs.
+     */
+    public static final class PageIndexTask extends FileTask implements QuietCloseable {
+        private final DirectLongList bufMeta = new DirectLongList(16, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER, true);
+        private final ExtentPlan extentPlan = new ExtentPlan();
+        private final DirectLongList filterStubs = new DirectLongList(16, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER, true);
+        private final Runnable listener;
+        // Guards MemoryTracker binding, native allocations/resizes, and untrackMemory() on hand-off.
+        // Never held across blocking ff.read() calls.
+        private final Object memLock = new Object();
+        private final DirectIntList offsetCols = new DirectIntList(16, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER, true);
+        private final DirectLongList plannedRanges = new DirectLongList(16, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER, true);
+        private final PlannedRanges plannedRangesView = new PlannedRanges();
+        private final long[] readBytesBuf = new long[1];
+        private final ReadMemory readMemory = new ReadMemory(null);
+        private long allocator;
+        private @Nullable Throwable failure;
+        private long gapBytes;
+        private volatile boolean hasOom;
+        private long inFlightTailBytes;
+        private boolean isHandedOff;
+        private boolean isUntracked;
+        private boolean isKeepingBuffersForPrune;
+        private @Nullable IoPartition partition;
+        private @Nullable FileReadQueue queue;
+        private int rowGroup;
+        private String tableName;
+        private @Nullable MemoryTracker tracker;
+        private int validBufs;
+
+        public PageIndexTask(Runnable listener) {
+            this.listener = listener;
+        }
+
+        public void check() {
+            assert !isPending() : "page index task read before it completed";
+            CairoException.rethrowCleanupFailure(failure);
+        }
+
+        @Override
+        public void close() {
+            finish();
+            synchronized (memLock) {
+                Misc.free(bufMeta);
+                Misc.free(filterStubs);
+                Misc.free(offsetCols);
+                Misc.free(plannedRanges);
+                tracker = null;
+                readMemory.setMemoryTracker(null);
+                bufMeta.setMemoryTracker(null);
+                filterStubs.setMemoryTracker(null);
+                offsetCols.setMemoryTracker(null);
+                plannedRanges.setMemoryTracker(null);
+            }
+        }
+
+        /**
+         * Releases the temporary index read buffer and the task's partition read-reference after the
+         * caller finishes reading {@link #getBufMeta()}.
+         */
+        public void finish() {
+            validBufs = 0;
+            readBytesBuf[0] = 0;
+            synchronized (memLock) {
+                bufMeta.clear();
+                readMemory.free();
+            }
+            failure = null;
+            final IoPartition released = partition;
+            partition = null;
+            if (released != null) {
+                released.releaseForReads();
+            }
+        }
+
+        public DirectLongList getBufMeta() {
+            return bufMeta;
+        }
+
+        public long getReadBytes() {
+            return readBytesBuf[0];
+        }
+
+        public int getValidBufs() {
+            return validBufs;
+        }
+
+        public boolean hasOom() {
+            return hasOom;
+        }
+
+        /**
+         * Whether the pool still owns this task (until {@link #complete()} clears {@link #queue}).
+         */
+        public synchronized boolean isInFlight() {
+            return queue != null;
+        }
+
+        /**
+         * Cancels or hands off this task when its owner resets or releases. Returns {@code true}
+         * when the task is idle (or was cancelled before starting) and remains reusable; returns
+         * {@code false} when the task is running on a worker (or has settled and not yet completed)
+         * and has been handed off to close itself on {@link #complete()}.
+         */
+        public synchronized boolean release(boolean freeBuffers) {
+            if (queue != null && (!isPending() || !queue.cancel(this))) {
+                isHandedOff = true;
+                untrackMemory();
+                final FileTask.ReleaseObserver observer = queue.getTaskReleaseObserver();
+                if (observer != null) {
+                    observer.onHandOff(this);
+                }
+                return false;
+            }
+            queue = null;
+            if (freeBuffers) {
+                close();
+            } else {
+                finish();
+            }
+            return true;
+        }
+
+        public void submit(
+                FileReadQueue queue,
+                IoPartition partition,
+                String tableName,
+                int rowGroup,
+                @Nullable DirectLongList filters,
+                @Nullable DirectIntList projectedCols,
+                long gapBytes,
+                long allocator,
+                boolean keepBuffersForPrune,
+                @Nullable MemoryTracker tracker
+        ) {
+            synchronized (this) {
+                assert !isPending() && !isHandedOff && this.partition == null && this.queue == null : "page index task already active";
+                synchronized (memLock) {
+                    isUntracked = false;
+                    inFlightTailBytes = 0;
+                    if (this.tracker != tracker) {
+                        readMemory.free();
+                        Misc.free(bufMeta);
+                        Misc.free(filterStubs);
+                        Misc.free(offsetCols);
+                        Misc.free(plannedRanges);
+                        this.tracker = tracker;
+                        readMemory.setMemoryTracker(tracker);
+                        bufMeta.setMemoryTracker(tracker);
+                        filterStubs.setMemoryTracker(tracker);
+                        offsetCols.setMemoryTracker(tracker);
+                        plannedRanges.setMemoryTracker(tracker);
+                    }
+                    bufMeta.reopen();
+                    bufMeta.clear();
+                    plannedRanges.reopen();
+                    plannedRanges.clear();
+                    filterStubs.reopen();
+                    filterStubs.clear();
+                    if (filters != null) {
+                        for (long i = 0, n = filters.size(); i < n; i++) {
+                            filterStubs.add(filters.get(i));
+                        }
+                    }
+                    offsetCols.reopen();
+                    offsetCols.clear();
+                    if (projectedCols != null) {
+                        for (long i = 0, n = projectedCols.size(); i < n; i++) {
+                            offsetCols.add(projectedCols.get(i));
+                        }
+                    }
+                }
+                this.tableName = tableName;
+                this.rowGroup = rowGroup;
+                this.gapBytes = gapBytes;
+                this.allocator = allocator;
+                this.isKeepingBuffersForPrune = keepBuffersForPrune;
+                this.validBufs = 0;
+                this.readBytesBuf[0] = 0;
+                this.failure = null;
+                this.hasOom = false;
+                this.queue = queue;
+                partition.acquireForReads();
+                this.partition = partition;
+            }
+            queue.submit(this);
+        }
+
+        @Override
+        protected void complete() {
+            synchronized (this) {
+                final FileReadQueue released = queue;
+                queue = null;
+                if (isHandedOff) {
+                    try {
+                        close();
+                    } finally {
+                        final FileTask.ReleaseObserver observer = released != null ? released.getTaskReleaseObserver() : null;
+                        if (observer != null) {
+                            observer.onSettled(this);
+                        }
+                    }
+                    return;
+                }
+            }
+            listener.run();
+        }
+
+        @Override
+        protected void execute() {
+            try {
+                final IoPartition p = partition;
+                if (p == null) {
+                    return;
+                }
+                validBufs = p.getParquetFile().loadRgIndexBuffers(
+                        rowGroup,
+                        tableName,
+                        p.getPartitionIndex(),
+                        filterStubs.size() > 0 ? filterStubs : null,
+                        offsetCols.size() > 0 ? offsetCols : null,
+                        gapBytes,
+                        allocator,
+                        isKeepingBuffersForPrune,
+                        plannedRanges,
+                        plannedRangesView,
+                        extentPlan,
+                        readMemory,
+                        bufMeta,
+                        readBytesBuf,
+                        this
+                );
+            } catch (Throwable th) {
+                validBufs = 0;
+                synchronized (memLock) {
+                    bufMeta.clear();
+                    readMemory.free();
+                }
+                failure = th;
+            }
+        }
+
+        private long allocTailBuffer(long rawSize) {
+            synchronized (memLock) {
+                if (isUntracked) {
+                    return 0;
+                }
+                final long raw = Unsafe.malloc(rawSize, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER, tracker);
+                inFlightTailBytes = rawSize;
+                return raw;
+            }
+        }
+
+        private void detachTailBuffer() {
+            synchronized (memLock) {
+                if (inFlightTailBytes > 0) {
+                    Unsafe.releaseHeldMemory(inFlightTailBytes, tracker);
+                    inFlightTailBytes = 0;
+                }
+            }
+        }
+
+        private void freeTailBuffer(long raw, long rawSize) {
+            synchronized (memLock) {
+                final MemoryTracker freeTracker = inFlightTailBytes > 0 ? tracker : null;
+                inFlightTailBytes = 0;
+                Unsafe.free(raw, rawSize, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER, freeTracker);
+            }
+        }
+
+        private void markOom() {
+            hasOom = true;
+        }
+
+        private void untrackMemory() {
+            synchronized (memLock) {
+                isUntracked = true;
+                final MemoryTracker current = tracker;
+                if (current != null) {
+                    final long listBytes = (bufMeta.getCapacity() + filterStubs.getCapacity() + plannedRanges.getCapacity()) * Long.BYTES
+                            + offsetCols.getCapacity() * Integer.BYTES;
+                    Unsafe.releaseHeldMemory(listBytes + inFlightTailBytes, current);
+                    inFlightTailBytes = 0;
+                    readMemory.untrack();
+                    bufMeta.setMemoryTracker(null);
+                    filterStubs.setMemoryTracker(null);
+                    offsetCols.setMemoryTracker(null);
+                    plannedRanges.setMemoryTracker(null);
+                    tracker = null;
+                }
+            }
+        }
+    }
+
+    private static final class PlannedRanges implements ExtentPlan.Ranges {
+        private int count;
+        private DirectLongList ranges;
+
+        @Override
+        public int count() {
+            return count;
+        }
+
+        @Override
+        public long hi(int index) {
+            return ranges.get(2L * index + 1);
+        }
+
+        @Override
+        public long lo(int index) {
+            return ranges.get(2L * index);
+        }
+
+        private void of(DirectLongList ranges, int count) {
+            this.ranges = ranges;
+            this.count = count;
+        }
+    }
+}

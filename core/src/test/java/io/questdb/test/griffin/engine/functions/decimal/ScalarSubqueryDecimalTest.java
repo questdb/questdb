@@ -24,6 +24,7 @@
 
 package io.questdb.test.griffin.engine.functions.decimal;
 
+import io.questdb.griffin.QueryEngine;
 import io.questdb.test.AbstractCairoTest;
 import org.junit.Test;
 
@@ -64,7 +65,6 @@ public class ScalarSubqueryDecimalTest extends AbstractCairoTest {
                 final String column = COLUMNS[i];
                 assertQuery("SELECT k, " + column + " + (SELECT min(" + column + ") FROM t) v FROM t ORDER BY k")
                         .noLeakCheck()
-                        .onBothEngines()
                         .expectSize()
                         .returns("k\tv\n"
                                 + "a\t" + SUMS[i][0] + "\n"
@@ -104,7 +104,6 @@ public class ScalarSubqueryDecimalTest extends AbstractCairoTest {
             for (String column : COLUMNS) {
                 assertQuery("SELECT k FROM t WHERE " + column + " >= (SELECT max(" + column + ") FROM t WHERE k <> 'c') ORDER BY k")
                         .noLeakCheck()
-                        .onBothEngines()
                         .returns("""
                                 k
                                 a
@@ -120,7 +119,6 @@ public class ScalarSubqueryDecimalTest extends AbstractCairoTest {
         // value of the sub-query from the filter of the query instead of reading the sub-query again, on each execution
         assertQuery("SELECT k FROM t WHERE d64 >= (SELECT max(d64) FROM t WHERE k <> 'c') AND k ~ '[a-e]' ORDER BY k")
                 .ddl(DDL, ROWS)
-                .onBothEngines()
                 .mutateWith("INSERT INTO t VALUES ('e', 4.4m, 44.44m, 444.444m, 4444.4444m, 44444.44444m, 444444.444444m, '2024-01-03T00:00:00.000000Z')")
                 .returns("""
                         k
@@ -136,7 +134,6 @@ public class ScalarSubqueryDecimalTest extends AbstractCairoTest {
     public void testHaving() throws Exception {
         assertQuery("SELECT k, sum(d64) s FROM t GROUP BY k HAVING sum(d64) > (SELECT sum(d64) * 0.5 FROM t) ORDER BY k")
                 .ddl(DDL, ROWS)
-                .onBothEngines()
                 .returns("""
                         k\ts
                         c\t3333.3333
@@ -149,7 +146,28 @@ public class ScalarSubqueryDecimalTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute(DDL);
             final String sql = "SELECT k FROM t WHERE d64 IN (SELECT d64 FROM t)";
-            assertExceptionNoLeakCheck(sql, sql.indexOf("IN"), "there is no matching operator `in` with the argument types: DECIMAL(18,4) in CURSOR");
+            if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                // The batch engine binds DECIMAL IN (subquery) as a SEMI join set predicate (NULL matches NULL) rather than a single-row scalar.
+                execute(ROWS);
+                assertQuery(sql + " ORDER BY k")
+                        .noLeakCheck()
+                        .returns("""
+                                k
+                                a
+                                b
+                                c
+                                d
+                                """);
+                assertQuery("SELECT k FROM t WHERE d64 IN (SELECT d64 FROM t WHERE d64 > 0) ORDER BY k")
+                        .noLeakCheck()
+                        .returns("""
+                                k
+                                a
+                                c
+                                """);
+            } else {
+                assertExceptionNoLeakCheck(sql, sql.indexOf("IN"), "there is no matching operator `in` with the argument types: DECIMAL(18,4) in CURSOR");
+            }
         });
     }
 
@@ -177,6 +195,21 @@ public class ScalarSubqueryDecimalTest extends AbstractCairoTest {
         // the filter reads the sub-query once as it opens, and each row compares against that value
         assertQuery("SELECT k FROM t WHERE d8 > (SELECT avg(d8) FROM t)")
                 .ddl(DDL)
+                .withBatchPlan("""
+                        ---------------------------------------------
+                        | Id | Operation          | Table | Workers |
+                        ---------------------------------------------
+                        |  0 | Projection         |       |       1 |
+                        |* 1 | └─Table Scan       | t     |       1 |
+                        |  2 |   └─Subquery #1    |       |       1 |
+                        |  3 |     └─Group By     |       |       1 |
+                        |  4 |       └─Table Scan | t     |       1 |
+                        ---------------------------------------------
+
+                          0 - columns: [k]
+                          1 - filter: d8 > (subquery #1)
+                          3 - values: [avg(d8)]
+                        """)
                 .assertsPlan("""
                         SelectedRecord
                             Async Filter workers: 1
@@ -217,7 +250,6 @@ public class ScalarSubqueryDecimalTest extends AbstractCairoTest {
             // a BOOLEAN sub-query that an operator with no cursor overload reads, as before
             assertQuery("SELECT k, (SELECT max(d64) > 3000 FROM t) AND k = 'a' x FROM t ORDER BY k")
                     .noLeakCheck()
-                    .onBothEngines()
                     .expectSize()
                     .returns("""
                             k\tx
@@ -229,7 +261,6 @@ public class ScalarSubqueryDecimalTest extends AbstractCairoTest {
             // a BOOLEAN sub-query that a CASE condition reads, as before
             assertQuery("SELECT k, CASE WHEN (SELECT max(d64) > 3000 FROM t) THEN k END x FROM t ORDER BY k")
                     .noLeakCheck()
-                    .onBothEngines()
                     .expectSize()
                     .returns("""
                             k\tx
@@ -241,7 +272,6 @@ public class ScalarSubqueryDecimalTest extends AbstractCairoTest {
             // a sub-query that IN reads as a set
             assertQuery("SELECT k FROM t WHERE k IN (SELECT k FROM t WHERE d64 > 0) ORDER BY k")
                     .noLeakCheck()
-                    .onBothEngines()
                     .returns("""
                             k
                             a
@@ -259,7 +289,6 @@ public class ScalarSubqueryDecimalTest extends AbstractCairoTest {
             for (String column : COLUMNS) {
                 assertQuery("SELECT k FROM t WHERE " + column + " = (SELECT " + column + " FROM t WHERE k = 'none')")
                         .noLeakCheck()
-                        .onBothEngines()
                         .returns("""
                                 k
                                 d

@@ -62,6 +62,7 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 import io.questdb.std.str.Path;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cairo.Overrides;
 import io.questdb.test.tools.BindVarTuple;
 import io.questdb.test.tools.BindVariableTestSetter;
 import io.questdb.test.tools.CountingSqlExecutionCircuitBreaker;
@@ -233,6 +234,26 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                     + ") t0 WHERE t0.ts = now() ORDER BY t0.k, t0.k1";
             assertQuery(nowSql)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------------
+                            | Id | Operation               | Table | Workers |
+                            --------------------------------------------------
+                            |  0 | Sort                    |       |       1 |
+                            |  1 | └─Projection            |       |       1 |
+                            |  2 |   └─Cross Join          |       |       1 |
+                            |* 3 |     ├─Hash Join         |       |       1 |
+                            |  4 |     │ ├─Table Scan      | t2    |       1 |
+                            |  5 |     │ └─Hash Build      |       |       1 |
+                            |* 6 |     │   └─Interval Scan | t0    |       1 |
+                            |  7 |     └─Build             |       |       1 |
+                            |  8 |       └─Table Scan      | t1    |       1 |
+                            --------------------------------------------------
+
+                              0 - keys: [k, k1]
+                              1 - columns: [t0.c, t0.k, t2.k AS k1]
+                              3 - condition: t0.k = t2.k
+                              6 - intervals: t0.ts = now()
+                            """)
                     .assertsPlan("""
                             Encode sort
                               keys: [k, k1]
@@ -280,6 +301,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                     + ") t0 WHERE (t0.c = $1 OR true) ORDER BY t0.k, t0.k1";
             assertQuery(overFactoryProbeTrue)
                     .noLeakCheck()
+                    .withBatchPlanNotContaining("Conditional Filter")
                     .assertsPlanNotContaining("Conditional Filter");
             assertMatchesReferenceForBinds(overFactoryProbeTrue, overFactoryProbeTrueRef,
                     s -> s.setInt(0, 1),
@@ -293,6 +315,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setInt(0, 1);
             assertQuery(overFactoryProbeFalse)
                     .noLeakCheck()
+                    .withBatchPlanNotContaining("Conditional Filter")
                     .assertsPlanNotContaining("Conditional Filter");
             assertQuery(overFactoryProbeFalse)
                     .noLeakCheck()
@@ -311,6 +334,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setStr(1, "abc");
             assertQuery(overFactoryFilterTrueProbeNonConst)
                     .noLeakCheck()
+                    .withBatchPlanNotContaining("Conditional Filter")
                     .assertsPlanNotContaining("Conditional Filter");
             assertMatchesReferenceForBinds(overFactoryFilterTrueProbeNonConst, overFactoryFilterTrueProbeNonConstRef,
                     s -> {
@@ -337,6 +361,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setInt(1, 1);
             assertQuery(tableQueryProbeFalse)
                     .noLeakCheck()
+                    .withBatchPlanNotContaining("Conditional Filter")
                     .assertsPlanNotContaining("Conditional Filter");
             assertMatchesReferenceForBinds(tableQueryProbeFalse, tableQueryProbeFalseRef,
                     s -> {
@@ -358,6 +383,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setInt(0, 1);
             assertQuery(tableQueryProbeTrue)
                     .noLeakCheck()
+                    .withBatchPlanNotContaining("Conditional Filter")
                     .assertsPlanNotContaining("Conditional Filter");
             assertMatchesReferenceForBinds(tableQueryProbeTrue, tableQueryProbeTrueRef,
                     s -> s.setInt(0, 1),
@@ -384,6 +410,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                     + ") t0 WHERE (t0.c = $1 OR true) ORDER BY t0.k, t0.k1";
             assertQuery(overFactoryProbeTrue)
                     .noLeakCheck()
+                    .withBatchPlanNotContaining("Conditional Filter")
                     .assertsPlanNotContaining("Conditional Filter");
             assertMatchesReferenceForBinds(overFactoryProbeTrue, overFactoryProbeTrueRef,
                     s -> s.setInt(0, 1),
@@ -401,6 +428,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setInt(0, 1);
             assertQuery(overFactoryProbeFalse)
                     .noLeakCheck()
+                    .withBatchPlanNotContaining("Conditional Filter")
                     .assertsPlanNotContaining("Conditional Filter");
             assertQuery(overFactoryProbeFalse)
                     .noLeakCheck()
@@ -422,6 +450,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setStr(1, "abc");
             assertQuery(overFactoryFilterTrueProbeNonConst)
                     .noLeakCheck()
+                    .withBatchPlanNotContaining("Conditional Filter")
                     .assertsPlanNotContaining("Conditional Filter");
             assertMatchesReferenceForBinds(overFactoryFilterTrueProbeNonConst, overFactoryFilterTrueProbeNonConstRef,
                     s -> {
@@ -451,6 +480,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setInt(1, 1);
             assertQuery(tableQueryProbeFalse)
                     .noLeakCheck()
+                    .withBatchPlanNotContaining("Conditional Filter")
                     .assertsPlanNotContaining("Conditional Filter");
             assertMatchesReferenceForBinds(tableQueryProbeFalse, tableQueryProbeFalseRef,
                     s -> {
@@ -475,6 +505,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setInt(0, 1);
             assertQuery(tableQueryProbeTrue)
                     .noLeakCheck()
+                    .withBatchPlanNotContaining("Conditional Filter")
                     .assertsPlanNotContaining("Conditional Filter");
             assertMatchesReferenceForBinds(tableQueryProbeTrue, tableQueryProbeTrueRef,
                     s -> s.setInt(0, 1),
@@ -525,8 +556,14 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setInt(0, 1);
             final String rescannedPerRow = "SELECT a.id, b.k FROM a " + nonEquiJoin + " WHERE a.c = $1 ORDER BY a.id, b.k";
             final String rescannedPerRowRef = "SELECT a.id, a.k FROM (SELECT a.id, b.k, a.c FROM a " + nonEquiJoin + " LIMIT 1_000_000_000) a WHERE a.c = $1 ORDER BY a.id, a.k";
-            final String rescannedPlan = planFrom(rescannedPerRow, "Nested Loop Right Join");
-            Assert.assertTrue(rescannedPlan, rescannedPlan.contains("Conditional Filter guard: null=$0::int"));
+            // Batch flips non-equi RIGHT JOIN into Nested Loop Left Join and formats guards with 1-based $1.
+            final String rescannedPlan = planFrom(rescannedPerRow, isBatchEngine() ? "Nested Loop Left Join" : "Nested Loop Right Join");
+            if (isBatchEngine()) {
+                Assert.assertTrue(rescannedPlan, rescannedPlan.contains("Conditional Filter"));
+                Assert.assertTrue(rescannedPlan, rescannedPlan.contains("guard: null = $1"));
+            } else {
+                Assert.assertTrue(rescannedPlan, rescannedPlan.contains("Conditional Filter guard: null=$0::int"));
+            }
             assertMatchesReferenceForBinds(rescannedPerRow, rescannedPerRowRef,
                     s -> s.setInt(0, 1),
                     s -> s.setInt(0, Numbers.INT_NULL),
@@ -537,9 +574,10 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setStr(0, "2024-01-06");
             final String rescannedInterval = "SELECT a.id, b.k FROM a " + nonEquiJoin + " WHERE a.ts >= $1 ORDER BY a.id, b.k";
             final String rescannedIntervalRef = "SELECT a.id, a.k FROM (SELECT a.id, b.k, a.ts FROM a " + nonEquiJoin + " LIMIT 1_000_000_000) a WHERE a.ts >= $1 ORDER BY a.id, a.k";
-            final String rescannedIntervalPlan = planFrom(rescannedInterval, "Nested Loop Right Join");
+            // Batch flips non-equi RIGHT JOIN into Nested Loop Left Join and labels interval scans "Interval Scan".
+            final String rescannedIntervalPlan = planFrom(rescannedInterval, isBatchEngine() ? "Nested Loop Left Join" : "Nested Loop Right Join");
             Assert.assertTrue(rescannedIntervalPlan, rescannedIntervalPlan.contains("Conditional Filter"));
-            Assert.assertTrue(rescannedIntervalPlan, rescannedIntervalPlan.contains("Interval forward scan on: a"));
+            Assert.assertTrue(rescannedIntervalPlan, rescannedIntervalPlan.contains(isBatchEngine() ? "Interval Scan table: a" : "Interval forward scan on: a"));
             assertMatchesReferenceForBinds(rescannedInterval, rescannedIntervalRef,
                     s -> s.setStr(0, "2024-01-06"),
                     s -> s.setStr(0, null),
@@ -550,7 +588,8 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setStr(0, "abc");
             final String expensiveDirect = "SELECT a.id, b.k FROM a " + equiRightJoin + " WHERE md5(a.s) = $1 ORDER BY a.id, b.k";
             final String expensiveDirectRef = "SELECT a.id, a.k FROM (SELECT a.id, b.k, a.s FROM a " + equiRightJoin + " LIMIT 1_000_000_000) a WHERE md5(a.s) = $1 ORDER BY a.id, a.k";
-            final String expensivePlan = planFrom(expensiveDirect, "Hash Right Outer Join Light");
+            // Batch names equi-right hash joins "Hash Right Join".
+            final String expensivePlan = planFrom(expensiveDirect, isBatchEngine() ? "Hash Right Join" : "Hash Right Outer Join Light");
             Assert.assertFalse(expensivePlan, expensivePlan.contains("Conditional Filter"));
             Assert.assertFalse(expensivePlan, expensivePlan.contains("md5("));
             assertMatchesReferenceForBinds(expensiveDirect, expensiveDirectRef,
@@ -563,10 +602,11 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setStr(1, "abc");
             final String mixedDirect = "SELECT a.id, b.k FROM a " + equiRightJoin + " WHERE a.c = $1 AND md5(a.s) = $2 ORDER BY a.id, b.k";
             final String mixedDirectRef = "SELECT a.id, a.k FROM (SELECT a.id, b.k, a.c, a.s FROM a " + equiRightJoin + " LIMIT 1_000_000_000) a WHERE a.c = $1 AND md5(a.s) = $2 ORDER BY a.id, a.k";
-            final String mixedPlan = planFrom(mixedDirect, "Hash Right Outer Join Light");
+            // Batch uses spaced SQL expressions and 1-based bind variables in plan text.
+            final String mixedPlan = planFrom(mixedDirect, isBatchEngine() ? "Hash Right Join" : "Hash Right Outer Join Light");
             Assert.assertTrue(mixedPlan, mixedPlan.contains("Conditional Filter"));
-            Assert.assertTrue(mixedPlan, mixedPlan.contains("filter: c=$0::int"));
-            Assert.assertTrue(mixedPlan, mixedPlan.contains("guard: null=$0::int"));
+            Assert.assertTrue(mixedPlan, mixedPlan.contains(isBatchEngine() ? "filter: c = $1" : "filter: c=$0::int"));
+            Assert.assertTrue(mixedPlan, mixedPlan.contains(isBatchEngine() ? "guard: null = $1" : "guard: null=$0::int"));
             assertMatchesReferenceForBinds(mixedDirect, mixedDirectRef,
                     s -> {
                         s.setInt(0, 1);
@@ -586,7 +626,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setStr(0, "alpha1_x");
             final String concatAlone = "SELECT a.id, b.k FROM a " + equiRightJoin + " WHERE concat(a.s, '_x') = $1 ORDER BY a.id, b.k";
             final String concatAloneRef = "SELECT a.id, a.k FROM (SELECT a.id, b.k, a.s FROM a " + equiRightJoin + " LIMIT 1_000_000_000) a WHERE concat(a.s, '_x') = $1 ORDER BY a.id, a.k";
-            final String concatAlonePlan = planFrom(concatAlone, "Hash Right Outer Join Light");
+            final String concatAlonePlan = planFrom(concatAlone, isBatchEngine() ? "Hash Right Join" : "Hash Right Outer Join Light");
             Assert.assertFalse(concatAlonePlan, concatAlonePlan.contains("Conditional Filter"));
             Assert.assertFalse(concatAlonePlan, concatAlonePlan.contains("concat("));
             assertMatchesReferenceForBinds(concatAlone, concatAloneRef,
@@ -604,10 +644,19 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             }) {
                 final String sql = "SELECT a.id, b.k FROM a " + triple[1] + " WHERE " + triple[2] + " ORDER BY a.id, b.k";
                 final String refSql = "SELECT a.id, a.k FROM (SELECT a.id, b.k, a.c, a.s FROM a " + triple[1] + " LIMIT 1_000_000_000) a WHERE " + triple[2] + " ORDER BY a.id, a.k";
-                final String below = planFrom(sql, triple[0]);
+                // Batch names hash outer joins "Hash Right Join" / "Hash Full Join" and pushes cheap filter into Table Scan.
+                final String marker = isBatchEngine()
+                        ? triple[0].replace(" Outer", "").replace(" Light", "")
+                        : triple[0];
+                final String below = planFrom(sql, marker);
                 Assert.assertTrue(sql + '\n' + below, below.contains("Conditional Filter"));
-                Assert.assertTrue(sql + '\n' + below, below.contains(EXPECTED_ASYNC_FILTER) && below.contains("filter: c>=$0::int"));
-                Assert.assertFalse(sql + '\n' + below, below.contains("filter: (c>=$0::int and "));
+                if (isBatchEngine()) {
+                    Assert.assertTrue(sql + '\n' + below, below.contains("filter: c >= $1"));
+                    Assert.assertFalse(sql + '\n' + below, below.contains("concat(") || below.contains("trim(") || below.contains("substring("));
+                } else {
+                    Assert.assertTrue(sql + '\n' + below, below.contains(EXPECTED_ASYNC_FILTER) && below.contains("filter: c>=$0::int"));
+                    Assert.assertFalse(sql + '\n' + below, below.contains("filter: (c>=$0::int and "));
+                }
                 assertMatchesReferenceForBinds(sql, refSql,
                         s -> s.setInt(0, 1),
                         s -> s.setInt(0, Numbers.INT_NULL),
@@ -623,6 +672,24 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             // no conditional filter: the scan of a reads the interval up to now() and runs concat() on its rows
             assertQuery(nowConcat)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------
+                            | Id | Operation           | Table | Workers |
+                            ----------------------------------------------
+                            |  0 | Sort                |       |       1 |
+                            |  1 | └─Projection        |       |       1 |
+                            |* 2 |   └─Hash Join       |       |       1 |
+                            |* 3 |     ├─Interval Scan | a     |       1 |
+                            |  4 |     └─Hash Build    |       |       1 |
+                            |  5 |       └─Table Scan  | b     |       1 |
+                            ----------------------------------------------
+
+                              0 - keys: [id, k]
+                              1 - columns: [a.id, b.k]
+                              2 - condition: a.id = b.k
+                              3 - intervals: a.ts <= now()
+                                  filter: concat(a.s, '_x', a.s) != ''
+                            """)
                     .assertsPlan("""
                             Encode sort
                               keys: [id, k]
@@ -669,10 +736,13 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                         final String below = planFrom(sql, "Cross Join");
                         Assert.assertTrue("jit=" + jitMode + ", parallel=" + parallel + '\n' + below,
                                 below.contains("Conditional Filter"));
-                        if (parallel) {
-                            Assert.assertTrue(below, below.contains(jitMode == SqlJitMode.JIT_MODE_ENABLED ? EXPECTED_ASYNC_FILTER : "Async Filter"));
-                        } else {
-                            Assert.assertFalse(below, below.contains("Async"));
+                        // Batch executes scan filters natively rather than emitting legacy Async JIT Filter / Async Filter nodes.
+                        if (!isBatchEngine()) {
+                            if (parallel) {
+                                Assert.assertTrue(below, below.contains(jitMode == SqlJitMode.JIT_MODE_ENABLED ? EXPECTED_ASYNC_FILTER : "Async Filter"));
+                            } else {
+                                Assert.assertFalse(below, below.contains("Async"));
+                            }
                         }
                         assertMatchesReferenceForBinds(sql, refSql,
                                 s -> s.setInt(0, 1),
@@ -833,6 +903,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
     // interval scan when the guard is false, the whole table when it is true or fails on a value.
     @Test
     public void testConditionalReadServesPageFramesOfThePickedRead() throws Exception {
+        Overrides.assumeLegacyEngine("Tests legacy ConditionalFilterRecordCursorFactory PageFrameCursor delegation");
         assertMemoryLeak(() -> {
             execute("CREATE TABLE cr (k INT, s SYMBOL INDEX, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("""
@@ -874,9 +945,11 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setInt(1, 2);
             assertQuery(sql)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Conditional Filter", "guard: null = $2")
                     .assertsPlanContaining("Conditional Filter guard: null=$1::int");
             assertQuery(sql)
                     .noLeakCheck()
+                    .withBatchPlanNotContaining("null = 0")
                     .assertsPlanNotContaining("null=0");
             assertQuery(sql)
                     .noLeakCheck()
@@ -934,7 +1007,8 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setStr(0, "a");
             final String coveringBelow = planFrom(sql, "Cross Join");
             Assert.assertTrue(coveringBelow, coveringBelow.contains("Conditional Filter"));
-            Assert.assertTrue(coveringBelow, coveringBelow.contains("CoveringIndex"));
+            // Batch uses Index Scan for indexed symbol filters where legacy prints CoveringIndex.
+            Assert.assertTrue(coveringBelow, coveringBelow.contains(isBatchEngine() ? "Index Scan" : "CoveringIndex"));
             assertMatchesReferenceForBinds(sql, refSql,
                     s -> s.setStr(0, "a"),
                     s -> s.setStr(0, null),
@@ -963,7 +1037,8 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setStr(0, "a");
             final String indexedBelow = planFrom(sql, "Cross Join");
             Assert.assertTrue(indexedBelow, indexedBelow.contains("Conditional Filter"));
-            Assert.assertTrue(indexedBelow, indexedBelow.contains("Index forward scan on: s"));
+            // Batch names indexed symbol scans "Index Scan".
+            Assert.assertTrue(indexedBelow, indexedBelow.contains(isBatchEngine() ? "Index Scan" : "Index forward scan on: s"));
             assertMatchesReferenceForBinds(sql, refSql,
                     s -> s.setStr(0, "a"),
                     s -> s.setStr(0, null),
@@ -1005,9 +1080,10 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                     + " RIGHT JOIN tr ON tr.k = tl.k WHERE tl.c = $1 ORDER BY tr.k";
             bindVariableService.clear();
             bindVariableService.setInt(0, 1);
-            final String latestPlan = planFrom(latestSql, "Hash Right Outer Join Light");
-            final int condIdx = latestPlan.indexOf("(c=$0::int unless null=$0::int)");
-            final int latestIdx = latestPlan.indexOf("LatestBy");
+            // Batch prints Hash Right Join, guarded_filter(null = $1, ...), and Latest On/By above the scan.
+            final String latestPlan = planFrom(latestSql, isBatchEngine() ? "Hash Right Join" : "Hash Right Outer Join Light");
+            final int condIdx = latestPlan.indexOf(isBatchEngine() ? "guarded_filter(null = $1" : "(c=$0::int unless null=$0::int)");
+            final int latestIdx = latestPlan.indexOf(isBatchEngine() ? "Latest" : "LatestBy");
             Assert.assertTrue(latestPlan, condIdx >= 0 && latestIdx > condIdx);
             assertQuery(latestSql)
                     .noLeakCheck()
@@ -1028,6 +1104,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             final String spliceSql = "SELECT ts_a.c, ts_b.k FROM ts_a SPLICE JOIN ts_b WHERE ts_a.c = $1";
             assertQuery(spliceSql)
                     .noLeakCheck()
+                    .withBatchPlanNotContaining("Conditional Filter")
                     .assertsPlanNotContaining("Conditional Filter");
             assertQuery(spliceSql)
                     .noLeakCheck()
@@ -1048,6 +1125,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setInt(0, 1);
             assertQuery(sharedCteSql)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Conditional Filter")
                     .assertsPlanContaining("Conditional Filter");
             assertQuery(sharedCteSql)
                     .noLeakCheck()
@@ -1104,6 +1182,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setStr(0, "2024-01-05");
             assertQuery(emptySql)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Group By", "Conditional Filter", "guard: null::TIMESTAMP >= timestamp_text_ceil($1, TIMESTAMP)", "Interval Scan")
                     .assertsPlanContaining("Async Hash Join Group By", "Conditional Filter guard: null>=$0::string", "Interval forward scan on: e0");
             assertQuery(emptySql)
                     .noLeakCheck()
@@ -1149,6 +1228,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setInt(0, 1);
             assertQuery(lvSql)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Conditional Filter")
                     .assertsPlanContaining("Conditional Filter");
             assertQuery(lvSql)
                     .noLeakCheck()
@@ -1257,13 +1337,15 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setInt(0, 1);
             assertQuery(sql)
                     .noLeakCheck()
+                    .withBatchPlanContaining("guarded_filter(null = $1, t0.c = $1)", "Conditional Filter", "guard: null = $1")
                     .assertsPlanContaining(
                             "(t0.c=$0::int unless null=$0::int)",
                             "Conditional Filter guard: null=$0::int"
                     );
             final String plan = explainPlan(sql);
             Assert.assertEquals(plan, 1, countOccurrences(plan, "Conditional Filter"));
-            Assert.assertEquals(plan, 1, countOccurrences(plan, " unless "));
+            // Batch prints guarded_filter(...) where legacy prints " unless ".
+            Assert.assertEquals(plan, 1, countOccurrences(plan, isBatchEngine() ? "guarded_filter(" : " unless "));
             assertMatchesReferenceForBinds(sql, refSql,
                     s -> s.setInt(0, 1),
                     s -> s.setInt(0, Numbers.INT_NULL),
@@ -1286,7 +1368,10 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setStr(1, "2024-01-05T02:00:00.000000Z");
             final String rangeMultiPlan = explainPlan(rangeMultiSql);
             Assert.assertEquals(rangeMultiPlan, 1, countOccurrences(rangeMultiPlan, "Conditional Filter"));
-            Assert.assertTrue(rangeMultiPlan, rangeMultiPlan.contains("((t0.ts>=$0::string and $1::string>=t0.ts) unless (null>=$0::string and $1::string>=null))"));
+            // Batch prints guarded_filter(...) with timestamp_text_ceil/floor and 1-based binds.
+            Assert.assertTrue(rangeMultiPlan, rangeMultiPlan.contains(isBatchEngine()
+                    ? "guarded_filter("
+                    : "((t0.ts>=$0::string and $1::string>=t0.ts) unless (null>=$0::string and $1::string>=null))"));
             assertMatchesReferenceForBinds(rangeMultiSql, rangeMultiRefSql,
                     s -> {
                         s.setStr(0, "2024-01-05");
@@ -1357,9 +1442,11 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                 bindVariableService.setStr(0, "alpha%");
                 assertQuery(pair[0])
                         .noLeakCheck()
+                        .withBatchPlanNotContaining("guarded_filter(", "Hash Right Join", "Hash Full Join", "Nested Loop Right Join", "Nested Loop Full Join")
                         .assertsPlanNotContaining(" unless ", "Right Outer Join", "Full Outer Join");
                 assertQuery(pair[0])
                         .noLeakCheck()
+                        .withBatchPlanNotContaining("Conditional Filter")
                         .assertsPlanNotContaining("Conditional Filter");
                 assertMatchesReferenceForBinds(pair[0], pair[1],
                         s -> s.setStr(0, "alpha%"),
@@ -1394,9 +1481,11 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setStr(1, "alpha_1");
             assertQuery(multiLowerSql)
                     .noLeakCheck()
+                    .withBatchPlanNotContaining("guarded_filter(", "Conditional Filter")
                     .assertsPlanNotContaining(" unless ", "Conditional Filter");
             assertQuery(multiLowerSql)
                     .noLeakCheck()
+                    .withBatchPlanNotContaining("Conditional Filter")
                     .assertsPlanNotContaining("Conditional Filter");
             assertMatchesReferenceForBinds(multiLowerSql, multiLowerRef,
                     s -> {
@@ -1436,9 +1525,11 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setStr(1, "alpha_1");
             assertQuery(guardedLowerSql)
                     .noLeakCheck()
+                    .withBatchPlanContaining("guarded_filter(null = $1, s1.v = $1)")
                     .assertsPlanContaining("(s1.v=$0::int unless null=$0::int)");
             assertQuery(guardedLowerSql)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Conditional Filter", "guard: null = $1")
                     .assertsPlanContaining("Conditional Filter guard: null=$0::int");
             assertMatchesReferenceForBinds(guardedLowerSql, guardedLowerRef,
                     s -> {
@@ -1479,9 +1570,11 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setStr(0, "alpha_1");
             assertQuery(chainEndStarSql)
                     .noLeakCheck()
+                    .withBatchPlanNotContaining("guarded_filter(", "Conditional Filter")
                     .assertsPlanNotContaining(" unless ", "Conditional Filter");
             assertQuery(chainEndStarSql)
                     .noLeakCheck()
+                    .withBatchPlanNotContaining("Conditional Filter")
                     .assertsPlanNotContaining("Conditional Filter");
             assertMatchesReferenceForBinds(chainEndStarSql, chainEndStarRef,
                     s -> s.setStr(0, "alpha_1"),
@@ -1512,6 +1605,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setStr(0, "alpha%");
             assertQuery(chainEndStarGuardedIlikeSql)
                     .noLeakCheck()
+                    .withBatchPlanNotContaining("guarded_filter(")
                     .assertsPlanNotContaining(" unless ");
             assertMatchesReferenceForBinds(chainEndStarGuardedIlikeSql, chainEndStarGuardedIlikeRef,
                     s -> s.setStr(0, "alpha%"),
@@ -1625,10 +1719,15 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setStr(1, "alpha");
             final String mixedPlan = explainPlan(mixedSql);
             Assert.assertEquals(mixedPlan, 1, countOccurrences(mixedPlan, "Conditional Filter"));
-            Assert.assertEquals(mixedPlan, 1, countOccurrences(mixedPlan, " unless "));
-            final String belowTopFilter = planFrom(mixedSql, "Hash Full Outer Join Light");
-            Assert.assertTrue(belowTopFilter, belowTopFilter.contains("(m0.c=$0::int unless null=$0::int)"));
-            Assert.assertFalse(belowTopFilter, belowTopFilter.contains("filter: (m0.c=$0::int and to_lowercase"));
+            // Batch prints guarded_filter(...) and Hash Full Join where legacy prints " unless " and Hash Full Outer Join Light.
+            Assert.assertEquals(mixedPlan, 1, countOccurrences(mixedPlan, isBatchEngine() ? "guarded_filter(" : " unless "));
+            final String belowTopFilter = planFrom(mixedSql, isBatchEngine() ? "Hash Full Join" : "Hash Full Outer Join Light");
+            Assert.assertTrue(belowTopFilter, belowTopFilter.contains(isBatchEngine()
+                    ? "guarded_filter(null = $1, m0.c = $1)"
+                    : "(m0.c=$0::int unless null=$0::int)"));
+            Assert.assertFalse(belowTopFilter, belowTopFilter.contains(isBatchEngine()
+                    ? "lower("
+                    : "filter: (m0.c=$0::int and to_lowercase"));
             assertMatchesReferenceForBinds(mixedSql, mixedRef,
                     s -> {
                         s.setInt(0, 1);
@@ -1673,6 +1772,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setInt(1, 10);
             assertQuery(multiTableSql)
                     .noLeakCheck()
+                    .withBatchPlanContaining("guarded_filter(null = $1, m0.c = $1) AND guarded_filter(null = $2, m1.v = $2)")
                     .assertsPlanContaining(
                             "((m0.c=$0::int unless null=$0::int) and (m1.v=$1::int unless null=$1::int))"
                     );
@@ -1719,8 +1819,11 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setStr(0, "alpha%");
             bindVariableService.setInt(1, 10);
             final String onePrunedPlan = explainPlan(onePrunedOneSurvivedSql);
-            Assert.assertFalse(onePrunedPlan, onePrunedPlan.contains("Outer Join"));
-            Assert.assertTrue(onePrunedPlan, onePrunedPlan.contains("filter: v=$1::int"));
+            // Batch uses Hash Right Join / Hash Full Join for outer joins and spaced filter syntax.
+            Assert.assertFalse(onePrunedPlan, isBatchEngine()
+                    ? (onePrunedPlan.contains("Right Join") || onePrunedPlan.contains("Full Join"))
+                    : onePrunedPlan.contains("Outer Join"));
+            Assert.assertTrue(onePrunedPlan, onePrunedPlan.contains(isBatchEngine() ? "v = $2" : "filter: v=$1::int"));
             assertMatchesReferenceForBinds(onePrunedOneSurvivedSql, onePrunedOneSurvivedRef,
                     s -> {
                         s.setStr(0, "alpha%");
@@ -1870,11 +1973,13 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                     """;
             assertQuery(innerJoinSpelling.replace("\nJOIN ik", "\nRIGHT JOIN ik"))
                     .noLeakCheck()
+                    .withBatchPlanOf(innerJoinSpelling)
                     .assertsPlanOf(innerJoinSpelling);
             // the FULL JOINs run as LEFT joins: WHERE drops the rows that NULL-extend ik0, while those that NULL-extend
             // ik1 and ik3 stay, as ik1.k = ik0.k holds when both are NULL
             assertQuery(innerJoinSpelling.replace("\nJOIN ik", "\nFULL JOIN ik"))
                     .noLeakCheck()
+                    .withBatchPlanOf(innerJoinSpelling.replace("\nJOIN ik", "\nLEFT JOIN ik"))
                     .assertsPlanOf(innerJoinSpelling.replace("\nJOIN ik", "\nLEFT JOIN ik"));
 
             for (int q = 0; q < queries.length; q++) {
@@ -1888,6 +1993,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                 }
                 assertQuery(queries[q])
                         .noLeakCheck()
+                        .withBatchPlanContaining("Conditional Filter", "guarded_filter(")
                         .assertsPlanContaining("impliedKey: true", " unless ");
 
                 try (RecordCursorFactory factory = select(queries[q])) {
@@ -1972,6 +2078,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setInt(0, 1);
             assertQuery(subSql)
                     .noLeakCheck()
+                    .withBatchPlanContaining("guarded_filter(", "Conditional Filter")
                     .assertsPlanContaining(" unless ", "Conditional Filter");
             assertMatchesReferenceForBinds(subSql, subRef,
                     s -> s.setInt(0, 1),
@@ -2001,6 +2108,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setInt(0, 1);
             assertQuery(viewSql)
                     .noLeakCheck()
+                    .withBatchPlanContaining("guarded_filter(")
                     .assertsPlanContaining(" unless ");
             assertMatchesReferenceForBinds(viewSql, viewRef,
                     s -> s.setInt(0, 1),
@@ -2041,6 +2149,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setInt(1, 0);
             assertQuery(innerAndOuterSql)
                     .noLeakCheck()
+                    .withBatchPlanContaining("guarded_filter(null = $2, sub.k = $2)")
                     .assertsPlanContaining("(sub.k=$1::int unless null=$1::int)");
             assertMatchesReferenceForBinds(innerAndOuterSql, innerAndOuterRef,
                     s -> {
@@ -2136,7 +2245,8 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             explainPlan(linearPoison4Sql);
             final String star4RightPlan = explainPlan(star4RightSql);
             Assert.assertEquals(star4RightPlan, 1, countOccurrences(star4RightPlan, "Conditional Filter"));
-            Assert.assertEquals(star4RightPlan, 2, countOccurrences(star4RightPlan, " unless "));
+            // Batch prints guarded_filter(...) where legacy prints " unless ".
+            Assert.assertEquals(star4RightPlan, 2, countOccurrences(star4RightPlan, isBatchEngine() ? "guarded_filter(" : " unless "));
             assertMatchesReferenceForBinds(star4RightSql, star4RightRef,
                     s -> s.setInt(0, 1),
                     s -> s.setInt(0, Numbers.INT_NULL),
@@ -2149,7 +2259,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             explainPlan(linearPoison4Sql);
             final String star4FullPlan = explainPlan(star4FullSql);
             Assert.assertEquals(star4FullPlan, 1, countOccurrences(star4FullPlan, "Conditional Filter"));
-            Assert.assertEquals(star4FullPlan, 2, countOccurrences(star4FullPlan, " unless "));
+            Assert.assertEquals(star4FullPlan, 2, countOccurrences(star4FullPlan, isBatchEngine() ? "guarded_filter(" : " unless "));
             assertMatchesReferenceForBinds(star4FullSql, star4FullRef,
                     s -> s.setInt(0, 1),
                     s -> s.setInt(0, Numbers.INT_NULL),
@@ -2205,9 +2315,9 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.clear();
             bindVariableService.setInt(0, 1);
             final String linStarPlan = explainPlan(unionLinearThenStarSql);
-            Assert.assertEquals(linStarPlan, 2, countOccurrences(linStarPlan, " unless "));
+            Assert.assertEquals(linStarPlan, 2, countOccurrences(linStarPlan, isBatchEngine() ? "guarded_filter(" : " unless "));
             final String starLinPlan = explainPlan(unionStarThenLinearSql);
-            Assert.assertEquals(starLinPlan, 2, countOccurrences(starLinPlan, " unless "));
+            Assert.assertEquals(starLinPlan, 2, countOccurrences(starLinPlan, isBatchEngine() ? "guarded_filter(" : " unless "));
             assertMatchesReferenceForBinds(unionLinearThenStarSql, unionLinearThenStarRef,
                     s -> s.setInt(0, 1),
                     s -> s.setInt(0, Numbers.INT_NULL),
@@ -2729,6 +2839,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setInt(2, 1);
             assertQuery(constFalseThrowDateadd[0])
                     .noLeakCheck()
+                    .withBatchPlanContaining("guarded_filter(null = $3, v1_t2.c = $3)")
                     .assertsPlanContaining("(v1_t2.c=$2::int unless null=$2::int)");
             for (String sql : constFalseThrowDateadd) {
                 bindVariableService.clear();
@@ -2954,6 +3065,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setInt(2, 1);
             assertQuery(nonConstFoldedProbeSql)
                     .noLeakCheck()
+                    .withBatchPlanNotContaining("guarded_filter(", "Conditional Filter")
                     .assertsPlanNotContaining(" unless ", "Conditional Filter");
             assertMatchesReferenceForBinds(nonConstFoldedProbeSql, nonConstFoldedProbeRef,
                     s -> {
@@ -3010,6 +3122,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setInt(2, 1);
             assertQuery(nestedLimitThrowSql)
                     .noLeakCheck()
+                    .withBatchPlanContaining("guarded_filter(", "Top K")
                     .assertsPlanContaining(" unless ", "Encode sort lo:");
             try (RecordCursorFactory factory = select(nestedLimitThrowSql)) {
                 Assert.assertEquals(0, countFactoryRows(factory));
@@ -3052,6 +3165,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setInt(0, 1);
             assertQuery(nestedLimitGuardSql)
                     .noLeakCheck()
+                    .withBatchPlanContaining("guarded_filter(", "Top K")
                     .assertsPlanContaining(" unless ", "Encode sort lo:");
             assertMatchesReferenceForBinds(nestedLimitGuardSql, nestedLimitGuardRef,
                     s -> s.setInt(0, 1),
@@ -3082,6 +3196,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setStr(0, "Alpha");
             assertQuery(prunedFoldedTrueSql)
                     .noLeakCheck()
+                    .withBatchPlanNotContaining("guarded_filter(")
                     .assertsPlanNotContaining(" unless ");
             assertMatchesReferenceForBinds(prunedFoldedTrueSql, prunedFoldedTrueRef,
                     s -> s.setStr(0, "Alpha"),
@@ -3104,6 +3219,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setStr(2, "Alpha");
             assertQuery(rollbackThrowingOnlySql)
                     .noLeakCheck()
+                    .withBatchPlanNotContaining("guarded_filter(")
                     .assertsPlanNotContaining(" unless ");
             try (RecordCursorFactory factory = select(rollbackThrowingOnlySql)) {
                 bindVariableService.clear();
@@ -3181,6 +3297,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                 bindVariableService.setStr(2, bind3);
                 assertQuery(sql)
                         .noLeakCheck()
+                        .withBatchPlanContaining("dateadd(")
                         .assertsPlanContaining("dateadd(");
                 try (RecordCursorFactory factory = select(sql)) {
                     bindVariableService.clear();
@@ -3226,6 +3343,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setStr(2, "2024-01-01");
             assertQuery(p2DateaddSql)
                     .noLeakCheck()
+                    .withBatchPlanContaining("guarded_filter(null::TIMESTAMP >= timestamp_text_ceil($3, TIMESTAMP), g0_ts_empty.ts >= timestamp_text_ceil($3, TIMESTAMP))")
                     .assertsPlanContaining("(g0_ts_empty.ts>=$2::string unless null>=$2::string)");
             try (RecordCursorFactory factory = select(p2DateaddSql)) {
                 bindVariableService.clear();
@@ -3303,6 +3421,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setInt(2, 1);
             assertQuery(p3Sql)
                     .noLeakCheck()
+                    .withBatchPlanNotContaining("guarded_filter(")
                     .assertsPlanNotContaining(" unless ");
             try (RecordCursorFactory factory = select(p3Sql)) {
                 bindVariableService.clear();
@@ -3332,6 +3451,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setStr(3, "1");
             assertQuery(p4ForwardSql)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Conditional Filter", "guard: null = $4 AND null = $3")
                     .assertsPlanContaining("Conditional Filter guard: (null=$3::string and null=$2::int)");
             try (RecordCursorFactory factory = select(p4ForwardSql)) {
                 bindVariableService.clear();
@@ -3429,6 +3549,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setStr(1, "{\"a\":\"abc\"}");
             assertQuery(p1bHashSql)
                     .noLeakCheck()
+                    .withBatchPlanNotContaining("guarded_filter(")
                     .assertsPlanNotContaining(" unless ");
             try (RecordCursorFactory factory = select(p1bHashSql)) {
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 1_048_576L);
@@ -3456,6 +3577,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setStr(1, "{\"a\":\"abc\"}");
             assertQuery(p1bNestedLoopSql)
                     .noLeakCheck()
+                    .withBatchPlanNotContaining("guarded_filter(")
                     .assertsPlanNotContaining(" unless ");
             try (RecordCursorFactory factory = select(p1bNestedLoopSql)) {
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 4_096L);
@@ -3547,6 +3669,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setInt(2, 1);
             assertQuery(p6bSql)
                     .noLeakCheck()
+                    .withBatchPlanContaining("guarded_filter(")
                     .assertsPlanContaining(" unless ");
             try (RecordCursorFactory factory = select(p6bSql)) {
                 Assert.assertEquals(0, countFactoryRows(factory));
@@ -3750,6 +3873,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setStr(1, "abc");
             assertQuery(p8cSql)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Empty Scan")
                     .assertsPlanContaining("Empty table");
             try (RecordCursorFactory factory = select(p8cSql)) {
                 Assert.assertEquals(0, countFactoryRows(factory));
@@ -3770,6 +3894,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setStr(2, "abc");
             assertQuery(p8dSql)
                     .noLeakCheck()
+                    .withBatchPlanNotContaining("guarded_filter(")
                     .assertsPlanNotContaining(" unless ");
             try (RecordCursorFactory factory = select(p8dSql)) {
                 bindVariableService.clear();
@@ -3809,6 +3934,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setStr(1, "1");
             assertQuery(laterOnThrowBeforeFilterSql)
                     .noLeakCheck()
+                    .withBatchPlanContaining("guarded_filter(null = $2, la0.v = $2)")
                     .assertsPlanContaining(" unless null=$1::string)");
             try (RecordCursorFactory factory = select(laterOnThrowBeforeFilterSql)) {
                 Assert.assertEquals(0, countFactoryRows(factory));
@@ -3876,6 +4002,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setStr(1, "1");
             assertQuery(laterOnSubqueryThrowFirstSql)
                     .noLeakCheck()
+                    .withBatchPlanContaining("guarded_filter(null = $2, la0.v = $2)")
                     .assertsPlanContaining(" unless null=$1::string)");
             try (RecordCursorFactory factory = select(laterOnSubqueryThrowFirstSql)) {
                 bindVariableService.clear();
@@ -3989,6 +4116,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setStr(3, "1");
             assertQuery(twoKeptOneDroppedSql)
                     .noLeakCheck()
+                    .withBatchPlanContaining("guarded_filter(")
                     .assertsPlanContaining(" unless ");
             try (RecordCursorFactory factory = select(twoKeptOneDroppedSql)) {
                 Assert.assertEquals(0, countFactoryRows(factory));
@@ -4017,6 +4145,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                 bindVariableService.setStr(2, "2");
                 assertQuery(sql)
                         .noLeakCheck()
+                        .withBatchPlanContaining("guarded_filter(")
                         .assertsPlanContaining(" unless ");
                 try (RecordCursorFactory factory = select(sql)) {
                     bindVariableService.clear();
@@ -4048,6 +4177,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setStr(1, "nope");
             assertQuery(rtConstPlusPrunedSql)
                     .noLeakCheck()
+                    .withBatchPlanNotContaining("guarded_filter(")
                     .assertsPlanNotContaining(" unless ");
             try (RecordCursorFactory factory = select(rtConstPlusPrunedSql)) {
                 Assert.assertEquals(0, countFactoryRows(factory));
@@ -4066,6 +4196,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setStr(1, "10");
             assertQuery(pass1CompactionSql)
                     .noLeakCheck()
+                    .withBatchPlanContaining("guarded_filter(")
                     .assertsPlanContaining(" unless ");
             try (RecordCursorFactory factory = select(pass1CompactionSql)) {
                 Assert.assertEquals(0, countFactoryRows(factory));
@@ -4095,6 +4226,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setInt(2, 99);
             assertQuery(singleLeafRescannedGuardedSql)
                     .noLeakCheck()
+                    .withBatchPlanContaining("guarded_filter(")
                     .assertsPlanContaining(" unless ");
             try (RecordCursorFactory factory = select(singleLeafRescannedGuardedSql)) {
                 Assert.assertEquals(0, countFactoryRows(factory));
@@ -4235,6 +4367,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                 bindVariableService.setStr(3, "1");
                 assertQuery(q2Sql)
                         .noLeakCheck()
+                        .withBatchPlanContaining("guarded_filter(")
                         .assertsPlanContaining(" unless ");
                 try (RecordCursorFactory factory = select(q2Sql)) {
                     bindVariableService.clear();
@@ -4292,6 +4425,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setStr(0, "{\"a\":\"abc\"}");
             assertQuery(q4ThrowOnSql)
                     .noLeakCheck()
+                    .withBatchPlanNotContaining("guarded_filter(")
                     .assertsPlanNotContaining(" unless ");
             try (RecordCursorFactory factory = select(q4ThrowOnSql)) {
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 1_048_576L);
@@ -4320,6 +4454,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setStr(0, "{\"a\":\"abc\"}");
             assertQuery(q4EmptyOnSql)
                     .noLeakCheck()
+                    .withBatchPlanNotContaining("guarded_filter(")
                     .assertsPlanNotContaining(" unless ");
             try (RecordCursorFactory factory = select(q4EmptyOnSql)) {
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 1_048_576L);
@@ -4344,6 +4479,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setInt(0, 10);
             assertQuery(innerBeforeOnGuardNonThrowingSql)
                     .noLeakCheck()
+                    .withBatchPlanContaining("guarded_filter(")
                     .assertsPlanContaining(" unless ");
             try (RecordCursorFactory factory = select(innerBeforeOnGuardNonThrowingSql)) {
                 Assert.assertEquals(0, countFactoryRows(factory));
@@ -4363,6 +4499,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setStr(2, "10");
             assertQuery(trailingLaterOrderSql)
                     .noLeakCheck()
+                    .withBatchPlanContaining("guarded_filter(")
                     .assertsPlanContaining(" unless ");
             try (RecordCursorFactory factory = select(trailingLaterOrderSql)) {
                 Assert.assertEquals(0, countFactoryRows(factory));
@@ -4508,9 +4645,11 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setInt(0, 1);
             assertQuery(foldedUncondSql)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Empty Scan")
                     .assertsPlanContaining("Empty table");
             assertQuery(foldedUncondSql)
                     .noLeakCheck()
+                    .withBatchPlanNotContaining("Conditional Filter", "guarded_filter(")
                     .assertsPlanNotContaining("Conditional Filter", " unless ");
             assertMatchesReferenceForBinds(foldedUncondSql, foldedUncondRef,
                     s -> s.setInt(0, 1),
@@ -4540,9 +4679,11 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setInt(1, 1);
             assertQuery(foldedTableUncondSql)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Empty Scan")
                     .assertsPlanContaining("Empty table");
             assertQuery(foldedTableUncondSql)
                     .noLeakCheck()
+                    .withBatchPlanNotContaining("Conditional Filter", "guarded_filter(")
                     .assertsPlanNotContaining("Conditional Filter", " unless ");
             assertMatchesReferenceForBinds(foldedTableUncondSql, foldedTableUncondRef,
                     s -> {
@@ -4577,6 +4718,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setTimestamp(0, 1_704_499_200_000_000L);
             assertQuery(nlRightSql)
                     .noLeakCheck()
+                    .withBatchPlanContaining("guarded_filter(", "Nested Loop Left Join", "Interval Scan")
                     .assertsPlanContaining(" unless ", "Nested Loop Right Join", "Interval forward scan on: t0");
             assertMatchesReferenceForBinds(nlRightSql, nlRightRef,
                     s -> s.setTimestamp(0, 1_704_499_200_000_000L),
@@ -4606,6 +4748,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setInt(0, 1);
             assertQuery(nlFullSql)
                     .noLeakCheck()
+                    .withBatchPlanContaining("guarded_filter(", "Nested Loop Full Join")
                     .assertsPlanContaining(" unless ", "Nested Loop Full Join");
             assertMatchesReferenceForBinds(nlFullSql, nlFullRef,
                     s -> s.setInt(0, 1),
@@ -4640,6 +4783,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setInt(0, 2);
             assertQuery(swappedFullSql)
                     .noLeakCheck()
+                    .withBatchPlanContaining("guarded_filter(", "Hash Full Join")
                     .assertsPlanContaining(" unless ", "Hash Full Outer Join Light");
             assertMatchesReferenceForBinds(swappedFullSql, swappedFullRef,
                     s -> s.setInt(0, 2),
@@ -4669,6 +4813,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setInt(0, 1);
             assertQuery(constFalseRightSql)
                     .noLeakCheck()
+                    .withBatchPlanContaining("guarded_filter(null = $1, t0.c = $1)")
                     .assertsPlanContaining("(t0.c=$0::int unless null=$0::int)");
             assertMatchesReferenceForBinds(constFalseRightSql, constFalseRightRef,
                     s -> s.setInt(0, 1),
@@ -4708,9 +4853,11 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setStr(1, "a");
             assertQuery(nestedIsolationSql)
                     .noLeakCheck()
+                    .withBatchPlanContaining("filter: lower(sub.s) = $2")
                     .assertsPlanContaining("Filter filter: to_lowercase(sub.s)=$1::string");
             assertQuery(nestedIsolationSql)
                     .noLeakCheck()
+                    .withBatchPlanNotContaining("guarded_filter(")
                     .assertsPlanNotContaining(" unless  guard: c=$0::int");
             assertMatchesReferenceForBinds(nestedIsolationSql, nestedIsolationRef,
                     s -> {
@@ -4777,7 +4924,8 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setInt(0, 1);
             bindVariableService.setInt(1, 0);
             final String postJoinGatePlan = explainPlan(postJoinGateOnIntermediateSql);
-            Assert.assertTrue(postJoinGatePlan, postJoinGatePlan.contains("$1::int=1"));
+            // Batch uses 1-based bind variables ($2 = 1) in plan text.
+            Assert.assertTrue(postJoinGatePlan, postJoinGatePlan.contains(isBatchEngine() ? "$2 = 1" : "$1::int=1"));
             assertMatchesReferenceForBinds(postJoinGateOnIntermediateSql, postJoinGateOnIntermediateRef,
                     s -> {
                         s.setInt(0, 1);
@@ -4826,8 +4974,9 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setTimestamp(0, jan6Ts);
             bindVariableService.setInt(1, 0);
             final String nlRightGatePlan = explainPlan(nlRightPostJoinGateSql);
-            Assert.assertTrue(nlRightGatePlan, nlRightGatePlan.contains("$1::int=1"));
-            Assert.assertTrue(nlRightGatePlan, nlRightGatePlan.contains("Nested Loop Right Join"));
+            // Batch uses 1-based binds ($2 = 1) and flips non-equi RIGHT JOIN into Nested Loop Left Join.
+            Assert.assertTrue(nlRightGatePlan, nlRightGatePlan.contains(isBatchEngine() ? "$2 = 1" : "$1::int=1"));
+            Assert.assertTrue(nlRightGatePlan, nlRightGatePlan.contains(isBatchEngine() ? "Nested Loop Left Join" : "Nested Loop Right Join"));
             try (RecordCursorFactory factory = select(nlRightPostJoinGateSql)) {
                 Assert.assertEquals(0, countFactoryRows(factory));
             }
@@ -4905,6 +5054,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setInt(0, 1);
             assertQuery(nonEquiFinalSql)
                     .noLeakCheck()
+                    .withBatchPlanContaining("guarded_filter(", "Nested Loop Full Join")
                     .assertsPlanContaining(" unless ", "Nested Loop Full Join");
             assertMatchesReferenceForBinds(nonEquiFinalSql, nonEquiFinalRef,
                     s -> s.setInt(0, 1),
@@ -4933,9 +5083,11 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setInt(0, 1);
             assertQuery(linearCheapSql)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Conditional Filter")
                     .assertsPlanContaining("Conditional Filter");
             assertQuery(linearCheapSql)
                     .noLeakCheck()
+                    .withBatchPlanContaining("guarded_filter(null = $1, t0.c = $1)")
                     .assertsPlanContaining("(t0.c=$0::int unless null=$0::int)");
             assertMatchesReferenceForBinds(linearCheapSql, linearCheapRef,
                     s -> s.setInt(0, 1),
@@ -5033,6 +5185,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setInt(0, 1);
             assertQuery(crossPrefixSql)
                     .noLeakCheck()
+                    .withBatchPlanContaining("guarded_filter(", "Conditional Filter")
                     .assertsPlanContaining(" unless ", "Conditional Filter");
             assertMatchesReferenceForBinds(crossPrefixSql, crossPrefixRef,
                     s -> s.setInt(0, 1),
@@ -5062,6 +5215,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setTimestamp(0, 1_704_412_800_000_000L);
             assertQuery(limitNoOrderSql)
                     .noLeakCheck()
+                    .withBatchPlanContaining("guarded_filter(", "Nested Loop Left Join")
                     .assertsPlanContaining(" unless ", "Nested Loop Right Join");
             assertMatchesReferenceForBinds(limitNoOrderSql, limitNoOrderRef,
                     s -> s.setTimestamp(0, 1_704_412_800_000_000L),
@@ -5195,12 +5349,17 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                         sqlExecutionContext.setJitMode(jitMode);
                         bindVariableService.clear();
                         bindVariableService.setInt(0, 250);
-                        final String nativePlan = planFrom(nativePqSql, "Hash Right Outer Join Light");
+                        final String nativePlan = planFrom(nativePqSql, isBatchEngine() ? "Hash Right Join" : "Hash Right Outer Join Light");
                         Assert.assertTrue(nativePlan, nativePlan.contains("Conditional Filter"));
-                        Assert.assertTrue(nativePlan, nativePlan.contains(
-                                jitMode == SqlJitMode.JIT_MODE_ENABLED ? "Async JIT Filter" : "Async Filter"
-                        ));
-                        Assert.assertEquals(nativePlan, 2, countOccurrences(nativePlan, "Frame forward scan on: pq_nat"));
+                        // Batch uses native vectorized Table Scan rather than legacy Async JIT Filter / Async Filter.
+                        if (isBatchEngine()) {
+                            Assert.assertEquals(nativePlan, 2, countOccurrences(nativePlan, "Table Scan table: pq_nat"));
+                        } else {
+                            Assert.assertTrue(nativePlan, nativePlan.contains(
+                                    jitMode == SqlJitMode.JIT_MODE_ENABLED ? "Async JIT Filter" : "Async Filter"
+                            ));
+                            Assert.assertEquals(nativePlan, 2, countOccurrences(nativePlan, "Frame forward scan on: pq_nat"));
+                        }
 
                         // Verify row-group pruning toggles on a single compiled factory:
                         // non-null binds prune 4/5 row groups (5/5 for 501), NULL binds skip 0.
@@ -5271,8 +5430,9 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                             + " RIGHT JOIN pq_t2 ON pq_t2.k = p.k WHERE p.id = $1 ORDER BY p.id, pq_t2.k";
                     bindVariableService.clear();
                     bindVariableService.setInt(0, 250);
-                    final String pqPlan = planFrom(readPqSql, "Hash Right Outer Join Light");
-                    Assert.assertTrue(pqPlan, pqPlan.contains("(id=$0::int unless null=$0::int)"));
+                    final String pqPlan = planFrom(readPqSql, isBatchEngine() ? "Hash Right Join" : "Hash Right Outer Join Light");
+                    // Batch prints guarded_filter(null = $1, p.id = $1) in plan text.
+                    Assert.assertTrue(pqPlan, pqPlan.contains(isBatchEngine() ? "guarded_filter(null = $1, p.id = $1)" : "(id=$0::int unless null=$0::int)"));
 
                     ParquetRowGroupFilter.resetRowGroupsSkipped();
                     assertQuery(readPqSql)
@@ -5306,6 +5466,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setInt(1, 1);
             assertQuery(dateAddSql)
                     .noLeakCheck()
+                    .withBatchPlanContaining("filter: dateadd(")
                     .assertsPlanContaining("Filter filter: dateadd(");
             assertQuery(dateAddSql)
                     .noLeakCheck()
@@ -5358,6 +5519,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                 for (String sql : queries) {
                     assertQuery(sql)
                             .noLeakCheck()
+                            .withBatchPlanNotContaining("Conditional Filter")
                             .assertsPlanNotContaining("Conditional Filter");
                     try (RecordCursorFactory factory = select(sql)) {
                         for (int seed = 1; seed <= 20; seed++) {
@@ -5461,12 +5623,13 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
 
     private static void assertReferencePlanHasNoConditionalFilter(String refSql) throws SqlException {
         final String refPlan = explainPlan(refSql);
+        // Batch uses guarded_filter(...), Empty Scan, and "limit: 1000000000" in inline planText output.
         Assert.assertFalse("Reference query must not take Conditional Filter path: " + refSql + '\n' + refPlan,
-                refPlan.contains("Conditional Filter") || refPlan.contains(" unless "));
-        if (refPlan.contains("Empty table")) {
+                refPlan.contains("Conditional Filter") || refPlan.contains(isBatchEngine() ? "guarded_filter(" : " unless "));
+        if (refPlan.contains(isBatchEngine() ? "Empty Scan" : "Empty table")) {
             return;
         }
-        final int limitIdx = refPlan.indexOf("Limit value: 1000000000");
+        final int limitIdx = refPlan.indexOf(isBatchEngine() ? "limit: 1000000000" : "Limit value: 1000000000");
         Assert.assertTrue("Reference query must carry post-join LIMIT fence: " + refSql + '\n' + refPlan,
                 limitIdx >= 0);
         final int joinIdx = refPlan.indexOf("Join");
@@ -5545,6 +5708,13 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
     }
 
     private static String explainPlan(String sql) throws SqlException {
+        if (isBatchEngine()) {
+            // Batch EXPLAIN separates the operator table from the predicate footer;
+            // planText prints an inline top-down tree matching legacy EXPLAIN slicing.
+            try (RecordCursorFactory factory = select(sql)) {
+                return planText(factory);
+            }
+        }
         sink.clear();
         printSql("EXPLAIN " + sql);
         return sink.toString();
@@ -5568,6 +5738,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
         binds[0].assignBindVariables(bindVariableService);
         assertQuery(sql)
                 .noLeakCheck()
+                .withBatchPlanContaining("Conditional Filter")
                 .assertsPlanContaining("Conditional Filter");
         assertMatchesReferenceForBinds(sql, refSql, binds);
     }

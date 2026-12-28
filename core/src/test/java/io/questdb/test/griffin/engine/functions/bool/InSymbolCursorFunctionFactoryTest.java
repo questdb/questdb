@@ -234,6 +234,7 @@ public class InSymbolCursorFunctionFactoryTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("GroupBy vectorized: true")
+                    .withBatchPlanContaining("Group By", "Subquery #1")
                     .returns("matched\ntrue\ntrue\ntrue\ntrue\ntrue\nfalse\n");
         });
     }
@@ -730,6 +731,22 @@ public class InSymbolCursorFunctionFactoryTest extends AbstractCairoTest {
             execute("CREATE TABLE no_rows (s SYMBOL)");
             assertQuery("SELECT * FROM t WHERE sym IN (SELECT NULL FROM no_rows)")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation        | Table   | Workers |
+                            ---------------------------------------------
+                            |* 0 | Table Scan       | t       |       1 |
+                            |  1 | └─Subquery #1    |         |       1 |
+                            |  2 |   └─Projection   |         |       1 |
+                            |  3 |     └─Table Scan | no_rows |       1 |
+                            ---------------------------------------------
+
+                              0 - filter: sym IN (subquery #1)
+                              2 - columns: [null AS NULL]
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             Async Filter workers: 1
                               filter: sym in cursor\s
@@ -744,6 +761,23 @@ public class InSymbolCursorFunctionFactoryTest extends AbstractCairoTest {
                             """);
             assertQuery("SELECT ts, sym IN (SELECT NULL FROM no_rows) m FROM t")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation        | Table   | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection       |         |       1 |
+                            |  1 | ├─Table Scan     | t       |       1 |
+                            |  2 | └─Subquery #1    |         |       1 |
+                            |  3 |   └─Projection   |         |       1 |
+                            |  4 |     └─Table Scan | no_rows |       1 |
+                            ---------------------------------------------
+
+                              0 - columns: [ts, sym IN (subquery #1) AS m]
+                              3 - columns: [null AS NULL]
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .assertsPlan("""
                             VirtualRecord
                               functions: [ts,sym in cursor\s

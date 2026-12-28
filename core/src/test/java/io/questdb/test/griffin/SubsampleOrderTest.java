@@ -215,7 +215,9 @@ public class SubsampleOrderTest extends AbstractCairoTest {
                 for (int i = 0; i < METHODS.size(); i++) {
                     final String query = "SELECT * FROM (" + SOURCE + METHODS.getQuick(i) + ")";
                     assertQuery(query + " ORDER BY ts").timestamp("ts").returns(ASCENDING);
-                    assertQuery(query + " ORDER BY ts").assertsPlanContaining("keys: [ts]");
+                    assertQuery(query + " ORDER BY ts")
+                            .withBatchPlanContaining("Sort", "0 - keys: [ts]")
+                            .assertsPlanContaining("keys: [ts]");
                     assertQuery(query + " ORDER BY ts DESC").timestampDesc("ts").returns(DESCENDING);
                     assertQuery(query + " ORDER BY ts, v").timestamp("ts").returns(ASCENDING);
                 }
@@ -251,6 +253,7 @@ public class SubsampleOrderTest extends AbstractCairoTest {
                 assertQuery("SELECT * FROM (" + PIVOT_QUERY + ") ORDER BY ts")
                         .timestamp("ts").returns(ASCENDING.replace("ts\tv", "ts\ta"));
                 assertQuery("SELECT * FROM (" + PIVOT_QUERY + ") ORDER BY ts")
+                        .withBatchPlanContaining("Sort", "0 - keys: [ts]")
                         .assertsPlanContaining("keys: [ts]");
             }
         });
@@ -353,9 +356,17 @@ public class SubsampleOrderTest extends AbstractCairoTest {
             for (int mode = 0; mode < 2; mode++) {
                 setWindowMode(mode);
                 assertQuery("SELECT ts, v FROM t SUBSAMPLE uniform(4)")
-                        .timestamp("ts").withPlanNotContaining("keys: [ts]").returns(ASCENDING);
+                        .timestamp("ts")
+                        .withPlanNotContaining("keys: [ts]")
+                        .withBatchPlanContaining("Cached Window", "output ordered by ts")
+                        .withBatchPlanNotContaining("Sort", "Top K")
+                        .returns(ASCENDING);
                 assertQuery("SELECT ts, v FROM (SELECT * FROM t ORDER BY ts DESC) SUBSAMPLE uniform(4)")
-                        .timestampDesc("ts").withPlanNotContaining("keys: [ts]").returns(DESCENDING);
+                        .timestampDesc("ts")
+                        .withPlanNotContaining("keys: [ts]")
+                        .withBatchPlanContaining("Cached Window", "order: ts desc", "output ordered by ts desc")
+                        .withBatchPlanNotContaining("Sort", "Top K")
+                        .returns(DESCENDING);
             }
         });
     }

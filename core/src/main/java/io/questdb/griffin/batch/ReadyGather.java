@@ -25,13 +25,14 @@
 package io.questdb.griffin.batch;
 
 import io.questdb.cairo.CairoException;
+import io.questdb.std.LongList;
 import io.questdb.std.MemoryTracker;
-import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.ArrayDeque;
 import java.util.Arrays;
+import java.util.function.IntConsumer;
 
 /**
  * The delivery to a consumer that reads no order, or of one driver, whose batches arrive in order: the consumer takes
@@ -42,23 +43,34 @@ import java.util.Arrays;
  * writer of batches, see {@link QueryBudget.Kind#BATCH_WRITERS}, and parks after each batch, until the consumer returns
  * the one before it.
  */
-final class ReadyGather extends SegmentDelivery.Headless {
+final class ReadyGather extends SegmentDelivery.Headless implements QueryBudget.PageEvictor {
     // the batches a driver may hold at once without a query memory limit
     private static final int UNLIMITED_LEASE_LIMIT = 8;
+    // registers this gather with QueryBudget.pageEvictors under a memory limit without changing gatherCount
+    private final QueryBudget.Handle evictorAccount = new QueryBudget.Handle(QueryBudget.Kind.PAGE_EVICTOR, this);
+    private final int maxDriverCount;
+    private @Nullable IntConsumer gatherWaitObserver;
+    // the lists of the published batches, from here to ready: null before the first execution that publishes any, as a
+    // driver that runs alone hands its batches over itself, see #openAlone
     // for each driver, the distinct storage its batches that the consumer has not returned read
-    private final long[] heldBytes;
+    private long[] heldBytes;
     // for each driver, its batches the consumer has not returned: queued, or the one it reads
-    private final int[] heldLeases;
-    // for each driver, whether the gather parked it until the consumer returns its batches
-    private final boolean[] isParked;
+    private int[] heldLeases;
+    private LeaseDrainer leaseDrainer;
+    // for each driver, the morsel of its last batch
+    private int[] ordinals;
     // the storage owners the batches that the consumer has not returned read, each tagged with its driver
-    private final OwnerTally owners = new OwnerTally();
-    private final ArrayDeque<BatchLease> ready;
+    private OwnerTally owners;
+    private ParkedPageEvictor pageEvictor;
+    private ArrayDeque<BatchLease> ready;
     // whether the last take found every morsel delivered
     private boolean isEnded;
     private boolean isStopped;
     // the batches a driver may hold at once in this execution
     private int leaseLimit;
+    private int parkedCount;
+    // the rows queued in ready, which the consumer has not taken yet
+    private long queuedRows;
     private BatchLease taken;
 
     /**
@@ -66,23 +78,63 @@ final class ReadyGather extends SegmentDelivery.Headless {
      */
     ReadyGather(MorselScheduler scheduler, boolean isArrivalFailure, int maxDriverCount) {
         super(scheduler, isArrivalFailure);
-        ready = new ArrayDeque<>(maxDriverCount);
-        heldBytes = new long[maxDriverCount];
-        heldLeases = new int[maxDriverCount];
-        isParked = new boolean[maxDriverCount];
+        this.maxDriverCount = maxDriverCount;
+    }
+
+    /**
+     * Lock-free open for a single driver executing directly on the owner thread without publishing leases.
+     */
+    void openAlone(@Nullable MemoryTracker tracker) {
+        super.open(tracker, 1);
     }
 
     @Override
     synchronized void open(@Nullable MemoryTracker tracker, int driverCount) {
+        open(tracker, driverCount, null);
+    }
+
+    synchronized void open(@Nullable MemoryTracker tracker, int driverCount, @Nullable IntConsumer gatherWaitObserver) {
         super.open(tracker, driverCount);
-        assert taken == null && owners.capacity() == 0;
+        if (ready == null) {
+            heldBytes = new long[maxDriverCount];
+            heldLeases = new int[maxDriverCount];
+            leaseDrainer = new LeaseDrainer(this);
+            ordinals = new int[maxDriverCount];
+            owners = new OwnerTally();
+            pageEvictor = new ParkedPageEvictor(this, maxDriverCount);
+            ready = new ArrayDeque<>(maxDriverCount);
+        }
+        assert evictorAccount.getBudget() == null && taken == null && owners.getTotalCapacity() == 0;
+        this.gatherWaitObserver = gatherWaitObserver;
         isEnded = false;
         isStopped = false;
+        parkedCount = 0;
+        leaseDrainer.reset();
+        queuedRows = 0;
         leaseLimit = tracker != null && tracker.hasLimit() ? 1 : UNLIMITED_LEASE_LIMIT;
         owners.clear();
         Arrays.fill(heldBytes, 0);
         Arrays.fill(heldLeases, 0);
-        Arrays.fill(isParked, false);
+        Arrays.fill(ordinals, -1);
+        pageEvictor.clear();
+        if (tracker != null && tracker.hasLimit()) {
+            tracker.getBudget().register(evictorAccount);
+        }
+    }
+
+    @Override
+    public void evictParkedPages() {
+        pageEvictor.evictParkedPages(null);
+    }
+
+    @Override
+    public synchronized boolean onWakeKeepingPages(BatchDriver driver) {
+        return pageEvictor.consumeWakeEviction(driver.getDriverIndex()) || mustReleasePages(driver);
+    }
+
+    @Override
+    public synchronized boolean reparkAfterPageEviction(BatchDriver driver) {
+        return pageEvictor.reparkAfterPageEviction(driver, isStopped);
     }
 
     @Override
@@ -95,39 +147,81 @@ final class ReadyGather extends SegmentDelivery.Headless {
      * than a slot of an ordered gather, or refuses the lease once the consumer stopped.
      */
     @Override
-    public synchronized int publish(BatchLease lease) {
-        if (isStopped) {
-            return PUBLISH_STOPPED;
+    public int publish(BatchLease lease) {
+        final int parked;
+        final IntConsumer observer;
+        synchronized (this) {
+            if (isStopped) {
+                return PUBLISH_STOPPED;
+            }
+            final BatchDriver driver = lease.getOwner();
+            final int index = driver.getDriverIndex();
+            if (ordinals[index] != lease.getOrdinal()) {
+                // the driver let go of the pages of its last morsel, which the batches of that one alone hold
+                ordinals[index] = lease.getOrdinal();
+                heldBytes[index] += owners.moveTag(~index, index);
+            }
+            // the owners that no other batch of the driver that the consumer has not returned reads
+            final ObjList<BufferOwner> leaseOwners = lease.getStorageOwners();
+            final long added = owners.add(leaseOwners, index);
+            final int held = heldLeases[index] + 1;
+            final long nextQueuedRows = queuedRows + lease.getView().getRowCount();
+            final boolean willPark = !(nextQueuedRows < driver.getEnoughRows() && held < leaseLimit
+                    && (held < 2 || heldBytes[index] + added <= OrderedGather.DEFAULT_SLOT_BYTE_LIMIT));
+            if (willPark && driver.hasPages() && mustReleasePages(driver)) {
+                owners.remove(leaseOwners);
+                return PUBLISH_HOLDS_PAGES;
+            }
+            ready.addLast(lease);
+            queuedRows = nextQueuedRows;
+            heldBytes[index] += added;
+            heldLeases[index] = held;
+            if (!willPark) {
+                return PUBLISH_ACCEPTED_HEAD;
+            }
+            if (!pageEvictor.isParked(index)) {
+                parkedCount++;
+            }
+            parked = parkedCount;
+            observer = gatherWaitObserver;
+            pageEvictor.park(driver, true, true, false);
         }
-        ready.addLast(lease);
-        final BatchDriver driver = lease.getOwner();
-        final int index = driver.getDriverIndex();
-        account(lease, index);
-        final int held = ++heldLeases[index];
-        if (held < leaseLimit && (held < 2 || heldBytes[index] <= OrderedGather.DEFAULT_SLOT_BYTE_LIMIT)) {
-            return PUBLISH_ACCEPTED_HEAD;
+        if (observer != null) {
+            observer.accept(parked);
         }
-        isParked[index] = true;
-        driver.parkPublished();
         return PUBLISH_PARKED;
     }
 
     @Override
-    public synchronized @Nullable Throwable release(@Nullable Throwable failure) {
-        failure = drain(failure);
-        if (taken != null) {
-            unaccount(taken);
-            failure = returnLease(taken, failure);
-            taken = null;
+    public @Nullable Throwable release(@Nullable Throwable failure) {
+        synchronized (this) {
+            stageDrain();
+            if (taken != null) {
+                unaccount(taken);
+                leaseDrainer.add(taken);
+                taken = null;
+            }
+            isStopped = false;
+            parkedCount = 0;
+            pageEvictor.clear();
+            final QueryBudget budget = evictorAccount.getBudget();
+            if (budget != null) {
+                budget.unregister(evictorAccount);
+            }
+            clearTracker();
         }
-        isStopped = false;
-        return failure;
+        return leaseDrainer.returnReleased(failure, true);
     }
 
     @Override
-    public synchronized void stop() {
-        isStopped = true;
-        CairoException.rethrowCleanupFailure(drain(null));
+    public void stop() {
+        synchronized (this) {
+            isStopped = true;
+            parkedCount = 0;
+            pageEvictor.clear();
+            stageDrain();
+        }
+        CairoException.rethrowCleanupFailure(leaseDrainer.returnReleased(null, false));
     }
 
     /**
@@ -138,71 +232,68 @@ final class ReadyGather extends SegmentDelivery.Headless {
      * last: the take that finds none ends the output.
      */
     @Override
-    public synchronized @Nullable BatchLease take(ObjList<BatchDriver> wakeups) {
-        if (taken != null) {
-            // the driver has the batch back even when letting go of its storage fails
-            final BatchLease previous = taken;
-            taken = null;
-            returnTaken(previous, wakeups);
+    public @Nullable BatchLease take(ObjList<BatchDriver> wakeups) {
+        final BatchLease lease;
+        synchronized (this) {
+            if (taken != null) {
+                // the driver has the batch back even when letting go of its storage fails
+                final BatchLease previous = taken;
+                taken = null;
+                stageTaken(previous, wakeups);
+            }
+            final boolean isComplete = scheduler.isComplete();
+            BatchLease next;
+            while ((next = ready.pollFirst()) != null) {
+                queuedRows -= next.getView().getRowCount();
+                if (next.getOrdinal() < scheduler.end()) {
+                    break;
+                }
+                stageTaken(next, wakeups);
+            }
+            taken = next;
+            isEnded = next == null && isComplete;
+            lease = next;
         }
-        final boolean isComplete = scheduler.isComplete();
-        BatchLease lease;
-        while ((lease = ready.pollFirst()) != null && lease.getOrdinal() >= scheduler.end()) {
-            returnTaken(lease, wakeups);
-        }
-        taken = lease;
-        isEnded = lease == null && isComplete;
+        CairoException.rethrowCleanupFailure(leaseDrainer.returnReleased(null, false));
         return lease;
     }
 
-    private static @Nullable Throwable returnLease(BatchLease lease, @Nullable Throwable failure) {
-        try {
-            lease.getOwner().addFreeLease(lease);
-            return failure;
-        } catch (Throwable th) {
-            return Misc.foldCleanupFailure(failure, th);
+    private boolean mustReleasePages(BatchDriver driver) {
+        if (tracker == null || !tracker.hasLimit()) {
+            return false;
         }
+        final QueryBudget budget = tracker.getBudget();
+        return driverCount > 1 || budget.hasDecodePageWaiters() || budget.hasOtherDecodeDrivers(driver.getSegment());
     }
 
-    /**
-     * Counts the storage owners {@code lease} reads for driver {@code index}: an owner no other batch of the driver
-     * that the consumer has not returned reads adds its capacity to the driver's.
-     */
-    private void account(BatchLease lease, int index) {
-        final ObjList<BufferOwner> leaseOwners = lease.getStorageOwners();
-        for (int i = 0, n = leaseOwners.size(); i < n; i++) {
-            final int entry = owners.add(leaseOwners.getQuick(i), index);
-            if (entry >= 0) {
-                heldBytes[index] += owners.capacityOf(entry);
-            }
-        }
-    }
-
-    private @Nullable Throwable drain(@Nullable Throwable failure) {
+    private void stageDrain() {
         BatchLease lease;
         while ((lease = ready.pollFirst()) != null) {
+            queuedRows -= lease.getView().getRowCount();
             unaccount(lease);
             heldLeases[lease.getOwner().getDriverIndex()]--;
-            failure = returnLease(lease, failure);
+            leaseDrainer.add(lease);
         }
-        return failure;
+        assert queuedRows == 0;
     }
 
     /**
-     * Returns {@code lease}, which the consumer took or needs no more, to its driver, and wakes the driver once it
-     * holds no more than half the batches it may, or than one under a query memory limit.
+     * Stages {@code lease}, which the consumer took or needs no more, for return to its driver outside the monitor,
+     * and wakes the driver once it holds no more than half the batches it may, or than one under a query memory limit.
      */
-    private void returnTaken(BatchLease lease, ObjList<BatchDriver> wakeups) {
+    private void stageTaken(BatchLease lease, ObjList<BatchDriver> wakeups) {
         final BatchDriver driver = lease.getOwner();
         final int index = driver.getDriverIndex();
         unaccount(lease);
-        if (--heldLeases[index] <= Math.max(1, leaseLimit / 2) && isParked[index]) {
-            isParked[index] = false;
+        final int held = --heldLeases[index];
+        if (pageEvictor.isParked(index) && (held == 0 || queuedRows < driver.getEnoughRows() && held <= Math.max(1, leaseLimit / 2) && (held < 2 || heldBytes[index] <= OrderedGather.DEFAULT_SLOT_BYTE_LIMIT))) {
+            pageEvictor.markUnparked(index);
+            parkedCount--;
             if (!isStopped) {
                 wakeups.add(driver);
             }
         }
-        driver.addFreeLease(lease);
+        leaseDrainer.add(lease);
     }
 
     /**
@@ -210,11 +301,11 @@ final class ReadyGather extends SegmentDelivery.Headless {
      * driver's.
      */
     private void unaccount(BatchLease lease) {
-        final ObjList<BufferOwner> leaseOwners = lease.getStorageOwners();
-        for (int i = 0, n = leaseOwners.size(); i < n; i++) {
-            final int entry = owners.remove(leaseOwners.getQuick(i));
-            if (entry >= 0) {
-                heldBytes[owners.tagOf(entry)] -= owners.capacityOf(entry);
+        final LongList freed = owners.remove(lease.getStorageOwners());
+        for (int i = 0, n = freed.size(); i < n; i += 2) {
+            final int index = (int) freed.getQuick(i);
+            if (index >= 0) {
+                heldBytes[index] -= freed.getQuick(i + 1);
             }
         }
     }

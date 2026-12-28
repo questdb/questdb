@@ -104,10 +104,18 @@ The normal owner selection order is:
 5. try one peer local queue, advancing a round-robin steal cursor.
 
 The periodic global probe prevents continuous owner-local traffic from
-starving external injection. `GLOBAL_PROBE_INTERVAL` is 61 successful
-selections, and initial countdowns are staggered across Workers so they do not
-all probe at once. This is bounded fairness, not strict FIFO ordering across
-the global and local queues.
+starving external injection. It is due after `GLOBAL_PROBE_INTERVAL`, 61
+successful selections, or once Fibers from other queues ran for
+`GLOBAL_PROBE_RUN_NANOS`, 1 ms, since the last probe, whichever comes first.
+The count bounds the wait behind many short Fibers and keeps their locality;
+the time bounds it behind Fibers that compute for a whole slice, of which 61
+would take 600 ms. The runtime charges each run with the clock read that ends
+it, so the time costs no read of its own. The run of a Fiber from the global
+queue is not charged: a stream of long injected work takes every other turn
+and leaves the rest to the local queue. Neither is the one run before a
+Worker parks, which follows a check of the global queue. Initial countdowns
+are staggered across Workers so they do not all probe at once. This is bounded
+fairness, not strict FIFO ordering across the global and local queues.
 
 The unconditional global check after an empty local queue is a liveness
 requirement, not a latency refinement. The probe countdown advances only on

@@ -1,3 +1,4 @@
+use super::make_room;
 use crate::parquet::error::{fmt_err, ParquetResult};
 use crate::parquet_read::column_sink::Pushable;
 use crate::parquet_read::decoders::{
@@ -454,8 +455,7 @@ struct ReverseDecimalColumnSink<'a, const N: usize> {
 
 impl<const N: usize> Pushable for ReverseDecimalColumnSink<'_, N> {
     fn reserve(&mut self, count: usize) -> ParquetResult<()> {
-        self.buffers.data_vec.reserve(count * N)?;
-        Ok(())
+        make_room(&mut self.buffers.data_vec, count, N)
     }
 
     #[inline]
@@ -566,8 +566,7 @@ struct WordSwapDecimalColumnSink<'a, const N: usize, const WORDS: usize> {
 
 impl<const N: usize, const WORDS: usize> Pushable for WordSwapDecimalColumnSink<'_, N, WORDS> {
     fn reserve(&mut self, count: usize) -> ParquetResult<()> {
-        self.buffers.data_vec.reserve(count * N)?;
-        Ok(())
+        make_room(&mut self.buffers.data_vec, count, N)
     }
 
     #[inline]
@@ -665,8 +664,7 @@ struct SignExtendDecimalColumnSink<'a, const N: usize> {
 
 impl<const N: usize> Pushable for SignExtendDecimalColumnSink<'_, N> {
     fn reserve(&mut self, count: usize) -> ParquetResult<()> {
-        self.buffers.data_vec.reserve(count * N)?;
-        Ok(())
+        make_room(&mut self.buffers.data_vec, count, N)
     }
 
     #[inline]
@@ -824,8 +822,7 @@ struct ByteArrayDecimalColumnSink<'a, const N: usize, T: DataPageSlicer> {
 
 impl<const N: usize, T: DataPageSlicer> Pushable for ByteArrayDecimalColumnSink<'_, N, T> {
     fn reserve(&mut self, count: usize) -> ParquetResult<()> {
-        self.buffers.data_vec.reserve(count * N)?;
-        Ok(())
+        make_room(&mut self.buffers.data_vec, count, N)
     }
 
     #[inline]

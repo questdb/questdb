@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.batch;
 
+import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.ObjList;
@@ -31,29 +32,32 @@ import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
 /**
- * Coordinates how the batch operators of a query share its hard {@link MemoryTracker} limit (across query,
- * Resource Group, and process scopes) without ever exceeding it.
- * <p>
- * Memory is divided into two tiers against one dynamic pool ({@link MemoryTracker#getEffectiveLimit()} and
- * {@link MemoryTracker#getAvailableBytes()}):
+ * How the batch operators of a query share its memory limit, the narrowest of those of the query, its Resource Group and
+ * the process, see {@link MemoryTracker#getEffectiveLimit()}. The limit is hard, and no memory gives way: an allocation
+ * past it, in Java or in Rust, fails the query. So the operators ask the budget before they take memory that they can do
+ * with less of or can wait for:
  * <ul>
- *   <li><b>Hard tier</b> (head progress, active batches, operator state): may use up to the active limit. When a
- *       charge exceeds available headroom, {@link #reclaim(long)} synchronously frees unpinned {@link Kind#SPARE}
- *       buffers, kept {@link Kind#DECODE_DRIVER} frames, and idle {@link Kind#KEY_CACHE} growth, publishes Resource
- *       Group TLS credits, and increments {@link #getPressureEpoch()} when still short so active cooperative
- *       operators shrink optional caches.</li>
- *   <li><b>Soft tier</b> (read-ahead buffers, optional key-cache growth, replay copies): grows only while available
- *       headroom leaves {@link #reserveBytes(long)} free.</li>
+ *   <li>A batch and the queue of an ordered gather each have a share of the limit, split among those that take one, see
+ *       {@link #getBatchByteLimit()} and {@link #getGatherByteLimit()}.</li>
+ *   <li>The drivers ahead of the head of a gather store their output out of the memory that is free past a reserve for
+ *       the rest of the query, see {@link #reserveGatherAhead}.</li>
+ *   <li>The drivers hold decompressed Parquet pages, and the frames of their lookups, up to half the limit together, see
+ *       {@link #reserveDecodePages}.</li>
  * </ul>
- * <p>
- * All mutable state is guarded by a private lock; external callers never synchronize on {@code QueryBudget}. Waiter
- * callbacks run outside the budget lock so the lock order stays strictly acyclic.
+ * The head of a gather and the one driver of an execution are always admitted, so a query goes on until an allocation
+ * fails. The others wait for capacity as {@link CapacityWaiter}s, which hold none while they wait. Their callbacks run
+ * outside the lock of the budget, so a waiter may take its own lock.
  */
 public final class QueryBudget {
+    private static final int WAIT_AHEAD = 1;
+    private static final int WAIT_DECODE = 2;
+    private final ObjList<PageEvictor> evictList = new ObjList<>();
     private final ObjList<Handle> handles = new ObjList<>();
     private final Object lock = new Object();
+    private final ObjList<PageEvictor> pageEvictors = new ObjList<>();
     private final MemoryTracker tracker;
     private final ObjList<CapacityWaiter> wakeList = new ObjList<>();
+    private final IntList waiterKinds = new IntList();
     private final LongList waiterSeqs = new LongList();
     private final ObjList<CapacityWaiter> waiters = new ObjList<>();
 
@@ -61,22 +65,17 @@ public final class QueryBudget {
     private int batchWriterCount;
     private long decodePageBytes;
     private long decodePageUnit;
+    private int decodePageWaiterCount;
     private long enqueueSeq;
     private long gatherAheadBytes;
     private volatile long gatherByteLimit;
     private int gatherCount;
+    private volatile boolean hasDecodePageWaiters;
     private int idleWriterCount;
-    private boolean isKeyCacheGrowthAllowed = true;
+    private boolean isEvictRequested;
+    private boolean isEvicting;
     private boolean isWakeRequested;
     private boolean isWaking;
-    private volatile long keyCacheByteLimit;
-    private int keyCacheCount;
-    private int keyCacheGrowerCount;
-    private long keyCacheGrowth;
-    private long pendingKeyCacheGrowth;
-    private volatile long pinningRowsByteLimit;
-    private int pinningRowsCount;
-    private volatile long pressureEpoch;
 
     public QueryBudget(MemoryTracker tracker) {
         this.tracker = tracker;
@@ -84,25 +83,32 @@ public final class QueryBudget {
 
     /**
      * Decode-page bytes currently available to a waiting driver (or {@link Long#MAX_VALUE} when unlimited or when
-     * {@code isSoleAllowed} and no driver holds active pages).
+     * {@code isSoleAllowed} and no driver holds pages).
      */
     public long availableDecodePageBytes(boolean isSoleAllowed) {
         synchronized (lock) {
             final long limit = tracker.getEffectiveLimit();
-            if (limit == 0) {
+            if (limit == 0 || isSoleAllowed && decodePageBytes == 0) {
                 return Long.MAX_VALUE;
             }
-            final long activePages = decodePageBytes - reclaimableBytes(Kind.DECODE_DRIVER);
-            if (isSoleAllowed && activePages == 0) {
-                return Long.MAX_VALUE;
-            }
-            return limit / 2 - activePages - decodePageUnit;
+            return limit / 2 - decodePageBytes - decodePageUnit;
         }
     }
 
     /**
-     * Gather read-ahead bytes currently available to a waiting exchange, counting unpinned reclaimable memory that
-     * {@link #reserveGatherAhead} can free on retry.
+     * The bytes that a consumer may take now for what it could do without, such as frames that stay decoded for later reads,
+     * or {@link Long#MAX_VALUE} without a memory limit: they leave the rest of the query its reserve, see
+     * {@link #freeAheadBytes}. Negative where the query already took some of that.
+     */
+    public long availableAheadBytes() {
+        synchronized (lock) {
+            final long limit = tracker.getEffectiveLimit();
+            return limit == 0 ? Long.MAX_VALUE : freeAheadBytes(limit);
+        }
+    }
+
+    /**
+     * Gather read-ahead bytes currently available to a waiting exchange.
      */
     public long availableGatherAheadBytes() {
         synchronized (lock) {
@@ -110,12 +116,7 @@ public final class QueryBudget {
             if (limit == 0) {
                 return Long.MAX_VALUE;
             }
-            final long aheadShare = Math.max(0, limit / 4 - gatherAheadBytes);
-            final long reclaimable = addSaturating(
-                    reclaimableBytes(Kind.SPARE),
-                    addSaturating(reclaimableBytes(Kind.DECODE_DRIVER), reclaimableBytes(Kind.KEY_CACHE))
-            );
-            return Math.min(aheadShare, Math.max(0, addSaturating(softFreeBytes(limit), reclaimable)));
+            return Math.max(0, Math.min(limit / 4 - gatherAheadBytes, freeAheadBytes(limit)));
         }
     }
 
@@ -126,10 +127,90 @@ public final class QueryBudget {
         synchronized (lock) {
             final int index = waiters.indexOf(waiter);
             if (index >= 0) {
-                waiters.remove(index);
-                waiterSeqs.removeIndex(index);
+                removeWaiter(index);
             }
         }
+    }
+
+    /**
+     * Wakes any drivers parked in gathers while still holding decode pages so they can release their pages when
+     * another driver is blocked waiting for decode-page capacity.
+     */
+    public void evictParkedPages() {
+        synchronized (lock) {
+            if (isEvicting) {
+                isEvictRequested = true;
+                return;
+            }
+            if (pageEvictors.size() == 0 || !hasDecodePageWaiters) {
+                return;
+            }
+            isEvicting = true;
+        }
+        try {
+            while (true) {
+                final int count;
+                synchronized (lock) {
+                    isEvictRequested = false;
+                    count = hasDecodePageWaiters ? pageEvictors.size() : 0;
+                    if (count == 0) {
+                        isEvicting = false;
+                        return;
+                    }
+                    evictList.clear();
+                    evictList.addAll(pageEvictors);
+                }
+                for (int i = 0; i < count; i++) {
+                    evictList.getQuick(i).evictParkedPages();
+                }
+                evictList.clear();
+                synchronized (lock) {
+                    if (!isEvictRequested || !hasDecodePageWaiters || pageEvictors.size() == 0) {
+                        isEvicting = false;
+                        return;
+                    }
+                }
+            }
+        } catch (Throwable th) {
+            synchronized (lock) {
+                evictList.clear();
+                isEvicting = false;
+                isEvictRequested = false;
+            }
+            throw th;
+        }
+    }
+
+    /**
+     * Whether any driver in this query is currently waiting for decode-page capacity.
+     */
+    public boolean hasDecodePageWaiters() {
+        return hasDecodePageWaiters;
+    }
+
+    /**
+     * Whether {@code driver} may keep the decode pages it holds for its next morsel: while its query has room for the pages
+     * of one more decode, the head always may, and others within the share that {@link #reserveDecodePages} admits.
+     */
+    public boolean canKeepDecodePages(Handle driver, boolean isHead, boolean isSoleAllowed) {
+        synchronized (lock) {
+            assert driver.kind == Kind.DECODE_DRIVER && driver.budget == this;
+            return tracker.getEffectiveLimit() == 0
+                    || tracker.getAvailableBytes() >= decodePageUnit
+                    && (isHead || isWithinDecodeShare(driver.bytes, driver.bytes, isSoleAllowed, true));
+        }
+    }
+
+    /**
+     * Whether a pool may keep {@code bytes} of buffers for the next batches of {@code writers} writers: the share of a batch
+     * for each of them and for their consumer, an eighth of the limit at most, while a quarter of the limit is free for the
+     * consumers that take memory without asking. One writer keeps its buffers in any case, as it takes them again before
+     * another consumer could use their memory.
+     */
+    public boolean canPoolBatches(long bytes, int writers) {
+        final long limit = tracker.getEffectiveLimit();
+        return limit == 0 || bytes <= Math.min((writers + 1) * getBatchShare(), limit / 8)
+                && (writers == 1 || tracker.getAvailableBytes() >= limit / 4);
     }
 
     /**
@@ -159,7 +240,6 @@ public final class QueryBudget {
         return limit > 0 ? limit : tracker.getEffectiveLimit() / 8;
     }
 
-    @TestOnly
     public long getDecodePageBytes() {
         synchronized (lock) {
             return decodePageBytes;
@@ -177,80 +257,27 @@ public final class QueryBudget {
         return gatherByteLimit;
     }
 
-    public long getKeyCacheByteLimit() {
-        return keyCacheByteLimit;
-    }
-
-    public long getPinningRowsByteLimit() {
-        return pinningRowsByteLimit;
-    }
-
     /**
-     * Monotonic epoch incremented when hard-tier {@link #reclaim(long)} cannot free enough memory synchronously,
-     * signaling active cooperative operators to shrink optional caches.
+     * Whether any registered decode driver outside {@code group} shares this budget.
      */
-    public long getPressureEpoch() {
-        return pressureEpoch;
-    }
-
-    /**
-     * Whether memory usage still leaves the soft reserve free for optional consumers. Always true without a limit.
-     */
-    public boolean hasGrowthRoom() {
-        final long limit = tracker.getEffectiveLimit();
-        if (limit == 0) {
-            return true;
-        }
+    public boolean hasOtherDecodeDrivers(@Nullable Object group) {
         synchronized (lock) {
-            return softFreeBytes(limit) >= 0;
-        }
-    }
-
-    /**
-     * Whether a driver may keep decoded lookup frames across morsels without crowding out a decode unit.
-     */
-    public boolean isFrameKeepingAllowed() {
-        final long limit = tracker.getEffectiveLimit();
-        if (limit == 0) {
-            return true;
-        }
-        synchronized (lock) {
-            return excessBytes(tracker.getAvailableBytes(), decodePageUnit) == 0;
-        }
-    }
-
-    /**
-     * Lock-free red-watermark check ({@code available < limit / 8}, i.e. > 87.5% used): signals active cooperative
-     * caches to shrink before a hard-tier allocation hits the 100% limit while they are in-step.
-     */
-    public boolean isUnderPressure() {
-        final long limit = tracker.getEffectiveLimit();
-        return limit > 0 && tracker.getAvailableBytes() < limit / 8;
-    }
-
-    /**
-     * Whether {@code driver} may keep its reserved decode pages across morsels ({@code decoded} bytes already
-     * decoded). The head always may; non-head drivers stay within the decode share and yield under key-cache pressure.
-     */
-    public boolean keepDecodePages(Handle driver, long decoded, boolean isHead, boolean isSoleAllowed) {
-        synchronized (lock) {
-            assert driver.kind == Kind.DECODE_DRIVER && driver.budget == this;
-            final long limit = tracker.getEffectiveLimit();
-            if (limit == 0) {
-                return true;
-            }
-            final long held = driver.bytes;
-            if (!isHead && !isWithinDecodeShare(held, held, isSoleAllowed, true)) {
-                return false;
-            }
-            final long growth = held - decoded;
-            if (growth > 0 && excessBytes(tracker.getAvailableBytes(), growth) > 0) {
-                reclaimLocked(growth, true);
-                if (!isHead && excessBytes(tracker.getAvailableBytes(), growth) > 0 && hasKeyCacheGrowth()) {
-                    return false;
+            for (int i = 0, n = handles.size(); i < n; i++) {
+                final Handle h = handles.getQuick(i);
+                if (h.kind == Kind.DECODE_DRIVER && h.group != group) {
+                    return true;
                 }
             }
-            return true;
+            return false;
+        }
+    }
+
+    /**
+     * Whether someone waits for memory of the query.
+     */
+    public boolean hasCapacityWaiters() {
+        synchronized (lock) {
+            return hasWaiters();
         }
     }
 
@@ -263,54 +290,10 @@ public final class QueryBudget {
             final long limit = tracker.getEffectiveLimit();
             batchByteLimit = shareOf(limit, 8, batchWriterCount);
             gatherByteLimit = shareOf(limit, 4, gatherCount);
-            keyCacheByteLimit = shareOf(limit, 8, keyCacheCount);
-            pinningRowsByteLimit = shareOf(limit, 8, pinningRowsCount);
             shouldWake = hasWaiters();
         }
         if (shouldWake) {
             wakeCapacityWaiters();
-        }
-    }
-
-    /**
-     * Synchronously reclaims unpinned spares, kept decode frames, and idle key-cache growth until {@code bytes} fits
-     * within remaining headroom or nothing more can be freed immediately. Increments {@link #getPressureEpoch()} when
-     * still short and wakes capacity waiters outside the lock if headroom grew.
-     */
-    public boolean reclaim(long bytes) {
-        final boolean isFreed;
-        final boolean shouldWake;
-        synchronized (lock) {
-            if (tracker.getEffectiveLimit() == 0) {
-                return true;
-            }
-            final long availableBefore = tracker.getAvailableBytes();
-            isFreed = reclaimLocked(bytes, true);
-            shouldWake = tracker.getAvailableBytes() > availableBefore && hasWaiters();
-        }
-        if (shouldWake) {
-            wakeCapacityWaiters();
-        }
-        return isFreed;
-    }
-
-    /**
-     * Completes an in-flight key-cache growth started by {@link #tryGrowKeyCache}: clears the pending reservation and,
-     * when {@code isCommitted}, credits {@code cache} and {@code keyCacheGrowth}. Returns whether waiters should be
-     * woken outside the caller's locks when rolling back an uncommitted growth.
-     */
-    public boolean finishKeyCacheGrowth(Handle cache, long granted, boolean isCommitted) {
-        synchronized (lock) {
-            assert cache.kind == Kind.KEY_CACHE && cache.budget == this;
-            assert cache.pendingBytes >= granted && pendingKeyCacheGrowth >= cache.pendingBytes;
-            pendingKeyCacheGrowth -= cache.pendingBytes;
-            cache.pendingBytes = 0;
-            if (isCommitted) {
-                cache.bytes += granted;
-                keyCacheGrowth += granted;
-                return false;
-            }
-            return hasWaiters();
         }
     }
 
@@ -331,13 +314,17 @@ public final class QueryBudget {
                     idleWriterCount += handle.writers;
                     batchByteLimit = shareOf(limit, 8, batchWriterCount);
                 }
-                case GATHER -> gatherByteLimit = shareOf(limit, 4, ++gatherCount);
-                case KEY_CACHE -> {
-                    handle.hasAskedToGrow = false;
-                    keyCacheByteLimit = shareOf(limit, 8, ++keyCacheCount);
+                case GATHER -> {
+                    gatherByteLimit = shareOf(limit, 4, ++gatherCount);
+                    if (handle.pageEvictor != null) {
+                        pageEvictors.add(handle.pageEvictor);
+                    }
                 }
-                case PINNING_ROWS -> pinningRowsByteLimit = shareOf(limit, 8, ++pinningRowsCount);
-                case DECODE_DRIVER, SPARE -> {
+                case DECODE_DRIVER -> {
+                }
+                case PAGE_EVICTOR -> {
+                    assert handle.pageEvictor != null;
+                    pageEvictors.add(handle.pageEvictor);
                 }
             }
         }
@@ -357,20 +344,6 @@ public final class QueryBudget {
             decodePageBytes -= bytes;
             assert driver.bytes >= 0 && decodePageBytes >= 0 : "decode pages underflow [bytes=" + driver.bytes + ']';
             return hasWaiters();
-        }
-    }
-
-    /**
-     * Releases {@code grown} bytes of optional key-cache growth after its maps close.
-     */
-    public void releaseKeyCacheGrowth(Handle cache, long grown) {
-        synchronized (lock) {
-            assert cache.kind == Kind.KEY_CACHE && cache.budget == this;
-            assert cache.bytes >= grown && keyCacheGrowth >= grown;
-            cache.bytes -= grown;
-            keyCacheGrowth -= grown;
-            pendingKeyCacheGrowth -= cache.unallocatedBytes;
-            cache.unallocatedBytes = 0;
         }
     }
 
@@ -396,30 +369,20 @@ public final class QueryBudget {
                 decodePageUnit = Math.max(decodePageUnit, wanted);
             }
             final long held = driver.bytes;
-            final long delta = wanted - held;
-            if (delta > 0) {
-                if (!isHead && !isWithinDecodeShare(held, wanted, isSoleAllowed, isMeasured)) {
-                    enqueueWaiter(waiter);
-                    return false;
-                }
-                if (excessBytes(tracker.getAvailableBytes(), delta) > 0) {
-                    reclaimLocked(delta, true);
-                    if (!isHead && excessBytes(tracker.getAvailableBytes(), delta) > 0 && hasKeyCacheGrowth()) {
-                        enqueueWaiter(waiter);
-                        return false;
-                    }
-                }
+            if (wanted > held && !isHead && !isWithinDecodeShare(held, wanted, isSoleAllowed, isMeasured)) {
+                enqueueWaiter(waiter, true);
+                return false;
             }
-            decodePageBytes += delta;
+            decodePageBytes += wanted - held;
             driver.bytes = wanted;
             return true;
         }
     }
 
     /**
-     * Reserves between {@code least} and {@code most} bytes of shared gather read-ahead capacity (capped at a quarter
-     * of the active limit) out of soft free memory minus {@code headroom}. Returns -1 and enqueues {@code waiter}
-     * when less than {@code least} is available.
+     * Reserves between {@code least} and {@code most} bytes of shared gather read-ahead capacity: a quarter of the limit,
+     * as long as {@code headroom} stays free past the reserve of the rest of the query, see {@link #freeAheadBytes}.
+     * Returns -1 and enqueues {@code waiter} when less than {@code least} is available.
      */
     public long reserveGatherAhead(Handle gather, long least, long most, long headroom, @Nullable CapacityWaiter waiter) {
         synchronized (lock) {
@@ -430,34 +393,14 @@ public final class QueryBudget {
                 gatherAheadBytes += most;
                 return most;
             }
-            final long aheadShare = limit / 4 - gatherAheadBytes;
-            long free = softFreeBytes(limit) - headroom;
-            if (free < least && aheadShare >= least) {
-                final long needed = addSaturating(addSaturating(least, headroom), addSaturating(reserveBytes(limit), pendingKeyCacheGrowth));
-                reclaimLocked(needed, gatherAheadBytes == 0 && hasKeyCacheGrowth());
-                free = softFreeBytes(limit) - headroom;
-            }
-            final long reserved = Math.min(most, Math.min(aheadShare, free));
+            final long reserved = Math.min(most, Math.min(limit / 4 - gatherAheadBytes, freeAheadBytes(limit) - headroom));
             if (reserved < least) {
-                enqueueWaiter(waiter);
+                enqueueWaiter(waiter, false);
                 return -1;
             }
             gather.bytes += reserved;
             gatherAheadBytes += reserved;
             return reserved;
-        }
-    }
-
-    /**
-     * Keeps {@code bytes} reserved for {@code cache}, in place of what it kept before: what its maps may still allocate
-     * within the growth it committed, as their key memory grows only when the keys arrive. Until then no other optional
-     * consumer takes that memory, so the maps never have to take it from the hard tier.
-     */
-    public void reserveKeyMemory(Handle cache, long bytes) {
-        synchronized (lock) {
-            assert cache.kind == Kind.KEY_CACHE && cache.budget == this && bytes >= 0;
-            pendingKeyCacheGrowth += bytes - cache.unallocatedBytes;
-            cache.unallocatedBytes = bytes;
         }
     }
 
@@ -469,16 +412,15 @@ public final class QueryBudget {
         synchronized (lock) {
             final int leftHandles = handles.size();
             final int leftWaiters = waiters.size();
-            final boolean isReleased = leftHandles == 0 && gatherAheadBytes == 0 && decodePageBytes == 0
-                    && keyCacheGrowth == 0 && pendingKeyCacheGrowth == 0;
+            final boolean isReleased = leftHandles == 0 && gatherAheadBytes == 0 && decodePageBytes == 0;
             for (int i = 0; i < leftHandles; i++) {
                 final Handle handle = handles.getQuick(i);
                 handle.budget = null;
                 handle.bytes = 0;
-                handle.pendingBytes = 0;
-                handle.unallocatedBytes = 0;
             }
             handles.clear();
+            pageEvictors.clear();
+            evictList.clear();
             batchWriterCount = 0;
             idleWriterCount = 0;
             batchByteLimit = 0;
@@ -487,29 +429,18 @@ public final class QueryBudget {
             gatherAheadBytes = 0;
             decodePageBytes = 0;
             decodePageUnit = 0;
-            keyCacheCount = 0;
-            keyCacheByteLimit = 0;
-            keyCacheGrowerCount = 0;
-            keyCacheGrowth = 0;
-            pendingKeyCacheGrowth = 0;
-            pinningRowsCount = 0;
-            pinningRowsByteLimit = 0;
-            pressureEpoch = 0;
+            decodePageWaiterCount = 0;
+            hasDecodePageWaiters = false;
             enqueueSeq = 0;
-            isKeyCacheGrowthAllowed = true;
             waiters.clear();
             waiterSeqs.clear();
+            waiterKinds.clear();
             wakeList.clear();
+            isEvicting = false;
+            isEvictRequested = false;
             isWaking = false;
             isWakeRequested = false;
             assert isReleased && leftWaiters == 0 : "budget reset with consumers [handles=" + leftHandles + ", waiters=" + leftWaiters + ']';
-        }
-    }
-
-    @TestOnly
-    public void setKeyCacheGrowthAllowed(boolean isAllowed) {
-        synchronized (lock) {
-            isKeyCacheGrowthAllowed = isAllowed;
         }
     }
 
@@ -528,56 +459,15 @@ public final class QueryBudget {
     }
 
     /**
-     * Computes how many optional growth bytes (between {@code least} and {@code wanted}) {@code cache} may allocate
-     * out of soft free memory while preserving fair room for other growing caches up to their even share of half the
-     * limit. {@code peak} is what the growth allocates before it frees what it replaces: soft free memory must hold it,
-     * and it stays reserved until {@link #finishKeyCacheGrowth}, so a growth under way never takes the memory kept for
-     * the hard tier. Charges {@code keyCacheGrowth} only once the caller commits.
+     * Unregisters {@code handle} and updates its kind's share.
      */
-    public long tryGrowKeyCache(Handle cache, long held, long wanted, long least, long peak) {
-        synchronized (lock) {
-            assert cache.kind == Kind.KEY_CACHE && cache.budget == this;
-            if (!cache.hasAskedToGrow) {
-                cache.hasAskedToGrow = true;
-                keyCacheGrowerCount++;
-            }
-            if (!isKeyCacheGrowthAllowed) {
-                return 0;
-            }
-            final long limit = tracker.getEffectiveLimit();
-            if (limit == 0) {
-                return 0;
-            }
-            final long free = softFreeBytes(limit);
-            if (free < peak) {
-                return 0;
-            }
-            final long evenShare = limit / 2 / keyCacheCount;
-            final long othersHeld = (keyCacheGrowerCount - 1L) * keyCacheByteLimit + keyCacheGrowth - cache.bytes;
-            final long reserved = Math.max(0, (keyCacheGrowerCount - 1L) * evenShare - othersHeld);
-            final long granted = Math.min(wanted, Math.max(Math.min(evenShare - held, free), free - reserved));
-            if (granted < least) {
-                return 0;
-            }
-            assert cache.pendingBytes == 0;
-            cache.pendingBytes = Math.max(granted, peak);
-            pendingKeyCacheGrowth += cache.pendingBytes;
-            return granted;
-        }
-    }
-
-    /**
-     * Unregisters {@code handle} and updates its kind's share. Returns whether releasing a key cache's growth left
-     * waiters to wake outside the caller's locks.
-     */
-    public boolean unregister(Handle handle) {
+    public void unregister(Handle handle) {
         synchronized (lock) {
             assert handle.budget == this : "handle not registered";
             final int index = handles.indexOf(handle);
             assert index >= 0;
             handles.remove(index);
             final long limit = tracker.getEffectiveLimit();
-            boolean shouldWake = false;
             switch (handle.kind) {
                 case BATCH_WRITERS -> {
                     if (!handle.isWriting) {
@@ -590,32 +480,27 @@ public final class QueryBudget {
                 }
                 case GATHER -> {
                     assert gatherCount > 0 && handle.bytes == 0 : "gather released with storage ahead [bytes=" + handle.bytes + ']';
+                    if (handle.pageEvictor != null) {
+                        final int evictorIndex = pageEvictors.indexOf(handle.pageEvictor);
+                        if (evictorIndex >= 0) {
+                            pageEvictors.remove(evictorIndex);
+                        }
+                    }
                     gatherByteLimit = shareOf(limit, 4, --gatherCount);
                 }
                 case DECODE_DRIVER -> {
                     assert handle.bytes == 0 : "decode driver released with pages [bytes=" + handle.bytes + ']';
                 }
-                case KEY_CACHE -> {
-                    assert keyCacheGrowth >= handle.bytes && (!handle.hasAskedToGrow || keyCacheGrowerCount > 0);
-                    if (handle.bytes > 0) {
-                        keyCacheGrowth -= handle.bytes;
-                        shouldWake = hasWaiters();
+                case PAGE_EVICTOR -> {
+                    assert handle.pageEvictor != null;
+                    final int evictorIndex = pageEvictors.indexOf(handle.pageEvictor);
+                    if (evictorIndex >= 0) {
+                        pageEvictors.remove(evictorIndex);
                     }
-                    pendingKeyCacheGrowth -= handle.unallocatedBytes;
-                    handle.unallocatedBytes = 0;
-                    if (handle.hasAskedToGrow) {
-                        keyCacheGrowerCount--;
-                    }
-                    keyCacheByteLimit = shareOf(limit, 8, --keyCacheCount);
-                }
-                case PINNING_ROWS -> pinningRowsByteLimit = shareOf(limit, 8, --pinningRowsCount);
-                case SPARE -> {
                 }
             }
-            assert handle.pendingBytes == 0;
             handle.budget = null;
             handle.bytes = 0;
-            return shouldWake;
         }
     }
 
@@ -656,8 +541,18 @@ public final class QueryBudget {
                         synchronized (lock) {
                             final int index = waiters.indexOf(waiter);
                             if (index >= 0 && waiterSeqs.getQuick(index) <= passSeq) {
-                                waiters.remove(index);
-                                waiterSeqs.removeIndex(index);
+                                removeWaiter(index);
+                            }
+                        }
+                    } else if (!waiter.isWaitingForDecodePages()) {
+                        synchronized (lock) {
+                            final int index = waiters.indexOf(waiter);
+                            if (index >= 0 && waiterSeqs.getQuick(index) <= passSeq) {
+                                final int kinds = waiterKinds.getQuick(index);
+                                if ((kinds & WAIT_DECODE) != 0) {
+                                    waiterKinds.setQuick(index, kinds & ~WAIT_DECODE);
+                                    hasDecodePageWaiters = --decodePageWaiterCount > 0;
+                                }
                             }
                         }
                     }
@@ -680,136 +575,76 @@ public final class QueryBudget {
         }
     }
 
-    private static long addSaturating(long a, long b) {
-        if (a <= 0 || b <= 0) {
-            return a + b;
-        }
-        return a > Long.MAX_VALUE - b ? Long.MAX_VALUE : a + b;
-    }
-
-    private static long excessBytes(long available, long needed) {
-        if (available == Long.MAX_VALUE || needed <= available) {
-            return 0;
-        }
-        if (available < 0) {
-            return needed > Long.MAX_VALUE + available ? Long.MAX_VALUE : needed - available;
-        }
-        return needed - available;
-    }
-
     private static long shareOf(long limit, int divisor, int count) {
         return limit > 0 && count > 0 ? Math.max(1L, limit / divisor / count) : 0;
     }
 
-    private void enqueueWaiter(@Nullable CapacityWaiter waiter) {
+    private void enqueueWaiter(@Nullable CapacityWaiter waiter, boolean isDecode) {
         if (waiter != null) {
             waiter.beforeWait();
             final long seq = ++enqueueSeq;
+            final int kind = isDecode ? WAIT_DECODE : WAIT_AHEAD;
             final int index = waiters.indexOf(waiter);
             if (index < 0) {
                 waiters.add(waiter);
                 waiterSeqs.add(seq);
+                waiterKinds.add(kind);
+                if (isDecode) {
+                    decodePageWaiterCount++;
+                    hasDecodePageWaiters = true;
+                }
             } else {
                 waiterSeqs.setQuick(index, seq);
+                final int prev = waiterKinds.getQuick(index);
+                if (isDecode && (prev & WAIT_DECODE) == 0) {
+                    waiterKinds.setQuick(index, prev | WAIT_DECODE);
+                    decodePageWaiterCount++;
+                    hasDecodePageWaiters = true;
+                } else {
+                    waiterKinds.setQuick(index, prev | kind);
+                }
             }
         }
     }
 
-    private boolean fitsDecodeShare(long held, long wanted, boolean isSoleAllowed, boolean isMeasured) {
-        final long others = decodePageBytes - held;
-        return isSoleAllowed && others == 0
-                || isMeasured && addSaturating(addSaturating(others, wanted), decodePageUnit) <= tracker.getEffectiveLimit() / 2;
+    private void removeWaiter(int index) {
+        final int kinds = waiterKinds.getQuick(index);
+        waiters.remove(index);
+        waiterSeqs.removeIndex(index);
+        waiterKinds.removeIndex(index);
+        if ((kinds & WAIT_DECODE) != 0) {
+            hasDecodePageWaiters = --decodePageWaiterCount > 0;
+        }
     }
 
-    private boolean hasKeyCacheGrowth() {
-        return keyCacheGrowth > 0 || pendingKeyCacheGrowth > 0;
+    /**
+     * What a query may store ahead: the free memory less a quarter of the limit, and less the part of another quarter
+     * that the batch writers that have not written yet take of it.
+     */
+    private long freeAheadBytes(long limit) {
+        final long idleWriterBytes = batchWriterCount > 0 ? limit / 4 / batchWriterCount * idleWriterCount : 0;
+        return tracker.getAvailableBytes() - limit / 4 - idleWriterBytes;
     }
 
     private boolean hasWaiters() {
         return waiters.size() > 0 || isWaking;
     }
 
+    /**
+     * Whether {@code wanted} bytes of pages, in place of the {@code held} ones of a driver, fit half the limit beside those
+     * of the others and one more unit, or the driver is alone and may be.
+     */
     private boolean isWithinDecodeShare(long held, long wanted, boolean isSoleAllowed, boolean isMeasured) {
-        if (!isSoleAllowed && (!isMeasured || addSaturating(wanted, decodePageUnit) > tracker.getEffectiveLimit() / 2)) {
-            return false;
-        }
-        // the frames that other drivers keep give way, one driver after another
-        boolean isWithin = fitsDecodeShare(held, wanted, isSoleAllowed, isMeasured);
-        for (int i = 0, n = handles.size(); i < n && !isWithin; i++) {
-            final Handle handle = handles.getQuick(i);
-            if (handle.isReclaimable(Kind.DECODE_DRIVER)) {
-                handle.reclaimable.reclaim();
-                isWithin = fitsDecodeShare(held, wanted, isSoleAllowed, isMeasured);
-            }
-        }
-        return isWithin;
-    }
-
-    private long reclaimableBytes(Kind kind) {
-        long total = 0;
-        for (int i = 0, n = handles.size(); i < n; i++) {
-            final Handle handle = handles.getQuick(i);
-            if (handle.kind == kind) {
-                total = addSaturating(total, handle.reclaimableBytes());
-            }
-        }
-        return total;
-    }
-
-    private void reclaimKind(Kind kind, long bytes) {
-        for (int i = 0, n = handles.size(); i < n && excessBytes(tracker.getAvailableBytes(), bytes) > 0; i++) {
-            final Handle handle = handles.getQuick(i);
-            if (handle.isReclaimable(kind)) {
-                handle.reclaimable.reclaim();
-                MemoryTracker.publishResourceMemoryCurrentThread();
-            }
-        }
-    }
-
-    private boolean reclaimLocked(long bytes, boolean isHard) {
-        // Flush any unpublished Resource Group TLS delta on this carrier before measuring headroom.
-        MemoryTracker.publishResourceMemoryCurrentThread();
-        long excess = excessBytes(tracker.getAvailableBytes(), bytes);
-        for (int i = 0, n = handles.size(); i < n && excess > 0; i++) {
-            final Handle handle = handles.getQuick(i);
-            if (handle.isReclaimable(Kind.SPARE)) {
-                handle.spareHolder.freeSpare(excess);
-                MemoryTracker.publishResourceMemoryCurrentThread();
-                excess = excessBytes(tracker.getAvailableBytes(), bytes);
-            }
-        }
-        if (excess == 0) {
-            return true;
-        }
-        reclaimKind(Kind.DECODE_DRIVER, bytes);
-        if (excessBytes(tracker.getAvailableBytes(), bytes) == 0) {
-            return true;
-        }
-        reclaimKind(Kind.KEY_CACHE, bytes);
-        final boolean isFreed = excessBytes(tracker.getAvailableBytes(), bytes) == 0;
-        if (!isFreed && isHard) {
-            pressureEpoch++;
-        }
-        return isFreed;
-    }
-
-    private long reserveBytes(long limit) {
-        final int idle = Math.min(idleWriterCount, batchWriterCount);
-        return limit / 4 + (batchWriterCount > 0 ? limit / 4 / batchWriterCount * idle : 0);
-    }
-
-    private long softFreeBytes(long limit) {
-        final long available = tracker.getAvailableBytes();
-        return available == Long.MAX_VALUE ? Long.MAX_VALUE : available - reserveBytes(limit) - pendingKeyCacheGrowth;
+        final long others = decodePageBytes - held;
+        return isSoleAllowed && others == 0
+                || isMeasured && wanted <= tracker.getEffectiveLimit() / 2 - others - decodePageUnit;
     }
 
     public enum Kind {
         BATCH_WRITERS,
         GATHER,
         DECODE_DRIVER,
-        KEY_CACHE,
-        PINNING_ROWS,
-        SPARE
+        PAGE_EVICTOR
     }
 
     /**
@@ -823,6 +658,13 @@ public final class QueryBudget {
         }
 
         /**
+         * Whether this waiter still needs decode-page capacity after returning {@code true} from {@link #onCapacityReleased()}.
+         */
+        default boolean isWaitingForDecodePages() {
+            return false;
+        }
+
+        /**
          * Called outside the budget lock when capacity is released. Returns {@code true} if the waiter still needs
          * future capacity releases.
          */
@@ -830,58 +672,41 @@ public final class QueryBudget {
     }
 
     /**
-     * Optional memory (kept decoded frames or idle key-cache growth) that can be freed synchronously when unpinned.
+     * Consumer that may park drivers while they still retain cached decode pages and wakes them to release those pages
+     * whenever another driver blocks on decode-page capacity.
      */
-    public interface Reclaimable {
-        long getReclaimableBytes();
-
-        void reclaim();
-    }
-
-    /**
-     * Unpinned memory kept for reuse (e.g. pooled batch buffers), freed incrementally before caches are evicted.
-     */
-    public interface SpareHolder {
-        long freeSpare(long bytes);
-
-        long getSpareBytes();
+    public interface PageEvictor {
+        void evictParkedPages();
     }
 
     /**
      * Reusable consumer registration token held across query executions.
      */
     public static final class Handle {
+        private final @Nullable Object group;
         private final Kind kind;
-        private final @Nullable Reclaimable reclaimable;
-        private final @Nullable SpareHolder spareHolder;
+        private final @Nullable PageEvictor pageEvictor;
         private volatile @Nullable QueryBudget budget;
         private volatile long bytes;
-        private boolean hasAskedToGrow;
         private boolean isWriting;
-        // what a growth under way keeps reserved, see tryGrowKeyCache()
-        private long pendingBytes;
-        // what the maps of a key cache may still allocate within its growth, see reserveKeyMemory()
-        private long unallocatedBytes;
         private int writers;
 
         public Handle(Kind kind) {
-            assert kind == Kind.BATCH_WRITERS || kind == Kind.GATHER || kind == Kind.PINNING_ROWS;
-            this.kind = kind;
-            this.reclaimable = null;
-            this.spareHolder = null;
+            this(kind, null, null);
         }
 
-        public Handle(Kind kind, Reclaimable reclaimable) {
-            assert kind == Kind.DECODE_DRIVER || kind == Kind.KEY_CACHE;
-            this.kind = kind;
-            this.reclaimable = reclaimable;
-            this.spareHolder = null;
+        public Handle(Kind kind, @Nullable PageEvictor pageEvictor) {
+            this(kind, pageEvictor, null);
         }
 
-        public Handle(SpareHolder spareHolder) {
-            this.kind = Kind.SPARE;
-            this.reclaimable = null;
-            this.spareHolder = spareHolder;
+        public Handle(Kind kind, @Nullable Object group) {
+            this(kind, null, group);
+        }
+
+        public Handle(Kind kind, @Nullable PageEvictor pageEvictor, @Nullable Object group) {
+            this.kind = kind;
+            this.pageEvictor = pageEvictor;
+            this.group = group;
         }
 
         public @Nullable QueryBudget getBudget() {
@@ -896,14 +721,6 @@ public final class QueryBudget {
             assert kind == Kind.BATCH_WRITERS && budget == null;
             this.writers = writers;
             return this;
-        }
-
-        boolean isReclaimable(Kind kind) {
-            return this.kind == kind && reclaimableBytes() > 0;
-        }
-
-        long reclaimableBytes() {
-            return spareHolder != null ? spareHolder.getSpareBytes() : reclaimable.getReclaimableBytes();
         }
     }
 }

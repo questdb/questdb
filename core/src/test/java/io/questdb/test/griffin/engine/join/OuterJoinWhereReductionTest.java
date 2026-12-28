@@ -85,6 +85,7 @@ public class OuterJoinWhereReductionTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .withPlanOf("SELECT a.k ak, b.k bk FROM a RIGHT JOIN b ON a.k = b.k ORDER BY bk, ak")
                     .withPlanContaining("Hash Right Outer Join")
+                    .withBatchPlanContaining("Hash Right Join")
                     .returns("""
                             ak\tbk
                             null\tnull
@@ -116,6 +117,11 @@ public class OuterJoinWhereReductionTest extends AbstractCairoTest {
                             "filter: v=1\n"
                     )
                     .withPlanNotContaining("Outer Join")
+                    .withBatchPlanContaining(
+                            "1 - filter: (l.id IN (1, 4) OR r.id = rnd_int(100, 200, 0)) AND l.s > 100\n",
+                            "5 - filter: l.v = 1\n"
+                    )
+                    .withBatchPlanNotContaining("Hash Left Join", "Hash Right Join", "Hash Full Join")
                     .returns("""
                             id\ts
                             1\t200
@@ -135,6 +141,7 @@ public class OuterJoinWhereReductionTest extends AbstractCairoTest {
             final String query = "SELECT l.k, r.k FROM l FULL JOIN r ON l.k = r.k WHERE l.s > 0";
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Left Join", "1 - filter: l.s > 0\n")
                     .assertsPlanContaining("Filter filter: 0<l.s\n");
             assertQuery(query)
                     .noLeakCheck()
@@ -156,18 +163,20 @@ public class OuterJoinWhereReductionTest extends AbstractCairoTest {
             final String[][] cases = {
                     // r.v > 0 and l.s > 0 reduce the join to INNER, and r.v > 0, which cannot fail, filters the scan of r,
                     // so in either order the join drops 'bad' before l.s > 0 reads it
-                    {"r.v > 0 AND l.s > 0", "Filter filter: 0<l.s\n"},
-                    {"l.s > 0 AND r.v > 0", "Filter filter: 0<l.s\n"},
+                    {"r.v > 0 AND l.s > 0", "Filter filter: 0<l.s\n", "2 - filter: l.s > 0\n"},
+                    {"l.s > 0 AND r.v > 0", "Filter filter: 0<l.s\n", "2 - filter: l.s > 0\n"},
                     // l.s > 0 reduces it to LEFT
-                    {"(r.v > 0 OR l.x < 5) AND l.s > 0", "Filter filter: ((0<r.v or l.x<5) and 0<l.s)\n"},
+                    {"(r.v > 0 OR l.x < 5) AND l.s > 0", "Filter filter: ((0<r.v or l.x<5) and 0<l.s)\n", "2 - filter: (r.v > 0 OR l.x < 5) AND l.s > 0\n"},
                     // r.s > 0 reduces it to RIGHT
-                    {"(l.x > 1 OR r.v < 3) AND r.s > 0", "Filter filter: ((1<l.x or r.v<3) and 0<r.s)\n"},
+                    {"(l.x > 1 OR r.v < 3) AND r.s > 0", "Filter filter: ((1<l.x or r.v<3) and 0<r.s)\n", "2 - filter: (l.x > 1 OR r.v < 3) AND r.s > 0\n"},
             };
             for (String[] c : cases) {
                 assertQuery("SELECT l.k lk, r.k rk FROM l FULL JOIN r ON l.k = r.k WHERE " + c[0] + " ORDER BY rk")
                         .noLeakCheck()
                         .withPlanContaining(c[1])
                         .withPlanNotContaining("Full Outer Join")
+                        .withBatchPlanContaining(c[2])
+                        .withBatchPlanNotContaining("Hash Full Join")
                         .returns(expected);
             }
         });
@@ -188,6 +197,8 @@ public class OuterJoinWhereReductionTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .withPlanNotContaining("Outer Join")
+                        .withBatchPlanContaining("Hash Join", "filter: l.s > 0\n", "filter: l.x > 1\n")
+                        .withBatchPlanNotContaining("Hash Left Join", "Hash Right Join", "Hash Full Join")
                         .returns(expected);
                 assertQuery("WITH j AS (SELECT l.s ls, r.k rk FROM " + join + " WHERE l.x > 1) SELECT * FROM j WHERE ls > 0")
                         .noLeakCheck()
@@ -228,6 +239,8 @@ public class OuterJoinWhereReductionTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .withPlanNotContaining("Outer Join")
+                        .withBatchPlanContaining("Hash Join", "filter: l.x > 1\n")
+                        .withBatchPlanNotContaining("Hash Left Join", "Hash Right Join", "Hash Full Join")
                         .returns(expected);
             }
             assertQuery("SELECT l.k lk, r.k rk FROM l FULL JOIN r ON l.k = r.k AND r.s > 0 WHERE l.x > 1 ORDER BY lk")
@@ -270,6 +283,23 @@ public class OuterJoinWhereReductionTest extends AbstractCairoTest {
                                                 Row forward scan
                                                 Frame forward scan on: l
                             """)
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Sort               |       |       1 |
+                            |  1 | └─Projection       |       |       1 |
+                            |* 2 |   └─Hash Join      |       |       1 |
+                            |  3 |     ├─Table Scan   | r     |       1 |
+                            |  4 |     └─Hash Build   |       |       1 |
+                            |  5 |       └─Table Scan | l     |       1 |
+                            ---------------------------------------------
+
+                              0 - keys: [rk]
+                              1 - columns: [l.k AS lk, r.k AS rk]
+                              2 - condition: r.k = l.k
+                                  filter: l.s > 0
+                            """)
                     .returns("""
                             lk	rk
                             2	2
@@ -279,6 +309,8 @@ public class OuterJoinWhereReductionTest extends AbstractCairoTest {
             assertQuery("SELECT l.k lk, r.k rk FROM r LEFT JOIN l ON l.k = r.k AND l.s > 0 WHERE l.x > 1 ORDER BY rk")
                     .noLeakCheck()
                     .withPlanNotContaining("Outer Join")
+                    .withBatchPlanContaining("Hash Join", "filter: l.s > 0\n", "5 - filter: l.x > 1\n")
+                    .withBatchPlanNotContaining("Hash Left Join", "Hash Right Join", "Hash Full Join")
                     .returns("""
                             lk	rk
                             2	2
@@ -302,6 +334,8 @@ public class OuterJoinWhereReductionTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .withPlanContaining("Filter filter: 0<l.s\n", "filter: (1<x and y<5)\n")
                     .withPlanNotContaining("Outer Join")
+                    .withBatchPlanContaining("1 - filter: l.s > 0\n", "5 - filter: l.x > 1 AND l.y < 5\n")
+                    .withBatchPlanNotContaining("Hash Left Join", "Hash Right Join", "Hash Full Join")
                     .returns(expected);
             bindVariableService.clear();
             bindVariableService.setInt(0, 1);
@@ -311,6 +345,8 @@ public class OuterJoinWhereReductionTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("Filter filter: $2::int<l.s\n")
+                    .withBatchPlanContaining("1 - filter: l.s > $3\n", "5 - filter: l.x > $1 AND l.y < $2\n")
+                    .withBatchPlanNotContaining("Hash Left Join", "Hash Right Join", "Hash Full Join")
                     .returns(expected);
             bindVariableService.clear();
             // the INNER JOIN spelling reads every l row, as it does on the legacy planner
@@ -331,6 +367,8 @@ public class OuterJoinWhereReductionTest extends AbstractCairoTest {
             assertQuery("SELECT l.k lk, m.v, r.k rk FROM l JOIN m ON l.k = m.k RIGHT JOIN r ON l.k = r.k WHERE l.x > 1 AND l.s > m.v ORDER BY rk")
                     .noLeakCheck()
                     .withPlanNotContaining("Outer Join")
+                    .withBatchPlanContaining("2 - filter: l.s > m.v\n", "3 - condition: l.k = r.k\n", "7 - filter: l.x > 1\n")
+                    .withBatchPlanNotContaining("Hash Left Join", "Hash Right Join", "Hash Full Join")
                     .returns("""
                             lk	v	rk
                             2	6	2
@@ -340,6 +378,8 @@ public class OuterJoinWhereReductionTest extends AbstractCairoTest {
             assertQuery("SELECT l.k lk, m.v, r.k rk FROM l JOIN m ON l.k = m.k LEFT JOIN r ON r.k = l.k AND l.s > m.v WHERE r.v > 0 ORDER BY rk")
                     .noLeakCheck()
                     .withPlanNotContaining("Outer Join")
+                    .withBatchPlanContaining("2 - filter: l.s > m.v\n", "3 - condition: l.k = r.k\n", "9 - filter: r.v > 0\n")
+                    .withBatchPlanNotContaining("Hash Left Join", "Hash Right Join", "Hash Full Join")
                     .returns("""
                             lk	v	rk
                             2	6	2
@@ -349,6 +389,8 @@ public class OuterJoinWhereReductionTest extends AbstractCairoTest {
             assertQuery("SELECT l.k lk, m.v, r.k rk FROM l JOIN m ON l.k = m.k RIGHT JOIN r ON l.k = r.k AND l.s > m.v WHERE l.x > 1 ORDER BY rk")
                     .noLeakCheck()
                     .withPlanNotContaining("Outer Join")
+                    .withBatchPlanContaining("2 - filter: l.s > m.v\n", "3 - condition: l.k = r.k\n", "7 - filter: l.x > 1\n")
+                    .withBatchPlanNotContaining("Hash Left Join", "Hash Right Join", "Hash Full Join")
                     .returns("""
                             lk	v	rk
                             2	6	2
@@ -466,7 +508,8 @@ public class OuterJoinWhereReductionTest extends AbstractCairoTest {
                                 .returns("max\n" + (depth % 2 == 1 ? 4 : 5) + "\n");
                         Assert.assertEquals(written, depth + 1, compiler.countOptimisedLevels(reduced, sqlExecutionContext));
                         Assert.assertEquals(written, depth + 1, compiler.countOptimisedLevels(written, sqlExecutionContext));
-                        Assert.assertEquals(written, depth, compiler.getSubqueryGenerationCount());
+                        // BATCH prepares each subquery plan once and instantiates it once (linear 2 * depth).
+                        Assert.assertEquals(written, isBatchEngine() ? 2L * depth : depth, compiler.getSubqueryGenerationCount());
                     }
                 }
             }
@@ -500,7 +543,8 @@ public class OuterJoinWhereReductionTest extends AbstractCairoTest {
             try (OptimisedLevelCountingCompiler compiler = new OptimisedLevelCountingCompiler(engine)) {
                 Assert.assertEquals(4, compiler.countOptimisedLevels(reduced, sqlExecutionContext));
                 Assert.assertEquals(4, compiler.countOptimisedLevels(written, sqlExecutionContext));
-                Assert.assertEquals(3, compiler.getSubqueryGenerationCount());
+                // BATCH prepares each of the 3 subqueries once and instantiates it once.
+                Assert.assertEquals(isBatchEngine() ? 6 : 3, compiler.getSubqueryGenerationCount());
             }
             bindVariableService.clear();
         });
@@ -602,7 +646,8 @@ public class OuterJoinWhereReductionTest extends AbstractCairoTest {
             createTables();
             final String query = query(join, where);
             assertSqlCursors(reference(join, where), query);
-            assertQuery(query).noLeakCheck().assertsPlanContaining(outerJoin);
+            final String batchOuterJoin = outerJoin.replace(" Outer ", " ").replace(" Light", "");
+            assertQuery(query).noLeakCheck().withBatchPlanContaining(batchOuterJoin).assertsPlanContaining(outerJoin);
         });
     }
 

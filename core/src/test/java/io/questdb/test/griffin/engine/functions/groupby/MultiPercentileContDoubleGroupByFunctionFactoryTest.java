@@ -28,6 +28,7 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.arr.DirectArray;
 import io.questdb.mp.WorkerPool;
+import io.questdb.mp.WorkerPoolMode;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.TestUtils;
@@ -899,7 +900,9 @@ public class MultiPercentileContDoubleGroupByFunctionFactoryTest extends Abstrac
         // so the workers regularly hand merge() an empty partial result on either side.
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 100);
         assertMemoryLeak(() -> {
-            final WorkerPool pool = new TestWorkerPool(4, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)));
+            final WorkerPoolMode workerPoolMode = TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG));
+            final WorkerPool pool = new TestWorkerPool(4, workerPoolMode);
+            final String batchGroupOp = workerPoolMode == WorkerPoolMode.FIBER_HOST ? "Partial Group By" : "Group By";
             TestUtils.execute(pool, (engine, _, sqlExecutionContext) -> {
                 engine.execute("""
                         CREATE TABLE tab AS (
@@ -913,6 +916,7 @@ public class MultiPercentileContDoubleGroupByFunctionFactoryTest extends Abstrac
                         .noRandomAccess()
                         .expectSize()
                         .withPlanContaining("Async Group By workers: 4")
+                        .withBatchPlanContaining(batchGroupOp, "values: [percentile_cont(v, array(0.25, 0.5, 0.75)) AS p]")
                         .returns("""
                                 p
                                 [775.75,1550.5,2325.25]
@@ -923,6 +927,7 @@ public class MultiPercentileContDoubleGroupByFunctionFactoryTest extends Abstrac
                         .noLeakCheck()
                         .expectSize()
                         .withPlanContaining("Async Group By workers: 4")
+                        .withBatchPlanContaining(batchGroupOp, "keys: [k]", "values: [percentile_cont(v, array(0.25, 0.5, 0.75)) AS p]")
                         .returns("""
                                 k\tp
                                 0\t[778.0,1552.0,2326.0]
@@ -938,7 +943,9 @@ public class MultiPercentileContDoubleGroupByFunctionFactoryTest extends Abstrac
     public void testParallelGroupByPercentileFromSubquery() throws Exception {
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 100);
         assertMemoryLeak(() -> {
-            final WorkerPool pool = new TestWorkerPool(4, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)));
+            final WorkerPoolMode workerPoolMode = TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG));
+            final WorkerPool pool = new TestWorkerPool(4, workerPoolMode);
+            final String batchGroupOp = workerPoolMode == WorkerPoolMode.FIBER_HOST ? "Partial Group By" : "Group By";
             TestUtils.execute(pool, (engine, _, sqlExecutionContext) -> {
                 engine.execute("CREATE TABLE t AS (SELECT x lx, x::DOUBLE dx, (x % 4)::INT s FROM long_sequence(4_000))", sqlExecutionContext);
                 engine.execute("CREATE TABLE t2 (k INT, y INT)", sqlExecutionContext);
@@ -949,6 +956,7 @@ public class MultiPercentileContDoubleGroupByFunctionFactoryTest extends Abstrac
                         .noLeakCheck()
                         .expectSize()
                         .withPlanContaining("Async Group By workers: 4", "Frame forward scan on: t2 [state-shared],0.9,0.1")
+                        .withBatchPlanContaining(batchGroupOp, "Subquery #1", "percentile_cont(dx, array(case((subquery #1), 0.9, 0.1), 0.5)) AS p")
                         .returns("""
                                 s\tp
                                 0\t[3600.4,2002.0]

@@ -35,14 +35,18 @@ import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.batch.BatchRuntime;
+import io.questdb.griffin.batch.BatchSeriesProvider;
 import io.questdb.griffin.batch.BatchSource;
 import io.questdb.griffin.batch.ColumnBuffer;
+import io.questdb.griffin.engine.functions.table.ArithmeticSeries;
 import io.questdb.std.IntList;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
+import org.jetbrains.annotations.Nullable;
 
 
-public class GenerateSeriesTimestampStringRecordCursorFactory extends AbstractGenerateSeriesRecordCursorFactory {
+public class GenerateSeriesTimestampStringRecordCursorFactory extends AbstractGenerateSeriesRecordCursorFactory implements BatchSeriesProvider {
     private static final RecordMetadata METADATA_MICROS;
     private static final RecordMetadata METADATA_NANOS;
     private static final ThreadLocal<PeriodSeries> tlPeriodSeries = ThreadLocal.withInitial(PeriodSeries::new);
@@ -52,6 +56,11 @@ public class GenerateSeriesTimestampStringRecordCursorFactory extends AbstractGe
     public GenerateSeriesTimestampStringRecordCursorFactory(int timestampType, Function startFunc, Function endFunc, Function stepFunc, IntList argPositions) throws SqlException {
         super(getMetadata(timestampType), startFunc, endFunc, stepFunc, argPositions);
         this.timestampDriver = ColumnType.getTimestampDriver(timestampType);
+    }
+
+    @Override
+    public @Nullable Throwable closeSeries(@Nullable Throwable failure) {
+        return arguments.release(failure);
     }
 
     @Override
@@ -70,24 +79,31 @@ public class GenerateSeriesTimestampStringRecordCursorFactory extends AbstractGe
             return cursor.series.direction;
         }
         // The cursor has not been opened yet (getScanDirection() is plan-time metadata).
-        // Determine the order from the stride of a constant step, which the cursor parses
-        // the same way. A bind-variable step is only known at runtime, and a step the cursor
-        // rejects fails the query, so neither guarantees an order at plan time.
-        if (stepFunc.isConstant()) {
-            final PeriodSeries period = tlPeriodSeries.get();
-            try {
-                period.parse(stepFunc.getStrA(null), stepPosition);
-            } catch (SqlException e) {
-                return SCAN_DIRECTION_OTHER;
-            }
-            return period.stride > 0 ? SCAN_DIRECTION_FORWARD : period.stride < 0 ? SCAN_DIRECTION_BACKWARD : SCAN_DIRECTION_OTHER;
+        final PeriodSeries period = constantPeriod();
+        return period == null || period.stride == 0 ? SCAN_DIRECTION_OTHER : period.stride > 0 ? SCAN_DIRECTION_FORWARD : SCAN_DIRECTION_BACKWARD;
+    }
+
+    @Override
+    public boolean isDivisible() {
+        if (!hasConstantWidth()) {
+            return false;
         }
-        return SCAN_DIRECTION_OTHER;
+        if (!hasConstantArguments()) {
+            return true;
+        }
+        final ArithmeticSeries series = new ArithmeticSeries();
+        try {
+            readArguments(new PeriodSeries(series));
+        } catch (SqlException e) {
+            // the call fails when it opens
+            return false;
+        }
+        return !BatchRuntime.isSmall(series.getSize());
     }
 
     @Override
     public BatchSource newBatchSource(IntList columnIndexes) {
-        return new SeriesBatchSource(this, columnIndexes) {
+        return hasConstantWidth() ? BatchSeriesProvider.super.newBatchSource(columnIndexes) : new SeriesBatchSource(this, columnIndexes) {
             private final PeriodSeries series = new PeriodSeries();
 
             @Override
@@ -113,6 +129,11 @@ public class GenerateSeriesTimestampStringRecordCursorFactory extends AbstractGe
     }
 
     @Override
+    public void openSeries(SqlExecutionContext executionContext, ArithmeticSeries series) throws SqlException {
+        openSeries(executionContext, new PeriodSeries(series));
+    }
+
+    @Override
     public boolean recordCursorSupportsRandomAccess() {
         if (cursor == null) {
             return false;
@@ -129,18 +150,47 @@ public class GenerateSeriesTimestampStringRecordCursorFactory extends AbstractGe
         };
     }
 
+    /**
+     * The period of a constant step, parsed as the cursor parses it, until the next call on this thread. Null for a
+     * bind-variable step, which is only known at runtime, and for a step the cursor rejects, which fails the query.
+     */
+    private @Nullable PeriodSeries constantPeriod() {
+        if (!stepFunc.isConstant()) {
+            return null;
+        }
+        final PeriodSeries period = tlPeriodSeries.get();
+        try {
+            period.parse(stepFunc.getStrA(null), stepPosition);
+        } catch (SqlException e) {
+            return null;
+        }
+        return period;
+    }
+
+    /**
+     * Whether the step is known to be no calendar step.
+     */
+    private boolean hasConstantWidth() {
+        final PeriodSeries period = constantPeriod();
+        return period != null && period.hasConstantWidth();
+    }
+
     private void openSeries(SqlExecutionContext executionContext, PeriodSeries series) throws SqlException {
         series.direction = SCAN_DIRECTION_OTHER;
         try (var ignored = arguments.open(executionContext)) {
-            series.of(
-                    timestampDriver,
-                    timestampDriver.from(startFunc.getTimestamp(null), ColumnType.getTimestampType(startFunc.getType())),
-                    timestampDriver.from(endFunc.getTimestamp(null), ColumnType.getTimestampType(endFunc.getType())),
-                    stepFunc.getStrA(null),
-                    stepPosition
-            );
-            series.direction = series.stride > 0 ? SCAN_DIRECTION_FORWARD : SCAN_DIRECTION_BACKWARD;
+            readArguments(series);
         }
+        series.direction = series.stride > 0 ? SCAN_DIRECTION_FORWARD : SCAN_DIRECTION_BACKWARD;
+    }
+
+    private void readArguments(PeriodSeries series) throws SqlException {
+        series.of(
+                timestampDriver,
+                timestampDriver.from(startFunc.getTimestamp(null), ColumnType.getTimestampType(startFunc.getType())),
+                timestampDriver.from(endFunc.getTimestamp(null), ColumnType.getTimestampType(endFunc.getType())),
+                stepFunc.getStrA(null),
+                stepPosition
+        );
     }
 
     private static class GenerateSeriesTimestampStringRecordCursor extends AbstractGenerateSeriesRecordCursor {
@@ -195,19 +245,16 @@ public class GenerateSeriesTimestampStringRecordCursorFactory extends AbstractGe
         @Override
         public long size() {
             // a calendar step has no constant width, so only the walk knows its row count
-            return series.isArithmetic ? series.arithmetic.size : -1;
+            return series.isArithmetic ? series.arithmetic.getSize() : -1;
         }
 
         @Override
         public void skipRows(Counter rowCount, long maxRowsAfterSkip) {
             if (series.isArithmetic) {
-                final ArithmeticSeries arithmetic = series.arithmetic;
-                final long rowsToSkip = Math.max(0, Math.min(rowCount.get(), arithmetic.size - arithmetic.rowIndex));
-                arithmetic.rowIndex += rowsToSkip;
                 // Leaves the record on the last row skipped over, or on toTop()'s sentinel
                 // when nothing was skipped, so a skip of 0 stays a positional no-op.
-                recordAt(recordA, arithmetic.rowIndex);
-                rowCount.dec(rowsToSkip);
+                rowCount.dec(series.arithmetic.skip(rowCount.get()));
+                recordA.curr = series.arithmetic.getValue();
             } else {
                 super.skipRows(rowCount, maxRowsAfterSkip);
             }
@@ -237,8 +284,8 @@ public class GenerateSeriesTimestampStringRecordCursorFactory extends AbstractGe
                     // toTop()'s sentinel is the one position that is not a row, and it can
                     // wrap to the far side of start - so recognise it by its exact value
                     // rather than by which side of start it appears to fall on.
-                    final long start = series.arithmetic.start;
-                    final long step = series.arithmetic.step;
+                    final long start = series.arithmetic.getStart();
+                    final long step = series.arithmetic.getStep();
                     if (curr == start - step) {
                         return 0;
                     }
@@ -261,7 +308,7 @@ public class GenerateSeriesTimestampStringRecordCursorFactory extends AbstractGe
      * batch source walk it alike.
      */
     private static final class PeriodSeries {
-        private final ArithmeticSeries arithmetic = new ArithmeticSeries();
+        private final ArithmeticSeries arithmetic;
         private TimestampDriver.TimestampAddMethod adder;
         private int direction = SCAN_DIRECTION_OTHER;
         private long end;
@@ -273,16 +320,28 @@ public class GenerateSeriesTimestampStringRecordCursorFactory extends AbstractGe
         private char unit;
         private long value;
 
+        PeriodSeries() {
+            this(new ArithmeticSeries());
+        }
+
+        PeriodSeries(ArithmeticSeries arithmetic) {
+            this.arithmetic = arithmetic;
+        }
+
         private static SqlException invalidPeriod(CharSequence stepStr, int stepPosition) {
             return SqlException.$(stepPosition, "invalid period [period=")
                     .put(stepStr)
                     .put(']');
         }
 
+        boolean hasConstantWidth() {
+            return unit != 'M' && unit != 'y';
+        }
+
         boolean next() {
             if (isArithmetic) {
                 if (arithmetic.next()) {
-                    value = arithmetic.value;
+                    value = arithmetic.getValue();
                     return true;
                 }
                 return false;
@@ -318,7 +377,7 @@ public class GenerateSeriesTimestampStringRecordCursorFactory extends AbstractGe
             if (adder.add(0, stride) == 0) {
                 throw SqlException.$(stepPosition, "step cannot be zero");
             }
-            isArithmetic = unit != 'M' && unit != 'y';
+            isArithmetic = hasConstantWidth();
             if (isArithmetic) {
                 arithmetic.of(start, end, stepTicks(driver), stride > 0);
             } else {
@@ -337,7 +396,7 @@ public class GenerateSeriesTimestampStringRecordCursorFactory extends AbstractGe
         void toTop() {
             if (isArithmetic) {
                 arithmetic.toTop();
-                value = arithmetic.value;
+                value = arithmetic.getValue();
             } else {
                 rowIndex = 0;
             }

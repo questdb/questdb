@@ -37,7 +37,7 @@ use crate::kernel::error::KernelResult;
 use crate::kernel::expr::ops::division::{div_small, Divisor, IntDivisor};
 use crate::kernel::expr::ops::kernels::{boolean, map1, splat, Lane, V};
 use crate::kernel::expr::ops::time::calendar::{
-    is_leap_year, quotient, split, Civil, Micros, Nanos, Unit, INT_NULL, LONG_NULL,
+    batch_span, is_leap_year, quotient, split, Civil, Micros, Nanos, Unit, INT_NULL, LONG_NULL,
 };
 use crate::kernel::expr::ops::time::{constant_text, timestamp_arg};
 use crate::kernel::expr::ops::Family;
@@ -54,11 +54,15 @@ trait Part: 'static {
     const NULL: Self::Result;
     /// The parts of instants, none of them NULL.
     fn of<U: Unit>(instant: V<i64>) -> V<Self::Result>;
+    /// Monotonically non-decreasing containing bucket key for a non-NULL instant:
+    /// whenever `bucket_key(lo) == bucket_key(hi)` for `lo <= hi`, every instant
+    /// `t` in `lo..=hi` produces the same part value as `lo`.
+    fn bucket_key<U: Unit>(instant: i64) -> i64;
 }
 
 /// Declares a [`Part`] that is an INT.
 macro_rules! int_part {
-    ($(#[$doc:meta])* $name:ident, $u:ident, |$instant:ident| $body:expr) => {
+    ($(#[$doc:meta])* $name:ident, $u:ident, |$instant:ident| $body:expr; key |$k:ident| $key:expr) => {
         $(#[$doc])*
         struct $name;
 
@@ -70,8 +74,33 @@ macro_rules! int_part {
             fn of<$u: Unit>($instant: V<i64>) -> V<i32> {
                 $body
             }
+
+            #[inline(always)]
+            fn bucket_key<$u: Unit>($k: i64) -> i64 {
+                $key
+            }
         }
     };
+}
+
+/// Year number of a single non-NULL instant.
+#[inline(never)]
+fn scalar_year<U: Unit>(instant: i64) -> i64 {
+    civil::<U>(splat(instant)).year.as_array()[0] as i64
+}
+
+/// Monotone year-month key (`year * 12 + month`) of a single non-NULL instant.
+#[inline(never)]
+fn scalar_year_month<U: Unit>(instant: i64) -> i64 {
+    let c = civil::<U>(splat(instant));
+    c.year.as_array()[0] as i64 * 12 + c.month.as_array()[0] as i64
+}
+
+/// Monotone year-quarter key (`year * 4 + (month - 1) / 3`) of a single non-NULL instant.
+#[inline(never)]
+fn scalar_year_quarter<U: Unit>(instant: i64) -> i64 {
+    let c = civil::<U>(splat(instant));
+    c.year.as_array()[0] as i64 * 4 + ((c.month.as_array()[0] - 1) / 3) as i64
 }
 
 /// The date of each instant.
@@ -159,60 +188,61 @@ pub fn iso_week(day: V<i32>, civil: &Civil) -> (V<i32>, V<i32>) {
     )
 }
 
-int_part!(Year, U, |instant| civil::<U>(instant).year);
-int_part!(Month, U, |instant| civil::<U>(instant).month);
-int_part!(Day, U, |instant| civil::<U>(instant).day);
-int_part!(DayOfYear, U, |instant| civil::<U>(instant).day_of_year);
+int_part!(Year, U, |instant| civil::<U>(instant).year; key |t| scalar_year::<U>(t));
+int_part!(Month, U, |instant| civil::<U>(instant).month; key |t| scalar_year_month::<U>(t));
+int_part!(Day, U, |instant| civil::<U>(instant).day; key |t| t.div_euclid(U::DAY));
+int_part!(DayOfYear, U, |instant| civil::<U>(instant).day_of_year; key |t| t.div_euclid(U::DAY));
 int_part!(DaysInMonth, U, |instant| civil::<U>(instant)
-    .days_in_month());
-int_part!(Hour, U, |instant| units_of_day::<U>(instant, U::HOUR));
+    .days_in_month(); key |t| scalar_year_month::<U>(t));
+int_part!(Hour, U, |instant| units_of_day::<U>(instant, U::HOUR); key |t| t.div_euclid(U::HOUR));
 int_part!(Minute, U, |instant| of_60(units_of_day::<U>(
     instant,
     U::MINUTE
-)));
+)); key |t| t.div_euclid(U::MINUTE));
 int_part!(Second, U, |instant| of_60(units_of_day::<U>(
     instant,
     U::SECOND
-)));
+)); key |t| t.div_euclid(U::SECOND));
 int_part!(MilliOfSecond, U, |instant| {
     const { IntDivisor::of(U::MILLI as u32) }
         .quotient(fraction::<U>(instant))
         .cast()
-});
+}; key |t| t.div_euclid(U::MILLI));
 int_part!(MicroOfSecond, U, |instant| {
     const { IntDivisor::of(U::MICRO as u32) }
         .quotient(fraction::<U>(instant))
         .cast()
-});
+}; key |t| t.div_euclid(U::MICRO));
 int_part!(NanoOfSecond, U, |instant| fraction::<U>(instant)
     .cast::<i32>()
-    * splat((Nanos::MICRO / U::MICRO) as i32));
+    * splat((Nanos::MICRO / U::MICRO) as i32); key |t| t);
 int_part!(MicroOfMilli, U, |instant| {
     let micros = const { IntDivisor::of(U::MICRO as u32) }.quotient(fraction::<U>(instant));
     const { IntDivisor::of(1000) }.remainder(micros).cast()
-});
+}; key |t| t.div_euclid(U::MICRO));
 int_part!(NanoOfMicro, U, |instant| {
     const { IntDivisor::of(U::MICRO as u32) }
         .remainder(fraction::<U>(instant))
         .cast()
-});
+}; key |t| t);
 int_part!(IsoDayOfWeek, U, |instant| iso_day_of_week(
     split::<U>(instant).0
-));
+); key |t| t.div_euclid(U::DAY));
 int_part!(DayOfWeekSundayFirst, U, |instant| day_of_week_from_sunday(
     split::<U>(instant).0
-) + splat(1));
+) + splat(1); key |t| t.div_euclid(U::DAY));
 int_part!(DayOfWeek, U, |instant| day_of_week_from_sunday(
     split::<U>(instant).0
-));
+); key |t| t.div_euclid(U::DAY));
 int_part!(Quarter, U, |instant| {
     div_small(civil::<U>(instant).month + splat(2), 3)
-});
+}; key |t| scalar_year_quarter::<U>(t));
 int_part!(
     /// `getDecade`, which rounds towards the year 0.
     Decade,
     U,
-    |instant| div_small(civil::<U>(instant).year, 10)
+    |instant| div_small(civil::<U>(instant).year, 10);
+    key |t| Self::of::<U>(splat(t)).as_array()[0] as i64
 );
 int_part!(
     /// `getCentury`, whose centuries before the year 1 are one less than its
@@ -226,7 +256,8 @@ int_part!(
         let is_past = year.simd_gt(century * splat(100));
         let century = century + is_past.select(splat(1), splat(0));
         century - year.simd_lt(splat(1)).select(splat(1), splat(0))
-    }
+    };
+    key |t| Self::of::<U>(splat(t)).as_array()[0] as i64
 );
 int_part!(
     /// `getMillennium`, whose divisions round towards the year 0.
@@ -236,15 +267,27 @@ int_part!(
         let year = civil::<U>(instant).year;
         let first = div_small(year + splat(999), 1000) * splat(1000) - splat(999);
         div_small(first, 1000) + splat(1)
-    }
+    };
+    key |t| Self::of::<U>(splat(t)).as_array()[0] as i64
 );
 int_part!(Week, U, |instant| {
     let (day, _) = split::<U>(instant);
     iso_week(day, &Civil::of(day)).1
+}; key |t| {
+    // Post-1970 ISO weeks align to Monday..Sunday (`>= 0`); pre-1970 uses day (`< 0`) so
+    // non-standard Java pre-year-0 `last_day_of_week` stays exact and ranges never collide.
+    let day = t.div_euclid(U::DAY);
+    if t >= 0 { (day + 3).div_euclid(7) } else { day }
 });
 int_part!(IsoYear, U, |instant| {
     let (day, _) = split::<U>(instant);
     iso_week(day, &Civil::of(day)).0
+}; key |t| {
+    if t >= 0 {
+        Self::of::<U>(splat(t)).as_array()[0] as i64
+    } else {
+        t.div_euclid(U::DAY)
+    }
 });
 
 /// `toSeconds`: the seconds since 1970, rounded towards it.
@@ -258,11 +301,16 @@ impl Part for Epoch {
     fn of<U: Unit>(instant: V<i64>) -> V<i64> {
         const { Divisor::of(U::SECOND) }.div(instant)
     }
+
+    #[inline(always)]
+    fn bucket_key<U: Unit>(instant: i64) -> i64 {
+        instant / U::SECOND
+    }
 }
 
 /// Declares a [`Part`] that is a BOOLEAN, false for NULL.
 macro_rules! boolean_part {
-    ($name:ident, $u:ident, |$instant:ident| $body:expr) => {
+    ($name:ident, $u:ident, |$instant:ident| $body:expr; key |$k:ident| $key:expr) => {
         struct $name;
 
         impl Part for $name {
@@ -273,23 +321,34 @@ macro_rules! boolean_part {
             fn of<$u: Unit>($instant: V<i64>) -> V<u8> {
                 boolean($body)
             }
+
+            #[inline(always)]
+            fn bucket_key<$u: Unit>($k: i64) -> i64 {
+                $key
+            }
         }
     };
 }
 
 boolean_part!(IsLeapYear, U, |instant| is_leap_year(
     civil::<U>(instant).year
-));
+); key |t| scalar_year::<U>(t));
 boolean_part!(IsEndOfMonth, U, |instant| {
     let civil = civil::<U>(instant);
     civil.day.simd_eq(civil.days_in_month())
-});
+}; key |t| t.div_euclid(U::DAY));
 
 fn run<U: Unit, P: Part>(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
+    // EXTRACT reads the name of the part first
+    let input = args.get(args.len().saturating_sub(1))?;
+    if let Some((min, _)) = batch_span(cx, input, |lo, hi| {
+        P::bucket_key::<U>(lo) == P::bucket_key::<U>(hi)
+    })? {
+        return out.set_scalar(P::of::<U>(splat(min)).as_array()[0]);
+    }
     map1(
         cx,
-        // EXTRACT reads the name of the part first
-        args.get(args.len().saturating_sub(1))?,
+        input,
         out,
         #[inline(always)]
         |instant: V<i64>| {
@@ -301,25 +360,23 @@ fn run<U: Unit, P: Part>(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelRe
     )
 }
 
-/// The kernel of the part `P` of `name`, over instants of nanoseconds or of
-/// microseconds.
-fn kernel<P: Part>(name: &'static str, is_nano: bool) -> Kernel {
+/// The kernel of the part `P`, over instants of nanoseconds or of microseconds.
+fn kernel<P: Part>(is_nano: bool) -> Kernel {
     let run = if is_nano {
         run::<Nanos, P>
     } else {
         run::<Micros, P>
     };
-    Kernel::new(name, run, false)
+    Kernel::new(run, false)
 }
 
 /// The kernel of the part EXTRACT names `part`, in any letter case.
 fn extract(part: &str, is_nano: bool) -> Option<Kernel> {
-    const NAME: &str = "EXTRACT";
     let of = |name: &str| part.eq_ignore_ascii_case(name);
     macro_rules! parts {
         ($($name:literal => $part:ty,)*) => {
             $(if of($name) {
-                return Some(kernel::<$part>(NAME, is_nano));
+                return Some(kernel::<$part>(is_nano));
             })*
         };
     }
@@ -354,25 +411,25 @@ fn resolve(
 ) -> KernelResult<Option<Op>> {
     macro_rules! part {
         ($part:ty) => {
-            kernel::<$part> as fn(&'static str, bool) -> Kernel
+            kernel::<$part> as fn(bool) -> Kernel
         };
     }
-    let (name, kernel) = match raw.name {
-        "DAY" => ("DAY", part!(Day)),
-        "DAYS_IN_MONTH" => ("DAYS_IN_MONTH", part!(DaysInMonth)),
-        "DAY_OF_WEEK" => ("DAY_OF_WEEK", part!(IsoDayOfWeek)),
-        "DAY_OF_WEEK_SUNDAY_FIRST" => ("DAY_OF_WEEK_SUNDAY_FIRST", part!(DayOfWeekSundayFirst)),
-        "HOUR" => ("HOUR", part!(Hour)),
-        "IS_END_OF_MONTH" => ("IS_END_OF_MONTH", part!(IsEndOfMonth)),
-        "IS_LEAP_YEAR" => ("IS_LEAP_YEAR", part!(IsLeapYear)),
-        "MICROS" => ("MICROS", part!(MicroOfMilli)),
-        "MILLIS" => ("MILLIS", part!(MilliOfSecond)),
-        "MINUTE" => ("MINUTE", part!(Minute)),
-        "MONTH" => ("MONTH", part!(Month)),
-        "NANOS" => ("NANOS", part!(NanoOfMicro)),
-        "SECOND" => ("SECOND", part!(Second)),
-        "WEEK_OF_YEAR" => ("WEEK_OF_YEAR", part!(Week)),
-        "YEAR" => ("YEAR", part!(Year)),
+    let kernel = match raw.name {
+        "DAY" => part!(Day),
+        "DAYS_IN_MONTH" => part!(DaysInMonth),
+        "DAY_OF_WEEK" => part!(IsoDayOfWeek),
+        "DAY_OF_WEEK_SUNDAY_FIRST" => part!(DayOfWeekSundayFirst),
+        "HOUR" => part!(Hour),
+        "IS_END_OF_MONTH" => part!(IsEndOfMonth),
+        "IS_LEAP_YEAR" => part!(IsLeapYear),
+        "MICROS" => part!(MicroOfMilli),
+        "MILLIS" => part!(MilliOfSecond),
+        "MINUTE" => part!(Minute),
+        "MONTH" => part!(Month),
+        "NANOS" => part!(NanoOfMicro),
+        "SECOND" => part!(Second),
+        "WEEK_OF_YEAR" => part!(Week),
+        "YEAR" => part!(Year),
         "EXTRACT" => {
             let Some(part) = constant_text(raw, cx, 0)? else {
                 return Ok(None);
@@ -383,5 +440,5 @@ fn resolve(
         _ => return Ok(None),
     };
     let ty = timestamp_arg(raw, cx, 0, conversions)?;
-    Ok(Some(Op::Kernel(kernel(name, ty.is_timestamp_nano()))))
+    Ok(Some(Op::Kernel(kernel(ty.is_timestamp_nano()))))
 }

@@ -1600,6 +1600,7 @@ public class LateralFullJoinTagTest extends AbstractCairoTest {
                     ORDER BY 1, 2, 3
                     """)
                     .withPlanContaining("Hash Full Outer Join")
+                    .withBatchPlanContaining("Hash Full Join")
                     .expectSize()
                     .returns("""
                             b1\tlv\trv
@@ -1619,6 +1620,8 @@ public class LateralFullJoinTagTest extends AbstractCairoTest {
                     """)
                     .withPlanContaining("Hash Right Outer Join")
                     .withPlanNotContaining("__qdb_tag_present__")
+                    .withBatchPlanContaining("Hash Right Join")
+                    .withBatchPlanNotContaining("__qdb_tag_present__", "__qdb_outer_ref__marker")
                     .expectSize()
                     .returns("""
                             b1\tlv\trv
@@ -1902,6 +1905,8 @@ public class LateralFullJoinTagTest extends AbstractCairoTest {
                     """)
                     .withPlanContaining("Hash Left Outer Join Light")
                     .withPlanNotContaining("(Shared)")
+                    .withBatchPlanContaining("Hash Left Join")
+                    .withBatchPlanNotContaining("Shared Result", "Shared Read")
                     .returns("""
                             k\tcnt
                             1\t2
@@ -3201,6 +3206,7 @@ public class LateralFullJoinTagTest extends AbstractCairoTest {
                     ORDER BY o.id, l.c1, l.c2
                     """)
                     .withPlanContaining("Hash Right Outer Join")
+                    .withBatchPlanContaining("Hash Right Join")
                     .returns("""
                             id\tc1\tc2
                             null\t0\t0

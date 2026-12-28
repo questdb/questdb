@@ -1,0 +1,830 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+
+//! The sum of DOUBLEs, and their mean.
+//!
+//! A window leaves out infinities where GROUP BY adds them up, so it has a sum of its own.
+//!
+//! The last digits of a sum depend on the order of its additions. A running sum adds the rows
+//! in their order. A frame that slides has no such order, see
+//! [`aggregate`](crate::kernel::window::aggregate), so it adds 8 rows at once: each to the one
+//! before it, the pairs to those before them, and the halves. The order is the same on every
+//! CPU. On an ARM core that takes 1.6 to 1.7 nanoseconds per row, the bounds of the frame
+//! included, against 1.5 to 2.3 row by row. By the estimate of llvm-mca x86 takes 16
+//! instructions with AVX2 and 11 with AVX-512, against 39 row by row.
+
+use crate::allocator::{AcVec, QdbAllocator};
+use crate::kernel::agg::fold::{Column, Fold, Row};
+use crate::kernel::agg::runs::{reduce, LANES};
+use crate::kernel::error::KernelResult;
+use crate::kernel::simd::Simd as IsaSimd;
+use crate::kernel::window::aggregate::{Counted, FrontStates, PlainFront, WindowFold};
+use crate::kernel::window::running::{one_by_one_after, one_by_one_back};
+use std::ops::{Add, Range};
+use std::simd::cmp::SimdPartialEq;
+use std::simd::num::{SimdFloat, SimdInt};
+use std::simd::{simd_swizzle, Select, Simd, SimdElement};
+
+/// The sum of the finite values of a frame, and their number.
+#[derive(Copy, Clone)]
+pub struct SumState {
+    sum: f64,
+    count: i64,
+}
+
+/// Structure-of-arrays front stack for [`FiniteSum`], allowing contiguous 8-lane SIMD loads and
+/// stores in [`FiniteSum::sliding`] and [`FiniteSum::back`] without AoS deinterleave shuffles.
+pub struct SumsFront {
+    sums: AcVec<f64>,
+    counts: AcVec<i64>,
+}
+
+impl FrontStates<SumState> for SumsFront {
+    fn new_in(allocator: QdbAllocator) -> Self {
+        Self {
+            sums: AcVec::new_in(allocator.clone()),
+            counts: AcVec::new_in(allocator),
+        }
+    }
+
+    #[inline(always)]
+    fn resize_to(&mut self, len: usize, empty: SumState) -> KernelResult<()> {
+        let prev = self.sums.len();
+        if prev < len {
+            self.sums.resize(len, empty.sum)?;
+            if let Err(err) = self.counts.resize(len, empty.count) {
+                self.sums.truncate(prev);
+                return Err(err.into());
+            }
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn get(&self, index: usize) -> SumState {
+        SumState { sum: self.sums[index], count: self.counts[index] }
+    }
+
+    #[inline(always)]
+    fn set(&mut self, index: usize, value: SumState) {
+        self.sums[index] = value.sum;
+        self.counts[index] = value.count;
+    }
+}
+
+/// `sum(DOUBLE)`, or `avg(DOUBLE)`.
+#[derive(Copy, Clone)]
+pub struct FiniteSum<const IS_MEAN: bool>;
+
+impl<const IS_MEAN: bool> Fold for FiniteSum<IS_MEAN> {
+    type State = SumState;
+    type Row = f64;
+    type Out = f64;
+
+    const HAS_RUNS: bool = true;
+
+    fn empty(self) -> SumState {
+        SumState { sum: -0.0, count: 0 }
+    }
+
+    #[inline(always)]
+    fn add(self, state: SumState, value: f64) -> SumState {
+        let is_value = value.is_finite();
+        SumState {
+            sum: state.sum + if is_value { value } else { -0.0 },
+            count: state.count + is_value as i64,
+        }
+    }
+
+    #[inline(always)]
+    fn add_run<S: IsaSimd>(self, simd: S, state: SumState, values: &[f64]) -> SumState {
+        type Lanes = Simd<f64, LANES>;
+        let (none, zero) = (Lanes::splat(-0.0), Simd::<i64, LANES>::splat(0));
+        let (sum, count) = reduce(
+            simd,
+            values,
+            f64::NAN,
+            (none, zero),
+            #[inline(always)]
+            |(sum, count), values: Lanes| {
+                let is_value = simd.is_finite_f64(values);
+                (
+                    simd.mask_add_f64(sum, is_value, values),
+                    simd.add_mask(count, is_value),
+                )
+            },
+            #[inline(always)]
+            |a, b| (a.0 + b.0, a.1 + b.1),
+        );
+        SumState {
+            sum: state.sum + sum.reduce_sum(),
+            count: state.count + count.reduce_sum(),
+        }
+    }
+
+    #[inline(always)]
+    fn merge(self, into: SumState, from: SumState) -> SumState {
+        SumState {
+            sum: into.sum + from.sum,
+            count: into.count + from.count,
+        }
+    }
+
+    #[inline(always)]
+    fn finish(self, state: SumState) -> f64 {
+        match state.count {
+            0 => f64::NAN,
+            count if IS_MEAN => state.sum / count as f64,
+            _ => state.sum,
+        }
+    }
+}
+
+impl<const IS_MEAN: bool> WindowFold for FiniteSum<IS_MEAN> {
+    type Front = SumsFront;
+
+    const SLIDES_BY_PIECE: bool = true;
+
+    #[inline(always)]
+    unsafe fn sliding<S: IsaSimd>(
+        self,
+        simd: S,
+        state: SumState,
+        columns: &Column<f64>,
+        first: usize,
+        front: &SumsFront,
+        front_start: usize,
+        out: &mut [f64],
+    ) -> SumState {
+        let values = neighbours(columns, first..first + out.len()).as_chunks().0;
+        let done = 8 * values.len();
+        let front_sums = &front.sums[front_start..front_start + out.len()];
+        let front_counts = &front.counts[front_start..front_start + out.len()];
+        let mut kept = Sums::splat(state);
+        let fronts = front_sums
+            .as_chunks()
+            .0
+            .iter()
+            .zip(front_counts.as_chunks().0);
+        for ((values, (front_sum, front_count)), out) in
+            values.iter().zip(fronts).zip(out.as_chunks_mut().0)
+        {
+            let Sums { sum, count } = Sums::of_values(simd, values);
+            let sums = Sums { sum: after(sum, -0.0), count: after(count, 0) }.plus(kept);
+            kept = Sums {
+                sum: Simd::splat(sums.sum[7]),
+                count: Simd::splat(sums.count[7]),
+            };
+            let front_v = Sums {
+                sum: Simd::from_array(*front_sum),
+                count: Simd::from_array(*front_count),
+            };
+            *out = front_v.plus(sums).finish::<IS_MEAN>();
+        }
+        let out = &mut out[done..];
+        // SAFETY: forwarded to the caller.
+        unsafe {
+            one_by_one_after(
+                self,
+                kept.first(),
+                columns,
+                first + done,
+                front,
+                front_start + done,
+                out,
+            )
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn back<S: IsaSimd>(
+        self,
+        simd: S,
+        state: SumState,
+        columns: &Column<f64>,
+        first: usize,
+        states: &mut SumsFront,
+        len: usize,
+    ) {
+        let values = neighbours(columns, first..first + len).as_rchunks().1;
+        let left_len = len - 8 * values.len();
+        let sums_last = &mut states.sums[left_len..len];
+        let counts_last = &mut states.counts[left_len..len];
+        let mut kept = Sums::splat(state);
+        let dsts = sums_last
+            .as_chunks_mut()
+            .0
+            .iter_mut()
+            .zip(counts_last.as_chunks_mut().0);
+        for (values, (to_sum, to_count)) in values.iter().zip(dsts).rev() {
+            let Sums { sum, count } = Sums::of_values(simd, values);
+            let sums = Sums { sum: before(sum, -0.0), count: before(count, 0) }.plus(kept);
+            kept = Sums {
+                sum: Simd::splat(sums.sum[0]),
+                count: Simd::splat(sums.count[0]),
+            };
+            *to_sum = sums.sum.to_array();
+            *to_count = sums.count.to_array();
+        }
+        // SAFETY: forwarded to the caller.
+        unsafe { one_by_one_back(self, kept.first(), columns, first, states, left_len) }
+    }
+}
+
+impl<const IS_MEAN: bool> Counted for FiniteSum<IS_MEAN> {
+    type Sums = PlainSum;
+
+    #[inline(always)]
+    fn sums(self) -> PlainSum {
+        PlainSum
+    }
+
+    #[inline(always)]
+    fn has_value(value: f64) -> bool {
+        value.is_finite()
+    }
+
+    #[inline(always)]
+    fn nothing() -> f64 {
+        -0.0
+    }
+
+    #[inline(always)]
+    fn finish_sums(self, sum: f64, count: f64, _is_first: bool) -> f64 {
+        let result = if IS_MEAN { sum / count } else { sum };
+        if count == 0.0 {
+            f64::NAN
+        } else {
+            result
+        }
+    }
+}
+
+/// The sum of values that are all finite.
+#[derive(Copy, Clone)]
+pub struct PlainSum;
+
+impl Fold for PlainSum {
+    type State = f64;
+    type Row = f64;
+    type Out = f64;
+
+    const HAS_RUNS: bool = true;
+
+    fn empty(self) -> f64 {
+        -0.0
+    }
+
+    #[inline(always)]
+    fn add(self, state: f64, value: f64) -> f64 {
+        state + value
+    }
+
+    #[inline(always)]
+    fn add_run<S: IsaSimd>(self, simd: S, state: f64, values: &[f64]) -> f64 {
+        let sum = reduce(
+            simd,
+            values,
+            -0.0,
+            Simd::<f64, LANES>::splat(-0.0),
+            #[inline(always)]
+            |sum, values| sum + values,
+            #[inline(always)]
+            |a, b| a + b,
+        );
+        state + sum.reduce_sum()
+    }
+
+    #[inline(always)]
+    fn merge(self, into: f64, from: f64) -> f64 {
+        into + from
+    }
+
+    #[inline(always)]
+    fn finish(self, state: f64) -> f64 {
+        state
+    }
+}
+
+impl WindowFold for PlainSum {
+    type Front = PlainFront<f64>;
+
+    const SLIDES_BY_PIECE: bool = true;
+
+    #[inline(always)]
+    unsafe fn sliding<S: IsaSimd>(
+        self,
+        _simd: S,
+        state: f64,
+        columns: &Column<f64>,
+        first: usize,
+        front: &PlainFront<f64>,
+        front_start: usize,
+        out: &mut [f64],
+    ) -> f64 {
+        let values = neighbours(columns, first..first + out.len()).as_chunks().0;
+        let done = 8 * values.len();
+        let front_slice = &front.as_slice()[front_start..front_start + out.len()];
+        let mut kept = Simd::splat(state);
+        let frames = values.iter().zip(front_slice.as_chunks().0);
+        for ((&values, &front), out) in frames.zip(out.as_chunks_mut().0) {
+            let sums = after(Simd::from_array(values), -0.0) + kept;
+            kept = Simd::splat(sums[7]);
+            *out = (Simd::from_array(front) + sums).to_array();
+        }
+        let out = &mut out[done..];
+        // SAFETY: forwarded to the caller.
+        unsafe {
+            one_by_one_after(
+                self,
+                kept[0],
+                columns,
+                first + done,
+                front,
+                front_start + done,
+                out,
+            )
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn back<S: IsaSimd>(
+        self,
+        _simd: S,
+        state: f64,
+        columns: &Column<f64>,
+        first: usize,
+        states: &mut PlainFront<f64>,
+        len: usize,
+    ) {
+        let values = neighbours(columns, first..first + len).as_rchunks().1;
+        let left_len = len - 8 * values.len();
+        let last = &mut states.as_mut_slice()[left_len..len];
+        let mut kept = Simd::splat(state);
+        for (&values, to) in values.iter().zip(last.as_chunks_mut().0).rev() {
+            let sums = before(Simd::from_array(values), -0.0) + kept;
+            kept = Simd::splat(sums[0]);
+            *to = sums.to_array();
+        }
+        // SAFETY: forwarded to the caller.
+        unsafe { one_by_one_back(self, kept[0], columns, first, states, left_len) }
+    }
+}
+
+/// Each lane with those before it added. `none` leaves a sum as it is.
+#[inline(always)]
+fn after<T: SimdElement>(lanes: Simd<T, 8>, none: T) -> Simd<T, 8>
+where
+    Simd<T, 8>: Add<Output = Simd<T, 8>>,
+{
+    let none = Simd::splat(none);
+    let sums = lanes + simd_swizzle!(lanes, none, [8, 0, 8, 2, 8, 4, 8, 6]);
+    let sums = sums + simd_swizzle!(sums, none, [8, 8, 1, 1, 8, 8, 5, 5]);
+    sums + simd_swizzle!(sums, none, [8, 8, 8, 8, 3, 3, 3, 3])
+}
+
+/// Each lane with those behind it added, as [`after`].
+#[inline(always)]
+fn before<T: SimdElement>(lanes: Simd<T, 8>, none: T) -> Simd<T, 8>
+where
+    Simd<T, 8>: Add<Output = Simd<T, 8>>,
+{
+    let none = Simd::splat(none);
+    let sums = lanes + simd_swizzle!(lanes, none, [1, 8, 3, 8, 5, 8, 7, 8]);
+    let sums = sums + simd_swizzle!(sums, none, [2, 2, 8, 8, 6, 6, 8, 8]);
+    sums + simd_swizzle!(sums, none, [4, 4, 4, 4, 8, 8, 8, 8])
+}
+
+/// The values at `rows`, where they are neighbours.
+#[inline(always)]
+fn neighbours<'a>(columns: &Column<'a, f64>, rows: Range<usize>) -> &'a [f64] {
+    let values = columns.dense().and_then(|values| values.get(rows));
+    values.unwrap_or(&[])
+}
+
+/// 8 states.
+#[derive(Copy, Clone)]
+struct Sums {
+    sum: Simd<f64, 8>,
+    count: Simd<i64, 8>,
+}
+
+impl Sums {
+    #[inline(always)]
+    fn splat(state: SumState) -> Self {
+        Self {
+            sum: Simd::splat(state.sum),
+            count: Simd::splat(state.count),
+        }
+    }
+
+    /// The states of one value each.
+    #[inline(always)]
+    fn of_values<S: IsaSimd>(simd: S, values: &[f64; 8]) -> Self {
+        let values = Simd::from_array(*values);
+        let is_value = simd.is_finite_f64(values);
+        Self {
+            sum: is_value.select(values, Simd::splat(-0.0)),
+            count: -is_value.to_simd(),
+        }
+    }
+
+    #[inline(always)]
+    fn first(self) -> SumState {
+        SumState { sum: self.sum[0], count: self.count[0] }
+    }
+
+    #[inline(always)]
+    fn plus(self, other: Self) -> Self {
+        Self {
+            sum: self.sum + other.sum,
+            count: self.count + other.count,
+        }
+    }
+
+    #[inline(always)]
+    fn finish<const IS_MEAN: bool>(self) -> [f64; 8] {
+        let result = match IS_MEAN {
+            true => self.sum / self.count.cast(),
+            false => self.sum,
+        };
+        let is_empty = self.count.simd_eq(Simd::splat(0));
+        is_empty.select(Simd::splat(f64::NAN), result).to_array()
+    }
+}
+
+/// `sum` with a zero before its first value, which only the sign of a zero shows: -0.0 leaves
+/// every sum as it is, and 0.0 makes the sum of nothing but -0.0 positive.
+#[derive(Copy, Clone)]
+pub struct StartingAt<F> {
+    pub start: f64,
+    /// The zero of a frame that has left the first row of its partition.
+    pub later: f64,
+    pub sum: F,
+}
+
+impl<F: Fold<Out = f64>> Fold for StartingAt<F> {
+    type State = F::State;
+    type Row = F::Row;
+    type Out = f64;
+
+    const HAS_RUNS: bool = F::HAS_RUNS;
+
+    fn empty(self) -> F::State {
+        self.sum.empty()
+    }
+
+    #[inline(always)]
+    fn add(self, state: F::State, row: F::Row) -> F::State {
+        self.sum.add(state, row)
+    }
+
+    #[inline(always)]
+    fn add_run<S: IsaSimd>(self, simd: S, state: F::State, rows: &[F::Row]) -> F::State {
+        self.sum.add_run(simd, state, rows)
+    }
+
+    #[inline(always)]
+    fn merge(self, into: F::State, from: F::State) -> F::State {
+        self.sum.merge(into, from)
+    }
+
+    #[inline(always)]
+    fn finish(self, state: F::State) -> f64 {
+        self.sum.finish(state) + self.start
+    }
+}
+
+impl<F: WindowFold + Fold<Out = f64>> WindowFold for StartingAt<F> {
+    type Front = F::Front;
+
+    const SLIDES_BY_PIECE: bool = F::SLIDES_BY_PIECE;
+
+    #[inline(always)]
+    fn finish_later(self, state: F::State) -> f64 {
+        self.sum.finish(state) + self.later
+    }
+
+    #[inline(always)]
+    unsafe fn sliding<S: IsaSimd>(
+        self,
+        simd: S,
+        state: F::State,
+        columns: &<F::Row as Row>::Columns<'_>,
+        first: usize,
+        front: &F::Front,
+        front_start: usize,
+        out: &mut [f64],
+    ) -> F::State {
+        // SAFETY: forwarded to the caller.
+        let state = unsafe {
+            self.sum
+                .sliding(simd, state, columns, first, front, front_start, out)
+        };
+        for out in out {
+            *out += self.later;
+        }
+        state
+    }
+
+    #[inline(always)]
+    unsafe fn back<S: IsaSimd>(
+        self,
+        simd: S,
+        state: F::State,
+        columns: &<F::Row as Row>::Columns<'_>,
+        first: usize,
+        states: &mut F::Front,
+        len: usize,
+    ) {
+        // SAFETY: forwarded to the caller.
+        unsafe { self.sum.back(simd, state, columns, first, states, len) }
+    }
+}
+
+impl<F: Counted + Fold<Out = f64>> Counted for StartingAt<F> {
+    type Sums = F::Sums;
+
+    #[inline(always)]
+    fn sums(self) -> F::Sums {
+        self.sum.sums()
+    }
+
+    #[inline(always)]
+    fn has_value(row: F::Row) -> bool {
+        F::has_value(row)
+    }
+
+    #[inline(always)]
+    fn nothing() -> F::Row {
+        F::nothing()
+    }
+
+    #[inline(always)]
+    fn finish_sums(self, sums: <F::Sums as Fold>::Out, count: f64, is_first: bool) -> f64 {
+        let zero = if is_first { self.start } else { self.later };
+        self.sum.finish_sums(sums, count, is_first) + zero
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::allocator::TestAllocatorState;
+    use crate::kernel::expr::vector::{OwnedVector, Sel};
+    use crate::kernel::simd::{dispatch, Isa, SimdTask, Tier};
+
+    struct SlideTest<'a, F: WindowFold<Row = f64, Out = f64>> {
+        fold: F,
+        col: &'a Column<'a, f64>,
+        split: usize,
+        front_start: usize,
+        front: &'a mut F::Front,
+        out: &'a mut [f64],
+    }
+
+    impl<F: WindowFold<Row = f64, Out = f64>> SimdTask for SlideTest<'_, F> {
+        type Output = ();
+
+        #[inline(always)]
+        fn run<S: IsaSimd>(self, simd: S) {
+            let Self { fold, col, split, front_start, front, out } = self;
+            // SAFETY: `col` has `split + out.len()` dense rows; `front` holds `front_start + out.len()` slots.
+            unsafe {
+                let back_len = front_start + out.len();
+                fold.back(simd, fold.empty(), col, 0, front, back_len);
+                let _ = fold.sliding(simd, fold.empty(), col, split, front, front_start, out);
+            }
+        }
+    }
+
+    #[test]
+    fn sums_front_resize_to_rolls_back_on_partial_oom() {
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+        let mut front = SumsFront::new_in(alloc);
+        let empty = SumState { sum: -0.0, count: 0 };
+
+        // Start with 8 valid entries holding distinguishable sentinel values.
+        front.resize_to(8, empty).unwrap();
+        for i in 0..8 {
+            front.set(
+                i,
+                SumState {
+                    sum: (i as f64) * 2.5 + 1.0,
+                    count: (i + 10) as i64,
+                },
+            );
+        }
+        assert_eq!(front.sums.len(), 8);
+        assert_eq!(front.counts.len(), 8);
+
+        // Allow `sums` (1024 * 8 = 8192 bytes) to grow, while denying the second allocation
+        // for `counts` (another 8192 bytes), triggering rollback on partial OOM.
+        let used = tas.rss_mem_used();
+        tas.set_mem_rss_limit(used + 10_000);
+        assert!(front.resize_to(1024, empty).is_err());
+        assert_eq!(front.sums.len(), 8);
+        assert_eq!(front.counts.len(), 8);
+        for i in 0..8 {
+            let s = front.get(i);
+            assert_eq!(s.sum.to_bits(), ((i as f64) * 2.5 + 1.0).to_bits());
+            assert_eq!(s.count, (i + 10) as i64);
+        }
+
+        // Lift the limit and verify subsequent growth, reads, writes, and leak-free drop.
+        tas.set_mem_rss_limit(usize::MAX);
+        front.resize_to(1024, empty).unwrap();
+        assert_eq!(front.sums.len(), 1024);
+        assert_eq!(front.counts.len(), 1024);
+        for i in 0..8 {
+            let s = front.get(i);
+            assert_eq!(s.sum.to_bits(), ((i as f64) * 2.5 + 1.0).to_bits());
+            assert_eq!(s.count, (i + 10) as i64);
+        }
+        for i in 8..1024 {
+            let s = front.get(i);
+            assert_eq!(s.sum.to_bits(), (-0.0f64).to_bits());
+            assert_eq!(s.count, 0);
+        }
+        front.set(1023, SumState { sum: 99.5, count: 7 });
+        assert_eq!(front.get(1023).sum, 99.5);
+        assert_eq!(front.get(1023).count, 7);
+        drop(front);
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn finite_sum_soa_sliding_and_back_match_scalar_across_tiers() {
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+        // Exact binary-representable pattern: Hillis-Steele tree matches `one_by_one` bit-for-bit!
+        let exact_pattern = [
+            f64::NAN,
+            -0.0,
+            0.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            8.0,
+            1.5,
+            -4.25,
+            -2.25,
+            f64::NAN,
+            32.0,
+            -0.0,
+        ];
+        // Cancellation + all-null patterns: verify bit-exact parity across all SIMD tiers vs Scalar.
+        let cancel_pattern = [
+            f64::NAN,
+            1e16,
+            1.5,
+            -1e16,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            -0.0,
+            0.0,
+        ];
+        let all_null_pattern = [f64::NAN, -f64::NAN, f64::INFINITY, f64::NEG_INFINITY];
+
+        for &(pattern, is_exact) in &[
+            (&exact_pattern[..], true),
+            (&cancel_pattern[..], false),
+            (&all_null_pattern[..], true),
+        ] {
+            for front_start in [0usize, 1, 3, 7, 8, 13] {
+                for width in [1usize, 2, 7, 8, 9, 15, 16, 17, 32, 37] {
+                    let back_len = front_start + width;
+                    let total = back_len + width;
+                    let mut vec = OwnedVector::new(8, alloc.clone());
+                    for (i, slot) in vec.dense::<f64>(total).unwrap().iter_mut().enumerate() {
+                        *slot = pattern[i % pattern.len()];
+                    }
+                    let col = Column::<f64>::of(&vec, Sel::All(total)).unwrap();
+
+                    fn check_fold<F: WindowFold<Row = f64, Out = f64>>(
+                        fold: F,
+                        col: &Column<f64>,
+                        front_start: usize,
+                        width: usize,
+                        is_exact: bool,
+                        alloc: &QdbAllocator,
+                    ) {
+                        let back_len = front_start + width;
+                        let mut ref_front = F::Front::new_in(alloc.clone());
+                        ref_front.resize_to(back_len, fold.empty()).unwrap();
+                        let mut expected = vec![0.0f64; width];
+                        // SAFETY: `col` has `back_len + width` dense rows; `ref_front` holds `back_len` slots.
+                        unsafe {
+                            one_by_one_back(fold, fold.empty(), col, 0, &mut ref_front, back_len);
+                            one_by_one_after(
+                                fold,
+                                fold.empty(),
+                                col,
+                                back_len,
+                                &ref_front,
+                                front_start,
+                                &mut expected,
+                            );
+                        }
+
+                        let mut scalar_front = F::Front::new_in(alloc.clone());
+                        scalar_front.resize_to(back_len, fold.empty()).unwrap();
+                        let mut scalar_out = vec![0.0f64; width];
+                        dispatch(
+                            Tier::new(Isa::Scalar).unwrap(),
+                            SlideTest {
+                                fold,
+                                col,
+                                split: back_len,
+                                front_start,
+                                front: &mut scalar_front,
+                                out: &mut scalar_out,
+                            },
+                        );
+
+                        for tier in Isa::ALL.iter().filter_map(|&isa| Tier::new(isa).ok()) {
+                            let mut front = F::Front::new_in(alloc.clone());
+                            front.resize_to(back_len, fold.empty()).unwrap();
+                            let mut actual = vec![0.0f64; width];
+                            dispatch(
+                                tier,
+                                SlideTest {
+                                    fold,
+                                    col,
+                                    split: back_len,
+                                    front_start,
+                                    front: &mut front,
+                                    out: &mut actual,
+                                },
+                            );
+                            for i in 0..width {
+                                if is_exact {
+                                    assert_eq!(
+                                        actual[i].to_bits(),
+                                        expected[i].to_bits(),
+                                        "{}: exact front_start={front_start} width={width} i={i} actual={} expected={}",
+                                        tier.isa().name(),
+                                        actual[i],
+                                        expected[i]
+                                    );
+                                }
+                                assert_eq!(
+                                    actual[i].to_bits(),
+                                    scalar_out[i].to_bits(),
+                                    "{}: bit parity vs Scalar front_start={front_start} width={width} i={i}",
+                                    tier.isa().name()
+                                );
+                            }
+                        }
+                    }
+
+                    check_fold(
+                        FiniteSum::<false>,
+                        &col,
+                        front_start,
+                        width,
+                        is_exact,
+                        &alloc,
+                    );
+                    check_fold(
+                        FiniteSum::<true>,
+                        &col,
+                        front_start,
+                        width,
+                        is_exact,
+                        &alloc,
+                    );
+                    check_fold(
+                        StartingAt { start: 0.0, later: -0.0, sum: FiniteSum::<false> },
+                        &col,
+                        front_start,
+                        width,
+                        is_exact,
+                        &alloc,
+                    );
+                }
+            }
+        }
+    }
+}

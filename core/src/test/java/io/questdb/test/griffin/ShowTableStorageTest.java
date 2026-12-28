@@ -63,6 +63,7 @@ import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.DefaultTestCairoConfiguration;
+import io.questdb.test.cairo.Overrides;
 import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.CountingSqlExecutionCircuitBreaker;
 import io.questdb.test.tools.TestUtils;
@@ -236,8 +237,9 @@ public class ShowTableStorageTest extends AbstractCairoTest {
                     }
                 });
                 try (RecordCursor cursor = factory.getCursor(executionContext)) {
-                    Assert.assertTrue(cursor.hasNext());
                     try {
+                        // LEGACY triggers diskSize read on getLong(0); BATCH materializes it eagerly on hasNext()
+                        Assert.assertTrue(cursor.hasNext());
                         cursor.getRecord().getLong(0);
                         Assert.fail("cancelled diskSize read must not be swallowed");
                     } catch (CairoException e) {
@@ -515,6 +517,7 @@ public class ShowTableStorageTest extends AbstractCairoTest {
 
     @Test
     public void testReaderFailureOfLiveTableWithDeltaDataFailsQuery() throws Exception {
+        Overrides.assumeLegacyEngine("Tests lazy TableStorageRecord column loading after hasNext(); BATCH materializes function-scan batches eagerly");
         // the reader of the live table does not open: the failure says nothing about a DROP or
         // RENAME, so the query fails instead of hiding the table behind NULLs
         assertRowWhenReaderOpenFails(false);
@@ -593,16 +596,19 @@ public class ShowTableStorageTest extends AbstractCairoTest {
 
     @Test
     public void testTableDroppedBeforeReaderOpens() throws Exception {
+        Overrides.assumeLegacyEngine("Tests lazy TableStorageRecord column loading after hasNext(); BATCH materializes function-scan batches eagerly");
         assertRowWhenReaderOpenFails(true);
     }
 
     @Test
     public void testTableDroppedBeforeTxnRead() throws Exception {
+        Overrides.assumeLegacyEngine("Tests lazy TableStorageRecord _txn loading after hasNext(); BATCH materializes function-scan batches eagerly");
         assertRowOfVanishingTable("DROP TABLE x", true);
     }
 
     @Test
     public void testTableDroppedDuringIteration() throws Exception {
+        Overrides.assumeLegacyEngine("Tests lazy TableStorageRecord per-row loading between hasNext() calls; BATCH materializes function-scan batches eagerly");
         assertMemoryLeak(() -> {
             createTable("a", false);
             createTable("b", false);
@@ -641,6 +647,7 @@ public class ShowTableStorageTest extends AbstractCairoTest {
 
     @Test
     public void testTableRecreatedDuringIteration() throws Exception {
+        Overrides.assumeLegacyEngine("Tests lazy TableStorageRecord per-row loading between hasNext() calls; BATCH materializes function-scan batches eagerly");
         assertMemoryLeak(() -> {
             createTable("a", false);
             createTable("b", false);
@@ -655,6 +662,7 @@ public class ShowTableStorageTest extends AbstractCairoTest {
 
     @Test
     public void testTableRecreatedWhileQueryChecksIt() throws Exception {
+        Overrides.assumeLegacyEngine("Tests lazy TableStorageRecord column loading after hasNext(); BATCH materializes function-scan batches eagerly");
         final TxnFaultFilesFacade ff = new TxnFaultFilesFacade();
         assertMemoryLeak(ff, () -> {
             createTable("x", false);
@@ -696,11 +704,13 @@ public class ShowTableStorageTest extends AbstractCairoTest {
 
     @Test
     public void testTableRenamedBeforeTxnRead() throws Exception {
+        Overrides.assumeLegacyEngine("Tests lazy TableStorageRecord _txn loading after hasNext(); BATCH materializes function-scan batches eagerly");
         assertRowOfVanishingTable("RENAME TABLE x TO y", true);
     }
 
     @Test
     public void testTableRenamedDuringIteration() throws Exception {
+        Overrides.assumeLegacyEngine("Tests lazy TableStorageRecord per-row loading between hasNext() calls; BATCH materializes function-scan batches eagerly");
         assertMemoryLeak(() -> {
             createTable("a", false);
             createTable("b", false);
@@ -731,6 +741,7 @@ public class ShowTableStorageTest extends AbstractCairoTest {
 
     @Test
     public void testTableVanishedBeforeDiskSizeAndTxnFirstLoad() throws Exception {
+        Overrides.assumeLegacyEngine("Tests lazy TableStorageRecord column loading after hasNext(); BATCH materializes function-scan batches eagerly");
         assertMemoryLeak(() -> {
             for (String ddl : new String[]{"DROP TABLE x", "RENAME TABLE x TO y"}) {
                 // First load is diskSize (loaded == 0)
@@ -776,6 +787,7 @@ public class ShowTableStorageTest extends AbstractCairoTest {
 
     @Test
     public void testTableVanishedBetweenCountsAndDiskSizeKeepsCounts() throws Exception {
+        Overrides.assumeLegacyEngine("Tests lazy TableStorageRecord column loading after hasNext(); BATCH materializes function-scan batches eagerly");
         assertMemoryLeak(() -> {
             for (boolean isWal : new boolean[]{false, true}) {
                 for (String ddl : new String[]{"DROP TABLE x", "RENAME TABLE x TO y"}) {
@@ -813,6 +825,7 @@ public class ShowTableStorageTest extends AbstractCairoTest {
 
     @Test
     public void testTableVanishedBetweenMetadataAndDiskSizeKeepsPartitionBy() throws Exception {
+        Overrides.assumeLegacyEngine("Tests lazy TableStorageRecord column loading after hasNext(); BATCH materializes function-scan batches eagerly");
         assertMemoryLeak(() -> {
             for (String ddl : new String[]{"DROP TABLE x", "RENAME TABLE x TO y"}) {
                 createTable("x", false);
@@ -843,6 +856,7 @@ public class ShowTableStorageTest extends AbstractCairoTest {
 
     @Test
     public void testTxnReadFailureOfLiveTableFailsDiskSizeQuery() throws Exception {
+        Overrides.assumeLegacyEngine("Tests lazy TableStorageRecord column loading after hasNext(); BATCH materializes function-scan batches eagerly");
         final TxnFaultFilesFacade ff = new TxnFaultFilesFacade();
         assertMemoryLeak(ff, () -> {
             createTable("x", false);
@@ -871,6 +885,7 @@ public class ShowTableStorageTest extends AbstractCairoTest {
 
     @Test
     public void testTxnReadFailureOfLiveTableFailsQuery() throws Exception {
+        Overrides.assumeLegacyEngine("Tests lazy TableStorageRecord _txn loading after hasNext(); BATCH materializes function-scan batches eagerly");
         // _txn of the live non-WAL table exists but does not open: the failure says nothing about
         // a DROP or RENAME, so the query fails instead of hiding the table behind NULLs
         assertTxnReadFailureFailsQuery(false);
@@ -878,6 +893,7 @@ public class ShowTableStorageTest extends AbstractCairoTest {
 
     @Test
     public void testTxnReadFailureOfLiveWalTableFailsQuery() throws Exception {
+        Overrides.assumeLegacyEngine("Tests lazy TableStorageRecord _txn loading after hasNext(); BATCH materializes function-scan batches eagerly");
         // _txn of the live WAL table looks missing: WAL DDL retires the name before the files go,
         // so a missing _txn of a WAL table with a current name is an error, not a vanished table
         assertTxnReadFailureFailsQuery(true);
@@ -935,6 +951,7 @@ public class ShowTableStorageTest extends AbstractCairoTest {
 
     @Test
     public void testWalTableDroppedDuringIteration() throws Exception {
+        Overrides.assumeLegacyEngine("Tests lazy TableStorageRecord per-row loading between hasNext() calls; BATCH materializes function-scan batches eagerly");
         assertMemoryLeak(() -> {
             createTable("a", true);
             createTable("b", true);
@@ -944,6 +961,7 @@ public class ShowTableStorageTest extends AbstractCairoTest {
 
     @Test
     public void testWalTableRenamedDuringIteration() throws Exception {
+        Overrides.assumeLegacyEngine("Tests lazy TableStorageRecord per-row loading between hasNext() calls; BATCH materializes function-scan batches eagerly");
         assertMemoryLeak(() -> {
             createTable("a", true);
             createTable("b", true);

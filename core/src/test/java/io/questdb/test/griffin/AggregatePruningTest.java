@@ -26,7 +26,6 @@ package io.questdb.test.griffin;
 
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlCompilerImpl;
-import io.questdb.griffin.TextPlanSink;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
@@ -171,6 +170,21 @@ public class AggregatePruningTest extends AbstractCairoTest {
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: lp_agg_prune
+                            """, """
+                            -----------------------------------------------------
+                            | Id | Operation           | Table        | Workers |
+                            -----------------------------------------------------
+                            |  0 | Projection          |              |       1 |
+                            |  1 | └─Fill              |              |       1 |
+                            |  2 |   └─Stream Group By |              |       1 |
+                            |  3 |     └─Table Scan    | lp_agg_prune |       1 |
+                            -----------------------------------------------------
+
+                              0 - columns: [b]
+                              1 - stride: 1h
+                                  fill: [22]
+                              2 - keys: [timestamp_floor_utc('1h', ts, null, '00:00', null) AS ts]
+                                  values: [sum(v) AS b]
                             """);
             assertPruned("SELECT a,b FROM (SELECT ts,sum(v) a,sum(v) b,count() ignored FROM lp_agg_prune"
                             + " SAMPLE BY 1h FILL(PREV,PREV(a),0) ALIGN TO CALENDAR) ORDER BY ts",
@@ -227,19 +241,20 @@ public class AggregatePruningTest extends AbstractCairoTest {
     }
 
     private void assertPruned(String sql, String expected, int count, int keys, String plan) throws Exception {
+        assertPruned(sql, expected, count, keys, plan, null);
+    }
+
+    private void assertPruned(String sql, String expected, int count, int keys, String plan, String batchPlan) throws Exception {
         try (
                 SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
                 RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()
         ) {
             Assert.assertEquals(sql, 1, assertRetainedAggregates(compiler.getPlanForTesting(), count, keys));
             if (plan != null) {
-                final TextPlanSink sink = new TextPlanSink();
-                sink.of(factory, sqlExecutionContext);
-                final StringSink actual = new StringSink();
-                for (int i = 1; i <= sink.getLineCount(); i++) {
-                    actual.put(sink.getLine(i)).put('\n');
-                }
-                TestUtils.assertEquals(plan, actual);
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .withBatchPlan(batchPlan)
+                        .assertsPlan(plan);
             }
             assertFactory(factory).withContext(sqlExecutionContext).inferRandomAccess().inferTimestamp().sizeMayVary().returns(expected);
         }

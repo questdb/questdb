@@ -25,6 +25,7 @@
 package io.questdb.test.griffin.engine.window;
 
 import io.questdb.PropertyKey;
+import io.questdb.griffin.QueryEngine;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -83,7 +84,8 @@ public class NamedWindowFuzzFusionDisabledTest extends NamedWindowFuzzTest {
      */
     @Test
     public void testTheDefaultRunFusesWhatThisRunDoesNot() throws Exception {
-        assertMemoryLeak(() -> {
+        // WindowMapStateTest.assertIsBound inspects legacy WindowRecordCursorFactory map-fusion binding.
+        withQueryEngine(QueryEngine.LEGACY, () -> assertMemoryLeak(() -> {
             execute("create table fusion_guard (x int, category symbol, ts timestamp) timestamp(ts)");
             final String sql = "SELECT x, sum(x) OVER w, avg(x) OVER w, count(x) OVER w "
                     + "FROM fusion_guard "
@@ -92,6 +94,6 @@ public class NamedWindowFuzzFusionDisabledTest extends NamedWindowFuzzTest {
             WindowMapStateTest.assertIsBound(sql, false);
             setProperty(PropertyKey.CAIRO_SQL_WINDOW_MAP_FUSION_ENABLED, "true");
             WindowMapStateTest.assertIsBound(sql, true);
-        });
+        }));
     }
 }

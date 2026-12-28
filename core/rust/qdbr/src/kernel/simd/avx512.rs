@@ -23,7 +23,7 @@
  ******************************************************************************/
 
 //! The AVX-512 tier: 8 words per register, compares into mask registers,
-//! and `vpcompressd` for [`Simd::compress`]. [`run`] is the
+//! and `vpcompressd` for [`Simd::write_rows`]. [`run`] is the
 //! `#[target_feature]` entry point that [`super::dispatch`] calls once it
 //! holds a [`super::Tier`] of AVX-512.
 //!
@@ -32,10 +32,18 @@
 //! go through pointers to arrays at least as large as the access, as each
 //! block states.
 
-use super::{KeyRange, RowMask, Simd, SimdTask, Words, CHUNK, TUPLE_PADDING};
+use super::{booleans, number_beside, KeyRange, Simd, SimdTask, Words, CHUNK};
 use crate::kernel::hash::{WORD_M0, WORD_M1, WORD_M2, WORD_M3, WORD_S0, WORD_S1};
+use std::arch::asm;
 use std::arch::x86_64::*;
-use std::simd::u8x16;
+use std::mem::transmute_copy;
+use std::ops::Sub;
+use std::simd::cmp::SimdPartialOrd;
+use std::simd::num::SimdInt;
+use std::simd::{
+    f32x16, f64x8, i16x32, i32x16, i64x8, mask32x16, mask64x8, u8x16, u8x32, u8x64, u8x8, Mask,
+    MaskElement, Select, Simd as StdSimd,
+};
 
 #[derive(Clone, Copy)]
 pub struct Avx512(());
@@ -44,8 +52,8 @@ pub struct Avx512(());
 ///
 /// # Safety
 ///
-/// The CPU supports AVX-512 F, BW, VL and DQ, and POPCNT.
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,popcnt")]
+/// The CPU supports AVX-512 F, BW, VL and DQ, FMA, POPCNT, BMI1 and BMI2.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,fma,popcnt,bmi1,bmi2")]
 pub unsafe fn run<T: SimdTask>(task: T) -> T::Output {
     task.run(Avx512(()))
 }
@@ -53,18 +61,17 @@ pub unsafe fn run<T: SimdTask>(task: T) -> T::Output {
 /// Row offsets 0..16 of a 16-row group.
 static IOTA: [i32; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
 
-/// The mask of lanes `0..count`, `count` at most 16.
-#[inline(always)]
-fn first_lanes(count: usize) -> u16 {
-    ((1u32 << count) - 1) as u16
-}
+/// The classes of `vfpclass` that are infinite or NaN: quiet NaN, both infinities, signaling
+/// NaN.
+const NONFINITE: i32 = 0x99;
 
 impl Simd for Avx512 {
-    // 256-bit windows, as on AVX2: slots hold one to three tuples, so a
-    // 512-bit window would compare little more and would touch a second
-    // cache line for every slot not at a line's start.
-    const U64_WINDOW: usize = 32;
-    const U32_WINDOW: usize = 32;
+    const REGISTER_BYTES: usize = 32 * 64;
+    const HAS_FMA: bool = true;
+    const COMPARES_WORDS: bool = true;
+    const HAS_I64_ORDER: bool = true;
+    const HAS_SHUFFLE: bool = true;
+    const HAS_LONG_CONVERSIONS: bool = true;
 
     #[inline(always)]
     fn hash_words(self, words: &Words, hashes: &mut [u64; CHUNK], len: usize) {
@@ -118,23 +125,39 @@ impl Simd for Avx512 {
     }
 
     #[inline(always)]
-    fn first_u64(self, window: &[u8; TUPLE_PADDING], key: u64) -> usize {
-        // SAFETY: `window` holds 32 bytes.
-        let hits = unsafe {
-            let v = _mm256_loadu_si256(window.as_ptr() as *const __m256i);
-            _mm256_cmpeq_epi64_mask(v, _mm256_set1_epi64x(key as i64))
+    fn number_of_u64(self, line: &[u32; 16], word: u64) -> u32 {
+        // SAFETY: `line` holds 64 bytes.
+        let equal = unsafe {
+            let v = _mm512_loadu_si512(line.as_ptr() as *const __m512i);
+            _mm512_cmpeq_epi64_mask(v, _mm512_set1_epi64(word as i64))
         };
-        (hits as u32 | 1 << 4).trailing_zeros() as usize
+        // the lanes from 5 on hold numbers
+        let at = 10 + (equal as u32 | 1 << 5).trailing_zeros() as usize;
+        // SAFETY: a line has 16 numbers and words of 4 bytes, and `at` is at most 15.
+        unsafe { *line.get_unchecked(at) }
     }
 
     #[inline(always)]
-    fn first_u32(self, window: &[u8; TUPLE_PADDING], key: u32) -> usize {
-        // SAFETY: `window` holds 32 bytes.
-        let hits = unsafe {
-            let v = _mm256_loadu_si256(window.as_ptr() as *const __m256i);
-            _mm256_cmpeq_epi32_mask(v, _mm256_set1_epi32(key as i32))
+    fn number_of_u32(self, line: &[u32; 16], word: u32) -> u32 {
+        // SAFETY: `line` holds 32 bytes and more.
+        let equal = unsafe {
+            let v = _mm256_loadu_si256(line.as_ptr() as *const __m256i);
+            _mm256_cmpeq_epi32_mask(v, _mm256_set1_epi32(word as i32))
         };
-        (hits as u32 | 1 << 8).trailing_zeros() as usize
+        let at = 8 + (equal as u32 | 1 << 7).trailing_zeros() as usize;
+        // SAFETY: a line has 16 numbers and words of 4 bytes, and `at` is at most 15.
+        unsafe { *line.get_unchecked(at) }
+    }
+
+    #[inline(always)]
+    fn number_of_pair(self, line: &[u32; 16], pair: [u64; 2]) -> u32 {
+        // SAFETY: `line` holds 64 bytes and `pair` 16.
+        let equal = unsafe {
+            let v = _mm512_loadu_si512(line.as_ptr() as *const __m512i);
+            let wanted = _mm_loadu_si128(pair.as_ptr() as *const __m128i);
+            _mm512_cmpeq_epi64_mask(v, _mm512_broadcast_i64x2(wanted))
+        } as u32;
+        number_beside(line, equal)
     }
 
     #[inline(always)]
@@ -144,40 +167,406 @@ impl Simd for Avx512 {
     }
 
     #[inline(always)]
-    fn compress(self, mask: &RowMask, base: usize, out: &mut [i32], mut written: usize) -> usize {
-        // SAFETY: `IOTA` holds 16 lanes.
-        let iota = unsafe { _mm512_loadu_si512(IOTA.as_ptr() as *const __m512i) };
-        for (w, &bits) in mask.iter().enumerate() {
-            if bits == 0 {
-                continue;
+    unsafe fn expand_u64(
+        self,
+        values: *const u64,
+        mask: u8,
+        null: [u64; 2],
+        out: *mut u64,
+    ) -> *const u64 {
+        // SAFETY: 8 words at `values` and at `out`.
+        unsafe {
+            let (null, words) = (
+                _mm512_broadcast_i32x4(_mm_loadu_si128(null.as_ptr() as _)),
+                _mm512_loadu_epi64(values as _),
+            );
+            _mm512_storeu_epi64(out as _, _mm512_mask_expand_epi64(null, mask, words));
+            values.add(mask.count_ones() as usize)
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn expand_u32(
+        self,
+        values: *const u32,
+        mask: u8,
+        null: u32,
+        out: *mut u32,
+    ) -> *const u32 {
+        // SAFETY: 8 words at `values` and at `out`.
+        unsafe {
+            let (null, words) = (
+                _mm256_set1_epi32(null as i32),
+                _mm256_loadu_epi32(values as _),
+            );
+            _mm256_storeu_epi32(out as _, _mm256_mask_expand_epi32(null, mask, words));
+            values.add(mask.count_ones() as usize)
+        }
+    }
+
+    #[inline(always)]
+    fn shuffle_lanes(self, tables: u8x64, indexes: u8x64) -> u8x64 {
+        // SAFETY: register-only arithmetic.
+        unsafe { _mm512_shuffle_epi8(tables.into(), indexes.into()) }.into()
+    }
+
+    #[inline(always)]
+    fn add_pairs(self, sums: i32x16, values: i16x32) -> i32x16 {
+        // SAFETY: register-only arithmetic.
+        let pairs = unsafe { _mm512_madd_epi16(values.into(), _mm512_set1_epi16(1)) };
+        sums + i32x16::from(pairs)
+    }
+
+    #[inline(always)]
+    fn is_nonfinite_f32(self, values: f32x16) -> mask32x16 {
+        // SAFETY: register-only arithmetic.
+        let lanes = unsafe { _mm512_fpclass_ps_mask::<NONFINITE>(values.into()) };
+        mask32x16::from_bitmask(lanes as u64)
+    }
+
+    #[inline(always)]
+    fn is_nonfinite_f64(self, values: f64x8) -> mask64x8 {
+        // SAFETY: register-only arithmetic.
+        let lanes = unsafe { _mm512_fpclass_pd_mask::<NONFINITE>(values.into()) };
+        mask64x8::from_bitmask(lanes as u64)
+    }
+
+    #[inline(always)]
+    fn i64_to_f64(self, values: i64x8) -> f64x8 {
+        values.cast()
+    }
+
+    #[inline(always)]
+    fn f64_to_i64_sat(self, values: f64x8) -> i64x8 {
+        // SAFETY: `Avx512` proves AVX-512DQ (`vcvttpd2qq`). Hardware returns `i64::MIN` for all
+        // out-of-range inputs; adding `-1` where `values >= 2^63` saturates to `i64::MAX`.
+        unsafe {
+            i64x8::from(_mm512_cvttpd_epi64(values.into()))
+                + values.simd_ge(f64x8::splat(i64::MAX as f64)).to_simd()
+        }
+    }
+
+    #[inline(always)]
+    fn add_mask<M: MaskElement, const N: usize>(
+        self,
+        counts: StdSimd<M, N>,
+        mask: Mask<M, N>,
+    ) -> StdSimd<M, N>
+    where
+        StdSimd<M, N>: Sub<Output = StdSimd<M, N>>,
+    {
+        if const { size_of::<M>() == 8 && N == 8 } {
+            // SAFETY: `M` is 8 bytes and `N == 8`, so `StdSimd<M, N>` has the exact layout of
+            // `__m512i`; `Avx512` proves AVX-512F/BW.
+            unsafe {
+                let acc: __m512i = transmute_copy(&counts);
+                let out = vpaddq_masked(acc, _mm512_set1_epi64(1), mask.to_bitmask() as u8);
+                return transmute_copy(&out);
             }
-            for q in 0..4 {
-                let group = (bits >> (16 * q)) as u16;
-                let first = (base + w * 64 + q * 16) as i32;
-                let count = group.count_ones() as usize;
-                // SAFETY: a full store goes to 16 entries of `out`, a masked
-                // one writes `count` lanes to `count` entries.
-                unsafe {
-                    let rows = _mm512_maskz_compress_epi32(
-                        group,
-                        _mm512_add_epi32(iota, _mm512_set1_epi32(first)),
-                    );
-                    match out.get_mut(written..written + 16) {
-                        Some(dst) => _mm512_storeu_si512(dst.as_mut_ptr() as *mut __m512i, rows),
-                        None => {
-                            if let Some(dst) = out.get_mut(written..written + count) {
-                                _mm512_mask_storeu_epi32(
-                                    dst.as_mut_ptr(),
-                                    first_lanes(count),
-                                    rows,
-                                );
-                            }
-                        }
-                    }
-                }
-                written += count;
+        }
+        if const { size_of::<M>() == 4 && N == 16 } {
+            // SAFETY: `M` is 4 bytes and `N == 16`, so `StdSimd<M, N>` has the exact layout of
+            // `__m512i`; `Avx512` proves AVX-512F/BW.
+            unsafe {
+                let acc: __m512i = transmute_copy(&counts);
+                let out = vpaddd_masked(acc, _mm512_set1_epi32(1), mask.to_bitmask() as u16);
+                return transmute_copy(&out);
+            }
+        }
+        counts - mask.to_simd()
+    }
+
+    #[inline(always)]
+    fn mask_add_f64(self, acc: f64x8, mask: mask64x8, values: f64x8) -> f64x8 {
+        // SAFETY: `Avx512` proves AVX-512F; register-only masked add preserves `acc` (including
+        // `-0.0`) on unmasked lanes.
+        unsafe {
+            _mm512_mask_add_pd(
+                acc.into(),
+                mask.to_bitmask() as u8,
+                acc.into(),
+                values.into(),
+            )
+            .into()
+        }
+    }
+
+    #[inline(always)]
+    fn mask_add_f32(self, acc: f32x16, mask: mask32x16, values: f32x16) -> f32x16 {
+        // SAFETY: `Avx512` proves AVX-512F; register-only masked add preserves `acc` on unmasked
+        // lanes.
+        unsafe {
+            _mm512_mask_add_ps(
+                acc.into(),
+                mask.to_bitmask() as u16,
+                acc.into(),
+                values.into(),
+            )
+            .into()
+        }
+    }
+
+    #[inline(always)]
+    fn non_null_mask_f32_64(self, values: &[f32; 64]) -> u64 {
+        // SAFETY: `values` holds 64 `f32`s (4 x 16 lanes); `Avx512` proves AVX-512F/BW/DQ.
+        unsafe {
+            let p = values.as_ptr();
+            let k0 = _mm512_fpclass_ps_mask::<NONFINITE>(_mm512_loadu_ps(p));
+            let k1 = _mm512_fpclass_ps_mask::<NONFINITE>(_mm512_loadu_ps(p.add(16)));
+            let lo = kunpckwd(k1, k0);
+            let k2 = _mm512_fpclass_ps_mask::<NONFINITE>(_mm512_loadu_ps(p.add(32)));
+            let k3 = _mm512_fpclass_ps_mask::<NONFINITE>(_mm512_loadu_ps(p.add(48)));
+            let hi = kunpckwd(k3, k2);
+            !kunpckdq(hi, lo)
+        }
+    }
+
+    #[inline(always)]
+    fn non_null_mask_f64_64(self, values: &[f64; 64]) -> u64 {
+        // SAFETY: `values` holds 64 `f64`s (8 x 8 lanes); `Avx512` proves AVX-512F/BW/DQ.
+        unsafe {
+            let p = values.as_ptr();
+            let k0 = _mm512_fpclass_pd_mask::<NONFINITE>(_mm512_loadu_pd(p));
+            let k1 = _mm512_fpclass_pd_mask::<NONFINITE>(_mm512_loadu_pd(p.add(8)));
+            let k01 = kunpckbw(k1, k0);
+            let k2 = _mm512_fpclass_pd_mask::<NONFINITE>(_mm512_loadu_pd(p.add(16)));
+            let k3 = _mm512_fpclass_pd_mask::<NONFINITE>(_mm512_loadu_pd(p.add(24)));
+            let k23 = kunpckbw(k3, k2);
+            let lo = kunpckwd(k23, k01);
+            let k4 = _mm512_fpclass_pd_mask::<NONFINITE>(_mm512_loadu_pd(p.add(32)));
+            let k5 = _mm512_fpclass_pd_mask::<NONFINITE>(_mm512_loadu_pd(p.add(40)));
+            let k45 = kunpckbw(k5, k4);
+            let k6 = _mm512_fpclass_pd_mask::<NONFINITE>(_mm512_loadu_pd(p.add(48)));
+            let k7 = _mm512_fpclass_pd_mask::<NONFINITE>(_mm512_loadu_pd(p.add(56)));
+            let k67 = kunpckbw(k7, k6);
+            let hi = kunpckwd(k67, k45);
+            !kunpckdq(hi, lo)
+        }
+    }
+
+    #[inline(always)]
+    fn ne_mask_u64_64(self, values: &[u64; 64], null: u64) -> u64 {
+        // SAFETY: `values` holds 64 `u64`s (8 x 8 lanes); `Avx512` proves AVX-512F/BW.
+        unsafe {
+            let p = values.as_ptr() as *const __m512i;
+            let null = _mm512_set1_epi64(null as i64);
+            let k0 = _mm512_cmpneq_epi64_mask(_mm512_loadu_si512(p), null);
+            let k1 = _mm512_cmpneq_epi64_mask(_mm512_loadu_si512(p.add(1)), null);
+            let k01 = kunpckbw(k1, k0);
+            let k2 = _mm512_cmpneq_epi64_mask(_mm512_loadu_si512(p.add(2)), null);
+            let k3 = _mm512_cmpneq_epi64_mask(_mm512_loadu_si512(p.add(3)), null);
+            let k23 = kunpckbw(k3, k2);
+            let lo = kunpckwd(k23, k01);
+            let k4 = _mm512_cmpneq_epi64_mask(_mm512_loadu_si512(p.add(4)), null);
+            let k5 = _mm512_cmpneq_epi64_mask(_mm512_loadu_si512(p.add(5)), null);
+            let k45 = kunpckbw(k5, k4);
+            let k6 = _mm512_cmpneq_epi64_mask(_mm512_loadu_si512(p.add(6)), null);
+            let k7 = _mm512_cmpneq_epi64_mask(_mm512_loadu_si512(p.add(7)), null);
+            let k67 = kunpckbw(k7, k6);
+            let hi = kunpckwd(k67, k45);
+            kunpckdq(hi, lo)
+        }
+    }
+
+    #[inline(always)]
+    fn ne_mask_u32_64(self, values: &[u32; 64], null: u32) -> u64 {
+        // SAFETY: `values` holds 64 `u32`s (4 x 16 lanes); `Avx512` proves AVX-512F/BW.
+        unsafe {
+            let p = values.as_ptr() as *const __m512i;
+            let null = _mm512_set1_epi32(null as i32);
+            let k0 = _mm512_cmpneq_epi32_mask(_mm512_loadu_si512(p), null);
+            let k1 = _mm512_cmpneq_epi32_mask(_mm512_loadu_si512(p.add(1)), null);
+            let lo = kunpckwd(k1, k0);
+            let k2 = _mm512_cmpneq_epi32_mask(_mm512_loadu_si512(p.add(2)), null);
+            let k3 = _mm512_cmpneq_epi32_mask(_mm512_loadu_si512(p.add(3)), null);
+            let hi = kunpckwd(k3, k2);
+            kunpckdq(hi, lo)
+        }
+    }
+
+    #[inline(always)]
+    fn ne_mask_u16_64(self, values: &[u16; 64], null: u16) -> u64 {
+        // SAFETY: `values` holds 64 `u16`s (2 x 32 lanes); `Avx512` proves AVX-512BW.
+        unsafe {
+            let p = values.as_ptr() as *const __m512i;
+            let null = _mm512_set1_epi16(null as i16);
+            let k0 = _mm512_cmpneq_epi16_mask(_mm512_loadu_si512(p), null);
+            let k1 = _mm512_cmpneq_epi16_mask(_mm512_loadu_si512(p.add(1)), null);
+            kunpckdq(k1, k0)
+        }
+    }
+
+    #[inline(always)]
+    fn ne_mask_u8_64(self, values: &[u8; 64], null: u8) -> u64 {
+        // SAFETY: `values` holds 64 `u8`s (1 x 64 lanes); `Avx512` proves AVX-512BW.
+        unsafe {
+            let p = values.as_ptr() as *const __m512i;
+            let null = _mm512_set1_epi8(null as i8);
+            _mm512_cmpneq_epi8_mask(_mm512_loadu_si512(p), null)
+        }
+    }
+
+    /// The compiler joins the mask registers of 4 vectors of words before it makes
+    /// bytes of them.
+    #[inline(always)]
+    fn booleans<M: MaskElement>(self, mask: Mask<M, 32>) -> u8x32 {
+        if size_of::<M>() < 8 {
+            return booleans(mask);
+        }
+        let mut bytes = [0; 32];
+        let masks = mask.to_simd().to_array();
+        for (bytes, mask) in bytes
+            .as_chunks_mut::<8>()
+            .0
+            .iter_mut()
+            .zip(masks.as_chunks::<8>().0)
+        {
+            // SAFETY: the lanes are those of a mask.
+            let mask = unsafe { Mask::from_simd_unchecked(std::simd::Simd::from_array(*mask)) };
+            *bytes = mask
+                .cast::<i8>()
+                .select(u8x8::splat(1), u8x8::splat(0))
+                .to_array();
+        }
+        u8x32::from_array(bytes)
+    }
+
+    #[inline(always)]
+    unsafe fn write_rows(self, mut rows: u64, first: u32, out: *mut u32) -> usize {
+        let mut written = 0;
+        // SAFETY: `IOTA` holds 16 lanes, and `out` has room for 16 rows from each count on,
+        // which grows by 16 at most.
+        unsafe {
+            let mut lanes = _mm512_add_epi32(
+                _mm512_loadu_si512(IOTA.as_ptr() as *const __m512i),
+                _mm512_set1_epi32(first as i32),
+            );
+            for _ in 0..4 {
+                let kept = rows as u16;
+                let compressed = _mm512_maskz_compress_epi32(kept, lanes);
+                _mm512_storeu_si512(out.add(written) as *mut __m512i, compressed);
+                written += kept.count_ones() as usize;
+                rows >>= 16;
+                lanes = _mm512_add_epi32(lanes, _mm512_set1_epi32(16));
             }
         }
         written
     }
+
+    #[inline(always)]
+    unsafe fn write_kept(self, rows: &[u32; 8], kept: u8, out: *mut u32) -> usize {
+        // SAFETY: `out` has room for 8 rows.
+        unsafe {
+            let rows = _mm256_loadu_si256(rows.as_ptr() as *const __m256i);
+            let compressed = _mm256_maskz_compress_epi32(kept, rows);
+            _mm256_storeu_si256(out as *mut __m256i, compressed);
+        }
+        kept.count_ones() as usize
+    }
+}
+
+/// Adds `ones` to `acc` in lanes where `k` is set, emitting a single masked `vpaddq`
+/// instead of LLVM's `vpmovm2q` + `vpsubq`.
+///
+/// # Safety
+/// The CPU supports AVX-512F and AVX-512BW.
+#[target_feature(enable = "avx512f,avx512bw")]
+#[inline]
+unsafe fn vpaddq_masked(mut acc: __m512i, ones: __m512i, k: u8) -> __m512i {
+    // SAFETY: forwarded to the caller; register-only masked integer add.
+    unsafe {
+        asm!(
+            "vpaddq {acc} {{{k}}}, {acc}, {ones}",
+            acc = inout(zmm_reg) acc,
+            ones = in(zmm_reg) ones,
+            k = in(kreg) k,
+            options(pure, nomem, nostack, preserves_flags),
+        );
+    }
+    acc
+}
+
+/// Adds `ones` to `acc` in lanes where `k` is set, emitting a single masked `vpaddd`
+/// instead of LLVM's `vpmovm2d` + `vpsubd`.
+///
+/// # Safety
+/// The CPU supports AVX-512F and AVX-512BW.
+#[target_feature(enable = "avx512f,avx512bw")]
+#[inline]
+unsafe fn vpaddd_masked(mut acc: __m512i, ones: __m512i, k: u16) -> __m512i {
+    // SAFETY: forwarded to the caller; register-only masked integer add.
+    unsafe {
+        asm!(
+            "vpaddd {acc} {{{k}}}, {acc}, {ones}",
+            acc = inout(zmm_reg) acc,
+            ones = in(zmm_reg) ones,
+            k = in(kreg) k,
+            options(pure, nomem, nostack, preserves_flags),
+        );
+    }
+    acc
+}
+
+/// Packs two 8-bit opmask registers (`hi` into bits 8..16, `lo` into bits 0..8) in mask
+/// registers, preventing LLVM's SLP vectorizer from scattering masks through `vpinsrb` + `vpsllvq`.
+///
+/// # Safety
+/// The CPU supports AVX-512F and AVX-512BW.
+#[target_feature(enable = "avx512f,avx512bw")]
+#[inline]
+unsafe fn kunpckbw(hi: u8, lo: u8) -> u16 {
+    let out: u16;
+    // SAFETY: forwarded to the caller; pure register-only opmask instruction.
+    unsafe {
+        asm!(
+            "kunpckbw {out}, {hi}, {lo}",
+            out = lateout(kreg) out,
+            hi = in(kreg) hi,
+            lo = in(kreg) lo,
+            options(pure, nomem, nostack, preserves_flags),
+        );
+    }
+    out
+}
+
+/// Packs two 16-bit opmask registers (`hi` into bits 16..32, `lo` into bits 0..16).
+///
+/// # Safety
+/// The CPU supports AVX-512F and AVX-512BW.
+#[target_feature(enable = "avx512f,avx512bw")]
+#[inline]
+unsafe fn kunpckwd(hi: u16, lo: u16) -> u32 {
+    let out: u32;
+    // SAFETY: forwarded to the caller; pure register-only opmask instruction.
+    unsafe {
+        asm!(
+            "kunpckwd {out}, {hi}, {lo}",
+            out = lateout(kreg) out,
+            hi = in(kreg) hi,
+            lo = in(kreg) lo,
+            options(pure, nomem, nostack, preserves_flags),
+        );
+    }
+    out
+}
+
+/// Packs two 32-bit opmask registers (`hi` into bits 32..64, `lo` into bits 0..32).
+///
+/// # Safety
+/// The CPU supports AVX-512F and AVX-512BW.
+#[target_feature(enable = "avx512f,avx512bw")]
+#[inline]
+unsafe fn kunpckdq(hi: u32, lo: u32) -> u64 {
+    let out: u64;
+    // SAFETY: forwarded to the caller; pure register-only opmask instruction.
+    unsafe {
+        asm!(
+            "kunpckdq {out}, {hi}, {lo}",
+            out = lateout(kreg) out,
+            hi = in(kreg) hi,
+            lo = in(kreg) lo,
+            options(pure, nomem, nostack, preserves_flags),
+        );
+    }
+    out
 }

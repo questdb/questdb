@@ -24,12 +24,20 @@
 
 package io.questdb.griffin.engine.functions.groupby;
 
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
 
 /**
  * Counts the distinct keys of a symbol, each of which stands for one value of its symbol table, so a symbol does
  * not take the implicit conversion to INT that would count the numbers its values spell.
  */
 public class ApproxCountDistinctSymbolGroupByDefaultFunctionFactory extends ApproxCountDistinctIntGroupByDefaultFunctionFactory {
+
+    @Override
+    public SymbolRead getSymbolReadBound(@Transient ObjList<BoundExpression> args) {
+        return SymbolRead.KEY;
+    }
 
     @Override
     public String getSignature() {

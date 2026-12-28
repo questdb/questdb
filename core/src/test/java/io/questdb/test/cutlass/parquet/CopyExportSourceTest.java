@@ -30,6 +30,7 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cutlass.parquet.CopyExportRequestJob;
 import io.questdb.cutlass.parquet.ParquetExportMode;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.Nullable;
@@ -40,6 +41,7 @@ import org.junit.Test;
 
 import java.io.File;
 
+import static io.questdb.cutlass.parquet.ParquetExportMode.BATCH_COLUMNS;
 import static io.questdb.cutlass.parquet.ParquetExportMode.CURSOR_BASED;
 import static io.questdb.cutlass.parquet.ParquetExportMode.DIRECT_PAGE_FRAME;
 import static io.questdb.cutlass.parquet.ParquetExportMode.PAGE_FRAME_BACKED;
@@ -367,7 +369,10 @@ public class CopyExportSourceTest extends AbstractCairoTest {
                     """);
             drainWalQueue();
             final String query = "SELECT sym, CASE WHEN v > 0 THEN NULL END n, v, ts FROM ti WHERE sym IN ('a', 'c')";
-            assertQuery(query).noLeakCheck().assertsPlanContaining("CoveringIndex on: sym");
+            assertQuery(query)
+                    .noLeakCheck()
+                    .withBatchPlanContaining("Index Scan", "covering index: sym")
+                    .assertsPlanContaining("CoveringIndex on: sym");
             copy(query, PAGE_FRAME_BACKED, "null_case_indexed", "");
             assertParquetFile("null_case_indexed", "ts", """
                     sym\tn\tv\tts
@@ -430,7 +435,7 @@ public class CopyExportSourceTest extends AbstractCairoTest {
             execute("CREATE VIEW v_join AS (SELECT a.sym, b.v FROM t a CROSS JOIN t b WHERE b.v = 1)");
             drainWalQueue();
 
-            assertExportMode("v_scan", DIRECT_PAGE_FRAME);
+            assertExportMode("v_scan", DIRECT_PAGE_FRAME, BATCH_COLUMNS);
             copy("COPY v_scan TO 'v_scan' WITH FORMAT PARQUET");
             assertParquetFile("v_scan", "ts", """
                     ts\tv
@@ -439,8 +444,7 @@ public class CopyExportSourceTest extends AbstractCairoTest {
                     2024-01-02T00:00:00.000000Z\t3
                     """);
 
-            // The view's projection sits on top of the computing one, so the export reads rows.
-            assertExportMode("v_computed", CURSOR_BASED);
+            assertExportMode("v_computed", PAGE_FRAME_BACKED, BATCH_COLUMNS);
             copy("COPY v_computed TO 'v_computed' WITH FORMAT PARQUET");
             assertParquetFile("v_computed", "ts", """
                     sym\tv10\tts
@@ -449,7 +453,7 @@ public class CopyExportSourceTest extends AbstractCairoTest {
                     c\t30\t2024-01-02T00:00:00.000000Z
                     """);
 
-            assertExportMode("v_join", CURSOR_BASED);
+            assertExportMode("v_join", CURSOR_BASED, BATCH_COLUMNS);
             copy("COPY v_join TO 'v_join' WITH FORMAT PARQUET");
             assertParquetFile("v_join", null, """
                     sym\tv
@@ -591,8 +595,14 @@ public class CopyExportSourceTest extends AbstractCairoTest {
     }
 
     private static void assertExportMode(String query, ParquetExportMode expectedMode) throws Exception {
+        // Batch exports SQL queries without descending/computed BINARY via BATCH_COLUMNS.
+        assertExportMode(query, expectedMode, BATCH_COLUMNS);
+    }
+
+    private static void assertExportMode(String query, ParquetExportMode legacyMode, ParquetExportMode batchMode) throws Exception {
         try (RecordCursorFactory factory = select(query)) {
-            Assert.assertEquals(query, expectedMode, ParquetExportMode.determineExportMode(factory, false, sqlExecutionContext));
+            final ParquetExportMode expected = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH ? batchMode : legacyMode;
+            Assert.assertEquals(query, expected, ParquetExportMode.determineExportMode(factory, false, sqlExecutionContext));
         }
     }
 

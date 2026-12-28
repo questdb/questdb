@@ -185,6 +185,14 @@ fn write_roots(w: &mut Writer) {
         let root = w.call("CASE", ty, &[when, then, other]);
         w.root(root);
     }
+    // the part of a column that a prepared kernel takes, alone and among others
+    let root = first_word(w);
+    w.root(root);
+    let (when, then) = (w.column(1, T::BOOLEAN), first_word(w));
+    let text = w.column(3, T::VARCHAR);
+    let other = w.call("QUOTE_IDENT", T::VARCHAR, &[text]);
+    let root = w.call("CASE", T::VARCHAR, &[when, then, other]);
+    w.root(root);
     let text = w.column(4, T::STRING);
     let root = w.call("CAST", T::SYMBOL, &[text]);
     w.root(root);
@@ -248,14 +256,14 @@ fn the_pieces_of_a_batch_make_the_same_outputs() {
     let run = |share: usize, lifetime: Lifetime| {
         let mut input = Input::new(500);
         let columns = input.columns();
-        let mut s = state(&w, &tas);
-        s.set_bind(0, Some(b"a value of the execution")).unwrap();
+        let mut s = slotted(&w, &tas);
+        s.bind_value(0, Some(b"a value of the execution"));
         s.open().unwrap();
         let mut all = Vec::new();
         for _ in 0..2 {
             s.set_random(Rnd::new(42, -7));
             let mut values = Values::new(&tas.allocator());
-            let options = Options { share, lifetime };
+            let options = Options { share, lifetime, first: 0 };
             // SAFETY: the columns outlive the evaluation and its outputs.
             unsafe { s.evaluate_into(&mut values, &columns, ROWS, options) }.unwrap();
             // the dictionary of a computed SYMBOL is that of the state
@@ -269,8 +277,11 @@ fn the_pieces_of_a_batch_make_the_same_outputs() {
         }
         // SAFETY: the state lives.
         let random = unsafe { *s.random_ptr() };
-        drop(s);
+        // the slots last as long as the execution, and so do the outputs that point there
+        let SlottedState { state, values: slots, .. } = s;
+        drop(state);
         if lifetime == Lifetime::Values {
+            drop(slots);
             // the next batch takes the memory of this one
             input.longs.fill(-7);
             input.varchars.data.fill(b'#');
@@ -328,14 +339,19 @@ fn read_column(column: &Column) -> Vec<Bytes> {
     read(&s.outputs()[0], ROWS)
 }
 
-/// `LENGTH(RPAD(text, size))`, and with `is_text` the padded text itself.
-fn padded(size: i32, is_text: bool) -> Writer {
-    let mut w = Writer::default();
+/// `RPAD(text, size)`.
+fn pad(w: &mut Writer, size: i32) -> u16 {
     let text = w.column(3, SqlType::VARCHAR);
     let size = w.int(size);
     let declared = [SqlType::VARCHAR.code() as i64, SqlType::INT.code() as i64];
     let imms = [declared[0], declared[1], 1 << 30];
-    let padded = w.instr("RPAD", 0, SqlType::VARCHAR, &[text, size], &imms);
+    w.instr("RPAD", 0, SqlType::VARCHAR, &[text, size], &imms)
+}
+
+/// `LENGTH(RPAD(text, size))`, and with `is_text` the padded text itself.
+fn padded(size: i32, is_text: bool) -> Writer {
+    let mut w = Writer::default();
+    let padded = pad(&mut w, size);
     let root = if is_text {
         padded
     } else {
@@ -440,6 +456,39 @@ fn values_count_the_bytes_of_their_outputs() {
         .map(Vec::len)
         .sum();
     assert_eq!(count(Lifetime::Values, &texts), ROWS * 16 + size);
+    // and so do the parts of them that a prepared kernel takes
+    let words: usize = read_column(&input.varchars)
+        .iter()
+        .flatten()
+        .map(|text| first_word_of(text).len())
+        .sum();
+    assert_eq!(count(Lifetime::Batch, &first_word), ROWS * 16);
+    assert_eq!(count(Lifetime::Values, &first_word), ROWS * 16 + words);
+    // a text that a kernel writes takes its bytes once
+    let padded: usize = read_column(&input.varchars)
+        .iter()
+        .flatten()
+        .map(|text| 100 + text.len() - String::from_utf8_lossy(text).chars().count())
+        .sum();
+    let pad = |w: &mut Writer| pad(w, 100);
+    assert_eq!(count(Lifetime::Batch, &pad), ROWS * 16 + padded);
+    assert_eq!(count(Lifetime::Values, &pad), ROWS * 16 + padded);
+}
+
+/// The first word of the texts, or all of a text without a space, as a prepared kernel
+/// takes it.
+fn first_word(w: &mut Writer) -> u16 {
+    let text = w.column(3, SqlType::VARCHAR);
+    let pattern = w.constant(SqlType::STRING, &utf16("^([^ ]*) .*$"));
+    let group = w.constant(SqlType::STRING, &utf16("$1"));
+    let [varchar, string] = [SqlType::VARCHAR, SqlType::STRING].map(|ty| ty.code() as i64);
+    let imms = [varchar, string, string, 1 << 20, 0, 0, 0];
+    let args = [text, pattern, group];
+    w.instr("REGEXP_REPLACE", 0, SqlType::VARCHAR, &args, &imms)
+}
+
+fn first_word_of(text: &[u8]) -> &[u8] {
+    text.split(|&byte| byte == b' ').next().unwrap()
 }
 
 /// A value that every row of an execution shares evaluates once for the values
@@ -458,12 +507,12 @@ fn outputs_that_the_execution_shares_follow_their_execution() {
     let mut other = Writer::default();
     let minus = other.long(-5);
     other.root(minus);
-    let mut s = state(&w, &tas);
-    let mut others = state(&other, &tas);
+    let mut s = slotted(&w, &tas);
+    let mut others = slotted(&other, &tas);
     others.open().unwrap();
     let mut values = Values::new(&tas.allocator());
-    let set = |s: &mut State, bind: i64| {
-        s.set_bind(0, Some(&bind.to_le_bytes())).unwrap();
+    let set = |s: &mut SlottedState, bind: i64| {
+        s.bind_value(0, Some(&bind.to_le_bytes()));
         s.open().unwrap();
     };
     let check = |s: &mut State, values: &mut Values, bind: i64, rows: usize| {
@@ -530,16 +579,16 @@ fn a_value_the_execution_shares_evaluates_once() {
     let minus = other.long(-5);
     other.root(minus);
 
-    let mut states = [state(&w, &tas), state(&w, &tas), state(&other, &tas)];
+    let mut states = [slotted(&w, &tas), slotted(&w, &tas), slotted(&other, &tas)];
     let mut values = [Values::new(&tas.allocator()), Values::new(&tas.allocator())];
-    let set = |s: &mut State, bind: i64| {
-        s.set_bind(0, Some(&bind.to_le_bytes())).unwrap();
+    let set = |s: &mut SlottedState, bind: i64| {
+        s.bind_value(0, Some(&bind.to_le_bytes()));
         s.open().unwrap();
     };
     set(&mut states[0], 10);
     set(&mut states[1], 20);
     let check = |s: &mut State, values: &mut Values, bind: i64, share: usize| {
-        let options = Options { share, lifetime: Lifetime::Values };
+        let options = Options { share, lifetime: Lifetime::Values, first: 0 };
         // SAFETY: the columns outlive the evaluation.
         unsafe { s.evaluate_into(values, &columns, ROWS, options) }.unwrap();
         let cells = cells(&w, values.outputs());
@@ -576,7 +625,7 @@ fn a_value_the_execution_shares_evaluates_once() {
         let mut mark = |value: i64| std::mem::replace(sum, value);
         // the evaluations of the execution leave the value alone, and count it
         assert_eq!(mark(-1), 11);
-        let options = Options { share, lifetime: Lifetime::Values };
+        let options = Options { share, lifetime: Lifetime::Values, first: 0 };
         for _ in 0..3 {
             // SAFETY: the columns outlive the evaluation.
             unsafe { states[0].evaluate_into(a, &columns, ROWS, options) }.unwrap();
@@ -634,10 +683,10 @@ fn a_shared_value_that_fails_fails_every_batch() {
     let text = w.bind(0, SqlType::CHAR);
     let digit = w.call("CAST", SqlType::INT, &[text]);
     w.root(digit);
-    let mut s = state(&w, &tas);
+    let mut s = slotted(&w, &tas);
     let mut run = |unit: Option<u8>, rows: usize| {
         if let Some(unit) = unit {
-            s.set_bind(0, Some(&(unit as u16).to_le_bytes())).unwrap();
+            s.bind_value(0, Some(&(unit as u16).to_le_bytes()));
             s.open().unwrap();
         }
         // SAFETY: the program reads no column.
@@ -692,4 +741,115 @@ fn a_table_past_its_share_gives_up() {
             assert_eq!(text, Some(utf16(&format!("{:<10000}", texts[row]))));
         }
     }
+}
+
+/// An early failure in a piece leaves unwritten tail entries in variable-width outputs
+/// (`VARCHAR_SLICE`, `STRING`, `BINARY`, `ARRAY`) as valid NULLs with monotonic `aux` offsets.
+#[test]
+fn early_failure_pads_variable_width_tails_safely() {
+    use crate::kernel::expr::errors::{CellError, ErrorKind};
+    use crate::kernel::expr::input::layout;
+    let tas = TestAllocatorState::new();
+    let input = Input::new(400);
+    let mut w = Writer::default();
+    // 4 variable-width roots (QUOTE_IDENT gives the program computed variable-width scratch so
+    // `Pieces` evaluates piece-by-piece) plus a column carrying a batch-ending Server error at row 49.
+    let v1 = w.column(3, SqlType::VARCHAR);
+    let vc = w.call("QUOTE_IDENT", SqlType::VARCHAR, &[v1]);
+    let s1 = w.column(4, SqlType::STRING);
+    let sc = w.call("QUOTE_IDENT", SqlType::STRING, &[s1]);
+    let b1 = w.column(5, SqlType::BINARY);
+    let b2 = w.column(5, SqlType::BINARY);
+    let bc = w.call("COALESCE", SqlType::BINARY, &[b1, b2]);
+    let a1 = w.column(6, DOUBLE_ARRAY);
+    let a2 = w.column(6, DOUBLE_ARRAY);
+    let ac = w.call("COALESCE", DOUBLE_ARRAY, &[a1, a2]);
+    let failing = w.column(0, SqlType::LONG);
+    let one = w.long(1);
+    let sum = w.call("ADD_LONG", SqlType::LONG, &[failing, one]);
+    w.root(vc);
+    w.root(sc);
+    w.root(bc);
+    w.root(ac);
+    w.root(sum);
+
+    let mut st = state(&w, &tas);
+    let mut cols = input.columns();
+
+    // First run a full non-failing evaluation on `st` so `Values` holds real, non-zero tail
+    // entries (`aux` offsets and `VARCHAR_SLICE` pointers) for every row `0..ROWS`.
+    let options = Options { share: 2_000, ..Options::default() };
+    // SAFETY: `cols` outlives the evaluation.
+    let clean_done = unsafe { st.evaluate_own(&cols, ROWS, options) }.unwrap();
+    assert_eq!(clean_done, ROWS);
+    assert!(st.errors().is_empty());
+    let clean_v = read(&st.outputs()[0], ROWS);
+    assert!(clean_v[ROWS - 1].is_some());
+
+    // Now reuse the same `st` with a batch-ending Server error on row 49 so `OutputBuffer::pad_tail`
+    // must overwrite the stale non-zero tail entries from the previous batch.
+    let batch_err = [CellError {
+        row: 49,
+        kind: ErrorKind::Server as u16,
+        ..CellError::default()
+    }];
+    cols[0].errors = batch_err.as_ptr() as u64;
+    cols[0].error_count = batch_err.len() as u64;
+
+    // SAFETY: `cols` and `batch_err` outlive the evaluation.
+    let done = unsafe { st.evaluate_own(&cols, ROWS, options) }.unwrap();
+    assert_eq!(done, ROWS);
+    let failure = st.errors().first().expect("row 49 must raise Server error");
+    assert_eq!(failure.row, 49);
+    assert!(failure.ends_batch());
+
+    let outputs = st.outputs();
+    assert_eq!(outputs[0].layout, layout::VARCHAR_SLICE);
+    assert_eq!(outputs[1].layout, layout::STRING);
+    assert_eq!(outputs[2].layout, layout::BINARY);
+    assert_eq!(outputs[3].layout, layout::ARRAY);
+
+    // Every root has `ROWS` entries and every unwritten tail row reads safely as NULL.
+    let v_vals = read(&outputs[0], ROWS);
+    let s_vals = read(&outputs[1], ROWS);
+    let b_vals = read(&outputs[2], ROWS);
+    let a_vals = read_arrays(&outputs[3], ROWS, 1);
+    let first_null_tail = (50..ROWS)
+        .find(|&row| s_vals[row].is_none() && (row % 7) != 0)
+        .expect("piece evaluation must leave an unwritten tail padded to NULL");
+    assert!(first_null_tail < ROWS);
+    for row in first_null_tail..ROWS {
+        assert_eq!(v_vals[row], None, "VARCHAR_SLICE tail row {row}");
+        assert_eq!(s_vals[row], None, "STRING tail row {row}");
+        assert_eq!(b_vals[row], None, "BINARY tail row {row}");
+        assert_eq!(a_vals[row], None, "ARRAY tail row {row}");
+    }
+
+    // Verify `aux` offsets for STRING and BINARY are strictly monotonic and bounded by `data_size`.
+    for (name, desc, len_bytes) in [("STRING", &outputs[1], 4u64), ("BINARY", &outputs[2], 8u64)] {
+        // SAFETY: `desc.aux` holds `ROWS + 1` u64 offsets owned by `st`.
+        let aux = unsafe { std::slice::from_raw_parts(desc.aux as *const u64, ROWS + 1) };
+        assert_eq!(aux[ROWS], desc.data_size, "{name} trailing offset");
+        for row in 0..ROWS {
+            assert!(
+                aux[row] + len_bytes <= aux[row + 1],
+                "{name} non-monotonic aux at row {row}: {} -> {}",
+                aux[row],
+                aux[row + 1]
+            );
+        }
+    }
+
+    // Verify ARRAY tail entries stay within `data_size` with zero size.
+    let arr_desc = &outputs[3];
+    // SAFETY: `arr_desc.aux` holds `(ROWS + 1) * 2` u64 words owned by `st`.
+    let arr_aux = unsafe { std::slice::from_raw_parts(arr_desc.aux as *const u64, (ROWS + 1) * 2) };
+    assert!(arr_aux[ROWS * 2] <= arr_desc.data_size);
+    for row in first_null_tail..ROWS {
+        assert_eq!(arr_aux[row * 2], arr_desc.data_size, "ARRAY offset {row}");
+        assert_eq!(arr_aux[row * 2 + 1], 0, "ARRAY size/type {row}");
+    }
+
+    drop((st, cols, input));
+    assert_eq!(tas.rss_mem_used(), 0);
 }

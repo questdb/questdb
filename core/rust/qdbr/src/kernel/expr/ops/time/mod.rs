@@ -33,6 +33,7 @@
 //! Every submodule but [`calendar`] is a family of its own.
 
 pub(super) mod arith;
+pub(in crate::kernel) mod buckets;
 pub(super) mod formats;
 pub(super) mod intervals;
 pub(super) mod parts;
@@ -41,8 +42,8 @@ pub(super) mod ticks;
 pub(super) mod truncate;
 pub(super) mod zones;
 
-pub(super) mod calendar;
-pub(super) mod literal;
+pub(in crate::kernel) mod calendar;
+pub(in crate::kernel) mod literal;
 pub(in crate::kernel::expr) mod locale;
 mod number;
 mod parse;
@@ -55,10 +56,9 @@ mod zone;
 use crate::allocator::AcVec;
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::ops::convert_arg;
-use crate::kernel::expr::ops::kernels::splat;
 use crate::kernel::expr::ops::time::pattern::Precision;
 use crate::kernel::expr::program::{Context, RawInstr};
-use crate::kernel::expr::registry::{Args, Conversion, Mode, Op};
+use crate::kernel::expr::registry::{Args, Conversion, Mode};
 use crate::kernel::expr::types::{tag, SqlType};
 use crate::kernel::expr::view::{Utf16, Utf8, View};
 
@@ -109,8 +109,7 @@ const INTERVAL_NANO: i32 = 1 << 10;
 
 /// Whether argument `index` is a constant of the program.
 fn is_constant(raw: &RawInstr, cx: &Context, index: usize) -> KernelResult<bool> {
-    let arg = cx.arg(raw, index)?;
-    Ok(arg.is_leaf() && matches!(arg.op, Op::Constant { .. } | Op::Fixed { .. }))
+    Ok(cx.constant(raw, index)?.is_some())
 }
 
 /// Immediate `index` of an instruction, which holds the types its overload
@@ -124,22 +123,15 @@ fn imm(imms: &[i64], index: usize) -> KernelResult<i64> {
 /// The text of argument `index`, when it is a constant of the program that is
 /// not NULL. A CHAR is the text of its character.
 fn constant_text(raw: &RawInstr, cx: &Context, index: usize) -> KernelResult<Option<String>> {
-    let arg = cx.arg(raw, index)?;
-    Ok(match arg.op {
-        Op::Fixed { value } if arg.is_leaf() && arg.ty.is_text() => {
-            let word = |at: usize| u64::from_le_bytes(value.as_chunks().0[at]);
-            let [view, ..] = View::of_words(splat(word(0)), splat(word(1)));
-            // SAFETY: a constant points into the pool of the program, which
-            // outlives the resolution.
-            unsafe { text_of(view, arg.ty) }
-        }
-        Op::Constant { offset } if arg.ty == SqlType::CHAR => {
-            let unit = cx
-                .pool()
-                .get(offset as usize..)
-                .and_then(|at| at.first_chunk());
-            unit.and_then(|&unit| char_text(u16::from_le_bytes(unit)))
-        }
+    let Some(value) = cx.constant(raw, index)? else {
+        return Ok(None);
+    };
+    let ty = cx.arg_type(raw, index)?;
+    Ok(match ty.tag() {
+        // SAFETY: a constant points into the pool of the program, which
+        // outlives the resolution.
+        _ if ty.is_text() => unsafe { text_of(View::of_value_bytes(&value), ty) },
+        tag::CHAR => char_text(u16::from_le_bytes([value[0], value[1]])),
         _ => None,
     })
 }

@@ -34,8 +34,10 @@ use crate::allocator::AcVec;
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::ops::arith::v_double_equals;
 use crate::kernel::expr::ops::blocks::{equal, map};
-use crate::kernel::expr::ops::kernels::{kernel2, splat};
-use crate::kernel::expr::ops::text::kernels::compute;
+use crate::kernel::expr::ops::kernels::{kernel2, splat, ALL_LANES, LANES};
+use crate::kernel::expr::ops::text::kernels::{
+    addresses, heads, is_null, keys, lengths, map_views2,
+};
 use crate::kernel::expr::ops::text::text_arg;
 use crate::kernel::expr::ops::text::utf::equal_bytes;
 use crate::kernel::expr::ops::{convert_arg, Family};
@@ -44,19 +46,19 @@ use crate::kernel::expr::registry::{Args, Conversion, Cx, Kernel, KernelFn, Mode
 use crate::kernel::expr::rows::keep_present;
 use crate::kernel::expr::types::{null_bytes, nulls, tag, SqlType};
 use crate::kernel::expr::vector::Vector;
-use crate::kernel::expr::view::{Encoding, Utf16, Utf8, View, KEY_MASK};
-use std::simd::cmp::SimdPartialEq;
-use std::simd::Select;
+use crate::kernel::expr::view::{Encoding, Utf16, Utf8, View, NULL_HEAD};
+use std::simd::cmp::{SimdPartialEq, SimdPartialOrd};
+use std::simd::{Mask, Select};
 
 // NULLIF: NULL where the values are equal, else the first
 kernel2!(NULLIF_CHAR: u16, u16 => u16, |a, b| a.simd_eq(b).select(splat(0), a));
-kernel2!(NULLIF_INT: i32, i32 => i32, |a, b| a.simd_eq(b).select(splat(nulls::INT), a));
-kernel2!(NULLIF_IPV4: i32, i32 => i32, |a, b| a.simd_eq(b).select(splat(nulls::IPV4), a));
+kernel2!(narrow NULLIF_INT: i32, i32 => i32, |a, b| a.simd_eq(b).select(splat(nulls::INT), a));
+kernel2!(narrow NULLIF_IPV4: i32, i32 => i32, |a, b| a.simd_eq(b).select(splat(nulls::IPV4), a));
 kernel2!(NULLIF_LONG: i64, i64 => i64, |a, b| a.simd_eq(b).select(splat(nulls::LONG), a));
 kernel2!(NULLIF_DOUBLE: f64, f64 => f64, |a, b| v_double_equals(a, b)
     .select(splat(f64::from_bits(nulls::DOUBLE_BITS)), a));
 
-const NULLIF_LONG256: Kernel = Kernel::new("NULLIF_LONG256", nullif_long256, false);
+const NULLIF_LONG256: Kernel = Kernel::new(nullif_long256, false);
 
 fn nullif_long256(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
     map::<[u64; 4], [u64; 4], 2>(
@@ -98,9 +100,9 @@ fn case(
     if n < 2 {
         return Err(KernelError::invalid(format!("CASE of {n} arguments")));
     }
-    let Some(null) = null_bytes(raw.ty) else {
+    if null_bytes(raw.ty).is_none() {
         return Ok(None);
-    };
+    }
     for k in 0..n / 2 {
         convert_arg(
             raw,
@@ -130,7 +132,7 @@ fn case(
             conversions,
         )?;
     }
-    Ok(Some(Op::Case { has_else, null }))
+    Ok(Some(Op::Case { has_else }))
 }
 
 fn coalesce(
@@ -138,9 +140,9 @@ fn coalesce(
     cx: &Context,
     conversions: &mut AcVec<Option<Conversion>>,
 ) -> KernelResult<Option<Op>> {
-    let Some(null) = null_bytes(raw.ty) else {
+    if null_bytes(raw.ty).is_none() {
         return Ok(None);
-    };
+    }
     let n = raw.args.len();
     if n < 2 {
         return Err(KernelError::invalid(format!("COALESCE of {n} arguments")));
@@ -155,7 +157,7 @@ fn coalesce(
     Ok(Some(if is_first_only {
         Op::Forward
     } else {
-        Op::Coalesce { null }
+        Op::Coalesce
     }))
 }
 
@@ -186,7 +188,7 @@ fn nullif(
                 nullif_text::<Utf16>
             };
             return Ok(Some(Op::Guarded {
-                kernel: Kernel::new("NULLIF_TEXT", run, false),
+                kernel: Kernel::new(run, false),
                 // Java reads the second text where the first is not NULL
                 first: 0,
                 guard: keep_present::<{ SqlType::STRING.code() }>,
@@ -199,31 +201,41 @@ fn nullif(
     Ok(Some(Op::Kernel(kernel)))
 }
 
-/// NULLIF of two texts of one encoding.
+/// NULLIF of two texts of one encoding, 8 views at a time.
 fn nullif_text<E: Encoding>(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
     let (a, b) = (args.get(0)?, args.get(1)?);
-    let (texts, others) = (a.per_row::<View>(cx.rows)?, b.per_row::<View>(cx.rows)?);
-    compute(
+    map_views2(
         cx,
-        a.is_scalar() && b.is_scalar(),
+        a,
+        b,
         out,
         #[inline(always)]
-        |row, _| {
-            let text = texts.at(row);
-            if text.is_null() {
-                // the other is unread
-                return Ok(View::NULL);
+        |va, vb| {
+            let ha = heads(va);
+            let hb = heads(vb);
+            let a_null = is_null(ha);
+            let same_key = !a_null & keys(ha).simd_eq(keys(hb));
+            let short = lengths(ha).simd_le(splat(E::PREFIX_UNITS as u64));
+            let mut nullify = (same_key & short).to_bitmask() & ALL_LANES;
+            let mut open = (same_key & !short).to_bitmask() & ALL_LANES;
+            while open != 0 {
+                let lane = open.trailing_zeros() as usize % LANES;
+                open &= open - 1;
+                // SAFETY: `map_views2` visits selected rows; `!a_null` guarantees
+                // `Op::Guarded` evaluated `vb[lane]`, and `same_key` guarantees
+                // matching non-zero length and non-null `vb[lane]`.
+                let (ua, ub) = unsafe { (va[lane].units::<E>(), vb[lane].units::<E>()) };
+                if equal_bytes(E::bytes(ua), E::bytes(ub)) {
+                    nullify |= 1 << lane;
+                }
             }
-            let other = others.at(row);
-            if (text.head() ^ other.head()) & KEY_MASK != 0 {
-                return Ok(text);
+            if nullify == 0 {
+                return *va;
             }
-            // SAFETY: `compute` asks for selected rows, whose operands the
-            // program converted to the encoding.
-            let (units, others) = unsafe { (text.units::<E>(), other.units::<E>()) };
-            let is_equal =
-                units.len() <= E::PREFIX_UNITS || equal_bytes(E::bytes(units), E::bytes(others));
-            Ok(if is_equal { View::NULL } else { text })
+            let mask = Mask::<i64, LANES>::from_bitmask(nullify);
+            let new_heads = mask.select(splat(NULL_HEAD), ha);
+            let new_addrs = mask.select(splat(0), addresses(va));
+            View::of_words(new_heads, new_addrs)
         },
     )
 }

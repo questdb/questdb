@@ -1,18 +1,28 @@
 use crate::allocator::{AcVec, QdbAllocator};
-use crate::parquet_read::decode_progress::DecodeProgress;
+use crate::parquet_read::column_chunk::{ByteRange, FileExtents};
+use crate::parquet_read::decode_progress::{DecodeProgress, SharedPage};
+use crate::parquet_read::page_index::FilePageIndex;
 use qdb_core::col_type::ColumnType;
+use std::sync::Arc;
 
 pub(crate) mod array_levels;
+pub mod column_chunk;
 pub mod column_sink;
 pub mod decode;
 pub mod decode_column;
 pub mod decode_progress;
 pub mod decoders;
+pub mod dictionary_filter;
 #[cfg(feature = "jni-exports")]
 pub mod jni;
 pub mod meta;
 pub mod page;
+pub mod page_index;
 pub mod parquet_meta_decode;
+#[cfg(test)]
+mod plain_zero_copy_tests;
+#[cfg(test)]
+mod room_tests;
 pub mod row_groups;
 pub mod slicer;
 #[cfg(test)]
@@ -42,6 +52,26 @@ pub struct DecodeContext {
     /// values of the rows it keeps into the chunk's own data, so the chunk holds no page, see
     /// `ColumnChunkBuffers::copy_varchar_slices`. Its owner sets it for the duration of one call.
     pub copies_varchar_slices: bool,
+    /// The parts of the file that its owner reads into memory, for a file without a mapping,
+    /// whose `file_ptr` is null; null for a mapped file. The owner sets it for the calls on a
+    /// row group and keeps it meanwhile.
+    pub extents: *const FileExtents,
+    /// The ranges that the last call told the owner of `extents` to read.
+    pub missing: Vec<ByteRange>,
+    /// Optional lazily loaded per-file page index cache (`OffsetIndex` directory),
+    /// non-owning for the duration of a call. Null when absent or unused.
+    pub page_index: *const FilePageIndex,
+    /// Whether uncompressed fixed-width PLAIN pages may be borrowed zero-copy
+    /// directly from the backing mmap or explicit-read extents. Set ONLY by callers
+    /// that pin the backing storage with a `BufferOwner` for the lifetime of the
+    /// decoded `RowGroupBuffers`.
+    pub allow_borrowed_data: bool,
+    /// Per-slot bitset (little-endian `u64` words) indicating which slots in the
+    /// current decode call request `LAYOUT_DICT` code output for eligible
+    /// `RLE_DICTIONARY` `VARCHAR_SLICE` columns. Non-owning pointer valid only
+    /// for the duration of the decode call; cleared by the caller in `finally`.
+    pub dict_columns_ptr: *const u64,
+    pub dict_columns_words: usize,
 }
 
 impl DecodeContext {
@@ -56,7 +86,25 @@ impl DecodeContext {
             varchar_slice_dict_bufs_scratch: Vec::new(),
             progress: std::ptr::null_mut(),
             copies_varchar_slices: false,
+            extents: std::ptr::null(),
+            missing: Vec::new(),
+            page_index: std::ptr::null(),
+            allow_borrowed_data: false,
+            dict_columns_ptr: std::ptr::null(),
+            dict_columns_words: 0,
         }
+    }
+
+    #[inline]
+    pub(crate) fn wants_dict_codes(&self, slot: usize) -> bool {
+        let word_idx = slot >> 6;
+        if self.dict_columns_ptr.is_null() || word_idx >= self.dict_columns_words {
+            return false;
+        }
+        // SAFETY: caller ensures `dict_columns_ptr` points to `dict_columns_words`
+        // aligned, readable `u64` words for the duration of the decode call.
+        let word = unsafe { *self.dict_columns_ptr.add(word_idx) };
+        (word & (1u64 << (slot & 63))) != 0
     }
 }
 
@@ -295,6 +343,38 @@ pub struct ColumnChunkBuffers {
     /// into them -- so the partial sum is exact; a shrink (len below this index)
     /// falls back to a full recompute, and `reset` zeroes it. Not read from Java.
     page_buffers_counted: usize,
+
+    /// Whether `data_ptr`/`data_size` currently borrow a zero-copy fixed-width PLAIN
+    /// slice directly from the backing file mapping, explicit-read extents, or a decompressed
+    /// page in `RowGroupBuffers::window_pages` instead of pointing into `data_vec`. Not read
+    /// from Java.
+    pub(crate) borrowed_data: bool,
+
+    /// Whether the slice of `borrowed_data` lies in the backing file mapping or explicit-read
+    /// extents (requiring `mmap_referenced` pinning).
+    pub(crate) borrowed_file_data: bool,
+
+    /// Globally unique non-zero dictionary ID when this chunk emitted `LAYOUT_DICT`
+    /// (`i32` codes in `data_vec`, 16-byte `VarcharSlice` dict aux entries at `aux_ptr`/`aux_size`),
+    /// or `0` for all standard layouts. Read from Java via `chunkDictIdOffset`.
+    pub dict_id: u64,
+
+    /// Shared `LAYOUT_DICT` aux table (`[u64; 2]` entries) kept alive until `reset` / `Drop`.
+    /// Not read from Java.
+    pub(crate) dict_aux: Option<Arc<SharedPage>>,
+
+    /// Whether `dict_aux`'s capacity is owned exclusively by this chunk (non-windowed decode)
+    /// rather than shared inside `RowGroupBuffers::window_pages`. Not read from Java.
+    pub(crate) dict_aux_owned: bool,
+
+    /// Whether `dict_aux` entries point directly into an uncompressed dictionary page in the
+    /// backing mmap or explicit-read extents (requiring `mmap_referenced` pinning).
+    pub(crate) borrowed_dict_bytes: bool,
+
+    /// Whether non-`LAYOUT_DICT` `VarcharSlice` aux entries point directly into uncompressed
+    /// page or dictionary bytes in the backing mmap or explicit-read extents (requiring
+    /// `mmap_referenced` pinning).
+    pub(crate) borrowed_varchar_bytes: bool,
 }
 
 #[cfg(test)]

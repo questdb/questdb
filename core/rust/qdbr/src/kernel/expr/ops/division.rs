@@ -80,6 +80,14 @@ pub fn div_long(a: V<i64>, b: V<i64>, is_null: Mask<i64, LANES>, null: i64) -> V
     is_null.select(splat(null), quotient)
 }
 
+/// `a / 2^bits`, truncated, for up to 62 bits.
+#[inline(always)]
+pub fn div_power_of_two(a: V<i64>, bits: u32) -> V<i64> {
+    // a shift rounds down: a negative number adds the divisor less 1 first
+    let below = splat((1i64 << bits) - 1);
+    (a + ((a >> splat(63)) & below)) >> splat(bits as i64)
+}
+
 /// The remainder of [`div_long`], which has the sign of `a`.
 #[inline(always)]
 pub fn rem_long(a: V<i64>, b: V<i64>, is_null: Mask<i64, LANES>, null: i64) -> V<i64> {
@@ -128,12 +136,18 @@ pub fn is_small(x: V<i64>) -> Mask<i64, LANES> {
 /// The double of each value, of a magnitude of at most [`SMALL`].
 #[inline(always)]
 pub fn to_double(x: V<i64>) -> V<f64> {
+    if cfg!(target_arch = "aarch64") {
+        return x.cast();
+    }
     V::<f64>::from_bits((x + splat(SHIFT.to_bits() as i64)).cast()) - splat(SHIFT)
 }
 
 /// The long of each value, an integer of a magnitude of at most [`SMALL`].
 #[inline(always)]
 pub fn to_long(x: V<f64>) -> V<i64> {
+    if cfg!(target_arch = "aarch64") {
+        return x.cast();
+    }
     (x + splat(SHIFT)).to_bits().cast::<i64>() - splat(SHIFT.to_bits() as i64)
 }
 
@@ -195,6 +209,14 @@ impl Divisor {
         if self.value == 1 {
             return dividend;
         }
+        if cfg!(target_arch = "aarch64") {
+            // as in `floor_mod`
+            return per_lane1(dividend, |dividend| {
+                let sign = dividend >> 63;
+                let quotient = high_product(dividend.unsigned_abs(), self.multiplier) >> self.shift;
+                (quotient as i64 ^ sign) - sign
+            });
+        }
         let sign = dividend >> splat(63);
         // 2^63 for the smallest LONG, whose quotient is exact as well when
         // the divisor is even: its remainder is even, so not the largest
@@ -206,17 +228,24 @@ impl Divisor {
     /// The remainder of [`Self::div`] in each lane, as Java's `%`.
     #[inline(always)]
     pub fn rem(self, dividend: V<i64>) -> V<i64> {
-        if cfg!(target_arch = "aarch64") && self.value != 1 {
+        if cfg!(target_arch = "aarch64") {
             // as in `floor_mod`
-            return per_lane1(dividend, |dividend| {
-                let sign = dividend >> 63;
-                let magnitude = dividend.unsigned_abs();
-                let quotient = high_product(magnitude, self.multiplier) >> self.shift;
-                let remainder = magnitude - quotient * self.value as u64;
-                (remainder as i64 ^ sign) - sign
-            });
+            return per_lane1(dividend, |dividend| self.rem_one(dividend));
         }
         dividend - self.div(dividend) * splat(self.value)
+    }
+
+    /// Java's `%` of one number.
+    #[inline(always)]
+    pub fn rem_one(self, dividend: i64) -> i64 {
+        if self.value == 1 {
+            return 0;
+        }
+        let sign = dividend >> 63;
+        let magnitude = dividend.unsigned_abs();
+        let quotient = high_product(magnitude, self.multiplier) >> self.shift;
+        let remainder = magnitude - quotient * self.value as u64;
+        (remainder as i64 ^ sign) - sign
     }
 
     /// `Math.floorMod` of each lane, from 0 to the divisor less 1.
@@ -546,6 +575,11 @@ mod tests {
                 let expected = lanes.map(|lane| lane % value);
                 assert_eq!(
                     divisor.rem(dividend).to_array(),
+                    expected,
+                    "{lanes:?} % {value}"
+                );
+                assert_eq!(
+                    lanes.map(|lane| divisor.rem_one(lane)),
                     expected,
                     "{lanes:?} % {value}"
                 );

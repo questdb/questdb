@@ -28,6 +28,7 @@ import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.groupby.CountRecordCursorFactory;
@@ -128,7 +129,10 @@ public class CountAggregateTest extends AbstractCairoTest {
             assertAggregate("SELECT count() FROM lp_count WHERE id>1 AND ts>='2020-01-02'", "count\n2\n", 0);
             try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
                 try (RecordCursorFactory factory = compiler.compile("SELECT count() FROM lp_count", sqlExecutionContext).getRecordCursorFactory()) {
-                    Assert.assertEquals(CountRecordCursorFactory.class, factory.getBaseFactory().getClass());
+                    // CountRecordCursorFactory is a LEGACY-only factory; BATCH compiles to a BatchRecordCursorFactory.
+                    if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                        Assert.assertEquals(CountRecordCursorFactory.class, factory.getBaseFactory().getClass());
+                    }
                     Assert.assertEquals(ColumnType.LONG, factory.getMetadata().getColumnType(0));
                     Assert.assertEquals(-1, factory.getMetadata().getTimestampIndex());
                     Assert.assertFalse(factory.recordCursorSupportsRandomAccess());

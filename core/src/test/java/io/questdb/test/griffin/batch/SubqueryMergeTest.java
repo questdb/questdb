@@ -1,0 +1,242 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+
+package io.questdb.test.griffin.batch;
+
+import io.questdb.Metrics;
+import io.questdb.cairo.CursorPrinter;
+import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
+import io.questdb.griffin.SqlCompiler;
+import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
+import io.questdb.mp.WorkerPoolMode;
+import io.questdb.std.str.StringSink;
+import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.griffin.CustomisableRunnable;
+import io.questdb.test.mp.TestWorkerPool;
+import io.questdb.test.tools.TestUtils;
+import org.junit.Assert;
+import org.junit.Test;
+
+/**
+ * The batch engine reads equal sub-queries of a query level once for each execution, wherever the statement states them
+ * and whichever stages read them. The LEGACY engine, which runs each of them, is the reference of the rows. Each
+ * sub-query of the tests reads one row of a table by {@code test_latched_counter()}, which counts the reads.
+ */
+public class SubqueryMergeTest extends AbstractCairoTest {
+    private static final String LIMIT = "(SELECT y * 10 m FROM d WHERE y = 5 AND test_latched_counter())";
+    // the sub-query of LIMIT with another name of its column and other places
+    private static final String SAME_LIMIT = "(SELECT  y * 10 FROM d WHERE 5 = y  AND test_latched_counter())";
+    private static final String TEXTS = "(SELECT ('k' || y)::SYMBOL FROM d WHERE y < 3 AND test_latched_counter())";
+
+    @Test
+    public void testDifferentSubqueriesStayApart() throws Exception {
+        run((engine, compiler, context) -> {
+            // another constant, another column, another type, another table and another order of the operands
+            assertReads(compiler, context, "SELECT count() FROM t WHERE x < " + LIMIT + " AND x > (SELECT y * 10 FROM d WHERE y = 1 AND test_latched_counter())", 2);
+            assertReads(compiler, context, "SELECT count() FROM t WHERE x < " + LIMIT + " AND x > (SELECT z FROM d WHERE y = 5 AND test_latched_counter())", 2);
+            assertReads(compiler, context, "SELECT count() FROM t WHERE x < " + LIMIT + " AND x > (SELECT (y * 10)::INT FROM d WHERE y = 5 AND test_latched_counter())", 2);
+            assertReads(compiler, context, "SELECT count() FROM t WHERE x < " + LIMIT + " AND x > (SELECT y * 10 FROM e WHERE y = 5 AND test_latched_counter())", 2);
+            assertReads(compiler, context, "SELECT count() FROM t WHERE x < " + LIMIT + " AND x > (SELECT y - z FROM d WHERE y = 5 AND test_latched_counter())"
+                    + " AND x > (SELECT z - y FROM d WHERE y = 5 AND test_latched_counter())", 3);
+        });
+    }
+
+    @Test
+    public void testEqualSubqueriesAreReadOnce() throws Exception {
+        run((engine, compiler, context) -> {
+            final String[] queries = {
+                    // the conjuncts of one filter, by any comparison
+                    "SELECT count() FROM t WHERE x <= " + LIMIT + " AND x >= " + SAME_LIMIT,
+                    "SELECT count() FROM t WHERE x = " + LIMIT + " OR x > " + SAME_LIMIT + " OR " + LIMIT + " < x",
+                    "DECLARE @m := " + LIMIT + " SELECT count() FROM t WHERE x <= @m AND x >= @m",
+                    "WITH l AS " + LIMIT + " SELECT count() FROM t WHERE x <= (SELECT m FROM l) AND x >= (SELECT * FROM l)",
+                    // a filter and the projection above it, a sort key and an aggregate
+                    "SELECT x, x = " + SAME_LIMIT + " b FROM t WHERE x > " + LIMIT + " ORDER BY x",
+                    "SELECT x FROM t WHERE x > " + LIMIT + " ORDER BY x < " + SAME_LIMIT + ", x LIMIT 3",
+                    "SELECT k, sum(CASE WHEN x < " + LIMIT + " THEN x END) a, count(CASE WHEN x >= " + SAME_LIMIT + " THEN x END) b "
+                            + "FROM t WHERE x <> " + LIMIT + " GROUP BY k ORDER BY k",
+                    // both sides of a join, its condition and the filter above it
+                    "SELECT count(), sum(a.x) FROM (SELECT * FROM t WHERE x < " + LIMIT + ") a JOIN (SELECT * FROM u WHERE x < " + SAME_LIMIT + ") b ON a.x = b.x",
+                    "SELECT count(), sum(b.x) FROM (SELECT * FROM t WHERE x > " + LIMIT + ") a LEFT JOIN u b ON a.x = b.x WHERE b.x IS NULL OR b.x > " + SAME_LIMIT,
+                    // the branches of a set operation
+                    "SELECT x FROM (SELECT x FROM t WHERE x = " + LIMIT + " UNION ALL SELECT x FROM u WHERE x = " + SAME_LIMIT + ") ORDER BY x",
+                    // the argument of a window function
+                    "SELECT x, sum(CASE WHEN x < " + LIMIT + " THEN x ELSE 0 END) OVER (PARTITION BY k ORDER BY x) s FROM t WHERE x < " + SAME_LIMIT + " ORDER BY x",
+            };
+            for (String sql : queries) {
+                assertReads(compiler, context, sql, 1);
+            }
+            // two rows of a list, which one read returns
+            assertReads(compiler, context, "SELECT count() FROM t WHERE k IN " + TEXTS + " AND (x < 50 OR k IN " + TEXTS + ")", 2);
+            assertReads(compiler, context, "SELECT count() FROM (SELECT * FROM t WHERE k IN " + TEXTS + ") a JOIN (SELECT * FROM u WHERE k IN " + TEXTS + ") b ON a.x = b.x", 2);
+        });
+    }
+
+    @Test
+    public void testEveryOperatorIsCompared() throws Exception {
+        run((engine, compiler, context) -> {
+            engine.execute("CREATE TABLE r AS (SELECT x, x % 3 i, ('k' || (x % 5))::SYMBOL k, (x * 600_000_000)::TIMESTAMP ts FROM long_sequence(50)) TIMESTAMP(ts) PARTITION BY DAY", context);
+            final String row = " FROM r WHERE x = 5 AND test_latched_counter() ";
+            // the sub-queries of a group differ in one part of their operator
+            final String[][] groups = {
+                    {
+                            "SELECT x" + row + "ORDER BY i LIMIT 1", "SELECT x" + row + "ORDER BY i DESC LIMIT 1", "SELECT x" + row + "ORDER BY i, ts LIMIT 1",
+                            "SELECT x" + row + "ORDER BY i NULLS LAST LIMIT 1", "SELECT x" + row + "ORDER BY k LIMIT 1", "SELECT x" + row + "ORDER BY i LIMIT 2",
+                            "SELECT x" + row + "ORDER BY i LIMIT -1", "SELECT x" + row + "ORDER BY i LIMIT 0, 1"
+                    },
+                    {
+                            "SELECT x" + row + "LATEST ON ts PARTITION BY k", "SELECT x" + row + "LATEST ON ts PARTITION BY i", "SELECT x" + row + "LATEST ON ts PARTITION BY k, i"
+                    },
+                    {
+                            "SELECT sum(x) OVER (PARTITION BY k ORDER BY i)" + row, "SELECT sum(x) OVER (PARTITION BY k ORDER BY i DESC)" + row,
+                            "SELECT sum(x) OVER (PARTITION BY k ORDER BY i ROWS 1 PRECEDING)" + row, "SELECT sum(x) OVER (PARTITION BY k ORDER BY i ROWS 2 PRECEDING)" + row,
+                            "SELECT sum(x) OVER (PARTITION BY k ORDER BY ts)" + row, "SELECT sum(x) OVER (PARTITION BY i ORDER BY i)" + row,
+                            "SELECT sum(x) OVER (ORDER BY i)" + row, "SELECT sum(i) OVER (PARTITION BY k ORDER BY i)" + row, "SELECT max(x) OVER (PARTITION BY k ORDER BY i)" + row
+                    },
+                    {
+                            "SELECT sum(x)" + row + "SAMPLE BY 1h", "SELECT sum(x)" + row + "SAMPLE BY 2h", "SELECT sum(x)" + row + "SAMPLE BY 1h ALIGN TO FIRST OBSERVATION",
+                            "SELECT sum(x)" + row + "SAMPLE BY 2h ALIGN TO FIRST OBSERVATION", "SELECT sum(x)" + row + "SAMPLE BY 1h ALIGN TO CALENDAR WITH OFFSET '00:30'",
+                            "SELECT sum(i)" + row + "SAMPLE BY 1h", "SELECT sum(x)" + row + "SAMPLE BY 1h FILL(LINEAR)", "SELECT sum(x)" + row + "SAMPLE BY 2h FILL(LINEAR)"
+                    },
+                    {
+                            "SELECT x" + row + "AND x > (SELECT y FROM d WHERE y = 2)", "SELECT x" + row + "AND x > (SELECT y FROM d WHERE y = 3)",
+                            "SELECT x" + row + "AND x > (SELECT y FROM d WHERE y = 2 ORDER BY z LIMIT 1)", "SELECT x" + row + "AND x > (SELECT y FROM e WHERE y = 2)"
+                    },
+            };
+            for (String[] group : groups) {
+                for (int i = 0; i < group.length; i++) {
+                    for (int j = 0; j <= i; j++) {
+                        assertReads(compiler, context, "SELECT count() FROM t WHERE x < (" + group[i] + ") OR x > (" + group[j] + ")", i == j ? 1 : 2);
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testScansAndGridsReadTheSameValue() throws Exception {
+        run((engine, compiler, context) -> {
+            engine.execute("CREATE TABLE r AS (SELECT x, (x * 600_000_000)::TIMESTAMP ts FROM long_sequence(500)) TIMESTAMP(ts) PARTITION BY DAY", context);
+            final String lo = "(SELECT (y * 6_000_000_000)::TIMESTAMP FROM d WHERE y = 5 AND test_latched_counter())";
+            final String hi = "(SELECT (y * 6_000_000_000)::TIMESTAMP + 3_600_000_000L FROM d WHERE y = 9 AND test_latched_counter())";
+            // the intervals of a scan, the filter that stays above it, and the scan of another table
+            assertReads(compiler, context, "SELECT count(), min(ts) FROM r WHERE ts >= " + lo, 1);
+            assertReads(compiler, context, "SELECT count(), min(ts) FROM r WHERE ts >= " + lo + " AND ts <= " + hi, 2);
+            assertReads(compiler, context, "SELECT count(), min(ts) FROM r WHERE ts >= " + lo + " AND (x % 2 = 0 OR ts > " + lo + ")", 1);
+            assertReads(compiler, context, "SELECT count() FROM (SELECT * FROM r WHERE ts > " + lo + ") a JOIN (SELECT * FROM r WHERE ts > " + lo + ") b ON a.x = b.x + 1", 1);
+            // the grid of a SAMPLE BY and of its FILL
+            assertReads(compiler, context, "SELECT ts, count() FROM r SAMPLE BY 1h FROM " + lo + " TO " + hi, 2);
+            assertReads(compiler, context, "SELECT ts, count() FROM r SAMPLE BY 1h FROM " + lo + " TO " + hi + " FILL(NULL)", 2);
+            assertReads(compiler, context, "SELECT ts, count() FROM r WHERE ts >= " + lo + " AND ts < " + hi + " SAMPLE BY 1h FROM " + lo + " TO " + hi + " FILL(0)", 2);
+        });
+    }
+
+    @Test
+    public void testObservedSubqueriesStayApart() throws Exception {
+        run((engine, compiler, context) -> {
+            final String sql = "SELECT count() FROM t WHERE x <= " + LIMIT + " AND x >= " + SAME_LIMIT;
+            final QueryEngine previousEngine = context.getQueryEngine();
+            context.setQueryEngine(QueryEngine.BATCH);
+            // default callback has canReadAhead() == false, so test_latched_counter() is observed
+            TestLatchedCounterFunctionFactory.reset(null);
+            try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
+                TestLatchedCounterFunctionFactory.reset(null);
+                try (RecordCursor cursor = factory.getCursor(context)) {
+                    Assert.assertTrue(cursor.hasNext());
+                    Assert.assertEquals(2, TestLatchedCounterFunctionFactory.getCount());
+                }
+            } finally {
+                TestLatchedCounterFunctionFactory.reset(null);
+                context.setQueryEngine(previousEngine);
+            }
+        });
+    }
+
+    @Test
+    public void testSubqueriesThatDrawStayApart() throws Exception {
+        run((engine, compiler, context) -> {
+            final String draw = "(SELECT rnd_long(1, 1_000_000, 0) FROM d WHERE y = 5 AND test_latched_counter())";
+            final String sql = "SELECT count() FROM t WHERE x > " + draw + " OR x < " + draw;
+            final QueryEngine previousEngine = context.getQueryEngine();
+            context.setQueryEngine(QueryEngine.BATCH);
+            TestLatchedCounterFunctionFactory.reset(TestLatchedCounterFunctionFactory.Callback.READ_AHEAD);
+            try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
+                TestLatchedCounterFunctionFactory.reset(TestLatchedCounterFunctionFactory.Callback.READ_AHEAD);
+                try (RecordCursor cursor = factory.getCursor(context)) {
+                    Assert.assertTrue(cursor.hasNext());
+                    Assert.assertEquals(2, TestLatchedCounterFunctionFactory.getCount());
+                }
+            } finally {
+                TestLatchedCounterFunctionFactory.reset(null);
+                context.setQueryEngine(previousEngine);
+            }
+        });
+    }
+
+    /**
+     * Asserts that each execution on BATCH reads {@code reads} rows by {@code test_latched_counter()} and returns the
+     * rows of LEGACY.
+     */
+    private static void assertReads(SqlCompiler compiler, SqlExecutionContext context, String sql, int reads) throws Exception {
+        final StringSink expected = new StringSink();
+        withQueryEngine(QueryEngine.LEGACY, context, () -> TestUtils.printSql(compiler, context, sql, expected));
+        final StringSink actual = new StringSink();
+        final QueryEngine previousEngine = context.getQueryEngine();
+        context.setQueryEngine(QueryEngine.BATCH);
+        TestLatchedCounterFunctionFactory.reset(TestLatchedCounterFunctionFactory.Callback.READ_AHEAD);
+        try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
+            for (int round = 0; round < 3; round++) {
+                TestLatchedCounterFunctionFactory.reset(TestLatchedCounterFunctionFactory.Callback.READ_AHEAD);
+                try (RecordCursor cursor = factory.getCursor(context)) {
+                    for (int pass = 0; pass < 2; pass++) {
+                        actual.clear();
+                        CursorPrinter.println(cursor, factory.getMetadata(), actual);
+                        TestUtils.assertEquals(sql, expected, actual);
+                        Assert.assertEquals(sql + ": round " + round + ", pass " + pass, reads, TestLatchedCounterFunctionFactory.getCount());
+                        TestLatchedCounterFunctionFactory.reset(TestLatchedCounterFunctionFactory.Callback.READ_AHEAD);
+                        cursor.toTop();
+                    }
+                }
+            }
+        } finally {
+            TestLatchedCounterFunctionFactory.reset(null);
+            context.setQueryEngine(previousEngine);
+        }
+    }
+
+    private static void run(CustomisableRunnable runnable) throws Exception {
+        assertMemoryLeak(() -> TestUtils.execute(new TestWorkerPool("subqueries", 4, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST), (engine, compiler, context) -> {
+            // the drivers of a few rows show what those of many do
+            engine.getBatchTestHooks().setSmallDataShared(true);
+            engine.execute("CREATE TABLE t AS (SELECT x, ('k' || (x % 5))::SYMBOL k, x::DOUBLE v FROM long_sequence(100))", context);
+            engine.execute("CREATE TABLE u AS (SELECT x, ('k' || (x % 5))::SYMBOL k FROM long_sequence(80))", context);
+            engine.execute("CREATE TABLE d AS (SELECT x y, x * 2 z FROM long_sequence(9))", context);
+            engine.execute("CREATE TABLE e AS (SELECT x y, x * 2 z FROM long_sequence(9))", context);
+            runnable.run(engine, compiler, context);
+        }, configuration, LOG));
+    }
+}

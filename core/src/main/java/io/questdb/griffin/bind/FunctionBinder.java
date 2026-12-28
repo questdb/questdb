@@ -153,6 +153,8 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
     // the frame of each root binding now, innermost last, and frames the binder reuses beyond them
     private final ObjList<ExpressionFrame> frames = new ObjList<>();
     private final RetainedCapacity framesRetainedCapacity = new RetainedCapacity(4);
+    // positional bind indices first encountered as UNDEFINED during the current compilation
+    private final IntHashSet inferredBindIndices = new IntHashSet();
     private final IntList positionStack;
     private final FunctionResolver.Resolution resolution = new FunctionResolver.Resolution();
     private final FunctionResolver resolver;
@@ -508,6 +510,7 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
     @Override
     public void clear() {
         resetScratch();
+        inferredBindIndices.clear();
         temporalLiteralBinder.clear();
         final int retainedFrames = framesRetainedCapacity.endUse(peakFrameCount);
         if (frames.size() > retainedFrames) {
@@ -665,7 +668,7 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
                 overload, position, overload.getName(), call.getArguments(), call.getArgumentPositions(), ctx.emptySchema, executionContext
         )) {
             if (folded instanceof ConstantFunction && canMaterializeConstant(folded)) {
-                return constant(folded, position);
+                return constant(folded, position).withAdministrativeFact(RequirementFact.firstAdministrative(call));
             }
             final int flags = FunctionFlags.of(folded);
             return flags == call.getFunctionFlags() ? call : ctx.planNodes.functions.next().ofWithFlags(call, flags);
@@ -886,7 +889,7 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
                 | (factory.isRandom() ? BoundExpression.RANDOM : 0)
                 | (isStable ? BoundExpression.STABLE_WITHIN_EXECUTION : 0)
                 | (factory.supportsRandomAccess() ? 0 : BoundExpression.NO_RANDOM_ACCESS)
-                | (factory.supportsParallelism() ? 0 : BoundExpression.NO_PARALLELISM);
+                | (factory.supportsParallelism() ? 0 : BoundExpression.NO_PARALLELISM | BoundExpression.SERIAL);
     }
 
     /**
@@ -924,6 +927,7 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
         boolean isStable = factory.isStableWithinExecution();
         boolean supportsRandomAccess = factory.supportsRandomAccess();
         boolean supportsParallelism = factory.supportsParallelism() && !ColumnType.isSymbol(resultType);
+        int serialFlag = factory.supportsParallelism() ? 0 : BoundExpression.SERIAL;
         if (!factory.isArgumentIgnoring()) {
             for (int i = 0, n = arguments.size(); i < n; i++) {
                 if (discarded != null && discarded.get(i)) {
@@ -935,6 +939,7 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
                 isStable &= (argFlags & BoundExpression.STABLE_WITHIN_EXECUTION) != 0;
                 supportsRandomAccess &= (argFlags & BoundExpression.NO_RANDOM_ACCESS) == 0;
                 supportsParallelism &= (argFlags & BoundExpression.NO_PARALLELISM) == 0;
+                serialFlag |= argFlags & BoundExpression.SERIAL;
             }
         }
         return constnessFlags
@@ -942,7 +947,8 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
                 | (isRandom ? BoundExpression.RANDOM : 0)
                 | (isStable ? BoundExpression.STABLE_WITHIN_EXECUTION : 0)
                 | (supportsRandomAccess ? 0 : BoundExpression.NO_RANDOM_ACCESS)
-                | (supportsParallelism ? 0 : BoundExpression.NO_PARALLELISM);
+                | (supportsParallelism ? 0 : BoundExpression.NO_PARALLELISM)
+                | serialFlag;
     }
 
     private static boolean isArrayElemAggregateFactory(FunctionFactory factory) {
@@ -976,7 +982,7 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
                 | (factory.isRandom() ? BoundExpression.RANDOM : 0)
                 | (isStable ? BoundExpression.STABLE_WITHIN_EXECUTION : 0)
                 | (factory.supportsRandomAccess() ? 0 : BoundExpression.NO_RANDOM_ACCESS)
-                | (factory.supportsParallelism() ? 0 : BoundExpression.NO_PARALLELISM);
+                | (factory.supportsParallelism() && (winFlags & BoundExpression.NO_PARALLELISM) == 0 ? 0 : BoundExpression.NO_PARALLELISM | BoundExpression.SERIAL);
     }
 
     private static int findQualifiedColumn(CharSequence name, int dot, OutputSchema input, CharSequence inputAlias) {
@@ -1325,7 +1331,12 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
         boolean isStable = factory.isStableWithinExecution();
         boolean supportsRandomAccess = factory.supportsRandomAccess();
         final boolean ignoresArgParallelism = factory.ignoresArgParallelism();
+        // the predicate of a FILTER, which runs whatever the aggregate does with its own arguments
+        final int predicateIndex = factory instanceof FilteredAggregateFactory ? arguments.size() - 1 : -1;
         boolean hasArgNoParallelism = false;
+        if ((flags & BoundExpression.NO_PARALLELISM) != 0) {
+            flags |= BoundExpression.SERIAL;
+        }
         for (int i = 0, n = arguments.size(); i < n; i++) {
             final int argFlags = arguments.getQuick(i).getFunctionFlags();
             isAllConstant &= (argFlags & BoundExpression.CONSTANT) != 0;
@@ -1334,8 +1345,9 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
             isRandom |= (argFlags & BoundExpression.RANDOM) != 0;
             isStable &= (argFlags & BoundExpression.STABLE_WITHIN_EXECUTION) != 0;
             supportsRandomAccess &= (argFlags & BoundExpression.NO_RANDOM_ACCESS) == 0;
-            if (!ignoresArgParallelism) {
+            if (!ignoresArgParallelism || i == predicateIndex) {
                 hasArgNoParallelism |= (argFlags & BoundExpression.NO_PARALLELISM) != 0;
+                flags |= argFlags & BoundExpression.SERIAL;
             }
         }
         if (!factory.isGroupingSetIndicator()) {
@@ -1708,12 +1720,13 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
                 throw SqlException.$(0, "bind variable service is not provided");
             }
             final Function existing = service.getFunction(index);
-            if (existing == null) {
+            if (existing == null || existing.isUndefined()) {
                 dataType = ColumnType.UNDEFINED;
                 isPredefined = false;
+                inferredBindIndices.add(index);
             } else {
                 dataType = existing.getType();
-                isPredefined = true;
+                isPredefined = !inferredBindIndices.contains(index);
             }
         }
         final BindVariableExpression parameter = ctx.planNodes.parameters.next().of(
@@ -2152,8 +2165,18 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
             case OuterColumnExpression outer -> ctx.planNodes.outerColumns.next().of(
                     outer.getColumnId(), outer.getDataType(), position, outer.isSymbolTableStatic()
             );
-            case BindVariableExpression parameter ->
-                    ctx.planNodes.parameters.next().of(parameter.getName(), parameter.getDataType(), parameter.getFunctionFlags(), position, false);
+            case BindVariableExpression parameter -> {
+                final BindVariableExpression copy = ctx.planNodes.parameters.next().of(
+                        parameter.getName(), parameter.getDataType(), parameter.getFunctionFlags(), position, false
+                );
+                if (parameter.isPredefined()) {
+                    copy.markPredefined();
+                }
+                if (parameter.isDynamicType()) {
+                    copy.markDynamicType();
+                }
+                yield copy;
+            }
             case FunctionExpression call -> ctx.planNodes.functions.next().of(call, position);
             // a scalar sub-query reports its row-count errors at its own position
             case CursorExpression cursor -> ctx.planNodes.cursors.next().of(cursor);

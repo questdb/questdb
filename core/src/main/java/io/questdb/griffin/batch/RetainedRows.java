@@ -24,6 +24,8 @@
 
 package io.questdb.griffin.batch;
 
+import io.questdb.griffin.batch.scan.RowFetch;
+import io.questdb.griffin.batch.scan.TableScan;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.QuietCloseable;
@@ -31,11 +33,11 @@ import io.questdb.std.Rows;
 import org.jetbrains.annotations.Nullable;
 
 /**
- * The rows of a scan that one consumer keeps by locator, see {@link RowRetention#retainRows}, and whose columns it
- * publishes later through a {@link RowFetch}. A locator is the {@link Rows} row id of the frame or partition of the
- * row, counted from zero in the scan's own numbering, and of its row there, see {@link #locator(long)}; while a
- * consumer retains its rows, the scan gives each row it serves the row id of the same frame or partition counted
- * from one, see {@link BatchView#getRowId}.
+ * The rows of a scan, or groups, see {@code RetainedGroups}, that one consumer keeps by locator, see
+ * {@link RowRetention#retainRows}, and whose columns it publishes later through a {@link RowFetch}. A locator is the {@link Rows} row id of the frame or partition of the
+ * row, counted from zero in the scan's own numbering, and of its row there; while a consumer retains its rows, the scan
+ * gives each row it serves the row id of the same frame or partition counted from one, see {@link BatchView#getRowId} and
+ * {@link #LOCATOR_OFFSET}.
  * <p>
  * A consumer keeps the locator of a row and, where {@link #isLocated} is false for a column, a copy of its value. The
  * rows stay readable through the execution: the scan keeps the snapshot of its table until it is released, after its
@@ -43,25 +45,22 @@ import org.jetbrains.annotations.Nullable;
  * <p>
  * Lifetime: the scan builds the rows, owns them and frees them as it closes. Each execution of the consumer opens
  * them once the scan is open, see {@link #open}, and releases them, see {@link #release}; the scan releases them too
- * as its execution ends, so a release may come twice. The consumer takes its fetches once, see {@link #newFetch()},
- * and reuses them across executions.
+ * as its execution ends, so a release may come twice. The consumer takes a fetch for each thread that publishes as the
+ * first execution needs it, see {@link #newFetch(boolean, ExecutionMemory)}, and reuses it across executions.
  */
-interface RetainedRows extends QuietCloseable {
+public interface RetainedRows extends QuietCloseable {
+    /**
+     * What the locator of a row is above its scan row id, which counts the frames or partitions from one, see
+     * {@link TableScan.RowIds#FRAME}.
+     */
+    long LOCATOR_OFFSET = -Rows.toRowID(1, 0);
 
     /**
-     * The locator of row {@code row} of {@code batch}, a row the scan published, from the row id the scan gave it.
+     * What the locator of each row of {@code batch}, whose rows the scan published, is above the value of the row in the
+     * column of the ids, see {@link BatchView#getRowIds}, or above its physical row there when the column has no values.
      */
-    static long locator(BatchView batch, int row) {
-        assert batch.deferredProjection == null;
-        return locator(batch.getRowId(row));
-    }
-
-    /**
-     * The locator of the row whose scan row id is {@code rowId}: a scan counts its frames or partitions from one in the
-     * row ids it gives its rows, see {@link TableScan.RowIds#FRAME}.
-     */
-    static long locator(long rowId) {
-        return Rows.toRowID(Rows.toPartitionIndex(rowId) - 1, Rows.toLocalRowID(rowId));
+    static long locatorOffset(BatchView batch) {
+        return LOCATOR_OFFSET + (batch.getRowIds().getDataAddress() == 0 ? batch.getRowIdBase() : 0);
     }
 
     /**
@@ -83,8 +82,9 @@ interface RetainedRows extends QuietCloseable {
      * Whether a publish by locator reads published column {@code column} at no more cost than a copy of its value
      * that a consumer would keep: the consumer keeps no copy of a located column, and copies the others. A scan of
      * frames locates every column, unless an index read selects the rows of its Parquet frames, which a publish would
-     * decode again. A scan of explicit reads locates its columns of variable size, which a publish reads back by
-     * extents; narrow values read back in no order would cost far more than their bytes.
+     * decode again, or a sort without a LIMIT publishes several narrow columns of every row. A scan of explicit reads
+     * locates its columns of variable size, which a publish reads back by extents; narrow values read back in no order
+     * would cost far more than their bytes.
      */
     boolean isLocated(int column);
 
@@ -95,9 +95,12 @@ interface RetainedRows extends QuietCloseable {
     boolean isRepublishCheap();
 
     /**
-     * A fetch for one publishing thread, which the rows own and free as they close.
+     * A fetch for one publishing thread, which the rows own and free as they close. {@code isAppending}: the consumer writes
+     * the columns that the rows do not locate to the output itself, before the fetch. {@code memory}: that of the native
+     * fetch and its descriptions, which stay for the next execution then, or null. A fetch taken while an execution is open
+     * belongs to it.
      */
-    RowFetch newFetch();
+    RowFetch newFetch(boolean isAppending, @Nullable ExecutionMemory memory);
 
     /**
      * Binds the consumer's execution once the scan is open.

@@ -30,6 +30,7 @@ import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.window.CachedWindowLightRecordCursorFactory;
 import io.questdb.std.DirectLongList;
@@ -41,6 +42,7 @@ import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.QueryAssertion;
 import io.questdb.test.tools.TestUtils;
+import org.junit.After;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -50,6 +52,29 @@ import java.lang.reflect.Method;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 public class CachedWindowSparseSelectionTest extends AbstractCairoTest {
+    private QueryEngine previousQueryEngine;
+
+    @Override
+    public void setUp() {
+        super.setUp();
+        // White-box unit tests reflectively inspecting LEGACY CachedWindowLightRecordCursorFactory internals.
+        previousQueryEngine = sqlExecutionContext.getQueryEngine();
+        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+    }
+
+    @Override
+    @After
+    public void tearDown() throws Exception {
+        try {
+            super.tearDown();
+        } finally {
+            if (previousQueryEngine != null) {
+                sqlExecutionContext.setQueryEngine(previousQueryEngine);
+                previousQueryEngine = null;
+            }
+        }
+    }
+
     @Test
     public void testDenseMappingCancellationThenReuse() throws Exception {
         assertMemoryLeak(() -> {
@@ -331,9 +356,21 @@ public class CachedWindowSparseSelectionTest extends AbstractCairoTest {
                 setProperty(PropertyKey.CAIRO_SQL_WINDOW_CACHED_LIGHT_ENABLED, "false");
                 final StringSink expected = new StringSink();
                 TestUtils.printSql(engine, sqlExecutionContext, sql, expected);
-                assertQuery(sql).withPlanNotContaining("CachedWindowLightSelect").returns(expected);
-                setProperty(PropertyKey.CAIRO_SQL_WINDOW_CACHED_LIGHT_ENABLED, "true");
-                assertQuery(sql).withPlanContaining("CachedWindowLightSelect", "orderedFunctions: [[ts]").returns(expected);
+                // Run the dual-engine query assertions under the caller's configured engine (including BATCH).
+                sqlExecutionContext.setQueryEngine(previousQueryEngine);
+                try {
+                    assertQuery(sql)
+                            .withPlanNotContaining("CachedWindowLightSelect")
+                            .withBatchPlanContaining("Filter", "Cached Window", "order by: [ts]")
+                            .returns(expected);
+                    setProperty(PropertyKey.CAIRO_SQL_WINDOW_CACHED_LIGHT_ENABLED, "true");
+                    assertQuery(sql)
+                            .withPlanContaining("CachedWindowLightSelect", "orderedFunctions: [[ts]")
+                            .withBatchPlanContaining("Filter", "Cached Window", "order by: [ts]")
+                            .returns(expected);
+                } finally {
+                    sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                }
                 try (RecordCursorFactory factory = select(sql);
                      RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                     Assert.assertTrue(cursor.hasNext());

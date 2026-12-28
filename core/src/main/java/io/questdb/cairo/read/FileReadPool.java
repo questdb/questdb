@@ -60,6 +60,8 @@ public final class FileReadPool implements QuietCloseable {
     private final FilesFacade ff;
     // the work of a queue the workers run at once at which the queue yields to the queues below it
     private final int inFlightLimit;
+    // stateless queue executing reads and tasks directly on the submitting thread without touching lock or workers
+    private final FileReadQueue inlineQueue;
     private final Object lock = new Object();
     private final ObjList<FileReadQueue> spareQueues = new ObjList<>();
     private final ObjList<Thread> workers;
@@ -70,11 +72,15 @@ public final class FileReadPool implements QuietCloseable {
     private FileReadQueue readyHead;
     private FileReadQueue readyTail;
     // see setReleaseObserver
-    private volatile @Nullable ColumnWindow.ReleaseObserver releaseObserver;
+    private volatile @Nullable FileWindow.ReleaseObserver releaseObserver;
     // the workers that took work whose completion has not returned yet
     private int runningWorkerCount;
+    // lock acquisitions that queued reads or tasks for worker execution, for tests
+    private long submitLockCount;
     // see setTaskReleaseObserver
     private volatile @Nullable FileTask.ReleaseObserver taskReleaseObserver;
+    // workers currently parked in lock.wait() inside take()
+    private int waitingWorkerCount;
     // the queues with work waiting at the limit, which the workers serve when no queue is ready
     private FileReadQueue yieldingHead;
     private FileReadQueue yieldingTail;
@@ -87,6 +93,7 @@ public final class FileReadPool implements QuietCloseable {
         this.workers = new ObjList<>(workerCount);
         this.inFlightLimit = Math.max(1, workerCount / 2);
         this.defaultQueue = new FileReadQueue(this);
+        this.inlineQueue = new FileReadQueue(this, true);
         this.isQueueOpen = workerCount > 0;
         for (int i = 0; i < workerCount; i++) {
             final Worker worker = new Worker();
@@ -182,14 +189,33 @@ public final class FileReadPool implements QuietCloseable {
         }
     }
 
+    @TestOnly
+    public long getSubmitLockCount() {
+        synchronized (lock) {
+            return submitLockCount;
+        }
+    }
+
     public int getWorkerCount() {
         return workers.size();
+    }
+
+    public boolean hasReleaseObservers() {
+        return releaseObserver != null || taskReleaseObserver != null;
+    }
+
+    /**
+     * Returns a stateless queue that runs submitted reads and tasks synchronously on the calling thread without
+     * acquiring the pool lock or waking worker threads.
+     */
+    public FileReadQueue inlineQueue() {
+        return inlineQueue;
     }
 
     /**
      * Whether the pool runs and holds no work: every read and task submitted before has executed and its completion has
      * returned, so that what the completions release, such as the files of a partition that a released window handed to
-     * its reads, see {@link ColumnWindow#release}, or that a running open closes, see {@link IoPartition#release()}, is
+     * its reads, see {@link FileWindow#release}, or that a running open closes, see {@link IoPartition#release()}, is
      * released.
      */
     @TestOnly
@@ -201,11 +227,11 @@ public final class FileReadPool implements QuietCloseable {
 
     /**
      * Test hook that learns of each window that reads through the pool and is released with reads in flight, see
-     * {@link ColumnWindow#release}, and of its reads settling, so a test can tell when every such window has been
+     * {@link FileWindow#release}, and of its reads settling, so a test can tell when every such window has been
      * freed; null removes it.
      */
     @TestOnly
-    public void setReleaseObserver(@Nullable ColumnWindow.ReleaseObserver observer) {
+    public void setReleaseObserver(@Nullable FileWindow.ReleaseObserver observer) {
         releaseObserver = observer;
     }
 
@@ -252,7 +278,7 @@ public final class FileReadPool implements QuietCloseable {
         return true;
     }
 
-    @Nullable ColumnWindow.ReleaseObserver getReleaseObserver() {
+    @Nullable FileWindow.ReleaseObserver getReleaseObserver() {
         return releaseObserver;
     }
 
@@ -277,13 +303,41 @@ public final class FileReadPool implements QuietCloseable {
         }
     }
 
+    void executeReadBatchInline(FileRead head) {
+        FileRead current = head;
+        while (current != null) {
+            final FileRead next = current.next;
+            current.prev = null;
+            current.next = null;
+            assert !current.isPending : "file read resubmitted before its listener ran";
+            current.isPending = true;
+            executeRead(current);
+            completeRead(current);
+            current = next;
+        }
+    }
+
+    void executeReadInline(FileRead read) {
+        assert !read.isPending : "file read resubmitted before its listener ran";
+        read.isPending = true;
+        executeRead(read);
+        completeRead(read);
+    }
+
+    void executeTaskInline(FileTask task) {
+        task.submitted();
+        executeTask(task);
+        completeTask(task);
+    }
+
     void submit(FileReadQueue queue, FileRead read) {
         assert !read.isPending : "file read resubmitted before its listener ran";
         read.isPending = true;
         synchronized (lock) {
             if (isQueueOpen) {
+                submitLockCount++;
                 queue.push(read);
-                offer(queue);
+                offer(queue, 1);
                 return;
             }
         }
@@ -295,13 +349,39 @@ public final class FileReadPool implements QuietCloseable {
         task.submitted();
         synchronized (lock) {
             if (isQueueOpen) {
+                submitLockCount++;
                 queue.push(task);
-                offer(queue);
+                offer(queue, 1);
                 return;
             }
         }
         executeTask(task);
         completeTask(task);
+    }
+
+    void submitBatch(FileReadQueue queue, FileRead head, FileRead tail, int count) {
+        assert count > 0 && head != null && tail != null && head.prev == null && tail.next == null;
+        for (FileRead current = head; current != null; current = current.next) {
+            assert !current.isPending : "file read resubmitted before its listener ran";
+            current.isPending = true;
+        }
+        synchronized (lock) {
+            if (isQueueOpen) {
+                submitLockCount++;
+                queue.pushBatch(head, tail);
+                offer(queue, count);
+                return;
+            }
+        }
+        FileRead current = head;
+        while (current != null) {
+            final FileRead next = current.next;
+            current.prev = null;
+            current.next = null;
+            executeRead(current);
+            completeRead(current);
+            current = next;
+        }
     }
 
     private static void completeRead(FileRead read) {
@@ -375,13 +455,23 @@ public final class FileReadPool implements QuietCloseable {
     }
 
     /**
-     * Makes the workers serve {@code queue}, which holds the work just submitted, and wakes one of them.
+     * Makes the workers serve {@code queue}, which holds {@code count} newly submitted items, and wakes up to
+     * {@code min(count, waitingWorkerCount)} idle workers.
      */
-    private void offer(FileReadQueue queue) {
+    private void offer(FileReadQueue queue, int count) {
         if (queue.list == FileReadQueue.LIST_NONE) {
             link(queue);
         }
-        lock.notify();
+        if (waitingWorkerCount == 0) {
+            return;
+        }
+        if (idleWaiterCount > 0 || count >= waitingWorkerCount) {
+            lock.notifyAll();
+            return;
+        }
+        for (int i = 0; i < count; i++) {
+            lock.notify();
+        }
     }
 
     /**
@@ -422,10 +512,13 @@ public final class FileReadPool implements QuietCloseable {
                 if (!isQueueOpen) {
                     return false;
                 }
+                waitingWorkerCount++;
                 try {
                     lock.wait();
                 } catch (InterruptedException ignore) {
                     // only close() stops a worker: a worker that left on an interrupt would strand the queued work
+                } finally {
+                    waitingWorkerCount--;
                 }
             }
             unlink(queue);

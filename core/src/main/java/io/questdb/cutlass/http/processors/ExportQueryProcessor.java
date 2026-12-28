@@ -236,6 +236,7 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
                                                     state.descending ? ORDER_DESC : ORDER_ASC
                                             );
                                     case PAGE_FRAME_BACKED -> {
+                                        ParquetExportMode.verifyViews(state.recordCursorFactory);
                                         // Safe cast: determineExportMode() only returns PAGE_FRAME_BACKED
                                         // when unwrapped instanceof VirtualRecordCursorFactory.
                                         RecordCursorFactory unwrapped = ParquetExportMode.unwrapFactory(state.recordCursorFactory);
@@ -311,7 +312,7 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
                     } else if (isParquet && state.parquetExportMode == ParquetExportMode.BATCH_COLUMNS) {
                         state.descending = state.recordCursorFactory.getScanDirection() == SCAN_DIRECTION_BACKWARD;
                         final BatchRecordCursorFactory factory = (BatchRecordCursorFactory) ParquetExportMode.unwrapFactory(state.recordCursorFactory);
-                        state.materializer.setUpBatch(factory, ResultBatch.ofNetworkCursor(state.cursor), sqlExecutionContext.getMemoryTracker());
+                        state.materializer.setUpBatch(factory, state.cursor, ResultBatch.ofNetworkCursor(state.cursor), sqlExecutionContext.getMemoryTracker());
                     } else if (isParquet && state.parquetExportMode == ParquetExportMode.CURSOR_BASED) {
                         // The cursor writer marks the designated timestamp in the order of the plan it streams, which
                         // can be a recompiled one.
@@ -320,7 +321,7 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
                         if (unwrapped instanceof VirtualRecordCursorFactory vf) {
                             state.materializer.setUpCursorBacked(vf, state.cursor);
                         } else {
-                            state.materializer.setUp(state.recordCursorFactory.getMetadata(), state.cursor);
+                            state.materializer.setUp(state.recordCursorFactory, state.cursor);
                         }
                     }
                     state.metadata = state.recordCursorFactory.getMetadata();

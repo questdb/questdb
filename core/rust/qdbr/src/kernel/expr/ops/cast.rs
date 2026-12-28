@@ -41,7 +41,7 @@ use crate::kernel::expr::ops::kernels::{boolean, is_true, map1, splat, try_map1,
 use crate::kernel::expr::ops::{self, convert_arg, Family};
 use crate::kernel::expr::program::{Context, RawInstr};
 use crate::kernel::expr::registry::{Args, Conversion, Cx, Kernel, Mode, Op};
-use crate::kernel::expr::types::{null_bytes, nulls, tag, SqlType};
+use crate::kernel::expr::types::{null_of, nulls, tag, SqlType};
 use crate::kernel::expr::vector::Vector;
 use crate::kernel::simd::Tier;
 use std::simd::cmp::{SimdOrd, SimdPartialEq, SimdPartialOrd};
@@ -73,14 +73,14 @@ macro_rules! lanes {
 }
 
 /// A conversion whose rows cannot fail.
-const CONVERT: Kernel = Kernel::new("CONVERT", convert, false).light();
+const CONVERT: Kernel = Kernel::new(convert, false).light();
 
 /// A conversion whose rows can fail: a CHAR that is no digit, a DATE or a
 /// timestamp beyond the range of nanoseconds.
-const CONVERT_FALLIBLE: Kernel = Kernel::new("CONVERT", convert, true).light();
+const CONVERT_FALLIBLE: Kernel = Kernel::new(convert, true).light();
 
 /// The value NULL of the instruction's type, whatever its operand.
-const NULL_OF: Kernel = Kernel::new("NULL_OF", null_of, false).light();
+const NULL_OF: Kernel = Kernel::new(as_null, false).light();
 
 pub(super) const FAMILY: Family = Family::new(resolve).with_conversions(conversion);
 
@@ -162,7 +162,7 @@ fn plan(source: SqlType, target: SqlType, mode: Mode) -> Option<bool> {
         },
         // only decimals are candidates, see `ops/decimal`, and only instants
         // convert once, see `ops/time/intervals`
-        Mode::Candidate | Mode::CompareOnce => None,
+        Mode::Candidate | Mode::CompareOnce | Mode::Encoded => None,
     }
 }
 
@@ -236,11 +236,9 @@ fn is_direct(from: u8, to: u8) -> bool {
     )
 }
 
-fn null_of(cx: &mut Cx, _args: &Args, out: &mut Vector) -> KernelResult<()> {
+fn as_null(cx: &mut Cx, _args: &Args, out: &mut Vector) -> KernelResult<()> {
     let width = out.width();
-    let null = null_bytes(cx.ty)
-        .ok_or_else(|| KernelError::invalid(format!("{} has no NULL value", cx.ty)))?;
-    out.set_scalar_bytes(&null[..width])
+    out.set_scalar_bytes(&null_of(cx.ty)?[..width])
 }
 
 fn convert(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
@@ -294,7 +292,9 @@ fn convert(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
             _ if is_widening(from, to) => primitive(cx, a, out, source, target),
             _ => Err(unconverted(source, target, mode)),
         },
-        Mode::Candidate | Mode::CompareOnce => Err(unconverted(source, target, mode)),
+        Mode::Candidate | Mode::CompareOnce | Mode::Encoded => {
+            Err(unconverted(source, target, mode))
+        }
     }
 }
 
@@ -372,7 +372,7 @@ pub(super) fn long_to_int(v: V<i64>) -> V<i32> {
 /// Whether one instruction converts a vector of longs to doubles or back,
 /// which x86-64 has since AVX-512 only.
 #[inline(always)]
-fn has_long_conversions(tier: Tier) -> bool {
+pub(super) fn has_long_conversions(tier: Tier) -> bool {
     #[cfg(target_arch = "x86_64")]
     {
         use crate::kernel::simd::Isa;
@@ -387,7 +387,7 @@ fn has_long_conversions(tier: Tier) -> bool {
 
 /// Java's `(double) long` of each lane.
 #[inline(always)]
-pub(super) fn l2d(value: V<i64>) -> V<f64> {
+pub(in crate::kernel) fn l2d(value: V<i64>) -> V<f64> {
     if cfg!(target_arch = "aarch64") {
         return value.cast();
     }
@@ -405,7 +405,7 @@ pub(super) fn l2d(value: V<i64>) -> V<f64> {
 /// Java's `(long) double` of each lane of a magnitude below 2^63. That of 2^63
 /// wraps to the smallest long, and the others hold garbage.
 #[inline(always)]
-pub(super) fn d2l(value: V<f64>) -> V<i64> {
+pub(in crate::kernel) fn d2l(value: V<f64>) -> V<i64> {
     if cfg!(target_arch = "aarch64") {
         return value.cast();
     }
@@ -416,16 +416,6 @@ pub(super) fn d2l(value: V<f64>) -> V<i64> {
     let high = whole + splat(HIGH);
     let rest = whole - (high - splat(HIGH));
     (high.to_bits().cast::<i64>() << splat(32)) + to_long(rest)
-}
-
-/// [`l2d`] of each lane, of a magnitude of at most 2^51.
-#[inline(always)]
-pub(super) fn small_l2d(value: V<i64>) -> V<f64> {
-    if cfg!(target_arch = "aarch64") {
-        value.cast()
-    } else {
-        to_double(value)
-    }
 }
 
 /// Java's `(long) double` of each lane of a magnitude of at most 2^51 or a
@@ -454,7 +444,7 @@ fn long_to_float<const IS_NATIVE: bool>(v: V<i64>) -> V<f32> {
 
 /// `Numbers.longToDouble` of each lane.
 #[inline(always)]
-fn long_to_double<const IS_NATIVE: bool>(v: V<i64>) -> V<f64> {
+pub(super) fn long_to_double<const IS_NATIVE: bool>(v: V<i64>) -> V<f64> {
     let value = if IS_NATIVE { v.cast() } else { l2d(v) };
     v.simd_eq(splat(LONG_NULL)).select(splat(f64::NAN), value)
 }
@@ -489,7 +479,7 @@ fn in_range(value: V<f64>, min: f64, max: f64, otherwise: f64) -> V<f64> {
 /// Java's `(int) double` of each lane, which the saturating cast matches,
 /// NaN to 0.
 #[inline(always)]
-pub(super) fn d2i(value: V<f64>) -> V<i32> {
+pub(in crate::kernel) fn d2i(value: V<f64>) -> V<i32> {
     if cfg!(target_arch = "aarch64") {
         // NEON converts vectors of doubles to longs only
         let (min, max) = (splat(i32::MIN as i64), splat(i32::MAX as i64));
@@ -641,12 +631,17 @@ fn primitive(
     if from == DOUBLE {
         return from_floating(cx, a, out, false, to, |v: V<f64>| v);
     }
-    if from == BOOLEAN && to == CHAR {
-        return lanes!(cx, a, out, |v: V<u8>| {
-            is_true(v)
-                .cast::<i16>()
-                .select(splat(b'T' as u16), splat(b'F' as u16))
-        });
+    if from == BOOLEAN {
+        return match to {
+            BYTE => from_boolean::<i8>(cx, a, out, 1, 0),
+            SHORT => from_boolean::<i16>(cx, a, out, 1, 0),
+            CHAR => from_boolean::<u16>(cx, a, out, b'T'.into(), b'F'.into()),
+            INT => from_boolean::<i32>(cx, a, out, 1, 0),
+            LONG | DATE | TIMESTAMP => from_boolean::<i64>(cx, a, out, 1, 0),
+            FLOAT => from_boolean::<f32>(cx, a, out, 1.0, 0.0),
+            DOUBLE => from_boolean::<f64>(cx, a, out, 1.0, 0.0),
+            _ => Err(unconverted(source, target, Mode::Cast)),
+        };
     }
     if from == CHAR {
         if to == BOOLEAN {
@@ -678,14 +673,25 @@ fn primitive(
     }
     // the value as the long it holds, then narrowed to the target
     match from {
-        // the getter of a BOOLEAN reads only the byte 1 as true
-        BOOLEAN => narrow(cx, a, out, to, |v: V<u8>| boolean(is_true(v)).cast::<i64>()),
         BYTE => narrow(cx, a, out, to, |v: V<i8>| v.cast::<i64>()),
         SHORT => narrow(cx, a, out, to, |v: V<i16>| v.cast::<i64>()),
         INT => narrow(cx, a, out, to, int_to_long),
         LONG | DATE | TIMESTAMP => narrow(cx, a, out, to, |v: V<i64>| v),
         _ => Err(unconverted(source, target, Mode::Cast)),
     }
+}
+
+/// `yes` at the rows where a BOOLEAN holds, else `no`.
+fn from_boolean<R: Lane>(
+    cx: &mut Cx,
+    a: &Vector,
+    out: &mut Vector,
+    yes: R,
+    no: R,
+) -> KernelResult<()> {
+    lanes!(cx, a, out, |v: V<u8>| is_true(v)
+        .cast::<R::Mask>()
+        .select(splat(yes), splat(no)))
 }
 
 /// A value read as the LONG it holds by `read`, then narrowed to `to`.
@@ -703,9 +709,6 @@ fn narrow<T: Lane>(
         SHORT => lanes!(cx, a, out, |v: V<T>| read(v).cast::<i16>()),
         CHAR => lanes!(cx, a, out, |v: V<T>| read(v).cast::<u16>()),
         INT => lanes!(cx, a, out, |v: V<T>| long_to_int(read(v))),
-        // only a BOOLEAN reaches these
-        FLOAT => lanes!(cx, a, out, |v: V<T>| long_to_float::<false>(read(v))),
-        DOUBLE => lanes!(cx, a, out, |v: V<T>| long_to_double::<false>(read(v))),
         LONG | DATE | TIMESTAMP => map1(cx, a, out, read),
         _ => Err(KernelError::invalid(format!(
             "no conversion of a number to tag {to}"
@@ -903,7 +906,7 @@ mod tests {
             let vector = V::from_array(x);
             let doubles = x.map(|x| (x as f64).to_bits());
             assert_eq!(l2d(vector).to_bits().to_array(), doubles, "{x:?}");
-            let small = small_l2d(vector).to_bits();
+            let small = to_double(vector).to_bits();
             for (lane, x) in x.into_iter().enumerate() {
                 if x.unsigned_abs() <= SMALL as u64 {
                     assert_eq!(small[lane], doubles[lane], "{x}");

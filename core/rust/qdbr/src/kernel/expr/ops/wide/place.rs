@@ -87,12 +87,12 @@ fn resolve(
         }
         Ok(true)
     };
-    let kernel = |run: KernelFn, can_fail| Kernel::new("PLACE", run, can_fail);
+    let kernel = |run: KernelFn, can_fail| Kernel::new(run, can_fail);
     Ok(Some(match raw.name {
         "WITHIN_BOX" => Op::Kernel(kernel(within_box, false)),
         "WITHIN_RADIUS" => Op::Staged {
             kernel: kernel(within_radius, false),
-            staging: Staging {
+            staging: &Staging {
                 operand: circle_operand,
                 keep: keep_radius::<false>,
             },
@@ -103,11 +103,11 @@ fn resolve(
             } else {
                 kernel(within_meters::<false>, true)
             },
-            staging: Staging { operand: globe_operand, keep: keep_radius::<true> },
+            staging: &Staging { operand: globe_operand, keep: keep_radius::<true> },
         },
         _ if are_constants(0..2)? => Op::Staged {
             kernel: kernel(distance::<true>, true),
-            staging: Staging { operand: point_operand, keep: keep_known },
+            staging: &Staging { operand: point_operand, keep: keep_known },
         },
         _ => Op::Kernel(kernel(distance::<false>, true)),
     }))

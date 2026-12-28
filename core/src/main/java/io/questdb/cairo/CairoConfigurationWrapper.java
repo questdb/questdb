@@ -176,6 +176,11 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     }
 
     @Override
+    public int getBatchScanProfileEvictPartitionMultiplier() {
+        return getDelegate().getBatchScanProfileEvictPartitionMultiplier();
+    }
+
+    @Override
     public int getBinaryEncodingMaxLength() {
         return getDelegate().getBinaryEncodingMaxLength();
     }
@@ -806,6 +811,11 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     }
 
     @Override
+    public long getMmapHugePageMinBytes() {
+        return getDelegate().getMmapHugePageMinBytes();
+    }
+
+    @Override
     public int getO3CallbackQueueCapacity() {
         return getDelegate().getO3CallbackQueueCapacity();
     }
@@ -964,6 +974,11 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     @Override
     public int getParquetExportVersion() {
         return getDelegate().getParquetExportVersion();
+    }
+
+    @Override
+    public int getParquetPageIndexMinSliceRows() {
+        return getDelegate().getParquetPageIndexMinSliceRows();
     }
 
     @Override
@@ -2037,6 +2052,11 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     }
 
     @Override
+    public boolean isBatchScanProfileEnabled() {
+        return getDelegate().isBatchScanProfileEnabled();
+    }
+
+    @Override
     public boolean isWalCommitWritebackDrainEnabled() {
         return getDelegate().isWalCommitWritebackDrainEnabled();
     }
@@ -2167,6 +2187,11 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     }
 
     @Override
+    public boolean isMmapHugePageEnabled() {
+        return getDelegate().isMmapHugePageEnabled();
+    }
+
+    @Override
     public boolean isMultiKeyDedupEnabled() {
         return getDelegate().isMultiKeyDedupEnabled();
     }
@@ -2294,6 +2319,11 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     @Override
     public boolean isSqlWindowCachedLightEnabled() {
         return getDelegate().isSqlWindowCachedLightEnabled();
+    }
+
+    @Override
+    public boolean isSqlWindowJoinDecomposeEnabled() {
+        return getDelegate().isSqlWindowJoinDecomposeEnabled();
     }
 
     @Override

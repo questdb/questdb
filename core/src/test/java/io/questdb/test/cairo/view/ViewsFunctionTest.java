@@ -29,6 +29,16 @@ import io.questdb.cairo.MetadataCacheWriter;
 import org.junit.Test;
 
 public class ViewsFunctionTest extends AbstractViewTest {
+    private static final String BATCH_PLAN_VIEWS_ORDERED = """
+            ------------------------------------------
+            | Id | Operation       | Table | Workers |
+            ------------------------------------------
+            |  0 | Sort            |       |       1 |
+            |  1 | └─Function Scan | views |       1 |
+            ------------------------------------------
+
+              0 - keys: [view_name]
+            """;
 
     @Test
     public void testMaterializedViewsExpireRowsBeforeStartupHydration() throws Exception {
@@ -228,7 +238,7 @@ public class ViewsFunctionTest extends AbstractViewTest {
             final String query4 = "select ts, avg(v) as v_avg from " + TABLE2 + " sample by 15m";
             createMatView(VIEW4, query4);
 
-            assertQueryAndPlan(
+            assertQueryAndDualPlan(
                     """
                             view_name\tview_sql\tview_table_dir_name\tinvalidation_reason\tview_status\tview_status_update_time
                             view1\tselect ts, k, max(v) as v_max from table1 where v > 4\tview1~3\t\tvalid\t2025-06-19T15:00:00.000000Z
@@ -243,7 +253,8 @@ public class ViewsFunctionTest extends AbstractViewTest {
                             Encode sort
                               keys: [view_name]
                                 views()
-                            """
+                            """,
+                    BATCH_PLAN_VIEWS_ORDERED
             );
 
             // The refresh_avg_commit_nanos / refresh_avg_scan_sample_nanos /
@@ -252,7 +263,7 @@ public class ViewsFunctionTest extends AbstractViewTest {
             // immediate refresh that happens in this test setup, so they
             // are not stable across runs. Project the deterministic columns
             // only.
-            assertQueryAndPlan(
+            assertQueryAndDualPlan(
                     """
                             view_name\trefresh_type\tbase_table_name\tlast_refresh_start_timestamp\tlast_refresh_finish_timestamp\tview_sql\tview_table_dir_name\tinvalidation_reason\tview_status\trefresh_period_hi\trefresh_base_table_txn\tbase_table_txn\trefresh_limit\trefresh_limit_unit\ttimer_time_zone\ttimer_start\ttimer_interval\ttimer_interval_unit\tperiod_length\tperiod_length_unit\tperiod_delay\tperiod_delay_unit
                             view3\timmediate\ttable1\t2025-06-19T15:00:00.000000Z\t2025-06-19T15:00:00.000000Z\tselect ts, k, max(v) as v_max from table1 sample by 1m\tview3~5\t\tvalid\t\t9\t9\t0\t\t\t\t0\t\t0\t\t0\t
@@ -273,10 +284,20 @@ public class ViewsFunctionTest extends AbstractViewTest {
                               keys: [view_name]
                                 SelectedRecord
                                     materialized_views()
+                            """,
+                    """
+                            -------------------------------------------------------
+                            | Id | Operation       | Table              | Workers |
+                            -------------------------------------------------------
+                            |  0 | Sort            |                    |       1 |
+                            |  1 | └─Function Scan | materialized_views |       1 |
+                            -------------------------------------------------------
+
+                              0 - keys: [view_name]
                             """
             );
 
-            assertQueryAndPlan(
+            assertQueryAndDualPlan(
                     """
                             id	table_name	designatedTimestamp	partitionBy	walEnabled	dedup	ttlValue	ttlUnit	table_suspended	table_type
                             1	table1	ts	DAY	true	false	0	HOUR	false	T
@@ -296,12 +317,22 @@ public class ViewsFunctionTest extends AbstractViewTest {
                               keys: [id]
                                 SelectedRecord
                                     tables()
+                            """,
+                    """
+                            -------------------------------------------
+                            | Id | Operation       | Table  | Workers |
+                            -------------------------------------------
+                            |  0 | Sort            |        |       1 |
+                            |  1 | └─Function Scan | tables |       1 |
+                            -------------------------------------------
+
+                              0 - keys: [id]
                             """
             );
 
             // each materialized view's first refresh writes the view state event that persists its base table id
             // and the data commit
-            assertQueryAndPlan(
+            assertQueryAndDualPlan(
                     """
                             name\tsuspended\twriterTxn\tbufferedTxnSize\tsequencerTxn\terrorTag\terrorMessage\tmemoryPressure\tdurableEpochSeqTxn\trecoveryIncarnation\tlocalDurableSeqTxn\tlastEpochTs
                             table1\tfalse\t9\t0\t9\t\t\t0\t0\t0\t-1\t
@@ -320,10 +351,20 @@ public class ViewsFunctionTest extends AbstractViewTest {
                             Encode sort
                               keys: [name]
                                 wal_tables()
+                            """,
+                    """
+                            -----------------------------------------------
+                            | Id | Operation       | Table      | Workers |
+                            -----------------------------------------------
+                            |  0 | Sort            |            |       1 |
+                            |  1 | └─Function Scan | wal_tables |       1 |
+                            -----------------------------------------------
+
+                              0 - keys: [name]
                             """
             );
 
-            assertQueryAndPlan(
+            assertQueryAndDualPlan(
                     """
                             table_name
                             table1
@@ -342,6 +383,16 @@ public class ViewsFunctionTest extends AbstractViewTest {
                             Encode sort
                               keys: [table_name]
                                 all_tables()
+                            """,
+                    """
+                            -----------------------------------------------
+                            | Id | Operation       | Table      | Workers |
+                            -----------------------------------------------
+                            |  0 | Sort            |            |       1 |
+                            |  1 | └─Function Scan | all_tables |       1 |
+                            -----------------------------------------------
+
+                              0 - keys: [table_name]
                             """
             );
         });
@@ -355,7 +406,7 @@ public class ViewsFunctionTest extends AbstractViewTest {
             createTable(TABLE1);
             createTable(TABLE2);
 
-            assertQueryAndPlan(
+            assertQueryAndDualPlan(
                     "view_name\tview_sql\tview_table_dir_name\tinvalidation_reason\tview_status\tview_status_update_time\n",
                     "views() order by 1",
                     null,
@@ -366,7 +417,8 @@ public class ViewsFunctionTest extends AbstractViewTest {
                             Encode sort
                               keys: [view_name]
                                 views()
-                            """
+                            """,
+                    BATCH_PLAN_VIEWS_ORDERED
             );
 
             final String query1 = "select ts, k, max(v) as v_max from " + TABLE1 + " where v > 4";
@@ -381,7 +433,7 @@ public class ViewsFunctionTest extends AbstractViewTest {
             final String query4 = "select date_trunc('hour', ts), avg(v) as v_avg from " + TABLE2;
             createView(VIEW4, query4, TABLE2);
 
-            assertQueryAndPlan(
+            assertQueryAndDualPlan(
                     """
                             view_name\tview_sql\tview_table_dir_name\tinvalidation_reason\tview_status\tview_status_update_time
                             view1\tselect ts, k, max(v) as v_max from table1 where v > 4\tview1~3\t\tvalid\t2025-06-19T15:00:00.000000Z
@@ -398,13 +450,14 @@ public class ViewsFunctionTest extends AbstractViewTest {
                             Encode sort
                               keys: [view_name]
                                 views()
-                            """
+                            """,
+                    BATCH_PLAN_VIEWS_ORDERED
             );
 
             execute("DROP VIEW " + VIEW2);
             execute("DROP VIEW " + VIEW4);
 
-            assertQueryAndPlan(
+            assertQueryAndDualPlan(
                     """
                             view_name\tview_sql\tview_table_dir_name\tinvalidation_reason\tview_status\tview_status_update_time
                             view1\tselect ts, k, max(v) as v_max from table1 where v > 4\tview1~3\t\tvalid\t2025-06-19T15:00:00.000000Z
@@ -419,13 +472,14 @@ public class ViewsFunctionTest extends AbstractViewTest {
                             Encode sort
                               keys: [view_name]
                                 views()
-                            """
+                            """,
+                    BATCH_PLAN_VIEWS_ORDERED
             );
 
             execute("DROP VIEW " + VIEW1);
             execute("DROP VIEW " + VIEW3);
 
-            assertQueryAndPlan(
+            assertQueryAndDualPlan(
                     "view_name\tview_sql\tview_table_dir_name\tinvalidation_reason\tview_status\tview_status_update_time\n",
                     "views() order by 1",
                     null,
@@ -436,7 +490,8 @@ public class ViewsFunctionTest extends AbstractViewTest {
                             Encode sort
                               keys: [view_name]
                                 views()
-                            """
+                            """,
+                    BATCH_PLAN_VIEWS_ORDERED
             );
         });
     }

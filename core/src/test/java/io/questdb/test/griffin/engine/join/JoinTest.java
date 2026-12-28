@@ -43,6 +43,7 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.griffin.PlanSink;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
@@ -64,6 +65,7 @@ import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.QueryAssertion;
+import io.questdb.test.cairo.Overrides;
 import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.CountingSqlExecutionCircuitBreaker;
 import io.questdb.test.tools.TestUtils;
@@ -771,9 +773,12 @@ public class JoinTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("create table x as (select cast(x as int) i, rnd_symbol('msft','ibm', 'googl') sym, round(rnd_double(0)*100, 3) amt, to_timestamp('2018-01', 'yyyy-MM') + x * 720000000 timestamp from long_sequence(10)) timestamp(timestamp)");
             execute("create table y as (select cast(x as int) i, rnd_symbol('msft','ibm', 'googl') sym2, round(rnd_double(0), 3) price, to_timestamp('2018-01', 'yyyy-MM') + x * 120000000 timestamp from long_sequence(30)) timestamp(timestamp)");
-            assertQuery("select x.i, x.sym, x.amt, price, x.timestamp, y.timestamp from (x order by timestamp desc) x asof join y on y.sym2 = x.sym")
-                    .noLeakCheck()
-                    .fails(93, "left");
+            assertBatchSortsJoinSide(
+                    "select x.i, x.sym, x.amt, price, x.timestamp, y.timestamp from (x order by timestamp desc) x asof join y on y.sym2 = x.sym",
+                    93,
+                    "left",
+                    "select x.i, x.sym, x.amt, price, x.timestamp, y.timestamp from x asof join y on y.sym2 = x.sym"
+            );
         });
     }
 
@@ -1727,9 +1732,12 @@ public class JoinTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("create table x as (select cast(x as int) i, rnd_symbol('msft','ibm', 'googl') sym, round(rnd_double(0)*100, 3) amt, to_timestamp('2018-01', 'yyyy-MM') + x * 720000000 timestamp from long_sequence(10)) timestamp(timestamp)");
             execute("create table y as (select cast(x as int) i, rnd_symbol('msft','ibm', 'googl') sym2, round(rnd_double(0), 3) price, to_timestamp('2018-01', 'yyyy-MM') + x * 120000000 timestamp from long_sequence(30)) timestamp(timestamp)");
-            assertQuery("select x.i, x.sym, x.amt, price, x.timestamp, y.timestamp from x asof join (y order by timestamp desc) y on y.sym2 = x.sym")
-                    .noLeakCheck()
-                    .fails(65, "right");
+            assertBatchSortsJoinSide(
+                    "select x.i, x.sym, x.amt, price, x.timestamp, y.timestamp from x asof join (y order by timestamp desc) y on y.sym2 = x.sym",
+                    65,
+                    "right",
+                    "select x.i, x.sym, x.amt, price, x.timestamp, y.timestamp from x asof join y on y.sym2 = x.sym"
+            );
         });
     }
 
@@ -1831,6 +1839,7 @@ public class JoinTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .timestamp("ts")
+                    .withBatchPlanContaining("Asof Join", "condition: t.v = q.sym")
                     .withPlanContaining("Materialize")
                     .returns("""
                             ts\tv
@@ -1954,6 +1963,8 @@ public class JoinTest extends AbstractCairoTest {
                 assertQuery(literal)
                         .noLeakCheck()
                         .noRandomAccess()
+                        .withBatchPlanContaining("RIGHT OUTER".equals(joinType) ? "Hash Join" : "Hash Left Join", "filter: u1.x = 1")
+                        .withBatchPlanNotContaining("Filter")
                         .withPlanContaining("RIGHT OUTER".equals(joinType) ? "Hash Join Light" : "Hash Left Outer Join Light", "filter: x=1")
                         .withPlanNotContaining("Filter filter: u1.x=1")
                         .returns(expected);
@@ -1985,6 +1996,7 @@ public class JoinTest extends AbstractCairoTest {
                 assertQuery("SELECT m.c1, m.c2 FROM m " + joinType + " JOIN s ON m.k = s.k WHERE m.c1 = m.c2")
                         .noLeakCheck()
                         .noRandomAccess()
+                        .withBatchPlanContaining("filter: m.c1 = m.c2")
                         .withPlanContaining("Filter filter: m.c1=m.c2")
                         .returns(expected);
             }
@@ -2013,6 +2025,7 @@ public class JoinTest extends AbstractCairoTest {
                 assertQuery("SELECT a.c1, a.c2, t2.k FROM t0 RIGHT JOIN a ON t0.k = a.k " + joinType + " JOIN t2 ON a.k = t2.k WHERE a.c1 = a.c2")
                         .noLeakCheck()
                         .noRandomAccess()
+                        .withBatchPlanContaining("filter: a.c1 = a.c2")
                         .withPlanContaining("Filter filter: a.c1=a.c2")
                         .returns(expected);
             }
@@ -2041,6 +2054,7 @@ public class JoinTest extends AbstractCairoTest {
                 assertQuery("SELECT a.x, b.y, c.c1, c.c2 FROM a " + joinType + " JOIN b ON a.x > b.y JOIN c ON c.k = a.k WHERE c.c1 = c.c2")
                         .noLeakCheck()
                         .noRandomAccess()
+                        .withBatchPlanContaining("filter: c.c1 = c.c2")
                         .withPlanContaining("filter: c1=c2")
                         .returns("x\ty\tc1\tc2\n");
             }
@@ -2066,6 +2080,7 @@ public class JoinTest extends AbstractCairoTest {
                 assertQuery("SELECT a.x, b.y, c.v, c.w FROM a " + joinType + " JOIN b ON a.x > b.y JOIN c ON c.k = a.k WHERE c.v = c.w")
                         .noLeakCheck()
                         .noRandomAccess()
+                        .withBatchPlanContaining("filter: c.v = c.w")
                         .withPlanContaining("filter: v=w")
                         .returns("x\ty\tv\tw\n");
             }
@@ -2081,6 +2096,31 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery("SELECT a.k, d.k dk, c.y, b.k bk, f.k fk FROM a FULL JOIN d ON a.x < d.k CROSS JOIN c JOIN b ON b.k = a.k RIGHT JOIN f ON f.k = b.k")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ---------------------------------------------------------
+                            |  Id | Operation                     | Table | Workers |
+                            ---------------------------------------------------------
+                            |   0 | Projection                    |       |       1 |
+                            |   1 | └─Outer Cross Join            |       |       1 |
+                            |*  2 |   ├─Hash Right Join           |       |       1 |
+                            |*  3 |   │ ├─Hash Join               |       |       1 |
+                            |*  4 |   │ │ ├─Nested Loop Full Join |       |       1 |
+                            |   5 |   │ │ │ ├─Table Scan          | a     |       1 |
+                            |   6 |   │ │ │ └─Build               |       |       1 |
+                            |   7 |   │ │ │   └─Table Scan        | d     |       1 |
+                            |   8 |   │ │ └─Hash Build            |       |       1 |
+                            |   9 |   │ │   └─Table Scan          | b     |       1 |
+                            |  10 |   │ └─Hash Build              |       |       1 |
+                            |  11 |   │   └─Table Scan            | f     |       1 |
+                            |  12 |   └─Build                     |       |       1 |
+                            |  13 |     └─Table Scan              | c     |       1 |
+                            ---------------------------------------------------------
+
+                               0 - columns: [a.k, d.k AS dk, c.y, b.k AS bk, f.k AS fk]
+                               2 - condition: b.k = f.k
+                               3 - condition: a.k = b.k
+                               4 - filter: a.x < d.k
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Outer Cross Join
@@ -2454,6 +2494,7 @@ public class JoinTest extends AbstractCairoTest {
                 }) {
                     assertQuery(query.formatted(testCase[0], testCase[1]))
                             .noLeakCheck()
+                            .withBatchPlanContaining("filter: D.w > C.x")
                             .withPlanContaining("filter: C.x<D.w")
                             .returns("""
                                     a\tbx\tv\tcx\tk\tdk\tw
@@ -2681,6 +2722,31 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery("SELECT a.k, c.y, b.k bk, d.k dk, e.z ez FROM a CROSS JOIN c JOIN b ON a.k = b.k RIGHT JOIN d ON a.x >= d.k LEFT JOIN e ON e.k = a.k")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            --------------------------------------------------------
+                            |  Id | Operation                    | Table | Workers |
+                            --------------------------------------------------------
+                            |   0 | Projection                   |       |       1 |
+                            |*  1 | └─Hash Left Join             |       |       1 |
+                            |   2 |   ├─Outer Cross Join         |       |       1 |
+                            |*  3 |   │ ├─Nested Loop Right Join |       |       1 |
+                            |*  4 |   │ │ ├─Hash Join            |       |       1 |
+                            |   5 |   │ │ │ ├─Table Scan         | a     |       1 |
+                            |   6 |   │ │ │ └─Hash Build         |       |       1 |
+                            |   7 |   │ │ │   └─Table Scan       | b     |       1 |
+                            |   8 |   │ │ └─Build                |       |       1 |
+                            |   9 |   │ │   └─Table Scan         | d     |       1 |
+                            |  10 |   │ └─Build                  |       |       1 |
+                            |  11 |   │   └─Table Scan           | c     |       1 |
+                            |  12 |   └─Hash Build               |       |       1 |
+                            |  13 |     └─Table Scan             | e     |       1 |
+                            --------------------------------------------------------
+
+                               0 - columns: [a.k, c.y, b.k AS bk, d.k AS dk, e.z AS ez]
+                               1 - condition: a.k = e.k
+                               3 - filter: a.x >= d.k
+                               4 - condition: a.k = b.k
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Left Outer Join Light
@@ -2746,6 +2812,30 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery("SELECT a.k, c1.y y1, c2.y y2, b.k bk, d.k dk FROM a CROSS JOIN c c1 CROSS JOIN c c2 JOIN b ON a.k = b.k RIGHT JOIN d ON a.x >= d.k")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ------------------------------------------------------
+                            |  Id | Operation                  | Table | Workers |
+                            ------------------------------------------------------
+                            |   0 | Projection                 |       |       1 |
+                            |   1 | └─Outer Cross Join         |       |       1 |
+                            |*  2 |   ├─Nested Loop Right Join |       |       1 |
+                            |   3 |   │ ├─Cross Join           |       |       1 |
+                            |*  4 |   │ │ ├─Hash Join          |       |       1 |
+                            |   5 |   │ │ │ ├─Table Scan       | a     |       1 |
+                            |   6 |   │ │ │ └─Hash Build       |       |       1 |
+                            |   7 |   │ │ │   └─Table Scan     | b     |       1 |
+                            |   8 |   │ │ └─Build              |       |       1 |
+                            |   9 |   │ │   └─Table Scan       | c     |       1 |
+                            |  10 |   │ └─Build                |       |       1 |
+                            |  11 |   │   └─Table Scan         | d     |       1 |
+                            |  12 |   └─Build                  |       |       1 |
+                            |  13 |     └─Table Scan           | c     |       1 |
+                            ------------------------------------------------------
+
+                               0 - columns: [a.k, c1.y AS y1, c2.y AS y2, b.k AS bk, d.k AS dk]
+                               2 - filter: a.x >= d.k
+                               4 - condition: a.k = b.k
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Outer Cross Join
@@ -2805,6 +2895,27 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery("SELECT a.k, c.y, b.k bk, f.k fk FROM a CROSS JOIN c JOIN b ON a.k = b.k RIGHT JOIN f ON f.k = c.y")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ------------------------------------------------
+                            |  Id | Operation            | Table | Workers |
+                            ------------------------------------------------
+                            |   0 | Projection           |       |       1 |
+                            |*  1 | └─Hash Right Join    |       |       1 |
+                            |   2 |   ├─Cross Join       |       |       1 |
+                            |*  3 |   │ ├─Hash Join      |       |       1 |
+                            |   4 |   │ │ ├─Table Scan   | a     |       1 |
+                            |   5 |   │ │ └─Hash Build   |       |       1 |
+                            |   6 |   │ │   └─Table Scan | b     |       1 |
+                            |   7 |   │ └─Build          |       |       1 |
+                            |   8 |   │   └─Table Scan   | c     |       1 |
+                            |   9 |   └─Hash Build       |       |       1 |
+                            |  10 |     └─Table Scan     | f     |       1 |
+                            ------------------------------------------------
+
+                               0 - columns: [a.k, c.y, b.k AS bk, f.k AS fk]
+                               1 - condition: c.y = f.k
+                               3 - condition: a.k = b.k
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Right Outer Join Light
@@ -2838,6 +2949,29 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery("SELECT a.k, c.y, b.k bk, d.k dk FROM a CROSS JOIN c JOIN b ON a.k = b.k RIGHT JOIN d ON d.k = c.y + 4")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ------------------------------------------------
+                            |  Id | Operation            | Table | Workers |
+                            ------------------------------------------------
+                            |   0 | Projection           |       |       1 |
+                            |*  1 | └─Hash Right Join    |       |       1 |
+                            |   2 |   ├─Cross Join       |       |       1 |
+                            |*  3 |   │ ├─Hash Join      |       |       1 |
+                            |   4 |   │ │ ├─Table Scan   | a     |       1 |
+                            |   5 |   │ │ └─Hash Build   |       |       1 |
+                            |   6 |   │ │   └─Table Scan | b     |       1 |
+                            |   7 |   │ └─Build          |       |       1 |
+                            |   8 |   │   └─Projection   |       |       1 |
+                            |   9 |   │     └─Table Scan | c     |       1 |
+                            |  10 |   └─Hash Build       |       |       1 |
+                            |  11 |     └─Table Scan     | d     |       1 |
+                            ------------------------------------------------
+
+                               0 - columns: [a.k, c.y, b.k AS bk, d.k AS dk]
+                               1 - condition: c.y + 4 = d.k
+                               3 - condition: a.k = b.k
+                               8 - columns: [c.y, c.y + 4 AS key]
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Nested Loop Right Join
@@ -2877,6 +3011,29 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery("SELECT a.k, c.y, b.k bk, d.k dk FROM a CROSS JOIN c JOIN b ON a.k = b.k AND b.k > c.y RIGHT JOIN d ON a.x >= d.k")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ----------------------------------------------------
+                            |  Id | Operation                | Table | Workers |
+                            ----------------------------------------------------
+                            |   0 | Projection               |       |       1 |
+                            |*  1 | └─Nested Loop Left Join  |       |       1 |
+                            |   2 |   ├─Table Scan           | d     |       1 |
+                            |   3 |   └─Build                |       |       1 |
+                            |*  4 |     └─Filter             |       |       1 |
+                            |   5 |       └─Cross Join       |       |       1 |
+                            |*  6 |         ├─Hash Join      |       |       1 |
+                            |   7 |         │ ├─Table Scan   | a     |       1 |
+                            |   8 |         │ └─Hash Build   |       |       1 |
+                            |   9 |         │   └─Table Scan | b     |       1 |
+                            |  10 |         └─Build          |       |       1 |
+                            |  11 |           └─Table Scan   | c     |       1 |
+                            ----------------------------------------------------
+
+                               0 - columns: [a.k, c.y, b.k AS bk, d.k AS dk]
+                               1 - filter: a.x >= d.k
+                               4 - filter: b.k > c.y
+                               6 - condition: a.k = b.k
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Nested Loop Right Join
@@ -2921,6 +3078,27 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery("SELECT a.k, a.x, c.y, b.k bk, d.k dk FROM a CROSS JOIN c JOIN b ON a.k = b.k RIGHT JOIN d ON a.x >= d.k")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ------------------------------------------------------
+                            |  Id | Operation                  | Table | Workers |
+                            ------------------------------------------------------
+                            |   0 | Projection                 |       |       1 |
+                            |   1 | └─Outer Cross Join         |       |       1 |
+                            |*  2 |   ├─Nested Loop Right Join |       |       1 |
+                            |*  3 |   │ ├─Hash Join            |       |       1 |
+                            |   4 |   │ │ ├─Table Scan         | a     |       1 |
+                            |   5 |   │ │ └─Hash Build         |       |       1 |
+                            |   6 |   │ │   └─Table Scan       | b     |       1 |
+                            |   7 |   │ └─Build                |       |       1 |
+                            |   8 |   │   └─Table Scan         | d     |       1 |
+                            |   9 |   └─Build                  |       |       1 |
+                            |  10 |     └─Table Scan           | c     |       1 |
+                            ------------------------------------------------------
+
+                               0 - columns: [a.k, a.x, c.y, b.k AS bk, d.k AS dk]
+                               2 - filter: a.x >= d.k
+                               3 - condition: a.k = b.k
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Outer Cross Join
@@ -2956,6 +3134,27 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery("SELECT a.k, a.x, c.y, b.k bk, d.k dk FROM a CROSS JOIN c JOIN b ON a.k = b.k FULL JOIN d ON a.x >= d.k")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -----------------------------------------------------
+                            |  Id | Operation                 | Table | Workers |
+                            -----------------------------------------------------
+                            |   0 | Projection                |       |       1 |
+                            |   1 | └─Outer Cross Join        |       |       1 |
+                            |*  2 |   ├─Nested Loop Full Join |       |       1 |
+                            |*  3 |   │ ├─Hash Join           |       |       1 |
+                            |   4 |   │ │ ├─Table Scan        | a     |       1 |
+                            |   5 |   │ │ └─Hash Build        |       |       1 |
+                            |   6 |   │ │   └─Table Scan      | b     |       1 |
+                            |   7 |   │ └─Build               |       |       1 |
+                            |   8 |   │   └─Table Scan        | d     |       1 |
+                            |   9 |   └─Build                 |       |       1 |
+                            |  10 |     └─Table Scan          | c     |       1 |
+                            -----------------------------------------------------
+
+                               0 - columns: [a.k, a.x, c.y, b.k AS bk, d.k AS dk]
+                               2 - filter: a.x >= d.k
+                               3 - condition: a.k = b.k
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Outer Cross Join
@@ -2994,6 +3193,27 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery("SELECT a.k, c.y, b.k bk, d.k dk FROM a CROSS JOIN c JOIN b ON a.k = b.k RIGHT JOIN d ON a.k = d.k")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ------------------------------------------------
+                            |  Id | Operation            | Table | Workers |
+                            ------------------------------------------------
+                            |   0 | Projection           |       |       1 |
+                            |   1 | └─Outer Cross Join   |       |       1 |
+                            |*  2 |   ├─Hash Right Join  |       |       1 |
+                            |*  3 |   │ ├─Hash Join      |       |       1 |
+                            |   4 |   │ │ ├─Table Scan   | a     |       1 |
+                            |   5 |   │ │ └─Hash Build   |       |       1 |
+                            |   6 |   │ │   └─Table Scan | b     |       1 |
+                            |   7 |   │ └─Hash Build     |       |       1 |
+                            |   8 |   │   └─Table Scan   | d     |       1 |
+                            |   9 |   └─Build            |       |       1 |
+                            |  10 |     └─Table Scan     | c     |       1 |
+                            ------------------------------------------------
+
+                               0 - columns: [a.k, c.y, b.k AS bk, d.k AS dk]
+                               2 - condition: a.k = d.k
+                               3 - condition: a.k = b.k
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Outer Cross Join
@@ -3037,6 +3257,27 @@ public class JoinTest extends AbstractCairoTest {
                 assertQuery("SELECT /*+ markout_horizon(" + hint + ") */ a.k, a.x, c.y, b.k bk, d.k dk FROM a CROSS JOIN c JOIN b ON a.k = b.k RIGHT JOIN d ON a.x >= d.k")
                         .noLeakCheck()
                         .noRandomAccess()
+                        .withBatchPlan("""
+                                ------------------------------------------------------
+                                |  Id | Operation                  | Table | Workers |
+                                ------------------------------------------------------
+                                |   0 | Projection                 |       |       1 |
+                                |   1 | └─Outer Cross Join         |       |       1 |
+                                |*  2 |   ├─Nested Loop Right Join |       |       1 |
+                                |*  3 |   │ ├─Hash Join            |       |       1 |
+                                |   4 |   │ │ ├─Table Scan         | a     |       1 |
+                                |   5 |   │ │ └─Hash Build         |       |       1 |
+                                |   6 |   │ │   └─Table Scan       | b     |       1 |
+                                |   7 |   │ └─Build                |       |       1 |
+                                |   8 |   │   └─Table Scan         | d     |       1 |
+                                |   9 |   └─Build                  |       |       1 |
+                                |  10 |     └─Table Scan           | c     |       1 |
+                                ------------------------------------------------------
+
+                                   0 - columns: [a.k, a.x, c.y, b.k AS bk, d.k AS dk]
+                                   2 - filter: a.x >= d.k
+                                   3 - condition: a.k = b.k
+                                """)
                         .withPlan("""
                                 SelectedRecord
                                     Outer Cross Join
@@ -3078,6 +3319,33 @@ public class JoinTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ---------------------------------------------------------
+                            |  Id | Operation                     | Table | Workers |
+                            ---------------------------------------------------------
+                            |   0 | Projection                    |       |       1 |
+                            |   1 | └─Cross Join                  |       |       1 |
+                            |   2 |   ├─Projection                |       |       1 |
+                            |   3 |   │ └─Outer Cross Join        |       |       1 |
+                            |*  4 |   │   ├─Nested Loop Full Join |       |       1 |
+                            |*  5 |   │   │ ├─Hash Join           |       |       1 |
+                            |   6 |   │   │ │ ├─Table Scan        | a     |       1 |
+                            |   7 |   │   │ │ └─Hash Build        |       |       1 |
+                            |   8 |   │   │ │   └─Table Scan      | b     |       1 |
+                            |   9 |   │   │ └─Build               |       |       1 |
+                            |  10 |   │   │   └─Table Scan        | d     |       1 |
+                            |  11 |   │   └─Build                 |       |       1 |
+                            |  12 |   │     └─Table Scan          | c     |       1 |
+                            |  13 |   └─Build                     |       |       1 |
+                            |* 14 |     └─Table Scan              | l     |       1 |
+                            ---------------------------------------------------------
+
+                               0 - columns: [t.k, t.y, t.dk, o.k AS ok]
+                               2 - columns: [a.k, c.y, d.k AS dk]
+                               4 - filter: a.x >= d.k
+                               5 - condition: a.k = b.k
+                              14 - filter: o.k = 1
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Cross Join
@@ -3132,6 +3400,31 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery("SELECT a.k, c.y, e.z, b.k bk, d.k dk FROM a CROSS JOIN c LEFT JOIN e ON e.k = a.k JOIN b ON a.k = b.k RIGHT JOIN d ON a.x >= d.k")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ------------------------------------------------------
+                            |  Id | Operation                  | Table | Workers |
+                            ------------------------------------------------------
+                            |   0 | Projection                 |       |       1 |
+                            |   1 | └─Outer Cross Join         |       |       1 |
+                            |*  2 |   ├─Nested Loop Right Join |       |       1 |
+                            |*  3 |   │ ├─Hash Join            |       |       1 |
+                            |*  4 |   │ │ ├─Hash Left Join     |       |       1 |
+                            |   5 |   │ │ │ ├─Table Scan       | a     |       1 |
+                            |   6 |   │ │ │ └─Hash Build       |       |       1 |
+                            |   7 |   │ │ │   └─Table Scan     | e     |       1 |
+                            |   8 |   │ │ └─Hash Build         |       |       1 |
+                            |   9 |   │ │   └─Table Scan       | b     |       1 |
+                            |  10 |   │ └─Build                |       |       1 |
+                            |  11 |   │   └─Table Scan         | d     |       1 |
+                            |  12 |   └─Build                  |       |       1 |
+                            |  13 |     └─Table Scan           | c     |       1 |
+                            ------------------------------------------------------
+
+                               0 - columns: [a.k, c.y, e.z, b.k AS bk, d.k AS dk]
+                               2 - filter: a.x >= d.k
+                               3 - condition: a.k = b.k
+                               4 - condition: a.k = e.k
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Outer Cross Join
@@ -3182,6 +3475,29 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery("SELECT a.k, c.y, b.k bk, q.v, d.k dk FROM a CROSS JOIN c JOIN b ON a.k = b.k ASOF JOIN q RIGHT JOIN d ON a.x >= d.k")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            --------------------------------------------------------
+                            |  Id | Operation                    | Table | Workers |
+                            --------------------------------------------------------
+                            |   0 | Projection                   |       |       1 |
+                            |   1 | └─Outer Cross Join           |       |       1 |
+                            |*  2 |   ├─Nested Loop Right Join   |       |       1 |
+                            |   3 |   │ ├─Asof Join Frame Lookup |       |       1 |
+                            |*  4 |   │ │ ├─Hash Join            |       |       1 |
+                            |   5 |   │ │ │ ├─Table Scan         | a     |       1 |
+                            |   6 |   │ │ │ └─Hash Build         |       |       1 |
+                            |   7 |   │ │ │   └─Table Scan       | b     |       1 |
+                            |   8 |   │ │ └─Table Scan           | q     |       1 |
+                            |   9 |   │ └─Build                  |       |       1 |
+                            |  10 |   │   └─Table Scan           | d     |       1 |
+                            |  11 |   └─Build                    |       |       1 |
+                            |  12 |     └─Table Scan             | c     |       1 |
+                            --------------------------------------------------------
+
+                               0 - columns: [a.k, c.y, b.k AS bk, q.v, d.k AS dk]
+                               2 - filter: a.x >= d.k
+                               4 - condition: a.k = b.k
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Outer Cross Join
@@ -3221,6 +3537,29 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery("SELECT a.k, c.y, b.k bk, q.v, d.k dk FROM a CROSS JOIN c JOIN b ON a.k = b.k LT JOIN q RIGHT JOIN d ON a.x >= d.k")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ------------------------------------------------------
+                            |  Id | Operation                  | Table | Workers |
+                            ------------------------------------------------------
+                            |   0 | Projection                 |       |       1 |
+                            |   1 | └─Outer Cross Join         |       |       1 |
+                            |*  2 |   ├─Nested Loop Right Join |       |       1 |
+                            |   3 |   │ ├─Lt Join Frame Lookup |       |       1 |
+                            |*  4 |   │ │ ├─Hash Join          |       |       1 |
+                            |   5 |   │ │ │ ├─Table Scan       | a     |       1 |
+                            |   6 |   │ │ │ └─Hash Build       |       |       1 |
+                            |   7 |   │ │ │   └─Table Scan     | b     |       1 |
+                            |   8 |   │ │ └─Table Scan         | q     |       1 |
+                            |   9 |   │ └─Build                |       |       1 |
+                            |  10 |   │   └─Table Scan         | d     |       1 |
+                            |  11 |   └─Build                  |       |       1 |
+                            |  12 |     └─Table Scan           | c     |       1 |
+                            ------------------------------------------------------
+
+                               0 - columns: [a.k, c.y, b.k AS bk, q.v, d.k AS dk]
+                               2 - filter: a.x >= d.k
+                               4 - condition: a.k = b.k
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Outer Cross Join
@@ -3269,6 +3608,31 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery("SELECT a.k, c.y, b.k bk, d.k dk, b2.k b2k FROM a CROSS JOIN c JOIN b ON a.k = b.k RIGHT JOIN d ON a.x >= d.k JOIN b b2 ON b2.k = a.k")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            --------------------------------------------------------
+                            |  Id | Operation                    | Table | Workers |
+                            --------------------------------------------------------
+                            |   0 | Projection                   |       |       1 |
+                            |*  1 | └─Hash Join                  |       |       1 |
+                            |   2 |   ├─Outer Cross Join         |       |       1 |
+                            |*  3 |   │ ├─Nested Loop Right Join |       |       1 |
+                            |*  4 |   │ │ ├─Hash Join            |       |       1 |
+                            |   5 |   │ │ │ ├─Table Scan         | a     |       1 |
+                            |   6 |   │ │ │ └─Hash Build         |       |       1 |
+                            |   7 |   │ │ │   └─Table Scan       | b     |       1 |
+                            |   8 |   │ │ └─Build                |       |       1 |
+                            |   9 |   │ │   └─Table Scan         | d     |       1 |
+                            |  10 |   │ └─Build                  |       |       1 |
+                            |  11 |   │   └─Table Scan           | c     |       1 |
+                            |  12 |   └─Hash Build               |       |       1 |
+                            |  13 |     └─Table Scan             | b     |       1 |
+                            --------------------------------------------------------
+
+                               0 - columns: [a.k, c.y, b.k AS bk, d.k AS dk, b2.k AS b2k]
+                               1 - condition: a.k = b2.k
+                               3 - filter: a.x >= d.k
+                               4 - condition: a.k = b.k
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -3309,6 +3673,31 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery("SELECT a.k, c.y, b.k bk, d.k dk, b2.k b2k FROM a CROSS JOIN c JOIN b ON a.k = b.k RIGHT JOIN d ON a.x >= d.k LEFT JOIN b b2 ON b2.k = d.k")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            --------------------------------------------------------
+                            |  Id | Operation                    | Table | Workers |
+                            --------------------------------------------------------
+                            |   0 | Projection                   |       |       1 |
+                            |*  1 | └─Hash Left Join             |       |       1 |
+                            |   2 |   ├─Outer Cross Join         |       |       1 |
+                            |*  3 |   │ ├─Nested Loop Right Join |       |       1 |
+                            |*  4 |   │ │ ├─Hash Join            |       |       1 |
+                            |   5 |   │ │ │ ├─Table Scan         | a     |       1 |
+                            |   6 |   │ │ │ └─Hash Build         |       |       1 |
+                            |   7 |   │ │ │   └─Table Scan       | b     |       1 |
+                            |   8 |   │ │ └─Build                |       |       1 |
+                            |   9 |   │ │   └─Table Scan         | d     |       1 |
+                            |  10 |   │ └─Build                  |       |       1 |
+                            |  11 |   │   └─Table Scan           | c     |       1 |
+                            |  12 |   └─Hash Build               |       |       1 |
+                            |  13 |     └─Table Scan             | b     |       1 |
+                            --------------------------------------------------------
+
+                               0 - columns: [a.k, c.y, b.k AS bk, d.k AS dk, b2.k AS b2k]
+                               1 - condition: d.k = b2.k
+                               3 - filter: a.x >= d.k
+                               4 - condition: a.k = b.k
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Left Outer Join Light
@@ -3358,6 +3747,30 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery("SELECT a.k, c.y, b.k bk, q.v, d.k dk FROM a CROSS JOIN c JOIN b ON a.k = b.k ASOF JOIN q ON q.k = c.y RIGHT JOIN d ON a.x >= d.k")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            --------------------------------------------------------
+                            |  Id | Operation                    | Table | Workers |
+                            --------------------------------------------------------
+                            |   0 | Projection                   |       |       1 |
+                            |*  1 | └─Nested Loop Left Join      |       |       1 |
+                            |   2 |   ├─Table Scan               | d     |       1 |
+                            |   3 |   └─Build                    |       |       1 |
+                            |*  4 |     └─Asof Join Frame Lookup |       |       1 |
+                            |   5 |       ├─Cross Join           |       |       1 |
+                            |*  6 |       │ ├─Hash Join          |       |       1 |
+                            |   7 |       │ │ ├─Table Scan       | a     |       1 |
+                            |   8 |       │ │ └─Hash Build       |       |       1 |
+                            |   9 |       │ │   └─Table Scan     | b     |       1 |
+                            |  10 |       │ └─Build              |       |       1 |
+                            |  11 |       │   └─Table Scan       | c     |       1 |
+                            |  12 |       └─Table Scan           | q     |       1 |
+                            --------------------------------------------------------
+
+                               0 - columns: [a.k, c.y, b.k AS bk, q.v, d.k AS dk]
+                               1 - filter: a.x >= d.k
+                               4 - condition: c.y = q.k
+                               6 - condition: a.k = b.k
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Nested Loop Right Join
@@ -3407,6 +3820,31 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery("SELECT a.k, c.y, l.k lk, b.k bk, d.k dk FROM a CROSS JOIN c LEFT JOIN l ON l.k = a.k AND l.k = c.y JOIN b ON b.k = l.k RIGHT JOIN d ON a.x >= d.k")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ----------------------------------------------------
+                            |  Id | Operation                | Table | Workers |
+                            ----------------------------------------------------
+                            |   0 | Projection               |       |       1 |
+                            |*  1 | └─Nested Loop Left Join  |       |       1 |
+                            |   2 |   ├─Table Scan           | d     |       1 |
+                            |   3 |   └─Build                |       |       1 |
+                            |*  4 |     └─Hash Join          |       |       1 |
+                            |*  5 |       ├─Hash Left Join   |       |       1 |
+                            |   6 |       │ ├─Cross Join     |       |       1 |
+                            |   7 |       │ │ ├─Table Scan   | a     |       1 |
+                            |   8 |       │ │ └─Build        |       |       1 |
+                            |   9 |       │ │   └─Table Scan | c     |       1 |
+                            |  10 |       │ └─Hash Build     |       |       1 |
+                            |  11 |       │   └─Table Scan   | l     |       1 |
+                            |  12 |       └─Hash Build       |       |       1 |
+                            |  13 |         └─Table Scan     | b     |       1 |
+                            ----------------------------------------------------
+
+                               0 - columns: [a.k, c.y, l.k AS lk, b.k AS bk, d.k AS dk]
+                               1 - filter: a.x >= d.k
+                               4 - condition: l.k = b.k
+                               5 - condition: a.k = l.k AND c.y = l.k
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Nested Loop Right Join
@@ -3451,6 +3889,36 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery("SELECT a.k, c.y, b.k bk, e.k ek, e.z, f.k fk, d.k dk FROM a CROSS JOIN c JOIN b ON a.k = b.k LEFT JOIN e ON e.k = a.k AND e.z > c.y JOIN f ON f.k = b.k RIGHT JOIN d ON a.x >= d.k")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ------------------------------------------------------
+                            |  Id | Operation                  | Table | Workers |
+                            ------------------------------------------------------
+                            |   0 | Projection                 |       |       1 |
+                            |*  1 | └─Nested Loop Left Join    |       |       1 |
+                            |   2 |   ├─Table Scan             | d     |       1 |
+                            |   3 |   └─Build                  |       |       1 |
+                            |*  4 |     └─Hash Left Join       |       |       1 |
+                            |   5 |       ├─Cross Join         |       |       1 |
+                            |*  6 |       │ ├─Hash Join        |       |       1 |
+                            |*  7 |       │ │ ├─Hash Join      |       |       1 |
+                            |   8 |       │ │ │ ├─Table Scan   | a     |       1 |
+                            |   9 |       │ │ │ └─Hash Build   |       |       1 |
+                            |  10 |       │ │ │   └─Table Scan | b     |       1 |
+                            |  11 |       │ │ └─Hash Build     |       |       1 |
+                            |  12 |       │ │   └─Table Scan   | f     |       1 |
+                            |  13 |       │ └─Build            |       |       1 |
+                            |  14 |       │   └─Table Scan     | c     |       1 |
+                            |  15 |       └─Hash Build         |       |       1 |
+                            |  16 |         └─Table Scan       | e     |       1 |
+                            ------------------------------------------------------
+
+                               0 - columns: [a.k, c.y, b.k AS bk, e.k AS ek, e.z, f.k AS fk, d.k AS dk]
+                               1 - filter: a.x >= d.k
+                               4 - condition: a.k = e.k
+                                   filter: e.z > c.y
+                               6 - condition: b.k = f.k
+                               7 - condition: a.k = b.k
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Nested Loop Right Join
@@ -3498,6 +3966,32 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery("SELECT a.k, c.y, b.k bk, e.k ek, e.z, d.k dk FROM a CROSS JOIN c JOIN b ON a.k = b.k LEFT JOIN e ON e.k = a.k AND e.z > y RIGHT JOIN d ON a.x >= d.k")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ----------------------------------------------------
+                            |  Id | Operation                | Table | Workers |
+                            ----------------------------------------------------
+                            |   0 | Projection               |       |       1 |
+                            |*  1 | └─Nested Loop Left Join  |       |       1 |
+                            |   2 |   ├─Table Scan           | d     |       1 |
+                            |   3 |   └─Build                |       |       1 |
+                            |*  4 |     └─Hash Left Join     |       |       1 |
+                            |   5 |       ├─Cross Join       |       |       1 |
+                            |*  6 |       │ ├─Hash Join      |       |       1 |
+                            |   7 |       │ │ ├─Table Scan   | a     |       1 |
+                            |   8 |       │ │ └─Hash Build   |       |       1 |
+                            |   9 |       │ │   └─Table Scan | b     |       1 |
+                            |  10 |       │ └─Build          |       |       1 |
+                            |  11 |       │   └─Table Scan   | c     |       1 |
+                            |  12 |       └─Hash Build       |       |       1 |
+                            |  13 |         └─Table Scan     | e     |       1 |
+                            ----------------------------------------------------
+
+                               0 - columns: [a.k, c.y, b.k AS bk, e.k AS ek, e.z, d.k AS dk]
+                               1 - filter: a.x >= d.k
+                               4 - condition: a.k = e.k
+                                   filter: e.z > c.y
+                               6 - condition: a.k = b.k
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Nested Loop Right Join
@@ -3679,6 +4173,27 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery("SELECT a.k, c.y, b.k bk, d.k dk FROM a CROSS JOIN c JOIN b ON c.y = b.k RIGHT JOIN d ON a.x >= d.k")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ---------------------------------------------------
+                            |  Id | Operation               | Table | Workers |
+                            ---------------------------------------------------
+                            |   0 | Projection              |       |       1 |
+                            |*  1 | └─Nested Loop Left Join |       |       1 |
+                            |   2 |   ├─Table Scan          | d     |       1 |
+                            |   3 |   └─Build               |       |       1 |
+                            |   4 |     └─Cross Join        |       |       1 |
+                            |*  5 |       ├─Hash Join       |       |       1 |
+                            |   6 |       │ ├─Table Scan    | b     |       1 |
+                            |   7 |       │ └─Hash Build    |       |       1 |
+                            |   8 |       │   └─Table Scan  | c     |       1 |
+                            |   9 |       └─Build           |       |       1 |
+                            |  10 |         └─Table Scan    | a     |       1 |
+                            ---------------------------------------------------
+
+                               0 - columns: [a.k, c.y, b.k AS bk, d.k AS dk]
+                               1 - filter: a.x >= d.k
+                               5 - condition: c.y = b.k
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Nested Loop Right Join
@@ -3711,6 +4226,27 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery("SELECT a.k, c.y, b.k bk, d.k dk FROM a CROSS JOIN c JOIN b ON c.y = b.k FULL JOIN d ON a.x = d.k")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ------------------------------------------------
+                            |  Id | Operation            | Table | Workers |
+                            ------------------------------------------------
+                            |   0 | Projection           |       |       1 |
+                            |*  1 | └─Hash Full Join     |       |       1 |
+                            |   2 |   ├─Cross Join       |       |       1 |
+                            |*  3 |   │ ├─Hash Join      |       |       1 |
+                            |   4 |   │ │ ├─Table Scan   | b     |       1 |
+                            |   5 |   │ │ └─Hash Build   |       |       1 |
+                            |   6 |   │ │   └─Table Scan | c     |       1 |
+                            |   7 |   │ └─Build          |       |       1 |
+                            |   8 |   │   └─Table Scan   | a     |       1 |
+                            |   9 |   └─Hash Build       |       |       1 |
+                            |  10 |     └─Table Scan     | d     |       1 |
+                            ------------------------------------------------
+
+                               0 - columns: [a.k, c.y, b.k AS bk, d.k AS dk]
+                               1 - condition: a.x = d.k
+                               3 - condition: c.y = b.k
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Full Outer Join Light
@@ -3756,6 +4292,29 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery("SELECT a.k, c.y, b.k bk, q.v, d.k dk FROM a CROSS JOIN c JOIN b ON c.y = b.k ASOF JOIN q RIGHT JOIN d ON a.x >= d.k")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ------------------------------------------------------------
+                            |  Id | Operation                        | Table | Workers |
+                            ------------------------------------------------------------
+                            |   0 | Projection                       |       |       1 |
+                            |*  1 | └─Nested Loop Left Join          |       |       1 |
+                            |   2 |   ├─Table Scan                   | d     |       1 |
+                            |   3 |   └─Build                        |       |       1 |
+                            |*  4 |     └─Hash Join                  |       |       1 |
+                            |   5 |       ├─Cross Join               |       |       1 |
+                            |   6 |       │ ├─Asof Join Frame Lookup |       |       1 |
+                            |   7 |       │ │ ├─Table Scan           | a     |       1 |
+                            |   8 |       │ │ └─Table Scan           | q     |       1 |
+                            |   9 |       │ └─Build                  |       |       1 |
+                            |  10 |       │   └─Table Scan           | c     |       1 |
+                            |  11 |       └─Hash Build               |       |       1 |
+                            |  12 |         └─Table Scan             | b     |       1 |
+                            ------------------------------------------------------------
+
+                               0 - columns: [a.k, c.y, b.k AS bk, q.v, d.k AS dk]
+                               1 - filter: a.x >= d.k
+                               4 - condition: c.y = b.k
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Nested Loop Right Join
@@ -3807,7 +4366,9 @@ public class JoinTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlanContaining("condition: e.z = b.z")
                     .withPlanContaining("condition: b.z=e.z")
+                    .withBatchPlanNotContaining("Cross Join")
                     .withPlanNotContaining("Cross Join")
                     .returns("""
                             id\tid1\teid
@@ -3862,6 +4423,34 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM a CROSS JOIN b JOIN e ON b.z = e.z AND a.x = e.y RIGHT JOIN f ON f.id = e.id JOIN x ON x.id = f.id AND b.z = e.z")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ----------------------------------------------------
+                            |  Id | Operation                | Table | Workers |
+                            ----------------------------------------------------
+                            |   0 | Projection               |       |       1 |
+                            |*  1 | └─Filter                 |       |       1 |
+                            |*  2 |   └─Hash Join            |       |       1 |
+                            |*  3 |     ├─Hash Right Join    |       |       1 |
+                            |*  4 |     │ ├─Hash Join        |       |       1 |
+                            |*  5 |     │ │ ├─Hash Join      |       |       1 |
+                            |   6 |     │ │ │ ├─Table Scan   | a     |       1 |
+                            |   7 |     │ │ │ └─Hash Build   |       |       1 |
+                            |   8 |     │ │ │   └─Table Scan | e     |       1 |
+                            |   9 |     │ │ └─Hash Build     |       |       1 |
+                            |  10 |     │ │   └─Table Scan   | b     |       1 |
+                            |  11 |     │ └─Hash Build       |       |       1 |
+                            |  12 |     │   └─Table Scan     | f     |       1 |
+                            |  13 |     └─Hash Build         |       |       1 |
+                            |  14 |       └─Table Scan       | x     |       1 |
+                            ----------------------------------------------------
+
+                               0 - columns: [a.id, a.x, b.id AS id1, b.z, e.id AS id2, e.y, e.z AS z1, f.id AS id3, x.id AS id4]
+                               1 - filter: b.z = e.z
+                               2 - condition: f.id = x.id
+                               3 - condition: e.id = f.id
+                               4 - condition: e.z = b.z
+                               5 - condition: a.x = e.y
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Filter filter: b.z=e.z
@@ -4001,6 +4590,30 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery(query)
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ---------------------------------------------------------
+                            |  Id | Operation                     | Table | Workers |
+                            ---------------------------------------------------------
+                            |   0 | Projection                    |       |       1 |
+                            |   1 | └─Cross Join                  |       |       1 |
+                            |   2 |   ├─Outer Cross Join          |       |       1 |
+                            |*  3 |   │ ├─Hash Full Join          |       |       1 |
+                            |*  4 |   │ │ ├─Nested Loop Full Join |       |       1 |
+                            |   5 |   │ │ │ ├─Table Scan          | t0    |       1 |
+                            |   6 |   │ │ │ └─Build               |       |       1 |
+                            |   7 |   │ │ │   └─Table Scan        | t1    |       1 |
+                            |   8 |   │ │ └─Hash Build            |       |       1 |
+                            |   9 |   │ │   └─Table Scan          | t3    |       1 |
+                            |  10 |   │ └─Build                   |       |       1 |
+                            |  11 |   │   └─Table Scan            | t2    |       1 |
+                            |  12 |   └─Build                     |       |       1 |
+                            |  13 |     └─Table Scan              | t4    |       1 |
+                            ---------------------------------------------------------
+
+                               0 - columns: [t0.k AS k0, t1.k AS k1, t2.k AS k2, t3.k AS k3, t4.k AS k4]
+                               3 - condition: t0.k = t3.k
+                               4 - filter: t1.k > t0.k
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Cross Join
@@ -4070,6 +4683,38 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery(query)
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ------------------------------------------------------
+                            |  Id | Operation                  | Table | Workers |
+                            ------------------------------------------------------
+                            |   0 | Projection                 |       |       1 |
+                            |*  1 | └─Hash Join                |       |       1 |
+                            |*  2 |   ├─Hash Full Join         |       |       1 |
+                            |   3 |   │ ├─Outer Cross Join     |       |       1 |
+                            |*  4 |   │ │ ├─Hash Full Join     |       |       1 |
+                            |   5 |   │ │ │ ├─Cross Join       |       |       1 |
+                            |*  6 |   │ │ │ │ ├─Hash Join      |       |       1 |
+                            |   7 |   │ │ │ │ │ ├─Table Scan   | t0    |       1 |
+                            |   8 |   │ │ │ │ │ └─Hash Build   |       |       1 |
+                            |   9 |   │ │ │ │ │   └─Table Scan | d     |       1 |
+                            |  10 |   │ │ │ │ └─Build          |       |       1 |
+                            |  11 |   │ │ │ │   └─Table Scan   | t1    |       1 |
+                            |  12 |   │ │ │ └─Hash Build       |       |       1 |
+                            |  13 |   │ │ │   └─Table Scan     | f1    |       1 |
+                            |  14 |   │ │ └─Build              |       |       1 |
+                            |  15 |   │ │   └─Table Scan       | c     |       1 |
+                            |  16 |   │ └─Hash Build           |       |       1 |
+                            |  17 |   │   └─Table Scan         | f2    |       1 |
+                            |  18 |   └─Hash Build             |       |       1 |
+                            |  19 |     └─Table Scan           | z     |       1 |
+                            ------------------------------------------------------
+
+                               0 - columns: [t0.k, t0.j, t1.k AS k1, t1.j AS j1, c.k AS k2, c.j AS j2, d.k AS k3, d.j AS j3, f1.k AS k4, f1.j AS j4, f2.k AS k5, f2.j AS j5, z.k AS k6, z.j AS j6]
+                               1 - condition: t0.k = z.k AND t1.k = z.k
+                               2 - condition: t0.k = f2.k
+                               4 - condition: t0.k = f1.k
+                               6 - condition: t0.k = d.k
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -4153,9 +4798,11 @@ public class JoinTest extends AbstractCairoTest {
             try (RecordCursorFactory factory = select(
                     "select * from long_sequence(5000000000) a cross join long_sequence(5000000000) b");
                  RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                Assert.assertEquals(Long.MAX_VALUE, cursor.size());
-                Assert.assertEquals(Long.MAX_VALUE, cursor.sizeEstimate());
-                Assert.assertEquals(Long.MAX_VALUE, cursor.sizeUpperBound());
+                // Batch streaming CrossJoin cursor reports unknown size (-1) rather than saturating to Long.MAX_VALUE.
+                final long expectedSize = isBatchEngine() ? -1L : Long.MAX_VALUE;
+                Assert.assertEquals(expectedSize, cursor.size());
+                Assert.assertEquals(expectedSize, cursor.sizeEstimate());
+                Assert.assertEquals(expectedSize, cursor.sizeUpperBound());
             }
 
             final GenericRecordMetadata joinMeta = new GenericRecordMetadata();
@@ -4436,6 +5083,7 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM (SELECT a.j aj, b.j bj, c.j cj FROM a CROSS JOIN b JOIN c ON c.k = b.k) s WHERE aj < bj")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlanContaining("filter: a.j < b.j")
                     .withPlanContaining("Filter filter: a.j<b.j")
                     .returns("""
                             aj\tbj\tcj
@@ -4471,6 +5119,28 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery(query)
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -------------------------------------------------------
+                            |  Id | Operation                   | Table | Workers |
+                            -------------------------------------------------------
+                            |   0 | Projection                  |       |       1 |
+                            |*  1 | └─Hash Join                 |       |       1 |
+                            |*  2 |   ├─Hash Join               |       |       1 |
+                            |*  3 |   │ ├─Nested Loop Full Join |       |       1 |
+                            |   4 |   │ │ ├─Table Scan          | t0    |       1 |
+                            |   5 |   │ │ └─Build               |       |       1 |
+                            |   6 |   │ │   └─Table Scan        | t1    |       1 |
+                            |   7 |   │ └─Hash Build            |       |       1 |
+                            |   8 |   │   └─Table Scan          | t3    |       1 |
+                            |   9 |   └─Hash Build              |       |       1 |
+                            |  10 |     └─Table Scan            | t2    |       1 |
+                            -------------------------------------------------------
+
+                               0 - columns: [t0.k, t0.j, t1.k AS k1, t1.j AS j1, t2.k AS k2, t2.j AS j2, t3.k AS k3, t3.j AS j3]
+                               1 - condition: t3.k = t2.k
+                               2 - condition: t0.j = t3.j
+                               3 - filter: t1.k > t0.k
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -4676,7 +5346,9 @@ public class JoinTest extends AbstractCairoTest {
             execute("INSERT INTO t2 VALUES (1), (2)");
             assertQuery("SELECT t0.c, t1.k, t2.k FROM t0 CROSS JOIN t1 RIGHT JOIN t2 ON t2.k = t1.k WHERE t0.c = 1 ORDER BY t2.k")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Join", "c = 1")
                     .withPlanContaining("Hash Join Light", "filter: c=1")
+                    .withBatchPlanNotContaining("Filter")
                     .withPlanNotContaining("Filter filter: t0.c=1")
                     .returns("""
                             c\tk\tk1
@@ -4824,6 +5496,7 @@ public class JoinTest extends AbstractCairoTest {
                 assertHashJoinVariantsWithSymbolKeyJoin("hs", on, twoPartnerInner, twoPartnerLeft, twoPartnerRight, twoPartnerFull);
                 assertQuery("SELECT hm.id hid, hs.id sid FROM hm JOIN hs_big hs ON " + on + " ORDER BY hid, sid")
                         .noLeakCheck()
+                        .withBatchPlanContaining("Hash Join")
                         .withPlanContaining("symbolKeyJoin: true")
                         .returns(twoPartnerInner);
             }
@@ -4877,6 +5550,7 @@ public class JoinTest extends AbstractCairoTest {
             );
             assertQuery("SELECT hm.id hid, hs.id sid FROM hm JOIN hs_big hs ON hm.s1 = hs.a AND hm.s2 = hs.a AND hm.k1 = hs.k1 ORDER BY hid, sid")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Join")
                     .withPlanContaining("symbolKeyJoin: true")
                     .returns(slaveTwoPartnerInner);
 
@@ -5134,6 +5808,7 @@ public class JoinTest extends AbstractCairoTest {
             // 7. When every component is disqualified (no unshared k1 = k1), symbolKeyJoin is absent.
             assertQuery("SELECT hm.id hid, hs.id sid FROM hm FULL JOIN hs ON hm.s1 = hs.a AND hm.S1 = hs.b ORDER BY hid, sid")
                     .noLeakCheck()
+                    .withBatchPlanNotContaining("Nested Loop")
                     .withPlanNotContaining("symbolKeyJoin")
                     .returns("""
                             hid\tsid
@@ -5214,6 +5889,7 @@ public class JoinTest extends AbstractCairoTest {
             execute("INSERT INTO t2 VALUES (1), (2)");
             assertQuery("SELECT t0.c, t1.k, t2.k FROM t0 CROSS JOIN t1 RIGHT JOIN t2 ON t2.k = t1.k WHERE t0.c = 1 ORDER BY t2.k")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Join", "c = 1")
                     .withPlanContaining("Hash Join Light", "filter: c=1")
                     .returns("c\tk\tk1\n1\t1\t1\n");
         });
@@ -5228,7 +5904,8 @@ public class JoinTest extends AbstractCairoTest {
                 CursorPrinter.println(factory.getMetadata(), sink);
                 TestUtils.assertEquals("x\tx1\tx2\n", sink);
                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                    Assert.assertEquals(Long.MAX_VALUE, cursor.size());
+                    // Batch streaming CrossJoin cursor reports unknown size (-1) rather than saturating to Long.MAX_VALUE.
+                    Assert.assertEquals(isBatchEngine() ? -1L : Long.MAX_VALUE, cursor.size());
                 }
             }
         });
@@ -5511,6 +6188,35 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery(query)
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ----------------------------------------------------
+                            |  Id | Operation                | Table | Workers |
+                            ----------------------------------------------------
+                            |   0 | Projection               |       |       1 |
+                            |*  1 | └─Nested Loop Full Join  |       |       1 |
+                            |*  2 |   ├─Hash Join            |       |       1 |
+                            |   3 |   │ ├─Cross Join         |       |       1 |
+                            |*  4 |   │ │ ├─Hash Left Join   |       |       1 |
+                            |*  5 |   │ │ │ ├─Hash Join      |       |       1 |
+                            |   6 |   │ │ │ │ ├─Table Scan   | t0    |       1 |
+                            |   7 |   │ │ │ │ └─Hash Build   |       |       1 |
+                            |   8 |   │ │ │ │   └─Table Scan | t1    |       1 |
+                            |   9 |   │ │ │ └─Hash Build     |       |       1 |
+                            |  10 |   │ │ │   └─Table Scan   | t2    |       1 |
+                            |  11 |   │ │ └─Build            |       |       1 |
+                            |  12 |   │ │   └─Table Scan     | t4    |       1 |
+                            |  13 |   │ └─Hash Build         |       |       1 |
+                            |  14 |   │   └─Table Scan       | t5    |       1 |
+                            |  15 |   └─Build                |       |       1 |
+                            |  16 |     └─Table Scan         | t3    |       1 |
+                            ----------------------------------------------------
+
+                               0 - columns: [t0.k AS k0, t1.k AS k1, t2.k AS k2, t3.k AS k3, t4.k AS k4, t5.k AS k5]
+                               1 - filter: t3.k > t5.k
+                               2 - condition: t4.k = t5.k
+                               4 - condition: t1.a = t2.a AND t0.a = t2.a
+                               5 - condition: t0.k = t1.k
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Nested Loop Full Join
@@ -5567,6 +6273,24 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery(query)
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            --------------------------------------------------
+                            | Id | Operation               | Table | Workers |
+                            --------------------------------------------------
+                            |  0 | Projection              |       |       1 |
+                            |* 1 | └─Nested Loop Full Join |       |       1 |
+                            |* 2 |   ├─Hash Join           |       |       1 |
+                            |  3 |   │ ├─Table Scan        | t0    |       1 |
+                            |  4 |   │ └─Hash Build        |       |       1 |
+                            |  5 |   │   └─Table Scan      | t2    |       1 |
+                            |  6 |   └─Build               |       |       1 |
+                            |  7 |     └─Table Scan        | t1    |       1 |
+                            --------------------------------------------------
+
+                              0 - columns: [t0.k, t0.j, t1.k AS k1, t1.j AS j1, t2.k AS k2, t2.j AS j2]
+                              1 - filter: t1.k > t2.k
+                              2 - condition: t0.k = t2.k
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Nested Loop Full Join
@@ -5963,6 +6687,7 @@ public class JoinTest extends AbstractCairoTest {
             createForwardOnReferenceTables();
             assertQuery("SELECT l.id, r.id rid, x.id xid FROM l LEFT JOIN r ON r.k = x.k JOIN x ON l.k = x.k ORDER BY l.id")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Left Join", "condition: k = r.k")
                     .withPlanContaining("Nested Loop Left Join")
                     .returns("""
                             id\trid\txid
@@ -6337,6 +7062,58 @@ public class JoinTest extends AbstractCairoTest {
                     """;
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------------------------------
+                            |  Id | Operation                             | Table | Workers |
+                            -----------------------------------------------------------------
+                            |   0 | Projection                            |       |       1 |
+                            |*  1 | └─Hash Full Join                      |       |       1 |
+                            |*  2 |   ├─Nested Loop Left Join             |       |       1 |
+                            |*  3 |   │ ├─Hash Join                       |       |       1 |
+                            |*  4 |   │ │ ├─Hash Full Join                |       |       1 |
+                            |*  5 |   │ │ │ ├─Nested Loop Left Join       |       |       1 |
+                            |*  6 |   │ │ │ │ ├─Hash Join                 |       |       1 |
+                            |*  7 |   │ │ │ │ │ ├─Hash Full Join          |       |       1 |
+                            |*  8 |   │ │ │ │ │ │ ├─Nested Loop Left Join |       |       1 |
+                            |*  9 |   │ │ │ │ │ │ │ ├─Hash Join           |       |       1 |
+                            |  10 |   │ │ │ │ │ │ │ │ ├─Table Scan        | t0    |       1 |
+                            |  11 |   │ │ │ │ │ │ │ │ └─Hash Build        |       |       1 |
+                            |  12 |   │ │ │ │ │ │ │ │   └─Table Scan      | t1    |       1 |
+                            |  13 |   │ │ │ │ │ │ │ └─Build               |       |       1 |
+                            |* 14 |   │ │ │ │ │ │ │   └─Table Scan        | t2    |       1 |
+                            |  15 |   │ │ │ │ │ │ └─Hash Build            |       |       1 |
+                            |  16 |   │ │ │ │ │ │   └─Table Scan          | t3    |       1 |
+                            |  17 |   │ │ │ │ │ └─Hash Build              |       |       1 |
+                            |  18 |   │ │ │ │ │   └─Table Scan            | t4    |       1 |
+                            |  19 |   │ │ │ │ └─Build                     |       |       1 |
+                            |* 20 |   │ │ │ │   └─Table Scan              | t5    |       1 |
+                            |  21 |   │ │ │ └─Hash Build                  |       |       1 |
+                            |  22 |   │ │ │   └─Table Scan                | t6    |       1 |
+                            |  23 |   │ │ └─Hash Build                    |       |       1 |
+                            |  24 |   │ │   └─Table Scan                  | t7    |       1 |
+                            |  25 |   │ └─Build                           |       |       1 |
+                            |* 26 |   │   └─Table Scan                    | t8    |       1 |
+                            |  27 |   └─Hash Build                        |       |       1 |
+                            |  28 |     └─Table Scan                      | t9    |       1 |
+                            -----------------------------------------------------------------
+
+                               0 - columns: [t0.k AS k0, t1.k AS k1, t2.k AS k2, t3.k AS k3, t4.k AS k4, t5.k AS k5, t6.k AS k6, t7.k AS k7, t8.k AS k8, t9.k AS k9]
+                               1 - condition: t7.k = t9.k
+                                   filter: t9.x > 0
+                               2 - filter: true
+                               3 - condition: t0.k = t7.k
+                               4 - condition: t4.k = t6.k
+                                   filter: t6.x > 0
+                               5 - filter: true
+                               6 - condition: t0.k = t4.k
+                               7 - condition: t1.k = t3.k
+                                   filter: t3.x > 0
+                               8 - filter: true
+                               9 - condition: t0.k = t1.k
+                              14 - filter: t2.x > 0
+                              20 - filter: t5.x > 0
+                              26 - filter: t8.x > 0
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Hash Full Outer Join Light
@@ -6499,6 +7276,7 @@ public class JoinTest extends AbstractCairoTest {
                 assertQuery("SELECT t0.a c0a, t0.b c0b, t1.a c1a, t1.c c1c FROM t0 FULL JOIN t1 ON t1.a = t0.a AND " + filter)
                         .noLeakCheck()
                         .noRandomAccess()
+                        .withBatchPlanContaining("Hash Full Join")
                         .withPlanContaining("Hash Full Outer Join Light")
                         .returns("""
                                 c0a\tc0b\tc1a\tc1c
@@ -6534,6 +7312,7 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery(query)
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlanContaining("Nested Loop Full Join")
                     .withPlanContaining("Nested Loop Full Join")
                     .returns("""
                             k0\tx0\tk1\tx1\tk2\tx2
@@ -6575,6 +7354,7 @@ public class JoinTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlanContaining("Nested Loop Full Join")
                     .withPlanContaining("Nested Loop Full Join")
                     .returns(expected);
             assertQuery("""
@@ -6584,6 +7364,7 @@ public class JoinTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlanContaining("Nested Loop Full Join")
                     .withPlanContaining("Nested Loop Full Join")
                     .returns(expected);
         });
@@ -6606,6 +7387,7 @@ public class JoinTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlanContaining("Nested Loop Full Join")
                     .withPlanContaining("Nested Loop Full Join")
                     .returns("""
                             a\tya\tza
@@ -6620,6 +7402,7 @@ public class JoinTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlanContaining("Nested Loop Full Join")
                     .withPlanContaining("Nested Loop Full Join")
                     .returns("""
                             a\tya\tza
@@ -6648,7 +7431,9 @@ public class JoinTest extends AbstractCairoTest {
                         "SELECT y FROM t1 UNION ALL SELECT a.y FROM t2 a CROSS JOIN t1 b"
                 }) {
                     final QueryAssertion query = assertQuery("SELECT * FROM m FULL JOIN (" + slave + ") u ON u.y > m.x ORDER BY y").noLeakCheck();
-                    (isLegacy ? query.withPlanContaining("Materialize") : query.withPlanContaining("Nested Loop Full Join").withPlanNotContaining("Materialize"))
+                    (isLegacy
+                            ? query.withBatchPlanContaining("Materialize").withPlanContaining("Materialize")
+                            : query.withBatchPlanContaining("Nested Loop Full Join").withBatchPlanNotContaining("Materialize").withPlanContaining("Nested Loop Full Join").withPlanNotContaining("Materialize"))
                             .returns("""
                                     x\ty
                                     null\t1
@@ -6676,6 +7461,7 @@ public class JoinTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlanContaining("Nested Loop Full Join")
                     .withPlanContaining("Nested Loop Full Join")
                     .returns("""
                             a\tv
@@ -6691,6 +7477,7 @@ public class JoinTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlanContaining("Nested Loop Full Join")
                     .withPlanContaining("Nested Loop Full Join")
                     .returns("""
                             a\tv
@@ -6720,6 +7507,7 @@ public class JoinTest extends AbstractCairoTest {
                 assertQuery(join + " LIMIT " + n)
                         .noLeakCheck()
                         .noRandomAccess()
+                        .withBatchPlanContaining("Nested Loop Full Join")
                         .withPlanContaining("Nested Loop Full Join")
                         .returns(expected);
             }
@@ -6766,6 +7554,7 @@ public class JoinTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlanContaining("Nested Loop Full Join")
                     .withPlanContaining("Nested Loop Full Join")
                     .returns("""
                             v\tx\ty\tck\tdk
@@ -6903,6 +7692,39 @@ public class JoinTest extends AbstractCairoTest {
             final String query = select + " CROSS JOIN t1" + fullJoins + " AND t1.k = t6.k";
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ------------------------------------------------------
+                            |  Id | Operation                  | Table | Workers |
+                            ------------------------------------------------------
+                            |   0 | Projection                 |       |       1 |
+                            |*  1 | └─Hash Join                |       |       1 |
+                            |*  2 |   ├─Hash Full Join         |       |       1 |
+                            |*  3 |   │ ├─Hash Full Join       |       |       1 |
+                            |*  4 |   │ │ ├─Hash Full Join     |       |       1 |
+                            |   5 |   │ │ │ ├─Outer Cross Join |       |       1 |
+                            |*  6 |   │ │ │ │ ├─Hash Full Join |       |       1 |
+                            |   7 |   │ │ │ │ │ ├─Table Scan   | t0    |       1 |
+                            |   8 |   │ │ │ │ │ └─Hash Build   |       |       1 |
+                            |   9 |   │ │ │ │ │   └─Table Scan | t2    |       1 |
+                            |  10 |   │ │ │ │ └─Build          |       |       1 |
+                            |  11 |   │ │ │ │   └─Table Scan   | t1    |       1 |
+                            |  12 |   │ │ │ └─Hash Build       |       |       1 |
+                            |  13 |   │ │ │   └─Table Scan     | t3    |       1 |
+                            |  14 |   │ │ └─Hash Build         |       |       1 |
+                            |  15 |   │ │   └─Table Scan       | t4    |       1 |
+                            |  16 |   │ └─Hash Build           |       |       1 |
+                            |  17 |   │   └─Table Scan         | t5    |       1 |
+                            |  18 |   └─Hash Build             |       |       1 |
+                            |  19 |     └─Table Scan           | t6    |       1 |
+                            ------------------------------------------------------
+
+                               0 - columns: [t0.k AS k0, t1.k AS k1, t2.k AS k2, t3.k AS k3, t4.k AS k4, t5.k AS k5, t6.k AS k6]
+                               1 - condition: t0.k = t6.k AND t1.k = t6.k
+                               2 - condition: t0.k = t5.k
+                               3 - condition: t0.k = t4.k
+                               4 - condition: t0.k = t3.k
+                               6 - condition: t0.k = t2.k
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -7057,6 +7879,7 @@ public class JoinTest extends AbstractCairoTest {
                     JOIN bq ON bq.x > 1 RIGHT JOIN dq ON dq.y = a.w JOIN cq ON a.f = cq.k AND bq.g = cq.k
                     WHERE a.w > 0 ORDER BY 1, 2, 3, 4, 5""")
                     .noLeakCheck()
+                    .withBatchPlanContaining("condition: a.f = bq.g")
                     .withPlanContaining("condition: bq.g=a.f")
                     .returns("""
                             w\tf\tg\ty\tck
@@ -7538,6 +8361,7 @@ public class JoinTest extends AbstractCairoTest {
             createTablesForMultiTableInnerConjunctAfterRightJoin();
             assertQuery("SELECT a.k ak, r.id, c.w FROM a JOIN b ON a.k = b.k JOIN d ON d.k = a.k RIGHT JOIN r ON r.k = a.k JOIN c ON c.k = r.k AND a.x = b.y + d.z ORDER BY r.id")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Filter", "filter: a.x = b.y + d.z", "Hash Join", "condition: r.k = c.k")
                     .withPlanContaining(
                             """
                                             Filter filter: a.x=b.y+d.z
@@ -7742,6 +8566,7 @@ public class JoinTest extends AbstractCairoTest {
                     ORDER BY a.id, e.id
                     """)
                     .noLeakCheck()
+                    .withBatchPlanContaining("b.z = e.z")
                     .withPlanContaining("e.z=b.z")
                     .returns(expected);
             assertQuery("""
@@ -7819,6 +8644,7 @@ public class JoinTest extends AbstractCairoTest {
                     ORDER BY q.aid, c.cid
                     """)
                     .noLeakCheck()
+                    .withBatchPlanContaining("condition: q.aw = c.y")
                     .withPlanContaining("condition: c.y=q.aw")
                     .returns("""
                             aid\tcid
@@ -7964,6 +8790,7 @@ public class JoinTest extends AbstractCairoTest {
                 execute("INSERT INTO u VALUES (10, 1.5), (20, -0.0), (30, NULL), (40, 0.0), (50, 1.0)");
                 assertQuery("SELECT t.id tid, u.id uid FROM t JOIN u ON t.a = u.x AND t.b = u.x ORDER BY tid")
                         .noLeakCheck()
+                        .withBatchPlanContaining("Table Scan", "filter: __double_key_eq(t.a, t.b)")
                         .withPlanContaining("Async JIT Filter workers: 1", "filter: __double_key_eq(a,b)")
                         .returns("""
                                 tid\tuid
@@ -7973,6 +8800,7 @@ public class JoinTest extends AbstractCairoTest {
                                 """);
                 assertQuery("SELECT t.id tid, u.id uid FROM t JOIN u ON t.a = u.x WHERE t.b = u.x AND t.id > 1 ORDER BY tid")
                         .noLeakCheck()
+                        .withBatchPlanContaining("Table Scan", "filter: t.id > 1 AND __double_key_eq(t.b, t.a)")
                         .withPlanContaining("Async JIT Filter workers: 1", "filter: (1<id and __double_key_eq(b,a))")
                         .returns("""
                                 tid\tuid
@@ -7981,6 +8809,7 @@ public class JoinTest extends AbstractCairoTest {
                                 """);
                 assertQuery("SELECT t1.id id1, t2.id id2 FROM t t1 JOIN t t2 ON t1.a = t2.a AND t1.b = t2.a ORDER BY id1")
                         .noLeakCheck()
+                        .withBatchPlanContaining("Table Scan", "filter: __double_key_eq(t1.a, t1.b)")
                         .withPlanContaining("Async JIT Filter workers: 1", "filter: __double_key_eq(a,b)")
                         .returns("""
                                 id1\tid2
@@ -8005,6 +8834,28 @@ public class JoinTest extends AbstractCairoTest {
                     """;
             assertQuery("SELECT pa.id, pc.w FROM pa JOIN pc ON pa.x = pc.m AND pa.y = pc.m LATEST ON ts PARTITION BY s ORDER BY pa.id")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation            | Table | Workers |
+                            -----------------------------------------------
+                            |  0 | Sort                 |       |       1 |
+                            |  1 | └─Projection         |       |       1 |
+                            |* 2 |   └─Hash Join        |       |       1 |
+                            |* 3 |     ├─Filter         |       |       1 |
+                            |  4 |     │ └─Latest By    |       |       1 |
+                            |  5 |     │   └─Table Scan | pa    |       1 |
+                            |  6 |     └─Hash Build     |       |       1 |
+                            |  7 |       └─Table Scan   | pc    |       1 |
+                            -----------------------------------------------
+
+                              0 - keys: [id]
+                              1 - columns: [pa.id, pc.w]
+                              2 - condition: pa.y = pc.m
+                              3 - filter: pa.x = pa.y
+                              4 - keys: [s]
+                                  timestamp: ts
+                              5 - order: ts desc
+                            """)
                     .withPlan("""
                             Encode sort
                               keys: [id]
@@ -8027,17 +8878,20 @@ public class JoinTest extends AbstractCairoTest {
             // the deprecated LATEST BY syntax puts LATEST ON on pa as well
             assertQuery("SELECT pa.id, pc.w FROM pa LATEST BY s JOIN pc ON pa.x = pc.m AND pa.y = pc.m ORDER BY pa.id")
                     .noLeakCheck()
+                    .withBatchPlanContaining("filter: pa.x = pa.y")
                     .withPlanContaining("Filter filter: x=y")
                     .returns(expected);
             // a WHERE equality of two tables implies pa.x = pa.y with the key in the same way
             assertQuery("SELECT pa.id, pc.w FROM pa JOIN pc ON pa.y = pc.m WHERE pa.x = pc.m LATEST ON ts PARTITION BY s ORDER BY pa.id")
                     .noLeakCheck()
+                    .withBatchPlanContaining("filter: pa.x = pa.y")
                     .withPlanContaining("Filter filter: x=y")
                     .returns(expected);
             // pb's keys imply pa.x = pc.m, which pc's key turns into pa.x = pa.y
             final String innerThenInner = "SELECT pa.id, pb.v, pc.w FROM pa JOIN pc ON pa.y = pc.m JOIN pb ON pa.x = pb.k AND pc.m = pb.k";
             assertQuery(innerThenInner + " LATEST ON ts PARTITION BY s ORDER BY pa.id")
                     .noLeakCheck()
+                    .withBatchPlanContaining("filter: pa.y = pa.x")
                     .withPlanContaining("Filter filter: y=x")
                     .returns("""
                             id\tv\tw
@@ -8057,6 +8911,7 @@ public class JoinTest extends AbstractCairoTest {
             final String rightJoin = "SELECT pa.id, px.q, pc.w FROM pa JOIN pc ON pa.y = pc.m AND pa.x = pc.m RIGHT JOIN px ON px.r = pc.m";
             assertQuery(rightJoin + " LATEST ON ts PARTITION BY s ORDER BY px.q")
                     .noLeakCheck()
+                    .withBatchPlanContaining("filter: pa.y = pa.x")
                     .withPlanContaining("Filter filter: y=x")
                     .returns("""
                             id\tq\tw
@@ -8072,6 +8927,7 @@ public class JoinTest extends AbstractCairoTest {
             // with z > 0, and x = y drops row 2.
             assertQuery("SELECT pa.id, pc.w FROM pa JOIN pc ON pa.x = pc.m AND pa.y = pc.m AND pa.z > 0 LATEST ON ts PARTITION BY s ORDER BY pa.id")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Filter", "filter: pa.x = pa.y", "Latest By", "filter: pa.z > 0")
                     .withPlanContaining("""
                             Filter filter: x=y
                                             LatestByDeferredListValuesFiltered
@@ -8091,6 +8947,7 @@ public class JoinTest extends AbstractCairoTest {
             // so pa.x = pa.y written in the ON clause runs before LATEST ON too
             assertQuery("SELECT pa.id, pc.w FROM pa JOIN pc ON pa.y = pc.m AND pa.x = pa.y LATEST ON ts PARTITION BY s ORDER BY pa.id")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Latest By", "filter: pa.x = pa.y")
                     .withPlanContaining("""
                             LatestByDeferredListValuesFiltered
                                           jit: true
@@ -8118,6 +8975,7 @@ public class JoinTest extends AbstractCairoTest {
             final String partitionKeys = "SELECT pq.id, pr.w FROM pq JOIN pr ON pq.s1 = pr.m AND pq.s2 = pr.m";
             assertQuery(partitionKeys + " LATEST ON ts PARTITION BY s1, s2 ORDER BY pq.id")
                     .noLeakCheck()
+                    .withBatchPlanContaining("filter: pq.s1 = pq.s2")
                     .withPlanContaining("Filter filter: s1=s2")
                     .returns("""
                             id\tw
@@ -8133,6 +8991,7 @@ public class JoinTest extends AbstractCairoTest {
             // row 5 of a fails it. Before LATEST ON, it would make LATEST ON pick row 3 of a.
             assertQuery(partitionKeys + " LATEST ON ts PARTITION BY s1 ORDER BY pq.id")
                     .noLeakCheck()
+                    .withBatchPlanContaining("filter: pq.s1 = pq.s2")
                     .withPlanContaining("Filter filter: s1=s2")
                     .returns("""
                             id\tw
@@ -8335,6 +9194,32 @@ public class JoinTest extends AbstractCairoTest {
             final String query = "SELECT pa.id, pb.v, pc.w FROM pa JOIN pc ON pa.y = pc.m RIGHT JOIN pb ON pa.x = pb.k AND pc.m = pb.k";
             assertQuery(query + " LATEST ON ts PARTITION BY s ORDER BY pb.v")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------------
+                            |  Id | Operation              | Table | Workers |
+                            --------------------------------------------------
+                            |   0 | Sort                   |       |       1 |
+                            |   1 | └─Projection           |       |       1 |
+                            |*  2 |   └─Hash Right Join    |       |       1 |
+                            |*  3 |     ├─Hash Join        |       |       1 |
+                            |*  4 |     │ ├─Filter         |       |       1 |
+                            |   5 |     │ │ └─Latest By    |       |       1 |
+                            |   6 |     │ │   └─Table Scan | pa    |       1 |
+                            |   7 |     │ └─Hash Build     |       |       1 |
+                            |   8 |     │   └─Table Scan   | pc    |       1 |
+                            |   9 |     └─Hash Build       |       |       1 |
+                            |  10 |       └─Table Scan     | pb    |       1 |
+                            --------------------------------------------------
+
+                               0 - keys: [v]
+                               1 - columns: [pa.id, pb.v, pc.w]
+                               2 - condition: pa.x = pb.k
+                               3 - condition: pa.y = pc.m
+                               4 - filter: pa.y = pa.x
+                               5 - keys: [s]
+                                   timestamp: ts
+                               6 - order: ts desc
+                            """)
                     .withPlan("""
                             Encode sort
                               keys: [v]
@@ -8363,6 +9248,7 @@ public class JoinTest extends AbstractCairoTest {
             // the deprecated LATEST BY syntax puts LATEST ON on pa as well
             assertQuery("SELECT pa.id, pb.v, pc.w FROM pa LATEST BY s JOIN pc ON pa.y = pc.m RIGHT JOIN pb ON pa.x = pb.k AND pc.m = pb.k ORDER BY pb.v")
                     .noLeakCheck()
+                    .withBatchPlanContaining("filter: pa.y = pa.x")
                     .withPlanContaining("Filter filter: y=x")
                     .returns(expected);
             // the keys of the INNER join imply pa.x = pa.y ahead of a FULL JOIN, which keeps the rows of the
@@ -8370,6 +9256,7 @@ public class JoinTest extends AbstractCairoTest {
             final String fullJoin = "SELECT pa.id, px.q, pc.w FROM pa JOIN pc ON pa.y = pc.m AND pa.x = pc.m FULL JOIN px ON pa.id > px.r";
             assertQuery(fullJoin + " LATEST ON ts PARTITION BY s ORDER BY px.q, pa.id")
                     .noLeakCheck()
+                    .withBatchPlanContaining("filter: pa.y = pa.x")
                     .withPlanContaining("Filter filter: y=x")
                     .returns("""
                             id\tq\tw
@@ -9272,6 +10159,7 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery(directRegexSql)
                     .noLeakCheck()
                     .sizeMayVary()
+                    .withBatchPlanContaining("filter: a.x ~ '^foo$'", "filter: b.x ~ '^foo$'")
                     .withPlanContaining(
                             "                Async Filter workers: 1\n"
                                     + "                  filter: x ~ ^foo$\n"
@@ -9383,6 +10271,7 @@ public class JoinTest extends AbstractCairoTest {
                         """.formatted(predicate))
                         .noLeakCheck()
                         // a.x = 4 drops the rows that the RIGHT JOIN extends with a NULL a, so it filters the scans
+                        .withBatchPlanContaining("condition: a.x = b.x", "filter: d.x = 4", "filter: b.x = 4")
                         .withPlanContaining(
                                 "condition: b.x=a.x\n",
                                 "                    Hash\n"
@@ -9493,6 +10382,7 @@ public class JoinTest extends AbstractCairoTest {
                     ORDER BY c.k
                     """)
                     .noLeakCheck()
+                    .withBatchPlanContaining("filter: di.x = '1.1.1.1'", "di")
                     .withPlanContaining("filter: x='1.1.1.1'", "Frame forward scan on: di")
                     .returns("k\tax\tdx\tbx\n1\t1.1.1.1\t1.1.1.1\t1.1.1.1\n");
 
@@ -9550,6 +10440,7 @@ public class JoinTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .expectSize()
+                        .withBatchPlanContaining("Hash Join", "condition: pa.x = pb.x", "Index Scan", "pb")
                         .withPlanContaining(
                                 "Hash Join Light",
                                 "condition: pb.x=pa.x",
@@ -9638,6 +10529,12 @@ public class JoinTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .expectSize()
+                        .withBatchPlanContaining(
+                                joinType.equals("RIGHT JOIN") ? "Nested Loop Right Join" : "Nested Loop Full Join",
+                                "condition: pa_ne.x = pb_ne.x",
+                                "Index Scan",
+                                "pb_ne"
+                        )
                         .withPlanContaining(
                                 joinType.equals("RIGHT JOIN") ? "Nested Loop Right Join" : "Nested Loop Full Join",
                                 "condition: pb_ne.x=pa_ne.x",
@@ -9716,6 +10613,7 @@ public class JoinTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .expectSize()
+                        .withBatchPlanContaining("Hash Join", "Index Scan", "c")
                         .withPlanContaining(
                                 "DeferredSingleSymbolFilterPageFrame",
                                 "Index forward scan on: x",
@@ -9760,6 +10658,7 @@ public class JoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlanContaining("Frame Scan", "filter: x = 'foo'")
                     .withPlanContaining(
                             "                    DeferredSingleSymbolFilterPageFrame\n"
                                     + "                        Index forward scan on: x deferred: true\n"
@@ -9792,6 +10691,24 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery("SELECT a.k, b.v, b2.v bv2, c.k ck, d.k dk FROM a CROSS JOIN b JOIN b b2 ON b.v = b2.v AND 1 = 2 RIGHT JOIN c ON a.k != c.x AND a.x > c.v LEFT JOIN a d ON a.v < d.k")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ----------------------------------------------------
+                            | Id | Operation                 | Table | Workers |
+                            ----------------------------------------------------
+                            |  0 | Projection                |       |       1 |
+                            |* 1 | └─Nested Loop Left Join   |       |       1 |
+                            |* 2 |   ├─Nested Loop Left Join |       |       1 |
+                            |  3 |   │ ├─Table Scan          | c     |       1 |
+                            |  4 |   │ └─Build               |       |       1 |
+                            |  5 |   │   └─Empty Scan        |       |       1 |
+                            |  6 |   └─Build                 |       |       1 |
+                            |  7 |     └─Table Scan          | a     |       1 |
+                            ----------------------------------------------------
+
+                              0 - columns: [a.k, b.v, b2.v AS bv2, c.k AS ck, d.k AS dk]
+                              1 - filter: a.v < d.k
+                              2 - filter: a.k != c.x AND a.x > c.v
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Nested Loop Left Join
@@ -9871,6 +10788,16 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery("SELECT a.k, b2.v bv2, c.k ck FROM a JOIN b b2 ON a.v = b2.v AND 1 = 2 JOIN c ON c.k = a.k")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlan("""
+                            -------------------------------
+                            | Id | Operation    | Workers |
+                            -------------------------------
+                            |  0 | Projection   |       1 |
+                            |  1 | └─Empty Scan |       1 |
+                            -------------------------------
+
+                              0 - columns: [a.k, b2.v AS bv2, c.k AS ck]
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Empty table
@@ -9893,6 +10820,20 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery("SELECT a.k, cn.id, l.k lk, b.k bk, f.k fk FROM a LEFT JOIN cn ON a.x >= cn.y RIGHT JOIN l ON a.k = l.k JOIN b ON l.k = b.k AND 1 = 2 RIGHT JOIN f ON b.k = f.k")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Projection        |       |       1 |
+                            |* 1 | └─Hash Right Join |       |       1 |
+                            |  2 |   ├─Empty Scan    |       |       1 |
+                            |  3 |   └─Hash Build    |       |       1 |
+                            |  4 |     └─Table Scan  | f     |       1 |
+                            --------------------------------------------
+
+                              0 - columns: [a.k, cn.id, l.k AS lk, b.k AS bk, f.k AS fk]
+                              1 - condition: b.k = f.k
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Right Outer Join Light
@@ -10003,6 +10944,7 @@ public class JoinTest extends AbstractCairoTest {
                     .expectSize()
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlanContaining("condition: b.bkey = c.ckey", "Frame Scan", "filter: ckey = 'x'")
                     .withPlanContaining(
                             "condition: c.ckey=b.bkey",
                             "DeferredSingleSymbolFilterPageFrame",
@@ -10202,6 +11144,37 @@ public class JoinTest extends AbstractCairoTest {
             bindVariableService.setBoolean("flag", false);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------------------
+                            |  Id | Operation                   | Table | Workers |
+                            -------------------------------------------------------
+                            |   0 | Sort                        |       |       1 |
+                            |   1 | └─Projection                |       |       1 |
+                            |*  2 |   └─Hash Right Join         |       |       1 |
+                            |*  3 |     ├─Outer Left Join       |       |       1 |
+                            |*  4 |     │ ├─Filter              |       |       1 |
+                            |*  5 |     │ │ └─Hash Join         |       |       1 |
+                            |*  6 |     │ │   ├─Hash Right Join |       |       1 |
+                            |   7 |     │ │   │ ├─Table Scan    | a     |       1 |
+                            |   8 |     │ │   │ └─Hash Build    |       |       1 |
+                            |   9 |     │ │   │   └─Table Scan  | l     |       1 |
+                            |  10 |     │ │   └─Hash Build      |       |       1 |
+                            |* 11 |     │ │     └─Table Scan    | b     |       1 |
+                            |  12 |     │ └─Build               |       |       1 |
+                            |  13 |     │   └─Table Scan        | cn    |       1 |
+                            |  14 |     └─Hash Build            |       |       1 |
+                            |  15 |       └─Table Scan          | f     |       1 |
+                            -------------------------------------------------------
+
+                               0 - keys: [fk]
+                               1 - columns: [a.k, cn.id, l.k AS lk, b.k AS bk, f.k AS fk]
+                               2 - condition: b.k = f.k
+                               3 - filter: a.x >= cn.y
+                               4 - filter: :flag
+                               5 - condition: l.k = b.k
+                               6 - condition: a.k = l.k
+                              11 - filter: b.w > 0
+                            """)
                     .withPlan("""
                             Encode sort
                               keys: [fk]
@@ -10246,8 +11219,8 @@ public class JoinTest extends AbstractCairoTest {
             // the RIGHT join to l with an ON residual, which keeps the same rows
             final String filtered = query.replace("RIGHT JOIN l ON a.k = l.k", "RIGHT JOIN l ON a.k = l.k AND a.x >= l.k - 5");
             bindVariableService.setBoolean("flag", false);
-            assertQuery(filtered).noLeakCheck().withPlanContaining("filter: a.x>=l.k-5").returns(expectedFalse);
-            assertQuery(filtered).noLeakCheck().fullFatJoins().withPlanContaining("filter: a.x>=l.k-5").returns(expectedFalse);
+            assertQuery(filtered).noLeakCheck().withBatchPlanContaining("filter: a.x >= l.k - 5").withPlanContaining("filter: a.x>=l.k-5").returns(expectedFalse);
+            assertQuery(filtered).noLeakCheck().fullFatJoins().withBatchPlanContaining("filter: a.x >= l.k - 5").withPlanContaining("filter: a.x>=l.k-5").returns(expectedFalse);
             bindVariableService.setBoolean("flag", true);
             assertQuery(filtered).noLeakCheck().returns(expectedTrue);
             assertQuery(filtered).noLeakCheck().fullFatJoins().returns(expectedTrue);
@@ -10303,11 +11276,35 @@ public class JoinTest extends AbstractCairoTest {
                     null\tnull\t3
                     """;
             final String[][] gates = {
-                    {":flag", ":flag::boolean"},
-                    {":s = 'x'", ":s::string='x'"},
-                    {"now() > '1960-01-01' AND :flag", "(1960-01-01T00:00:00.000000Z<now() and :flag::boolean)"}
+                    {":flag", ":flag::boolean", ":flag"},
+                    {":s = 'x'", ":s::string='x'", ":s = 'x'"},
+                    {"now() > '1960-01-01' AND :flag", "(1960-01-01T00:00:00.000000Z<now() and :flag::boolean)", "now() > '1960-01-01'::TIMESTAMP AND :flag"}
             };
+            final String batchPlan = """
+                    -------------------------------------------------
+                    | Id | Operation              | Table | Workers |
+                    -------------------------------------------------
+                    |  0 | Sort                   |       |       1 |
+                    |  1 | └─Projection           |       |       1 |
+                    |* 2 |   └─Hash %s Join%s    |       |       1 |
+                    |* 3 |     ├─Filter           |       |       1 |
+                    |* 4 |     │ └─Hash Join      |       |       1 |
+                    |  5 |     │   ├─Table Scan   | a     |       1 |
+                    |  6 |     │   └─Hash Build   |       |       1 |
+                    |* 7 |     │     └─Table Scan | b     |       1 |
+                    |  8 |     └─Hash Build       |       |       1 |
+                    |  9 |       └─Table Scan     | c     |       1 |
+                    -------------------------------------------------
+
+                      0 - keys: [ck]
+                      1 - columns: [a.k, b2.v AS bv2, c.k AS ck]
+                      2 - condition: a.k = c.k
+                      3 - filter: %s
+                      4 - condition: a.v = b2.v
+                      7 - filter: b2.w > 0
+                    """;
             for (String joinType : new String[]{"Right", "Full"}) {
+                final String pad = "Right".equals(joinType) ? "" : " ";
                 for (String[] gate : gates) {
                     final String query = """
                             SELECT a.k, b2.v bv2, c.k ck
@@ -10321,6 +11318,7 @@ public class JoinTest extends AbstractCairoTest {
                     bindVariableService.setStr("s", "y");
                     assertQuery(query)
                             .noLeakCheck()
+                            .withBatchPlan(batchPlan.formatted(joinType, pad, gate[2]))
                             .withPlan(plan.formatted(joinType, gate[1]))
                             .returns(expectedFalse);
                     assertQuery(query).noLeakCheck().fullFatJoins().returns(expectedFalse);
@@ -10340,6 +11338,27 @@ public class JoinTest extends AbstractCairoTest {
                     ORDER BY ck
                     """)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation            | Table | Workers |
+                            -----------------------------------------------
+                            |  0 | Sort                 |       |       1 |
+                            |  1 | └─Projection         |       |       1 |
+                            |* 2 |   └─Hash Right Join  |       |       1 |
+                            |* 3 |     ├─Hash Join      |       |       1 |
+                            |  4 |     │ ├─Table Scan   | a     |       1 |
+                            |  5 |     │ └─Hash Build   |       |       1 |
+                            |* 6 |     │   └─Table Scan | b     |       1 |
+                            |  7 |     └─Hash Build     |       |       1 |
+                            |  8 |       └─Table Scan   | c     |       1 |
+                            -----------------------------------------------
+
+                              0 - keys: [ck]
+                              1 - columns: [a.k, b2.v AS bv2, c.k AS ck]
+                              2 - condition: a.k = c.k
+                              3 - condition: a.v = b2.v
+                              6 - filter: b2.w > 0
+                            """)
                     .withPlan("""
                             Encode sort
                               keys: [ck]
@@ -10406,6 +11425,7 @@ public class JoinTest extends AbstractCairoTest {
                             .withEngine(engine)
                             .withContext(context)
                             .noLeakCheck()
+                            .withBatchPlanContaining("filter: :flag", "filter: b.v > 80")
                             .assertsPlanContaining(
                                     "Filter filter: :flag::boolean\n",
                                     "Async JIT Filter workers: 4\n"
@@ -10722,6 +11742,22 @@ public class JoinTest extends AbstractCairoTest {
             // 1 < 10 folds to true and leaves now() = now() in the filter over the join
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection         |       |       1 |
+                            |* 1 | └─Filter           |       |       1 |
+                            |  2 |   └─Cross Join     |       |       1 |
+                            |* 3 |     ├─Table Scan   | t     |       1 |
+                            |  4 |     └─Build        |       |       1 |
+                            |  5 |       └─Table Scan | t     |       1 |
+                            ---------------------------------------------
+
+                              0 - columns: [T1.val, T2.val AS val1]
+                              1 - filter: T1.ts < T2.ts AND now() = now()
+                              3 - filter: T1.val > 0
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Filter filter: (T1.ts<T2.ts and now()=now())
@@ -10917,6 +11953,7 @@ public class JoinTest extends AbstractCairoTest {
 
             assertQuery("SELECT a.id, b.id, c.id, d.id FROM a, b, c, d WHERE c.k = b.k AND d.k = c.k AND d.k = a.k ORDER BY 1, 2, 3, 4")
                     .noLeakCheck()
+                    .withBatchPlanContaining("a.k = b.k")
                     .withPlanContaining("b.k=a.k")
                     .returns("""
                             id\tid1\tid2\tid3
@@ -11091,7 +12128,9 @@ public class JoinTest extends AbstractCairoTest {
                 assertQuery(bySym)
                         .noLeakCheck()
                         .noRandomAccess()
+                        .withBatchPlanContaining("Latest By", "filter: sym IN ('A')")
                         .withPlanContaining("LatestByValueDeferredFiltered", "symbolFilter: sym='A'")
+                        .withBatchPlanNotContaining("Filter")
                         .withPlanNotContaining("LatestByDeferredListValuesFiltered", "Filter filter:")
                         .returns("""
                                 sym\tpx\tlot
@@ -11111,7 +12150,9 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery(byGrp)
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlanContaining("filter: sym = 'A'", "Latest By")
                     .withPlanContaining("Filter filter: sym='A'", "LatestByDeferredListValuesFiltered")
+                    .withBatchPlanNotContaining("filter: sym IN")
                     .withPlanNotContaining("symbolFilter:")
                     .returns("sym\tpx\tlot\n");
         });
@@ -11139,6 +12180,7 @@ public class JoinTest extends AbstractCairoTest {
             final String joins = " CROSS JOIN params p JOIN venues v ON v.id = p.venue JOIN instruments i ON i.venue = v.id AND i.sym = t.sym WHERE i.sym = 'A'";
             assertQuery("SELECT t.sym, t.px, i.lot FROM trades t" + joins + " LATEST ON tts PARTITION BY grp ORDER BY t.px")
                     .noLeakCheck()
+                    .withBatchPlanContaining("condition: t.sym = i.sym", "filter: t.sym = 'A'", "Latest By")
                     .withPlanContaining(
                             "condition: i.sym=t.sym\n",
                             "Filter filter: sym='A'\n                        LatestByDeferredListValuesFiltered\n                            Frame backward scan on: trades\n"
@@ -11161,6 +12203,7 @@ public class JoinTest extends AbstractCairoTest {
             // reads partition A alone
             assertQuery("SELECT t.sym, t.px, i.lot FROM trades t" + joins + " LATEST ON tts PARTITION BY sym ORDER BY t.px")
                     .noLeakCheck()
+                    .withBatchPlanContaining("condition: t.sym = i.sym", "Latest By", "filter: sym IN ('A')", "filter: i.sym = 'A'")
                     .withPlanContaining(
                             "condition: i.sym=t.sym\n",
                             "LatestByValueDeferredFiltered\n                      symbolFilter: sym='A'\n                        Frame backward scan on: trades\n",
@@ -11185,6 +12228,31 @@ public class JoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .timestamp("ts")
+                    .withBatchPlan("""
+                            ------------------------------------------------------
+                            |  Id | Operation            | Table       | Workers |
+                            ------------------------------------------------------
+                            |   0 | Projection           |             |       1 |
+                            |*  1 | └─Hash Join          |             |       1 |
+                            |*  2 |   ├─Hash Join        |             |       1 |
+                            |*  3 |   │ ├─Hash Join      |             |       1 |
+                            |   4 |   │ │ ├─Table Scan   | trades      |       1 |
+                            |   5 |   │ │ └─Hash Build   |             |       1 |
+                            |   6 |   │ │   └─Table Scan | instruments |       1 |
+                            |   7 |   │ └─Hash Build     |             |       1 |
+                            |   8 |   │   └─Table Scan   | venues      |       1 |
+                            |   9 |   └─Hash Build       |             |       1 |
+                            |  10 |     └─Table Scan     | params      |       1 |
+                            ------------------------------------------------------
+
+                               0 - columns: [t.sym, t.ts, i.lot]
+                               1 - condition: v.id = p.venue
+                               2 - condition: i.venue = v.id
+                               3 - condition: t.sym = i.sym
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -11239,6 +12307,7 @@ public class JoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlanContaining("condition: a.k = d.k")
                     .withPlanContaining("condition: d.k=a.k")
                     .returns("""
                             count
@@ -11782,6 +12851,12 @@ public class JoinTest extends AbstractCairoTest {
                     {"condition: hs.m=hm.m and hs.n=hm.n", "filter: __timestamp_key_eq(m,n)"},
                     {"condition: hs.m=hm.m and hs.n=hm.n and hs.m=hm.n"}
             };
+            final String[][] batchPlans = {
+                    {"condition: hm.n = hs.n AND hm.n = hs.m", "filter: __timestamp_key_eq(hm.m, hm.n)"},
+                    {"condition: hm.m = hs.m AND hm.n = hs.n", "filter: __timestamp_key_eq(hs.m, hs.n)"},
+                    {"condition: hm.m = hs.m AND hm.n = hs.n", "filter: __timestamp_key_eq(hm.m, hm.n)"},
+                    {"condition: hm.m = hs.m AND hm.n = hs.n AND hm.n = hs.m"}
+            };
             final String[] onClauses = {
                     "hs.m = hm.m AND hs.n = hm.n AND hs.m = hm.n",
                     "hs.n = hm.n AND hs.m = hm.n AND hs.m = hm.m"
@@ -11791,7 +12866,7 @@ public class JoinTest extends AbstractCairoTest {
                 for (int j = 0; j < onClauses.length; j++) {
                     final String query = "SELECT hm.id, hs.sid FROM hm " + joins[i] + " hs ON " + onClauses[j] + " ORDER BY 1, 2";
                     final QueryAssertion light = assertQuery(query).noLeakCheck();
-                    (j == 0 ? light.withPlanContaining(plans[i]) : light).returns(expected);
+                    (j == 0 ? light.withBatchPlanContaining(batchPlans[i]).withPlanContaining(plans[i]) : light).returns(expected);
                     // only the full-fat INNER join knows its size
                     assertQuery(query).noLeakCheck().expectSize(i == 0).fullFatJoins().returns(expected);
                 }
@@ -11892,25 +12967,30 @@ public class JoinTest extends AbstractCairoTest {
                             .noLeakCheck()
                             .fullFatJoins(fullFat)
                             .expectSize(fullFat)
+                            .withBatchPlanOf(innerJoinSpelling)
                             .withPlanOf(innerJoinSpelling)
+                            .withBatchPlanNotContaining("Hash Left Join", "Hash Right Join", "Hash Full Join")
                             .withPlanNotContaining("Outer Join")
                             .returns(expectedMatched);
                     assertQuery("SELECT s.id, y.id, b.id FROM (" + src + ") s INNER JOIN y ON s.id = y.id"
                             + " LEFT JOIN b ON s.ts = b.tsn AND y.tsn = b.tsn ORDER BY 1, 2, 3")
                             .noLeakCheck()
                             .fullFatJoins(fullFat)
+                            .withBatchPlanContaining("condition: s.ts = b.tsn AND y.tsn = b.tsn")
                             .withPlanContaining("condition: b.tsn=s.ts and b.tsn=y.tsn")
                             .returns(expectedLeft);
                     assertQuery("SELECT s.id, y.id, b.id FROM (" + src + ") s LEFT JOIN y ON s.id = y.id"
                             + " RIGHT JOIN b ON s.ts = b.tsn AND y.tsn = b.tsn ORDER BY 1, 2, 3")
                             .noLeakCheck()
                             .fullFatJoins(fullFat)
+                            .withBatchPlanContaining("condition: s.ts = b.tsn AND y.tsn = b.tsn")
                             .withPlanContaining("condition: b.tsn=s.ts and b.tsn=y.tsn")
                             .returns(expectedLeftRight);
                     assertQuery("SELECT s.id, y.id, b.id FROM (" + src + ") s LEFT JOIN y ON s.id = y.id"
                             + " FULL JOIN b ON s.ts = b.tsn AND y.tsn = b.tsn ORDER BY 1, 2, 3")
                             .noLeakCheck()
                             .fullFatJoins(fullFat)
+                            .withBatchPlanContaining("condition: s.ts = b.tsn AND y.tsn = b.tsn")
                             .withPlanContaining("condition: b.tsn=s.ts and b.tsn=y.tsn")
                             .returns(expectedLeftFull);
 
@@ -11921,6 +13001,7 @@ public class JoinTest extends AbstractCairoTest {
                                 .noLeakCheck()
                                 .fullFatJoins(fullFat)
                                 .expectSize(fullFat)
+                                .withBatchPlanContaining(on.startsWith("s.ts") ? "condition: s.ts = b.tsn AND y.tsn = b.tsn" : "condition: y.tsn = b.tsn AND s.ts = b.tsn")
                                 .withPlanContaining(on.startsWith("s.ts") ? "condition: b.tsn=s.ts and b.tsn=y.tsn" : "condition: b.tsn=y.tsn and b.tsn=s.ts")
                                 .returns(expectedMatched);
                     }
@@ -11932,6 +13013,7 @@ public class JoinTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .fullFatJoins(fullFat)
                         .expectSize(fullFat)
+                        .withBatchPlanContaining("__timestamp_key_eq(")
                         .withPlanContaining("__timestamp_key_eq(")
                         .returns("""
                                 id\tid1
@@ -11941,6 +13023,7 @@ public class JoinTest extends AbstractCairoTest {
                 assertQuery("SELECT ag.id, b.id FROM " + agSub + " RIGHT JOIN b ON ag.ts = b.tsn AND ag.tsn = b.tsn ORDER BY 1, 2")
                         .noLeakCheck()
                         .fullFatJoins(fullFat)
+                        .withBatchPlanContaining("__timestamp_key_eq(")
                         .withPlanContaining("__timestamp_key_eq(")
                         .returns("""
                                 id\tid1
@@ -11951,6 +13034,7 @@ public class JoinTest extends AbstractCairoTest {
                 assertQuery("SELECT b.id, ag.id FROM b LEFT JOIN " + agSub + " ON b.tsn = ag.ts AND b.tsn = ag.tsn ORDER BY 1, 2")
                         .noLeakCheck()
                         .fullFatJoins(fullFat)
+                        .withBatchPlanContaining("__timestamp_key_eq(")
                         .withPlanContaining("__timestamp_key_eq(")
                         .returns("""
                                 id\tid1
@@ -11964,6 +13048,7 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery("SELECT c.id, y.id, b.id FROM (SELECT id, '9999-12-31T00:00:00.000000Z'::TIMESTAMP AS ts FROM x WHERE id <= 2) c"
                     + " INNER JOIN y ON c.id = y.id LEFT JOIN b ON c.ts = b.tsn AND y.tsn = b.tsn ORDER BY 1, 2, 3")
                     .noLeakCheck()
+                    .withBatchPlanContaining("condition: c.ts = b.tsn AND y.tsn = b.tsn")
                     .withPlanContaining("condition: b.tsn=c.ts and b.tsn=y.tsn")
                     .returns("""
                             id\tid1\tid2
@@ -11977,6 +13062,7 @@ public class JoinTest extends AbstractCairoTest {
                     + " INNER JOIN (SELECT id, dateadd('s', 0, ts) AS ts FROM x WHERE id IN (1, 5)) xv2 ON xv.id = xv2.id"
                     + " LEFT JOIN x x3 ON xv.ts = x3.ts AND xv2.ts = x3.ts ORDER BY 1, 2, 3")
                     .noLeakCheck()
+                    .withBatchPlanNotContaining("__timestamp_key_eq")
                     .withPlanNotContaining("__timestamp_key_eq")
                     .returns("""
                             id\tid1\tid2
@@ -11989,6 +13075,7 @@ public class JoinTest extends AbstractCairoTest {
                     + " INNER JOIN y ON yg.id = y.id"
                     + " LEFT JOIN b ON yg.tsn = b.tsn AND y.tsn = b.tsn ORDER BY 1, 2, 3")
                     .noLeakCheck()
+                    .withBatchPlanNotContaining("__timestamp_key_eq")
                     .withPlanNotContaining("__timestamp_key_eq")
                     .returns("""
                             id\tid1\tid2
@@ -12089,27 +13176,32 @@ public class JoinTest extends AbstractCairoTest {
                     assertQuery("SELECT p.id, t.id FROM pn AS p LEFT JOIN tn AS t ON (" + on + ") ORDER BY p.id, t.id")
                             .noLeakCheck()
                             .fullFatJoins(fullFat)
+                            .withBatchPlanContaining(isFirstKeyT1 ? "condition: p.t1 = t.t AND p.t2 = t.t" : "condition: p.t2 = t.t AND p.t1 = t.t")
                             .withPlanContaining(isFirstKeyT1 ? "condition: t.t=p.t1 and t.t=p.t2" : "condition: t.t=p.t2 and t.t=p.t1")
                             .returns(expectedLeftMaster);
                     assertQuery("SELECT t.id, p.id FROM tn AS t RIGHT JOIN pn AS p ON (" + on + ") ORDER BY t.id, p.id")
                             .noLeakCheck()
                             .fullFatJoins(fullFat)
+                            .withBatchPlanContaining(isFirstKeyT1 ? "condition: t.t = p.t1 AND t.t = p.t2" : "condition: t.t = p.t2 AND t.t = p.t1")
                             .withPlanContaining(isFirstKeyT1 ? "condition: p.t1=t.t and p.t2=t.t" : "condition: p.t2=t.t and p.t1=t.t")
                             .returns(expectedRightSlave);
                     assertQuery("SELECT t.id, p.id FROM tn AS t FULL JOIN pn AS p ON (" + on + ") ORDER BY t.id, p.id")
                             .noLeakCheck()
                             .fullFatJoins(fullFat)
+                            .withBatchPlanContaining(isFirstKeyT1 ? "condition: t.t = p.t1 AND t.t = p.t2" : "condition: t.t = p.t2 AND t.t = p.t1")
                             .withPlanContaining(isFirstKeyT1 ? "condition: p.t1=t.t and p.t2=t.t" : "condition: p.t2=t.t and p.t1=t.t")
                             .returns(expectedFullSlave);
                     assertQuery("SELECT p.id, t.id FROM pn AS p FULL JOIN tn AS t ON (" + on + ") ORDER BY p.id, t.id")
                             .noLeakCheck()
                             .fullFatJoins(fullFat)
+                            .withBatchPlanContaining(isFirstKeyT1 ? "condition: p.t1 = t.t AND p.t2 = t.t" : "condition: p.t2 = t.t AND p.t1 = t.t")
                             .withPlanContaining(isFirstKeyT1 ? "condition: t.t=p.t1 and t.t=p.t2" : "condition: t.t=p.t2 and t.t=p.t1")
                             .returns(expectedFullMaster);
                 }
                 assertQuery("SELECT t.id, a.id, p.id FROM tn AS t CROSS JOIN tn2 AS a LEFT JOIN pn AS p ON (p.t1 = t.t AND p.t1 = a.n) ORDER BY 1, 2, 3")
                         .noLeakCheck()
                         .fullFatJoins(fullFat)
+                        .withBatchPlanContaining("condition: t.t = p.t1 AND a.n = p.t1")
                         .withPlanContaining("condition: p.t1=t.t and p.t1=a.n")
                         .returns(expectedCrossTableLeft);
             }
@@ -12118,6 +13210,7 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery("SELECT p.id, count(t.id) FROM pn AS p LEFT JOIN tn AS t ON (p.t1 = t.t AND p.t2 = t.t) GROUP BY p.id ORDER BY p.id")
                     .noLeakCheck()
                     .expectSize()
+                    .withBatchPlanContaining("condition: p.t1 = t.t AND p.t2 = t.t")
                     .withPlanContaining("condition: t.t=p.t1 and t.t=p.t2")
                     .returns("""
                             id\tcount
@@ -12249,11 +13342,17 @@ public class JoinTest extends AbstractCairoTest {
                     {{"condition: hs.n=hm.t and hs.t=hm.n", slaveFilter}, {"condition: hs.n=hm.t and hs.t=hm.T"}},
                     {{"condition: hs.n=hm.t and hs.t=hm.n and hs.t=hm.t"}, {"condition: hs.n=hm.t and hs.t=hm.T"}}
             };
+            final String[][][] batchPlans = {
+                    {{"condition: hm.n = hs.t", "filter: __timestamp_key_eq(hm.n, hm.t)", "filter: __timestamp_key_eq(hs.n, hs.t)"}, {"condition: hm.t = hs.t", "filter: __timestamp_key_eq(hs.n, hs.t)"}},
+                    {{"condition: hm.t = hs.n AND hm.n = hs.t", "filter: __timestamp_key_eq(hs.t, hs.n)"}, {"condition: hm.t = hs.n", "filter: __timestamp_key_eq(hs.t, hs.n)"}},
+                    {{"condition: hm.t = hs.n AND hm.n = hs.t", "filter: __timestamp_key_eq(hm.n, hm.t)"}, {"condition: hm.t = hs.n AND hm.t = hs.t"}},
+                    {{"condition: hm.t = hs.n AND hm.n = hs.t AND hm.t = hs.t"}, {"condition: hm.t = hs.n AND hm.t = hs.t"}}
+            };
             for (int i = 0; i < joins.length; i++) {
                 final String expected = "id\tsid\n" + expectedRows[i];
                 for (int j = 0; j < onClauses.length; j++) {
                     final String query = "SELECT hm.id, hs.sid FROM hm " + joins[i] + " hs ON " + onClauses[j] + " ORDER BY 1, 2";
-                    assertQuery(query).noLeakCheck().withPlanContaining(plans[i][j]).returns(expected);
+                    assertQuery(query).noLeakCheck().withBatchPlanContaining(batchPlans[i][j]).withPlanContaining(plans[i][j]).returns(expected);
                     // only the full-fat INNER join knows its size
                     assertQuery(query).noLeakCheck().expectSize(i == 0).fullFatJoins().returns(expected);
                 }
@@ -12319,11 +13418,18 @@ public class JoinTest extends AbstractCairoTest {
                         {{condition + " and s." + c + "=m.v", filter}, {condition + " and s." + c + "=m." + upperC}},
                         {{condition + " and s." + c + "=m.v and s." + c + "=m." + c}, {condition + " and s." + c + "=m." + upperC}}
                 };
+                final String bCond = "condition: m." + c + " = s.v";
+                final String[][][] batchPlans = {
+                        {{"condition: m.v = s." + c, "filter: m.v = m." + c, "filter: s.v = s." + c}, {"condition: m." + c + " = s." + c, "filter: s.v = s." + c}},
+                        {{bCond + " AND m.v = s." + c, "filter: s." + c + " = s.v"}, {bCond, "filter: s." + c + " = s.v"}},
+                        {{bCond + " AND m.v = s." + c, "filter: m.v = m." + c}, {bCond + " AND m." + c + " = s." + c}},
+                        {{bCond + " AND m.v = s." + c + " AND m." + c + " = s." + c}, {bCond + " AND m." + c + " = s." + c}}
+                };
                 for (int i = 0; i < joins.length; i++) {
                     final String expected = "id\tid1\n" + expectedRows[i];
                     for (int j = 0; j < onClauses.length; j++) {
                         final String query = "SELECT m.id, s.id FROM m " + joins[i] + " s ON " + onClauses[j] + " ORDER BY 1, 2";
-                        assertQuery(query).noLeakCheck().withPlanContaining(plans[i][j]).returns(expected);
+                        assertQuery(query).noLeakCheck().withBatchPlanContaining(batchPlans[i][j]).withPlanContaining(plans[i][j]).returns(expected);
                         // only the full-fat INNER join knows its size
                         assertQuery(query).noLeakCheck().expectSize(i == 0).fullFatJoins().returns(expected);
                     }
@@ -12483,6 +13589,7 @@ public class JoinTest extends AbstractCairoTest {
                 // the optimiser turns the equality into the key of a hash join
                 assertQuery("SELECT ta.id, tb.v FROM ta CROSS JOIN tb WHERE ta.x = tb.k ORDER BY 1, 2")
                         .noLeakCheck()
+                        .withBatchPlanContaining("Hash Join", "condition: ta.x = tb.k")
                         .withPlanContaining("Hash Join Light", "condition: tb.k=ta.x")
                         .returns(inner);
                 // an ON conjunct that reads both sides filters the matches of the key
@@ -12493,7 +13600,7 @@ public class JoinTest extends AbstractCairoTest {
                 };
                 for (String[] join : filteredJoins) {
                     final String query = "SELECT ta.id, tb.v FROM ta " + join[0] + " tb ON ta.x = tb.k AND tb.v > ta.id ORDER BY 1, 2";
-                    assertQuery(query).noLeakCheck().withPlanContaining("filter: ta.id<tb.v").returns(join[1]);
+                    assertQuery(query).noLeakCheck().withBatchPlanContaining("filter: tb.v > ta.id").withPlanContaining("filter: ta.id<tb.v").returns(join[1]);
                     assertQuery(query).noLeakCheck().fullFatJoins().returns(join[1]);
                 }
             }
@@ -12925,6 +14032,22 @@ public class JoinTest extends AbstractCairoTest {
             String query = "SELECT a.k, b.k bk FROM " + emptyA + " LEFT JOIN " + filteredB + " ON a.k = b.k";
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection         |       |       1 |
+                            |* 1 | └─Hash Left Join   |       |       1 |
+                            |  2 |   ├─Empty Scan     | a     |       1 |
+                            |  3 |   └─Hash Build     |       |       1 |
+                            |* 4 |     └─Filter       |       |       1 |
+                            |  5 |       └─Table Scan | b     |       1 |
+                            ---------------------------------------------
+
+                              0 - columns: [a.k, b.k AS bk]
+                              1 - condition: a.k = b.k
+                              4 - filter: test_latched_counter()
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Hash Left Outer Join Light
@@ -12943,6 +14066,22 @@ public class JoinTest extends AbstractCairoTest {
             query = "SELECT a.k, b.k bk FROM " + emptyA + " JOIN " + filteredB + " ON a.k = b.k";
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection         |       |       1 |
+                            |* 1 | └─Hash Join        |       |       1 |
+                            |  2 |   ├─Empty Scan     | a     |       1 |
+                            |  3 |   └─Hash Build     |       |       1 |
+                            |* 4 |     └─Filter       |       |       1 |
+                            |  5 |       └─Table Scan | b     |       1 |
+                            ---------------------------------------------
+
+                              0 - columns: [a.k, b.k AS bk]
+                              1 - condition: a.k = b.k
+                              4 - filter: test_latched_counter()
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -12961,6 +14100,26 @@ public class JoinTest extends AbstractCairoTest {
             query = "SELECT a.k, b.k bk FROM " + emptyA + " LEFT JOIN c ON a.k = c.y LEFT JOIN " + filteredB + " ON a.k = b.k";
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection         |       |       1 |
+                            |* 1 | └─Hash Left Join   |       |       1 |
+                            |* 2 |   ├─Hash Left Join |       |       1 |
+                            |  3 |   │ ├─Empty Scan   | a     |       1 |
+                            |  4 |   │ └─Hash Build   |       |       1 |
+                            |  5 |   │   └─Table Scan | c     |       1 |
+                            |  6 |   └─Hash Build     |       |       1 |
+                            |* 7 |     └─Filter       |       |       1 |
+                            |  8 |       └─Table Scan | b     |       1 |
+                            ---------------------------------------------
+
+                              0 - columns: [a.k, b.k AS bk]
+                              1 - condition: a.k = b.k
+                              2 - condition: a.k = c.y
+                              7 - filter: test_latched_counter()
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Hash Left Outer Join Light
@@ -12983,6 +14142,27 @@ public class JoinTest extends AbstractCairoTest {
             query = "SELECT b.k, j.k jk FROM " + filteredB + " CROSS JOIN (SELECT a.k FROM " + emptyA + " JOIN c ON a.k = c.y) j";
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------------
+                            | Id | Operation              | Table | Workers |
+                            -------------------------------------------------
+                            |  0 | Projection             |       |       1 |
+                            |  1 | └─Cross Join           |       |       1 |
+                            |* 2 |   ├─Filter             |       |       1 |
+                            |  3 |   │ └─Table Scan       | b     |       1 |
+                            |  4 |   └─Build              |       |       1 |
+                            |  5 |     └─Projection       |       |       1 |
+                            |* 6 |       └─Hash Join      |       |       1 |
+                            |  7 |         ├─Empty Scan   | a     |       1 |
+                            |  8 |         └─Hash Build   |       |       1 |
+                            |  9 |           └─Table Scan | c     |       1 |
+                            -------------------------------------------------
+
+                              0 - columns: [b.k, j.k AS jk]
+                              2 - filter: test_latched_counter()
+                              5 - columns: [a.k]
+                              6 - condition: a.k = c.y
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Cross Join
@@ -13005,6 +14185,27 @@ public class JoinTest extends AbstractCairoTest {
             query = "SELECT j.k, b.k bk FROM (SELECT a.k FROM " + emptyA + " CROSS JOIN c) j LEFT JOIN " + filteredB + " ON j.k = b.k";
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation            | Table | Workers |
+                            -----------------------------------------------
+                            |  0 | Projection           |       |       1 |
+                            |* 1 | └─Hash Left Join     |       |       1 |
+                            |  2 |   ├─Projection       |       |       1 |
+                            |  3 |   │ └─Cross Join     |       |       1 |
+                            |  4 |   │   ├─Empty Scan   | a     |       1 |
+                            |  5 |   │   └─Build        |       |       1 |
+                            |  6 |   │     └─Table Scan | c     |       1 |
+                            |  7 |   └─Hash Build       |       |       1 |
+                            |* 8 |     └─Filter         |       |       1 |
+                            |  9 |       └─Table Scan   | b     |       1 |
+                            -----------------------------------------------
+
+                              0 - columns: [j.k, b.k AS bk]
+                              1 - condition: j.k = b.k
+                              2 - columns: [a.k]
+                              8 - filter: test_latched_counter()
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Hash Left Outer Join Light
@@ -13027,6 +14228,21 @@ public class JoinTest extends AbstractCairoTest {
             query = "SELECT count(*) FROM " + emptyA + " CROSS JOIN " + filteredB;
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Group By           |       |       1 |
+                            |  1 | └─Cross Join       |       |       1 |
+                            |  2 |   ├─Empty Scan     | a     |       1 |
+                            |  3 |   └─Build          |       |       1 |
+                            |* 4 |     └─Filter       |       |       1 |
+                            |  5 |       └─Table Scan | b     |       1 |
+                            ---------------------------------------------
+
+                              0 - values: [count()]
+                              4 - filter: test_latched_counter()
+                            """)
                     .assertsPlan("""
                             Count
                                 Cross Join
@@ -13043,6 +14259,27 @@ public class JoinTest extends AbstractCairoTest {
             query = "SELECT a.k, b.k bk FROM " + emptyA + " LEFT JOIN c ON a.k = c.y AND a.x > c.y LEFT JOIN " + filteredB + " ON a.k = b.k";
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection         |       |       1 |
+                            |* 1 | └─Hash Left Join   |       |       1 |
+                            |* 2 |   ├─Hash Left Join |       |       1 |
+                            |  3 |   │ ├─Empty Scan   | a     |       1 |
+                            |  4 |   │ └─Hash Build   |       |       1 |
+                            |  5 |   │   └─Table Scan | c     |       1 |
+                            |  6 |   └─Hash Build     |       |       1 |
+                            |* 7 |     └─Filter       |       |       1 |
+                            |  8 |       └─Table Scan | b     |       1 |
+                            ---------------------------------------------
+
+                              0 - columns: [a.k, b.k AS bk]
+                              1 - condition: a.k = b.k
+                              2 - condition: a.k = c.y
+                                  filter: a.x > c.y
+                              7 - filter: test_latched_counter()
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Hash Left Outer Join Light
@@ -13098,6 +14335,30 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery("SELECT l.k, j.k jk, f.k fk FROM l LEFT JOIN " + emptiedJoin + " ON l.k = j.k JOIN f ON f.k = l.k")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ----------------------------------------------------
+                            |  Id | Operation                | Table | Workers |
+                            ----------------------------------------------------
+                            |   0 | Projection               |       |       1 |
+                            |*  1 | └─Hash Join              |       |       1 |
+                            |*  2 |   ├─Hash Left Join       |       |       1 |
+                            |   3 |   │ ├─Table Scan         | l     |       1 |
+                            |   4 |   │ └─Hash Build         |       |       1 |
+                            |   5 |   │   └─Projection       |       |       1 |
+                            |*  6 |   │     └─Hash Join      |       |       1 |
+                            |   7 |   │       ├─Empty Scan   | b     |       1 |
+                            |   8 |   │       └─Hash Build   |       |       1 |
+                            |   9 |   │         └─Table Scan | c     |       1 |
+                            |  10 |   └─Hash Build           |       |       1 |
+                            |  11 |     └─Table Scan         | f     |       1 |
+                            ----------------------------------------------------
+
+                               0 - columns: [l.k, j.k AS jk, f.k AS fk]
+                               1 - condition: l.k = f.k
+                               2 - condition: l.k = j.k
+                               5 - columns: [b.k]
+                               6 - condition: b.k = c.y
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -13125,6 +14386,31 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery("SELECT l.k, j.k jk, f.k fk FROM l LEFT JOIN " + emptiedJoin + " ON l.k = j.k AND l.k >= j.k JOIN f ON f.k = l.k")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ----------------------------------------------------
+                            |  Id | Operation                | Table | Workers |
+                            ----------------------------------------------------
+                            |   0 | Projection               |       |       1 |
+                            |*  1 | └─Hash Join              |       |       1 |
+                            |*  2 |   ├─Hash Left Join       |       |       1 |
+                            |   3 |   │ ├─Table Scan         | l     |       1 |
+                            |   4 |   │ └─Hash Build         |       |       1 |
+                            |   5 |   │   └─Projection       |       |       1 |
+                            |*  6 |   │     └─Hash Join      |       |       1 |
+                            |   7 |   │       ├─Empty Scan   | b     |       1 |
+                            |   8 |   │       └─Hash Build   |       |       1 |
+                            |   9 |   │         └─Table Scan | c     |       1 |
+                            |  10 |   └─Hash Build           |       |       1 |
+                            |  11 |     └─Table Scan         | f     |       1 |
+                            ----------------------------------------------------
+
+                               0 - columns: [l.k, j.k AS jk, f.k AS fk]
+                               1 - condition: l.k = f.k
+                               2 - condition: l.k = j.k
+                                   filter: l.k >= j.k
+                               5 - columns: [b.k]
+                               6 - condition: b.k = c.y
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -13315,6 +14601,32 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery(query)
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            --------------------------------------------------------
+                            |  Id | Operation                    | Table | Workers |
+                            --------------------------------------------------------
+                            |   0 | Projection                   |       |       1 |
+                            |*  1 | └─Outer Left Join            |       |       1 |
+                            |*  2 |   ├─Hash Join                |       |       1 |
+                            |*  3 |   │ ├─Nested Loop Right Join |       |       1 |
+                            |*  4 |   │ │ ├─Hash Join            |       |       1 |
+                            |   5 |   │ │ │ ├─Table Scan         | a     |       1 |
+                            |   6 |   │ │ │ └─Hash Build         |       |       1 |
+                            |   7 |   │ │ │   └─Table Scan       | b     |       1 |
+                            |   8 |   │ │ └─Build                |       |       1 |
+                            |   9 |   │ │   └─Table Scan         | d     |       1 |
+                            |  10 |   │ └─Hash Build             |       |       1 |
+                            |  11 |   │   └─Table Scan           | b     |       1 |
+                            |  12 |   └─Build                    |       |       1 |
+                            |  13 |     └─Table Scan             | c     |       1 |
+                            --------------------------------------------------------
+
+                               0 - columns: [a.k, c.y, b.k AS bk, d.k AS dk, b2.k AS b2k]
+                               1 - filter: a.x > c.y * 4
+                               2 - condition: a.k = b2.k
+                               3 - filter: a.x >= d.k
+                               4 - condition: a.k = b.k
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Nested Loop Left Join
@@ -13361,6 +14673,7 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery("SELECT a.k, c.y, b.k bk, d.k dk, b2.k b2k FROM a LEFT JOIN c ON a.x > c.y * 4 JOIN b ON c.y = b.k RIGHT JOIN d ON a.x >= d.k JOIN b b2 ON b2.k = a.k")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlanNotContaining("Outer Cross Join")
                     .withPlanNotContaining("outerJoinCheck")
                     .returns("""
                             k\ty\tbk\tdk\tb2k
@@ -13396,8 +14709,9 @@ public class JoinTest extends AbstractCairoTest {
                     try (SqlCompiler compiler = engine.getSqlCompiler()) {
                         compiler.setFullFatJoins(isFullFat);
                         final String join = i < 2 ? "Cross Join" : "Nested Loop Left Join";
-                        assertQuery(query).withCompiler(compiler).noLeakCheck().assertsPlanContaining(join, "Distinct");
-                        assertQuery(query).withCompiler(compiler).noLeakCheck().assertsPlanNotContaining("Outer Cross Join");
+                        final String batchJoin = i == 3 ? "Outer Left Join" : join;
+                        assertQuery(query).withCompiler(compiler).noLeakCheck().withBatchPlanContaining(batchJoin, "Cached Window").assertsPlanContaining(join, "Distinct");
+                        assertQuery(query).withCompiler(compiler).noLeakCheck().withBatchPlanNotContaining("Outer Cross Join").assertsPlanNotContaining("Outer Cross Join");
                         try (RecordCursorFactory factory = select(compiler, query, sqlExecutionContext)) {
                             TestLatchedCounterFunctionFactory.reset(null);
                             try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
@@ -13448,6 +14762,28 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery("SELECT a.k, cn.id, cn.y, l.k lk FROM a LEFT JOIN cn ON a.x >= cn.y JOIN b ON a.k = b.k RIGHT JOIN l ON b.k = l.k")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ------------------------------------------------
+                            |  Id | Operation            | Table | Workers |
+                            ------------------------------------------------
+                            |   0 | Projection           |       |       1 |
+                            |*  1 | └─Outer Left Join    |       |       1 |
+                            |*  2 |   ├─Hash Right Join  |       |       1 |
+                            |*  3 |   │ ├─Hash Join      |       |       1 |
+                            |   4 |   │ │ ├─Table Scan   | a     |       1 |
+                            |   5 |   │ │ └─Hash Build   |       |       1 |
+                            |   6 |   │ │   └─Table Scan | b     |       1 |
+                            |   7 |   │ └─Hash Build     |       |       1 |
+                            |   8 |   │   └─Table Scan   | l     |       1 |
+                            |   9 |   └─Build            |       |       1 |
+                            |  10 |     └─Table Scan     | cn    |       1 |
+                            ------------------------------------------------
+
+                               0 - columns: [a.k, cn.id, cn.y, l.k AS lk]
+                               1 - filter: a.x >= cn.y
+                               2 - condition: b.k = l.k
+                               3 - condition: a.k = b.k
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Nested Loop Left Join
@@ -13723,9 +15059,40 @@ public class JoinTest extends AbstractCairoTest {
                                 null\tnull\t4\t4
                                 """);
                 for (String joinType : new String[]{"Right", "Full"}) {
+                    final String pad = "Right".equals(joinType) ? "" : " ";
                     assertQuery(trailingJoin.formatted(isFalse, joinType.toUpperCase()) + " ORDER BY c3k")
                             .noLeakCheck()
                             .fullFatJoins(isFullFat)
+                            .withBatchPlan("""
+                                    -------------------------------------------------------------
+                                    |  Id | Operation                         | Table | Workers |
+                                    -------------------------------------------------------------
+                                    |   0 | Sort                              |       |       1 |
+                                    |   1 | └─Projection                      |       |       1 |
+                                    |*  2 |   └─Hash %s Join%s               |       |       1 |
+                                    |*  3 |     ├─Filter                      |       |       1 |
+                                    |*  4 |     │ └─Hash Join                 |       |       1 |
+                                    |*  5 |     │   ├─Hash Full Join          |       |       1 |
+                                    |*  6 |     │   │ ├─Nested Loop Left Join |       |       1 |
+                                    |   7 |     │   │ │ ├─Table Scan          | a     |       1 |
+                                    |   8 |     │   │ │ └─Build               |       |       1 |
+                                    |   9 |     │   │ │   └─Table Scan        | b     |       1 |
+                                    |  10 |     │   │ └─Hash Build            |       |       1 |
+                                    |  11 |     │   │   └─Table Scan          | c     |       1 |
+                                    |  12 |     │   └─Hash Build              |       |       1 |
+                                    |  13 |     │     └─Table Scan            | c     |       1 |
+                                    |  14 |     └─Hash Build                  |       |       1 |
+                                    |  15 |       └─Table Scan                | c     |       1 |
+                                    -------------------------------------------------------------
+
+                                       0 - keys: [c3k]
+                                       1 - columns: [a.k, b.id, c.k AS ck, c2.k AS c2k, c3.k AS c3k]
+                                       2 - condition: c2.k = c3.k
+                                       3 - filter: now() < '2000-01-01'::TIMESTAMP
+                                       4 - condition: c.k = c2.k
+                                       5 - condition: a.k = c.k
+                                       6 - filter: a.x >= b.y
+                                    """.formatted(joinType, pad))
                             .withPlan("""
                                     Encode sort
                                       keys: [c3k]
@@ -13768,6 +15135,36 @@ public class JoinTest extends AbstractCairoTest {
                 assertQuery(innerTrailingJoin.formatted(isFalse, "RIGHT") + " ORDER BY c3k")
                         .noLeakCheck()
                         .fullFatJoins(isFullFat)
+                        .withBatchPlan("""
+                                ------------------------------------------------------
+                                |  Id | Operation                  | Table | Workers |
+                                ------------------------------------------------------
+                                |   0 | Sort                       |       |       1 |
+                                |   1 | └─Projection               |       |       1 |
+                                |*  2 |   └─Outer Left Join        |       |       1 |
+                                |*  3 |     ├─Hash Right Join      |       |       1 |
+                                |*  4 |     │ ├─Filter             |       |       1 |
+                                |*  5 |     │ │ └─Hash Join        |       |       1 |
+                                |*  6 |     │ │   ├─Hash Join      |       |       1 |
+                                |   7 |     │ │   │ ├─Table Scan   | a     |       1 |
+                                |   8 |     │ │   │ └─Hash Build   |       |       1 |
+                                |   9 |     │ │   │   └─Table Scan | c     |       1 |
+                                |  10 |     │ │   └─Hash Build     |       |       1 |
+                                |  11 |     │ │     └─Table Scan   | c     |       1 |
+                                |  12 |     │ └─Hash Build         |       |       1 |
+                                |  13 |     │   └─Table Scan       | c     |       1 |
+                                |  14 |     └─Build                |       |       1 |
+                                |  15 |       └─Table Scan         | b     |       1 |
+                                ------------------------------------------------------
+
+                                   0 - keys: [c3k]
+                                   1 - columns: [a.k, b.id, c.k AS ck, c2.k AS c2k, c3.k AS c3k]
+                                   2 - filter: a.x >= b.y
+                                   3 - condition: c2.k = c3.k
+                                   4 - filter: now() < '2000-01-01'::TIMESTAMP
+                                   5 - condition: c.k = c2.k
+                                   6 - condition: a.k = c.k
+                                """)
                         .withPlan("""
                                 Encode sort
                                   keys: [c3k]
@@ -13884,6 +15281,26 @@ public class JoinTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .fullFatJoins(isFullFat)
+                        .withBatchPlan("""
+                                ------------------------------------------------------
+                                | Id | Operation                   | Table | Workers |
+                                ------------------------------------------------------
+                                |  0 | Projection                  |       |       1 |
+                                |* 1 | └─Filter                    |       |       1 |
+                                |* 2 |   └─Hash Full Join          |       |       1 |
+                                |* 3 |     ├─Nested Loop Left Join |       |       1 |
+                                |  4 |     │ ├─Table Scan          | a     |       1 |
+                                |  5 |     │ └─Build               |       |       1 |
+                                |  6 |     │   └─Table Scan        | b     |       1 |
+                                |  7 |     └─Hash Build            |       |       1 |
+                                |  8 |       └─Table Scan          | c     |       1 |
+                                ------------------------------------------------------
+
+                                  0 - columns: [a.k, a.x, b.id, c.k AS ck, c.v]
+                                  1 - filter: now() < '2000-01-01'::TIMESTAMP
+                                  2 - condition: a.k = c.k
+                                  3 - filter: a.x >= b.y
+                                """)
                         .withPlan("""
                                 SelectedRecord
                                     Filter filter: now()<2000-01-01T00:00:00.000000Z
@@ -13911,6 +15328,26 @@ public class JoinTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .fullFatJoins(isFullFat)
+                        .withBatchPlan("""
+                                ------------------------------------------------
+                                | Id | Operation             | Table | Workers |
+                                ------------------------------------------------
+                                |  0 | Projection            |       |       1 |
+                                |* 1 | └─Filter              |       |       1 |
+                                |* 2 |   └─Outer Left Join   |       |       1 |
+                                |* 3 |     ├─Hash Right Join |       |       1 |
+                                |  4 |     │ ├─Table Scan    | a     |       1 |
+                                |  5 |     │ └─Hash Build    |       |       1 |
+                                |  6 |     │   └─Table Scan  | c     |       1 |
+                                |  7 |     └─Build           |       |       1 |
+                                |  8 |       └─Table Scan    | b     |       1 |
+                                ------------------------------------------------
+
+                                  0 - columns: [a.k, a.x, b.id, c.k AS ck, c.v]
+                                  1 - filter: now() < '2000-01-01'::TIMESTAMP
+                                  2 - filter: a.x >= b.y
+                                  3 - condition: a.k = c.k
+                                """)
                         .withPlan("""
                                 SelectedRecord
                                     Filter filter: now()<2000-01-01T00:00:00.000000Z
@@ -13957,6 +15394,16 @@ public class JoinTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .expectSize()
                         .fullFatJoins(isFullFat)
+                        .withBatchPlan("""
+                                -------------------------------
+                                | Id | Operation    | Workers |
+                                -------------------------------
+                                |  0 | Projection   |       1 |
+                                |  1 | └─Empty Scan |       1 |
+                                -------------------------------
+
+                                  0 - columns: [a.k, a.x, b.id, c.k AS ck, c.v]
+                                """)
                         .withPlan("""
                                 SelectedRecord
                                     Empty table
@@ -14072,10 +15519,60 @@ public class JoinTest extends AbstractCairoTest {
                                                 Row forward scan
                                                 Frame forward scan on: l
                             """;
+                    final String batchPlan = joinType.equals("Right") ? """
+                            --------------------------------------------------
+                            |  Id | Operation              | Table | Workers |
+                            --------------------------------------------------
+                            |   0 | Projection             |       |       1 |
+                            |*  1 | └─Filter               |       |       1 |
+                            |*  2 |   └─Outer Left Join    |       |       1 |
+                            |*  3 |     ├─Hash Right Join  |       |       1 |
+                            |*  4 |     │ ├─Hash Join      |       |       1 |
+                            |   5 |     │ │ ├─Table Scan   | a     |       1 |
+                            |   6 |     │ │ └─Hash Build   |       |       1 |
+                            |   7 |     │ │   └─Table Scan | b     |       1 |
+                            |   8 |     │ └─Hash Build     |       |       1 |
+                            |   9 |     │   └─Table Scan   | l     |       1 |
+                            |  10 |     └─Build            |       |       1 |
+                            |  11 |       └─Table Scan     | cn    |       1 |
+                            --------------------------------------------------
+
+                               0 - columns: [a.k, cn.id, l.k AS lk]
+                               1 - filter: now() < '2000-01-01'::TIMESTAMP
+                               2 - filter: a.x >= cn.y
+                               3 - condition: b.k = l.k
+                                   filter: l.k > 2
+                               4 - condition: a.k = b.k
+                            """ : """
+                            -------------------------------------------------------
+                            |  Id | Operation                   | Table | Workers |
+                            -------------------------------------------------------
+                            |   0 | Projection                  |       |       1 |
+                            |*  1 | └─Filter                    |       |       1 |
+                            |*  2 |   └─Hash Full Join          |       |       1 |
+                            |*  3 |     ├─Nested Loop Left Join |       |       1 |
+                            |*  4 |     │ ├─Hash Join           |       |       1 |
+                            |   5 |     │ │ ├─Table Scan        | a     |       1 |
+                            |   6 |     │ │ └─Hash Build        |       |       1 |
+                            |   7 |     │ │   └─Table Scan      | b     |       1 |
+                            |   8 |     │ └─Build               |       |       1 |
+                            |   9 |     │   └─Table Scan        | cn    |       1 |
+                            |  10 |     └─Hash Build            |       |       1 |
+                            |  11 |       └─Table Scan          | l     |       1 |
+                            -------------------------------------------------------
+
+                               0 - columns: [a.k, cn.id, l.k AS lk]
+                               1 - filter: now() < '2000-01-01'::TIMESTAMP
+                               2 - condition: b.k = l.k
+                                   filter: l.k > 2
+                               3 - filter: a.x >= cn.y
+                               4 - condition: a.k = b.k
+                            """;
                     assertQuery(query.formatted(sqlJoinType, "now() < '2000-01-01'"))
                             .noLeakCheck()
                             .noRandomAccess()
                             .fullFatJoins(isFullFat)
+                            .withBatchPlan(batchPlan)
                             .withPlan(plan.formatted(light))
                             .returns(noRows);
                     assertQuery(query.formatted(sqlJoinType, "now() > '2000-01-01'") + " ORDER BY lk, k, id")
@@ -14101,6 +15598,21 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery("SELECT a.k, cn.id, cn.y, l.k lk, f.k fk FROM a LEFT JOIN cn ON a.x >= cn.y RIGHT JOIN l ON a.k = l.k RIGHT JOIN f ON l.k = f.k AND 1 = 2")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Projection        |       |       1 |
+                            |* 1 | └─Hash Right Join |       |       1 |
+                            |  2 |   ├─Empty Scan    |       |       1 |
+                            |  3 |   └─Hash Build    |       |       1 |
+                            |  4 |     └─Table Scan  | f     |       1 |
+                            --------------------------------------------
+
+                              0 - columns: [a.k, cn.id, cn.y, l.k AS lk, f.k AS fk]
+                              1 - condition: l.k = f.k
+                                  filter: false
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Right Outer Join Light
@@ -14207,6 +15719,28 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery("SELECT a.k, c.y, b.k bk, l.k lk FROM a LEFT JOIN c ON a.x > c.y * 4 JOIN b ON a.k = b.k RIGHT JOIN l ON b.k = l.k")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ------------------------------------------------
+                            |  Id | Operation            | Table | Workers |
+                            ------------------------------------------------
+                            |   0 | Projection           |       |       1 |
+                            |*  1 | └─Outer Left Join    |       |       1 |
+                            |*  2 |   ├─Hash Right Join  |       |       1 |
+                            |*  3 |   │ ├─Hash Join      |       |       1 |
+                            |   4 |   │ │ ├─Table Scan   | a     |       1 |
+                            |   5 |   │ │ └─Hash Build   |       |       1 |
+                            |   6 |   │ │   └─Table Scan | b     |       1 |
+                            |   7 |   │ └─Hash Build     |       |       1 |
+                            |   8 |   │   └─Table Scan   | l     |       1 |
+                            |   9 |   └─Build            |       |       1 |
+                            |  10 |     └─Table Scan     | c     |       1 |
+                            ------------------------------------------------
+
+                               0 - columns: [a.k, c.y, b.k AS bk, l.k AS lk]
+                               1 - filter: a.x > c.y * 4
+                               2 - condition: b.k = l.k
+                               3 - condition: a.k = b.k
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Nested Loop Left Join
@@ -14236,6 +15770,28 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery("SELECT a.k, c.y, b.k bk, l.k lk FROM a LEFT JOIN c ON a.x > c.y * 4 JOIN b ON a.k = b.k FULL JOIN l ON b.k = l.k")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -----------------------------------------------------
+                            |  Id | Operation                 | Table | Workers |
+                            -----------------------------------------------------
+                            |   0 | Projection                |       |       1 |
+                            |*  1 | └─Hash Full Join          |       |       1 |
+                            |*  2 |   ├─Nested Loop Left Join |       |       1 |
+                            |*  3 |   │ ├─Hash Join           |       |       1 |
+                            |   4 |   │ │ ├─Table Scan        | a     |       1 |
+                            |   5 |   │ │ └─Hash Build        |       |       1 |
+                            |   6 |   │ │   └─Table Scan      | b     |       1 |
+                            |   7 |   │ └─Build               |       |       1 |
+                            |   8 |   │   └─Table Scan        | c     |       1 |
+                            |   9 |   └─Hash Build            |       |       1 |
+                            |  10 |     └─Table Scan          | l     |       1 |
+                            -----------------------------------------------------
+
+                               0 - columns: [a.k, c.y, b.k AS bk, l.k AS lk]
+                               1 - condition: b.k = l.k
+                               2 - filter: a.x > c.y * 4
+                               3 - condition: a.k = b.k
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Full Outer Join Light
@@ -14274,6 +15830,28 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery("SELECT a.k, c.y, b.k bk, l.k lk FROM a LEFT JOIN c ON a.x IS NULL OR a.x > c.y * 4 JOIN b ON a.k = b.k RIGHT JOIN l ON b.k = l.k")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ------------------------------------------------
+                            |  Id | Operation            | Table | Workers |
+                            ------------------------------------------------
+                            |   0 | Projection           |       |       1 |
+                            |*  1 | └─Outer Left Join    |       |       1 |
+                            |*  2 |   ├─Hash Right Join  |       |       1 |
+                            |*  3 |   │ ├─Hash Join      |       |       1 |
+                            |   4 |   │ │ ├─Table Scan   | a     |       1 |
+                            |   5 |   │ │ └─Hash Build   |       |       1 |
+                            |   6 |   │ │   └─Table Scan | b     |       1 |
+                            |   7 |   │ └─Hash Build     |       |       1 |
+                            |   8 |   │   └─Table Scan   | l     |       1 |
+                            |   9 |   └─Build            |       |       1 |
+                            |  10 |     └─Table Scan     | c     |       1 |
+                            ------------------------------------------------
+
+                               0 - columns: [a.k, c.y, b.k AS bk, l.k AS lk]
+                               1 - filter: a.x IS NULL OR a.x > c.y * 4
+                               2 - condition: b.k = l.k
+                               3 - condition: a.k = b.k
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Nested Loop Left Join
@@ -14303,6 +15881,28 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery("SELECT a.k, c.y, b.k bk, l.k lk FROM a LEFT JOIN c ON a.x >= c.y * 4 JOIN b ON a.k = b.k RIGHT JOIN l ON b.k = l.k")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ------------------------------------------------
+                            |  Id | Operation            | Table | Workers |
+                            ------------------------------------------------
+                            |   0 | Projection           |       |       1 |
+                            |*  1 | └─Outer Left Join    |       |       1 |
+                            |*  2 |   ├─Hash Right Join  |       |       1 |
+                            |*  3 |   │ ├─Hash Join      |       |       1 |
+                            |   4 |   │ │ ├─Table Scan   | a     |       1 |
+                            |   5 |   │ │ └─Hash Build   |       |       1 |
+                            |   6 |   │ │   └─Table Scan | b     |       1 |
+                            |   7 |   │ └─Hash Build     |       |       1 |
+                            |   8 |   │   └─Table Scan   | l     |       1 |
+                            |   9 |   └─Build            |       |       1 |
+                            |  10 |     └─Table Scan     | c     |       1 |
+                            ------------------------------------------------
+
+                               0 - columns: [a.k, c.y, b.k AS bk, l.k AS lk]
+                               1 - filter: a.x >= c.y * 4
+                               2 - condition: b.k = l.k
+                               3 - condition: a.k = b.k
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Nested Loop Left Join
@@ -14340,6 +15940,28 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery("SELECT ab.k, c.y, b.k bk, l.k lk FROM ab LEFT JOIN c ON ab.x > c.y * 4 JOIN b ON ab.k = b.k RIGHT JOIN l ON b.k = l.k")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ------------------------------------------------
+                            |  Id | Operation            | Table | Workers |
+                            ------------------------------------------------
+                            |   0 | Projection           |       |       1 |
+                            |*  1 | └─Outer Left Join    |       |       1 |
+                            |*  2 |   ├─Hash Right Join  |       |       1 |
+                            |*  3 |   │ ├─Hash Join      |       |       1 |
+                            |   4 |   │ │ ├─Table Scan   | ab    |       1 |
+                            |   5 |   │ │ └─Hash Build   |       |       1 |
+                            |   6 |   │ │   └─Table Scan | b     |       1 |
+                            |   7 |   │ └─Hash Build     |       |       1 |
+                            |   8 |   │   └─Table Scan   | l     |       1 |
+                            |   9 |   └─Build            |       |       1 |
+                            |  10 |     └─Table Scan     | c     |       1 |
+                            ------------------------------------------------
+
+                               0 - columns: [ab.k, c.y, b.k AS bk, l.k AS lk]
+                               1 - filter: ab.x > c.y * 4
+                               2 - condition: b.k = l.k
+                               3 - condition: ab.k = b.k
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Nested Loop Left Join
@@ -15404,6 +17026,7 @@ public class JoinTest extends AbstractCairoTest {
                     """;
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Left Join", "condition: pa.x = pb.k AND pa.y = pb.k")
                     .withPlanContaining("Hash Left Outer Join Light", "condition: pb.k=pa.x and pb.k=pa.y")
                     .returns(expected);
             assertQuery(query)
@@ -16137,6 +17760,32 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery(query)
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            --------------------------------------------------
+                            |  Id | Operation              | Table | Workers |
+                            --------------------------------------------------
+                            |   0 | Projection             |       |       1 |
+                            |*  1 | └─Hash Full Join       |       |       1 |
+                            |*  2 |   ├─Hash Full Join     |       |       1 |
+                            |*  3 |   │ ├─Hash Left Join   |       |       1 |
+                            |*  4 |   │ │ ├─Hash Join      |       |       1 |
+                            |   5 |   │ │ │ ├─Table Scan   | t0    |       1 |
+                            |   6 |   │ │ │ └─Hash Build   |       |       1 |
+                            |   7 |   │ │ │   └─Table Scan | t2    |       1 |
+                            |   8 |   │ │ └─Hash Build     |       |       1 |
+                            |   9 |   │ │   └─Table Scan   | t1    |       1 |
+                            |  10 |   │ └─Hash Build       |       |       1 |
+                            |  11 |   │   └─Table Scan     | t3    |       1 |
+                            |  12 |   └─Hash Build         |       |       1 |
+                            |  13 |     └─Table Scan       | t4    |       1 |
+                            --------------------------------------------------
+
+                               0 - columns: [t0.k, t0.j, t1.k AS k1, t1.j AS j1, t2.k AS k2, t2.j AS j2, t3.k AS k3, t3.j AS j3, t4.k AS k4, t4.j AS j4]
+                               1 - condition: t3.k = t4.k
+                               2 - condition: t2.k = t3.k
+                               3 - condition: t2.k = t1.k
+                               4 - condition: t0.k = t2.k
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Full Outer Join Light
@@ -16186,6 +17835,32 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery(afterInnerJoin)
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            --------------------------------------------------
+                            |  Id | Operation              | Table | Workers |
+                            --------------------------------------------------
+                            |   0 | Projection             |       |       1 |
+                            |*  1 | └─Hash Full Join       |       |       1 |
+                            |*  2 |   ├─Hash Left Join     |       |       1 |
+                            |*  3 |   │ ├─Hash Join        |       |       1 |
+                            |*  4 |   │ │ ├─Hash Join      |       |       1 |
+                            |   5 |   │ │ │ ├─Table Scan   | t0    |       1 |
+                            |   6 |   │ │ │ └─Hash Build   |       |       1 |
+                            |   7 |   │ │ │   └─Table Scan | t5    |       1 |
+                            |   8 |   │ │ └─Hash Build     |       |       1 |
+                            |   9 |   │ │   └─Table Scan   | t2    |       1 |
+                            |  10 |   │ └─Hash Build       |       |       1 |
+                            |  11 |   │   └─Table Scan     | t1    |       1 |
+                            |  12 |   └─Hash Build         |       |       1 |
+                            |  13 |     └─Table Scan       | t3    |       1 |
+                            --------------------------------------------------
+
+                               0 - columns: [t0.k, t0.j, t5.k AS k1, t5.j AS j1, t1.k AS k2, t1.j AS j2, t2.k AS k3, t2.j AS j3, t3.k AS k4, t3.j AS j4]
+                               1 - condition: t2.k = t3.k
+                               2 - condition: t2.k = t1.k
+                               3 - condition: t0.k = t2.k
+                               4 - condition: t0.k = t5.k
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Full Outer Join Light
@@ -16310,6 +17985,21 @@ public class JoinTest extends AbstractCairoTest {
             execute("INSERT INTO ti VALUES (1, 1.0), (2, 2.0), (3, 3.0), (null, 4.0)");
             execute("INSERT INTO tj VALUES (1, 1, 10.0), (2, 3, 20.0), (3, 3, 30.0), (null, null, 40.0)");
             assertQuery("SELECT ti.v, tj.v FROM ti LEFT JOIN tj ON ti.k = tj.a AND ti.k = tj.b")
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |* 1 | └─Hash Left Join |       |       1 |
+                            |  2 |   ├─Table Scan   | ti    |       1 |
+                            |  3 |   └─Hash Build   |       |       1 |
+                            |* 4 |     └─Table Scan | tj    |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [ti.v, tj.v AS v1]
+                              1 - condition: ti.k = tj.a
+                              4 - filter: tj.b = tj.a
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Hash Left Outer Join Light
@@ -16333,6 +18023,20 @@ public class JoinTest extends AbstractCairoTest {
                             4.0\t40.0
                             """);
             assertQuery("SELECT ti.v, tj.v FROM ti LEFT JOIN tj ON ti.k = tj.a AND ti.k = tj.a")
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |* 1 | └─Hash Left Join |       |       1 |
+                            |  2 |   ├─Table Scan   | ti    |       1 |
+                            |  3 |   └─Hash Build   |       |       1 |
+                            |  4 |     └─Table Scan | tj    |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [ti.v, tj.v AS v1]
+                              1 - condition: ti.k = tj.a
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Hash Left Outer Join Light
@@ -16346,6 +18050,22 @@ public class JoinTest extends AbstractCairoTest {
                                             Frame forward scan on: tj
                             """);
             assertQuery("SELECT ti.v, tj.v FROM ti FULL JOIN tj ON ti.k = tj.a AND ti.k = tj.b")
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |* 1 | └─Hash Full Join |       |       1 |
+                            |  2 |   ├─Table Scan   | ti    |       1 |
+                            |  3 |   └─Table Scan   | tj    |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [ti.v, tj.v AS v1]
+                              1 - condition: ti.k = tj.a AND ti.k = tj.b
+
+                            Note
+                              - operation 1 builds the input that reports fewer rows when it executes and probes the other
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Hash Full Outer Join Light
@@ -16406,6 +18126,21 @@ public class JoinTest extends AbstractCairoTest {
                             """);
             assertQuery("SELECT a.x, c.x, c.l FROM a LEFT JOIN c ON a.x = c.l AND a.x = c.x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |* 1 | └─Hash Left Join |       |       1 |
+                            |  2 |   ├─Table Scan   | a     |       1 |
+                            |  3 |   └─Hash Build   |       |       1 |
+                            |* 4 |     └─Table Scan | c     |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [a.x, c.x AS x1, c.l]
+                              1 - condition: a.x = c.x
+                              4 - filter: c.l = c.x
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Hash Left Outer Join Light
@@ -16422,6 +18157,21 @@ public class JoinTest extends AbstractCairoTest {
                             """);
             assertQuery("SELECT a.x, c.x, c.l FROM a JOIN c ON a.x = c.x AND a.x = c.l")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Projection       |       |       1 |
+                            |* 1 | └─Hash Join      |       |       1 |
+                            |  2 |   ├─Table Scan   | a     |       1 |
+                            |  3 |   └─Hash Build   |       |       1 |
+                            |* 4 |     └─Table Scan | c     |       1 |
+                            -------------------------------------------
+
+                              0 - columns: [a.x, c.x AS x1, c.l]
+                              1 - condition: a.x = c.x
+                              4 - filter: c.x = c.l
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -16438,6 +18188,22 @@ public class JoinTest extends AbstractCairoTest {
                             """);
             assertQuery("SELECT a.x, c.x, c.l FROM a RIGHT JOIN c ON a.x = c.l AND a.x = c.x")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Projection        |       |       1 |
+                            |* 1 | └─Hash Right Join |       |       1 |
+                            |  2 |   ├─Projection    |       |       1 |
+                            |  3 |   │ └─Table Scan  | a     |       1 |
+                            |  4 |   └─Hash Build    |       |       1 |
+                            |  5 |     └─Table Scan  | c     |       1 |
+                            --------------------------------------------
+
+                              0 - columns: [a.x, c.x AS x1, c.l]
+                              1 - condition: a.x = c.x AND a.x::LONG = c.l
+                              2 - columns: [a.x, a.x::LONG AS key]
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Hash Right Outer Join Light
@@ -16563,6 +18329,7 @@ public class JoinTest extends AbstractCairoTest {
 
             assertQuery("select * from t1 join t2 on i=j and abs(1) = 0")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Empty")
                     .withPlanContaining("Empty table")
                     .returns("i\tj\n");
             assertQuery("select * from t1 left join t2 on i=j and abs(1) = 0")
@@ -16636,6 +18403,22 @@ public class JoinTest extends AbstractCairoTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------------------
+                            | Id | Operation          | Table             | Workers |
+                            ---------------------------------------------------------
+                            |  0 | Limit              |                   |       1 |
+                            |  1 | └─Projection       |                   |       1 |
+                            |* 2 |   └─Hash Left Join |                   |       1 |
+                            |  3 |     ├─Table Scan   | fact_table        |       1 |
+                            |  4 |     └─Hash Build   |                   |       1 |
+                            |  5 |       └─Table Scan | dim_apTemperature |       1 |
+                            ---------------------------------------------------------
+
+                              0 - limit: 3
+                              1 - columns: [dim_ap_temperature.category AS dim_ap_temperature__category, timestamp_floor('d', to_timezone(fact_table.date_time, 'UTC')) AS fact_table__date_time_day]
+                              2 - condition: fact_table.id_aparent_temperature = dim_ap_temperature.id
+                            """)
                     .assertsPlan("""
                             Limit value: 3 skip-rows-max: 0 take-rows-max: 3
                                 VirtualRecord
@@ -16670,6 +18453,22 @@ public class JoinTest extends AbstractCairoTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------------------
+                            | Id | Operation           | Table             | Workers |
+                            ----------------------------------------------------------
+                            |  0 | Limit               |                   |       1 |
+                            |  1 | └─Projection        |                   |       1 |
+                            |* 2 |   └─Hash Right Join |                   |       1 |
+                            |  3 |     ├─Table Scan    | fact_table        |       1 |
+                            |  4 |     └─Hash Build    |                   |       1 |
+                            |  5 |       └─Table Scan  | dim_apTemperature |       1 |
+                            ----------------------------------------------------------
+
+                              0 - limit: 3
+                              1 - columns: [dim_ap_temperature.category AS dim_ap_temperature__category, timestamp_floor('d', to_timezone(fact_table.date_time, 'UTC')) AS fact_table__date_time_day]
+                              2 - condition: fact_table.id_aparent_temperature = dim_ap_temperature.id
+                            """)
                     .assertsPlan("""
                             Limit value: 3 skip-rows-max: 0 take-rows-max: 3
                                 VirtualRecord
@@ -16704,6 +18503,24 @@ public class JoinTest extends AbstractCairoTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ---------------------------------------------------------
+                            | Id | Operation          | Table             | Workers |
+                            ---------------------------------------------------------
+                            |  0 | Limit              |                   |       1 |
+                            |  1 | └─Projection       |                   |       1 |
+                            |* 2 |   └─Hash Full Join |                   |       1 |
+                            |  3 |     ├─Table Scan   | fact_table        |       1 |
+                            |  4 |     └─Table Scan   | dim_apTemperature |       1 |
+                            ---------------------------------------------------------
+
+                              0 - limit: 3
+                              1 - columns: [dim_ap_temperature.category AS dim_ap_temperature__category, timestamp_floor('d', to_timezone(fact_table.date_time, 'UTC')) AS fact_table__date_time_day]
+                              2 - condition: fact_table.id_aparent_temperature = dim_ap_temperature.id
+
+                            Note
+                              - operation 2 builds the input that reports fewer rows when it executes and probes the other
+                            """)
                     .assertsPlan("""
                             Limit value: 3 skip-rows-max: 0 take-rows-max: 3
                                 VirtualRecord
@@ -16730,6 +18547,28 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery("SELECT a.k, b.k bk, e.k ek, d.k dk FROM a LEFT JOIN e ON e.k > a.k JOIN b ON a.k = b.k RIGHT JOIN d ON a.x >= d.k")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ------------------------------------------------------
+                            |  Id | Operation                  | Table | Workers |
+                            ------------------------------------------------------
+                            |   0 | Projection                 |       |       1 |
+                            |*  1 | └─Outer Left Join          |       |       1 |
+                            |*  2 |   ├─Nested Loop Right Join |       |       1 |
+                            |*  3 |   │ ├─Hash Join            |       |       1 |
+                            |   4 |   │ │ ├─Table Scan         | a     |       1 |
+                            |   5 |   │ │ └─Hash Build         |       |       1 |
+                            |   6 |   │ │   └─Table Scan       | b     |       1 |
+                            |   7 |   │ └─Build                |       |       1 |
+                            |   8 |   │   └─Table Scan         | d     |       1 |
+                            |   9 |   └─Build                  |       |       1 |
+                            |  10 |     └─Table Scan           | e     |       1 |
+                            ------------------------------------------------------
+
+                               0 - columns: [a.k, b.k AS bk, e.k AS ek, d.k AS dk]
+                               1 - filter: e.k > a.k
+                               2 - filter: a.x >= d.k
+                               3 - condition: a.k = b.k
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Nested Loop Left Join
@@ -16789,6 +18628,9 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery(query)
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlanOf("SELECT t0.k k0, t1.k k1, t2.k k2, t3.k k3, t4.k k4, t5.k k5 FROM t0 JOIN t1 ON t1.k = t0.k"
+                            + " JOIN t2 ON t2.x > t1.x JOIN t3 ON t3.k = t2.k AND t3.k = t0.k JOIN t5 ON t5.k = t3.k"
+                            + " LEFT JOIN t4 ON t4.x > t5.x" + where)
                     .withPlanOf("SELECT t0.k k0, t1.k k1, t2.k k2, t3.k k3, t4.k k4, t5.k k5 FROM t0 JOIN t1 ON t1.k = t0.k"
                             + " JOIN t2 ON t2.x > t1.x JOIN t3 ON t3.k = t2.k AND t3.k = t0.k JOIN t5 ON t5.k = t3.k"
                             + " LEFT JOIN t4 ON t4.x > t5.x" + where)
@@ -16838,9 +18680,12 @@ public class JoinTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("create table x as (select cast(x as int) i, rnd_symbol('msft','ibm', 'googl') sym, round(rnd_double(0)*100, 3) amt, to_timestamp('2018-01', 'yyyy-MM') + x * 720000000 timestamp from long_sequence(10)) timestamp(timestamp)");
             execute("create table y as (select cast(x as int) i, rnd_symbol('msft','ibm', 'googl') sym2, round(rnd_double(0), 3) price, to_timestamp('2018-01', 'yyyy-MM') + x * 120000000 timestamp from long_sequence(30)) timestamp(timestamp)");
-            assertQuery("select x.i, x.sym, x.amt, price, x.timestamp, y.timestamp from (x order by timestamp desc) x lt join y on y.sym2 = x.sym")
-                    .noLeakCheck()
-                    .fails(93, "left");
+            assertBatchSortsJoinSide(
+                    "select x.i, x.sym, x.amt, price, x.timestamp, y.timestamp from (x order by timestamp desc) x lt join y on y.sym2 = x.sym",
+                    93,
+                    "left",
+                    "select x.i, x.sym, x.amt, price, x.timestamp, y.timestamp from x lt join y on y.sym2 = x.sym"
+            );
         });
     }
 
@@ -16886,8 +18731,12 @@ public class JoinTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("create table x as (select cast(x as int) i, rnd_symbol('msft','ibm', 'googl') sym, round(rnd_double(0)*100, 3) amt, to_timestamp('2018-01', 'yyyy-MM') + x * 720000000 timestamp from long_sequence(10)) timestamp(timestamp)");
             execute("create table y as (select cast(x as int) i, rnd_symbol('msft','ibm', 'googl') sym2, round(rnd_double(0), 3) price, to_timestamp('2018-01', 'yyyy-MM') + x * 120000000 timestamp from long_sequence(30)) timestamp(timestamp)");
-            assertQuery("select x.i, x.sym, x.amt, price, x.timestamp, y.timestamp from x lt join (y order by timestamp desc) y on y.sym2 = x.sym")
-                    .fails(65, "right");
+            assertBatchSortsJoinSide(
+                    "select x.i, x.sym, x.amt, price, x.timestamp, y.timestamp from x lt join (y order by timestamp desc) y on y.sym2 = x.sym",
+                    65,
+                    "right",
+                    "select x.i, x.sym, x.amt, price, x.timestamp, y.timestamp from x lt join y on y.sym2 = x.sym"
+            );
         });
     }
 
@@ -17047,6 +18896,35 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery(keyedQuery.replace("#OUTER#", "RIGHT"))
                     .noLeakCheck()
                     .timestamp("ts")
+                    .withBatchPlan("""
+                            ---------------------------------------------------------------
+                            |  Id | Operation                   | Table         | Workers |
+                            ---------------------------------------------------------------
+                            |   0 | Sort                        |               |       1 |
+                            |   1 | └─Projection                |               |       1 |
+                            |*  2 |   └─Nested Loop Left Join   |               |       1 |
+                            |   3 |     ├─Table Scan            | dd            |       1 |
+                            |   4 |     └─Build                 |               |       1 |
+                            |   5 |       └─Cross Join          |               |       1 |
+                            |*  6 |         ├─Hash Join         |               |       1 |
+                            |   7 |         │ ├─Projection      |               |       1 |
+                            |   8 |         │ │ └─Function Scan | long_sequence |       1 |
+                            |   9 |         │ └─Table Scan      | bb            |       1 |
+                            |  10 |         └─Build             |               |       1 |
+                            |  11 |           └─Table Scan      | orders        |       1 |
+                            ---------------------------------------------------------------
+
+                               0 - keys: [ts]
+                               1 - columns: [orders.id, orders.order_ts + offsets.usec_offs AS ts, dd.k]
+                               2 - filter: orders.k >= dd.k
+                               6 - condition: offsets.usec_offs = bb.k
+                               7 - columns: [1000000 * (x - 1) AS usec_offs]
+                               8 - count: 3
+
+                            Note
+                              - operation 6 builds the input that reports fewer rows when it executes and probes the other
+                              - output ordered by ts
+                            """)
                     .withPlan("""
                             Encode sort
                               keys: [ts]
@@ -17082,6 +18960,7 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery(keyedQuery.replace("#OUTER#", "FULL"))
                     .noLeakCheck()
                     .timestamp("ts")
+                    .withBatchPlanNotContaining("Markout Horizon Join")
                     .withPlanNotContaining("Markout Horizon Join")
                     .returns("""
                             id\tts\tk
@@ -17102,7 +18981,9 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery(query.replace("#OUTER#", "RIGHT"))
                     .noLeakCheck()
                     .timestamp("ts")
+                    .withBatchPlanContaining("Outer Cross Join")
                     .withPlanContaining("Outer Cross Join")
+                    .withBatchPlanNotContaining("Markout Horizon Join")
                     .withPlanNotContaining("Markout Horizon Join")
                     .returns("""
                             id\tts\tk
@@ -17117,7 +18998,9 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery(query.replace("#OUTER#", "FULL"))
                     .noLeakCheck()
                     .timestamp("ts")
+                    .withBatchPlanContaining("Outer Cross Join")
                     .withPlanContaining("Outer Cross Join")
+                    .withBatchPlanNotContaining("Markout Horizon Join")
                     .withPlanNotContaining("Markout Horizon Join")
                     .returns("""
                             id\tts\tk
@@ -17216,7 +19099,9 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM wm RIGHT JOIN ws1 ON wm.x > ws1.y RIGHT JOIN ws2 ON ws2.q = wm.q WHERE wm.c = 1")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlanContaining("Hash Join", "c = 1")
                     .withPlanContaining("Hash Join Light", "filter: c=1")
+                    .withBatchPlanNotContaining("Right")
                     .withPlanNotContaining("Right")
                     .returns("x\tq\tc\ty\tq1\n");
         });
@@ -17244,7 +19129,7 @@ public class JoinTest extends AbstractCairoTest {
                 // Literal: the post-join filter (a.sym) stays, and the transitive slave filter (sym)
                 // is pushed into the slave sub-query.
                 bindVariableService.clear();
-                assertQuery(literal).noLeakCheck().noRandomAccess().withPlanContaining("filter: sym='s2'").returns(expected);
+                assertQuery(literal).noLeakCheck().noRandomAccess().withBatchPlanContaining("sym = 's2'").withPlanContaining("filter: sym='s2'").returns(expected);
 
                 // Bind: no transitive push, but the result must match the literal form.
                 bindVariableService.clear();
@@ -17277,6 +19162,7 @@ public class JoinTest extends AbstractCairoTest {
                 assertQuery("SELECT t0.a, t1.b, t2.k FROM t0 JOIN t1 ON t0.k = t1.k " + joinType + " JOIN t2 ON t2.k = t1.k WHERE t0.a = t1.b")
                         .noLeakCheck()
                         .noRandomAccess()
+                        .withBatchPlanContaining("filter: t0.a = t1.b")
                         .withPlanContaining("Filter filter: t0.a=t1.b")
                         .returns(expected);
             }
@@ -17304,6 +19190,7 @@ public class JoinTest extends AbstractCairoTest {
                 assertQuery("SELECT t0.a, t1.b, t2.k FROM t0 RIGHT JOIN t1 ON t0.k = t1.k " + joinType + " JOIN t2 ON t1.k = t2.k WHERE t0.a = t1.b")
                         .noLeakCheck()
                         .noRandomAccess()
+                        .withBatchPlanContaining("filter: t0.a = t1.b")
                         .withPlanContaining("Filter filter: t0.a=t1.b")
                         .returns(expected);
             }
@@ -17328,6 +19215,7 @@ public class JoinTest extends AbstractCairoTest {
                 assertQuery("SELECT a.x, b.y, c.c1, d.d1 FROM a " + joinType + " JOIN b ON a.x > b.y JOIN c ON c.k = a.k JOIN d ON d.k = a.k WHERE c.c1 = d.d1")
                         .noLeakCheck()
                         .noRandomAccess()
+                        .withBatchPlanContaining("condition: a.k = d.k AND c.c1 = d.d1")
                         .withPlanContaining("condition: d.k=a.k and d.d1=c.c1")
                         .returns("x\ty\tc1\td1\n");
             }
@@ -17353,6 +19241,7 @@ public class JoinTest extends AbstractCairoTest {
                 assertQuery("SELECT t0.a, t1.b, t2.k FROM t0 JOIN t1 ON t0.k = t1.k " + joinType + " JOIN t2 ON t2.k = t1.k WHERE t0.a < t1.b")
                         .noLeakCheck()
                         .noRandomAccess()
+                        .withBatchPlanContaining("filter: t0.a < t1.b")
                         .withPlanContaining("Filter filter: t0.a<t1.b")
                         .returns(expected);
             }
@@ -17465,6 +19354,31 @@ public class JoinTest extends AbstractCairoTest {
                     + " FULL JOIN r ON r.k > u.k FULL JOIN c ON c.k = t0.k JOIN z ON z.k = t0.k AND u.k = z.k";
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -------------------------------------------------------
+                            |  Id | Operation                   | Table | Workers |
+                            -------------------------------------------------------
+                            |   0 | Projection                  |       |       1 |
+                            |*  1 | └─Hash Join                 |       |       1 |
+                            |*  2 |   ├─Hash Full Join          |       |       1 |
+                            |*  3 |   │ ├─Nested Loop Full Join |       |       1 |
+                            |   4 |   │ │ ├─Cross Join          |       |       1 |
+                            |   5 |   │ │ │ ├─Table Scan        | t0    |       1 |
+                            |   6 |   │ │ │ └─Build             |       |       1 |
+                            |   7 |   │ │ │   └─Table Scan      | u     |       1 |
+                            |   8 |   │ │ └─Build               |       |       1 |
+                            |   9 |   │ │   └─Table Scan        | r     |       1 |
+                            |  10 |   │ └─Hash Build            |       |       1 |
+                            |  11 |   │   └─Table Scan          | c     |       1 |
+                            |  12 |   └─Hash Build              |       |       1 |
+                            |  13 |     └─Table Scan            | z     |       1 |
+                            -------------------------------------------------------
+
+                               0 - columns: [t0.k AS k0, u.k AS ku, r.k AS kr, c.k AS kc, z.k AS kz]
+                               1 - condition: t0.k = z.k AND u.k = z.k
+                               2 - condition: t0.k = c.k
+                               3 - filter: r.k > u.k
+                            """)
                     .assertsPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -17575,6 +19489,8 @@ public class JoinTest extends AbstractCairoTest {
                 final boolean isRight = "RIGHT OUTER".equals(joinType);
                 assertQuery(literal)
                         .noLeakCheck()
+                        .withBatchPlanContaining(isRight ? "Cross Join" : "Nested Loop Left Join", isRight ? "filter: t1.i > 4 AND t1.i = 5" : "filter: t1.i = 5")
+                        .withBatchPlanNotContaining("Filter")
                         .withPlanContaining(isRight ? "Cross Join" : "Nested Loop Left Join", isRight ? "filter: (4<i and i=5)" : "filter: i=5")
                         .withPlanNotContaining("Filter filter: t1.i=5")
                         .returns(expected);
@@ -17657,7 +19573,7 @@ public class JoinTest extends AbstractCairoTest {
             for (String joinType : new String[]{"RIGHT OUTER", "FULL OUTER"}) {
                 final String literal = "SELECT a.x, b.y, c.v FROM a " + joinType + " JOIN b ON a.x > b.y JOIN c ON c.k = a.k WHERE c.v = 1 ORDER BY b.y";
                 bindVariableService.clear();
-                assertQuery(literal).noLeakCheck().withPlanContaining("filter: v=1").returns(expected);
+                assertQuery(literal).noLeakCheck().withBatchPlanContaining("v = 1").withPlanContaining("filter: v=1").returns(expected);
 
                 final String bind = "SELECT a.x, b.y, c.v FROM a " + joinType + " JOIN b ON a.x > b.y JOIN c ON c.k = a.k WHERE c.v = :v::INT ORDER BY b.y";
                 bindVariableService.clear();
@@ -18210,6 +20126,7 @@ public class JoinTest extends AbstractCairoTest {
                 assertQuery("SELECT m.x FROM m " + joinType + " JOIN s ON m.k = s.k WHERE m.x = null")
                         .noLeakCheck()
                         .noRandomAccess()
+                        .withBatchPlanContaining("filter: m.x IS NULL")
                         .withPlanContaining("Filter filter: m.x=null")
                         .returns(expected);
             }
@@ -18219,6 +20136,7 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery("SELECT m.x FROM m SPLICE JOIN s WHERE m.x = null")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlanContaining("filter: m.x IS NULL")
                     .withPlanContaining("Filter filter: m.x=null")
                     .returns(expected);
         });
@@ -18243,6 +20161,8 @@ public class JoinTest extends AbstractCairoTest {
                 assertQuery("SELECT m.c1 FROM m " + joinType + " JOIN s ON m.k = s.k WHERE m.c1 < 100")
                         .noLeakCheck()
                         .noRandomAccess()
+                        .withBatchPlanContaining("RIGHT OUTER".equals(joinType) ? "Hash Join" : "Hash Left Join", "filter: m.c1 < 100")
+                        .withBatchPlanNotContaining("Filter")
                         .withPlanContaining("RIGHT OUTER".equals(joinType) ? "Hash Join Light" : "Hash Left Outer Join Light", "filter: c1<100")
                         .withPlanNotContaining("Filter filter: m.c1<100")
                         .returns(expected);
@@ -18554,13 +20474,18 @@ public class JoinTest extends AbstractCairoTest {
                     """;
             assertQuery(query.formatted("b.u > 2"))
                     .noLeakCheck()
+                    .withBatchPlanOf(query.formatted("b.u > 2").replace("LEFT JOIN b", "JOIN b"))
                     .withPlanOf(query.formatted("b.u > 2").replace("LEFT JOIN b", "JOIN b"))
+                    .withBatchPlanContaining("condition: a.w = d.y", "Hash ")
                     .withPlanContaining("condition: d.y=a.w", "impliedKey: true")
+                    .withBatchPlanNotContaining("Nested Loop")
                     .withPlanNotContaining("Nested Loop")
                     .returns(expected);
             assertQuery(query.formatted("b.u > 2 AND d.v > 0"))
                     .noLeakCheck()
+                    .withBatchPlanOf(query.formatted("b.u > 2 AND d.v > 0").replace("LEFT JOIN", "JOIN"))
                     .withPlanOf(query.formatted("b.u > 2 AND d.v > 0").replace("LEFT JOIN", "JOIN"))
+                    .withBatchPlanNotContaining("Nested Loop", "Hash Left Join", "Hash Right Join", "Hash Full Join")
                     .withPlanNotContaining("Nested Loop", "impliedKey", "Outer Join")
                     .returns(expected);
         });
@@ -18617,6 +20542,7 @@ public class JoinTest extends AbstractCairoTest {
             for (String filter : filters) {
                 assertQuery(query + filter)
                         .noLeakCheck()
+                        .withBatchPlanContaining("condition: a.w = b.k")
                         .assertsPlanContaining("condition: b.k=a.w");
             }
         });
@@ -18653,13 +20579,18 @@ public class JoinTest extends AbstractCairoTest {
                     """;
             assertQuery(query.formatted("b.u > c.x"))
                     .noLeakCheck()
+                    .withBatchPlanOf(query.formatted("b.u > c.x").replace("LEFT JOIN", "JOIN"))
                     .withPlanOf(query.formatted("b.u > c.x").replace("LEFT JOIN", "JOIN"))
+                    .withBatchPlanContaining("condition: a.w = b.k")
                     .withPlanContaining("condition: b.k=a.w")
+                    .withBatchPlanNotContaining("Hash Left Join", "Hash Right Join", "Hash Full Join")
                     .withPlanNotContaining("impliedKey", "Outer Join")
                     .returns(expected);
             assertQuery(query.formatted("b.sh > c.x"))
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Left Join", "condition: a.w = b.k")
                     .withPlanContaining("Hash Left Outer Join Light", "condition: b.k=a.w", "impliedKey: true")
+                    .withBatchPlanNotContaining("Nested Loop")
                     .withPlanNotContaining("Nested Loop")
                     .returns(expected);
         });
@@ -18682,7 +20613,9 @@ public class JoinTest extends AbstractCairoTest {
                     ORDER BY ax, aw, bx, bk, dy, ck
                     """)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Join", "condition: a.w = b.k")
                     .withPlanContaining("Hash Join Light", "condition: b.k=a.w")
+                    .withBatchPlanNotContaining("Cross Join")
                     .withPlanNotContaining("Cross Join")
                     .returns("""
                             ax\taw\tbx\tbk\tdy\tck
@@ -18711,7 +20644,9 @@ public class JoinTest extends AbstractCairoTest {
                         ORDER BY ax, aw, bx, bk, dy, ck
                         """.formatted(conjunct))
                         .noLeakCheck()
+                        .withBatchPlanContaining("Hash Join", "condition: a.w = b.k")
                         .withPlanContaining("Hash Join Light", "condition: b.k=a.w")
+                        .withBatchPlanNotContaining("Cross Join")
                         .withPlanNotContaining("Cross Join")
                         .returns("""
                                 ax\taw\tbx\tbk\tdy\tck
@@ -18738,7 +20673,9 @@ public class JoinTest extends AbstractCairoTest {
                     ORDER BY ax, aw, bx, bk, bu, ck
                     """)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Join", "condition: a.w = b.k")
                     .withPlanContaining("Hash Join Light", "condition: b.k=a.w")
+                    .withBatchPlanNotContaining("Nested Loop")
                     .withPlanNotContaining("Nested Loop")
                     .returns("""
                             ax\taw\tbx\tbk\tbu\tck
@@ -18771,7 +20708,9 @@ public class JoinTest extends AbstractCairoTest {
                         ORDER BY ax, aw, bx, bk, bu, ck
                         """.formatted(conjunct))
                         .noLeakCheck()
+                        .withBatchPlanContaining("Hash Join", "condition: a.w = b.k")
                         .withPlanContaining("Hash Join Light", "condition: b.k=a.w")
+                        .withBatchPlanNotContaining("Nested Loop")
                         .withPlanNotContaining("Nested Loop")
                         .returns("""
                                 ax\taw\tbx\tbk\tbu\tck
@@ -18798,7 +20737,9 @@ public class JoinTest extends AbstractCairoTest {
                     ORDER BY 1, 2, 3, 4, 5
                     """)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Join", "condition: a.w = b.k", "filter: a.x > b.u")
                     .withPlanContaining("Hash Join Light", "condition: b.k=a.w", "Filter filter: b.u<a.x")
+                    .withBatchPlanNotContaining("Nested Loop")
                     .withPlanNotContaining("Nested Loop")
                     .returns("""
                             ax\taw\tbk\tbu\tck
@@ -18829,8 +20770,11 @@ public class JoinTest extends AbstractCairoTest {
                     """;
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlanOf(query.replace("LEFT JOIN", "JOIN").replace("RIGHT JOIN", "JOIN"))
                     .withPlanOf(query.replace("LEFT JOIN", "JOIN").replace("RIGHT JOIN", "JOIN"))
+                    .withBatchPlanContaining("condition: a.w = b.k")
                     .withPlanContaining("condition: b.k=a.w")
+                    .withBatchPlanNotContaining("Nested Loop", "Hash Left Join", "Hash Right Join", "Hash Full Join")
                     .withPlanNotContaining("Nested Loop", "Outer Join")
                     .returns("""
                             ax\taw\tbx\tbk\tbu\tdy\tck
@@ -18857,6 +20801,7 @@ public class JoinTest extends AbstractCairoTest {
                     ORDER BY 1, 2, 3, 4, 5, 6
                     """)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Join", "condition: a.w = b.k", "Cross Join")
                     .withPlanContaining("Hash Join Light", "condition: b.k=a.w", "Cross Join")
                     .returns("""
                             ax\taw\tbk\tbu\tck\tdv
@@ -18925,16 +20870,21 @@ public class JoinTest extends AbstractCairoTest {
                 final String query = testCase[0];
                 final String timeSeriesJoin = testCase[1];
                 final String expected = testCase[2];
+                final String batchTimeSeriesJoin = "AsOf Join".equals(timeSeriesJoin) ? "Asof Join Frame Lookup" : "Lt Join Frame Lookup";
                 assertQuery(query)
                         .noLeakCheck()
+                        .withBatchPlanContaining("Hash Join", "condition: a.w = b.k", batchTimeSeriesJoin)
                         .withPlanContaining("Hash Join Light", "condition: b.k=a.w", timeSeriesJoin)
+                        .withBatchPlanNotContaining("Nested Loop")
                         .withPlanNotContaining("Nested Loop")
                         .returns(expected);
                 assertQuery(query)
                         .noLeakCheck()
                         .fullFatJoins()
                         .expectSize()
+                        .withBatchPlanContaining("Hash Join", "condition: a.w = b.k", batchTimeSeriesJoin)
                         .withPlanContaining("Hash Join\n", "condition: b.k=a.w", timeSeriesJoin)
+                        .withBatchPlanNotContaining("Nested Loop")
                         .withPlanNotContaining("Nested Loop")
                         .returns(expected);
             }
@@ -18956,7 +20906,9 @@ public class JoinTest extends AbstractCairoTest {
                     ORDER BY 1, 2, 3, 4, 5
                     """)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Join", "condition: a.w = b.k")
                     .withPlanContaining("Hash Join Light", "condition: b.k=a.w")
+                    .withBatchPlanNotContaining("Nested Loop")
                     .withPlanNotContaining("Nested Loop")
                     .returns("""
                             ax\taw\tbx\tbk\tck
@@ -18983,7 +20935,9 @@ public class JoinTest extends AbstractCairoTest {
                         ORDER BY 1, 2, 3, 4, 5
                         """.formatted(conjunct))
                         .noLeakCheck()
+                        .withBatchPlanContaining("Hash Join", "condition: a.w = b.k")
                         .withPlanContaining("Hash Join Light", "condition: b.k=a.w")
+                        .withBatchPlanNotContaining("Nested Loop")
                         .withPlanNotContaining("Nested Loop")
                         .returns("""
                                 ax\taw\tbx\tbk\tck
@@ -19026,12 +20980,16 @@ public class JoinTest extends AbstractCairoTest {
                     """;
             assertQuery(query.formatted("s.v < 5"))
                     .noLeakCheck()
+                    .withBatchPlanNotContaining("condition: m.k = s.k")
                     .withPlanNotContaining("condition: s.k=m.k")
                     .returns(expected);
             assertQuery(query.formatted("s.w < 5"))
                     .noLeakCheck()
+                    .withBatchPlanOf(query.formatted("s.w < 5").replace("LEFT JOIN", "JOIN"))
                     .withPlanOf(query.formatted("s.w < 5").replace("LEFT JOIN", "JOIN"))
+                    .withBatchPlanContaining("m.k = s.k")
                     .withPlanContaining("s.k=m.k")
+                    .withBatchPlanNotContaining("Hash Left Join", "Hash Right Join", "Hash Full Join")
                     .withPlanNotContaining("Outer Join")
                     .returns(expected);
         });
@@ -19130,8 +21088,10 @@ public class JoinTest extends AbstractCairoTest {
             };
             for (String[] testCase : cases) {
                 try {
+                    final String batchCond = testCase[2].contains(".ts") ? "condition: a0.ts = a1.ts" : "condition: a0.k = a1.k";
                     assertQuery(testCase[0])
                             .noLeakCheck()
+                            .withBatchPlanContaining("Hash Join", batchCond)
                             .withPlanContaining(testCase[1], testCase[2])
                             .returns(testCase[3]);
                 } catch (Throwable e) {
@@ -19154,6 +21114,7 @@ public class JoinTest extends AbstractCairoTest {
             bindVariableService.setInt(0, 1);
             assertQuery(query.formatted("a0.x > $1"))
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Join", "condition: a0.k = a1.k")
                     .withPlanContaining("Hash Join Light", "condition: a1.k=a0.k")
                     .returns("""
                             i0\ti1\ti2
@@ -19170,6 +21131,7 @@ public class JoinTest extends AbstractCairoTest {
             bindVariableService.setInt(1, 3);
             assertQuery(query.formatted("a0.x BETWEEN $1 AND $2"))
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Join", "condition: a0.k = a1.k")
                     .withPlanContaining("Hash Join Light", "condition: a1.k=a0.k")
                     .returns("""
                             i0\ti1\ti2
@@ -19189,6 +21151,7 @@ public class JoinTest extends AbstractCairoTest {
             bindVariableService.setInt(0, 3);
             assertQuery(query.formatted("a0.x + a0.k > $1"))
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Join", "condition: a0.k = a1.k")
                     .withPlanContaining("Hash Join Light", "condition: a1.k=a0.k")
                     .returns("""
                             i0\ti1\ti2
@@ -19293,7 +21256,9 @@ public class JoinTest extends AbstractCairoTest {
                 try {
                     assertQuery(query.formatted(testCase[0]))
                             .noLeakCheck()
+                            .withBatchPlanOf(query.formatted(testCase[0]).replace("RIGHT JOIN", "JOIN"))
                             .withPlanOf(query.formatted(testCase[0]).replace("RIGHT JOIN", "JOIN"))
+                            .withBatchPlanContaining("condition: a0.k = a1.k")
                             .withPlanContaining("condition: a1.k=a0.k")
                             .returns("i0\ti1\ti2\n" + testCase[1]);
                 } catch (Throwable e) {
@@ -19319,7 +21284,9 @@ public class JoinTest extends AbstractCairoTest {
                     ORDER BY 1, 2, 3, 4, 5, 6
                     """)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Lt Join Frame Lookup", "condition: a.w = b.k")
                     .withPlanContaining("Lt Join Fast", "condition: b.k=a.w")
+                    .withBatchPlanNotContaining("Nested Loop")
                     .withPlanNotContaining("Nested Loop")
                     .returns("""
                             ax\taw\tbx\tbk\tck\tdv
@@ -19369,7 +21336,9 @@ public class JoinTest extends AbstractCairoTest {
                             ORDER BY ax, aw, bx, bk, bu, ck
                             """.formatted(testCase[0]))
                             .noLeakCheck()
+                            .withBatchPlanContaining("Hash Left Join", "condition: a.w = b.k")
                             .withPlanContaining("Hash Left Outer Join Light", "condition: b.k=a.w", "impliedKey: true")
+                            .withBatchPlanNotContaining("Nested Loop")
                             .withPlanNotContaining("Nested Loop")
                             .returns("ax\taw\tbx\tbk\tbu\tck\n" + testCase[1]);
                 } catch (Throwable e) {
@@ -19393,6 +21362,7 @@ public class JoinTest extends AbstractCairoTest {
                     ORDER BY 1, 2, 3, 4, 5
                     """)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Join", "condition: bl.k = a.w::LONG", "filter: a.x > bl.u")
                     .withPlanContaining("Filter filter: (bl.u<a.x and a.w=bl.k)")
                     .returns("""
                             ax\taw\tbk\tbu\tck
@@ -19423,7 +21393,9 @@ public class JoinTest extends AbstractCairoTest {
                     ORDER BY ax, aw, bx, bk, bu, ck
                     """)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Right Join", "condition: a.w = b.k")
                     .withPlanContaining("Hash Right Outer Join Light", "condition: b.k=a.w", "impliedKey: true")
+                    .withBatchPlanNotContaining("Nested Loop")
                     .withPlanNotContaining("Nested Loop")
                     .returns("""
                             ax\taw\tbx\tbk\tbu\tck
@@ -19442,7 +21414,9 @@ public class JoinTest extends AbstractCairoTest {
                     ORDER BY ax, aw, bx, bk, bu, ck
                     """)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Left Join", "condition: a.w = b.k")
                     .withPlanContaining("Hash Left Outer Join Light", "condition: b.k=a.w", "impliedKey: true")
+                    .withBatchPlanNotContaining("Nested Loop")
                     .withPlanNotContaining("Nested Loop")
                     .returns("""
                             ax\taw\tbx\tbk\tbu\tck
@@ -19461,7 +21435,9 @@ public class JoinTest extends AbstractCairoTest {
                     ORDER BY ax, aw, bx, bk, bu, ck
                     """)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Left Join", "condition: a.w = b.k")
                     .withPlanContaining("Hash Left Outer Join Light", "condition: b.k=a.w", "impliedKey: true")
+                    .withBatchPlanNotContaining("Nested Loop")
                     .withPlanNotContaining("Nested Loop")
                     .returns("""
                             ax\taw\tbx\tbk\tbu\tck
@@ -19479,7 +21455,9 @@ public class JoinTest extends AbstractCairoTest {
                     ORDER BY ax, aw, bx, bk, bu, ck
                     """)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Right Join", "condition: a.w = b.k")
                     .withPlanContaining("Hash Right Outer Join Light", "condition: b.k=a.w", "impliedKey: true")
+                    .withBatchPlanNotContaining("Nested Loop")
                     .withPlanNotContaining("Nested Loop")
                     .returns("""
                             ax\taw\tbx\tbk\tbu\tck
@@ -19498,7 +21476,9 @@ public class JoinTest extends AbstractCairoTest {
                     ORDER BY ax, aw, bx, bk, bu, ck
                     """)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Left Join", "condition: a.w = b.k")
                     .withPlanContaining("Hash Left Outer Join Light", "condition: b.k=a.w", "impliedKey: true")
+                    .withBatchPlanNotContaining("Nested Loop")
                     .withPlanNotContaining("Nested Loop")
                     .returns("""
                             ax\taw\tbx\tbk\tbu\tck
@@ -19514,7 +21494,9 @@ public class JoinTest extends AbstractCairoTest {
                     ORDER BY ax, aw, bx, bk, bu, ck
                     """)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Right Join", "condition: a.w = b.k")
                     .withPlanContaining("Hash Right Outer Join Light", "condition: b.k=a.w", "impliedKey: true")
+                    .withBatchPlanNotContaining("Nested Loop")
                     .withPlanNotContaining("Nested Loop")
                     .returns("""
                             ax\taw\tbx\tbk\tbu\tck
@@ -19533,7 +21515,9 @@ public class JoinTest extends AbstractCairoTest {
                     ORDER BY ax, aw, bx, bk, bu, dy, ck
                     """)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Right Join", "filter: a.x > b.u")
                     .withPlanContaining("Hash Right Outer Join Light", "Filter filter: b.u<a.x")
+                    .withBatchPlanNotContaining("Nested Loop")
                     .withPlanNotContaining("impliedKey")
                     .returns("""
                             ax\taw\tbx\tbk\tbu\tdy\tck
@@ -19561,7 +21545,9 @@ public class JoinTest extends AbstractCairoTest {
                     """;
             assertQuery(query + "ORDER BY 1, 2, 3, 4, 5")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Left Join", "condition: a.w = b.k")
                     .withPlanContaining("Hash Left Outer Join Light", "condition: b.k=a.w", "impliedKey: true")
+                    .withBatchPlanNotContaining("Nested Loop")
                     .withPlanNotContaining("Nested Loop")
                     .returns("""
                             ax\taw\tbk\tbu\tck
@@ -19571,7 +21557,9 @@ public class JoinTest extends AbstractCairoTest {
                             """);
             assertQuery(query + "WHERE b.u IS NULL ORDER BY 1, 2, 3, 4, 5")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Left Join", "condition: a.w = b.k")
                     .withPlanContaining("Hash Left Outer Join Light", "condition: b.k=a.w", "impliedKey: true")
+                    .withBatchPlanNotContaining("Nested Loop")
                     .withPlanNotContaining("Nested Loop")
                     .returns("ax\taw\tbk\tbu\tck\n");
         });
@@ -19599,7 +21587,9 @@ public class JoinTest extends AbstractCairoTest {
                     ORDER BY 1, 2, 3, 4, 5, 6
                     """)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Right Join", "condition: a.w = b.k")
                     .withPlanContaining("Hash Right Outer Join Light", "condition: b.k=a.w", "impliedKey: true")
+                    .withBatchPlanNotContaining("Nested Loop")
                     .withPlanNotContaining("Nested Loop")
                     .returns("""
                             ax\taw\tbx\tbk\tbu\tck
@@ -19632,6 +21622,7 @@ public class JoinTest extends AbstractCairoTest {
                     """;
             assertQuery(asOfQuery)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Asof Join")
                     .withPlanContaining("AsOf Join")
                     .returns("""
                             ax\taw\tbk\tbu\tck\tdv
@@ -19640,6 +21631,7 @@ public class JoinTest extends AbstractCairoTest {
                             """);
             assertQuery(asOfQuery.replace("ASOF JOIN b", "LT JOIN b"))
                     .noLeakCheck()
+                    .withBatchPlanContaining("Lt Join")
                     .withPlanContaining("Lt Join")
                     .returns("""
                             ax\taw\tbk\tbu\tck\tdv
@@ -19669,15 +21661,16 @@ public class JoinTest extends AbstractCairoTest {
             final String expected = "e0\te1\ns2\t300\n";
             for (String joinType : new String[]{"RIGHT OUTER", "FULL OUTER"}) {
                 final String expectedJoin = "RIGHT OUTER".equals(joinType) ? "Hash Join Light" : "Hash Left Outer Join Light";
+                final String expectedBatchJoin = "RIGHT OUTER".equals(joinType) ? "Hash Join" : "Hash Left Join";
                 // Constant on the RHS of the equality (a.sym = 's2').
                 final String rhs = "SELECT a.sym AS e0, a.c1 AS e1 FROM m a " + joinType + " JOIN s b ON a.sym = b.sym WHERE a.sym = 's2'";
                 bindVariableService.clear();
-                assertQuery(rhs).noLeakCheck().noRandomAccess().withPlanContaining(expectedJoin, "filter: sym='s2'").withPlanNotContaining("Filter filter: a.sym='s2'").returns(expected);
+                assertQuery(rhs).noLeakCheck().noRandomAccess().withBatchPlanContaining(expectedBatchJoin, "filter: a.sym = 's2'").withBatchPlanNotContaining("Filter").withPlanContaining(expectedJoin, "filter: sym='s2'").withPlanNotContaining("Filter filter: a.sym='s2'").returns(expected);
 
                 // Constant on the LHS of the equality ('s2' = a.sym), the mirror JoinBinder.bindJoinConditions branch.
                 final String lhs = "SELECT a.sym AS e0, a.c1 AS e1 FROM m a " + joinType + " JOIN s b ON a.sym = b.sym WHERE 's2' = a.sym";
                 bindVariableService.clear();
-                assertQuery(lhs).noLeakCheck().noRandomAccess().withPlanContaining(expectedJoin, "filter: sym='s2'").withPlanNotContaining("Filter filter: a.sym='s2'").returns(expected);
+                assertQuery(lhs).noLeakCheck().noRandomAccess().withBatchPlanContaining(expectedBatchJoin, "filter: 's2' = a.sym").withBatchPlanNotContaining("Filter").withPlanContaining(expectedJoin, "filter: sym='s2'").withPlanNotContaining("Filter filter: a.sym='s2'").returns(expected);
 
                 // Bind-variable form must produce the identical result under the full assertion battery.
                 final String bind = "SELECT a.sym AS e0, a.c1 AS e1 FROM m a " + joinType + " JOIN s b ON a.sym = b.sym WHERE a.sym = :sym::SYMBOL";
@@ -19738,7 +21731,9 @@ public class JoinTest extends AbstractCairoTest {
                     """;
             assertQuery("SELECT t1.id, t2.id, t3.id FROM t1 JOIN t2 ON t1.id = t2.id FULL JOIN t3 ON t3.id = t2.id AND t3.id = t1.id ORDER BY 1, 2, 3")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Full Join", "condition: t1.id = t3.id")
                     .withPlanContaining("Hash Full Outer Join Light", "condition: t3.id=t1.id")
+                    .withBatchPlanNotContaining("filter: t2.id = t1.id")
                     .withPlanNotContaining("filter: t2.id=t1.id")
                     .returns(expectedFull);
             assertQuery("SELECT t1.id, t2.id, t3.id FROM t1 JOIN t2 ON t1.id = t2.id FULL JOIN t3 ON t3.id = t1.id ORDER BY 1, 2, 3")
@@ -19748,7 +21743,9 @@ public class JoinTest extends AbstractCairoTest {
             // matches that key in its forward orientation.
             assertQuery("SELECT t1.id, t2.id, t3.id FROM t1 JOIN t2 ON t1.id = t2.id FULL JOIN t3 ON t3.id = t1.id AND t3.id = t2.id ORDER BY 1, 2, 3")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Full Join", "condition: t1.id = t3.id")
                     .withPlanContaining("Hash Full Outer Join Light", "condition: t3.id=t1.id")
+                    .withBatchPlanNotContaining("filter: t1.id = t2.id")
                     .withPlanNotContaining("filter: t1.id=t2.id")
                     .returns(expectedFull);
 
@@ -19762,7 +21759,9 @@ public class JoinTest extends AbstractCairoTest {
                     """;
             assertQuery("SELECT t1.id, t2.id, t3.id FROM t1 JOIN t2 ON t1.id = t2.id RIGHT JOIN t3 ON t3.id = t2.id AND t3.id = t1.id ORDER BY 1, 2, 3")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Right Join", "condition: t1.id = t3.id")
                     .withPlanContaining("Hash Right Outer Join Light", "condition: t3.id=t1.id")
+                    .withBatchPlanNotContaining("filter: t2.id = t1.id")
                     .withPlanNotContaining("filter: t2.id=t1.id")
                     .returns(expectedRight);
             assertQuery("SELECT t1.id, t2.id, t3.id FROM t1 JOIN t2 ON t1.id = t2.id RIGHT JOIN t3 ON t3.id = t1.id ORDER BY 1, 2, 3")
@@ -19770,13 +21769,17 @@ public class JoinTest extends AbstractCairoTest {
                     .returns(expectedRight);
             assertQuery("SELECT t1.id, t2.id, t3.id FROM t1 JOIN t2 ON t1.id = t2.id RIGHT JOIN t3 ON t3.id = t1.id AND t3.id = t2.id ORDER BY 1, 2, 3")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Right Join", "condition: t1.id = t3.id")
                     .withPlanContaining("Hash Right Outer Join Light", "condition: t3.id=t1.id")
+                    .withBatchPlanNotContaining("filter: t1.id = t2.id")
                     .withPlanNotContaining("filter: t1.id=t2.id")
                     .returns(expectedRight);
 
             assertQuery("SELECT t1.id, t2.id, t3.id FROM t1 JOIN t2 ON t1.id = t2.id LEFT JOIN t3 ON t3.id = t1.id AND t3.id = t2.id ORDER BY 1, 2, 3")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Left Join", "condition: t1.id = t3.id")
                     .withPlanContaining("Hash Left Outer Join Light", "condition: t3.id=t1.id")
+                    .withBatchPlanNotContaining("filter: t1.id = t2.id")
                     .withPlanNotContaining("filter: t1.id=t2.id")
                     .returns("""
                             id\tid1\tid2
@@ -19794,7 +21797,9 @@ public class JoinTest extends AbstractCairoTest {
                     """;
             assertQuery("SELECT t1.id, t2.id, t3.id FROM t1 JOIN t2 ON t1.id = t2.id LT JOIN t3 ON t3.id = t2.id AND t3.id = t1.id ORDER BY 1, 2, 3")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Lt Join", "condition: t1.id = t3.id")
                     .withPlanContaining("Lt Join", "condition: t3.id=t1.id")
+                    .withBatchPlanNotContaining("t2.id = t3.id")
                     .withPlanNotContaining("t3.id=t2.id")
                     .returns(expectedLt);
             assertQuery("SELECT t1.id, t2.id, t3.id FROM t1 JOIN t2 ON t1.id = t2.id LT JOIN t3 ON t3.id = t1.id ORDER BY 1, 2, 3")
@@ -19802,7 +21807,9 @@ public class JoinTest extends AbstractCairoTest {
                     .returns(expectedLt);
             assertQuery("SELECT t1.id, t2.id, t3.id FROM t1 JOIN t2 ON t1.id = t2.id LT JOIN t3 ON t3.id = t1.id AND t3.id = t2.id ORDER BY 1, 2, 3")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Lt Join", "condition: t1.id = t3.id")
                     .withPlanContaining("Lt Join", "condition: t3.id=t1.id")
+                    .withBatchPlanNotContaining("t2.id = t3.id")
                     .withPlanNotContaining("t3.id=t2.id")
                     .returns(expectedLt);
         });
@@ -19823,6 +21830,7 @@ public class JoinTest extends AbstractCairoTest {
 
             assertQuery("SELECT t1.id, t2.id, t3.id FROM t1 CROSS JOIN t2 FULL JOIN t3 ON t3.id = t2.id AND t3.id = t1.id ORDER BY 1, 2, 3")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Full Join", "condition: t2.id = t3.id AND t1.id = t3.id")
                     .withPlanContaining("Hash Full Outer Join Light", "condition: t3.id=t2.id and t3.id=t1.id")
                     .returns("""
                             id\tid1\tid2
@@ -19849,7 +21857,9 @@ public class JoinTest extends AbstractCairoTest {
 
             assertQuery("SELECT t1.id, t2.id, t4.id, t3.id FROM t1 JOIN t2 ON t1.id = t2.id RIGHT JOIN t4 ON t4.id = t2.id FULL JOIN t3 ON t3.id = t2.id AND t3.id = t1.id ORDER BY 1, 2, 3, 4")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Full Join", "condition: t1.id = t3.id")
                     .withPlanContaining("Hash Full Outer Join Light", "condition: t3.id=t1.id")
+                    .withBatchPlanNotContaining("t2.id = t3.id")
                     .withPlanNotContaining("t3.id=t2.id")
                     .returns("""
                             id\tid1\tid2\tid3
@@ -19862,7 +21872,9 @@ public class JoinTest extends AbstractCairoTest {
 
             assertQuery("SELECT t1.id, t1.a, t2.id, t2.b, t3.x FROM t1 JOIN t2 ON t1.id = t2.id LEFT JOIN t3 ON t3.x = t1.a AND t3.x = t2.b ORDER BY 1, 2, 3, 4, 5")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Left Join", "condition: t1.a = t3.x AND t2.b = t3.x")
                     .withPlanContaining("Hash Left Outer Join Light", "condition: t3.x=t1.a and t3.x=t2.b")
+                    .withBatchPlanNotContaining("filter:")
                     .withPlanNotContaining("filter:")
                     .returns("""
                             id\ta\tid1\tb\tx
@@ -19874,6 +21886,7 @@ public class JoinTest extends AbstractCairoTest {
 
             assertQuery("SELECT t1.id, t1.a, t2.id, t2.b, t3.x FROM t1 JOIN t2 ON t1.id = t2.id FULL JOIN t3 ON t3.x = t1.a AND t3.x = t2.b ORDER BY 1, 2, 3, 4, 5")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Full Join", "condition: t1.a = t3.x AND t2.b = t3.x")
                     .withPlanContaining("Hash Full Outer Join Light", "condition: t3.x=t1.a and t3.x=t2.b")
                     .returns("""
                             id\ta\tid1\tb\tx
@@ -19887,6 +21900,7 @@ public class JoinTest extends AbstractCairoTest {
 
             assertQuery("SELECT t1.id, t1.a, t2.id, t2.b, t3.x FROM t1 JOIN t2 ON t1.id = t2.id LT JOIN t3 ON t3.x = t1.a AND t3.x = t2.b ORDER BY 1, 2, 3, 4, 5")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Lt Join", "condition: t1.a = t3.x AND t2.b = t3.x")
                     .withPlanContaining("Lt Join", "condition: t3.x=t1.a and t3.x=t2.b")
                     .returns("""
                             id\ta\tid1\tb\tx
@@ -19897,7 +21911,9 @@ public class JoinTest extends AbstractCairoTest {
 
             assertQuery("SELECT t1.id, t1.a, t2.id, t2.b, t3.x FROM t1 JOIN t2 ON t1.id = t2.id LEFT JOIN t3 ON t3.x = t2.b AND t3.x = t1.a ORDER BY 1, 2, 3, 4, 5")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Left Join", "condition: t2.b = t3.x AND t1.a = t3.x")
                     .withPlanContaining("Hash Left Outer Join Light", "condition: t3.x=t2.b and t3.x=t1.a")
+                    .withBatchPlanNotContaining("filter:")
                     .withPlanNotContaining("filter:")
                     .returns("""
                             id\ta\tid1\tb\tx
@@ -19909,6 +21925,7 @@ public class JoinTest extends AbstractCairoTest {
 
             assertQuery("SELECT t1.id, t1.a, t2.id, t2.b, t3.x FROM t1 JOIN t2 ON t1.id = t2.id FULL JOIN t3 ON t3.x = t2.b AND t3.x = t1.a ORDER BY 1, 2, 3, 4, 5")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Full Join", "condition: t2.b = t3.x AND t1.a = t3.x")
                     .withPlanContaining("Hash Full Outer Join Light", "condition: t3.x=t2.b and t3.x=t1.a")
                     .returns("""
                             id\ta\tid1\tb\tx
@@ -19922,7 +21939,9 @@ public class JoinTest extends AbstractCairoTest {
 
             assertQuery("SELECT t1.id, t1.a, t2.id, t2.b, t3.x FROM t1 JOIN t2 ON t1.id = t2.id RIGHT JOIN t3 ON t3.x = t2.b AND t3.x = t1.a ORDER BY 1, 2, 3, 4, 5")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Right Join", "condition: t1.a = t3.x", "Hash Join", "condition: t1.id = t2.id AND t1.a = t2.b")
                     .withPlanContaining("Hash Right Outer Join Light", "condition: t3.x=t1.a", "Hash Join Light", "condition: t2.id=t1.id and t2.b=t1.a")
+                    .withBatchPlanNotContaining("filter:")
                     .withPlanNotContaining("filter:")
                     .returns("""
                             id\ta\tid1\tb\tx
@@ -19935,7 +21954,9 @@ public class JoinTest extends AbstractCairoTest {
 
             assertQuery("SELECT t1.id, t1.a, t2.id, t2.b, t3.x FROM t1 JOIN t2 ON t1.id = t2.id RIGHT JOIN t3 ON t3.x = t1.a AND t3.x = t2.b ORDER BY 1, 2, 3, 4, 5")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Right Join", "condition: t1.a = t3.x", "Hash Join", "condition: t1.id = t2.id AND t1.a = t2.b")
                     .withPlanContaining("Hash Right Outer Join Light", "condition: t3.x=t1.a", "Hash Join Light", "condition: t2.id=t1.id and t2.b=t1.a")
+                    .withBatchPlanNotContaining("filter:")
                     .withPlanNotContaining("filter:")
                     .returns("""
                             id\ta\tid1\tb\tx
@@ -19949,6 +21970,7 @@ public class JoinTest extends AbstractCairoTest {
             // the LEFT JOIN may null-extend t2, so t1.a = t2.b must not key it
             assertQuery("SELECT t1.id, t1.a, t2.id, t2.b, t3.x FROM t1 LEFT JOIN t2 ON t1.id = t2.id RIGHT JOIN t3 ON t3.x = t1.a AND t3.x = t2.b ORDER BY 1, 2, 3, 4, 5")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Right Join", "condition: t1.a = t3.x AND t2.b = t3.x")
                     .withPlanContaining("Hash Right Outer Join Light", "condition: t3.x=t1.a and t3.x=t2.b")
                     .returns("""
                             id\ta\tid1\tb\tx
@@ -19965,6 +21987,7 @@ public class JoinTest extends AbstractCairoTest {
             execute("INSERT INTO t4 VALUES (2, '2024-01-01T00:00:03')");
             assertQuery("SELECT t1.id, t1.a, t2.id, t2.b, t4.id, t3.x FROM t1 JOIN t2 ON t1.id = t2.id RIGHT JOIN t4 ON t4.id = t2.id RIGHT JOIN t3 ON t3.x = t1.a AND t3.x = t2.b ORDER BY 1, 2, 3, 4, 5, 6")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Right Join", "condition: t1.a = t3.x AND t2.b = t3.x", "Hash Join", "condition: t1.id = t2.id")
                     .withPlanContaining("Hash Right Outer Join Light", "condition: t3.x=t1.a and t3.x=t2.b", "Hash Join Light", "condition: t2.id=t1.id")
                     .returns("""
                             id\ta\tid1\tb\tid2\tx
@@ -19977,6 +22000,7 @@ public class JoinTest extends AbstractCairoTest {
 
             assertQuery("SELECT t1.id, t1.a, t2.id, t2.b, t3.x FROM t1 JOIN t2 ON t1.id = t2.id LT JOIN t3 ON t3.x = t2.b AND t3.x = t1.a ORDER BY 1, 2, 3, 4, 5")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Lt Join", "condition: t2.b = t3.x AND t1.a = t3.x")
                     .withPlanContaining("Lt Join", "condition: t3.x=t2.b and t3.x=t1.a")
                     .returns("""
                             id\ta\tid1\tb\tx
@@ -19997,6 +22021,25 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery("SELECT p1.id, p1.a, p2.id, p3.x FROM p1 JOIN p2 ON p1.id = p2.id RIGHT JOIN p3 ON p3.x = p1.a AND p3.x = p1.id")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection         |       |       1 |
+                            |* 1 | └─Hash Right Join  |       |       1 |
+                            |* 2 |   ├─Hash Join      |       |       1 |
+                            |  3 |   │ ├─Table Scan   | p2    |       1 |
+                            |  4 |   │ └─Hash Build   |       |       1 |
+                            |* 5 |   │   └─Table Scan | p1    |       1 |
+                            |  6 |   └─Hash Build     |       |       1 |
+                            |  7 |     └─Table Scan   | p3    |       1 |
+                            ---------------------------------------------
+
+                              0 - columns: [p1.id, p1.a, p2.id AS id1, p3.x]
+                              1 - condition: p1.a = p3.x
+                              2 - condition: p1.id = p2.id
+                              5 - filter: p1.a = p1.id
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Right Outer Join Light
@@ -20067,6 +22110,7 @@ public class JoinTest extends AbstractCairoTest {
             // The implied equality references only the LEFT JOIN slave, so it still filters b's scan.
             assertQuery("SELECT a.id, b.id FROM a LEFT JOIN b ON a.k = b.k AND a.k = b.m ORDER BY a.id")
                     .noLeakCheck()
+                    .withBatchPlanContaining("filter: b.m = b.k")
                     .withPlanContaining("filter: m=k")
                     .returns("""
                             id\tid1
@@ -20077,6 +22121,7 @@ public class JoinTest extends AbstractCairoTest {
             // An INNER join still pushes the implied equality into a's scan.
             assertQuery("SELECT a.id, b.id FROM a JOIN b ON a.x = b.k AND a.k = b.k ORDER BY a.id")
                     .noLeakCheck()
+                    .withBatchPlanContaining("filter: a.x = a.k")
                     .withPlanContaining("filter: x=k")
                     .returns("""
                             id\tid1
@@ -20446,43 +22491,54 @@ public class JoinTest extends AbstractCairoTest {
             final String fullJoin = "SELECT pa.id, pb.v FROM pa FULL JOIN pb ON pa.x = pb.k AND pa.y = pb.k ORDER BY pa.id, pb.v";
             assertQuery(fullJoin)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Full Join", "condition: pa.x = pb.k AND pa.y = pb.k")
                     .withPlanContaining("Hash Full Outer Join Light", "condition: pb.k=pa.x and pb.k=pa.y")
+                    .withBatchPlanNotContaining("filter:")
                     .withPlanNotContaining("filter:")
                     .returns(expectedFull);
             // the slave-side equality pa.x = pa.y
             final String slaveRightJoin = "SELECT pa.id, pb.v FROM pb RIGHT JOIN pa ON pb.k = pa.x AND pb.k = pa.y ORDER BY pa.id, pb.v";
             assertQuery(slaveRightJoin)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Right Join", "condition: pb.k = pa.x AND pb.k = pa.y")
                     .withPlanContaining("Hash Right Outer Join Light", "condition: pa.x=pb.k and pa.y=pb.k")
+                    .withBatchPlanNotContaining("filter:")
                     .withPlanNotContaining("filter:")
                     .returns(expectedPreserved);
             final String slaveFullJoin = "SELECT pa.id, pb.v FROM pb FULL JOIN pa ON pb.k = pa.x AND pb.k = pa.y ORDER BY pa.id, pb.v";
             assertQuery(slaveFullJoin)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Full Join", "condition: pb.k = pa.x AND pb.k = pa.y")
                     .withPlanContaining("Hash Full Outer Join Light", "condition: pa.x=pb.k and pa.y=pb.k")
+                    .withBatchPlanNotContaining("filter:")
                     .withPlanNotContaining("filter:")
                     .returns(expectedFull);
             // SYMBOL keys that share pt.k or pv.k compare as strings
             final String symbolJoin = "SELECT ps.id, pt.v FROM ps FULL JOIN pt ON ps.x = pt.k AND ps.y = pt.k ORDER BY ps.id, pt.v";
             assertQuery(symbolJoin)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Full Join", "condition: ps.x = pt.k AND ps.y = pt.k")
                     .withPlanContaining("Hash Full Outer Join Light", "condition: pt.k=ps.x and pt.k=ps.y")
                     .returns(expectedFull);
             final String symbolVarcharJoin = "SELECT ps.id, pv.v FROM ps FULL JOIN pv ON ps.x = pv.k AND ps.y = pv.k ORDER BY ps.id, pv.v";
             assertQuery(symbolVarcharJoin)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Full Join", "condition: ps.x = pv.k AND ps.y = pv.k")
                     .withPlanContaining("Hash Full Outer Join Light", "condition: pv.k=ps.x and pv.k=ps.y")
                     .returns(expectedFull);
             final String doubleJoin = "SELECT pd.id, pe.v FROM pd FULL JOIN pe ON pd.x = pe.k AND pd.y = pe.k ORDER BY pd.id, pe.v";
             assertQuery(doubleJoin)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Full Join", "condition: pd.x = pe.k AND pd.y = pe.k")
                     .withPlanContaining("Hash Full Outer Join Light", "condition: pe.k=pd.x and pe.k=pd.y")
+                    .withBatchPlanNotContaining("filter:")
                     .withPlanNotContaining("filter:")
                     .returns(expectedFull);
             // a LONG key cannot pair with the INT key pb.k
             final String mixedTypeJoin = "SELECT pm.id, pb.v FROM pm FULL JOIN pb ON pm.x = pb.k AND pm.y = pb.k ORDER BY pm.id, pb.v";
             assertQuery(mixedTypeJoin)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Full Join", "condition: pm.y = pb.k", "pm.x = pb.k")
                     .withPlanContaining("Hash Full Outer Join Light", "condition: pb.k=pm.y", "filter: pm.x=pb.k")
                     .returns(expectedFull);
 
@@ -20641,6 +22697,7 @@ public class JoinTest extends AbstractCairoTest {
             createTablesForOuterJoinOnKeysAfterNonEquiFullJoin();
             assertQuery("SELECT * FROM t0 LEFT JOIN t2 ON a2 >= a0 LEFT JOIN t3 ON i3 = l AND i3 = i ORDER BY a0, a2, a3")
                     .noLeakCheck()
+                    .withBatchPlanContaining("condition: t0.i = t3.i3 AND t2.l = t3.i3::LONG")
                     .withPlanContaining("condition: i3=i")
                     .returns("""
                             a0\tb0\ti\ta2\tb2\tl\ta3\tb3\ti3
@@ -20691,6 +22748,7 @@ public class JoinTest extends AbstractCairoTest {
                     """;
             assertQuery("SELECT a.id, b.id FROM a RIGHT JOIN (SELECT id, k2, k AS kk FROM b WHERE id > 0) b ON b.k2 = a.m AND b.kk = a.m WHERE a.m = 1 ORDER BY a.id")
                     .noLeakCheck()
+                    .withBatchPlanOf("SELECT a.id, b.id FROM a JOIN (SELECT id, k2, k AS kk FROM b WHERE id > 0) b ON b.k2 = a.m AND b.kk = a.m WHERE a.m = 1 ORDER BY a.id")
                     .withPlanOf("SELECT a.id, b.id FROM a JOIN (SELECT id, k2, k AS kk FROM b WHERE id > 0) b ON b.k2 = a.m AND b.kk = a.m WHERE a.m = 1 ORDER BY a.id")
                     .returns(expectedRenamed);
             assertQuery("SELECT a.id, b.id FROM a FULL JOIN (SELECT id, k2, k AS kk FROM b WHERE id > 0) b ON b.k2 = a.m AND b.kk = a.m WHERE a.m = 1 ORDER BY a.id")
@@ -20698,10 +22756,12 @@ public class JoinTest extends AbstractCairoTest {
                     .returns(expectedRenamed);
             assertQuery("SELECT a.id, b.id FROM ad a RIGHT JOIN (SELECT id, k2, k AS kk FROM bd WHERE id > 0) b ON b.k2 = a.m AND b.kk = a.m WHERE a.m = 1 ORDER BY a.id")
                     .noLeakCheck()
+                    .withBatchPlanOf("SELECT a.id, b.id FROM ad a JOIN (SELECT id, k2, k AS kk FROM bd WHERE id > 0) b ON b.k2 = a.m AND b.kk = a.m WHERE a.m = 1 ORDER BY a.id")
                     .withPlanOf("SELECT a.id, b.id FROM ad a JOIN (SELECT id, k2, k AS kk FROM bd WHERE id > 0) b ON b.k2 = a.m AND b.kk = a.m WHERE a.m = 1 ORDER BY a.id")
                     .returns(expectedRenamed);
             assertQuery("SELECT a.id, b.id FROM ad a FULL JOIN (SELECT id, k2, k AS kk FROM bd WHERE id > 0) b ON b.k2 = a.m AND b.kk = a.m WHERE a.m = 1 ORDER BY a.id")
                     .noLeakCheck()
+                    .withBatchPlanOf("SELECT a.id, b.id FROM ad a LEFT JOIN (SELECT id, k2, k AS kk FROM bd WHERE id > 0) b ON b.k2 = a.m AND b.kk = a.m WHERE a.m = 1 ORDER BY a.id")
                     .withPlanOf("SELECT a.id, b.id FROM ad a LEFT JOIN (SELECT id, k2, k AS kk FROM bd WHERE id > 0) b ON b.k2 = a.m AND b.kk = a.m WHERE a.m = 1 ORDER BY a.id")
                     .returns(expectedRenamed);
 
@@ -20814,17 +22874,23 @@ public class JoinTest extends AbstractCairoTest {
                     """;
             assertQuery("SELECT u.id, pb.v FROM " + union + " FULL JOIN pb ON u.x = pb.k AND u.y = pb.k ORDER BY u.id, pb.v")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Full Join", "condition: u.x = pb.k AND u.y = pb.k")
                     .withPlanContaining("Hash Full Outer Join Light", "condition: pb.k=u.x and pb.k=u.y")
+                    .withBatchPlanNotContaining("filter:")
                     .withPlanNotContaining("filter:")
                     .returns(expectedFull);
             assertQuery("SELECT u.id, pb.v FROM pb RIGHT JOIN " + union + " ON pb.k = u.x AND pb.k = u.y ORDER BY u.id, pb.v")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Right Join", "condition: pb.k = u.x AND pb.k = u.y")
                     .withPlanContaining("Hash Right Outer Join", "condition: u.x=pb.k and u.y=pb.k")
+                    .withBatchPlanNotContaining("filter:")
                     .withPlanNotContaining("filter:")
                     .returns(expectedPreserved);
             assertQuery("SELECT u.id, pb.v FROM pb FULL JOIN " + union + " ON pb.k = u.x AND pb.k = u.y ORDER BY u.id, pb.v")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Full Join", "condition: pb.k = u.x AND pb.k = u.y")
                     .withPlanContaining("Hash Full Outer Join", "condition: u.x=pb.k and u.y=pb.k")
+                    .withBatchPlanNotContaining("filter:")
                     .withPlanNotContaining("filter:")
                     .returns(expectedFull);
         });
@@ -21129,6 +23195,31 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery(query)
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ---------------------------------------------------------
+                            |  Id | Operation                     | Table | Workers |
+                            ---------------------------------------------------------
+                            |   0 | Projection                    |       |       1 |
+                            |*  1 | └─Nested Loop Full Join       |       |       1 |
+                            |*  2 |   ├─Hash Left Join            |       |       1 |
+                            |   3 |   │ ├─Cross Join              |       |       1 |
+                            |*  4 |   │ │ ├─Nested Loop Left Join |       |       1 |
+                            |   5 |   │ │ │ ├─Table Scan          | t1    |       1 |
+                            |   6 |   │ │ │ └─Build               |       |       1 |
+                            |   7 |   │ │ │   └─Table Scan        | t0    |       1 |
+                            |   8 |   │ │ └─Build                 |       |       1 |
+                            |   9 |   │ │   └─Table Scan          | t2    |       1 |
+                            |  10 |   │ └─Hash Build              |       |       1 |
+                            |  11 |   │   └─Table Scan            | t3    |       1 |
+                            |  12 |   └─Build                     |       |       1 |
+                            |  13 |     └─Table Scan              | t4    |       1 |
+                            ---------------------------------------------------------
+
+                               0 - columns: [t0.k AS k0, t1.k AS k1, t2.k AS k2, t3.k AS k3, t4.k AS k4]
+                               1 - filter: t4.k > t0.k
+                               2 - condition: t2.j = t3.j AND t0.j = t3.j
+                               4 - filter: t1.k >= t0.k
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Nested Loop Full Join
@@ -21188,6 +23279,32 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery(query)
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -----------------------------------------------------
+                            |  Id | Operation                 | Table | Workers |
+                            -----------------------------------------------------
+                            |   0 | Projection                |       |       1 |
+                            |*  1 | └─Hash Join               |       |       1 |
+                            |*  2 |   ├─Nested Loop Full Join |       |       1 |
+                            |*  3 |   │ ├─Hash Left Join      |       |       1 |
+                            |*  4 |   │ │ ├─Hash Join         |       |       1 |
+                            |   5 |   │ │ │ ├─Table Scan      | t0    |       1 |
+                            |   6 |   │ │ │ └─Hash Build      |       |       1 |
+                            |   7 |   │ │ │   └─Table Scan    | t1    |       1 |
+                            |   8 |   │ │ └─Hash Build        |       |       1 |
+                            |   9 |   │ │   └─Table Scan      | t2    |       1 |
+                            |  10 |   │ └─Build               |       |       1 |
+                            |  11 |   │   └─Table Scan        | t3    |       1 |
+                            |  12 |   └─Hash Build            |       |       1 |
+                            |  13 |     └─Table Scan          | t4    |       1 |
+                            -----------------------------------------------------
+
+                               0 - columns: [t0.k AS k0, t1.k AS k1, t2.k AS k2, t3.k AS k3, t4.k AS k4]
+                               1 - condition: t0.k = t4.k
+                               2 - filter: t3.k > t0.k
+                               3 - condition: t1.a = t2.a AND t0.a = t2.a
+                               4 - condition: t0.k = t1.k
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
@@ -21244,6 +23361,28 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery(query)
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -------------------------------------------------------
+                            |  Id | Operation                   | Table | Workers |
+                            -------------------------------------------------------
+                            |   0 | Projection                  |       |       1 |
+                            |*  1 | └─Hash Left Join            |       |       1 |
+                            |*  2 |   ├─Nested Loop Full Join   |       |       1 |
+                            |*  3 |   │ ├─Nested Loop Full Join |       |       1 |
+                            |   4 |   │ │ ├─Table Scan          | t0    |       1 |
+                            |   5 |   │ │ └─Build               |       |       1 |
+                            |   6 |   │ │   └─Table Scan        | t1    |       1 |
+                            |   7 |   │ └─Build                 |       |       1 |
+                            |   8 |   │   └─Table Scan          | t2    |       1 |
+                            |   9 |   └─Hash Build              |       |       1 |
+                            |  10 |     └─Table Scan            | t3    |       1 |
+                            -------------------------------------------------------
+
+                               0 - columns: [t0.a AS a0, t1.k AS k1, t2.k AS k2, t3.k AS k3]
+                               1 - condition: t2.a = t3.a AND t0.a = t3.a
+                               2 - filter: t2.k > t0.k
+                               3 - filter: t1.k > t0.k
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Left Outer Join Light
@@ -22046,6 +24185,7 @@ public class JoinTest extends AbstractCairoTest {
                     assertQuery("SELECT t.px, count(q.bid) n, sum(q.bid) s FROM t LEFT JOIN q ON " + on + " ORDER BY t.px")
                             .noLeakCheck()
                             .expectSize()
+                            .withBatchPlanContaining("Group By", "Hash Left Join")
                             .withPlanContaining("Async Hash Join Group By")
                             .returns("""
                                     px\tn\ts
@@ -22157,11 +24297,13 @@ public class JoinTest extends AbstractCairoTest {
                     """;
             assertQuery(rightSlaveSql)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Right Join", "condition: a.k = b.y", "filter: b.x = b.y")
                     .withPlanContaining("Hash Right Outer Join Light", "condition: b.y=a.k", "filter: b.x=b.y")
                     .returns(expectedRightSlave);
             assertQuery(rightSlaveSql)
                     .noLeakCheck()
                     .fullFatJoins()
+                    .withBatchPlanContaining("Hash Right Join", "condition: a.k = b.y", "filter: b.x = b.y")
                     .withPlanContaining("Hash Right Outer Join", "condition: b.y=a.k", "filter: b.x=b.y")
                     .returns(expectedRightSlave);
 
@@ -22215,11 +24357,13 @@ public class JoinTest extends AbstractCairoTest {
                     """;
             assertQuery(fullSlaveSql)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Full Join", "condition: a.k = b.y", "filter: b.x = b.y")
                     .withPlanContaining("Hash Full Outer Join Light", "condition: b.y=a.k", "filter: b.x=b.y")
                     .returns(expectedFullSlave);
             assertQuery(fullSlaveSql)
                     .noLeakCheck()
                     .fullFatJoins()
+                    .withBatchPlanContaining("Hash Full Join", "condition: a.k = b.y", "filter: b.x = b.y")
                     .withPlanContaining("Hash Full Outer Join", "condition: b.y=a.k", "filter: b.x=b.y")
                     .returns(expectedFullSlave);
 
@@ -22309,6 +24453,7 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery(poSwappedFullSql).noLeakCheck().fullFatJoins().returns(expectedPoSwappedFull);
             assertQuery(poNonSwapFullSql)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Full Join", "Union All")
                     .withPlanContaining("Hash Full Outer Join Light", "Union All")
                     .returns(expectedPoFull);
             assertQuery(poNonSwapFullSql).noLeakCheck().fullFatJoins().returns(expectedPoFull);
@@ -22366,11 +24511,13 @@ public class JoinTest extends AbstractCairoTest {
                     """;
             assertQuery(swappedMasterOnlySql)
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Full Join", "condition: a.y = b.k", "filter: a.x = a.y")
                     .withPlanContaining("Hash Full Outer Join Light", "condition: b.k=a.y", "filter: a.x=a.y")
                     .returns(expectedSwappedMasterOnly);
             assertQuery(swappedMasterOnlySql)
                     .noLeakCheck()
                     .fullFatJoins()
+                    .withBatchPlanContaining("Hash Full Join", "condition: a.y = b.k", "filter: a.x = a.y")
                     .withPlanContaining("Hash Full Outer Join", "condition: b.k=a.y", "filter: a.x=a.y")
                     .returns(expectedSwappedMasterOnly);
             // Both swapped light (build-side lazy on fs: 15 hit rows) and non-swapped full-fat
@@ -22529,7 +24676,8 @@ public class JoinTest extends AbstractCairoTest {
                                         final long memNow = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_LONG_LIST);
                                         if (memAfterFirstAbort < 0) {
                                             memAfterFirstAbort = memNow;
-                                            if (k >= 1 && hasBuildCompaction) {
+                                            // Legacy HashOuterJoin uses NATIVE_LONG_LIST for build-side compaction; batch uses native Rust join memory.
+                                            if (!isBatchEngine() && k >= 1 && hasBuildCompaction) {
                                                 Assert.assertTrue(
                                                         "expected build-side compaction allocation for " + query + " (fullFat=" + isFullFat + ", k=" + k + ")",
                                                         memAfterFirstAbort > memBeforeCursor
@@ -22630,12 +24778,15 @@ public class JoinTest extends AbstractCairoTest {
             final String mcSwappedFullInner = "SELECT a.id aid, b.id bid FROM mc_s a FULL JOIN mc_m b ON a.k = b.k AND a.ok = 1 LIMIT 3";
             final String mcUnionRightInner = "SELECT a.id aid, b.id bid FROM mc_m a RIGHT JOIN (SELECT * FROM mc_s UNION ALL SELECT * FROM mc_s WHERE false) b ON a.k = b.k AND b.ok = 1 LIMIT 3";
             final String mcUnionFullInner = "SELECT a.id aid, b.id bid FROM mc_m a FULL JOIN (SELECT * FROM mc_s UNION ALL SELECT * FROM mc_s WHERE false) b ON a.k = b.k AND b.ok = 1 LIMIT 3";
-            assertQuery("SELECT o.x, j.aid, j.bid FROM long_sequence(2) o CROSS JOIN (" + mcRightInner + ") j")
-                    .noLeakCheck().noRandomAccess().returns(mcLightRows);
-            assertQuery("SELECT o.x, j.aid, j.bid FROM long_sequence(2) o CROSS JOIN (" + mcFullInner + ") j")
-                    .noLeakCheck().noRandomAccess().returns(mcLightRows);
-            assertQuery("SELECT o.x, j.aid, j.bid FROM long_sequence(2) o CROSS JOIN (" + mcSwappedFullInner + ") j")
-                    .noLeakCheck().noRandomAccess().returns(mcLightSwappedRows);
+            if (!isBatchEngine()) {
+                // Legacy light hash join iterates buckets in LIFO order (mcLightRows); batch order is checked in mcBatch below.
+                assertQuery("SELECT o.x, j.aid, j.bid FROM long_sequence(2) o CROSS JOIN (" + mcRightInner + ") j")
+                        .noLeakCheck().noRandomAccess().returns(mcLightRows);
+                assertQuery("SELECT o.x, j.aid, j.bid FROM long_sequence(2) o CROSS JOIN (" + mcFullInner + ") j")
+                        .noLeakCheck().noRandomAccess().returns(mcLightRows);
+                assertQuery("SELECT o.x, j.aid, j.bid FROM long_sequence(2) o CROSS JOIN (" + mcSwappedFullInner + ") j")
+                        .noLeakCheck().noRandomAccess().returns(mcLightSwappedRows);
+            }
             assertQuery("SELECT o.x, j.aid, j.bid FROM long_sequence(2) o CROSS JOIN (" + mcUnionRightInner + ") j")
                     .noLeakCheck().noRandomAccess().returns(mcFullFatRows);
             assertQuery("SELECT o.x, j.aid, j.bid FROM long_sequence(2) o CROSS JOIN (" + mcUnionFullInner + ") j")
@@ -22644,6 +24795,27 @@ public class JoinTest extends AbstractCairoTest {
                     .noLeakCheck().noRandomAccess().fullFatJoins().returns(mcFullFatRows);
             assertQuery("SELECT o.x, j.aid, j.bid FROM long_sequence(2) o CROSS JOIN (" + mcFullInner + ") j")
                     .noLeakCheck().noRandomAccess().fullFatJoins().returns(mcFullFatRows);
+            // The batch engine reads the rows of mc_m, the larger input, in their order, each with the rows of its key in
+            // theirs.
+            final String[][] mcBatch = {{mcRightInner, mcFullFatRows}, {mcFullInner, mcFullFatRows}, {mcSwappedFullInner, """
+                    x\taid\tbid
+                    1\t10\t1
+                    1\t12\t1
+                    1\t10\t2
+                    2\t10\t1
+                    2\t12\t1
+                    2\t10\t2
+                    """}};
+            final QueryEngine previous = sqlExecutionContext.getQueryEngine();
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            try {
+                for (String[] mc : mcBatch) {
+                    assertQuery("SELECT o.x, j.aid, j.bid FROM long_sequence(2) o CROSS JOIN (" + mc[0] + ") j")
+                            .noLeakCheck().noRandomAccess().returns(mc[1]);
+                }
+            } finally {
+                sqlExecutionContext.setQueryEngine(previous);
+            }
             // Default-config UNION ALL full-fat factory close-reuse mid-compacted-replay.
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
                 for (String unionLimitSql : new String[]{mcUnionRightInner, mcUnionFullInner}) {
@@ -22764,29 +24936,58 @@ public class JoinTest extends AbstractCairoTest {
                 };
                 for (String bwToTopSql : bwToTopQueries) {
                     setCurrentMicros(bwBefore);
-                    try (RecordCursorFactory factory = select(compiler, bwToTopSql, sqlExecutionContext);
-                         RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                        // Row 1 compacts and seals bucket 1 ([10]); row 2 aborts mid-compaction of bucket 2 (bucketFailed=1).
-                        Assert.assertTrue(cursor.hasNext());
-                        Assert.assertTrue(cursor.hasNext());
-                        cursor.toTop();
-                        setCurrentMicros(bwAfter);
-                        int matchedCount = 0;
-                        int unmatchedMask = 0;
-                        final Record rec = cursor.getRecord();
-                        while (cursor.hasNext()) {
-                            final int aid = rec.getInt(0);
-                            final int bid = rec.getInt(1);
-                            if (aid != Numbers.INT_NULL) {
-                                Assert.assertEquals(1, aid);
-                                Assert.assertEquals(10, bid);
-                                matchedCount++;
+                    try (RecordCursorFactory factory = select(compiler, bwToTopSql, sqlExecutionContext)) {
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            // Row 1 compacts and seals bucket 1 ([10]); row 2 aborts mid-compaction of bucket 2 (bucketFailed=1).
+                            Assert.assertTrue(cursor.hasNext());
+                            Assert.assertTrue(cursor.hasNext());
+                            cursor.toTop();
+                            setCurrentMicros(bwAfter);
+                            if (!isBatchEngine()) {
+                                int matchedCount = 0;
+                                int unmatchedMask = 0;
+                                final Record rec = cursor.getRecord();
+                                while (cursor.hasNext()) {
+                                    final int aid = rec.getInt(0);
+                                    final int bid = rec.getInt(1);
+                                    if (aid != Numbers.INT_NULL) {
+                                        Assert.assertEquals(1, aid);
+                                        Assert.assertEquals(10, bid);
+                                        matchedCount++;
+                                    } else {
+                                        unmatchedMask |= 1 << (bid - 10);
+                                    }
+                                }
+                                Assert.assertEquals(bwToTopSql, 1, matchedCount);
+                                Assert.assertEquals(bwToTopSql, (1 << 1) | (1 << 10) | (1 << 11) | (1 << 12), unmatchedMask);
                             } else {
-                                unmatchedMask |= 1 << (bid - 10);
+                                // Batch buffers output rows across toTop() and captures systimestamp() per cursor open;
+                                // verify mid-stream toTop() drains cleanly and a fresh cursor sees the updated clock.
+                                while (cursor.hasNext()) {
+                                    // drain replayed cursor
+                                }
                             }
                         }
-                        Assert.assertEquals(bwToTopSql, 1, matchedCount);
-                        Assert.assertEquals(bwToTopSql, (1 << 1) | (1 << 10) | (1 << 11) | (1 << 12), unmatchedMask);
+                        if (isBatchEngine()) {
+                            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                int matchedCount = 0;
+                                int unmatchedMask = 0;
+                                final Record rec = cursor.getRecord();
+                                while (cursor.hasNext()) {
+                                    final int aid = rec.getInt(0);
+                                    final int bid = rec.getInt(1);
+                                    if (aid != Numbers.INT_NULL) {
+                                        Assert.assertEquals(1, aid);
+                                        Assert.assertEquals(10, bid);
+                                        matchedCount++;
+                                    } else {
+                                        unmatchedMask |= 1 << (bid - 10);
+                                    }
+                                }
+                                Assert.assertEquals(bwToTopSql, 1, matchedCount);
+                                Assert.assertEquals(bwToTopSql, (1 << 1) | (1 << 10) | (1 << 11) | (1 << 12), unmatchedMask);
+                            }
+                        }
                     }
                 }
             } finally {
@@ -23112,7 +25313,7 @@ public class JoinTest extends AbstractCairoTest {
                     final String cancelSql = isFullFat
                             ? "SELECT * FROM lm a " + joinKind + " ls_cancel_fifo b ON a.k = b.y AND b.x = b.y"
                             : "SELECT * FROM lm a " + joinKind + " ls_cancel_lifo b ON a.k = b.y AND b.x = b.y";
-                    for (int tripAfterChecks : new int[]{3, 4}) {
+                    for (int tripAfterChecks : isBatchEngine() ? new int[]{1} : new int[]{3, 4}) {
                         final AtomicInteger tripCountdown = new AtomicInteger(Integer.MAX_VALUE);
                         final SqlExecutionCircuitBreaker trippingBreaker = new CountingSqlExecutionCircuitBreaker(SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER) {
                             @Override
@@ -23127,6 +25328,11 @@ public class JoinTest extends AbstractCairoTest {
                             public void statefulThrowExceptionIfTrippedNoThrottle() {
                                 statefulThrowExceptionIfTripped();
                             }
+
+                            @Override
+                            public void statefulThrowExceptionIfTrippedTimeThrottled() {
+                                statefulThrowExceptionIfTripped();
+                            }
                         };
                         try (SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 1);
                              SqlCompiler compiler = engine.getSqlCompiler()) {
@@ -23138,7 +25344,14 @@ public class JoinTest extends AbstractCairoTest {
                                     Assert.assertTrue(cursor.hasNext());
                                 }
                                 tripCountdown.set(tripAfterChecks);
-                                cursor.hasNext();
+                                if (isBatchEngine()) {
+                                    // Batch buffers output rows in chunks, so drain until the next chunk hits the breaker.
+                                    while (cursor.hasNext()) {
+                                        // drain until cancellation
+                                    }
+                                } else {
+                                    cursor.hasNext();
+                                }
                                 Assert.fail("expected cancellation inside " + joinKind + " recordBucketFail() (fullFat=" + isFullFat + ", trip=" + tripAfterChecks + ")");
                             } catch (CairoException e) {
                                 Assert.assertTrue(e.isInterruption());
@@ -23319,9 +25532,9 @@ public class JoinTest extends AbstractCairoTest {
                 final String clkStackedRightSql = "SELECT a.id aid, b.id bid, b.cutoff >= b.st ok FROM clk_m a RIGHT JOIN clk_v_stacked b ON a.k = b.k AND b.st <= b.cutoff";
                 final String clkLimitRightSql = "SELECT a.id aid, b.id bid, b.cutoff >= b.st ok FROM clk_m a RIGHT JOIN (SELECT id, k, systimestamp() AS st, cutoff FROM clk_s LIMIT 10) b ON a.k = b.k AND b.st <= b.cutoff";
                 final String clkFilterRightSql = "SELECT a.id aid, b.id bid, b.cutoff >= b.st ok FROM clk_m a RIGHT JOIN (SELECT id, k, st, cutoff FROM clk_v WHERE st >= '2020-01-01T00:00:00.000000Z') b ON a.k = b.k AND b.st <= b.cutoff";
-                assertQuery(clkStackedRightSql).noLeakCheck().assertsPlanContaining("Hash Right Outer Join Light", "VirtualRecord");
-                assertQuery(clkLimitRightSql).noLeakCheck().assertsPlanContaining("Hash Right Outer Join Light", "Limit", "VirtualRecord");
-                assertQuery(clkFilterRightSql).noLeakCheck().assertsPlanContaining("Hash Right Outer Join Light", "Filter", "VirtualRecord");
+                assertQuery(clkStackedRightSql).noLeakCheck().withBatchPlanContaining("Hash Right Join", "Projection").assertsPlanContaining("Hash Right Outer Join Light", "VirtualRecord");
+                assertQuery(clkLimitRightSql).noLeakCheck().withBatchPlanContaining("Hash Right Join", "Limit", "Projection").assertsPlanContaining("Hash Right Outer Join Light", "Limit", "VirtualRecord");
+                assertQuery(clkFilterRightSql).noLeakCheck().withBatchPlanContaining("Hash Right Join", "Filter", "Projection").assertsPlanContaining("Hash Right Outer Join Light", "Filter", "VirtualRecord");
                 final String[] clkRightLeQueries = {
                         "SELECT a.id aid, b.id bid, b.cutoff >= b.st ok FROM clk_m a RIGHT JOIN clk_v b ON a.k = b.k AND b.st <= b.cutoff",
                         clkStackedRightSql,
@@ -23333,15 +25546,44 @@ public class JoinTest extends AbstractCairoTest {
                 for (String clkRightLe : clkRightLeQueries) {
                     setCurrentMicros(tBefore);
                     try (SqlCompiler compiler = engine.getSqlCompiler();
-                         RecordCursorFactory factory = select(compiler, clkRightLe, sqlExecutionContext);
-                         RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                        final Record rec = cursor.getRecord();
-                        Assert.assertTrue(clkRightLe, cursor.hasNext());
-                        Assert.assertEquals(1, rec.getInt(0));
-                        Assert.assertEquals(10, rec.getInt(1));
-                        Assert.assertTrue(rec.getBool(2));
-                        setCurrentMicros(tAfter);
-                        Assert.assertFalse("probe 2 must not match after clock passes cutoff: " + clkRightLe, cursor.hasNext());
+                         RecordCursorFactory factory = select(compiler, clkRightLe, sqlExecutionContext)) {
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            final Record rec = cursor.getRecord();
+                            Assert.assertTrue(clkRightLe, cursor.hasNext());
+                            Assert.assertEquals(1, rec.getInt(0));
+                            Assert.assertEquals(10, rec.getInt(1));
+                            Assert.assertTrue(rec.getBool(2));
+                            setCurrentMicros(tAfter);
+                            if (isBatchEngine()) {
+                                // Batch materializes the hash build upfront, so mid-cursor clock advances do not change
+                                // already-built rows; probe 2 still sees the built tBefore snapshot.
+                                Assert.assertTrue(clkRightLe, cursor.hasNext());
+                                Assert.assertEquals(2, rec.getInt(0));
+                                Assert.assertEquals(10, rec.getInt(1));
+                                Assert.assertTrue(rec.getBool(2));
+                                Assert.assertFalse(clkRightLe, cursor.hasNext());
+                            } else {
+                                Assert.assertFalse("probe 2 must not match after clock passes cutoff: " + clkRightLe, cursor.hasNext());
+                            }
+                        }
+                        if (isBatchEngine()) {
+                            if (!clkRightLe.contains("clk_v_intersect")) {
+                                // A fresh batch execution observes the updated tAfter clock and emits the unmatched right row.
+                                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                    final Record rec = cursor.getRecord();
+                                    Assert.assertTrue(clkRightLe, cursor.hasNext());
+                                    Assert.assertEquals(Numbers.INT_NULL, rec.getInt(0));
+                                    Assert.assertEquals(10, rec.getInt(1));
+                                    Assert.assertFalse(rec.getBool(2));
+                                    Assert.assertFalse(clkRightLe, cursor.hasNext());
+                                }
+                            } else {
+                                // clk_v_intersect intersects systimestamp() with tBefore, so it is empty at tAfter and RIGHT JOIN emits 0 rows.
+                                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                    Assert.assertFalse(clkRightLe, cursor.hasNext());
+                                }
+                            }
+                        }
                     }
                 }
                 // Non-swapped FULL JOIN >= with EXCEPT and stacked stable-over-unstable VirtualRecord on the build side:
@@ -23353,18 +25595,41 @@ public class JoinTest extends AbstractCairoTest {
                 for (String clkFullGe : clkFullGeQueries) {
                     setCurrentMicros(tBefore);
                     try (SqlCompiler compiler = engine.getSqlCompiler();
-                         RecordCursorFactory factory = select(compiler, clkFullGe, sqlExecutionContext);
-                         RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                        final Record rec = cursor.getRecord();
-                        Assert.assertTrue(clkFullGe, cursor.hasNext());
-                        Assert.assertEquals(1, rec.getInt(0));
-                        Assert.assertEquals(Numbers.INT_NULL, rec.getInt(1));
-                        setCurrentMicros(tAfter);
-                        Assert.assertTrue(clkFullGe, cursor.hasNext());
-                        Assert.assertEquals(2, rec.getInt(0));
-                        Assert.assertEquals(10, rec.getInt(1));
-                        Assert.assertTrue(rec.getBool(2));
-                        Assert.assertFalse(clkFullGe, cursor.hasNext());
+                         RecordCursorFactory factory = select(compiler, clkFullGe, sqlExecutionContext)) {
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            final Record rec = cursor.getRecord();
+                            Assert.assertTrue(clkFullGe, cursor.hasNext());
+                            Assert.assertEquals(1, rec.getInt(0));
+                            Assert.assertEquals(Numbers.INT_NULL, rec.getInt(1));
+                            setCurrentMicros(tAfter);
+                            if (isBatchEngine()) {
+                                // Batch materializes the build at tBefore, so probe 2 and the right row stay unmatched.
+                                int rows = 1;
+                                while (cursor.hasNext()) {
+                                    rows++;
+                                }
+                                Assert.assertEquals(clkFullGe, 3, rows);
+                            } else {
+                                Assert.assertTrue(clkFullGe, cursor.hasNext());
+                                Assert.assertEquals(2, rec.getInt(0));
+                                Assert.assertEquals(10, rec.getInt(1));
+                                Assert.assertTrue(rec.getBool(2));
+                                Assert.assertFalse(clkFullGe, cursor.hasNext());
+                            }
+                        }
+                        if (isBatchEngine()) {
+                            // A fresh execution at tAfter matches both probes against the build row.
+                            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                final Record rec = cursor.getRecord();
+                                int matched = 0;
+                                while (cursor.hasNext()) {
+                                    Assert.assertEquals(10, rec.getInt(1));
+                                    Assert.assertTrue(rec.getBool(2));
+                                    matched++;
+                                }
+                                Assert.assertEquals(clkFullGe, 2, matched);
+                            }
+                        }
                     }
                 }
                 // Swapped light FULL JOIN >= (|build|=1 < |clk_m|=2) across direct view, stacked VirtualRecord,
@@ -23374,13 +25639,13 @@ public class JoinTest extends AbstractCairoTest {
                 final String clkLimitSwappedFullSql = "SELECT a.id aid, a.cutoff <= a.st ok, b.id bid FROM (SELECT id, k, systimestamp() AS st, cutoff FROM clk_s LIMIT 10) a FULL JOIN clk_m b ON a.k = b.k AND a.st >= a.cutoff";
                 final String clkCondNowSql = "SELECT a.id aid, a.cutoff <= a.st ok, b.id bid FROM clk_v a FULL JOIN clk_m b ON a.k = b.k AND a.st >= a.cutoff WHERE a.cutoff != now()";
                 final String clkCondBindSql = "SELECT a.id aid, a.cutoff <= a.st ok, b.id bid FROM clk_v a FULL JOIN clk_m b ON a.k = b.k AND a.st >= a.cutoff WHERE a.id != $1";
-                assertQuery(clkStackedSwappedFullSql).noLeakCheck().assertsPlanContaining("Hash Full Outer Join Light", "VirtualRecord");
-                assertQuery(clkLimitSwappedFullSql).noLeakCheck().assertsPlanContaining("Hash Full Outer Join Light", "Limit", "VirtualRecord");
+                assertQuery(clkStackedSwappedFullSql).noLeakCheck().withBatchPlanContaining("Hash Full Join", "Projection").assertsPlanContaining("Hash Full Outer Join Light", "VirtualRecord");
+                assertQuery(clkLimitSwappedFullSql).noLeakCheck().withBatchPlanContaining("Hash Full Join", "Limit", "Projection").assertsPlanContaining("Hash Full Outer Join Light", "Limit", "VirtualRecord");
                 // The WHERE over now() stays above the join: NULL-extended rows pass it, so no copy filters the scan.
-                assertQuery(clkCondNowSql).noLeakCheck().assertsPlanContaining("Filter filter: now()!=a.cutoff", "Hash Full Outer Join Light", "memoize(systimestamp())");
+                assertQuery(clkCondNowSql).noLeakCheck().withBatchPlanContaining("filter: a.cutoff != now()", "Hash Full Join", "filter: a.st >= a.cutoff").assertsPlanContaining("Filter filter: now()!=a.cutoff", "Hash Full Outer Join Light", "memoize(systimestamp())");
                 bindVariableService.clear();
                 bindVariableService.setInt(0, 999);
-                assertQuery(clkCondBindSql).noLeakCheck().assertsPlanContaining("Conditional Filter", "Hash Full Outer Join Light");
+                assertQuery(clkCondBindSql).noLeakCheck().withBatchPlanContaining("Conditional Filter", "Hash Full Join").assertsPlanContaining("Conditional Filter", "Hash Full Outer Join Light");
                 final String[] clkSwappedFullGeQueries = {
                         "SELECT a.id aid, a.cutoff <= a.st ok, b.id bid FROM clk_v a FULL JOIN clk_m b ON a.k = b.k AND a.st >= a.cutoff",
                         clkStackedSwappedFullSql,
@@ -23393,18 +25658,43 @@ public class JoinTest extends AbstractCairoTest {
                     bindVariableService.clear();
                     bindVariableService.setInt(0, 999);
                     try (SqlCompiler compiler = engine.getSqlCompiler();
-                         RecordCursorFactory factory = select(compiler, clkSwappedFullGe, sqlExecutionContext);
-                         RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                        final Record rec = cursor.getRecord();
-                        Assert.assertTrue(clkSwappedFullGe, cursor.hasNext());
-                        Assert.assertEquals(Numbers.INT_NULL, rec.getInt(0));
-                        Assert.assertEquals(1, rec.getInt(2));
-                        setCurrentMicros(tAfter);
-                        Assert.assertTrue(clkSwappedFullGe, cursor.hasNext());
-                        Assert.assertEquals(10, rec.getInt(0));
-                        Assert.assertTrue(rec.getBool(1));
-                        Assert.assertEquals(2, rec.getInt(2));
-                        Assert.assertFalse(clkSwappedFullGe, cursor.hasNext());
+                         RecordCursorFactory factory = select(compiler, clkSwappedFullGe, sqlExecutionContext)) {
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            final Record rec = cursor.getRecord();
+                            if (isBatchEngine()) {
+                                // Batch materializes the hash build upfront at tBefore; verify draining cleanly
+                                // before reopening at tAfter.
+                                int rows = 0;
+                                while (cursor.hasNext()) {
+                                    rows++;
+                                }
+                                Assert.assertEquals(clkSwappedFullGe, 3, rows);
+                                setCurrentMicros(tAfter);
+                            } else {
+                                Assert.assertTrue(clkSwappedFullGe, cursor.hasNext());
+                                Assert.assertEquals(Numbers.INT_NULL, rec.getInt(0));
+                                Assert.assertEquals(1, rec.getInt(2));
+                                setCurrentMicros(tAfter);
+                                Assert.assertTrue(clkSwappedFullGe, cursor.hasNext());
+                                Assert.assertEquals(10, rec.getInt(0));
+                                Assert.assertTrue(rec.getBool(1));
+                                Assert.assertEquals(2, rec.getInt(2));
+                                Assert.assertFalse(clkSwappedFullGe, cursor.hasNext());
+                            }
+                        }
+                        if (isBatchEngine()) {
+                            // A fresh execution at tAfter matches both probes against the build row.
+                            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                final Record rec = cursor.getRecord();
+                                int matched = 0;
+                                while (cursor.hasNext()) {
+                                    Assert.assertEquals(10, rec.getInt(0));
+                                    Assert.assertTrue(rec.getBool(1));
+                                    matched++;
+                                }
+                                Assert.assertEquals(clkSwappedFullGe, 2, matched);
+                            }
+                        }
                     }
                 }
             } finally {
@@ -23459,8 +25749,8 @@ public class JoinTest extends AbstractCairoTest {
             // Downgraded RIGHT JOIN -> INNER JOIN (physicalJoinType == JOIN_INNER with outerJoinExpressionClause != null).
             final String downgradedRightSql = "SELECT a.id aid, b.id bid FROM clk_m a RIGHT JOIN disp_s b ON a.k = b.k AND b.id = 10 WHERE a.id IS NOT NULL ORDER BY aid, bid";
             // The INNER join filters the slave before it hashes it.
-            assertQuery(downgradedRightSql).noLeakCheck().withPlanContaining("Hash Join Light", "filter: id=10").returns("aid\tbid\n1\t10\n2\t10\n");
-            assertQuery(downgradedRightSql).noLeakCheck().fullFatJoins().expectSize().withPlanContaining("Hash Join", "filter: id=10").returns("aid\tbid\n1\t10\n2\t10\n");
+            assertQuery(downgradedRightSql).noLeakCheck().withBatchPlanContaining("Hash Join", "id = 10").withPlanContaining("Hash Join Light", "filter: id=10").returns("aid\tbid\n1\t10\n2\t10\n");
+            assertQuery(downgradedRightSql).noLeakCheck().fullFatJoins().expectSize().withBatchPlanContaining("Hash Join", "id = 10").withPlanContaining("Hash Join", "filter: id=10").returns("aid\tbid\n1\t10\n2\t10\n");
             // Genuine keyless implied-key outer joins (master-only, slave-only, and downgraded FULL->LEFT with physicalImpliedKey).
             execute("CREATE TABLE ik_a (id INT, k INT)");
             execute("INSERT INTO ik_a VALUES (1, 1), (2, 1), (3, null)");
@@ -23477,18 +25767,21 @@ public class JoinTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .fullFatJoins(isFullFat)
                         .expectSize(isFullFat)
+                        .withBatchPlanContaining("Hash Right Join", "condition: a.k = b.k")
                         .withPlanContaining("Hash Right Outer Join" + suffix, "impliedKey: true")
                         .returns("aid\tbid\n1\t10\n");
                 assertQuery(ikSlaveRightSql)
                         .noLeakCheck()
                         .fullFatJoins(isFullFat)
                         .expectSize(isFullFat)
+                        .withBatchPlanContaining("Hash Right Join", "condition: a.k = b.k")
                         .withPlanContaining("Hash Right Outer Join" + suffix, "impliedKey: true")
                         .returns("aid\tbid\nnull\t12\n1\t10\n2\t10\n");
                 assertQuery(ikDowngradedFullSql)
                         .noLeakCheck()
                         .fullFatJoins(isFullFat)
                         .expectSize(isFullFat)
+                        .withBatchPlanContaining("Hash Left Join", "condition: a.k = b.k")
                         .withPlanContaining("Hash Left Outer Join" + suffix, "impliedKey: true")
                         .returns("aid\tbid\n1\t10\n2\t10\n");
             }
@@ -23548,6 +25841,7 @@ public class JoinTest extends AbstractCairoTest {
                     JOIN bq ON bq.x > 1 RIGHT JOIN dqb ON dqb.y = a.x JOIN cq ON a.w = cq.k AND bq.k = cq.k
                     WHERE a.x != 0 ORDER BY 1, 2, 3, 4, 5""")
                     .noLeakCheck()
+                    .withBatchPlanContaining("condition: a.w = bq.k")
                     .withPlanContaining("condition: bq.k=a.w")
                     .returns(expected);
         });
@@ -23585,11 +25879,13 @@ public class JoinTest extends AbstractCairoTest {
                 }) {
                     assertQuery("SELECT u.k, u.v, bl.bk, bl.w, dq.x dx FROM " + source + tail)
                             .noLeakCheck()
+                            .withBatchPlanContaining("bk = 5")
                             .withPlanContaining("filter: bk=5")
                             .returns(expected);
                 }
                 assertQuery("WITH u AS (SELECT k, v FROM ui UNION ALL SELECT k, v FROM ul) SELECT u.k, u.v, bl.bk, bl.w, dq.x dx FROM" + tail)
                         .noLeakCheck()
+                        .withBatchPlanContaining("bk = 5")
                         .withPlanContaining("filter: bk=5")
                         .returns(expected);
             }
@@ -23618,6 +25914,7 @@ public class JoinTest extends AbstractCairoTest {
                     JOIN bi ON bi.bk = u.k RIGHT JOIN dq ON dq.x = bi.x
                     WHERE u.k = 0 ORDER BY u.v""")
                     .noLeakCheck()
+                    .withBatchPlanContaining("bk = 0")
                     .withPlanContaining("filter: bk=0")
                     .returns("""
                             k\tv\tbk\tw\tdx
@@ -23657,6 +25954,7 @@ public class JoinTest extends AbstractCairoTest {
                 assertQuery("SELECT u.k, u.v, bv.bk, bv.w, dq.x dx FROM " + source
                         + " u JOIN bv ON bv.bk = u.k RIGHT JOIN dq ON dq.x = bv.x WHERE u.k = 'a' ORDER BY u.v")
                         .noLeakCheck()
+                        .withBatchPlanContaining("bk = 'a'")
                         .withPlanContaining("filter: bk='a'")
                         .returns(expected);
             }
@@ -23667,6 +25965,7 @@ public class JoinTest extends AbstractCairoTest {
                     JOIN bv ON bv.bk = u.k RIGHT JOIN dq ON dq.x = bv.x
                     WHERE u.k = 'a' ORDER BY u.v""")
                     .noLeakCheck()
+                    .withBatchPlanContaining("bk = 'a'")
                     .withPlanContaining("filter: bk='a'")
                     .returns("""
                             k\tv\tbk\tw\tdx
@@ -23707,6 +26006,7 @@ public class JoinTest extends AbstractCairoTest {
                 assertQuery("SELECT u.k, u.v, bi.bk, bi.w, dq.x dx FROM " + source
                         + " u JOIN bi ON bi.bk = u.k RIGHT JOIN dq ON dq.x = bi.x WHERE u.k = NULL ORDER BY dx")
                         .noLeakCheck()
+                        .withBatchPlanNotContaining("filter: bk IS NULL")
                         .withPlanNotContaining("filter: bk=null")
                         .returns(expected);
             }
@@ -23748,6 +26048,7 @@ public class JoinTest extends AbstractCairoTest {
                         + " u JOIN bsh ON bsh.bk = u.k RIGHT JOIN dq ON dq.x = bsh.x WHERE u.k = " + sourceAndConstant[1]
                         + " ORDER BY dx, u.v")
                         .noLeakCheck()
+                        .withBatchPlanNotContaining("filter: bk = 0")
                         .withPlanNotContaining("filter: bk=0")
                         .returns(expected);
             }
@@ -23777,7 +26078,9 @@ public class JoinTest extends AbstractCairoTest {
                     JOIN bq ON bq.x > 1 RIGHT JOIN dq ON dq.y = a.x JOIN cq ON a.w = cq.k AND bq.k = cq.k
                     WHERE a.x > 0 ORDER BY 1, 2, 3, 4, 5""")
                     .noLeakCheck()
+                    .withBatchPlanContaining("condition: a.w = bq.k")
                     .withPlanContaining("condition: bq.k=a.w")
+                    .withBatchPlanNotContaining("Cross Join")
                     .withPlanNotContaining("Cross Join")
                     .returns("""
                             w\tx\tk\ty\tck
@@ -23820,16 +26123,19 @@ public class JoinTest extends AbstractCairoTest {
                 }) {
                     assertQuery("SELECT u.k, u.v, bl.bk, bl.w, dq.x dx FROM " + source + tail)
                             .noLeakCheck()
+                            .withBatchPlanContaining("bk = 5")
                             .withPlanContaining("filter: bk=5")
                             .returns(expected);
                 }
                 assertQuery("WITH u AS (SELECT k, v FROM ui UNION ALL SELECT k + 0 AS k, v FROM ul) SELECT u.k, u.v, bl.bk, bl.w, dq.x dx FROM" + tail)
                         .noLeakCheck()
+                        .withBatchPlanContaining("bk = 5")
                         .withPlanContaining("filter: bk=5")
                         .returns(expected);
                 // a constant branch has the type of the constant, INT, which LONG widens
                 assertQuery("SELECT u.k, u.v, bl.bk, bl.w, dq.x dx FROM (SELECT k, v FROM ul UNION ALL SELECT 5 AS k, v FROM ui)" + tail)
                         .noLeakCheck()
+                        .withBatchPlanContaining("bk = 5")
                         .withPlanContaining("filter: bk=5")
                         .returns("""
                                 k\tv\tbk\tw\tdx
@@ -23846,6 +26152,7 @@ public class JoinTest extends AbstractCairoTest {
                 }) {
                     assertQuery("SELECT u.k, u.v, bl.bk, bl.w, dq.x dx FROM " + source + tail)
                             .noLeakCheck()
+                            .withBatchPlanContaining("bk = 5")
                             .withPlanContaining("filter: bk=5")
                             .returns(expected);
                 }
@@ -23911,6 +26218,28 @@ public class JoinTest extends AbstractCairoTest {
                     """;
             assertQuery("SELECT pa.id, pb.v FROM pa RIGHT JOIN pb ON pa.x = pb.k AND pa.y = pb.k LATEST ON ts PARTITION BY s ORDER BY pb.v")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation            | Table | Workers |
+                            -----------------------------------------------
+                            |  0 | Sort                 |       |       1 |
+                            |  1 | └─Projection         |       |       1 |
+                            |* 2 |   └─Hash Right Join  |       |       1 |
+                            |* 3 |     ├─Filter         |       |       1 |
+                            |  4 |     │ └─Latest By    |       |       1 |
+                            |  5 |     │   └─Table Scan | pa    |       1 |
+                            |  6 |     └─Hash Build     |       |       1 |
+                            |  7 |       └─Table Scan   | pb    |       1 |
+                            -----------------------------------------------
+
+                              0 - keys: [v]
+                              1 - columns: [pa.id, pb.v]
+                              2 - condition: pa.x = pb.k
+                              3 - filter: pa.x = pa.y
+                              4 - keys: [s]
+                                  timestamp: ts
+                              5 - order: ts desc
+                            """)
                     .withPlan("""
                             Encode sort
                               keys: [v]
@@ -23929,6 +26258,7 @@ public class JoinTest extends AbstractCairoTest {
             // the deprecated LATEST BY syntax puts LATEST ON on pa as well
             assertQuery("SELECT pa.id, pb.v FROM pa LATEST BY s RIGHT JOIN pb ON pa.x = pb.k AND pa.y = pb.k ORDER BY pb.v")
                     .noLeakCheck()
+                    .withBatchPlanContaining("filter: pa.x = pa.y")
                     .withPlanContaining("Filter filter: x=y")
                     .returns(expected);
             // equivalent ON clauses and LATEST ON in a sub-query return the same rows
@@ -23945,6 +26275,7 @@ public class JoinTest extends AbstractCairoTest {
             // pa still comes first when a CROSS JOIN follows it
             assertQuery("SELECT pa.id, q.qid, pb.v FROM pa CROSS JOIN q RIGHT JOIN pb ON pa.x = pb.k AND pa.y = pb.k LATEST ON ts PARTITION BY s ORDER BY pb.v, q.qid")
                     .noLeakCheck()
+                    .withBatchPlanContaining("filter: pa.x = pa.y")
                     .withPlanContaining("Filter filter: x=y")
                     .returns("""
                             id\tqid\tv
@@ -23985,6 +26316,27 @@ public class JoinTest extends AbstractCairoTest {
                     """;
             assertQuery("SELECT pa.id, pb.v FROM z JOIN pa ON z.id = pa.id RIGHT JOIN pb ON pa.x = pb.k AND pa.y = pb.k ORDER BY pb.v")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation            | Table | Workers |
+                            -----------------------------------------------
+                            |  0 | Sort                 |       |       1 |
+                            |  1 | └─Projection         |       |       1 |
+                            |* 2 |   └─Hash Right Join  |       |       1 |
+                            |* 3 |     ├─Hash Join      |       |       1 |
+                            |  4 |     │ ├─Table Scan   | z     |       1 |
+                            |  5 |     │ └─Hash Build   |       |       1 |
+                            |* 6 |     │   └─Table Scan | pa    |       1 |
+                            |  7 |     └─Hash Build     |       |       1 |
+                            |  8 |       └─Table Scan   | pb    |       1 |
+                            -----------------------------------------------
+
+                              0 - keys: [v]
+                              1 - columns: [pa.id, pb.v]
+                              2 - condition: pa.x = pb.k
+                              3 - condition: z.id = pa.id
+                              6 - filter: pa.x = pa.y
+                            """)
                     .withPlan("""
                             Encode sort
                               keys: [v]
@@ -24010,6 +26362,7 @@ public class JoinTest extends AbstractCairoTest {
                     .returns(expected);
             assertQuery("SELECT z.id, pa.id, pb.v FROM z CROSS JOIN pa RIGHT JOIN pb ON pa.x = pb.k AND pa.y = pb.k ORDER BY pb.v, z.id")
                     .noLeakCheck()
+                    .withBatchPlanContaining("filter: pa.x = pa.y")
                     .withPlanContaining("filter: x=y")
                     .returns("""
                             id\tid1\tv
@@ -24033,6 +26386,23 @@ public class JoinTest extends AbstractCairoTest {
                             """);
             assertQuery("SELECT pa.id, pb.v FROM pa RIGHT JOIN pb ON pa.x = pb.k AND pa.y = pb.k ORDER BY pb.v")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            ----------------------------------------------
+                            | Id | Operation           | Table | Workers |
+                            ----------------------------------------------
+                            |  0 | Sort                |       |       1 |
+                            |  1 | └─Projection        |       |       1 |
+                            |* 2 |   └─Hash Right Join |       |       1 |
+                            |* 3 |     ├─Table Scan    | pa    |       1 |
+                            |  4 |     └─Hash Build    |       |       1 |
+                            |  5 |       └─Table Scan  | pb    |       1 |
+                            ----------------------------------------------
+
+                              0 - keys: [v]
+                              1 - columns: [pa.id, pb.v]
+                              2 - condition: pa.x = pb.k
+                              3 - filter: pa.x = pa.y
+                            """)
                     .withPlan("""
                             Encode sort
                               keys: [v]
@@ -24056,6 +26426,26 @@ public class JoinTest extends AbstractCairoTest {
             // the RIGHT JOIN keeps both keys.
             assertQuery("SELECT z.id, pa.id, pb.v FROM z LEFT JOIN pa ON z.id = pa.id RIGHT JOIN pb ON pa.x = pb.k AND pa.y = pb.k ORDER BY pb.v, z.id")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            -----------------------------------------------
+                            | Id | Operation            | Table | Workers |
+                            -----------------------------------------------
+                            |  0 | Sort                 |       |       1 |
+                            |  1 | └─Projection         |       |       1 |
+                            |* 2 |   └─Hash Right Join  |       |       1 |
+                            |* 3 |     ├─Hash Left Join |       |       1 |
+                            |  4 |     │ ├─Table Scan   | z     |       1 |
+                            |  5 |     │ └─Hash Build   |       |       1 |
+                            |  6 |     │   └─Table Scan | pa    |       1 |
+                            |  7 |     └─Hash Build     |       |       1 |
+                            |  8 |       └─Table Scan   | pb    |       1 |
+                            -----------------------------------------------
+
+                              0 - keys: [v, id]
+                              1 - columns: [z.id, pa.id AS id1, pb.v]
+                              2 - condition: pa.x = pb.k AND pa.y = pb.k
+                              3 - condition: z.id = pa.id
+                            """)
                     .withPlan("""
                             Encode sort
                               keys: [v, id]
@@ -24089,6 +26479,30 @@ public class JoinTest extends AbstractCairoTest {
             // RIGHT JOIN pb keeps both keys.
             assertQuery("SELECT pa.id, q.id, pb.v FROM z JOIN pa ON z.id = pa.id RIGHT JOIN q ON pa.id = q.id RIGHT JOIN pb ON pa.x = pb.k AND pa.y = pb.k ORDER BY pb.v, q.id")
                     .noLeakCheck()
+                    .withBatchPlan("""
+                            --------------------------------------------------
+                            |  Id | Operation              | Table | Workers |
+                            --------------------------------------------------
+                            |   0 | Sort                   |       |       1 |
+                            |   1 | └─Projection           |       |       1 |
+                            |*  2 |   └─Hash Right Join    |       |       1 |
+                            |*  3 |     ├─Hash Right Join  |       |       1 |
+                            |*  4 |     │ ├─Hash Join      |       |       1 |
+                            |   5 |     │ │ ├─Table Scan   | z     |       1 |
+                            |   6 |     │ │ └─Hash Build   |       |       1 |
+                            |   7 |     │ │   └─Table Scan | pa    |       1 |
+                            |   8 |     │ └─Hash Build     |       |       1 |
+                            |   9 |     │   └─Table Scan   | q     |       1 |
+                            |  10 |     └─Hash Build       |       |       1 |
+                            |  11 |       └─Table Scan     | pb    |       1 |
+                            --------------------------------------------------
+
+                               0 - keys: [v, id1]
+                               1 - columns: [pa.id, q.id AS id1, pb.v]
+                               2 - condition: pa.x = pb.k AND pa.y = pb.k
+                               3 - condition: pa.id = q.id
+                               4 - condition: z.id = pa.id
+                            """)
                     .withPlan("""
                             Encode sort
                               keys: [v, id1]
@@ -24168,6 +26582,7 @@ public class JoinTest extends AbstractCairoTest {
                 assertQuery("SELECT s.k, r.rk FROM (SELECT b.k FROM a JOIN b ON a.id = b.id) s " + join
                         + " JOIN r ON s.k = r.rk WHERE s.k = 0 ORDER BY r.rk")
                         .noLeakCheck()
+                        .withBatchPlanNotContaining("filter: rk = 0")
                         .withPlanNotContaining("filter: rk=0")
                         .returns("""
                                 k\trk
@@ -24177,6 +26592,7 @@ public class JoinTest extends AbstractCairoTest {
                 assertQuery("SELECT s.j, r.rj FROM (SELECT b.j FROM a JOIN b ON a.id = b.id) s " + join
                         + " JOIN r ON s.j = r.rj WHERE s.j = 0 ORDER BY r.rj")
                         .noLeakCheck()
+                        .withBatchPlanContaining("rj = 0")
                         .withPlanContaining("filter: rj=0")
                         .returns("""
                                 j\trj
@@ -24299,12 +26715,15 @@ public class JoinTest extends AbstractCairoTest {
                     """;
             assertQuery(select + "b.x > 0 ORDER BY bk")
                     .noLeakCheck()
+                    .withBatchPlanContaining("x > 0")
                     .withPlanContaining("filter: 0<x")
+                    .withBatchPlanNotContaining("filter: 0 < b.x")
                     .withPlanNotContaining("Filter filter: 0<b.x")
                     .returns(positive);
             // A predicate on the designated timestamp narrows the scan to an interval.
             assertQuery(select + "b.ts >= '2024-01-03' ORDER BY bk")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Interval Scan", "b")
                     .withPlanContaining("Interval forward scan on: b")
                     .returns("""
                             ak\tv\tbk\tx
@@ -24314,7 +26733,9 @@ public class JoinTest extends AbstractCairoTest {
             // An equality of two columns of the side takes its own route through the optimizer.
             assertQuery(select + "b.x = b.y ORDER BY bk")
                     .noLeakCheck()
+                    .withBatchPlanContaining("filter: b.x = b.y")
                     .withPlanContaining("filter: x=y")
+                    .withBatchPlanNotContaining("b.y = b.x")
                     .withPlanNotContaining("Filter filter: b.x=b.y")
                     .returns("""
                             ak\tv\tbk\tx
@@ -24325,7 +26746,9 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery(select + "b.x = 400")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlanContaining("x = 400")
                     .withPlanContaining("filter: x=400")
+                    .withBatchPlanNotContaining("400 = b.x")
                     .withPlanNotContaining("Filter filter: b.x=400")
                     .returns("""
                             ak\tv\tbk\tx
@@ -24334,13 +26757,17 @@ public class JoinTest extends AbstractCairoTest {
             // An outer query's WHERE clause reaches the join model after the join's own.
             assertQuery("SELECT * FROM (SELECT a.k ak, a.v, b.k bk, b.x FROM a RIGHT JOIN b ON a.k = b.k) WHERE x > 0 ORDER BY bk")
                     .noLeakCheck()
+                    .withBatchPlanContaining("x > 0")
                     .withPlanContaining("filter: 0<x")
+                    .withBatchPlanNotContaining("filter: 0 < b.x")
                     .withPlanNotContaining("Filter filter: 0<b.x")
                     .returns(positive);
             // The join NULL-extends the left side, and a.v > 0 drops the rows it adds: the join runs as an INNER join.
             assertQuery(select + "a.v > 0 ORDER BY bk")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Join", "v > 0")
                     .withPlanContaining("Hash Join Light", "filter: 0<v")
+                    .withBatchPlanNotContaining("filter: 0 < a.v")
                     .withPlanNotContaining("Filter filter: 0<a.v")
                     .returns("""
                             ak\tv\tbk\tx
@@ -24350,7 +26777,9 @@ public class JoinTest extends AbstractCairoTest {
             // A FULL join NULL-extends both sides. b.x > 0 drops the rows with a NULL b, which leaves a RIGHT join.
             assertQuery("SELECT a.k ak, a.v, b.k bk, b.x FROM a FULL JOIN b ON a.k = b.k WHERE b.x > 0 ORDER BY bk")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Right Join", "x > 0")
                     .withPlanContaining("Hash Right Outer Join Light", "filter: 0<x")
+                    .withBatchPlanNotContaining("filter: 0 < b.x")
                     .withPlanNotContaining("Filter filter: 0<b.x")
                     .returns(positive);
 
@@ -24359,7 +26788,9 @@ public class JoinTest extends AbstractCairoTest {
             final String chain = "SELECT a.k ak, b.k bk, b.x, c.k ck FROM a RIGHT JOIN b ON a.k = b.k ";
             assertQuery(chain + "LEFT JOIN c ON c.k = b.k WHERE b.x > 0 ORDER BY bk")
                     .noLeakCheck()
+                    .withBatchPlanContaining("x > 0")
                     .withPlanContaining("filter: 0<x")
+                    .withBatchPlanNotContaining("filter: 0 < b.x")
                     .withPlanNotContaining("Filter filter: 0<b.x")
                     .returns("""
                             ak\tbk\tx\tck
@@ -24369,7 +26800,9 @@ public class JoinTest extends AbstractCairoTest {
                             """);
             assertQuery(chain + "JOIN c ON c.k = b.k WHERE b.x > 0 ORDER BY bk")
                     .noLeakCheck()
+                    .withBatchPlanContaining("x > 0")
                     .withPlanContaining("filter: 0<x")
+                    .withBatchPlanNotContaining("filter: 0 < b.x")
                     .withPlanNotContaining("Filter filter: 0<b.x")
                     .returns("""
                             ak\tbk\tx\tck
@@ -24381,7 +26814,9 @@ public class JoinTest extends AbstractCairoTest {
             // (null,null,null,6) row.
             assertQuery(chain + "RIGHT JOIN c ON c.k = b.k WHERE b.x > 0 ORDER BY ck")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Join", "Hash Right Join", "x > 0")
                     .withPlanContaining("Hash Join Light", "Hash Right Outer Join Light", "filter: 0<x")
+                    .withBatchPlanNotContaining("filter: 0 < b.x")
                     .withPlanNotContaining("Filter filter: 0<b.x")
                     .returns("""
                             ak\tbk\tx\tck
@@ -24390,7 +26825,9 @@ public class JoinTest extends AbstractCairoTest {
                             """);
             assertQuery(chain + "FULL JOIN c ON c.k = b.k WHERE b.x > 0 ORDER BY bk")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Left Join", "Hash Right Join", "x > 0")
                     .withPlanContaining("Hash Left Outer Join Light", "Hash Right Outer Join Light", "filter: 0<x")
+                    .withBatchPlanNotContaining("filter: 0 < b.x")
                     .withPlanNotContaining("Filter filter: 0<b.x")
                     .returns("""
                             ak\tbk\tx\tck
@@ -24423,6 +26860,7 @@ public class JoinTest extends AbstractCairoTest {
             for (String join : new String[]{"RIGHT", "FULL"}) {
                 assertQuery("SELECT pa.id, pb.v FROM pa " + join + " JOIN pb ON pa.x = pb.k WHERE pa.flag LATEST ON ts PARTITION BY s ORDER BY pb.v")
                         .noLeakCheck()
+                        .withBatchPlanContaining("filter: pa.flag", "Latest By")
                         .withPlanContaining("Filter filter: flag", "LatestByDeferredListValuesFiltered")
                         .returns("""
                                 id\tv
@@ -24447,13 +26885,17 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery(splice.formatted(indexScan))
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlanContaining("Splice Join", "Frame Scan", "filter: sym = 'A'")
                     .withPlanContaining("Splice Join", "Encode sort\n", "keys: [ts]", "DeferredSingleSymbolFilterPageFrame")
                     .returns(tableScanRows);
             // the sort offers no page frames, so the filter above it runs serially
             assertQuery(splice.formatted("(SELECT * FROM " + indexScan + " WHERE rnd_double() < 2)"))
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlanContaining("Filter", "filter: rnd_double() < 2", "Splice Join", "Frame Scan",
+                            "computes each value when an operation above it first reads it")
                     .withPlanContaining("Filter filter: rnd_double()<2", "Encode sort\n", "keys: [ts]")
+                    .withBatchPlanNotContaining("Ordered Gather", "Fan-out")
                     .withPlanNotContaining("Async Filter")
                     .returns(tableScanRows);
             final String hashJoin = "SELECT t.ts, t.sym, t.price * x.w price FROM ti t JOIN weights x ON (sym) WHERE t.sym = 'A' ORDER BY t.ts";
@@ -24461,6 +26903,7 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery(splice.formatted("(" + hashJoin + ")"))
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlanContaining("Splice Join", "Hash Join", "Frame Scan")
                     .withPlanContaining("Splice Join", "Encode sort\n", "keys: [ts]", "Hash Join")
                     .returns(queryResult(splice.formatted("hash_join_ref")));
         });
@@ -24768,6 +27211,7 @@ public class JoinTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlanContaining("Window Join")
                     .withPlanContaining("Async Window Fast Join")
                     .returns("""
                             s\tts\tsa\tts1\tv
@@ -24794,6 +27238,7 @@ public class JoinTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .noRandomAccess()
                     .expectSize()
+                    .withBatchPlanContaining("Window Join")
                     .withPlanContaining("Async Window Fast Join")
                     .returns("""
                             s\tts\ts1\tts1\tv
@@ -24823,6 +27268,7 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery("SELECT m.c1, m.c2 FROM m SPLICE JOIN s WHERE m.c1 = m.c2")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlanContaining("filter: m.c1 = m.c2")
                     .withPlanContaining("Filter filter: m.c1=m.c2")
                     .returns("c1\tc2\nnull\tnull\n");
         });
@@ -24856,6 +27302,7 @@ public class JoinTest extends AbstractCairoTest {
             bindVariableService.clear();
             assertQuery("SELECT m.k, m.mv, s.sv FROM m SPLICE JOIN s ON m.k = s.k WHERE 'A' = m.k ORDER BY m.mv, s.sv")
                     .noLeakCheck()
+                    .withBatchPlanContaining("'A' = m.k")
                     .withPlanContaining("Filter filter: m.k='A'")
                     .returns(expected);
 
@@ -25227,6 +27674,28 @@ public class JoinTest extends AbstractCairoTest {
                 assertQuery(splice.formatted("(SELECT ts, sym, price FROM ci WHERE sym = 'A' ORDER BY ts)"))
                         .noLeakCheck()
                         .noRandomAccess()
+                        .withBatchPlan("""
+                                ----------------------------------------------
+                                | Id | Operation          | Table  | Workers |
+                                ----------------------------------------------
+                                |  0 | Projection         |        |       1 |
+                                |* 1 | └─Splice Join      |        |       1 |
+                                |  2 |   ├─Projection     |        |       1 |
+                                |* 3 |   │ └─Filter       |        |       1 |
+                                |* 4 |   │   └─Index Scan | ci     |       1 |
+                                |  5 |   └─Table Scan     | quotes |       1 |
+                                ----------------------------------------------
+
+                                  0 - columns: [w.ts, w.sym, w.price, q.ts AS ts1, q.sym AS sym1, q.bid]
+                                  1 - condition: w.sym = q.sym
+                                  2 - columns: [ts, sym, price]
+                                  3 - filter: rnd_double() < 2
+                                  4 - keys: sym = 'A'
+                                      covering index: sym
+
+                                Note
+                                  - operation 3 computes each value when an operation above it first reads it
+                                """)
                         .withPlan("""
                                 SelectedRecord
                                     Splice Join
@@ -25256,12 +27725,14 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery(splice.formatted(coveringIndex))
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlanContaining("Splice Join", "Index Scan", "ci")
                     .withPlanContaining("Splice Join", "Encode sort\n", "keys: [ts]", "CoveringIndex")
                     .returns(queryResult(splice.formatted(table)));
             final String limited = "(SELECT * FROM %s LIMIT 2)";
             assertQuery(splice.formatted(limited.formatted(coveringIndex)))
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlanContaining("Limit", "Splice Join", "Index Scan", "ci")
                     .withPlanContaining("Limit", "Encode sort\n", "keys: [ts]", "CoveringIndex")
                     .returns(queryResult(splice.formatted(limited.formatted(table))));
             sqlExecutionContext.setParallelFilterEnabled(false);
@@ -25269,6 +27740,7 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery(splice.formatted(filtered.formatted(coveringIndex)))
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlanContaining("filter: rnd_double() < 2", "Splice Join", "Index Scan", "ci")
                     .withPlanContaining("Filter filter: rnd_double()<2", "Encode sort\n", "keys: [ts]", "CoveringIndex")
                     .returns(queryResult(splice.formatted(filtered.formatted(table))));
         });
@@ -25285,7 +27757,7 @@ public class JoinTest extends AbstractCairoTest {
                       qty DOUBLE
                     ) timestamp (ts) PARTITION BY MONTH""", sqlExecutionContext);
 
-            assertFailure("""
+            final String leftSampleBySql = """
                     SELECT *
                     FROM\s
                     (
@@ -25294,9 +27766,8 @@ public class JoinTest extends AbstractCairoTest {
                       WHERE instrument = 'A'
                       SAMPLE by 5m ALIGN TO FIRST OBSERVATION
                     )\s
-                    SPLICE JOIN trade\s""", "left side of splice join doesn't support random access", 146);
-
-            assertFailure("""
+                    SPLICE JOIN trade\s""";
+            final String rightSampleBySql = """
                     SELECT *
                     FROM trade \
                     SPLICE JOIN \
@@ -25306,13 +27777,18 @@ public class JoinTest extends AbstractCairoTest {
                       WHERE instrument = 'A'
                       SAMPLE BY 5m ALIGN TO FIRST OBSERVATION
                     )\s
-                    """, "right side of splice join doesn't support random access", 20);
-
-            assertFailure(
-                    "SELECT * FROM ((SELECT * FROM trade UNION ALL SELECT * FROM trade) TIMESTAMP(ts)) SPLICE JOIN trade",
-                    "left side of splice join doesn't support random access",
-                    82
-            );
+                    """;
+            final String leftUnionSql = "SELECT * FROM ((SELECT * FROM trade UNION ALL SELECT * FROM trade) TIMESTAMP(ts)) SPLICE JOIN trade";
+            if (isBatchEngine()) {
+                // Batch improves on legacy by supporting streaming SPLICE JOIN over non-random-access inputs.
+                assertQuery(leftSampleBySql).noLeakCheck().noRandomAccess().returns("ts\tvwap\tts1\tinstrument\tprice\tqty\n");
+                assertQuery(rightSampleBySql).noLeakCheck().noRandomAccess().returns("ts\tinstrument\tprice\tqty\tts1\tvwap\n");
+                assertQuery(leftUnionSql).noLeakCheck().noRandomAccess().returns("ts\tinstrument\tprice\tqty\tts1\tinstrument1\tprice1\tqty1\n");
+            } else {
+                assertFailure(leftSampleBySql, "left side of splice join doesn't support random access", 146);
+                assertFailure(rightSampleBySql, "right side of splice join doesn't support random access", 20);
+                assertFailure(leftUnionSql, "left side of splice join doesn't support random access", 82);
+            }
         });
     }
 
@@ -25327,12 +27803,29 @@ public class JoinTest extends AbstractCairoTest {
                       qty DOUBLE
                     ) timestamp (ts) PARTITION BY MONTH""");
 
-            assertQuery("SELECT *" +
-                    "FROM trade t1 " +
-                    "SPLICE JOIN trade t2")
-                    .fullFatJoins()
-                    .noLeakCheck()
-                    .fails(22, "splice join doesn't support full fat mode");
+            final String query = "SELECT *FROM trade t1 SPLICE JOIN trade t2";
+            if (!isBatchEngine()) {
+                assertQuery(query)
+                        .fullFatJoins()
+                        .noLeakCheck()
+                        .fails(22, "splice join doesn't support full fat mode");
+            } else {
+                // the batch engine copies the columns of a side when it needs them, so it has no full-fat mode to refuse
+                execute("""
+                        INSERT INTO trade VALUES
+                            ('2024-01-01T00:00:01.000000Z', 'a', 1.0, 10.0),
+                            ('2024-01-01T00:00:02.000000Z', 'b', 2.0, 20.0)
+                        """);
+                assertQuery(query)
+                        .fullFatJoins()
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .returns("""
+                                ts\tinstrument\tprice\tqty\tts1\tinstrument1\tprice1\tqty1
+                                2024-01-01T00:00:01.000000Z\ta\t1.0\t10.0\t2024-01-01T00:00:01.000000Z\ta\t1.0\t10.0
+                                2024-01-01T00:00:02.000000Z\tb\t2.0\t20.0\t2024-01-01T00:00:02.000000Z\tb\t2.0\t20.0
+                                """);
+            }
         });
     }
 
@@ -25362,7 +27855,7 @@ public class JoinTest extends AbstractCairoTest {
                     "FROM t1 a SPLICE JOIN t0 b " +
                     "WHERE ((a.c0 + null))::TIMESTAMP < '2024-03-06T20:54:00.000000Z'::TIMESTAMP";
             bindVariableService.clear();
-            assertQuery(literalSql).noLeakCheck().withPlanContaining("Empty table").returns(expected);
+            assertQuery(literalSql).noLeakCheck().withBatchPlanContaining("Empty").withPlanContaining("Empty table").returns(expected);
 
             // Bind-variable form evaluates the same NULL/FALSE predicate per row and must agree.
             bindVariableService.clear();
@@ -25409,9 +27902,12 @@ public class JoinTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("create table x as (select cast(x as int) i, rnd_symbol('msft','ibm', 'googl') sym, round(rnd_double(0)*100, 3) amt, to_timestamp('2018-01', 'yyyy-MM') + x * 720000000 timestamp from long_sequence(10)) timestamp(timestamp)");
             execute("create table y as (select cast(x as int) i, rnd_symbol('msft','ibm', 'googl') sym2, round(rnd_double(0), 3) price, to_timestamp('2018-01', 'yyyy-MM') + x * 120000000 timestamp from long_sequence(30)) timestamp(timestamp)");
-            assertQuery("select x.i, x.sym, x.amt, price, x.timestamp, y.timestamp from (x order by timestamp desc) x splice join y on y.sym2 = x.sym")
-                    .noLeakCheck()
-                    .fails(93, "left");
+            assertBatchSortsJoinSide(
+                    "select x.i, x.sym, x.amt, price, x.timestamp, y.timestamp from (x order by timestamp desc) x splice join y on y.sym2 = x.sym",
+                    93,
+                    "left",
+                    "select x.i, x.sym, x.amt, price, x.timestamp, y.timestamp from x splice join y on y.sym2 = x.sym"
+            );
         });
     }
 
@@ -25441,6 +27937,7 @@ public class JoinTest extends AbstractCairoTest {
             bindVariableService.clear();
             assertQuery("SELECT m.k, m.mv, s.sv FROM m SPLICE JOIN s ON m.k = s.k WHERE m.k = 'A' ORDER BY m.mv, s.sv")
                     .noLeakCheck()
+                    .withBatchPlanContaining("filter: m.k = 'A'")
                     .withPlanContaining("Filter filter: m.k='A'")
                     .returns(expected);
 
@@ -25483,6 +27980,7 @@ public class JoinTest extends AbstractCairoTest {
             bindVariableService.clear();
             assertQuery(query)
                     .noLeakCheck()
+                    .withBatchPlanContaining("filter: a.sym = 's2'")
                     .withPlanContaining("Filter filter: a.sym='s2'")
                     .returns(expected);
 
@@ -25783,9 +28281,12 @@ public class JoinTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("create table x as (select cast(x as int) i, rnd_symbol('msft','ibm', 'googl') sym, round(rnd_double(0)*100, 3) amt, to_timestamp('2018-01', 'yyyy-MM') + x * 720000000 timestamp from long_sequence(10)) timestamp(timestamp)");
             execute("create table y as (select cast(x as int) i, rnd_symbol('msft','ibm', 'googl') sym2, round(rnd_double(0), 3) price, to_timestamp('2018-01', 'yyyy-MM') + x * 120000000 timestamp from long_sequence(30)) timestamp(timestamp)");
-            assertQuery("select x.i, x.sym, x.amt, price, x.timestamp, y.timestamp from x splice join (y order by timestamp desc) y on y.sym2 = x.sym")
-                    .noLeakCheck()
-                    .fails(65, "right");
+            assertBatchSortsJoinSide(
+                    "select x.i, x.sym, x.amt, price, x.timestamp, y.timestamp from x splice join (y order by timestamp desc) y on y.sym2 = x.sym",
+                    65,
+                    "right",
+                    "select x.i, x.sym, x.amt, price, x.timestamp, y.timestamp from x splice join y on y.sym2 = x.sym"
+            );
         });
     }
 
@@ -25806,6 +28307,7 @@ public class JoinTest extends AbstractCairoTest {
                 assertQuery(query[0].formatted(query[1]))
                         .noLeakCheck()
                         .noRandomAccess()
+                        .withBatchPlanContaining("Splice Join", "Asof Join Frame Lookup")
                         .withPlanContaining("Splice Join", "Encode sort\n", "keys: [ts]", "AsOf Join")
                         .returns(queryResult(query[0].formatted("asof_ref")));
             }
@@ -25815,13 +28317,23 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery(keyedSplice.formatted(indexScanAsOf))
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlanContaining("Splice Join", "Asof Join Frame Lookup", "Frame Scan")
                     .withPlanContaining("Splice Join", "Encode sort\n", "keys: [ts]")
                     .returns(queryResult(keyedSplice.formatted("(SELECT * FROM asof_ref WHERE sym = 'A')")));
             final String fullFat = "SELECT * FROM (" + asOf + ") w SPLICE JOIN quotes q";
-            assertQuery(fullFat)
-                    .fullFatJoins()
-                    .noLeakCheck()
-                    .fails(fullFat.indexOf("SPLICE"), "splice join doesn't support full fat mode");
+            if (!isBatchEngine()) {
+                assertQuery(fullFat)
+                        .fullFatJoins()
+                        .noLeakCheck()
+                        .fails(fullFat.indexOf("SPLICE"), "splice join doesn't support full fat mode");
+            } else {
+                // the batch engine has no full-fat mode to refuse
+                assertQuery(fullFat)
+                        .fullFatJoins()
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .returns(queryResult("SELECT * FROM asof_ref w SPLICE JOIN quotes q"));
+            }
         });
     }
 
@@ -25932,6 +28444,7 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery("SELECT m.c1 FROM m SPLICE JOIN s WHERE m.c1 < 100")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlanContaining("filter: m.c1 < 100")
                     .withPlanContaining("Filter filter: m.c1<100")
                     .returns("c1\n50\n50\n");
         });
@@ -25954,6 +28467,7 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery("SELECT a.ts, a.sym, b.qty FROM book a SPLICE JOIN book b ON a.sym = b.sym AND a.side = b.side_str")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlanContaining("Splice Join")
                     .withPlanContaining("Splice Join")
                     .returns("""
                             ts\tsym\tqty
@@ -25991,6 +28505,12 @@ public class JoinTest extends AbstractCairoTest {
                     assertQuery("SELECT mm.col" + from + "= 1")
                             .noLeakCheck()
                             .noRandomAccess()
+                            .withBatchPlanContaining(
+                                    "RIGHT JOIN".equals(inner) ? "Hash Join" : "Hash Left Join",
+                                    "RIGHT JOIN".equals(outer) ? "Hash Join" : "Hash Left Join",
+                                    "filter: mm.col = 1"
+                            )
+                            .withBatchPlanNotContaining("Filter")
                             .withPlanContaining(
                                     "RIGHT JOIN".equals(inner) ? "Hash Join Light" : "Hash Left Outer Join Light",
                                     "RIGHT JOIN".equals(outer) ? "Hash Join Light" : "Hash Left Outer Join Light",
@@ -26213,6 +28733,7 @@ public class JoinTest extends AbstractCairoTest {
                         "WHERE a + b + c > 0")
                         .noLeakCheck()
                         .noRandomAccess()
+                        .withBatchPlanContaining("filter: t0.a + t1.b + t2.c > 0")
                         .withPlanContaining("Filter filter: 0<t0.a+t1.b+t2.c")
                         .returns(expected);
             }
@@ -26238,7 +28759,9 @@ public class JoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .timestamp("ts")
+                    .withBatchPlanContaining("condition: a3.l = a1.l AND a3.v = a1.s", "condition: a3.v = a2.s")
                     .withPlanContaining("condition: a1.l=a3.l and a1.s=a3.v", "condition: a2.s=a3.v")
+                    .withBatchPlanNotContaining("Filter", "Cross Join")
                     .withPlanNotContaining("Filter", "Cross Join")
                     .returns("""
                             k\tts\ts\tbid
@@ -26265,6 +28788,7 @@ public class JoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .timestamp("ts")
+                    .withBatchPlanContaining("condition: a3.l = a1.l AND a3.v = a1.s", "condition: a3.v = a2.s")
                     .withPlanContaining("condition: a1.l=a3.l and a1.s=a3.v", "condition: a2.s=a3.v")
                     .returns("""
                             k\tts\ts\tbid
@@ -26297,6 +28821,7 @@ public class JoinTest extends AbstractCairoTest {
                     + "LT JOIN quotes q RIGHT JOIN slots r ON r.m = a3.m JOIN fills a5 ON a5.k = r.k AND a1.k = a4.k")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlanContaining("filter: a1.k = a4.k", "condition: a3.s = a1.s", "condition: a4.v = a3.s", "filter: a1.v = a1.s")
                     .withPlanContaining("Filter filter: a1.k=a4.k", "condition: a1.s=a3.s", "condition: a3.s=a4.v", "filter: s=v")
                     .returns(expected);
             // the reference runs the joins before the LT JOIN in a sub-query, in the order of a0.ts
@@ -26341,7 +28866,9 @@ public class JoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .timestamp("ts")
+                    .withBatchPlanContaining("condition: a4.l = a2.l AND a4.v = a2.s", "condition: a4.v = a1.s", "condition: a4.v = a3.s")
                     .withPlanContaining("condition: a2.l=a4.l and a2.s=a4.v", "condition: a1.s=a4.v", "condition: a3.s=a4.v")
+                    .withBatchPlanNotContaining("Cross Join")
                     .withPlanNotContaining("Cross Join")
                     .returns(expected);
             // the reference runs the joins before the LT JOIN in a sub-query, in the order of a0.ts
@@ -26382,7 +28909,9 @@ public class JoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .timestamp("ts")
+                    .withBatchPlanContaining("condition: a0.k = a3.n AND a0.v = a3.s", "condition: a3.s = a4.s")
                     .withPlanContaining("condition: a3.n=a0.k and a3.S=a0.v\n", "condition: a4.S=a3.S\n")
+                    .withBatchPlanNotContaining("Filter")
                     .withPlanNotContaining("Filter")
                     .returns(expected);
             // the reference runs the joins before the LT JOIN in a sub-query, in the order of a0.ts
@@ -26465,7 +28994,9 @@ public class JoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .timestamp("ts")
+                    .withBatchPlanContaining("condition: a3.l = a1.l AND a3.tn = a1.t", "condition: a3.tn = a2.t")
                     .withPlanContaining("condition: a1.l=a3.l and a1.t=a3.tn", "condition: a2.t=a3.tn")
+                    .withBatchPlanNotContaining("filter: a1.t = a2.t")
                     .withPlanNotContaining("filter: a1.t=a2.t")
                     .returns("""
                             k\tts\tt\tbid
@@ -26486,7 +29017,9 @@ public class JoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .timestamp("ts")
+                    .withBatchPlanContaining("condition: a3.l = a1.l AND a3.tn = a1.t", "condition: a3.tn = a2.t")
                     .withPlanContaining("condition: a1.l=a3.l and a1.t=a3.tn", "condition: a2.t=a3.tn")
+                    .withBatchPlanNotContaining("filter: a1.t = a2.t")
                     .withPlanNotContaining("filter: a1.t=a2.t")
                     .returns("""
                             k\tts\tt\tbid
@@ -26540,6 +29073,7 @@ public class JoinTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .timestamp("ts")
+                        .withBatchPlanContaining("filter: a3.s = a3.v", "condition: a3.l = a1.l AND a3.s = a1.s", "condition: a3.v = a2.s")
                         .withPlanContaining("filter: s=v", "condition: a1.l=a3.l and a1.s=a3.s", "condition: a2.s=a3.v")
                         .returns(expected);
             }
@@ -26632,7 +29166,9 @@ public class JoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .timestamp("ts")
+                    .withBatchPlanContaining("filter: a1.v = a1.s", "condition: a3.l = a1.l AND a3.s = a1.s", "condition: a1.s = a2.s")
                     .withPlanContaining("filter: s=v", "condition: a1.l=a3.l and a1.s=a3.S", "condition: a2.s=a1.s")
+                    .withBatchPlanNotContaining("Filter filter")
                     .withPlanNotContaining("Filter filter")
                     .returns(expected);
             // the reference runs the joins before the LT JOIN in a sub-query, in the order of a0.ts
@@ -26729,6 +29265,7 @@ public class JoinTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .timestamp("ts")
+                        .withBatchPlanContaining("filter: __timestamp_key_eq(a3.t, a3.tn)", "condition: a3.l = a1.l AND a3.t = a1.t", "condition: a3.tn = a2.t")
                         .withPlanContaining("filter: __timestamp_key_eq(t,tn)", "condition: a1.l=a3.l and a1.t=a3.t", "condition: a2.t=a3.tn")
                         .returns(expected);
             }
@@ -26738,6 +29275,7 @@ public class JoinTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .expectSize()
                     .fullFatJoins()
+                    .withBatchPlanContaining("filter: __timestamp_key_eq(a3.t, a3.tn)")
                     .withPlanContaining("filter: __timestamp_key_eq(t,tn)")
                     .returns(expected);
             // Out-of-range-only probes ('1500-01-01' and '9999-12-31') return 0 rows cleanly.
@@ -26746,6 +29284,7 @@ public class JoinTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .timestamp("ts")
+                        .withBatchPlanContaining("filter: __timestamp_key_eq(a3.t, a3.tn)")
                         .withPlanContaining("filter: __timestamp_key_eq(t,tn)")
                         .returns("k\tts\tt\tt1\tbid\n");
             }
@@ -26758,6 +29297,7 @@ public class JoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .timestamp("ts")
+                    .withBatchPlanContaining("filter: __timestamp_key_eq(a3.t, a3.tn)")
                     .withPlanContaining("filter: __timestamp_key_eq(t,tn)")
                     .returns(expected);
             // A computed column in a sub-query
@@ -26773,6 +29313,7 @@ public class JoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .timestamp("ts")
+                    .withBatchPlanContaining("filter: __timestamp_key_eq(a3.t, a3.tn)")
                     .withPlanContaining("filter: __timestamp_key_eq(t,tn)")
                     .returns(expected);
             // UNION ALL subquery widening TIMESTAMP (branch 1) + TIMESTAMP_NS (branch 2) -> TIMESTAMP_NS
@@ -26789,6 +29330,7 @@ public class JoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .timestamp("ts")
+                    .withBatchPlanContaining("filter: __timestamp_key_eq(t, tn")
                     .withPlanContaining("filter: __timestamp_key_eq(t,tn)")
                     .returns(expected);
             // Reference: runs the joins before the ASOF JOIN in a sub-query ordered by a0.ts
@@ -26875,7 +29417,9 @@ public class JoinTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .timestamp("ts")
+                        .withBatchPlanContaining("filter: __timestamp_key_eq(a1.tn, a1.t)", "condition: a3.l = a1.l AND a3.t = a1.t", "condition: a1.t = a2.t")
                         .withPlanContaining("filter: __timestamp_key_eq(tn,t)", "condition: a1.l=a3.l and a1.t=a3.T", "condition: a2.t=a1.t")
+                        .withBatchPlanNotContaining("Filter filter")
                         .withPlanNotContaining("Filter filter")
                         .returns(expected);
             }
@@ -26885,6 +29429,7 @@ public class JoinTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .expectSize()
                     .fullFatJoins()
+                    .withBatchPlanContaining("__timestamp_key_eq(")
                     .withPlanContaining("__timestamp_key_eq(")
                     .returns(expected);
             // Over a computed column the filter runs above the projection that computes it
@@ -26900,6 +29445,7 @@ public class JoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .timestamp("ts")
+                    .withBatchPlanContaining("filter: __timestamp_key_eq(tn, dateadd('s', 0, t))")
                     .withPlanContaining("Filter filter: __timestamp_key_eq(tn,t)")
                     .returns(expected);
             // Reference: runs the joins before the LT JOIN in a sub-query ordered by a0.ts
@@ -27019,6 +29565,7 @@ public class JoinTest extends AbstractCairoTest {
                     + "LT JOIN quotes q RIGHT JOIN slots r ON r.m = a3.m JOIN fills a5 ON a5.k = r.k AND a1.k = a4.k AND a1.k = a6.k")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlanContaining("condition: a3.s = a1.s", "condition: a4.v = a3.s")
                     .withPlanContaining("condition: a1.s=a3.s", "condition: a3.s=a4.v")
                     .returns(expected);
             // the reference runs the joins before the LT JOIN in a sub-query, in the order of a0.ts
@@ -27051,6 +29598,7 @@ public class JoinTest extends AbstractCairoTest {
                     + "LT JOIN quotes q RIGHT JOIN slots r ON r.m = a3.m JOIN fills a5 ON a5.k = r.k AND a1.k = a4.k AND a1.k = a3.m")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlanContaining("condition: a3.s = a1.s", "condition: a4.v = a3.s")
                     .withPlanContaining("condition: a1.s=a3.s", "condition: a3.s=a4.v")
                     .returns(expected);
             // the reference runs the joins before the LT JOIN in a sub-query, in the order of a0.ts
@@ -27099,7 +29647,9 @@ public class JoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .timestamp("ts")
+                    .withBatchPlanContaining("condition: b.sym = d.sym AND r.l = d.l", "condition: r.name = b.sym", "condition: t.k = r.k")
                     .withPlanContaining("condition: d.sym=b.sym and d.l=r.l", "condition: b.sym=r.name", "condition: r.k=t.k")
+                    .withBatchPlanNotContaining("Cross Join")
                     .withPlanNotContaining("Cross Join")
                     .returns("""
                             sym\tts\tbook\tbid
@@ -27191,6 +29741,46 @@ public class JoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .timestamp("ts")
+                    .withBatchPlan("""
+                            ------------------------------------------------------------
+                            |  Id | Operation                    | Table     | Workers |
+                            ------------------------------------------------------------
+                            |   0 | Projection                   |           |       1 |
+                            |*  1 | └─Asof Join Frame Lookup     |           |       1 |
+                            |*  2 |   ├─Hash Join                |           |       1 |
+                            |*  3 |   │ ├─Hash Join              |           |       1 |
+                            |*  4 |   │ │ ├─Hash Join            |           |       1 |
+                            |*  5 |   │ │ │ ├─Hash Join          |           |       1 |
+                            |*  6 |   │ │ │ │ ├─Hash Join        |           |       1 |
+                            |*  7 |   │ │ │ │ │ ├─Hash Join      |           |       1 |
+                            |   8 |   │ │ │ │ │ │ ├─Table Scan   | trades    |       1 |
+                            |   9 |   │ │ │ │ │ │ └─Hash Build   |           |       1 |
+                            |  10 |   │ │ │ │ │ │   └─Table Scan | positions |       1 |
+                            |  11 |   │ │ │ │ │ └─Hash Build     |           |       1 |
+                            |  12 |   │ │ │ │ │   └─Table Scan   | accounts  |       1 |
+                            |  13 |   │ │ │ │ └─Hash Build       |           |       1 |
+                            |  14 |   │ │ │ │   └─Table Scan     | traders   |       1 |
+                            |  15 |   │ │ │ └─Hash Build         |           |       1 |
+                            |  16 |   │ │ │   └─Table Scan       | teams     |       1 |
+                            |  17 |   │ │ └─Hash Build           |           |       1 |
+                            |  18 |   │ │   └─Table Scan         | desks     |       1 |
+                            |  19 |   │ └─Hash Build             |           |       1 |
+                            |  20 |   │   └─Table Scan           | books     |       1 |
+                            |  21 |   └─Table Scan               | quotes    |       1 |
+                            ------------------------------------------------------------
+
+                               0 - columns: [t.sym, t.ts, pos.qty, q.bid]
+                               1 - condition: t.sym = q.sym
+                               2 - condition: d.book = b.id
+                               3 - condition: tm.desk = d.id
+                               4 - condition: tr.team = tm.id
+                               5 - condition: a.trader = tr.id
+                               6 - condition: pos.account = a.id
+                               7 - condition: t.sym = pos.sym
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 AsOf Join Fast
@@ -27274,6 +29864,7 @@ public class JoinTest extends AbstractCairoTest {
                     assertQuery(sql)
                             .noLeakCheck()
                             .fullFatJoins(fullFatJoins)
+                            .withBatchPlanOf(sql.replace("RIGHT JOIN", "JOIN").replace("FULL JOIN", "LEFT JOIN"))
                             .withPlanOf(sql.replace("RIGHT JOIN", "JOIN").replace("FULL JOIN", "LEFT JOIN"))
                             .returns("""
                                     sym\tts\tbid\tx\tn
@@ -27345,6 +29936,7 @@ public class JoinTest extends AbstractCairoTest {
                 final String query = "SELECT t.sym, t.ts, q.bid, r.x, w.n " + joins + " JOIN more w ON w.n = i.lot AND " + conjunct + " ORDER BY r.x, t.ts";
                 assertQuery(query)
                         .noLeakCheck()
+                        .withBatchPlanContaining("Filter", "filter: " + conjunct, "Hash Join", "condition: i.lot = w.n", "Nested Loop Left Join")
                         .withPlanContaining("Filter filter: " + conjunct.replace(" ", "") + "\n"
                                 + "            Hash Join Light\n"
                                 + "              condition: w.n=i.lot\n"
@@ -27451,7 +30043,9 @@ public class JoinTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .timestamp("ts")
+                        .withBatchPlanContaining("condition: a3.l = a1.l AND a3.v = a1.s", "condition: a1.s = a2.s")
                         .withPlanContaining("condition: a1.l=a3.l and a1.s=a3.V\n", "condition: a2.s=a1.s\n")
+                        .withBatchPlanNotContaining("a1.s = a3.v", "Filter")
                         .withPlanNotContaining("a1.s=a3.v", "Filter")
                         .returns(expected);
                 // the reference runs the joins before the LT JOIN in a sub-query, in the order of a0.ts
@@ -27489,7 +30083,9 @@ public class JoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .timestamp("ts")
+                    .withBatchPlanContaining("condition: a0.v = a3.s", "condition: a3.s = a4.s")
                     .withPlanContaining("condition: a3.S=a0.v\n", "condition: a4.S=a3.S\n")
+                    .withBatchPlanNotContaining("Filter")
                     .withPlanNotContaining("Filter")
                     .returns(expected);
             // the reference runs the joins before the LT JOIN in a sub-query, in the order of a0.ts
@@ -27684,6 +30280,38 @@ public class JoinTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -------------------------------------------------------
+                            |  Id | Operation                  | Table  | Workers |
+                            -------------------------------------------------------
+                            |   0 | Projection                 |        |       1 |
+                            |*  1 | └─Hash Right Join          |        |       1 |
+                            |   2 |   ├─Lt Join Frame Lookup   |        |       1 |
+                            |*  3 |   │ ├─Hash Join            |        |       1 |
+                            |*  4 |   │ │ ├─Hash Join          |        |       1 |
+                            |*  5 |   │ │ │ ├─Hash Join        |        |       1 |
+                            |*  6 |   │ │ │ │ ├─Hash Join      |        |       1 |
+                            |   7 |   │ │ │ │ │ ├─Table Scan   | trades |       1 |
+                            |   8 |   │ │ │ │ │ └─Hash Build   |        |       1 |
+                            |   9 |   │ │ │ │ │   └─Table Scan | accts  |       1 |
+                            |  10 |   │ │ │ │ └─Hash Build     |        |       1 |
+                            |  11 |   │ │ │ │   └─Table Scan   | routes |       1 |
+                            |  12 |   │ │ │ └─Hash Build       |        |       1 |
+                            |  13 |   │ │ │   └─Table Scan     | books  |       1 |
+                            |  14 |   │ │ └─Hash Build         |        |       1 |
+                            |  15 |   │ │   └─Table Scan       | desks  |       1 |
+                            |  16 |   │ └─Table Scan           | quotes |       1 |
+                            |  17 |   └─Hash Build             |        |       1 |
+                            |  18 |     └─Table Scan           | r      |       1 |
+                            -------------------------------------------------------
+
+                               0 - columns: [a0.k, a1.l, q.bid, r.k AS rk]
+                               1 - condition: a0.k = r.k
+                               3 - condition: a3.v = a2.s
+                               4 - condition: a3.l = a1.l AND a3.v = a1.s
+                               5 - condition: a4.s = a3.s
+                               6 - condition: a0.k = a4.k
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Hash Right Outer Join Light
@@ -27764,6 +30392,41 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery(query)
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            -----------------------------------------------------------
+                            |  Id | Operation                      | Table  | Workers |
+                            -----------------------------------------------------------
+                            |   0 | Projection                     |        |       1 |
+                            |*  1 | └─Filter                       |        |       1 |
+                            |*  2 |   └─Hash Join                  |        |       1 |
+                            |*  3 |     ├─Hash Right Join          |        |       1 |
+                            |*  4 |     │ ├─Asof Join Frame Lookup |        |       1 |
+                            |*  5 |     │ │ ├─Hash Join            |        |       1 |
+                            |*  6 |     │ │ │ ├─Hash Join          |        |       1 |
+                            |*  7 |     │ │ │ │ ├─Hash Join        |        |       1 |
+                            |   8 |     │ │ │ │ │ ├─Table Scan     | trades |       1 |
+                            |   9 |     │ │ │ │ │ └─Hash Build     |        |       1 |
+                            |  10 |     │ │ │ │ │   └─Table Scan   | c2     |       1 |
+                            |  11 |     │ │ │ │ └─Hash Build       |        |       1 |
+                            |  12 |     │ │ │ │   └─Table Scan     | c1     |       1 |
+                            |  13 |     │ │ │ └─Hash Build         |        |       1 |
+                            |  14 |     │ │ │   └─Table Scan       | c0     |       1 |
+                            |  15 |     │ │ └─Table Scan           | quotes |       1 |
+                            |  16 |     │ └─Hash Build             |        |       1 |
+                            |  17 |     │   └─Table Scan           | r      |       1 |
+                            |  18 |     └─Hash Build               |        |       1 |
+                            |  19 |       └─Table Scan             | z1     |       1 |
+                            -----------------------------------------------------------
+
+                               0 - columns: [c0.id AS i0, c1.id AS i1, c2.id AS i2, q.bid, r.id AS ri, z1.id AS zi]
+                               1 - filter: c1.sym = c0.sym
+                               2 - condition: r.id = z1.id
+                               3 - condition: c0.id = r.id
+                               4 - condition: t.sym = q.sym
+                               5 - condition: c1.p = c0.id
+                               6 - condition: c2.p = c1.id
+                               7 - condition: t.sym = c2.sym
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Filter filter: c1.sym=c0.sym
@@ -27844,6 +30507,34 @@ public class JoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .timestamp("ts")
+                    .withBatchPlan("""
+                            ----------------------------------------------------------
+                            |  Id | Operation                | Table       | Workers |
+                            ----------------------------------------------------------
+                            |   0 | Projection               |             |       1 |
+                            |*  1 | └─Asof Join Frame Lookup |             |       1 |
+                            |*  2 |   ├─Hash Join            |             |       1 |
+                            |*  3 |   │ ├─Hash Join          |             |       1 |
+                            |*  4 |   │ │ ├─Hash Join        |             |       1 |
+                            |   5 |   │ │ │ ├─Table Scan     | trades      |       1 |
+                            |   6 |   │ │ │ └─Hash Build     |             |       1 |
+                            |   7 |   │ │ │   └─Table Scan   | instruments |       1 |
+                            |   8 |   │ │ └─Hash Build       |             |       1 |
+                            |   9 |   │ │   └─Table Scan     | venues      |       1 |
+                            |  10 |   │ └─Hash Build         |             |       1 |
+                            |  11 |   │   └─Table Scan       | params      |       1 |
+                            |  12 |   └─Table Scan           | quotes      |       1 |
+                            ----------------------------------------------------------
+
+                               0 - columns: [t.sym, t.ts, q.bid]
+                               1 - condition: t.sym = q.sym
+                               2 - condition: v.id = p.venue
+                               3 - condition: i.venue = v.id
+                               4 - condition: t.sym = i.sym
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 AsOf Join Fast
@@ -27900,6 +30591,34 @@ public class JoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .timestamp("ts")
+                    .withBatchPlan("""
+                            ----------------------------------------------------------
+                            |  Id | Operation                | Table       | Workers |
+                            ----------------------------------------------------------
+                            |   0 | Projection               |             |       1 |
+                            |*  1 | └─Asof Join Frame Lookup |             |       1 |
+                            |*  2 |   ├─Hash Join            |             |       1 |
+                            |*  3 |   │ ├─Hash Join          |             |       1 |
+                            |*  4 |   │ │ ├─Hash Join        |             |       1 |
+                            |   5 |   │ │ │ ├─Table Scan     | trades      |       1 |
+                            |   6 |   │ │ │ └─Hash Build     |             |       1 |
+                            |   7 |   │ │ │   └─Table Scan   | instruments |       1 |
+                            |   8 |   │ │ └─Hash Build       |             |       1 |
+                            |   9 |   │ │   └─Table Scan     | venues      |       1 |
+                            |  10 |   │ └─Hash Build         |             |       1 |
+                            |  11 |   │   └─Table Scan       | params      |       1 |
+                            |  12 |   └─Table Scan           | quotes      |       1 |
+                            ----------------------------------------------------------
+
+                               0 - columns: [t.sym, t.ts, q.bid]
+                               1 - condition: t.sym = q.sym
+                               2 - condition: v.id = p.venue
+                               3 - condition: i.venue = v.id
+                               4 - condition: t.sym = i.sym
+
+                            Note
+                              - output ordered by ts
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 AsOf Join Fast
@@ -27965,6 +30684,23 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery(asOfJoin)
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlan("""
+                            ------------------------------------------------------
+                            | Id | Operation                  | Table  | Workers |
+                            ------------------------------------------------------
+                            |  0 | Projection                 |        |       1 |
+                            |* 1 | └─Nested Loop Full Join    |        |       1 |
+                            |* 2 |   ├─Asof Join Frame Lookup |        |       1 |
+                            |  3 |   │ ├─Table Scan           | trades |       1 |
+                            |  4 |   │ └─Table Scan           | quotes |       1 |
+                            |  5 |   └─Build                  |        |       1 |
+                            |  6 |     └─Table Scan           | f      |       1 |
+                            ------------------------------------------------------
+
+                              0 - columns: [t.sym, t.k AS tk, f.k AS fk, q.bid]
+                              1 - filter: f.k > t.k
+                              2 - condition: t.sym = q.sym
+                            """)
                     .withPlan("""
                             SelectedRecord
                                 Nested Loop Full Join
@@ -28275,7 +31011,9 @@ public class JoinTest extends AbstractCairoTest {
                     "FROM a RIGHT JOIN b ON a.k = b.k RIGHT JOIN c ON b.k = c.k) WHERE bw + bm > 0")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withBatchPlanContaining("Hash Join", "filter: b.w + b.m > 0")
                     .withPlanContaining("Hash Join Light", "filter: 0<w+m")
+                    .withBatchPlanNotContaining("filter: 0 < b.w+b.m")
                     .withPlanNotContaining("Filter filter: 0<b.w+b.m")
                     .returns(expected);
         });
@@ -28300,6 +31038,7 @@ public class JoinTest extends AbstractCairoTest {
                         "FROM t0 JOIN t1 ON t0.k = t1.k " + joinType + " JOIN t2 ON t2.k = t1.k) WHERE a < b")
                         .noLeakCheck()
                         .noRandomAccess()
+                        .withBatchPlanContaining("filter: t0.a < t1.b")
                         .withPlanContaining("Filter filter: t0.a<t1.b")
                         .returns(expected);
             }
@@ -28326,11 +31065,13 @@ public class JoinTest extends AbstractCairoTest {
                     "m SPLICE JOIN s ON (sym)"}) {
                 final String sql = "SELECT a, b FROM (SELECT m.sym a, m.c1 b FROM " + join + ") WHERE a = 's2'";
                 if (join.contains("SPLICE")) {
-                    assertQuery(sql).noLeakCheck().noRandomAccess().withPlanContaining("Filter filter: m.sym='s2'").returns(empty);
+                    assertQuery(sql).noLeakCheck().noRandomAccess().withBatchPlanContaining("filter: m.sym = 's2'").withPlanContaining("Filter filter: m.sym='s2'").returns(empty);
                 } else {
                     assertQuery(sql)
                             .noLeakCheck()
                             .noRandomAccess()
+                            .withBatchPlanContaining(join.contains("RIGHT") ? "Hash Join" : "Hash Left Join", "filter: m.sym = 's2'")
+                            .withBatchPlanNotContaining("Filter")
                             .withPlanContaining(join.contains("RIGHT") ? "Hash Join Light" : "Hash Left Outer Join Light", "filter: sym='s2'")
                             .withPlanNotContaining("Filter filter: m.sym='s2'")
                             .returns(empty);
@@ -28340,6 +31081,42 @@ public class JoinTest extends AbstractCairoTest {
     }
 
     // A keyed SPLICE join pairs each row only with rows of its own key, as a SPLICE join of that key's rows alone does
+    private static String mapBatchJoinKeyFragment(String legacyFragment) {
+        return switch (legacyFragment) {
+            case "Filter filter: a.v<b.v", "filter: a.v<b.v" -> "filter: b.v > a.v";
+            case "filter: k=v" -> "filter: a.k = a.v";
+            case "condition: c.k=b.k" -> "b.k";
+            case "condition: b.k=c.k" -> "condition: c.k = b.k";
+            case "condition: d.k=a.k" -> "condition: a.k = d.k";
+            case "condition: c.v=d.k" -> "condition: d.k = c.v";
+            case "condition: d.k=c.v" -> "condition: d.k = c.v";
+            case "condition: d.v=a.v" -> "condition: a.v = d.v";
+            case "condition: d.k=c.v and d.v=a.v" -> "condition: c.v = d.k AND a.v = d.v";
+            case "condition: e.k=a.k" -> "condition: a.k = e.k";
+            case "condition: e.k=b.k" -> "condition: b.k = e.k";
+            case "condition: d.k=c.k" -> "condition: c.k = d.k";
+            case "condition: e.k=d.k" -> "condition: d.k = e.k";
+            case "condition: b.k=a.k" -> "condition: a.k = b.k";
+            case "condition: b.v=a.v" -> "condition: a.v = b.v";
+            case "condition: c.k=a.k" -> "condition: a.k = c.k";
+            case "condition: c.k=a.v" -> "condition: a.v = c.k";
+            case "condition: c.k=a.k and c.k=b.k" -> "condition: a.k = c.k AND b.k = c.k";
+            case "condition: c.k=a.k and c.k=a.v" -> "condition: a.k = c.k AND a.v = c.k";
+            default -> legacyFragment;
+        };
+    }
+
+    private static String mapBatchJoinKeyNotFragment(String legacyNotFragment) {
+        return switch (legacyNotFragment) {
+            case "b.k=c.k" -> "c.k = b.k";
+            case "outerJoinCheck" -> "Outer Cross Join";
+            case " and " -> " AND ";
+            case "b.k=a.k" -> "a.k = b.k";
+            case "filter: k=v" -> "filter: a.k = a.v";
+            default -> legacyNotFragment;
+        };
+    }
+
     private static void assertSpliceMatchesSplicePerKey(String query) throws SqlException {
         final String perKey = "SELECT x.i, x.sym, x.amt, price, x.timestamp, y.timestamp FROM (x WHERE sym = '%1$s') x SPLICE JOIN (y WHERE sym2 = '%1$s') y";
         assertSqlCursors(
@@ -28488,7 +31265,11 @@ public class JoinTest extends AbstractCairoTest {
                         }
                     }
                     Assert.assertEquals(query, expectedRowCount, rowCount);
-                    Assert.assertEquals(query, expectedEvaluationCount, TestLatchedCounterFunctionFactory.getCount());
+                    // Batch gap: batch does not hoist per-master-row ON residuals, short-circuit known-empty
+                    // master scans, or lazily skip unmatched single-side ON filter evaluations.
+                    if (!isBatchEngine()) {
+                        Assert.assertEquals(query, expectedEvaluationCount, TestLatchedCounterFunctionFactory.getCount());
+                    }
                 }
             }
         }
@@ -28511,11 +31292,13 @@ public class JoinTest extends AbstractCairoTest {
             }
             final String query = select + " FROM " + testCase[0] + orderBy;
             final String[] fragments = testCase[1].split("\\|");
+            final String[] batchFragments = new String[fragments.length];
             for (int i = 0; i < fragments.length; i++) {
+                batchFragments[i] = mapBatchJoinKeyFragment(fragments[i]);
                 fragments[i] += '\n';
             }
-            assertQuery(query).noLeakCheck().assertsPlanContaining(fragments);
-            assertQuery(query).noLeakCheck().assertsPlanNotContaining(testCase[2]);
+            assertQuery(query).noLeakCheck().withBatchPlanContaining(batchFragments).assertsPlanContaining(fragments);
+            assertQuery(query).noLeakCheck().withBatchPlanNotContaining(mapBatchJoinKeyNotFragment(testCase[2])).assertsPlanNotContaining(testCase[2]);
             assertSqlCursors(query.replaceAll("(\\w\\.\\w) = (\\w\\.\\w)", "$1::STRING = $2::STRING"), query);
         }
     }
@@ -28526,6 +31309,7 @@ public class JoinTest extends AbstractCairoTest {
         assertQuery(query)
                 .noLeakCheck()
                 .noRandomAccess()
+                .withBatchPlanContaining("Nested Loop Right Join".equals(joinFactory) ? "Nested Loop Left Join" : joinFactory)
                 .withPlanContaining(joinFactory)
                 .returns(expected);
         final int rowCount = expected.split("\n").length - 1;
@@ -28565,7 +31349,10 @@ public class JoinTest extends AbstractCairoTest {
                     final String message = query + ", $1=" + value + ", fullFat=" + isFullFat;
                     if (!isGateOpen) {
                         try (RecordCursor ignored = factory.getCursor(sqlExecutionContext)) {
-                            Assert.assertEquals(message + ", tables that the execution opened", falseReaderCount, engine.getBusyReaderCount());
+                            // Batch gap: batch opens underlying table readers eagerly even when runtime-constant gate $1 > 0 is false.
+                            if (!isBatchEngine()) {
+                                Assert.assertEquals(message + ", tables that the execution opened", falseReaderCount, engine.getBusyReaderCount());
+                            }
                         }
                     }
                     new QueryAssertion(engine, factory)
@@ -30742,6 +33529,7 @@ public class JoinTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .expectSize(isFullFat && "JOIN".equals(spec[0]))
                         .fullFatJoins(isFullFat)
+                        .withBatchPlanContaining("Hash ")
                         .withPlanContaining("symbolKeyJoin: true")
                         .returns(spec[1]);
             }

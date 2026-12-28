@@ -249,6 +249,10 @@ public class PageFrameAddressCache implements QuietCloseable, Mutable {
      * and native list capacity so a scratch cache can be reused across frames.
      */
     public void clearFrames() {
+        if (frameSizes.size() == 0 && pageAddresses.size() == 0) {
+            // no frame came, nor a part of one that failed
+            return;
+        }
         frameSizes.clear();
         frameRowCountLos.clear();
         frameFormats.clear();
@@ -457,6 +461,14 @@ public class PageFrameAddressCache implements QuietCloseable, Mutable {
      */
     public long getFrameSize(int frameIndex) {
         return frameSizes.getQuick(frameIndex);
+    }
+
+    /**
+     * The bytes of the lists that {@link #setMemoryTracker} has a tracker pay for.
+     */
+    public long getNativeBytes() {
+        return (pageAddresses.getCapacity() + pageSizes.getCapacity() + pageTops.getCapacity()
+                + auxPageAddresses.getCapacity() + auxPageSizes.getCapacity()) * Long.BYTES;
     }
 
     /**
@@ -691,6 +703,7 @@ public class PageFrameAddressCache implements QuietCloseable, Mutable {
     public void setMemoryTracker(@Nullable MemoryTracker tracker) {
         pageAddresses.setMemoryTracker(tracker);
         pageSizes.setMemoryTracker(tracker);
+        pageTops.setMemoryTracker(tracker);
         auxPageAddresses.setMemoryTracker(tracker);
         auxPageSizes.setMemoryTracker(tracker);
     }

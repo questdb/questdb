@@ -34,6 +34,7 @@ use crate::allocator::AcVec;
 use crate::kernel::error::KernelResult;
 use crate::kernel::expr::ops::arith::{EQ_LONG, GE_LONG, LT_LONG, NE_LONG};
 use crate::kernel::expr::ops::kernels::{boolean, is_true, kernel2, splat, LANES, V};
+use crate::kernel::expr::ops::ranges::with_shared;
 use crate::kernel::expr::ops::time::intervals::equality_side;
 use crate::kernel::expr::ops::{convert_arg, Family};
 use crate::kernel::expr::program::{flags, Context, RawInstr};
@@ -41,7 +42,7 @@ use crate::kernel::expr::registry::{Conversion, Kernel, Mode, Op};
 use crate::kernel::expr::types::{nulls, tag, SqlType};
 use std::simd::cmp::{SimdOrd, SimdPartialEq, SimdPartialOrd};
 use std::simd::num::{SimdInt, SimdUint};
-use std::simd::{Mask, Select};
+use std::simd::{Mask, Select, Simd};
 
 const LONG_NULL: i64 = nulls::LONG;
 const IPV4_NULL: i32 = nulls::IPV4;
@@ -84,7 +85,11 @@ fn clamped_digit(c: u16) -> i64 {
 
 /// [`less_than_ipv4`] of each pair of lanes.
 #[inline(always)]
-fn v_less_than_ipv4(a: V<i32>, b: V<i32>, negated: bool) -> Mask<i32, LANES> {
+fn v_less_than_ipv4<const N: usize>(
+    a: Simd<i32, N>,
+    b: Simd<i32, N>,
+    negated: bool,
+) -> Mask<i32, N> {
     let (a1, b1) = (a.cast::<u32>(), b.cast::<u32>());
     // NULL is the smallest value, which none is less than
     if negated {
@@ -120,14 +125,14 @@ fn is_true_char(c: V<u16>) -> Mask<i16, LANES> {
 }
 
 // Java reads a BOOLEAN as `byte == 1`
-kernel2!(EQ_BOOL: u8, u8 => u8, |a, b| boolean(is_true(a).simd_eq(is_true(b))));
-kernel2!(NE_BOOL: u8, u8 => u8, |a, b| boolean(is_true(a).simd_ne(is_true(b))));
-kernel2!(EQ_BYTE: i8, i8 => u8, |a, b| boolean(a.simd_eq(b)));
-kernel2!(NE_BYTE: i8, i8 => u8, |a, b| boolean(a.simd_ne(b)));
-kernel2!(EQ_SHORT: i16, i16 => u8, |a, b| boolean(a.simd_eq(b)));
-kernel2!(NE_SHORT: i16, i16 => u8, |a, b| boolean(a.simd_ne(b)));
-kernel2!(EQ_CHAR: u16, u16 => u8, |a, b| boolean(a.simd_eq(b)));
-kernel2!(NE_CHAR: u16, u16 => u8, |a, b| boolean(a.simd_ne(b)));
+kernel2!(bytes EQ_BOOL: |a, b| ((a == 1) == (b == 1)) as u8);
+kernel2!(bytes NE_BOOL: |a, b| ((a == 1) != (b == 1)) as u8);
+kernel2!(bytes EQ_BYTE: |a, b| (a == b) as u8);
+kernel2!(bytes NE_BYTE: |a, b| (a != b) as u8);
+kernel2!(EQ_SHORT: i16, i16 => u8, |a, b| a.simd_eq(b));
+kernel2!(NE_SHORT: i16, i16 => u8, |a, b| a.simd_ne(b));
+kernel2!(EQ_CHAR: u16, u16 => u8, |a, b| a.simd_eq(b));
+kernel2!(NE_CHAR: u16, u16 => u8, |a, b| a.simd_ne(b));
 kernel2!(LT_CHAR: u16, u16 => u8, |a, b| boolean(
     // NULL, 0, is less than any other CHAR
     a.simd_ne(splat(0)) & a.simd_lt(b)
@@ -135,12 +140,12 @@ kernel2!(LT_CHAR: u16, u16 => u8, |a, b| boolean(
 kernel2!(GE_CHAR: u16, u16 => u8, |a, b| boolean(
     b.simd_ne(splat(0)) & a.simd_ge(b)
 ));
-kernel2!(EQ_IPV4: i32, i32 => u8, |a, b| boolean(a.simd_eq(b)));
-kernel2!(NE_IPV4: i32, i32 => u8, |a, b| boolean(a.simd_ne(b)));
-kernel2!(LT_IPV4: i32, i32 => u8, |a, b| boolean(v_less_than_ipv4(a, b, false)));
-kernel2!(GE_IPV4: i32, i32 => u8, |a, b| boolean(v_less_than_ipv4(a, b, true)));
-kernel2!(EQ_LONG_CHAR: i64, u16 => u8, |a, c| boolean(a.simd_eq(v_clamped_digit(c))));
-kernel2!(NE_LONG_CHAR: i64, u16 => u8, |a, c| boolean(a.simd_ne(v_clamped_digit(c))));
+kernel2!(narrow EQ_IPV4: i32, i32 => u8, |a, b| a.simd_eq(b));
+kernel2!(narrow NE_IPV4: i32, i32 => u8, |a, b| a.simd_ne(b));
+kernel2!(narrow LT_IPV4: i32, i32 => u8, |a, b| v_less_than_ipv4(a, b, false));
+kernel2!(narrow GE_IPV4: i32, i32 => u8, |a, b| v_less_than_ipv4(a, b, true));
+kernel2!(EQ_LONG_CHAR: i64, u16 => u8, |a, c| a.simd_eq(v_clamped_digit(c)));
+kernel2!(NE_LONG_CHAR: i64, u16 => u8, |a, c| a.simd_ne(v_clamped_digit(c)));
 kernel2!(EQ_BOOLEAN_CHAR: u8, u16 => u8, |a, c| boolean(
     is_true(a).cast::<i16>().simd_eq(is_true_char(c))
 ));
@@ -148,10 +153,10 @@ kernel2!(NE_BOOLEAN_CHAR: u8, u16 => u8, |a, c| boolean(
     is_true(a).cast::<i16>().simd_ne(is_true_char(c))
 ));
 // a DOUBLE key compares by bits: NaN equals NaN of its bits, -0.0 differs from 0.0
-kernel2!(EQ_FLOAT_BITS: u32, u32 => u8, |a, b| boolean(a.simd_eq(b)));
-kernel2!(NE_FLOAT_BITS: u32, u32 => u8, |a, b| boolean(a.simd_ne(b)));
-kernel2!(EQ_DOUBLE_BITS: u64, u64 => u8, |a, b| boolean(a.simd_eq(b)));
-kernel2!(NE_DOUBLE_BITS: u64, u64 => u8, |a, b| boolean(a.simd_ne(b)));
+kernel2!(narrow EQ_FLOAT_BITS: u32, u32 => u8, |a, b| a.simd_eq(b));
+kernel2!(narrow NE_FLOAT_BITS: u32, u32 => u8, |a, b| a.simd_ne(b));
+kernel2!(EQ_DOUBLE_BITS: u64, u64 => u8, |a, b| a.simd_eq(b));
+kernel2!(NE_DOUBLE_BITS: u64, u64 => u8, |a, b| a.simd_ne(b));
 kernel2!(EQ_MICROS_NANOS: i64, i64 => u8, |a, b| boolean(v_micros_equals_nanos(a, b)));
 kernel2!(NE_MICROS_NANOS: i64, i64 => u8, |a, b| boolean(!v_micros_equals_nanos(a, b)));
 kernel2!(EQ_NANOS_MICROS: i64, i64 => u8, |a, b| boolean(v_micros_equals_nanos(b, a)));
@@ -186,7 +191,7 @@ fn resolve(
         "EQ_BOOLEAN" | "EQ_BYTE" | "EQ_SHORT" => {
             // a comparison with NULL is false, and its complement true
             if left.tag() == tag::NULL || right.tag() == tag::NULL {
-                return Ok(Some(Op::Fixed { value: fixed_boolean(negated) }));
+                return Ok(Some(cx.fixed(fixed_boolean(negated))?));
             }
             let (ty, kernel) = match raw.name {
                 "EQ_BOOLEAN" => (SqlType::BOOLEAN, pick(EQ_BOOL, NE_BOOL)),
@@ -209,7 +214,8 @@ fn resolve(
             if raw.name == "EQ_IPV4" {
                 pick(EQ_IPV4, NE_IPV4)
             } else {
-                pick(LT_IPV4, GE_IPV4)
+                let kernel = pick(LT_IPV4, GE_IPV4);
+                with_shared(kernel, raw, cx, SqlType::IPV4, true, conversions)?
             }
         }
         "EQ_DATE" | "LT_DATE" => {
@@ -217,7 +223,8 @@ fn resolve(
             if raw.name == "EQ_DATE" {
                 pick(EQ_LONG, NE_LONG)
             } else {
-                pick(LT_LONG, GE_LONG)
+                let kernel = pick(LT_LONG, GE_LONG);
+                with_shared(kernel, raw, cx, SqlType::LONG, true, conversions)?
             }
         }
         "EQ_LONG_CHAR" => {
@@ -261,7 +268,9 @@ fn resolve(
             let target = lt.higher_precision(rt);
             if !is_equal {
                 both(target, Mode::Compare)?;
-                return Ok(Some(Op::Kernel(pick(LT_LONG, GE_LONG))));
+                let kernel = pick(LT_LONG, GE_LONG);
+                let kernel = with_shared(kernel, raw, cx, SqlType::LONG, true, conversions)?;
+                return Ok(Some(Op::Kernel(kernel)));
             }
             equality_side(raw, cx, 0, target, conversions)?;
             equality_side(raw, cx, 1, target, conversions)?;
@@ -340,7 +349,8 @@ mod tests {
         for &a in &ints {
             for &b in &ints {
                 for negated in [false, true] {
-                    let lanes = v_less_than_ipv4(splat(a), splat(b), negated).to_array();
+                    let lanes: [bool; LANES] =
+                        v_less_than_ipv4(splat(a), splat(b), negated).to_array();
                     assert_eq!(lanes[0], less_than_ipv4(a, b, negated), "{a} {b}");
                 }
             }

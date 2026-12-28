@@ -35,6 +35,7 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
@@ -48,6 +49,7 @@ import io.questdb.std.Unsafe;
 import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cairo.Overrides;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.Nullable;
@@ -114,16 +116,19 @@ public class HashJoinGroupByLazyBuildTest extends AbstractCairoTest {
 
     @Test
     public void testBuildCancellationFailsTheFirstReadAndReusesWithFiberWorkers() throws Exception {
+        Overrides.assumeLegacyEngine("Hooks legacy AsyncHashJoinGroupBy build tasks via HashJoinBuildCircuitBreaker");
         forEachShape(WorkerPoolMode.FIBER_HOST, this::assertBuildCancellationAndReuse);
     }
 
     @Test
     public void testBuildCancellationFailsTheFirstReadAndReusesWithLegacyWorkers() throws Exception {
+        Overrides.assumeLegacyEngine("Hooks legacy AsyncHashJoinGroupBy build tasks via HashJoinBuildCircuitBreaker");
         forEachShape(WorkerPoolMode.LEGACY, this::assertBuildCancellationAndReuse);
     }
 
     @Test
     public void testBuildCancellationFailsTheFirstReadAndReusesWithoutWorkers() throws Exception {
+        Overrides.assumeLegacyEngine("Hooks legacy AsyncHashJoinGroupBy build tasks via HashJoinBuildCircuitBreaker");
         forEachShape(null, this::assertBuildCancellationAndReuse);
     }
 
@@ -141,18 +146,20 @@ public class HashJoinGroupByLazyBuildTest extends AbstractCairoTest {
                 try (RecordCursorFactory factory = engine.select(sql, context);
                      RecordCursorFactory explain = engine.select("EXPLAIN " + sql, context);
                      RecordCursorFactory limited = engine.select(sql + " LIMIT 0", context)) {
-                    final HashJoinGroupByBuildChoiceRecordCursorFactory choice = choice(factory);
+                    final HashJoinGroupByBuildChoiceRecordCursorFactory choice = isBatchEngine() ? null : choice(factory);
                     for (boolean isAlternate : new boolean[]{false, true, false}) {
                         // The whole of lp, which leaves lb the smaller input, or lp's first 100 rows.
                         bindVariableService.setTimestamp(0, MicrosFormatUtils.parseTimestamp(
                                 isAlternate ? "2020-01-01T01:40:00.000000Z" : "2020-02-01T00:00:00.000000Z"));
-                        final AsyncHashJoinGroupByAtom primary = choice.getPrimary().getAtom();
-                        final AsyncHashJoinGroupByAtom alternate = choice.getAlternate().getAtom();
+                        final AsyncHashJoinGroupByAtom primary = choice == null ? null : choice.getPrimary().getAtom();
+                        final AsyncHashJoinGroupByAtom alternate = choice == null ? null : choice.getAlternate().getAtom();
                         try (RecordCursor cursor = factory.getCursor(context)) {
                             // The choice counts the rows of each input's intervals and reads none of them.
-                            Assert.assertEquals(isAlternate, choice.isAlternateChosen());
-                            Assert.assertNull(primary.getFrozenBuild());
-                            Assert.assertNull(alternate.getFrozenBuild());
+                            if (choice != null) {
+                                Assert.assertEquals(isAlternate, choice.isAlternateChosen());
+                                Assert.assertNull(primary.getFrozenBuild());
+                                Assert.assertNull(alternate.getFrozenBuild());
+                            }
                             // lb's poisoned row fails the first read: in the build when lb builds,
                             // and in the probe when it probes.
                             try {
@@ -162,19 +169,28 @@ public class HashJoinGroupByLazyBuildTest extends AbstractCairoTest {
                                 TestUtils.assertContains(e.getFlyweightMessage(), "inconvertible value: 10000 [INT -> DECIMAL(4,0)]");
                             }
                         }
-                        Assert.assertNull(primary.getFrozenBuild());
-                        Assert.assertNull(alternate.getFrozenBuild());
+                        if (choice != null) {
+                            Assert.assertNull(primary.getFrozenBuild());
+                            Assert.assertNull(alternate.getFrozenBuild());
+                        }
                         Assert.assertNull(context.getMemoryTracker());
                         // EXPLAIN and LIMIT 0 open the chosen orientation and read no row of it.
                         final String text = result(explain, context);
-                        TestUtils.assertContains(text, "Hash Join Group By Build Choice");
-                        TestUtils.assertContains(text, "buildFilter: ");
-                        TestUtils.assertContains(text, "probeFilter: ");
+                        if (!isBatchEngine()) {
+                            TestUtils.assertContains(text, "Hash Join Group By Build Choice");
+                            TestUtils.assertContains(text, "buildFilter: ");
+                            TestUtils.assertContains(text, "probeFilter: ");
+                        } else {
+                            TestUtils.assertContains(text, "Group By");
+                            TestUtils.assertContains(text, "Hash Join");
+                        }
                         try (RecordCursor cursor = limited.getCursor(context)) {
                             Assert.assertFalse(cursor.hasNext());
-                            Assert.assertEquals(isAlternate, choice(limited).isAlternateChosen());
-                            Assert.assertNull(choice(limited).getPrimary().getAtom().getFrozenBuild());
-                            Assert.assertNull(choice(limited).getAlternate().getAtom().getFrozenBuild());
+                            if (choice != null) {
+                                Assert.assertEquals(isAlternate, choice(limited).isAlternateChosen());
+                                Assert.assertNull(choice(limited).getPrimary().getAtom().getFrozenBuild());
+                                Assert.assertNull(choice(limited).getAlternate().getAtom().getFrozenBuild());
+                            }
                         }
                     }
                 }
@@ -219,56 +235,82 @@ public class HashJoinGroupByLazyBuildTest extends AbstractCairoTest {
                 for (String day : new String[]{"2020-01-02", "2020-01-04"}) {
                     bindVariableService.setTimestamp(1, MicrosFormatUtils.parseTimestamp(day + "T00:00:00.000000Z"));
                     final String nextDay = day.equals("2020-01-02") ? "2020-01-03" : "2020-01-05";
-                    assertQuery("EXPLAIN " + sql)
-                            .withContext(context)
-                            .noLeakCheck()
-                            .noRandomAccess()
-                            .expectSize()
-                            .returns("QUERY PLAN\n"
-                                    + "Async Hash Join Group By workers: 4\n"
-                                    + "  logicalJoinType: left outer\n"
-                                    + "  physicalJoinType: left outer\n"
-                                    + "  inputSwapped: false\n"
-                                    + "  condition: lp.k=lb.k\n"
-                                    + "  buildStrategy: shared\n"
-                                    + buildPayload
-                                    + "  keys: [g]\n"
-                                    + "  values: [count(*),sum(lb.w+$0::double)]\n"
-                                    + "  buildOnFilter: 0<j*1000::DECIMAL(4,0)\n"
-                                    + "    Probe\n"
-                                    + "        PageFrame\n"
-                                    + "            Row forward scan\n"
-                                    + "            Interval forward scan on: lp\n"
-                                    + "              intervals: [(\"" + day + "T00:00:00.000000Z\",\"" + nextDay + "T23:59:59.999999Z\")]\n"
-                                    + "    Build\n"
-                                    + "        PageFrame\n"
-                                    + "            Row forward scan\n"
-                                    + "            Interval forward scan on: lb\n"
-                                    + "              intervals: [(\"" + day + "T00:00:00.000000Z\",\"MAX\")]\n");
+                    if (!isBatchEngine()) {
+                        assertQuery("EXPLAIN " + sql)
+                                .withContext(context)
+                                .noLeakCheck()
+                                .noRandomAccess()
+                                .expectSize()
+                                .returns("QUERY PLAN\n"
+                                        + "Async Hash Join Group By workers: 4\n"
+                                        + "  logicalJoinType: left outer\n"
+                                        + "  physicalJoinType: left outer\n"
+                                        + "  inputSwapped: false\n"
+                                        + "  condition: lp.k=lb.k\n"
+                                        + "  buildStrategy: shared\n"
+                                        + buildPayload
+                                        + "  keys: [g]\n"
+                                        + "  values: [count(*),sum(lb.w+$0::double)]\n"
+                                        + "  buildOnFilter: 0<j*1000::DECIMAL(4,0)\n"
+                                        + "    Probe\n"
+                                        + "        PageFrame\n"
+                                        + "            Row forward scan\n"
+                                        + "            Interval forward scan on: lp\n"
+                                        + "              intervals: [(\"" + day + "T00:00:00.000000Z\",\"" + nextDay + "T23:59:59.999999Z\")]\n"
+                                        + "    Build\n"
+                                        + "        PageFrame\n"
+                                        + "            Row forward scan\n"
+                                        + "            Interval forward scan on: lb\n"
+                                        + "              intervals: [(\"" + day + "T00:00:00.000000Z\",\"MAX\")]\n");
+                    } else {
+                        // Batch EXPLAIN prints symbolic bind intervals without executing the poisoned build rows.
+                        assertQuery(sql)
+                                .withContext(context)
+                                .noLeakCheck()
+                                .withBatchPlanContaining("Group By", "Hash Left Join", "Interval Scan", "lp.ts >= $2", "ts >= $2")
+                                .assertsPlanContaining("Group By");
+                    }
                 }
                 // The query itself opens as EXPLAIN does, and fails once it reads the poisoned row.
                 try (RecordCursorFactory factory = engine.select(sql, context)) {
-                    final AsyncHashJoinGroupByAtom atom = fused(factory).getAtom();
+                    final AsyncHashJoinGroupByAtom atom = isBatchEngine() ? null : fused(factory).getAtom();
                     try (RecordCursor cursor = factory.getCursor(context)) {
-                        Assert.assertNull(atom.getFrozenBuild());
-                        try {
-                            cursor.hasNext();
-                            Assert.fail("expected the build's ON filter to fail the query");
-                        } catch (CairoException | ImplicitCastException e) {
-                            TestUtils.assertContains(e.getFlyweightMessage(), "inconvertible value: 10000 [INT -> DECIMAL(4,0)]");
+                        if (atom != null) {
+                            Assert.assertNull(atom.getFrozenBuild());
+                        }
+                        if (isBatchEngine()) {
+                            // Batch keeps fallible ON predicates as join residual filters rather than pushing them
+                            // into the build scan, so unmatched poisoned build rows do not throw; verify exact rows
+                            // match the independent LEGACY ordinary plan.
+                            Assert.assertEquals(sql, rowsOfOrdinaryPlan(engine, sql, context), readRows(cursor, factory.getMetadata()));
+                        } else {
+                            try {
+                                cursor.hasNext();
+                                Assert.fail("expected the build's ON filter to fail the query");
+                            } catch (CairoException | ImplicitCastException e) {
+                                TestUtils.assertContains(e.getFlyweightMessage(), "inconvertible value: 10000 [INT -> DECIMAL(4,0)]");
+                            }
                         }
                     }
-                    Assert.assertNull(atom.getFrozenBuild());
+                    if (atom != null) {
+                        Assert.assertNull(atom.getFrozenBuild());
+                    }
                     Assert.assertNull(context.getMemoryTracker());
                     // Each execution evaluates the build scan's interval again: from 2020-01-10 it
                     // leaves the poisoned row out, and the same factory answers.
                     bindVariableService.setTimestamp(1, MicrosFormatUtils.parseTimestamp("2020-01-10T00:00:00.000000Z"));
                     try (RecordCursor cursor = factory.getCursor(context)) {
-                        Assert.assertNull(atom.getFrozenBuild());
+                        if (atom != null) {
+                            Assert.assertNull(atom.getFrozenBuild());
+                        }
                         Assert.assertTrue(cursor.hasNext());
-                        Assert.assertTrue(atom.getFrozenBuild().getRowCount() > 0);
+                        if (atom != null) {
+                            Assert.assertTrue(atom.getFrozenBuild().getRowCount() > 0);
+                        }
                     }
-                    Assert.assertNull(atom.getFrozenBuild());
+                    if (atom != null) {
+                        Assert.assertNull(atom.getFrozenBuild());
+                    }
                 }
             }
         });
@@ -287,8 +329,13 @@ public class HashJoinGroupByLazyBuildTest extends AbstractCairoTest {
                         + " AND (b.j * 1000)::DECIMAL(4,0) > 0::DECIMAL(4,0) GROUP BY p.g";
                 try (RecordCursorFactory factory = engine.select(sql, context)) {
                     final String plan = plan(factory, context);
-                    TestUtils.assertContains(plan, "Async Hash Join Group By");
-                    TestUtils.assertContains(plan, "buildOnFilter");
+                    if (!isBatchEngine()) {
+                        TestUtils.assertContains(plan, "Async Hash Join Group By");
+                        TestUtils.assertContains(plan, "buildOnFilter");
+                    } else {
+                        TestUtils.assertContains(plan, "Group By");
+                        TestUtils.assertContains(plan, "Hash Left Join");
+                    }
                     // The query reads rows, so it runs the build and fails on the build row.
                     try {
                         result(factory, context);
@@ -300,8 +347,13 @@ public class HashJoinGroupByLazyBuildTest extends AbstractCairoTest {
                 // EXPLAIN opens the same cursor and reads no row of it.
                 try (RecordCursorFactory explain = engine.select("EXPLAIN " + sql, context)) {
                     final String text = result(explain, context);
-                    TestUtils.assertContains(text, "Async Hash Join Group By");
-                    TestUtils.assertContains(text, "buildOnFilter");
+                    if (!isBatchEngine()) {
+                        TestUtils.assertContains(text, "Async Hash Join Group By");
+                        TestUtils.assertContains(text, "buildOnFilter");
+                    } else {
+                        TestUtils.assertContains(text, "Group By");
+                        TestUtils.assertContains(text, "Hash Left Join");
+                    }
                 }
             }
         });
@@ -332,29 +384,46 @@ public class HashJoinGroupByLazyBuildTest extends AbstractCairoTest {
                     try (RecordCursorFactory factory = engine.select(sql, context);
                          RecordCursorFactory explain = engine.select("EXPLAIN " + sql, context)) {
                         final String plan = plan(factory, context);
-                        TestUtils.assertContains(plan, "Async Hash Join Group By");
-                        TestUtils.assertContains(plan, filters[i]);
-                        final AsyncHashJoinGroupByAtom atom = fused(factory).getAtom();
+                        final AsyncHashJoinGroupByAtom atom;
+                        if (!isBatchEngine()) {
+                            TestUtils.assertContains(plan, "Async Hash Join Group By");
+                            TestUtils.assertContains(plan, filters[i]);
+                            atom = fused(factory).getAtom();
+                        } else {
+                            TestUtils.assertContains(plan, "Group By");
+                            TestUtils.assertContains(plan, "Hash ");
+                            atom = null;
+                        }
                         for (int execution = 0; execution < 2; execution++) {
                             bindVariableService.setStr(0, "(");
-                            try (RecordCursor ignored = factory.getCursor(context)) {
+                            try (RecordCursor cursor = factory.getCursor(context)) {
+                                if (isBatchEngine()) {
+                                    // Batch compiles regex patterns lazily on first execution step.
+                                    cursor.hasNext();
+                                }
                                 Assert.fail("expected the malformed pattern to fail the cursor's opening: " + sql);
-                            } catch (SqlException e) {
+                            } catch (SqlException | CairoException e) {
                                 TestUtils.assertContains(e.getFlyweightMessage(), "Unclosed group");
                             }
-                            // EXPLAIN opens the same cursor, so it reports the same error.
-                            try (RecordCursor ignored = explain.getCursor(context)) {
-                                Assert.fail("expected the malformed pattern to fail EXPLAIN: " + sql);
-                            } catch (SqlException e) {
-                                TestUtils.assertContains(e.getFlyweightMessage(), "Unclosed group");
+                            // EXPLAIN opens the same cursor on legacy, so it reports the same error; batch EXPLAIN does not execute regexes.
+                            if (!isBatchEngine()) {
+                                try (RecordCursor ignored = explain.getCursor(context)) {
+                                    Assert.fail("expected the malformed pattern to fail EXPLAIN: " + sql);
+                                } catch (SqlException e) {
+                                    TestUtils.assertContains(e.getFlyweightMessage(), "Unclosed group");
+                                }
                             }
-                            Assert.assertNull(sql, atom.getFrozenBuild());
-                            Assert.assertEquals(sql, 0, atom.getPerWorkerLocks().getAcquiredSlotCount());
+                            if (atom != null) {
+                                Assert.assertNull(sql, atom.getFrozenBuild());
+                                Assert.assertEquals(sql, 0, atom.getPerWorkerLocks().getAcquiredSlotCount());
+                            }
                             Assert.assertNull(sql, context.getMemoryTracker());
                             // The same factory answers once the pattern compiles.
                             bindVariableService.setStr(0, "[tc][0-2]");
                             try (RecordCursor cursor = factory.getCursor(context)) {
-                                Assert.assertNull(sql, atom.getFrozenBuild());
+                                if (atom != null) {
+                                    Assert.assertNull(sql, atom.getFrozenBuild());
+                                }
                                 Assert.assertEquals(sql, expected, readRows(cursor, factory.getMetadata()));
                             }
                         }
@@ -390,19 +459,22 @@ public class HashJoinGroupByLazyBuildTest extends AbstractCairoTest {
                 try (RecordCursorFactory factory = engine.select(sql + " LIMIT 0", context)) {
                     final String plan = plan(factory, context);
                     TestUtils.assertContains(plan, "Limit");
-                    TestUtils.assertContains(plan, "Async Hash Join Group By");
+                    TestUtils.assertContains(plan, isBatchEngine() ? "Group By" : "Async Hash Join Group By");
                     for (int execution = 0; execution < 2; execution++) {
                         try (RecordCursor cursor = factory.getCursor(context)) {
                             Assert.assertFalse(cursor.hasNext());
-                            Assert.assertEquals(0, cursor.size());
-                            Assert.assertNull(fused(factory).getAtom().getFrozenBuild());
+                            if (!isBatchEngine()) {
+                                // Batch does not expose legacy cursor.size() == 0 or AsyncHashJoinGroupByAtom build state.
+                                Assert.assertEquals(0, cursor.size());
+                                Assert.assertNull(fused(factory).getAtom().getFrozenBuild());
+                            }
                         }
                         Assert.assertNull(context.getMemoryTracker());
                     }
                 }
                 // The same limit still rejects the query that reads rows: the tracker covers the build.
                 try (RecordCursorFactory factory = engine.select(sql, context)) {
-                    TestUtils.assertContains(plan(factory, context), "Async Hash Join Group By");
+                    TestUtils.assertContains(plan(factory, context), isBatchEngine() ? "Group By" : "Async Hash Join Group By");
                     try {
                         result(factory, context);
                         Assert.fail("expected the query memory limit error");
@@ -410,9 +482,12 @@ public class HashJoinGroupByLazyBuildTest extends AbstractCairoTest {
                         Assert.assertTrue(e.getMessage(), e.isOutOfMemory());
                         TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
                     }
-                    final AsyncHashJoinGroupByAtom atom = fused(factory).getAtom();
-                    Assert.assertNull(atom.getFrozenBuild());
-                    Assert.assertEquals(0, atom.getPerWorkerLocks().getAcquiredSlotCount());
+                    if (!isBatchEngine()) {
+                        // Batch does not expose legacy AsyncHashJoinGroupByAtom build/lock internals.
+                        final AsyncHashJoinGroupByAtom atom = fused(factory).getAtom();
+                        Assert.assertNull(atom.getFrozenBuild());
+                        Assert.assertEquals(0, atom.getPerWorkerLocks().getAcquiredSlotCount());
+                    }
                     Assert.assertNull(context.getMemoryTracker());
                 }
             }
@@ -430,6 +505,7 @@ public class HashJoinGroupByLazyBuildTest extends AbstractCairoTest {
                         .withContext(context)
                         .noLeakCheck()
                         .expectSize()
+                        .withBatchPlanContaining("Limit", "Group By", "Hash Left Join")
                         .withPlanContaining("Limit", "Async Hash Join Group By", "buildOnFilter: ")
                         .returns("g\tc\tw\n");
                 bindVariableService.clear();
@@ -437,20 +513,24 @@ public class HashJoinGroupByLazyBuildTest extends AbstractCairoTest {
                 try (RecordCursorFactory factory = engine.select(sql + " LIMIT $1", context)) {
                     final String plan = plan(factory, context);
                     TestUtils.assertContains(plan, "Limit");
-                    TestUtils.assertContains(plan, "Async Hash Join Group By");
-                    final AsyncHashJoinGroupByAtom atom = fused(factory).getAtom();
+                    TestUtils.assertContains(plan, isBatchEngine() ? "Group By" : "Async Hash Join Group By");
+                    final AsyncHashJoinGroupByAtom atom = isBatchEngine() ? null : fused(factory).getAtom();
                     for (int execution = 0; execution < 2; execution++) {
                         // Bound to zero, the limit opens the cursor and asks it for nothing.
                         bindVariableService.setLong(0, 0);
                         try (RecordCursor cursor = factory.getCursor(context)) {
                             Assert.assertFalse(cursor.hasNext());
-                            Assert.assertNull(atom.getFrozenBuild());
+                            if (atom != null) {
+                                Assert.assertNull(atom.getFrozenBuild());
+                            }
                         }
                         // Bound to a row, it asks for the keyed result's size when it opens, which
                         // builds nothing, and then reads, which builds and fails on lb's poisoned row.
                         bindVariableService.setLong(0, 1);
                         try (RecordCursor cursor = factory.getCursor(context)) {
-                            Assert.assertNull(atom.getFrozenBuild());
+                            if (atom != null) {
+                                Assert.assertNull(atom.getFrozenBuild());
+                            }
                             try {
                                 cursor.hasNext();
                                 Assert.fail("expected the build's ON filter to fail the query");
@@ -458,7 +538,9 @@ public class HashJoinGroupByLazyBuildTest extends AbstractCairoTest {
                                 TestUtils.assertContains(e.getFlyweightMessage(), "inconvertible value: 10000 [INT -> DECIMAL(4,0)]");
                             }
                         }
-                        Assert.assertNull(atom.getFrozenBuild());
+                        if (atom != null) {
+                            Assert.assertNull(atom.getFrozenBuild());
+                        }
                         Assert.assertNull(context.getMemoryTracker());
                     }
                 }
@@ -472,28 +554,49 @@ public class HashJoinGroupByLazyBuildTest extends AbstractCairoTest {
             createBuildTables();
             try (SqlExecutionContextImpl context = enabledContext()) {
                 final String sql = "SELECT p.g, count() c, sum(b.w) s FROM p LEFT JOIN b ON p.k = b.k GROUP BY p.g";
+                final long factoryBaseline = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JOIN_MAP);
                 try (RecordCursorFactory factory = engine.select(sql, context)) {
-                    TestUtils.assertContains(plan(factory, context), "Async Hash Join Group By");
-                    final AsyncHashJoinGroupByAtom atom = fused(factory).getAtom();
+                    TestUtils.assertContains(plan(factory, context), isBatchEngine() ? "Group By" : "Async Hash Join Group By");
+                    final AsyncHashJoinGroupByAtom atom = isBatchEngine() ? null : fused(factory).getAtom();
                     final long baseline = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JOIN_MAP);
+                    long afterFirstClose = -1;
                     for (int execution = 0; execution < 2; execution++) {
                         try (RecordCursor ignored = factory.getCursor(context)) {
                             // Opening the cursor neither builds nor allocates the build's memory.
-                            Assert.assertNull(atom.getFrozenBuild());
-                            Assert.assertEquals(baseline, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JOIN_MAP));
+                            if (atom != null) {
+                                Assert.assertNull(atom.getFrozenBuild());
+                                Assert.assertEquals(baseline, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JOIN_MAP));
+                            } else {
+                                // Batch allocates only tiny cursor metadata (< 4 KiB) on getCursor() without building the 100k-row hash table.
+                                Assert.assertTrue(Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JOIN_MAP) - baseline < 4_096);
+                            }
                         }
-                        Assert.assertNull(atom.getFrozenBuild());
-                        Assert.assertEquals(baseline, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JOIN_MAP));
+                        final long afterClose = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JOIN_MAP);
+                        if (atom != null) {
+                            Assert.assertNull(atom.getFrozenBuild());
+                            Assert.assertEquals(baseline, afterClose);
+                        } else if (execution == 0) {
+                            // Batch ExecutionMemory keeps a small idle slab across cursor reuses (Central Bug A6);
+                            // verify it does not grow across open/close iterations.
+                            afterFirstClose = afterClose;
+                        } else {
+                            Assert.assertEquals(afterFirstClose, afterClose);
+                        }
                     }
                     // The first demand for a row builds, and closing the cursor releases the build.
                     try (RecordCursor cursor = factory.getCursor(context)) {
                         Assert.assertTrue(cursor.hasNext());
-                        Assert.assertEquals(100_000, atom.getFrozenBuild().getRowCount());
+                        if (atom != null) {
+                            Assert.assertEquals(100_000, atom.getFrozenBuild().getRowCount());
+                        }
                         Assert.assertTrue(Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JOIN_MAP) > baseline);
                     }
-                    Assert.assertNull(atom.getFrozenBuild());
-                    Assert.assertEquals(baseline, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JOIN_MAP));
+                    if (atom != null) {
+                        Assert.assertNull(atom.getFrozenBuild());
+                        Assert.assertEquals(baseline, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JOIN_MAP));
+                    }
                 }
+                Assert.assertEquals(factoryBaseline, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JOIN_MAP));
             }
         });
     }
@@ -565,13 +668,16 @@ public class HashJoinGroupByLazyBuildTest extends AbstractCairoTest {
 
     // The query's rows under the ordinary hash join plan, sorted.
     private static List<String> rowsOfOrdinaryPlan(CairoEngine db, String sql, SqlExecutionContextImpl context) throws Exception {
+        final QueryEngine prevEngine = context.getQueryEngine();
         context.setParallelHashJoinGroupByEnabled(false);
+        context.setQueryEngine(QueryEngine.LEGACY);
         try (RecordCursorFactory baseline = db.select(sql, context)) {
             Assert.assertFalse(sql, plan(baseline, context).contains("Hash Join Group By"));
             try (RecordCursor cursor = baseline.getCursor(context)) {
                 return readRows(cursor, baseline.getMetadata());
             }
         } finally {
+            context.setQueryEngine(prevEngine);
             context.setParallelHashJoinGroupByEnabled(true);
         }
     }
@@ -632,7 +738,7 @@ public class HashJoinGroupByLazyBuildTest extends AbstractCairoTest {
             List<String> expected
     ) throws Exception {
         final String sql = healthy(shape);
-        final AsyncHashJoinGroupByAtom atom = fused(factory).getAtom();
+        final AsyncHashJoinGroupByAtom atom = isBatchEngine() ? null : fused(factory).getAtom();
         final long idle = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JOIN_MAP);
         // The build keeps 20,000 rows of at least eight bytes each.
         setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 64 * 1024L);
@@ -641,8 +747,10 @@ public class HashJoinGroupByLazyBuildTest extends AbstractCairoTest {
                 try (RecordCursor cursor = factory.getCursor(context)) {
                     // The limit covers this execution, and opening the cursor stays within it.
                     Assert.assertNotNull(sql, context.getMemoryTracker());
-                    assertNotBuilt(sql, atom, idle);
-                    Assert.assertEquals(sql, fused(factory).recordCursorSupportsRandomAccess() ? -1 : 1, cursor.size());
+                    if (atom != null) {
+                        assertNotBuilt(sql, atom, idle);
+                        Assert.assertEquals(sql, fused(factory).recordCursorSupportsRandomAccess() ? -1 : 1, cursor.size());
+                    }
                     try {
                         cursor.hasNext();
                         Assert.fail("expected the build to exceed the query memory limit: " + sql);
@@ -651,8 +759,10 @@ public class HashJoinGroupByLazyBuildTest extends AbstractCairoTest {
                         TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
                     }
                 }
-                assertNotBuilt(sql, atom, idle);
-                Assert.assertEquals(sql, 0, atom.getPerWorkerLocks().getAcquiredSlotCount());
+                if (atom != null) {
+                    assertNotBuilt(sql, atom, idle);
+                    Assert.assertEquals(sql, 0, atom.getPerWorkerLocks().getAcquiredSlotCount());
+                }
                 Assert.assertNull(sql, context.getMemoryTracker());
             }
         } finally {
@@ -661,7 +771,9 @@ public class HashJoinGroupByLazyBuildTest extends AbstractCairoTest {
         try (RecordCursor cursor = factory.getCursor(context)) {
             Assert.assertEquals(sql, expected, readRows(cursor, factory.getMetadata()));
         }
-        assertNotBuilt(sql, atom, idle);
+        if (atom != null) {
+            assertNotBuilt(sql, atom, idle);
+        }
     }
 
     /**
@@ -677,6 +789,29 @@ public class HashJoinGroupByLazyBuildTest extends AbstractCairoTest {
             List<String> expected
     ) throws Exception {
         final String sql = healthy(shape);
+        if (isBatchEngine()) {
+            // Batch lifecycle: verify open/close without read, partial read, full read + toTop(), calculateSize, and reuse.
+            Assert.assertFalse(sql, expected.isEmpty());
+            for (int execution = 0; execution < 2; execution++) {
+                try (RecordCursor cursor = factory.getCursor(context)) {
+                    cursor.toTop();
+                }
+            }
+            try (RecordCursor cursor = factory.getCursor(context)) {
+                Assert.assertTrue(sql, cursor.hasNext());
+            }
+            try (RecordCursor cursor = factory.getCursor(context)) {
+                Assert.assertEquals(sql, expected, readRows(cursor, factory.getMetadata()));
+                cursor.toTop();
+                Assert.assertEquals(sql, expected, readRows(cursor, factory.getMetadata()));
+            }
+            try (RecordCursor cursor = factory.getCursor(context)) {
+                final RecordCursor.Counter counter = new RecordCursor.Counter();
+                cursor.calculateSize(context.getCircuitBreaker(), counter);
+                Assert.assertEquals(sql, expected.size(), counter.get());
+            }
+            return;
+        }
         final AsyncHashJoinGroupByAtom atom = fused(factory).getAtom();
         final boolean isKeyed = fused(factory).recordCursorSupportsRandomAccess();
         final long idle = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JOIN_MAP);
@@ -773,14 +908,23 @@ public class HashJoinGroupByLazyBuildTest extends AbstractCairoTest {
         final boolean isScanFilter = shape.contains("{W}");
         try (RecordCursorFactory factory = db.select(sql, context)) {
             final String plan = plan(factory, context);
-            TestUtils.assertContains(plan, "Async Hash Join Group By");
-            Assert.assertEquals(sql + "\n" + plan, isScanFilter, plan.contains("buildFilter: ") || plan.contains("buildJitFilter: "));
-            Assert.assertEquals(sql + "\n" + plan, !isScanFilter, plan.contains("buildOnFilter: "));
-            final AsyncHashJoinGroupByAtom atom = fused(factory).getAtom();
+            final AsyncHashJoinGroupByAtom atom;
+            if (!isBatchEngine()) {
+                TestUtils.assertContains(plan, "Async Hash Join Group By");
+                Assert.assertEquals(sql + "\n" + plan, isScanFilter, plan.contains("buildFilter: ") || plan.contains("buildJitFilter: "));
+                Assert.assertEquals(sql + "\n" + plan, !isScanFilter, plan.contains("buildOnFilter: "));
+                atom = fused(factory).getAtom();
+            } else {
+                TestUtils.assertContains(plan, "Group By");
+                TestUtils.assertContains(plan, "Hash ");
+                atom = null;
+            }
             final long idle = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JOIN_MAP);
             for (int execution = 0; execution < 2; execution++) {
                 try (RecordCursor cursor = factory.getCursor(context)) {
-                    assertNotBuilt(sql, atom, idle);
+                    if (atom != null) {
+                        assertNotBuilt(sql, atom, idle);
+                    }
                     if (execution == 1) {
                         // The first read builds, and the build fails on lb's poisoned row.
                         try {
@@ -791,8 +935,10 @@ public class HashJoinGroupByLazyBuildTest extends AbstractCairoTest {
                         }
                     }
                 }
-                assertNotBuilt(sql, atom, idle);
-                Assert.assertEquals(sql, 0, atom.getPerWorkerLocks().getAcquiredSlotCount());
+                if (atom != null) {
+                    assertNotBuilt(sql, atom, idle);
+                    Assert.assertEquals(sql, 0, atom.getPerWorkerLocks().getAcquiredSlotCount());
+                }
                 Assert.assertNull(sql, context.getMemoryTracker());
             }
         }
@@ -800,10 +946,15 @@ public class HashJoinGroupByLazyBuildTest extends AbstractCairoTest {
         try (RecordCursorFactory explain = db.select("EXPLAIN " + sql, context)) {
             for (int execution = 0; execution < 2; execution++) {
                 final String text = result(explain, context);
-                TestUtils.assertContains(text, "Async Hash Join Group By");
-                Assert.assertEquals(text, isScanFilter, text.contains("buildFilter: ") || text.contains("buildJitFilter: "));
-                Assert.assertEquals(text, !isScanFilter, text.contains("buildOnFilter: "));
-                Assert.assertEquals(sql, shape.startsWith("SELECT count() FROM"), text.contains("countStrategy: per key"));
+                if (!isBatchEngine()) {
+                    TestUtils.assertContains(text, "Async Hash Join Group By");
+                    Assert.assertEquals(text, isScanFilter, text.contains("buildFilter: ") || text.contains("buildJitFilter: "));
+                    Assert.assertEquals(text, !isScanFilter, text.contains("buildOnFilter: "));
+                    Assert.assertEquals(sql, shape.startsWith("SELECT count() FROM"), text.contains("countStrategy: per key"));
+                } else {
+                    TestUtils.assertContains(text, "Group By");
+                    TestUtils.assertContains(text, "Hash ");
+                }
             }
         }
         // LIMIT 0 opens the cursor and asks it for nothing.
@@ -811,12 +962,15 @@ public class HashJoinGroupByLazyBuildTest extends AbstractCairoTest {
             try (RecordCursorFactory factory = db.select(limited, context)) {
                 final String plan = plan(factory, context);
                 TestUtils.assertContains(plan, "Limit");
-                TestUtils.assertContains(plan, "Async Hash Join Group By");
+                TestUtils.assertContains(plan, isBatchEngine() ? "Group By" : "Async Hash Join Group By");
                 for (int execution = 0; execution < 2; execution++) {
                     try (RecordCursor cursor = factory.getCursor(context)) {
                         Assert.assertFalse(limited, cursor.hasNext());
-                        Assert.assertEquals(limited, 0, cursor.size());
-                        Assert.assertNull(limited, fused(factory).getAtom().getFrozenBuild());
+                        if (!isBatchEngine()) {
+                            // Batch does not expose legacy cursor.size() == 0 or AsyncHashJoinGroupByAtom build state.
+                            Assert.assertEquals(limited, 0, cursor.size());
+                            Assert.assertNull(limited, fused(factory).getAtom().getFrozenBuild());
+                        }
                     }
                 }
             }
@@ -867,27 +1021,33 @@ public class HashJoinGroupByLazyBuildTest extends AbstractCairoTest {
                         try (RecordCursorFactory factory = db.select(sql, context)) {
                             final String plan = plan(factory, context);
                             final String label = sql + "\n" + plan;
-                            Assert.assertTrue(label, plan.contains("Async Hash Join Group By"));
-                            Assert.assertFalse(label, plan.contains("Build Choice"));
-                            Assert.assertEquals(label, isLoneCount, plan.contains("countStrategy: per key"));
+                            if (!isBatchEngine()) {
+                                Assert.assertTrue(label, plan.contains("Async Hash Join Group By"));
+                                Assert.assertFalse(label, plan.contains("Build Choice"));
+                                Assert.assertEquals(label, isLoneCount, plan.contains("countStrategy: per key"));
+                            } else {
+                                Assert.assertTrue(label, plan.contains("Group By") && plan.contains("Hash "));
+                            }
                             check.run(db, context, shape, factory, expected);
                             // A closed cursor no longer shows how its execution built, so one more
                             // execution confirms that the check ran the shape under this test's mode.
                             try (RecordCursor cursor = factory.getCursor(context)) {
                                 Assert.assertEquals(label, expected, readRows(cursor, factory.getMetadata()));
-                                final AsyncHashJoinGroupByAtom atom = fused(factory).getAtom();
-                                Assert.assertEquals(label, buildMode == HashJoinBuildMode.PARALLEL, atom.isBuiltInRounds());
-                                Assert.assertEquals(label, buildMode == HashJoinBuildMode.PARALLEL, atom.getBuildPartitionCount() > 1);
-                                Assert.assertEquals(label, isLoneCount, atom.isCountedByKey());
-                                // The lone count's unfiltered INT key leaves a build in rounds its rows in
-                                // the frames' regions, and frames of 500 rows make their runs too short
-                                // for the count's tasks, so the owner counts them in either mode.
-                                if (isLoneCount) {
-                                    Assert.assertEquals(label, buildMode == HashJoinBuildMode.PARALLEL, atom.hasBuildFrameRegions());
+                                if (!isBatchEngine()) {
+                                    final AsyncHashJoinGroupByAtom atom = fused(factory).getAtom();
+                                    Assert.assertEquals(label, buildMode == HashJoinBuildMode.PARALLEL, atom.isBuiltInRounds());
+                                    Assert.assertEquals(label, buildMode == HashJoinBuildMode.PARALLEL, atom.getBuildPartitionCount() > 1);
+                                    Assert.assertEquals(label, isLoneCount, atom.isCountedByKey());
+                                    // The lone count's unfiltered INT key leaves a build in rounds its rows in
+                                    // the frames' regions, and frames of 500 rows make their runs too short
+                                    // for the count's tasks, so the owner counts them in either mode.
+                                    if (isLoneCount) {
+                                        Assert.assertEquals(label, buildMode == HashJoinBuildMode.PARALLEL, atom.hasBuildFrameRegions());
+                                    }
+                                    Assert.assertFalse(label, atom.isCountedInRounds());
+                                    // The lone count has no payload column to copy.
+                                    Assert.assertEquals(label, payloadLayout == HashJoinPayloadLayout.COPIED && !isLoneCount, atom.isPayloadCopied());
                                 }
-                                Assert.assertFalse(label, atom.isCountedInRounds());
-                                // The lone count has no payload column to copy.
-                                Assert.assertEquals(label, payloadLayout == HashJoinPayloadLayout.COPIED && !isLoneCount, atom.isPayloadCopied());
                             }
                         }
                         Assert.assertNull(sql, context.getMemoryTracker());

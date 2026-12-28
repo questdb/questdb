@@ -65,6 +65,7 @@ public class SpliceJoinMapGrowthTest extends AbstractCairoTest {
                         .noRandomAccess()
                         .sizeMayVary()
                         .withPlanContaining("Splice Join")
+                        .withBatchPlanContaining("Splice Join", "condition: a.k = b.k")
                         .returns("""
                                 aid\tbid
                                 1\tnull
@@ -102,6 +103,7 @@ public class SpliceJoinMapGrowthTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .sizeMayVary()
                     .withPlanContaining("Splice Join")
+                    .withBatchPlanContaining("Splice Join", "condition:")
                     .returns(expected);
         });
     }

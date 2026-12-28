@@ -32,22 +32,24 @@
 use crate::allocator::AcVec;
 use crate::kernel::error::KernelResult;
 use crate::kernel::expr::errors::{ErrorKind, RowError};
-use crate::kernel::expr::ops::kernels::{per_lane1, splat, ALL_LANES, V};
-use crate::kernel::expr::ops::{convert_arg, Family};
+use crate::kernel::expr::ops::kernels::splat;
+use crate::kernel::expr::ops::round::constant_long;
+use crate::kernel::expr::ops::{convert_arg, set_conversion, Family};
 use crate::kernel::expr::program::{flags, Context, RawInstr};
 use crate::kernel::expr::registry::{Args, Conversion, Cx, Kernel, KernelFn, Mode, Op};
 use crate::kernel::expr::rows::keep_present;
-use crate::kernel::expr::types::{nulls, tag, SqlType};
+use crate::kernel::expr::types::{nulls, SqlType};
 use crate::kernel::expr::vector::Vector;
 use std::cmp::Ordering;
-use std::simd::cmp::SimdPartialEq;
 use std::simd::num::SimdFloat;
-use std::simd::{Select, StdFloat};
+use std::simd::StdFloat;
 
 use super::arith::{error, Message};
+use super::float::EXACT_POWER;
 use super::guarded;
-use super::operand::{lanes1, reading, rows, storing, Class, Formula, Operand, Read, Stored, NULL};
-use super::vectors::{self, all_small, small, Small};
+use super::operand::{form, in_class, storing, Class, Lanes, Operand, Stored, NULL};
+use super::strips::{compute, compute_rows};
+use super::vectors::{self, PowerOfTen, Small};
 use super::wide::{
     compare_half, div_pow10_u128, div_pow10_u64, pow10, pow10_u64, I256, MAX_DIGITS, U256,
 };
@@ -67,70 +69,62 @@ fn resolve(
     cx: &Context,
     conversions: &mut AcVec<Option<Conversion>>,
 ) -> KernelResult<Option<Op>> {
-    let (name, constant, dynamic, mode): (_, KernelFn, KernelFn, u8) = match raw.name {
-        "CEIL_DECIMAL" => (
-            "CEIL_DECIMAL",
-            to_constant::<CEILING>,
-            to_dynamic::<CEILING>,
-            CEILING,
-        ),
-        "FLOOR_DECIMAL" => (
-            "FLOOR_DECIMAL",
-            to_constant::<FLOOR>,
-            to_dynamic::<FLOOR>,
-            FLOOR,
-        ),
-        "ROUND_DECIMAL" => (
-            "ROUND_DECIMAL",
-            to_constant::<HALF_UP>,
-            to_dynamic::<HALF_UP>,
-            HALF_UP,
-        ),
-        "ROUND_DOWN_DECIMAL" => (
-            "ROUND_DOWN_DECIMAL",
-            to_constant::<DOWN>,
-            to_dynamic::<DOWN>,
-            DOWN,
-        ),
-        "ROUND_HALF_EVEN_DECIMAL" => (
-            "ROUND_HALF_EVEN_DECIMAL",
-            to_constant::<HALF_EVEN>,
-            to_dynamic::<HALF_EVEN>,
-            HALF_EVEN,
-        ),
-        "ROUND_UP_DECIMAL" => ("ROUND_UP_DECIMAL", to_constant::<UP>, to_dynamic::<UP>, UP),
+    let (constant, dynamic, mode): (KernelFn, KernelFn, u8) = match raw.name {
+        "CEIL_DECIMAL" => (to_constant::<CEILING>, to_dynamic::<CEILING>, CEILING),
+        "FLOOR_DECIMAL" => (to_constant::<FLOOR>, to_dynamic::<FLOOR>, FLOOR),
+        "ROUND_DECIMAL" => (to_constant::<HALF_UP>, to_dynamic::<HALF_UP>, HALF_UP),
+        "ROUND_DOWN_DECIMAL" => (to_constant::<DOWN>, to_dynamic::<DOWN>, DOWN),
+        "ROUND_HALF_EVEN_DECIMAL" => (to_constant::<HALF_EVEN>, to_dynamic::<HALF_EVEN>, HALF_EVEN),
+        "ROUND_UP_DECIMAL" => (to_constant::<UP>, to_dynamic::<UP>, UP),
         _ => return Ok(None),
     };
     if !raw.ty.is_decimal() || raw.args.is_empty() || raw.args.len() > 2 {
         return Ok(None);
     }
-    let from = cx.arg_type(raw, 0)?;
-    if !from.is_decimal() {
+    let value = cx.arg(raw, 0)?;
+    if !value.ty.is_decimal() {
         return Ok(None);
     }
+    let from = if removes_decimals(raw, cx)? {
+        value.ty
+    } else {
+        // the digits of the type SQL gives the value tell which roundings left
+        // of the point have no digit to keep
+        let target = value.declared;
+        let conversion =
+            (value.ty != target).then_some(Conversion { target, mode: Mode::Implicit });
+        set_conversion(0, conversion, conversions)?;
+        target
+    };
     // a value rounded away from zero past its integer digits, and one of the
     // most digits, can have more digits than any type
-    let is_away = matches!(mode, UP | CEILING | FLOOR);
+    let is_away = matches!(mode, UP | CEILING | FLOOR) && !removes_decimals(raw, cx)?;
     let can_fail = is_away || from.decimal_precision() == MAX_DIGITS;
     if raw.args.len() == 1 {
-        return Ok(Some(Op::Kernel(Kernel::new(name, constant, can_fail))));
+        return Ok(Some(Op::Kernel(Kernel::new(constant, can_fail))));
     }
     let places = cx.arg(raw, 1)?;
     let is_constant = places.flags & flags::CONSTANT != 0;
     convert_arg(raw, cx, 1, SqlType::INT, Mode::Implicit, conversions)?;
     Ok(Some(if is_constant {
         // a constant NULL leaves the value unread
-        let kernel = Kernel::new(name, constant, can_fail);
+        let kernel = Kernel::new(constant, can_fail);
         let guard = keep_present::<{ SqlType::INT.code() }>;
         Op::Guarded { kernel, first: 1, guard }
     } else {
-        guarded(Kernel::new(name, dynamic, can_fail), from)?
+        guarded(Kernel::new(dynamic, can_fail), from)?
     }))
+}
+
+/// Whether `raw`, a rounding, removes digits after the point alone: to an
+/// integer, or to a constant number of decimal places.
+pub fn removes_decimals(raw: &RawInstr, cx: &Context) -> KernelResult<bool> {
+    Ok(raw.args.len() == 1 || constant_long(cx, raw, 1)?.is_some_and(|places| places >= 0))
 }
 
 /// How a value rounds: whether its digits past the last one kept, `rest` in
 /// units where `half` compares it to half of that last digit, raise the
-/// magnitude.
+/// magnitude. No branch: either way is as likely.
 #[inline(always)]
 fn is_raised<const MODE: u8>(
     is_negative: bool,
@@ -140,11 +134,11 @@ fn is_raised<const MODE: u8>(
 ) -> bool {
     match MODE {
         HALF_UP => half.is_ge(),
-        HALF_EVEN => half.is_gt() || half.is_eq() && is_odd,
+        HALF_EVEN => half.is_gt() | (half.is_eq() & is_odd),
         DOWN => false,
         UP => !is_exact,
-        CEILING => !is_exact && !is_negative,
-        _ => !is_exact && is_negative,
+        CEILING => !is_exact & !is_negative,
+        _ => !is_exact & is_negative,
     }
 }
 
@@ -293,61 +287,32 @@ fn round<const MODE: u8, T: Round>(value: T, plan: Plan, to: SqlType) -> Result<
     }
 }
 
-/// The formula of a rounding of small decimals by `plan`, which leaves the
-/// rows of [`Plan::PastDigits`].
+/// The formula of a rounding of small decimals, which divides by `remove` and
+/// multiplies by `append`, powers of ten that are exact. A value next to
+/// [`vectors::LIMIT`] can round to a number past it.
 #[inline(always)]
-fn round_small<const MODE: u8, S: Stored>(
-    plan: Plan,
-) -> impl Fn([Small; 1]) -> (S::Lanes, u64) + Copy {
-    let (remove, append) = match plan {
-        Plan::Digits { remove, append } => (vectors::power(remove), vectors::power(append)),
-        Plan::PastDigits => (f64::NAN, f64::NAN),
-    };
+fn round_small<const MODE: u8, T: Class>(
+    remove: PowerOfTen,
+    append: f64,
+) -> impl Fn(Small) -> (Lanes<T>, u64) + Copy {
     #[inline(always)]
-    move |[a]| {
-        let quotient = a.value / splat(remove);
+    move |a| {
+        let quotient = || a.value / splat(remove.value);
         let rounded = match MODE {
-            HALF_UP => quotient.round(),
-            HALF_EVEN => quotient.round_ties_even(),
-            DOWN => quotient.trunc(),
-            UP => quotient.abs().ceil().copysign(quotient),
-            CEILING => quotient.ceil(),
-            _ => quotient.floor(),
+            HALF_UP => remove.rounded(a.value),
+            HALF_EVEN => quotient().round_ties_even(),
+            DOWN => remove.truncated(a.value),
+            UP => quotient().abs().ceil().copysign(a.value),
+            CEILING => quotient().ceil(),
+            _ => quotient().floor(),
         };
-        vectors::stored::<S>(rounded * splat(append), a.is_known, a.is_null)
-    }
-}
-
-/// A rounding of the 64-bit class to the places of every row.
-#[derive(Copy, Clone)]
-struct RoundTo<const MODE: u8> {
-    plan: Plan,
-    to: SqlType,
-}
-
-impl<const MODE: u8> Formula<1> for RoundTo<MODE> {
-    type R = i64;
-
-    #[inline(always)]
-    fn apply(self, [a]: [V<i64>; 1]) -> (V<i64>, u64) {
-        if let Some(value) = all_small(a, round_small::<MODE, i64>(self.plan)) {
-            return (value, ALL_LANES);
-        }
-        let is_null = a.simd_eq(splat(NULL));
-        // no instruction set multiplies 64-bit integers into 128 bits
-        let value = per_lane1(a, |a: i64| {
-            round::<MODE, _>(a, self.plan, self.to).unwrap_or(NULL)
-        });
-        // only a value past the digits fails, and no rounded value is NULL
-        let ok = match self.plan {
-            Plan::Digits { .. } => ALL_LANES,
-            Plan::PastDigits => (is_null | value.simd_ne(splat(NULL))).to_bitmask(),
+        let value = rounded * splat(append);
+        let is_known = if MODE == DOWN {
+            a.is_known
+        } else {
+            a.is_known & vectors::is_exact(value)
         };
-        (is_null.select(a, value), ok)
-    }
-
-    fn error(self, _: [i64; 1]) -> RowError {
-        overflow(self.to)
+        vectors::stored::<T>(value, is_known, a.is_null)
     }
 }
 
@@ -363,75 +328,55 @@ fn to_constant<const MODE: u8>(cx: &mut Cx, args: &Args, out: &mut Vector) -> Ke
         return storing!(out.width(), S => out.set_scalar(S::of(NULL)));
     }
     let plan = Plan::of(from, places, false);
-    let is_scalar = a.is_scalar();
-    if from.fixed_width() <= Some(8) && out.width() <= 8 {
-        let can_fail = matches!(plan, Plan::PastDigits);
-        return lanes1(cx, a, out, can_fail, RoundTo::<MODE> { plan, to });
-    }
-    /// The value `a` rounded by `plan`, as the result stores it.
-    #[inline(always)]
-    fn rounded<const MODE: u8, T: Round, S: Stored>(
-        a: T,
-        plan: Plan,
-        to: SqlType,
-    ) -> Result<S, RowError> {
-        if a.is_null() {
-            return Ok(S::of(a));
-        }
-        Ok(S::of(round::<MODE, _>(a, plan, to)?))
-    }
-    macro_rules! wide {
-        ($t:ty, [$cells:ident]) => {
-            storing!(out.width(), S => {
-                let is_done = small::<S, 1>(cx, [a], out, round_small::<MODE, S>(plan), |row| {
-                    rounded::<MODE, $t, S>(a.cells.at(row), plan, to)
-                })?;
-                if is_done {
-                    return Ok(());
+    in_class!(args.get(0)?.width(), T => {
+        let by_row = {
+            #[inline(always)]
+            move |[a]: [T; 1]| {
+                let is_null = a.is_null();
+                if is_null && !T::IS_LONG {
+                    return Ok(a);
                 }
-                reading!(a, $t, [$cells], |a| {
-                    rows(cx, out, is_scalar, |row| {
-                        rounded::<MODE, $t, S>(a.read(row), plan, to)
-                    })
-                })
-            })
+                let rounded = round::<MODE, _>(a, plan, to);
+                if is_null {
+                    Ok(a)
+                } else {
+                    rounded
+                }
+            }
         };
-    }
-    match from.tag() {
-        tag::DECIMAL256 => wide!(I256, [W256]),
-        tag::DECIMAL128 => wide!(i128, [W128]),
-        _ => wide!(i64, [W64]),
-    }
+        match plan {
+            Plan::Digits { remove, append }
+                if remove <= EXACT_POWER && vectors::power(append) < vectors::LIMIT =>
+            {
+                let (remove, append) = (PowerOfTen::new(remove), vectors::power(append));
+                let small = round_small::<MODE, T>(remove, append);
+                compute::<T, T, 1>(
+                    cx,
+                    [a],
+                    out,
+                    #[inline(always)]
+                    move |[a]| small(form::<T, _>(a)),
+                    by_row,
+                )
+            }
+            _ => compute_rows::<T, T, 1>(cx, [a], out, by_row),
+        }
+    })
 }
 
 fn to_dynamic<const MODE: u8>(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
-    let a = Operand::of(cx, args, 0)?;
+    // an INT is a decimal without digits after its point
+    let operands = [Operand::of(cx, args, 0)?, Operand::of(cx, args, 1)?];
     let (from, to) = (args.ty(0)?, cx.ty);
-    let vector = args.get(1)?;
-    let places = vector.values::<i32>()?;
-    let is_same = vector.is_scalar();
-    let is_scalar = a.is_scalar() && is_same;
-    macro_rules! wide {
-        ($t:ty, [$cells:ident]) => {
-            storing!(out.width(), S => reading!(a, $t, [$cells], |a| {
-                rows(cx, out, is_scalar, |row| {
-                    let a: $t = a.read(row);
-                    let places = places
-                        .get(if is_same { 0 } else { row })
-                        .copied()
-                        .unwrap_or(nulls::INT);
-                    if a.is_null() || places == nulls::INT {
-                        return Ok(S::of(<$t>::NULL));
-                    }
-                    let plan = Plan::of(from, places, true);
-                    Ok(S::of(round::<MODE, _>(a, plan, to)?))
-                })
-            }))
-        };
-    }
-    match from.tag() {
-        tag::DECIMAL256 => wide!(I256, [W256]),
-        tag::DECIMAL128 => wide!(i128, [W128]),
-        _ => wide!(i64, [W64]),
-    }
+    in_class!(args.get(0)?.width(), T => compute_rows::<T, T, 2>(
+        cx,
+        operands,
+        out,
+        move |[a, places]| {
+            if a.has_null(places) {
+                return Ok(T::NULL);
+            }
+            round::<MODE, _>(a, Plan::of(from, places.i64() as i32, true), to)
+        },
+    ))
 }

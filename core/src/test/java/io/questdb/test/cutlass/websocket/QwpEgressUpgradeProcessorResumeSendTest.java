@@ -56,6 +56,7 @@ import io.questdb.std.Misc;
 import io.questdb.std.NoOpAssociativeCache;
 import io.questdb.std.Unsafe;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cairo.Overrides;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -252,6 +253,7 @@ public class QwpEgressUpgradeProcessorResumeSendTest extends AbstractCairoTest {
 
     @Test
     public void testStateForwardsTimersToPageFrameCursor() throws Exception {
+        Overrides.assumeLegacyEngine("obtains legacy PageFrameCursor for QwpEgressProcessorState timer forwarding");
         assertMemoryLeak(() -> {
             execute("CREATE TABLE qwp_timer_page (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("INSERT INTO qwp_timer_page SELECT x, x::TIMESTAMP FROM long_sequence(2)");

@@ -224,7 +224,7 @@ public class CreateDropViewTest extends AbstractViewTest {
             final String query4 = "select date_trunc('hour', ts), avg(v_max) as v_avg from " + VIEW1;
             createView(VIEW4, query4, TABLE1, VIEW1);
 
-            assertQueryAndPlan(
+            assertQueryAndDualPlan(
                     """
                             ts\tk\tv_max
                             1970-01-01T00:00:50.000000Z\tk5\t5
@@ -247,10 +247,22 @@ public class CreateDropViewTest extends AbstractViewTest {
                                     Row forward scan
                                     Frame forward scan on: table1
                             """,
+                    """
+                            -------------------------------------------
+                            | Id | Operation       | Table  | Workers |
+                            -------------------------------------------
+                            |  0 | Stream Group By |        |       1 |
+                            |* 1 | └─Table Scan    | table1 |       1 |
+                            -------------------------------------------
+
+                              0 - keys: [ts, k]
+                                  values: [max(v) AS v_max]
+                              1 - filter: v > 4
+                            """,
                     VIEW1
             );
 
-            assertQueryAndPlan(
+            assertQueryAndDualPlan(
                     """
                             ts\tk\tv_max
                             1970-01-01T00:01:10.000000Z\tk7\t7
@@ -272,10 +284,24 @@ public class CreateDropViewTest extends AbstractViewTest {
                                         Row forward scan
                                         Frame forward scan on: table1
                             """,
+                    """
+                            ---------------------------------------------
+                            | Id | Operation         | Table  | Workers |
+                            ---------------------------------------------
+                            |* 0 | Filter            |        |       1 |
+                            |  1 | └─Stream Group By |        |       1 |
+                            |* 2 |   └─Table Scan    | table1 |       1 |
+                            ---------------------------------------------
+
+                              0 - filter: v_max > 6
+                              1 - keys: [ts, k]
+                                  values: [max(v) AS v_max]
+                              2 - filter: v > 4
+                            """,
                     VIEW1, VIEW2
             );
 
-            assertQueryAndPlan(
+            assertQueryAndDualPlan(
                     """
                             ts\tk\tv_max
                             1970-01-01T00:01:20.000000Z\tk8\t8
@@ -296,10 +322,24 @@ public class CreateDropViewTest extends AbstractViewTest {
                                         Row forward scan
                                         Frame forward scan on: table1
                             """,
+                    """
+                            ---------------------------------------------
+                            | Id | Operation         | Table  | Workers |
+                            ---------------------------------------------
+                            |* 0 | Filter            |        |       1 |
+                            |  1 | └─Stream Group By |        |       1 |
+                            |* 2 |   └─Table Scan    | table1 |       1 |
+                            ---------------------------------------------
+
+                              0 - filter: v_max > 6 AND v_max > 7
+                              1 - keys: [ts, k]
+                                  values: [max(v) AS v_max]
+                              2 - filter: v > 4
+                            """,
                     VIEW1, VIEW2, VIEW3
             );
 
-            assertQueryAndPlan(
+            assertQueryAndDualPlan(
                     """
                             date_trunc\tv_avg
                             1970-01-01T00:00:00.000000Z\t6.5
@@ -322,6 +362,21 @@ public class CreateDropViewTest extends AbstractViewTest {
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: table1
+                            """,
+                    """
+                            ---------------------------------------------
+                            | Id | Operation         | Table  | Workers |
+                            ---------------------------------------------
+                            |  0 | Stream Group By   |        |       1 |
+                            |  1 | └─Stream Group By |        |       1 |
+                            |* 2 |   └─Table Scan    | table1 |       1 |
+                            ---------------------------------------------
+
+                              0 - keys: [date_trunc('hour', ts)]
+                                  values: [avg(v_max) AS v_avg]
+                              1 - keys: [ts, k]
+                                  values: [max(v) AS v_max]
+                              2 - filter: v > 4
                             """,
                     VIEW1, VIEW4
             );

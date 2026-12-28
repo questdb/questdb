@@ -91,15 +91,20 @@ public class HashJoinKeyConditionTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .withPlanContaining("Hash Join Light", "filter: (s.v between s.k and s.k+3 or s.id::DECIMAL(3,0)<0")
                     .withPlanNotContaining("Filter filter")
+                    .withBatchPlanContaining("Hash Join", "condition: m.k = s.k\n      filter: s.v BETWEEN s.k AND s.k + 3 OR s.id::DECIMAL(3,0) < DECIMAL(1,0) constant")
+                    .withBatchPlanNotContaining("─Filter")
                     .returns(betweenRows);
             assertQuery("SELECT m.id, s.id FROM m JOIN s ON s.k = m.k WHERE s.v BETWEEN m.k AND m.k + 3 ORDER BY 1, 2")
                     .noLeakCheck()
                     .withPlanContaining("filter: v between k and k+3\n")
                     .withPlanNotContaining("Filter filter", "s.v between")
+                    .withBatchPlanContaining("Table Scan | s", "filter: s.v BETWEEN s.k AND s.k + 3\n")
+                    .withBatchPlanNotContaining("─Filter", "condition: m.k = s.k\n      filter:")
                     .returns(betweenRows);
             assertQuery("SELECT m.id, s.id FROM m JOIN s ON s.k = m.k WHERE s.v BETWEEN m.k AND m.y + 4 ORDER BY 1, 2")
                     .noLeakCheck()
                     .withPlanContaining("Filter filter: s.v between m.k and m.y+4")
+                    .withBatchPlanContaining("─Filter", "filter: s.v BETWEEN m.k AND m.y + 4")
                     .returns("""
                             id\tid1
                             1\t10
@@ -122,15 +127,20 @@ public class HashJoinKeyConditionTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .withPlanContaining("Hash Join Light", "filter: case([s.k::DECIMAL(10,0)<s.v::DECIMAL(3,0),s.v<7,false])")
                     .withPlanNotContaining("Filter filter")
+                    .withBatchPlanContaining("Hash Join", "condition: m.k = s.k\n      filter: case(s.v::DECIMAL(3,0) > s.k::DECIMAL(10,0), s.v < 7, false)")
+                    .withBatchPlanNotContaining("─Filter")
                     .returns(caseRows);
             assertQuery("SELECT m.id, s.id FROM m JOIN s ON s.k = m.k WHERE CASE WHEN s.v > m.k THEN s.v < 7 ELSE false END ORDER BY 1, 2")
                     .noLeakCheck()
                     .withPlanContaining("filter: case([k<v,v<7,false])")
                     .withPlanNotContaining("Filter filter")
+                    .withBatchPlanContaining("Table Scan | s", "filter: case(s.v > s.k, s.v < 7, false)")
+                    .withBatchPlanNotContaining("─Filter", "condition: m.k = s.k\n      filter:")
                     .returns(caseRows);
             assertQuery("SELECT m.id, s.id FROM m JOIN s ON s.k = m.k WHERE CASE WHEN s.v > m.y THEN s.v < 7 ELSE false END ORDER BY 1, 2")
                     .noLeakCheck()
                     .withPlanContaining("Filter filter: case([m.y<s.v,s.v<7,false])")
+                    .withBatchPlanContaining("─Filter", "filter: case(s.v > m.y, s.v < 7, false)")
                     .returns("""
                             id\tid1
                             1\t10
@@ -178,7 +188,10 @@ public class HashJoinKeyConditionTest extends AbstractCairoTest {
             ));
             assertQuery(sql).noLeakCheck().assertBinds(cases);
             bindVariableService.setInt(0, 0);
-            assertQuery(sql).noLeakCheck().assertsPlanContaining("filter: s.k+$0::int<s.v");
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .withBatchPlanContaining("Hash Join", "condition: m.k = s.k\n      filter: s.v > s.k + $1")
+                    .assertsPlanContaining("filter: s.k+$0::int<s.v");
         });
     }
 
@@ -212,7 +225,10 @@ public class HashJoinKeyConditionTest extends AbstractCairoTest {
             execute("INSERT INTO m VALUES (1, 1), (2, 1), (3, 1), (4, 1)");
             execute("INSERT INTO s VALUES (10, 1, 0), (11, 1, 5), (12, 1, 7)");
             final String sql = "SELECT m.id, s.id FROM m JOIN s ON s.k = m.k WHERE s.v::DECIMAL(3,0) > m.k";
-            assertQuery(sql).noLeakCheck().assertsPlanContaining("Hash Join Light", "filter: s.k::DECIMAL(10,0)<s.v::DECIMAL(3,0)");
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .withBatchPlanContaining("Hash Join", "condition: m.k = s.k\n      filter: s.v::DECIMAL(3,0) > s.k::DECIMAL(10,0)")
+                    .assertsPlanContaining("Hash Join Light", "filter: s.k::DECIMAL(10,0)<s.v::DECIMAL(3,0)");
             try (RecordCursorFactory factory = select(sql); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                 // the first row builds the hash table, which calculateSize() then reads
                 Assert.assertTrue(cursor.hasNext());
@@ -221,7 +237,9 @@ public class HashJoinKeyConditionTest extends AbstractCairoTest {
                 final RecordCursor.Counter counter = new RecordCursor.Counter();
                 cursor.calculateSize(circuitBreaker, counter);
                 Assert.assertEquals(8, counter.get());
-                Assert.assertEquals(16, circuitBreaker.getCheckCount());
+                // Batch calculateSize() checks the circuit breaker per output batch/row (8) instead of
+                // per legacy master row and hash-chain entry (16).
+                Assert.assertEquals(isBatchEngine() ? 8 : 16, circuitBreaker.getCheckCount());
             }
         });
     }
@@ -324,10 +342,14 @@ public class HashJoinKeyConditionTest extends AbstractCairoTest {
             assertQuery(sql)
                     .noLeakCheck()
                     .withPlanContaining("Hash Join Light", "filter: (test_throwing_filter() or s.k::DECIMAL(10,0)<s.v::DECIMAL(3,0))")
+                    .withBatchPlanContaining("Hash Join", "condition: m.k = s.k\n      filter: test_throwing_filter() OR s.v::DECIMAL(3,0) > s.k::DECIMAL(10,0)")
                     .returns(allRows);
             final String scanSql = "SELECT m.id, s.id FROM m JOIN s ON s.k = m.k WHERE test_throwing_filter() OR s.v > m.k ORDER BY 1, 2";
             final int position = scanSql.indexOf("test_throwing_filter");
-            for (int failingCall = 1; failingCall <= 2; failingCall++) {
+            // The batch engine compiles the single-worker scan filter once instead of twice
+            // (legacy AsyncFilter factory + worker copy).
+            final int expectedScanCompiles = isBatchEngine() ? 1 : 2;
+            for (int failingCall = 1; failingCall <= expectedScanCompiles; failingCall++) {
                 TestThrowingFilterFunctionFactory.reset(failingCall);
                 assertExceptionNoLeakCheck(scanSql, position, "test_throwing_filter: configured to throw on call " + failingCall);
                 Assert.assertEquals(failingCall, TestThrowingFilterFunctionFactory.CONSTRUCT_COUNT.get());
@@ -335,14 +357,16 @@ public class HashJoinKeyConditionTest extends AbstractCairoTest {
             }
             TestThrowingFilterFunctionFactory.reset(-1);
             try (RecordCursorFactory ignore = select(scanSql)) {
-                Assert.assertEquals(2, TestThrowingFilterFunctionFactory.CONSTRUCT_COUNT.get());
+                Assert.assertEquals(expectedScanCompiles, TestThrowingFilterFunctionFactory.CONSTRUCT_COUNT.get());
                 Assert.assertEquals(0, TestThrowingFilterFunctionFactory.CLOSE_COUNT.get());
             }
-            Assert.assertEquals(2, TestThrowingFilterFunctionFactory.CLOSE_COUNT.get());
+            Assert.assertEquals(expectedScanCompiles, TestThrowingFilterFunctionFactory.CLOSE_COUNT.get());
             assertQuery(scanSql)
                     .noLeakCheck()
                     .withPlanContaining("Async Filter workers: 1", "filter: (test_throwing_filter() or k<v)")
                     .withPlanNotContaining("Filter filter")
+                    .withBatchPlanContaining("Table Scan | s", "filter: test_throwing_filter() OR s.v > s.k")
+                    .withBatchPlanNotContaining("─Filter")
                     .returns(allRows);
         });
     }
@@ -372,10 +396,16 @@ public class HashJoinKeyConditionTest extends AbstractCairoTest {
                             "filter: s.k::DECIMAL(10,0)<s.v::DECIMAL(3,0)\n",
                             "Filter filter: (m.y<s.v and s.v::DECIMAL(3,0)<m.k+8"
                     )
+                    .withBatchPlanContaining(
+                            "─Filter",
+                            "filter: s.v > m.y AND s.v::DECIMAL(3,0) < (m.k + 8)::DECIMAL(10,0)",
+                            "condition: m.k = s.k\n      filter: s.v::DECIMAL(3,0) > s.k::DECIMAL(10,0)"
+                    )
                     .returns(threeConditionRows);
             assertQuery("SELECT m.id, s.id FROM m JOIN s ON s.k = m.k WHERE s.v > m.k AND s.v > m.y AND s.v < m.k + 8 ORDER BY 1, 2")
                     .noLeakCheck()
                     .withPlanContaining("filter: (k<v and v<k+8)\n", "Filter filter: m.y<s.v\n")
+                    .withBatchPlanContaining("─Filter", "filter: s.v > m.y\n", "Table Scan | s", "filter: s.v > s.k AND s.v < s.k + 8\n")
                     .returns(threeConditionRows);
             final String twoConditionRows = """
                     id\tid1
@@ -390,10 +420,13 @@ public class HashJoinKeyConditionTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .withPlanContaining("Filter filter: (m.y<s.v and m.k::DECIMAL(10,0)<s.v::DECIMAL(3,0))")
                     .withPlanNotContaining("Hash Join Light\n          condition: s.k=m.k\n          filter:")
+                    .withBatchPlanContaining("─Filter", "filter: s.v > m.y AND s.v::DECIMAL(3,0) > m.k::DECIMAL(10,0)")
+                    .withBatchPlanNotContaining("condition: m.k = s.k\n      filter:")
                     .returns(twoConditionRows);
             assertQuery("SELECT m.id, s.id FROM m JOIN s ON s.k = m.k WHERE s.v > m.y AND s.v > m.k ORDER BY 1, 2")
                     .noLeakCheck()
                     .withPlanContaining("Filter filter: m.y<s.v\n", "filter: k<v\n")
+                    .withBatchPlanContaining("─Filter", "filter: s.v > m.y\n", "Table Scan | s", "filter: s.v > s.k\n")
                     .returns(twoConditionRows);
         });
     }
@@ -413,6 +446,8 @@ public class HashJoinKeyConditionTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .withPlanContaining("Filter filter: m.y<s.v*10")
                     .withPlanNotContaining("Hash Join Light\n          condition: s.k=m.k\n          filter:")
+                    .withBatchPlanContaining("─Filter", "filter: s.v * 10 > m.y")
+                    .withBatchPlanNotContaining("condition: m.k = s.k\n      filter:")
                     .returns("""
                             id\tid1
                             1\t11
@@ -422,18 +457,22 @@ public class HashJoinKeyConditionTest extends AbstractCairoTest {
                             """);
             assertQuery("SELECT m.id, s.id FROM m JOIN s ON s.k = m.k WHERE s.v > m.k + rnd_int(0, 1, 0)")
                     .noLeakCheck()
+                    .withBatchPlanContaining("─Filter", "filter: s.v > m.k + rnd_int(0, 1, 0)")
                     .assertsPlanContaining("Filter filter: m.k+rnd_int(0,1,0)<s.v");
             // rnd_interval() is random and non-deterministic, so it must stay after the join
             assertQuery("SELECT m.id, s.id FROM m JOIN s ON s.k = m.k WHERE s.ts + m.k < interval_start(rnd_interval())")
                     .noLeakCheck()
+                    .withBatchPlanContaining("─Filter", "filter: s.ts + m.k < interval_start(rnd_interval())")
                     .assertsPlanContaining("Filter filter: s.ts+m.k<interval_start(rnd_interval())");
             assertQuery("SELECT m.id, s.id FROM m JOIN s ON s.k = m.k WHERE s.ts < m.k::TIMESTAMP + systimestamp()")
                     .noLeakCheck()
+                    .withBatchPlanContaining("─Filter", "filter: s.ts < m.k::TIMESTAMP + systimestamp()")
                     .assertsPlanContaining("Filter filter: s.ts<m.k::timestamp+systimestamp()");
             // max(v) is 9, and s.v * 2 + m.k exceeds it for s row 11 (11) only
             assertQuery("SELECT m.id, s.id FROM m JOIN s ON s.k = m.k WHERE s.v * 2 + m.k > (SELECT max(v) FROM s) ORDER BY 1, 2")
                     .noLeakCheck()
                     .withPlanContaining("Filter filter: s.v*2+m.k")
+                    .withBatchPlanContaining("─Filter", "filter: s.v * 2 + m.k > (subquery #1)")
                     .returns("""
                             id\tid1
                             1\t11
@@ -454,11 +493,17 @@ public class HashJoinKeyConditionTest extends AbstractCairoTest {
                             "filter: s.k::DECIMAL(10,0)<s.v::DECIMAL(3,0)",
                             "Filter filter: 2000-01-01T00:00:00.000000Z<now()"
                     )
+                    .withBatchPlanContaining(
+                            "─Filter",
+                            "filter: now() > '2000-01-01'::TIMESTAMP",
+                            "condition: m.k = s.k\n      filter: s.v::DECIMAL(3,0) > s.k::DECIMAL(10,0)"
+                    )
                     .returns(keyedRows);
             // the scan of s takes the condition that cannot fail, and the filter after the join keeps the gate
             assertQuery("SELECT m.id, s.id FROM m JOIN s ON s.k = m.k AND now() > '2000-01-01' WHERE s.v > m.k ORDER BY 1, 2")
                     .noLeakCheck()
                     .withPlanContaining("filter: k<v\n", "Filter filter: 2000-01-01T00:00:00.000000Z<now()")
+                    .withBatchPlanContaining("─Filter", "filter: now() > '2000-01-01'::TIMESTAMP", "Table Scan | s", "filter: s.v > s.k\n")
                     .returns(keyedRows);
             // s.v * 10 > m.y keeps s row 11 (50) for m rows 1, 2 and 3 alone, as 30 > 40 fails for s row 13
             assertQuery("SELECT m.id, s.id FROM m JOIN s ON s.k = m.k AND now() > '2000-01-01' WHERE s.v::DECIMAL(3,0) > m.k AND s.v * 10 > m.y ORDER BY 1, 2")
@@ -466,6 +511,11 @@ public class HashJoinKeyConditionTest extends AbstractCairoTest {
                     .withPlanContaining(
                             "filter: (2000-01-01T00:00:00.000000Z<now() and s.k::DECIMAL(10,0)<s.v::DECIMAL(3,0))",
                             "Filter filter: m.y<s.v*10"
+                    )
+                    .withBatchPlanContaining(
+                            "─Filter",
+                            "filter: s.v * 10 > m.y",
+                            "condition: m.k = s.k\n      filter: now() > '2000-01-01'::TIMESTAMP AND s.v::DECIMAL(3,0) > s.k::DECIMAL(10,0)"
                     )
                     .returns("""
                             id\tid1
@@ -478,6 +528,11 @@ public class HashJoinKeyConditionTest extends AbstractCairoTest {
             assertQuery("SELECT m.id, s.id FROM m JOIN s ON s.k = m.k WHERE (s.v::DECIMAL(3,0) > m.k OR s.v = 0) AND s.v * 10 > m.y ORDER BY 1, 2")
                     .noLeakCheck()
                     .withPlanContaining("filter: (s.k::DECIMAL(10,0)<s.v::DECIMAL(3,0) or s.v=0)", "Filter filter: m.y<s.v*10")
+                    .withBatchPlanContaining(
+                            "─Filter",
+                            "filter: s.v * 10 > m.y",
+                            "condition: m.k = s.k\n      filter: s.v::DECIMAL(3,0) > s.k::DECIMAL(10,0) OR s.v = 0"
+                    )
                     .returns("""
                             id\tid1
                             1\t11
@@ -526,6 +581,17 @@ public class HashJoinKeyConditionTest extends AbstractCairoTest {
                                     + " and s.id!=s.k+test_close_counter('12')::int and s.v+s.id<s.k+test_close_counter('20')::int)",
                             "Filter filter: (" + keptFilter
                     )
+                    .withBatchPlanContaining(
+                            "filter: s.v < m.k + test_close_counter('99')::INT + rnd_int(0, 1, 0) * 0"
+                                    + " AND s.v < m.k + test_close_counter('98')::INT + interval_start(rnd_interval())::LONG * 0"
+                                    + " AND s.v > m.y - test_close_counter('50')::INT",
+                            "condition: m.k = s.k\n      filter: test_close_counter('7')::INT > 0"
+                                    + " AND s.v >= s.k + test_close_counter('1')::INT"
+                                    + " AND s.v < s.k + test_close_counter('8')::INT"
+                                    + " AND s.v != s.k + test_close_counter('5')::INT"
+                                    + " AND s.id != s.k + test_close_counter('12')::INT"
+                                    + " AND s.v + s.id < s.k + test_close_counter('20')::INT"
+                    )
                     .returns("""
                             id\tid1
                             1\t15
@@ -545,6 +611,13 @@ public class HashJoinKeyConditionTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .withPlanContaining("Filter filter: (0<test_close_counter('7')::int and " + keptFilter)
                     .withPlanNotContaining("Hash Join Light\n              condition: s.k=m.k\n              filter:")
+                    .withBatchPlanContaining(
+                            "filter: test_close_counter('7')::INT > 0"
+                                    + " AND s.v < m.k + test_close_counter('99')::INT + rnd_int(0, 1, 0) * 0"
+                                    + " AND s.v < m.k + test_close_counter('98')::INT + interval_start(rnd_interval())::LONG * 0"
+                                    + " AND s.v > m.y - test_close_counter('50')::INT"
+                    )
+                    .withBatchPlanNotContaining("condition: m.k = s.k\n      filter:")
                     .returns("""
                             id\tid1
                             1\t10
@@ -579,21 +652,29 @@ public class HashJoinKeyConditionTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .withPlanContaining("Hash Join Light", "filter: s.v::DECIMAL(3,0)<s.k+8")
                     .withPlanNotContaining("Filter filter", "s.k::DECIMAL(10,0)<s.v::DECIMAL(3,0)")
+                    .withBatchPlanContaining("Hash Join", "condition: m.k = s.k\n      filter: s.v::DECIMAL(3,0) < (s.k + 8)::DECIMAL(10,0)")
+                    .withBatchPlanNotContaining("─Filter", "s.v::DECIMAL(3,0) > s.k::DECIMAL(10,0)")
                     .returns(rows);
             assertQuery("SELECT m.id, s.id FROM m JOIN s ON s.k = m.k WHERE s.v::DECIMAL(3,0) < m.k + 8 AND (s.v::DECIMAL(3,0) > m.k OR true) ORDER BY 1, 2")
                     .noLeakCheck()
                     .withPlanContaining("Hash Join Light", "filter: s.v::DECIMAL(3,0)<s.k+8")
                     .withPlanNotContaining("Filter filter", "s.k::DECIMAL(10,0)<s.v::DECIMAL(3,0)")
+                    .withBatchPlanContaining("Hash Join", "condition: m.k = s.k\n      filter: s.v::DECIMAL(3,0) < (s.k + 8)::DECIMAL(10,0)")
+                    .withBatchPlanNotContaining("─Filter", "s.v::DECIMAL(3,0) > s.k::DECIMAL(10,0)")
                     .returns(rows);
             assertQuery("SELECT m.id, s.id FROM m JOIN s ON s.k = m.k WHERE (s.v > m.k OR true) AND s.v < m.k + 8 ORDER BY 1, 2")
                     .noLeakCheck()
                     .withPlanContaining("filter: v<k+8\n")
                     .withPlanNotContaining("Filter filter")
+                    .withBatchPlanContaining("Table Scan | s", "filter: s.v < s.k + 8\n")
+                    .withBatchPlanNotContaining("─Filter", "condition: m.k = s.k\n      filter:")
                     .returns(rows);
             assertQuery("SELECT m.id, s.id FROM m JOIN s ON s.k = m.k WHERE s.v < m.k + 8 AND (s.v > m.k AND false OR false) ORDER BY 1, 2")
                     .noLeakCheck()
                     .withPlanContaining("Empty table")
                     .withPlanNotContaining("Hash Join", "Filter filter")
+                    .withBatchPlanContaining("Empty Scan")
+                    .withBatchPlanNotContaining("Hash Join", "─Filter")
                     .returns("id\tid1\n");
         });
     }
@@ -622,12 +703,18 @@ public class HashJoinKeyConditionTest extends AbstractCairoTest {
             for (String context : contexts) {
                 final String sql = context.formatted("s.v::DECIMAL(3,0) > m.k");
                 // the fused GROUP BY reads the moved condition as its filter over the joined rows
-                assertQuery(sql).noLeakCheck().assertsPlanContaining(
-                        (sql.contains("GROUP BY") ? "postJoinFilter" : "filter") + ": s.k::DECIMAL(10,0)<s.v::DECIMAL(3,0)");
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .withBatchPlanContaining("Hash Join", "filter: s.v::DECIMAL(3,0) > s.k::DECIMAL(10,0)")
+                        .assertsPlanContaining(
+                                (sql.contains("GROUP BY") ? "postJoinFilter" : "filter") + ": s.k::DECIMAL(10,0)<s.v::DECIMAL(3,0)");
                 final String reference = context.formatted("s.v > m.k + m.y * 0");
                 assertSqlCursors(reference, sql);
                 final String scanSql = context.formatted("s.v > m.k");
-                assertQuery(scanSql).noLeakCheck().assertsPlanContaining((sql.contains("GROUP BY") ? "probeFilter" : "filter") + ": k<v\n");
+                assertQuery(scanSql)
+                        .noLeakCheck()
+                        .withBatchPlanContaining("Table Scan", "filter: s.v > s.k\n")
+                        .assertsPlanContaining((sql.contains("GROUP BY") ? "probeFilter" : "filter") + ": k<v\n");
                 assertSqlCursors(context.formatted("s.v > s.k"), scanSql);
             }
         });
@@ -653,10 +740,12 @@ public class HashJoinKeyConditionTest extends AbstractCairoTest {
             assertQuery("SELECT m.id, s.id FROM m JOIN s ON s.k = m.k AND s.k2 = m.k WHERE s.v::DECIMAL(3,0) > m.k ORDER BY 1, 2")
                     .noLeakCheck()
                     .withPlanContaining("condition: s.k2=m.k", "filter: s.k2::DECIMAL(10,0)<s.v::DECIMAL(3,0)", "filter: k=k2\n")
+                    .withBatchPlanContaining("condition: m.k = s.k2\n      filter: s.v::DECIMAL(3,0) > s.k2::DECIMAL(10,0)", "filter: s.k = s.k2\n")
                     .returns(rows);
             assertQuery("SELECT m.id, s.id FROM m JOIN s ON s.k = m.k AND s.k2 = m.k WHERE s.v > m.k ORDER BY 1, 2")
                     .noLeakCheck()
                     .withPlanContaining("condition: s.k2=m.k", "filter: (k=k2 and k2<v)\n")
+                    .withBatchPlanContaining("condition: m.k = s.k2", "filter: s.k = s.k2 AND s.v > s.k2\n")
                     .returns(rows);
         });
     }
@@ -683,11 +772,15 @@ public class HashJoinKeyConditionTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .withPlanContaining("filter: my.s.k::DECIMAL(10,0)<my.s.v::DECIMAL(3,0)")
                         .withPlanNotContaining("Filter filter")
+                        .withBatchPlanContaining("Hash Join", "condition: m.k = my.s.k\n      filter: my.s.v::DECIMAL(3,0) > my.s.k::DECIMAL(10,0)")
+                        .withBatchPlanNotContaining("─Filter")
                         .returns(rows);
                 assertQuery("SELECT m.id, v FROM m JOIN s \"my.s\" ON \"my.s\".k = m.k WHERE " + column + " > m.k ORDER BY 1, 2")
                         .noLeakCheck()
                         .withPlanContaining("filter: k<v\n")
                         .withPlanNotContaining("Filter filter")
+                        .withBatchPlanContaining("Table Scan | s", "filter: my.s.v > my.s.k\n")
+                        .withBatchPlanNotContaining("─Filter", "condition: m.k = my.s.k\n      filter:")
                         .returns(rows);
             }
         });
@@ -703,18 +796,21 @@ public class HashJoinKeyConditionTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("filter: e.k::DECIMAL(10,0)<e.v::DECIMAL(3,0)")
+                    .withBatchPlanContaining("Hash Join", "condition: m.k = e.k\n      filter: e.v::DECIMAL(3,0) > e.k::DECIMAL(10,0)")
                     .returns("id\tid1\n");
             assertCalculateSizeAfterEachRow("SELECT m.id, e.id FROM m JOIN e ON e.k = m.k WHERE e.v::DECIMAL(3,0) > m.k", 0);
             assertQuery("SELECT e.id, s.id FROM e JOIN s ON s.k = e.k WHERE s.v::DECIMAL(3,0) > e.k")
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("filter: s.k::DECIMAL(10,0)<s.v::DECIMAL(3,0)")
+                    .withBatchPlanContaining("Hash Join", "condition: e.k = s.k\n      filter: s.v::DECIMAL(3,0) > s.k::DECIMAL(10,0)")
                     .returns("id\tid1\n");
             assertCalculateSizeAfterEachRow("SELECT e.id, s.id FROM e JOIN s ON s.k = e.k WHERE s.v::DECIMAL(3,0) > e.k", 0);
             assertQuery("SELECT m.id, e.id FROM m JOIN e ON e.k = m.k WHERE e.v > m.k")
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining("filter: k<v\n")
+                    .withBatchPlanContaining("Table Scan | e", "filter: e.v > e.k\n")
                     .returns("id\tid1\n");
             assertCalculateSizeAfterEachRow("SELECT m.id, e.id FROM m JOIN e ON e.k = m.k WHERE e.v > m.k", 0);
         });
@@ -728,13 +824,16 @@ public class HashJoinKeyConditionTest extends AbstractCairoTest {
         node1.setProperty(PropertyKey.DEV_MODE_ENABLED, true);
         assertMemoryLeak(() -> {
             createTables();
-            // s.ts is 10us to 17us, above every m.k: the comparison drops only the NULL key of m row 5
-            assertEvaluations(6, 8, "SELECT m.id, s.id FROM m JOIN s ON s.k = m.k WHERE test_timestamp_counter(s.ts) > m.k::TIMESTAMP");
+            // s.ts is 10us to 17us, above every m.k: the comparison drops only the NULL key of m row 5.
+            // Batch optimization gap: batch evaluates the moved join filter per matched pair (10)
+            // instead of once per matched slave row before expanding the build chain (6).
+            assertEvaluations(isBatchEngine() ? 10 : 6, 8, "SELECT m.id, s.id FROM m JOIN s ON s.k = m.k WHERE test_timestamp_counter(s.ts) > m.k::TIMESTAMP");
             assertEvaluations(10, 8, "SELECT m.id, s.id FROM m JOIN s ON s.k = m.k WHERE test_timestamp_counter(s.ts) > m.k::TIMESTAMP + m.y * 0");
             // m.ts is 1us to 5us: m rows 2 and 3 pass for s.k = 1, m row 4 for s.k = 2
             assertEvaluations(10, 6, "SELECT s.id, m.id FROM s JOIN m ON m.k = s.k WHERE test_timestamp_counter(m.ts) > s.k::TIMESTAMP");
             assertQuery("SELECT m.id, s.id FROM m JOIN s ON s.k = m.k WHERE test_timestamp_counter(s.ts) > m.k::TIMESTAMP")
                     .noLeakCheck()
+                    .withBatchPlanContaining("Hash Join", "condition: m.k = s.k\n      filter: test_timestamp_counter(s.ts) > s.k::TIMESTAMP")
                     .assertsPlanContaining("filter: s.k::timestamp<test_timestamp_counter");
         });
     }
@@ -758,13 +857,14 @@ public class HashJoinKeyConditionTest extends AbstractCairoTest {
                     (10, 1, 1.0, 'abc', 'abc', '1.00', '2024-01-01', ARRAY[1.0, 2.0], ARRAY[1.0, 2.0, 3.0]),
                     (11, 2, 5.0, '3.50', '2020-01-01', '2.50', '2024-01-01', ARRAY[1.0, 2.0], ARRAY[3.0, 4.0])
                     """);
-            // the condition, as the filter after the join prints it, and the error that it fails with on s row 10
+            // the condition, as the filter after the join prints it, the error that it fails with on s row 10,
+            // and the batch plan filter text
             final String[][] conditions = {
-                    {"s.txt::DECIMAL(10,2) + m.k > 0", "0.00<s.txt::DECIMAL(10,2)+m.k::DECIMAL(10,0)", "inconvertible value: `abc` [VARCHAR -> DECIMAL(10,2)]"},
-                    {"s.d / (m.k - 1) > 0", "0.00<s.d/m.k-1::DECIMAL(10,0)", "'/' operation failed: Division by zero"},
-                    {"s.d % (m.k - 1) > 0", "0.00<s.d%m.k-1::DECIMAL(10,0)", "'%' operation failed: Division by zero"},
-                    {"s.ts + m.k > s.tstxt", "s.tstxt<s.ts+m.k", "inconvertible value: `abc` [VARCHAR -> TIMESTAMP"},
-                    {"array_sum(s.a + s.a2) + m.k > 0", "0<array_sum(s.a+s.a2)+m.k", "arrays have incompatible shapes [leftShape=[2], rightShape=[3]]"},
+                    {"s.txt::DECIMAL(10,2) + m.k > 0", "0.00<s.txt::DECIMAL(10,2)+m.k::DECIMAL(10,0)", "inconvertible value: `abc` [VARCHAR -> DECIMAL(10,2)]", "s.txt::DECIMAL(10,2) + m.k::DECIMAL(10,0) > DECIMAL(1,0) constant"},
+                    {"s.d / (m.k - 1) > 0", "0.00<s.d/m.k-1::DECIMAL(10,0)", "'/' operation failed: Division by zero", "s.d / (m.k - 1)::DECIMAL(10,0) > DECIMAL(1,0) constant"},
+                    {"s.d % (m.k - 1) > 0", "0.00<s.d%m.k-1::DECIMAL(10,0)", "'%' operation failed: Division by zero", "s.d % (m.k - 1)::DECIMAL(10,0) > DECIMAL(1,0) constant"},
+                    {"s.ts + m.k > s.tstxt", "s.tstxt<s.ts+m.k", "inconvertible value: `abc` [VARCHAR -> TIMESTAMP", "s.ts + m.k > timestamp_text_floor(s.tstxt, TIMESTAMP)"},
+                    {"array_sum(s.a + s.a2) + m.k > 0", "0<array_sum(s.a+s.a2)+m.k", "arrays have incompatible shapes [leftShape=[2], rightShape=[3]]", "array_sum(s.a + s.a2) + m.k > 0"},
             };
             for (int pass = 0; pass < 2; pass++) {
                 for (String[] condition : conditions) {
@@ -772,11 +872,17 @@ public class HashJoinKeyConditionTest extends AbstractCairoTest {
                             .noLeakCheck()
                             .noRandomAccess()
                             .withPlanContaining("Filter filter: (m.y<s.v and " + condition[1] + ")\n")
+                            .withBatchPlanContaining("─Filter", "filter: s.v > m.y AND " + condition[3] + "\n")
                             .returns("id\tid1\n2\t11\n");
                     final String sql = "SELECT m.id, s.id FROM m JOIN s ON s.k = m.k WHERE " + condition[0] + " AND s.v > m.y";
                     // the join reads the slave key column for m.k
                     assertQuery(sql)
                             .noLeakCheck()
+                            .withBatchPlanContaining(
+                                    "─Filter",
+                                    "filter: s.v > m.y\n",
+                                    "condition: m.k = s.k\n      filter: " + condition[3].replace("m.k", "s.k") + '\n'
+                            )
                             .assertsPlanContaining("filter: " + condition[1].replace("m.k", "s.k") + '\n', "Filter filter: m.y<s.v\n");
                     assertFailsAsAfterFullFatJoin(sql, condition[2]);
                 }
@@ -823,6 +929,7 @@ public class HashJoinKeyConditionTest extends AbstractCairoTest {
                 assertQuery("SELECT m.id, s.id FROM m JOIN s ON s.k = m.k WHERE s.k2 != m.k ORDER BY 1, 2")
                         .noLeakCheck()
                         .withPlanContaining("Filter filter: s.k2!=m.k")
+                        .withBatchPlanContaining("─Filter", "filter: s.k2 != m.k")
                         .returns(NULL_KEY_TYPE_ROWS);
                 dropKeyTypeTables();
             }
@@ -830,6 +937,7 @@ public class HashJoinKeyConditionTest extends AbstractCairoTest {
             execute("CREATE TABLE s (id INT, k DOUBLE[], k2 DOUBLE[])");
             assertQuery("SELECT m.id, s.id FROM m JOIN s ON s.k = m.k WHERE s.k2 != m.k")
                     .noLeakCheck()
+                    .withBatchPlanContaining("─Filter", "filter: s.k2 != m.k")
                     .assertsPlanContaining("Filter filter: s.k2!=m.k");
         });
     }
@@ -847,10 +955,12 @@ public class HashJoinKeyConditionTest extends AbstractCairoTest {
                 assertQuery(sql)
                         .withCompiler(compiler)
                         .noLeakCheck()
+                        .withBatchPlanContaining("─Filter", "filter: s.v::DECIMAL(3,0) > m.k::DECIMAL(10,0)", "Hash Join")
                         .assertsPlanContaining("Filter filter: m.k::DECIMAL(10,0)<s.v::DECIMAL(3,0)", "Hash Join\n");
                 assertQuery(scanSql)
                         .withCompiler(compiler)
                         .noLeakCheck()
+                        .withBatchPlanContaining("Hash Join", "Table Scan | s", "filter: s.v > s.k\n")
                         .assertsPlanContaining("filter: k<v\n", "Hash Join\n");
             }
             final String rows = """
@@ -906,12 +1016,14 @@ public class HashJoinKeyConditionTest extends AbstractCairoTest {
                     "SELECT m.id, s.id FROM m JOIN s ON s.k = m.k WHERE s.v::DECIMAL(3,0) > m.k % 101",
                     "SELECT m.id, s.id FROM m JOIN s ON s.k = m.k WHERE s.v > m.k % 101 + m.y * 0",
                     "filter: s.k%101",
+                    "filter: s.v::DECIMAL(3,0) > (s.k % 101)::DECIMAL(10,0)",
                     intMasterPairs
             );
             assertManyRows(
                     "SELECT m.id, s.id FROM m JOIN s ON s.k = m.k WHERE s.v > m.k % 101 ORDER BY 1, 2",
                     "SELECT m.id, s.id FROM m JOIN s ON s.k = m.k WHERE s.v > m.k % 101 + m.y * 0 ORDER BY 1, 2",
                     "filter: k%101<v\n",
+                    "filter: s.v > s.k % 101\n",
                     intMasterPairs
             );
             final long intSlavePairs = countPairs(masterKey, slaveKey, (mx, sx) -> slaveKey.apply(sx) != null && mx % 13 > slaveKey.apply(sx) % 13);
@@ -919,12 +1031,14 @@ public class HashJoinKeyConditionTest extends AbstractCairoTest {
                     "SELECT s.id, m.id FROM s JOIN m ON m.k = s.k WHERE m.y::DECIMAL(3,0) > s.k % 13",
                     "SELECT s.id, m.id FROM s JOIN m ON m.k = s.k WHERE m.y > s.k % 13 + s.v * 0",
                     "filter: m.k%13",
+                    "filter: m.y::DECIMAL(3,0) > (m.k % 13)::DECIMAL(10,0)",
                     intSlavePairs
             );
             assertManyRows(
                     "SELECT s.id, m.id FROM s JOIN m ON m.k = s.k WHERE m.y > s.k % 13 ORDER BY 1, 2",
                     "SELECT s.id, m.id FROM s JOIN m ON m.k = s.k WHERE m.y > s.k % 13 + s.v * 0 ORDER BY 1, 2",
                     "filter: k%13<y\n",
+                    "filter: m.y > m.k % 13\n",
                     intSlavePairs
             );
             // length() of a NULL symbol is -1, so the NULL keys, which = matches, pass s.v > -20
@@ -933,12 +1047,14 @@ public class HashJoinKeyConditionTest extends AbstractCairoTest {
                     "SELECT m.id, s.id FROM m JOIN s ON s.sk = m.sk WHERE s.v::DECIMAL(3,0) > length(m.sk) * 20",
                     "SELECT m.id, s.id FROM m JOIN s ON s.sk = m.sk WHERE s.v > length(m.sk) * 20 + m.y * 0",
                     "filter: length(s.sk)*20",
+                    "filter: s.v::DECIMAL(3,0) > (length(s.sk) * 20)::DECIMAL(10,0)",
                     symbolMasterPairs
             );
             assertManyRows(
                     "SELECT m.id, s.id FROM m JOIN s ON s.sk = m.sk WHERE s.v > length(m.sk) * 20 ORDER BY 1, 2",
                     "SELECT m.id, s.id FROM m JOIN s ON s.sk = m.sk WHERE s.v > length(m.sk) * 20 + m.y * 0 ORDER BY 1, 2",
                     "filter: length(sk)*20<v\n",
+                    "filter: s.v > length(s.sk) * 20\n",
                     symbolMasterPairs
             );
             final long symbolSlavePairs = countPairs(masterKey, slaveKey, (mx, sx) -> mx % 13 < symbolLength(slaveKey.apply(sx)) * 3);
@@ -946,12 +1062,14 @@ public class HashJoinKeyConditionTest extends AbstractCairoTest {
                     "SELECT s.id, m.id FROM s JOIN m ON m.sk = s.sk WHERE m.y::DECIMAL(3,0) < length(s.sk) * 3",
                     "SELECT s.id, m.id FROM s JOIN m ON m.sk = s.sk WHERE m.y < length(s.sk) * 3 + s.v * 0",
                     "filter: m.y::DECIMAL(3,0)<length(m.sk)*3",
+                    "filter: m.y::DECIMAL(3,0) < (length(m.sk) * 3)::DECIMAL(10,0)",
                     symbolSlavePairs
             );
             assertManyRows(
                     "SELECT s.id, m.id FROM s JOIN m ON m.sk = s.sk WHERE m.y < length(s.sk) * 3 ORDER BY 1, 2",
                     "SELECT s.id, m.id FROM s JOIN m ON m.sk = s.sk WHERE m.y < length(s.sk) * 3 + s.v * 0 ORDER BY 1, 2",
                     "filter: y<length(sk)*3\n",
+                    "filter: m.y < length(m.sk) * 3\n",
                     symbolSlavePairs
             );
         });
@@ -977,6 +1095,7 @@ public class HashJoinKeyConditionTest extends AbstractCairoTest {
                 assertQuery("SELECT m.id, s.id FROM m JOIN s ON s.k = m.k WHERE s.k2 != m.k ORDER BY 1, 2")
                         .noLeakCheck()
                         .withPlanContaining("Filter filter: ")
+                        .withBatchPlanContaining("─Filter", "filter: s.k2 != m.k")
                         .returns(NULL_KEY_TYPE_ROWS);
                 dropKeyTypeTables();
             }
@@ -1002,10 +1121,16 @@ public class HashJoinKeyConditionTest extends AbstractCairoTest {
                             "filter: (s.k::DECIMAL(10,0)<s.v::DECIMAL(3,0) and s.v::DECIMAL(3,0)<s.k+8",
                             "Filter filter: (m.y<s.v and s.v+m.y<10)"
                     )
+                    .withBatchPlanContaining(
+                            "─Filter",
+                            "filter: s.v > m.y AND s.v + m.y < 10",
+                            "condition: m.k = s.k\n      filter: s.v::DECIMAL(3,0) > s.k::DECIMAL(10,0) AND s.v::DECIMAL(3,0) < (s.k + 8)::DECIMAL(10,0)"
+                    )
                     .returns(rows);
             assertQuery("SELECT m.id, s.id FROM m JOIN s ON s.k = m.k WHERE s.v > m.k AND s.v < m.k + 8 AND s.v > m.y AND s.v + m.y < 10 ORDER BY 1, 2")
                     .noLeakCheck()
                     .withPlanContaining("filter: (k<v and v<k+8)\n", "Filter filter: (m.y<s.v and s.v+m.y<10)")
+                    .withBatchPlanContaining("─Filter", "filter: s.v > m.y AND s.v + m.y < 10", "Table Scan | s", "filter: s.v > s.k AND s.v < s.k + 8\n")
                     .returns(rows);
         });
     }
@@ -1023,6 +1148,8 @@ public class HashJoinKeyConditionTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .withPlanContaining("Hash Join Light", "condition: m.k=s.k", "filter: m.k*10::DECIMAL(10,0)<m.y::DECIMAL(3,0)")
                     .withPlanNotContaining("Filter filter")
+                    .withBatchPlanContaining("Hash Join", "condition: s.k = m.k\n      filter: m.y::DECIMAL(3,0) > (m.k * 10)::DECIMAL(10,0)")
+                    .withBatchPlanNotContaining("─Filter")
                     .returns("""
                             id\tid1
                             10\t3
@@ -1047,6 +1174,8 @@ public class HashJoinKeyConditionTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .withPlanContaining("Hash Join Light", "condition: s.k=m.k", "filter: s.k::DECIMAL(10,0)<s.v::DECIMAL(3,0)")
                     .withPlanNotContaining("Filter filter")
+                    .withBatchPlanContaining("Hash Join", "condition: m.k = s.k\n      filter: s.v::DECIMAL(3,0) > s.k::DECIMAL(10,0)")
+                    .withBatchPlanNotContaining("─Filter")
                     .returns("""
                             id\tid1
                             3\t11
@@ -1060,6 +1189,8 @@ public class HashJoinKeyConditionTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .withPlanContaining("Hash Join Light", "condition: s.k=m.k", "filter: k<v\n")
                     .withPlanNotContaining("Filter filter")
+                    .withBatchPlanContaining("Hash Join", "condition: m.k = s.k", "Table Scan | s", "filter: s.v > s.k\n")
+                    .withBatchPlanNotContaining("─Filter", "condition: m.k = s.k\n      filter:")
                     .returns("""
                             id\tid1
                             1\t11
@@ -1232,20 +1363,24 @@ public class HashJoinKeyConditionTest extends AbstractCairoTest {
                 .noLeakCheck()
                 .withPlanContaining("Hash Join Light", "filter: (s.k2!=s.k or s.id::DECIMAL(3,0)<0")
                 .withPlanNotContaining("Filter filter")
+                .withBatchPlanContaining("Hash Join", "condition: m.k = s.k\n      filter: s.k2 != s.k OR s.id::DECIMAL(3,0) < DECIMAL(1,0) constant")
+                .withBatchPlanNotContaining("─Filter")
                 .returns(rows);
         assertQuery("SELECT m.id, s.id FROM m JOIN s ON s.k = m.k WHERE s.k2 != m.k ORDER BY 1, 2")
                 .noLeakCheck()
                 .withPlanContaining("Hash Join Light", "filter: k2!=k\n")
                 .withPlanNotContaining("Filter filter", "s.k2!=")
+                .withBatchPlanContaining("Hash Join", "Table Scan | s", "filter: s.k2 != s.k\n")
+                .withBatchPlanNotContaining("─Filter", "condition: m.k = s.k\n      filter:")
                 .returns(rows);
     }
 
     // The join moves the condition into itself, or into the scan of its slave, returns the rows of the reference,
     // which keeps the condition after the join, in the same order, and as many as expected
-    private void assertManyRows(String sql, String reference, String movedFilter, long expectedRowCount) throws Exception {
-        assertQuery(sql).noLeakCheck().assertsPlanContaining(movedFilter);
-        assertQuery(sql).noLeakCheck().assertsPlanNotContaining("Filter filter");
-        assertQuery(reference).noLeakCheck().assertsPlanContaining("Filter filter");
+    private void assertManyRows(String sql, String reference, String movedFilter, String batchMovedFilter, long expectedRowCount) throws Exception {
+        assertQuery(sql).noLeakCheck().withBatchPlanContaining(batchMovedFilter).assertsPlanContaining(movedFilter);
+        assertQuery(sql).noLeakCheck().withBatchPlanNotContaining("─Filter").assertsPlanNotContaining("Filter filter");
+        assertQuery(reference).noLeakCheck().withBatchPlanContaining("─Filter").assertsPlanContaining("Filter filter");
         assertSqlCursors(reference, sql);
         long rowCount = 0;
         try (RecordCursorFactory factory = select(sql); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {

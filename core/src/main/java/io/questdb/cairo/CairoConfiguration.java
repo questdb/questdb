@@ -184,6 +184,13 @@ public interface CairoConfiguration {
 
     int getBatchReadWorkerCount();
 
+    /**
+     * Multiplier applied to {@link #getInactiveReaderMaxOpenPartitions()} above which a large
+     * forward sequential batch scan switches from {@link ReaderScanProfile#SEQUENTIAL_CACHED} to
+     * {@link ReaderScanProfile#SEQUENTIAL_EVICT}.
+     */
+    int getBatchScanProfileEvictPartitionMultiplier();
+
     int getBinaryEncodingMaxLength();
 
     int getBindVariablePoolSize();
@@ -772,6 +779,12 @@ public interface CairoConfiguration {
 
     int getMkDirMode();
 
+    /**
+     * Minimum mapping size in bytes before Linux {@code MADV_HUGEPAGE} Transparent Huge Page hints
+     * are issued on large fixed-width column and Parquet data mappings.
+     */
+    long getMmapHugePageMinBytes();
+
     default NanosecondClock getNanosecondClock() {
         return NanosecondClockImpl.INSTANCE;
     }
@@ -874,6 +887,8 @@ public interface CairoConfiguration {
     CharSequence getParquetExportTableNamePrefix();
 
     int getParquetExportVersion();
+
+    int getParquetPageIndexMinSliceRows();
 
     long getPartitionCompactionAvgRowsPieceLim();
 
@@ -1640,6 +1655,12 @@ public interface CairoConfiguration {
     boolean isBatchReadLateMaterializationEnabled();
 
     /**
+     * Whether large forward sequential batch table scans may automatically engage
+     * {@link ReaderScanProfile} sequential hints on platforms supporting {@code MADV_SEQUENTIAL}.
+     */
+    boolean isBatchScanProfileEnabled();
+
+    /**
      * Whether an ADAPTIVE WAL commit drains writeback across its whole segment before taking barriers: starts
      * every column and {@code _event} file's writeback first ({@code sync_file_range(WRITE)}), then waits on
      * each ({@code WRITE|WAIT_AFTER}), so the device writes files back concurrently instead of serially inside
@@ -1829,6 +1850,12 @@ public interface CairoConfiguration {
      */
     boolean isMatViewRowExpiryCleanupEnabled();
 
+    /**
+     * Whether Linux {@code MADV_HUGEPAGE} Transparent Huge Page hints are enabled for large
+     * fixed-width column and Parquet data mappings.
+     */
+    boolean isMmapHugePageEnabled();
+
     boolean isMultiKeyDedupEnabled();
 
     boolean isO3PartitionMergeAppendEnabled();
@@ -1883,6 +1910,8 @@ public interface CairoConfiguration {
     boolean isSqlStreamGroupByEnabled();
 
     boolean isSqlWindowCachedLightEnabled();
+
+    boolean isSqlWindowJoinDecomposeEnabled();
 
     /**
      * When true (the default), several window functions over one identical window may share a

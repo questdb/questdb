@@ -1682,6 +1682,20 @@ public class LiveViewSeedResumeTest extends AbstractLiveViewTest {
     }
 
     @Test
+    public void testSeedBudgetAcrossFilteredPartitions() throws Exception {
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 3);
+        // The partitions contribute two, two and four rows. The second fold must
+        // take just one row from the second partition before the first turn ends.
+        assertSeedTurnsAndRelease("[3,3,2]");
+    }
+
+    @Test
+    public void testSeedWithZeroTimeBudgetStillMakesProgress() throws Exception {
+        oneRowTurns();
+        assertSeedTurnsAndRelease("[1,1,1,1,1,1,1,1,0]");
+    }
+
+    @Test
     public void testTruncateAndRefillAboveTheSweptRows() throws Exception {
         // Two-row turns over one day of twelve rows: a root at the eighth row, and eight rows on disk. The base
         // is truncated and refilled with ten rows on the next day. The view keeps the rows it read, and sweeps
@@ -2004,6 +2018,24 @@ public class LiveViewSeedResumeTest extends AbstractLiveViewTest {
                 "could not copy " + src + " to " + dst,
                 engine.getConfiguration().getFilesFacade().copy(src.$(), dst.$()) >= 0
         );
+    }
+
+    private void assertSeedTurnsAndRelease(String expectedTurns) throws Exception {
+        assertMemoryLeak(() -> {
+            final String where = " WHERE x % 3 <> 0";
+            createViewOverThreeDays(where);
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                final LongList turns = new LongList();
+                runSeedTurn(job, "lv", turns);
+                Assert.assertNotNull(viewInstance().getSeedBaseReader());
+                driveSeedTurns(job, "lv", turns);
+                Assert.assertNull(viewInstance().getSeedBaseReader());
+                Assert.assertEquals(expectedTurns, turns.toString());
+                driveRefreshToQuiescence(job);
+                assertNoRefreshFaults("lv");
+            }
+            assertViewEquals("base", where);
+        });
     }
 
     private void assertViewEquals(String source, String where) throws Exception {

@@ -26,9 +26,7 @@ package io.questdb.test.griffin;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.sql.RecordCursorFactory;
-import io.questdb.griffin.TextPlanSink;
 import io.questdb.test.AbstractCairoTest;
-import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -41,7 +39,7 @@ public class SortPlanningTest extends AbstractCairoTest {
             final boolean wasParallelTopK = sqlExecutionContext.isParallelTopKEnabled();
             sqlExecutionContext.setParallelTopKEnabled(true);
             try {
-                assertOrder("SELECT id,label FROM lp_async_top ORDER BY id DESC,label LIMIT 3", "Async Top K", """
+                assertOrder("SELECT id,label FROM lp_async_top ORDER BY id DESC,label LIMIT 3", "Async Top K", "Top K", """
                         id	label
                         3	c
                         2	a
@@ -60,7 +58,7 @@ public class SortPlanningTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE lp_materialize (id INT)");
             execute("INSERT INTO lp_materialize VALUES (3),(1),(null),(2)");
-            assertOrder("SELECT (id+1)*(id+2) AS value FROM lp_materialize ORDER BY value", "Materialize sort keys", """
+            assertOrder("SELECT (id+1)*(id+2) AS value FROM lp_materialize ORDER BY value", "Materialize sort keys", "Sort", """
                     value
                     null
                     6
@@ -86,7 +84,7 @@ public class SortPlanningTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE lp_top (label STRING,value INT)");
             execute("INSERT INTO lp_top VALUES ('a',1),('b',2),('a',3),('c',6),(null,null)");
-            assertOrder("SELECT label,sum(value) AS total FROM lp_top GROUP BY label ORDER BY total DESC LIMIT 2", "Long Top K", """
+            assertOrder("SELECT label,sum(value) AS total FROM lp_top GROUP BY label ORDER BY total DESC LIMIT 2", "Long Top K", "Top K", """
                     label	total
                     c	6
                     a	4
@@ -102,27 +100,27 @@ public class SortPlanningTest extends AbstractCairoTest {
             final boolean wasParallelTopK = sqlExecutionContext.isParallelTopKEnabled();
             sqlExecutionContext.setParallelTopKEnabled(false);
             try {
-                assertOrder("SELECT label FROM lp_order_ts ORDER BY id DESC LIMIT 2", "Encode sort light", """
+                assertOrder("SELECT label FROM lp_order_ts ORDER BY id DESC LIMIT 2", "Encode sort light", "Top K", """
                         label
                         d
                         c
                         """);
-                assertOrder("SELECT label AS name,id AS value FROM lp_order_ts ORDER BY id DESC LIMIT 1,3", "Encode sort light", """
+                assertOrder("SELECT label AS name,id AS value FROM lp_order_ts ORDER BY id DESC LIMIT 1,3", "Encode sort light", "Top K", """
                         name	value
                         c	3
                         b	2
                         """);
-                assertOrder("SELECT label FROM lp_order_ts ORDER BY ts,id LIMIT 1,3", "Encode sort light", """
+                assertOrder("SELECT label FROM lp_order_ts ORDER BY ts,id LIMIT 1,3", "Encode sort light", "Top K", """
                         label
                         c
                         b
                         """);
-                assertOrder("SELECT label FROM lp_order_ts ORDER BY ts DESC,id DESC LIMIT -2", "Encode sort light", """
+                assertOrder("SELECT label FROM lp_order_ts ORDER BY ts DESC,id DESC LIMIT -2", "Encode sort light", "Top K", """
                         label
                         c
                         a
                         """);
-                assertOrder("SELECT label FROM lp_order_ts ORDER BY ts DESC LIMIT 2", "Limit", """
+                assertOrder("SELECT label FROM lp_order_ts ORDER BY ts DESC LIMIT 2", "Limit", "Limit", """
                         label
                         b
                         d
@@ -220,7 +218,28 @@ public class SortPlanningTest extends AbstractCairoTest {
             final String distinct = "SELECT DISTINCT sum(i) AS total FROM lp_order_agg GROUP BY k ORDER BY sum(i*2)";
             assertException(distinct, 70, "ORDER BY expressions must appear in select list. Invalid column: sum");
             assertException("SELECT * FROM (" + distinct + ")", 85, "ORDER BY expressions must appear in select list. Invalid column: sum");
-            assertQuery(ordered).noLeakCheck().assertsPlan("""
+            final String expectedBatchPlan = """
+                    ----------------------------------------------------
+                    | Id | Operation          | Table        | Workers |
+                    ----------------------------------------------------
+                    |  0 | Projection         |              |       1 |
+                    |  1 | └─Top K            |              |       1 |
+                    |  2 |   └─Projection     |              |       1 |
+                    |  3 |     └─Group By     |              |       1 |
+                    |  4 |       └─Table Scan | lp_order_agg |       1 |
+                    ----------------------------------------------------
+
+                      0 - columns: [k, total]
+                      1 - keys: [sum, k]
+                          limit: 3
+                      2 - columns: [k, sum + COUNT * 2 AS total, sum * 2 AS sum]
+                      3 - keys: [k]
+                          values: [sum(i), count(i) AS COUNT]
+                    """;
+            assertQuery(ordered)
+                    .noLeakCheck()
+                    .withBatchPlan(expectedBatchPlan)
+                    .assertsPlan("""
                     SelectedRecord
                         Encode sort light lo: 3
                           keys: [sum, k]
@@ -233,7 +252,10 @@ public class SortPlanningTest extends AbstractCairoTest {
                                         Row forward scan
                                         Frame forward scan on: lp_order_agg
                     """);
-            assertQuery("SELECT * FROM (" + ordered + ")").noLeakCheck().assertsPlan("""
+            assertQuery("SELECT * FROM (" + ordered + ")")
+                    .noLeakCheck()
+                    .withBatchPlan(expectedBatchPlan)
+                    .assertsPlan("""
                     SelectedRecord
                         Encode sort light lo: 3
                           keys: [sum, k]
@@ -275,6 +297,19 @@ public class SortPlanningTest extends AbstractCairoTest {
                                         Row forward scan
                                         Frame forward scan on: sk
                             """)
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Sort              |       |       1 |
+                            |  1 | └─Stream Group By |       |       1 |
+                            |  2 |   └─Table Scan    | sk    |       1 |
+                            --------------------------------------------
+
+                              0 - keys: [sv]
+                              1 - keys: [timestamp_floor_utc('1d', ts, null, '00:00', null) AS ts]
+                                  values: [sum(v) AS sv]
+                            """)
                     .returns("""
                             ts\tsv
                             2024-01-04T00:00:00.000000Z\tnull
@@ -295,6 +330,19 @@ public class SortPlanningTest extends AbstractCairoTest {
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: sk
+                            """)
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Sort              |       |       1 |
+                            |  1 | └─Stream Group By |       |       1 |
+                            |  2 |   └─Table Scan    | sk    |       1 |
+                            --------------------------------------------
+
+                              0 - keys: [sv desc]
+                              1 - keys: [timestamp_floor_utc('1d', ts, null, '00:00', null) AS ts, s]
+                                  values: [sum(v) AS sv]
                             """)
                     .returns("""
                             ts\ts\tsv
@@ -317,6 +365,21 @@ public class SortPlanningTest extends AbstractCairoTest {
                                         Row forward scan
                                         Frame forward scan on: sk
                             """)
+                    .withBatchPlan("""
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Sort           |       |       1 |
+                            |  1 | └─Sample By    |       |       1 |
+                            |  2 |   └─Table Scan | sk    |       1 |
+                            -----------------------------------------
+
+                              0 - keys: [sv]
+                              1 - stride: 1d
+                                  keys: [ts]
+                                  values: [sum(v) AS sv]
+                                  align: first observation
+                            """)
                     .returns("""
                             ts\tsv
                             2024-01-04T01:00:00.000000Z\tnull
@@ -337,6 +400,19 @@ public class SortPlanningTest extends AbstractCairoTest {
                                         Row forward scan
                                         Frame forward scan on: sk
                             """)
+                    .withBatchPlan("""
+                            --------------------------------------------
+                            | Id | Operation         | Table | Workers |
+                            --------------------------------------------
+                            |  0 | Sort              |       |       1 |
+                            |  1 | └─Stream Group By |       |       1 |
+                            |  2 |   └─Table Scan    | sk    |       1 |
+                            --------------------------------------------
+
+                              0 - keys: [ts desc nulls first, sv]
+                              1 - keys: [timestamp_floor_utc('1d', ts, null, '00:00', null) AS ts]
+                                  values: [sum(v) AS sv]
+                            """)
                     .returns("""
                             ts\tsv
                             2024-01-04T00:00:00.000000Z\tnull
@@ -345,7 +421,11 @@ public class SortPlanningTest extends AbstractCairoTest {
                             2024-01-01T00:00:00.000000Z\t8
                             """);
             final String limited = "SELECT ts, sum(v) sv FROM sk SAMPLE BY 1d ORDER BY sv DESC, ts LIMIT 3";
-            assertQuery(limited).noLeakCheck().assertsPlanNotContaining("SelectedRecord");
+            assertQuery(limited)
+                    .noLeakCheck()
+                    .withBatchPlanNotContaining("Projection")
+                    .withBatchPlanContaining("Top K", "Stream Group By")
+                    .assertsPlanNotContaining("SelectedRecord");
             assertQuery(limited)
                     .noLeakCheck()
                     .expectSize()
@@ -365,14 +445,14 @@ public class SortPlanningTest extends AbstractCairoTest {
             Assert.assertEquals(encoded, configuration.isSqlOrderBySortEnabled());
             execute("CREATE TABLE lp_sort (id INT,label STRING,note VARCHAR)");
             execute("INSERT INTO lp_sort VALUES (3,'c','β'),(1,'a','a'),(null,null,null),(2,'b','c')");
-            assertOrder("SELECT id,label,note FROM lp_sort ORDER BY id DESC", encoded ? "Encode sort light" : "Sort light", """
+            assertOrder("SELECT id,label,note FROM lp_sort ORDER BY id DESC", encoded ? "Encode sort light" : "Sort light", "Sort", """
                     id	label	note
                     3	c	β
                     2	b	c
                     1	a	a
                     null	\t
                     """);
-            assertOrder("SELECT id,label,note FROM lp_sort ORDER BY label,note DESC,id", encoded ? "Encode sort light" : "Sort light", """
+            assertOrder("SELECT id,label,note FROM lp_sort ORDER BY label,note DESC,id", encoded ? "Encode sort light" : "Sort light", "Sort", """
                     id	label	note
                     null	\t
                     1	a	a
@@ -380,7 +460,7 @@ public class SortPlanningTest extends AbstractCairoTest {
                     3	c	β
                     """);
             assertOrder("SELECT * FROM (SELECT * FROM lp_sort UNION ALL SELECT * FROM lp_sort) ORDER BY id,label DESC",
-                    encoded ? "Encode sort" : "Sort", """
+                    encoded ? "Encode sort" : "Sort", "Sort", """
                             id	label	note
                             null	\t
                             null	\t
@@ -391,7 +471,7 @@ public class SortPlanningTest extends AbstractCairoTest {
                             3	c	β
                             3	c	β
                             """);
-            assertOrder("SELECT id+1 AS value FROM lp_sort ORDER BY value", encoded ? "Encode sort light" : "Sort light", """
+            assertOrder("SELECT id+1 AS value FROM lp_sort ORDER BY value", encoded ? "Encode sort light" : "Sort light", "Sort", """
                     value
                     null
                     2
@@ -402,28 +482,28 @@ public class SortPlanningTest extends AbstractCairoTest {
             sqlExecutionContext.setParallelTopKEnabled(false);
             try {
                 final String algorithm = encoded ? "Encode sort light lo:" : "Sort light lo:";
-                assertOrder("SELECT id FROM lp_sort ORDER BY id DESC LIMIT 2", algorithm, """
+                assertOrder("SELECT id FROM lp_sort ORDER BY id DESC LIMIT 2", algorithm, "Top K", """
                         id
                         3
                         2
                         """);
-                assertOrder("SELECT id FROM lp_sort ORDER BY id DESC LIMIT -2", algorithm, """
+                assertOrder("SELECT id FROM lp_sort ORDER BY id DESC LIMIT -2", algorithm, "Top K", """
                         id
                         1
                         null
                         """);
-                assertOrder("SELECT id FROM lp_sort ORDER BY id DESC LIMIT 1,3", algorithm, """
+                assertOrder("SELECT id FROM lp_sort ORDER BY id DESC LIMIT 1,3", algorithm, "Top K", """
                         id
                         2
                         1
                         """);
                 bindVariableService.setLong(0, 2);
-                assertOrder("SELECT id FROM lp_sort ORDER BY id DESC LIMIT $1", algorithm, """
+                assertOrder("SELECT id FROM lp_sort ORDER BY id DESC LIMIT $1", algorithm, "Top K", """
                         id
                         3
                         2
                         """);
-                assertOrder("SELECT id FROM lp_sort ORDER BY id DESC LIMIT 1,-1", "Limit", """
+                assertOrder("SELECT id FROM lp_sort ORDER BY id DESC LIMIT 1,-1", "Limit", "Top K", """
                         id
                         2
                         1
@@ -434,12 +514,14 @@ public class SortPlanningTest extends AbstractCairoTest {
         });
     }
 
-    private void assertOrder(String sql, String algorithm, String expected) throws Exception {
-        try (RecordCursorFactory factory = select(sql)) {
-            final TextPlanSink plan = new TextPlanSink();
-            plan.of(factory, sqlExecutionContext);
-            TestUtils.assertContains(plan.getSink(), algorithm);
-            assertRowsOnly(factory, expected);
-        }
+    private void assertOrder(String sql, String legacyAlgorithm, String batchAlgorithm, String expected) throws Exception {
+        assertQuery(sql)
+                .noLeakCheck()
+                .inferRandomAccess()
+                .inferTimestamp()
+                .sizeMayVary()
+                .withPlanContaining(legacyAlgorithm)
+                .withBatchPlanContaining(batchAlgorithm)
+                .returns(expected);
     }
 }

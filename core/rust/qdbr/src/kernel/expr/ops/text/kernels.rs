@@ -43,7 +43,7 @@ use crate::kernel::error::KernelResult;
 use crate::kernel::expr::arena::Arena;
 use crate::kernel::expr::errors::Fault;
 use crate::kernel::expr::ops::kernels::{lanes, scatter, splat, Lane, LANES, V};
-use crate::kernel::expr::registry::Cx;
+use crate::kernel::expr::registry::{text_arena, Cx};
 use crate::kernel::expr::vector::{PerRow, Sel, Value, Vector};
 use crate::kernel::expr::view::{View, ASCII_FLAG, KEY_MASK, LEN_MASK, NULL_HEAD};
 use crate::kernel::simd::{dispatch, Simd as Isa, SimdTask};
@@ -59,6 +59,17 @@ pub fn heads(views: &Views) -> V<u64> {
         V::from_slice(low),
         V::from_slice(high),
         [0, 2, 4, 6, 8, 10, 12, 14]
+    )
+}
+
+/// The addresses of `views`.
+#[inline(always)]
+pub fn addresses(views: &Views) -> V<u64> {
+    let (low, high) = View::words(views).as_flattened().split_at(LANES);
+    simd_swizzle!(
+        V::from_slice(low),
+        V::from_slice(high),
+        [1, 3, 5, 7, 9, 11, 13, 15]
     )
 }
 
@@ -135,19 +146,25 @@ impl<'a, T: Value> Operand<'a, T> {
         }
     }
 
-    /// The values of at most [`LANES`] `rows`.
+    /// The values of at most [`LANES`] `rows`, padding unused lanes with `fill`.
     #[inline(always)]
-    fn pick(&self, rows: impl Iterator<Item = usize>) -> [T; LANES] {
+    fn pick_or(&self, rows: impl Iterator<Item = usize>, fill: T) -> [T; LANES] {
         match self {
             Self::Shared(values) => *values,
             Self::Each(values) => {
-                let mut out = [T::default(); LANES];
+                let mut out = [fill; LANES];
                 for (out, row) in out.iter_mut().zip(rows) {
-                    *out = values.get(row).copied().unwrap_or_default();
+                    *out = values.get(row).copied().unwrap_or(fill);
                 }
                 out
             }
         }
+    }
+
+    /// The values of at most [`LANES`] `rows`.
+    #[inline(always)]
+    fn pick(&self, rows: impl Iterator<Item = usize>) -> [T; LANES] {
+        self.pick_or(rows, T::default())
     }
 }
 
@@ -236,14 +253,125 @@ where
     }
 }
 
-/// Computes a view for each selected row that has not failed: `f` computes it
-/// from the row's operands, into memory of the arena when it does not point
-/// into one of them. With `is_shared`, every operand has one value for all
-/// rows, and so does the result.
+/// Applies `f`, which cannot fail, to [`LANES`] views at a time, producing
+/// [`LANES`] output views directly without arena overhead.
+pub fn map_views1<F: Fn(&Views) -> Views + Copy>(
+    cx: &Cx,
+    a: &Vector,
+    out: &mut Vector,
+    f: F,
+) -> KernelResult<()> {
+    map_views2(
+        cx,
+        a,
+        a,
+        out,
+        #[inline(always)]
+        |a, _: &Views| f(a),
+    )
+}
+
+/// Applies `f`, which cannot fail, to two operands of [`LANES`] views at a time,
+/// producing [`LANES`] output views directly without arena overhead.
+pub fn map_views2<F: Fn(&Views, &Views) -> Views + Copy>(
+    cx: &Cx,
+    a: &Vector,
+    b: &Vector,
+    out: &mut Vector,
+    f: F,
+) -> KernelResult<()> {
+    let (a, b) = (Operand::<View>::of(cx, a)?, Operand::<View>::of(cx, b)?);
+    if let (Operand::Shared(a), Operand::Shared(b)) = (&a, &b) {
+        let mut sa = [View::NULL; LANES];
+        let mut sb = [View::NULL; LANES];
+        sa[0] = a[0];
+        sb[0] = b[0];
+        return out.set_scalar(f(&sa, &sb)[0]);
+    }
+    dispatch(cx.tier, MapViews { cx, out, a: &a, b: &b, f })
+}
+
+struct MapViews<'a, 'c, F> {
+    cx: &'a Cx<'c>,
+    out: &'a mut Vector,
+    a: &'a Operand<'a, View>,
+    b: &'a Operand<'a, View>,
+    f: F,
+}
+
+impl<F: Fn(&Views, &Views) -> Views + Copy> SimdTask for MapViews<'_, '_, F> {
+    type Output = KernelResult<()>;
+
+    #[inline(always)]
+    fn run<S: Isa>(self, _: S) -> KernelResult<()> {
+        let Self { cx, out, a, b, f } = self;
+        let ys = out.dense::<View>(cx.rows)?;
+        match cx.sel {
+            Sel::All(rows) => {
+                let (chunks, tail) = ys.as_chunks_mut::<LANES>();
+                for (chunk, y) in chunks.iter_mut().enumerate() {
+                    if let (Some(a), Some(b)) = (a.chunk(chunk), b.chunk(chunk)) {
+                        *y = f(a, b);
+                    }
+                }
+                if !tail.is_empty() {
+                    let from = rows - tail.len();
+                    let y = f(
+                        &a.pick_or(from..rows, View::NULL),
+                        &b.pick_or(from..rows, View::NULL),
+                    );
+                    tail.copy_from_slice(&y[..tail.len()]);
+                }
+            }
+            Sel::Rows(selected) => {
+                for chunk in selected.chunks(LANES) {
+                    let rows = chunk.iter().map(|&row| row as usize);
+                    let y = f(
+                        &a.pick_or(rows.clone(), View::NULL),
+                        &b.pick_or(rows, View::NULL),
+                    );
+                    for (slot, &row) in y.iter().zip(chunk) {
+                        if let Some(dst) = ys.get_mut(row as usize) {
+                            *dst = *slot;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Computes the view of a row for [`compute_on`].
+pub trait RowView {
+    /// The view of `row` from its operands, into memory of the arena when it does not point
+    /// into one of them.
+    fn view<S: Isa>(&mut self, simd: S, row: usize, arena: &mut Arena) -> Result<View, Fault>;
+}
+
+impl<F: FnMut(usize, &mut Arena) -> Result<View, Fault>> RowView for F {
+    #[inline(always)]
+    fn view<S: Isa>(&mut self, _: S, row: usize, arena: &mut Arena) -> Result<View, Fault> {
+        self(row, arena)
+    }
+}
+
+/// [`compute_on`] with a closure, which cannot tell the tier.
 pub fn compute<F>(cx: &mut Cx, is_shared: bool, out: &mut Vector, f: F) -> KernelResult<()>
 where
     F: FnMut(usize, &mut Arena) -> Result<View, Fault>,
 {
+    compute_on(cx, is_shared, out, f)
+}
+
+/// Computes a view for each selected row that has not failed with `f`. With `is_shared`,
+/// every operand has one value for all rows, and so does the result.
+pub fn compute_on(
+    cx: &mut Cx,
+    is_shared: bool,
+    out: &mut Vector,
+    f: impl RowView,
+) -> KernelResult<()> {
     let tier = cx.tier;
     dispatch(tier, Compute { cx, is_shared, out, f })
 }
@@ -255,11 +383,11 @@ struct Compute<'a, 'c, F> {
     f: F,
 }
 
-impl<F: FnMut(usize, &mut Arena) -> Result<View, Fault>> SimdTask for Compute<'_, '_, F> {
+impl<F: RowView> SimdTask for Compute<'_, '_, F> {
     type Output = KernelResult<()>;
 
     #[inline(always)]
-    fn run<S: Isa>(self, _: S) -> KernelResult<()> {
+    fn run<S: Isa>(self, simd: S) -> KernelResult<()> {
         let Self { cx, is_shared, out, mut f } = self;
         let failures = &mut *cx.failures;
         let (rows, sel) = if is_shared {
@@ -269,7 +397,8 @@ impl<F: FnMut(usize, &mut Arena) -> Result<View, Fault>> SimdTask for Compute<'_
         };
         // the failure of every row, when they share their operands
         let mut shared = None;
-        let (views, arena) = out.views(rows)?;
+        let views = out.dense::<View>(rows)?;
+        let arena = text_arena(&mut cx.texts)?;
         for index in 0..sel.len() {
             let row = sel.row(index);
             let Some(out) = views.get_mut(row) else {
@@ -280,7 +409,7 @@ impl<F: FnMut(usize, &mut Arena) -> Result<View, Fault>> SimdTask for Compute<'_
             if !is_shared && failures.is_failed(row) {
                 continue;
             }
-            match f(row, arena) {
+            match f.view(simd, row, arena) {
                 Ok(view) => *out = view,
                 Err(Fault::Value(error)) if is_shared => shared = Some(error),
                 Err(Fault::Value(error)) => failures.fail(row, error)?,
@@ -293,7 +422,7 @@ impl<F: FnMut(usize, &mut Arena) -> Result<View, Fault>> SimdTask for Compute<'_
         let Some(error) = shared else {
             return out.share_first();
         };
-        let (views, _) = out.views(cx.rows)?;
+        let views = out.dense::<View>(cx.rows)?;
         cx.sel.try_for_each(|row| {
             views[row] = View::NULL;
             failures.fail(row, error)

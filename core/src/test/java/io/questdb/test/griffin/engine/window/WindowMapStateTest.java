@@ -30,6 +30,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.window.WindowAccumulatorDescriptor;
@@ -41,6 +42,7 @@ import io.questdb.std.ObjList;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
+import org.junit.After;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -122,6 +124,28 @@ public class WindowMapStateTest extends AbstractCairoTest {
             """;
     private static final String WINDOW =
             "window w as (partition by k order by ts rows between unbounded preceding and current row)";
+    private QueryEngine previousQueryEngine;
+
+    @Override
+    public void setUp() {
+        super.setUp();
+        // White-box unit test of LEGACY WindowRecordCursorFactory and WindowMapState internals.
+        previousQueryEngine = sqlExecutionContext.getQueryEngine();
+        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+    }
+
+    @Override
+    @After
+    public void tearDown() throws Exception {
+        try {
+            super.tearDown();
+        } finally {
+            if (previousQueryEngine != null) {
+                sqlExecutionContext.setQueryEngine(previousQueryEngine);
+                previousQueryEngine = null;
+            }
+        }
+    }
 
     @Test
     public void testABoundFunctionsPrivateMapNeverOpens() throws Exception {
@@ -1161,12 +1185,32 @@ public class WindowMapStateTest extends AbstractCairoTest {
         // that quietly depended on the switch could not pass.
         assertMemoryLeak(() -> {
             createTable();
+            final String batchPlan = """
+                    -----------------------------------------
+                    | Id | Operation      | Table | Workers |
+                    -----------------------------------------
+                    |  0 | Projection     |       |       1 |
+                    |  1 | └─Window       |       |       1 |
+                    |  2 |   └─Table Scan | t     |       1 |
+                    -----------------------------------------
+
+                      0 - columns: [ts, sum, count]
+                      1 - functions: [sum(x), count(y)]
+                          partition by: [k]
+                          order by: [ts]
+                          frame: rows between unbounded preceding and current row
+
+                    Note
+                      - output ordered by ts
+                    """;
             assertQuery(sumAndCount())
                     .noLeakCheck()
+                    .withBatchPlan(batchPlan)
                     .assertsPlan(SUM_AND_COUNT_PLAN);
             setProperty(PropertyKey.CAIRO_SQL_WINDOW_MAP_FUSION_ENABLED, "false");
             assertQuery(sumAndCount())
                     .noLeakCheck()
+                    .withBatchPlan(batchPlan)
                     .assertsPlan(SUM_AND_COUNT_PLAN);
         });
     }

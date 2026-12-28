@@ -33,8 +33,10 @@
 //! `PAD_LENGTH(LENGTH_STR(s), length, LENGTH_STR(fill))` and
 //! `TO_CHAR_BINARY_LENGTH(LENGTH_BINARY(b))`.
 
-use crate::allocator::AcVec;
+use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::error::KernelResult;
+use crate::kernel::expr::errors::Fault;
+use crate::kernel::expr::input::{load_lengths_cached, ColumnDesc, DictLengthCache};
 use crate::kernel::expr::ops::blocks;
 use crate::kernel::expr::ops::kernels::{splat, LANES, V};
 use crate::kernel::expr::ops::text::kernels::{
@@ -43,6 +45,9 @@ use crate::kernel::expr::ops::text::kernels::{
 use crate::kernel::expr::ops::text::text_arg;
 use crate::kernel::expr::ops::text::utf::count_chars;
 use crate::kernel::expr::ops::{convert_arg, Family};
+use crate::kernel::expr::prepared::{
+    PrepareFn, Prepared, PreparedKernel, Preparer, SetupArgs, SetupCx,
+};
 use crate::kernel::expr::program::{Context, RawInstr};
 use crate::kernel::expr::registry::{Args, Conversion, Cx, Kernel, Mode, Op};
 use crate::kernel::expr::types::{nulls, tag, SqlType};
@@ -56,19 +61,14 @@ const INT_NULL: i32 = nulls::INT;
 /// `TableUtils.NULL_LEN`.
 const NULL_LEN: i64 = -1;
 
-/// The length in units: the characters of a STRING, and the bytes of a
-/// VARCHAR.
-const LENGTH_UNITS: Kernel = Kernel::new("LENGTH", length_units, false);
+const KIND_STR: u8 = 0;
+const KIND_VARCHAR: u8 = 1;
+const KIND_BYTES: u8 = 2;
+const KIND_BINARY: u8 = 3;
 
-/// `Utf8s.length`.
-const LENGTH_VARCHAR: Kernel = Kernel::new("LENGTH_VARCHAR", length_varchar, false);
-
-const LENGTH_BINARY: Kernel = Kernel::new("LENGTH_BINARY", length_binary, false);
-
-const PAD_LENGTH: Kernel = Kernel::new("PAD_LENGTH", pad_length, false);
-const SUBSTRING_LENGTH: Kernel = Kernel::new("SUBSTRING_LENGTH", substring_length, false);
-const TO_CHAR_BINARY_LENGTH: Kernel =
-    Kernel::new("TO_CHAR_BINARY_LENGTH", to_char_binary_length, false);
+const PAD_LENGTH: Kernel = Kernel::new(pad_length, false);
+const SUBSTRING_LENGTH: Kernel = Kernel::new(substring_length, false);
+const TO_CHAR_BINARY_LENGTH: Kernel = Kernel::new(to_char_binary_length, false);
 
 pub(in crate::kernel::expr::ops) const FAMILY: Family = Family::new(resolve);
 
@@ -91,16 +91,34 @@ fn resolve(
         }
         return Ok(Some(Op::Kernel(kernel)));
     }
-    let (kernel, encoding) = match raw.name {
-        "LENGTH_STR" => (LENGTH_UNITS, SqlType::STRING),
-        "LENGTH_VARCHAR" => (LENGTH_VARCHAR, SqlType::VARCHAR),
-        "LENGTH_BYTES" => (LENGTH_UNITS, SqlType::VARCHAR),
-        "LENGTH_BINARY" => (LENGTH_BINARY, SqlType::BINARY),
+    let (kernel, prepare, encoding): (Kernel, PrepareFn, _) = match raw.name {
+        "LENGTH_STR" => (
+            Kernel::new(length_units, false),
+            prepare_length::<KIND_STR>,
+            SqlType::STRING,
+        ),
+        "LENGTH_VARCHAR" => (
+            Kernel::new(length_varchar, false),
+            prepare_length::<KIND_VARCHAR>,
+            SqlType::VARCHAR,
+        ),
+        "LENGTH_BYTES" => (
+            Kernel::new(length_units, false),
+            prepare_length::<KIND_BYTES>,
+            SqlType::VARCHAR,
+        ),
+        "LENGTH_BINARY" => (
+            Kernel::new(length_binary, false),
+            prepare_length::<KIND_BINARY>,
+            SqlType::BINARY,
+        ),
         _ => return Ok(None),
     };
     if raw.args.len() != 1 || !matches!(raw.ty.tag(), tag::INT | tag::LONG) {
         return Ok(None);
     }
+    let is_direct_column =
+        matches!(cx.arg(raw, 0)?.op, Op::Column { .. }) && cx.arg_type(raw, 0)? == encoding;
     if encoding == SqlType::BINARY {
         if cx.arg_type(raw, 0)? != encoding {
             return Ok(None);
@@ -108,7 +126,76 @@ fn resolve(
     } else if !text_arg(raw, cx, 0, encoding, conversions)? {
         return Ok(None);
     }
-    Ok(Some(Op::Kernel(kernel)))
+    if is_direct_column {
+        Ok(Some(Op::Prepared(
+            Preparer::new(prepare, SetupArgs::NONE).on_column(0),
+        )))
+    } else {
+        Ok(Some(Op::Kernel(kernel)))
+    }
+}
+
+struct LengthKernel<const KIND: u8>;
+
+fn prepare_length<const KIND: u8>(cx: &SetupCx, _args: &Args) -> Result<Prepared, Fault> {
+    Ok(Prepared::new(LengthKernel::<KIND>, cx.allocator)?)
+}
+
+impl<const KIND: u8> PreparedKernel for LengthKernel<KIND> {
+    type Scratch = DictLengthCache;
+
+    fn scratch(&self, allocator: &QdbAllocator) -> KernelResult<DictLengthCache> {
+        Ok(DictLengthCache::new(allocator.clone()))
+    }
+
+    fn open(
+        &self,
+        scratch: &mut DictLengthCache,
+        _services: &crate::kernel::expr::services::Services,
+    ) -> KernelResult<()> {
+        scratch.clear();
+        Ok(())
+    }
+
+    fn renew(
+        &self,
+        scratch: &mut DictLengthCache,
+        excess: &mut crate::kernel::lists::Excess,
+    ) -> bool {
+        scratch.renew(excess)
+    }
+
+    fn run(
+        &self,
+        cx: &mut Cx,
+        args: &Args,
+        _: &mut DictLengthCache,
+        out: &mut Vector,
+    ) -> KernelResult<()> {
+        match KIND {
+            KIND_STR | KIND_BYTES => length_units(cx, args, out),
+            KIND_VARCHAR => length_varchar(cx, args, out),
+            _ => length_binary(cx, args, out),
+        }
+    }
+
+    unsafe fn run_on(
+        &self,
+        desc: &ColumnDesc,
+        column: u32,
+        cx: &mut Cx,
+        cache: &mut DictLengthCache,
+        out: &mut Vector,
+    ) -> KernelResult<()> {
+        let (expected, is_chars) = match KIND {
+            KIND_STR => (SqlType::STRING, false),
+            KIND_VARCHAR => (SqlType::VARCHAR, true),
+            KIND_BYTES => (SqlType::VARCHAR, false),
+            _ => (SqlType::BINARY, false),
+        };
+        // SAFETY: forwarded to the caller.
+        unsafe { load_lengths_cached(desc, column, expected, is_chars, cx, Some(cache), out) }
+    }
 }
 
 fn length_units(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {

@@ -54,7 +54,9 @@ use crate::kernel::expr::prepared::{
     PrepareFn, Prepared, PreparedKernel, Preparer, SetupArgs, SetupCx,
 };
 use crate::kernel::expr::program::{Context, RawInstr};
-use crate::kernel::expr::registry::{Args, Conversion, Cx, Kernel, KernelFn, Mode, Op, Scope};
+use crate::kernel::expr::registry::{
+    text_arena, Args, Conversion, Cx, Kernel, KernelFn, Mode, Op, Scope,
+};
 use crate::kernel::expr::types::{tag, SqlType};
 use crate::kernel::expr::vector::{PerRow, Sel, Value, Vector};
 use crate::kernel::expr::view::{Encoding, Utf16, Utf8, View};
@@ -81,26 +83,26 @@ macro_rules! by_types {
 fn conversion(source: SqlType, conversion: Conversion) -> Option<Op> {
     let Conversion { target, mode } = conversion;
     let is_text = |ty: SqlType| matches!(ty.tag(), tag::STRING | tag::VARCHAR);
-    let (name, run, can_fail): (_, KernelFn, _) = match (source.tag(), target.tag()) {
+    let (run, can_fail): (KernelFn, _) = match (source.tag(), target.tag()) {
         (_, tag::DATE | tag::TIMESTAMP) if is_text(source) => match mode {
-            Mode::Cast => ("TEXT_TO_TIME", by_types!(cast_text, target, source), false),
+            Mode::Cast => (by_types!(cast_text, target, source), false),
             Mode::Implicit => {
                 let read = getter_type(target);
-                ("TEXT_AS_TIME", by_types!(read_text, read, source), true)
+                (by_types!(read_text, read, source), true)
             }
             Mode::Compare if target != SqlType::TIMESTAMP_MICRO => {
-                ("TEXT_AS_TIME", by_types!(read_text, target, source), true)
+                (by_types!(read_text, target, source), true)
             }
             _ => return None,
         },
         (tag::DATE | tag::TIMESTAMP, _) if is_text(target) => {
-            ("TIME_TO_TEXT", by_types!(print_time, source, target), false)
+            (by_types!(print_time, source, target), false)
         }
-        (tag::INTERVAL, tag::STRING) => ("INTERVAL_TO_TEXT", print_interval::<Utf16>, false),
-        (tag::INTERVAL, tag::VARCHAR) => ("INTERVAL_TO_TEXT", print_interval::<Utf8>, false),
+        (tag::INTERVAL, tag::STRING) => (print_interval::<Utf16>, false),
+        (tag::INTERVAL, tag::VARCHAR) => (print_interval::<Utf8>, false),
         _ => return None,
     };
-    Some(Op::Kernel(Kernel::new(name, run, can_fail)))
+    Some(Op::Kernel(Kernel::new(run, can_fail)))
 }
 
 /// Computes a value from the text of each selected row, and `null` from a NULL
@@ -309,10 +311,7 @@ where
     let null = to_words(Bounds::NULL);
     read_rows::<E, [u64; 2]>(cx, args.get(0)?, out, null, |text, view| {
         let bounds = reading.settle::<E, _>(parse_bounds::<S>(text, dates), Bounds::NULL, view)?;
-        let rescaled = |instant| rescale(instant, reading.target, compared);
-        // Java converts the last instant first
-        let floor = rescaled(bounds.floor)?;
-        Ok(to_words(Bounds { ceil: rescaled(bounds.ceil)?, floor }))
+        Ok(to_words(rescale_bounds(bounds, reading.target, compared)?))
     })
 }
 
@@ -330,19 +329,38 @@ fn to_words(bounds: Bounds) -> [u64; 2] {
     [bounds.ceil as u64, bounds.floor as u64]
 }
 
-/// The instant of the type `to` that an instant of the type `from` is:
-/// `TimestampDriver.from` and `fromDate`. NULL stays NULL.
-pub(super) fn rescale(instant: i64, from: SqlType, to: SqlType) -> Result<i64, RowError> {
-    let (source, target) = (precision_of(from), precision_of(to));
-    if instant == LONG_NULL || source == target {
-        return Ok(instant);
-    }
-    let factor = |precision| match precision {
+/// The nanoseconds between two values of a DATE or a timestamp.
+fn nanos_of(ty: SqlType) -> i64 {
+    match precision_of(ty) {
         Precision::Millis => 1_000_000,
         Precision::Micros => 1_000,
         Precision::Nanos => 1,
-    };
-    let (source, target) = (factor(source), factor(target));
+    }
+}
+
+/// The instants of the type `to` that are not before the first and not after
+/// the last one of `bounds`, instants of the type `from`:
+/// `TimestampDriver.ceilFrom` and `floorFrom`. NULL stays NULL.
+fn rescale_bounds(bounds: Bounds, from: SqlType, to: SqlType) -> Result<Bounds, RowError> {
+    let ratio = nanos_of(to) / nanos_of(from);
+    if ratio > 1 {
+        return Ok(Bounds {
+            ceil: Bounds::over(bounds.ceil, ratio).ceil,
+            floor: Bounds::over(bounds.floor, ratio).floor,
+        });
+    }
+    // Java converts the last instant first
+    let floor = rescale(bounds.floor, from, to)?;
+    Ok(Bounds { ceil: rescale(bounds.ceil, from, to)?, floor })
+}
+
+/// The instant of the type `to` that an instant of the type `from` is:
+/// `TimestampDriver.from` and `fromDate`. NULL stays NULL.
+pub(super) fn rescale(instant: i64, from: SqlType, to: SqlType) -> Result<i64, RowError> {
+    let (source, target) = (nanos_of(from), nanos_of(to));
+    if instant == LONG_NULL || source == target {
+        return Ok(instant);
+    }
     if source < target {
         return Ok(instant / (target / source));
     }
@@ -416,12 +434,8 @@ where
 {
     let (reading, compared) = range_reading(cx.imms)?;
     let bounds = setup_bounds::<S, E>(args, reading)?;
-    let floor = rescale(bounds.floor, reading.target, compared)?;
-    let ceil = rescale(bounds.ceil, reading.target, compared)?;
-    Ok(Prepared::new(
-        Shared(to_words(Bounds { ceil, floor })),
-        cx.allocator,
-    )?)
+    let bounds = rescale_bounds(bounds, reading.target, compared)?;
+    Ok(Prepared::new(Shared(to_words(bounds)), cx.allocator)?)
 }
 
 fn resolve(
@@ -451,11 +465,6 @@ fn resolve(
         raw.ty
     };
     let is_read = is_range || Side::of(imm(raw.imms, 2)?)? != Side::None;
-    let name = if is_range {
-        "TEMPORAL_RANGE"
-    } else {
-        "TEMPORAL_TEXT"
-    };
     let is_opened = raw.name != "SYMBOL_RANGE" && cx.arg(raw, 0)?.scope != Scope::Row;
     if is_read && is_opened {
         let prepare: PrepareFn = if is_range {
@@ -464,12 +473,7 @@ fn resolve(
             by_types!(prepare_temporal_text, operand, source)
         };
         let setup = SetupArgs::at(0);
-        return Ok(Some(Op::Prepared(Preparer {
-            name,
-            prepare,
-            setup,
-            can_fail: false,
-        })));
+        return Ok(Some(Op::Prepared(Preparer::new(prepare, setup))));
     }
     let run: KernelFn = if is_range {
         by_types!(temporal_range, operand, source)
@@ -477,11 +481,7 @@ fn resolve(
         by_types!(temporal_text, operand, source)
     };
     let is_lenient = imm(raw.imms, imm_count - 1)? != 0;
-    Ok(Some(Op::Kernel(Kernel::new(
-        name,
-        run,
-        is_range || !is_lenient,
-    ))))
+    Ok(Some(Op::Kernel(Kernel::new(run, is_range || !is_lenient))))
 }
 
 /// A precision with the format `CAST` prints an instant in.
@@ -618,7 +618,8 @@ fn print_intervals<E: Ink>(
             "the bounds of an interval are too long",
         ));
     }
-    let (views, arena) = out.views(rows)?;
+    let views = out.dense::<View>(rows)?;
+    let arena = text_arena(&mut cx.texts)?;
     let mut chunks = Chunks::<[u64; 2], INTERVALS>::new(sel, [0; 2]);
     while chunks.next(|row| {
         let interval = intervals.at(row);

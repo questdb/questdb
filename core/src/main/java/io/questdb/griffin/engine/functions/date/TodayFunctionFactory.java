@@ -58,11 +58,6 @@ public class TodayFunctionFactory implements FunctionFactory {
     }
 
     @Override
-    public boolean isStableWithinExecution() {
-        return false;
-    }
-
-    @Override
     public Function newInstance(
             int position,
             ObjList<Function> args,

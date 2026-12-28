@@ -1643,6 +1643,7 @@ public class MatViewExpireRowsHardeningTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .withPlanContaining("[v<max,false,true]")
                     .withPlanContaining("[min<v,false,true]")
+                    .withBatchPlanContaining("filter: case(v < max, false, true)", "filter: case(v > min, false, true)")
                     .returns("""
                             k\thv\tlv
                             A\t3.0\t1.0
@@ -3906,10 +3907,32 @@ public class MatViewExpireRowsHardeningTest extends AbstractCairoTest {
             execute("CREATE MATERIALIZED VIEW mv AS (SELECT * FROM base) EXPIRE ROWS KEEP HIGHEST ON v PARTITION BY k");
             drainWalAndMatViewQueues();
 
+            final String batchPlan = """
+                    --------------------------------------------
+                    | Id | Operation         | Table | Workers |
+                    --------------------------------------------
+                    |  0 | Projection        |       |       1 |
+                    |* 1 | └─Filter          |       |       1 |
+                    |  2 |   └─Cached Window |       |       1 |
+                    |  3 |     └─Table Scan  | mv    |       1 |
+                    --------------------------------------------
+
+                      0 - columns: [sym, k, v, secret, ts, ts2]
+                      1 - filter: case(v < max, false, true)
+                      2 - functions: [max(v)]
+                          partition by: [k]
+                          frame: range between unbounded preceding and current row
+
+                    Note
+                      - output ordered by ts
+                    """;
             for (String read : new String[]{"SELECT * FROM mv", "mv"}) {
-                assertQuery(read).noLeakCheck().timestamp("ts").withPlan(plan).returns(rows);
+                assertQuery(read).noLeakCheck().timestamp("ts").withPlan(plan).withBatchPlan(batchPlan).returns(rows);
             }
-            assertQuery("SELECT * FROM mv TIMESTAMP(ts2)").noLeakCheck().timestamp("ts2").withPlan(plan).returns(rows);
+            assertQuery("SELECT * FROM mv TIMESTAMP(ts2)").noLeakCheck().timestamp("ts2")
+                    .withPlan(plan)
+                    .withBatchPlan(batchPlan.replace("output ordered by ts\n", "output ordered by ts2\n"))
+                    .returns(rows);
             assertQuery("SELECT * FROM mv ORDER BY ts DESC LIMIT 1").noLeakCheck().timestampDesc("ts").returns("""
                     sym\tk\tv\tsecret\tts\tts2
                     C\tZ\t4.0\t40\t2025-01-01T00:00:02.000000Z\t2025-01-07T00:00:00.000000Z
@@ -3991,6 +4014,7 @@ public class MatViewExpireRowsHardeningTest extends AbstractCairoTest {
             assertQuery("SELECT sym, v FROM mv ORDER BY ts")
                     .noLeakCheck()
                     .withPlanContaining("Async Stream Group By")
+                    .withBatchPlanContaining("Cached Window", "Stream Group By")
                     .returns("""
                             sym\tv
                             A\t3.0
@@ -4002,6 +4026,7 @@ public class MatViewExpireRowsHardeningTest extends AbstractCairoTest {
             assertQuery("SELECT ts, count() c FROM mv SAMPLE BY 1d")
                     .noLeakCheck()
                     .withPlanContaining("Sample By")
+                    .withBatchPlanContaining("Sample By", "Cached Window", "Stream Group By")
                     .timestamp("ts")
                     .noRandomAccess()
                     .returns("""

@@ -169,6 +169,19 @@ public class VirtualRecordCursorFactory extends AbstractRecordCursorFactory {
         return base;
     }
 
+    @Override
+    public boolean hasNonNullTimestamp() {
+        final int timestampIndex = getMetadata().getTimestampIndex();
+        if (timestampIndex < 0) {
+            return false;
+        }
+        final ColumnFunction columnFunction = ColumnFunction.unwrap(functions.getQuick(timestampIndex));
+        if (columnFunction != null && priorityMetadata.getBaseColumnIndex(columnFunction.getColumnIndex()) == base.getMetadata().getTimestampIndex()) {
+            return base.hasNonNullTimestamp();
+        }
+        return true;
+    }
+
     // The timestamp must be a column reference to the base's own timestamp, as translateOrderByColumnToBase() resolves
     // it; a function of the timestamp computes another value.
     @Override

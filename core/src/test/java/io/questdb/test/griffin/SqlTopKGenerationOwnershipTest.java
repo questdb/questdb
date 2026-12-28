@@ -35,6 +35,7 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BooleanFunction;
@@ -76,15 +77,19 @@ public class SqlTopKGenerationOwnershipTest extends AbstractCairoTest {
             final String sql = "SELECT v FROM tk WHERE v > 1 ORDER BY v DESC LIMIT 2";
             try (OwnershipFixture fixture = new OwnershipFixture(engine);
                  SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
-                try (RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
-                    TestUtils.assertFactoryInTree(factory, AsyncTopKRecordCursorFactory.class);
+                if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+                    // AsyncTopKRecordCursorFactory is LEGACY-only; BATCH compiles to a BatchRecordCursorFactory.
+                    try (RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
+                        TestUtils.assertFactoryInTree(factory, AsyncTopKRecordCursorFactory.class);
+                    }
+                    fixture.assertCompileOomSweep(compiler, sqlExecutionContext, sql);
                 }
-                fixture.assertCompileOomSweep(compiler, sqlExecutionContext, sql);
             }
             assertQuery(sql)
                     .noLeakCheck()
                     .expectSize()
                     .withPlanContaining("Async JIT Top K", "filter: 1<v")
+                    .withBatchPlanContaining("Top K", "keys: [v desc]", "limit: 2", "filter: v > 1")
                     .returns("""
                             v
                             5

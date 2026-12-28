@@ -25,6 +25,8 @@
 //! QuestDB's SQL types as the expression engine sees them: the type codes of
 //! Java's `ColumnType`, their storage widths and their NULL values.
 
+use crate::kernel::error::{KernelError, KernelResult};
+use crate::kernel::expr::vector::MAX_WIDTH;
 use crate::kernel::expr::view::View;
 use std::fmt::{Display, Formatter};
 use std::mem::size_of;
@@ -132,7 +134,29 @@ impl SqlType {
             19..=38 => tag::DECIMAL128,
             _ => tag::DECIMAL256,
         };
+        Self::decimal_in(tag, precision, scale)
+    }
+
+    /// `ColumnType.getDecimalType(tag, precision, scale)`: the decimal of
+    /// `precision` digits in the storage of `tag`, which holds them.
+    pub const fn decimal_in(tag: u8, precision: u32, scale: u32) -> Self {
         Self(((scale & 0xFF) << 18 | (precision & 0xFF) << 8 | tag as u32) as i32)
+    }
+
+    /// Whether a value of this type is, bit for bit, the same value of `other`:
+    /// the types are equal, or decimals of one storage and one scale, of which
+    /// `other` has at least the digits.
+    pub const fn is_stored_as(self, other: Self) -> bool {
+        self.has_bits_of(other) && self.decimal_precision() <= other.decimal_precision()
+    }
+
+    /// Whether a value both types have is the same bits in both: the types are
+    /// equal, or decimals of one storage and one scale.
+    pub const fn has_bits_of(self, other: Self) -> bool {
+        self.0 == other.0
+            || self.is_decimal()
+                && self.tag() == other.tag()
+                && self.decimal_scale() == other.decimal_scale()
     }
 
     /// `ColumnType.getGeoHashTypeWithBits(bits)`: the geohash of `bits` bits, 1
@@ -356,7 +380,11 @@ impl Display for SqlType {
             tag::IPV4 => "IPv4",
             tag::VARCHAR => "VARCHAR",
             tag::ARRAY => "ARRAY",
-            tag::DECIMAL8..=tag::DECIMAL256 => "DECIMAL",
+            tag::DECIMAL8..=tag::DECIMAL256 => {
+                let bits = 8 << (self.tag() - tag::DECIMAL8);
+                let (precision, scale) = (self.decimal_precision(), self.decimal_scale());
+                return write!(f, "DECIMAL{bits}({precision},{scale})");
+            }
             tag::INTERVAL => "INTERVAL",
             tag::NULL => "NULL",
             _ => return write!(f, "type({})", self.0),
@@ -380,12 +408,13 @@ pub mod nulls {
 /// The bytes of the NULL value of a type in a vector, little-endian, in the
 /// first `vector_width` bytes: as Java's `FixedBits.nullOf` and the writers of
 /// the wide types store it, or the NULL view of a type whose values vary in
-/// size; `None` for a type with no values.
-pub fn null_bytes(ty: SqlType) -> Option<[u8; 32]> {
-    let mut out = [0u8; 32];
+/// size; the one byte of the type of a bare NULL, whose every value is NULL;
+/// `None` for a type with no values.
+pub fn null_bytes(ty: SqlType) -> Option<[u8; MAX_WIDTH]> {
+    let mut out = [0u8; MAX_WIDTH];
     let long_min = i64::MIN.to_le_bytes();
     match ty.tag() {
-        tag::BOOLEAN | tag::BYTE | tag::SHORT | tag::CHAR | tag::IPV4 => {}
+        tag::BOOLEAN | tag::BYTE | tag::SHORT | tag::CHAR | tag::IPV4 | tag::NULL => {}
         tag::INT | tag::SYMBOL => out[..4].copy_from_slice(&nulls::INT.to_le_bytes()),
         tag::RECORD => out[..4].copy_from_slice(&(-1i32).to_le_bytes()),
         tag::LONG | tag::DATE | tag::TIMESTAMP => out[..8].copy_from_slice(&long_min),
@@ -416,4 +445,9 @@ pub fn null_bytes(ty: SqlType) -> Option<[u8; 32]> {
         _ => return None,
     }
     Some(out)
+}
+
+/// As [`null_bytes`], for a type that has values.
+pub fn null_of(ty: SqlType) -> KernelResult<[u8; MAX_WIDTH]> {
+    null_bytes(ty).ok_or_else(|| KernelError::invalid(format!("{ty} has no NULL value")))
 }
